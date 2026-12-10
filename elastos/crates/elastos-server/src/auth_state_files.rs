@@ -8,17 +8,82 @@ use std::fs::OpenOptions;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 
+#[cfg(unix)]
+use std::io::Read;
 use std::io::{ErrorKind, Write};
 
 use anyhow::{anyhow, Context};
 use serde::Serialize;
+#[cfg(unix)]
+use sha2::{Digest, Sha256};
 
-#[cfg(test)]
 use std::collections::HashMap;
-#[cfg(test)]
 use std::path::PathBuf;
-#[cfg(test)]
 use std::sync::{Mutex, OnceLock};
+
+/// Per-Home mutexes for one process: one map of them per caller. The map
+/// keeps one entry per distinct Home the process opens, for the life of the
+/// process, like the other per-Home state maps.
+pub(crate) type HomeMutexes = OnceLock<Mutex<HashMap<PathBuf, &'static Mutex<()>>>>;
+
+/// The stable per-Home key: the canonical data folder. A folder that does not
+/// exist yet resolves through its deepest existing ancestor, so one Home keeps
+/// one key across its creation, and two spellings of one folder (a symlink,
+/// `dir/.`) share one key. This only reads the path; it never creates one.
+pub(crate) fn home_key(data_dir: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(data_dir) {
+        return canonical;
+    }
+    let absolute = if data_dir.is_relative() {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(data_dir))
+            .unwrap_or_else(|_| data_dir.to_path_buf())
+    } else {
+        data_dir.to_path_buf()
+    };
+    let mut parts: Vec<std::path::Component<'_>> = absolute.components().collect();
+    let mut suffix = Vec::new();
+    while !parts.is_empty() {
+        let prefix: PathBuf = parts.iter().collect();
+        if let Ok(mut canonical) = std::fs::canonicalize(&prefix) {
+            for component in suffix.into_iter().rev() {
+                match component {
+                    std::path::Component::CurDir => {}
+                    std::path::Component::ParentDir => {
+                        canonical.pop();
+                    }
+                    other => canonical.push(other.as_os_str()),
+                }
+            }
+            return canonical;
+        }
+        if let Some(last) = parts.pop() {
+            suffix.push(last);
+        }
+    }
+    absolute
+}
+
+/// This Home's mutex in `locks`, keyed by the canonical data folder. It is
+/// leaked so a held guard can be `'static`. A process that opens many Homes,
+/// as the test suite does, keeps one Home's writers out of another's queue.
+pub(crate) fn home_mutex(locks: &'static HomeMutexes, data_dir: &Path) -> &'static Mutex<()> {
+    let key = home_key(data_dir);
+    let mut homes = locks
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    homes
+        .entry(key)
+        .or_insert_with(|| Box::leak(Box::new(Mutex::new(()))))
+}
+
+/// The auth-state mutation mutex of one Home. The state file lock is still
+/// taken under it.
+pub(crate) fn auth_state_mutation_lock(data_dir: &Path) -> &'static Mutex<()> {
+    static LOCKS: HomeMutexes = OnceLock::new();
+    home_mutex(&LOCKS, data_dir)
+}
 
 #[cfg(not(unix))]
 fn unsupported_on_this_platform() -> anyhow::Error {
@@ -213,6 +278,10 @@ pub(crate) struct RegularFileIdentity {
     pub(crate) ctime_secs: i64,
     pub(crate) ctime_nanos: i64,
     pub(crate) len: u64,
+    /// Sha256 of an audit activation record. Other files leave this zero.
+    /// A same-length rewrite can keep the inode and the timestamps, so the
+    /// activation cache has to bind the bytes as well.
+    pub(crate) content_hash: [u8; 32],
 }
 
 #[cfg(unix)]
@@ -234,6 +303,7 @@ pub(crate) fn regular_file_identity_from_metadata(
             ctime_secs: metadata.ctime(),
             ctime_nanos: metadata.ctime_nsec(),
             len: metadata.len(),
+            content_hash: [0; 32],
         })
     }
 }
@@ -250,6 +320,17 @@ pub(crate) fn observe_optional_regular_file_identity(
     path: &Path,
     label: &str,
 ) -> anyhow::Result<Option<RegularFileIdentity>> {
+    #[cfg(unix)]
+    if activation_record_file(path) {
+        return observe_activation_record_identity(path, label);
+    }
+    observe_regular_file_metadata(path, label)
+}
+
+fn observe_regular_file_metadata(
+    path: &Path,
+    label: &str,
+) -> anyhow::Result<Option<RegularFileIdentity>> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
@@ -259,6 +340,101 @@ pub(crate) fn observe_optional_regular_file_identity(
         }
     };
     Ok(Some(regular_file_identity_from_metadata(&metadata, label)?))
+}
+
+#[cfg(unix)]
+fn activation_record_file(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name == "audit-chain-required.json")
+}
+
+#[cfg(unix)]
+fn same_file_metadata(left: &RegularFileIdentity, right: &RegularFileIdentity) -> bool {
+    left.dev == right.dev
+        && left.ino == right.ino
+        && left.mtime_secs == right.mtime_secs
+        && left.mtime_nanos == right.mtime_nanos
+        && left.ctime_secs == right.ctime_secs
+        && left.ctime_nanos == right.ctime_nanos
+        && left.len == right.len
+}
+
+/// The activation file changed between the stat and the read.
+#[cfg(unix)]
+#[derive(Debug)]
+struct ActivationReadRace;
+
+#[cfg(unix)]
+impl std::fmt::Display for ActivationReadRace {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("audit chain activation record changed while it was read")
+    }
+}
+
+#[cfg(unix)]
+impl std::error::Error for ActivationReadRace {}
+
+/// Identity of `audit-chain-required.json`, including its bytes. Metadata alone
+/// misses a same-length rewrite that lands in the same timestamp, and the
+/// verified auth cache would then leave the old checkpoint in place.
+#[cfg(unix)]
+fn observe_activation_record_identity(
+    path: &Path,
+    label: &str,
+) -> anyhow::Result<Option<RegularFileIdentity>> {
+    for _ in 0..4 {
+        let Some(mut identity) = observe_regular_file_metadata(path, label)? else {
+            return Ok(None);
+        };
+        match activation_record_content_hash(path, label, &identity) {
+            Ok(content_hash) => {
+                identity.content_hash = content_hash;
+                return Ok(Some(identity));
+            }
+            Err(error) if error.is::<ActivationReadRace>() => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(ActivationReadRace.into())
+}
+
+#[cfg(unix)]
+fn activation_record_content_hash(
+    path: &Path,
+    label: &str,
+    expected: &RegularFileIdentity,
+) -> anyhow::Result<[u8; 32]> {
+    let mut file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Err(ActivationReadRace.into()),
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to read {label} {path:?}"));
+        }
+    };
+    let opened = regular_file_identity_from_metadata(&file.metadata()?, label)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .with_context(|| format!("failed to read {label} {path:?}"))?;
+    let after = regular_file_identity_from_metadata(&file.metadata()?, label)?;
+    let current = observe_regular_file_metadata(path, label)?;
+    if !same_file_metadata(&opened, expected)
+        || !same_file_metadata(&opened, &after)
+        || current.is_none_or(|identity| !same_file_metadata(&identity, &after))
+    {
+        return Err(ActivationReadRace.into());
+    }
+    Ok(Sha256::digest(&bytes).into())
+}
+
+#[cfg(unix)]
+fn remember_activation_bytes(held: &mut RegularFileIdentity, path: &Path, bytes: &[u8]) {
+    if activation_record_file(path) {
+        held.content_hash = Sha256::digest(bytes).into();
+    }
 }
 
 #[rustfmt::skip]
@@ -335,7 +511,13 @@ pub(crate) fn write_secret_bytes_atomic(
         sync_parent_directory(path)?;
         #[cfg(test)]
         run_auth_state_write_hook(path)?;
-        let held = regular_file_identity_from_metadata(&file.metadata()?, "secret state")?;
+        let mut held = regular_file_identity_from_metadata(&file.metadata()?, "secret state")?;
+        #[cfg(unix)]
+        remember_activation_bytes(&mut held, path, bytes);
+        #[cfg(not(unix))]
+        {
+            let _ = (&mut held, path, bytes);
+        }
         Ok(
             (observe_optional_regular_file_identity(path, "secret state")? == Some(held))
                 .then_some(held),
@@ -545,11 +727,186 @@ mod tests {
     }
 
     #[test]
+    fn activation_record_identity_distinguishes_same_length_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit-chain-required.json");
+        let first = vec![b'a'; 64];
+        let second = vec![b'b'; 64];
+        fs::write(&path, &first).unwrap();
+        let old =
+            super::observe_optional_regular_file_identity(&path, "audit chain activation record")
+                .unwrap()
+                .unwrap();
+        fs::write(&path, &second).unwrap();
+        let mut live =
+            super::observe_optional_regular_file_identity(&path, "audit chain activation record")
+                .unwrap()
+                .unwrap();
+        assert_ne!(old.content_hash, live.content_hash);
+        assert_ne!(old.content_hash, [0; 32]);
+        live.dev = old.dev;
+        live.ino = old.ino;
+        live.mtime_secs = old.mtime_secs;
+        live.mtime_nanos = old.mtime_nanos;
+        live.ctime_secs = old.ctime_secs;
+        live.ctime_nanos = old.ctime_nanos;
+        live.len = old.len;
+        assert_ne!(old, live);
+    }
+
+    #[test]
     fn this_process_can_write_a_sign_in_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("auth-state.json");
         super::write_secret_bytes_atomic(&path, b"{\"ok\":true}").unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"{\"ok\":true}");
         assert!(!elastos_identity::object_helper_process());
+    }
+
+    /// An auth-state mutation held in one Home leaves another Home's
+    /// mutation free, and the held Home's own mutation waits for it: the
+    /// writer signals that it reached its mutation, stays unfinished while
+    /// the lock is held, and finishes once it is released. With one process
+    /// mutex for every Home, each Home's sign-in writes queued behind every
+    /// other Home's. The 60 s receives only bound a hang on the old code.
+    #[test]
+    fn a_held_auth_mutation_in_one_home_leaves_another_home_free() {
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+        let (held_home, free_home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let held = super::auth_state_mutation_lock(held_home.path())
+            .lock()
+            .unwrap();
+        let mutate = |dir: std::path::PathBuf| {
+            let (sent, answer) = channel();
+            let (reached, reached_rx) = channel();
+            let writer = std::thread::spawn(move || {
+                let _ = reached.send(());
+                let done = crate::auth::set_guest_registration_enabled(&dir, true, 20);
+                let _ = sent.send(done.map(drop).map_err(|err| err.to_string()));
+            });
+            (writer, answer, reached_rx)
+        };
+        let (same, same_answer, same_reached) = mutate(held_home.path().to_path_buf());
+        same_reached
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the held Home's writer reached its mutation");
+        let (other, other_answer, _) = mutate(free_home.path().to_path_buf());
+        let other_home = other_answer.recv_timeout(std::time::Duration::from_secs(60));
+        assert_eq!(
+            same_answer.recv_timeout(std::time::Duration::from_millis(200)),
+            Err(RecvTimeoutError::Timeout),
+            "the held Home's mutation stays unfinished while the lock is held"
+        );
+        assert!(
+            !held_home
+                .path()
+                .join("ElastOS/System/Auth/auth-state.json")
+                .exists(),
+            "the held Home's mutation has not run while the lock is held"
+        );
+        drop(held);
+        other.join().unwrap();
+        same.join().unwrap();
+        assert_eq!(other_home, Ok(Ok(())));
+        assert_eq!(
+            same_answer.recv_timeout(std::time::Duration::from_secs(60)),
+            Ok(Ok(()))
+        );
+    }
+
+    /// One Home keeps one mutex key before and after its folder exists: the
+    /// key resolves through the deepest existing ancestor, so creating the
+    /// folder does not move the key, and a symlinked parent resolves to the
+    /// same key as the real one. Without the stable key, the writer below
+    /// runs while the lock is still held.
+    #[test]
+    fn home_mutex_keeps_one_key_before_and_after_folder_creation() {
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+        let real_parent = tempfile::tempdir().unwrap();
+        let alias_parent = real_parent.path().join("alias-parent");
+        std::os::unix::fs::symlink(real_parent.path(), &alias_parent).unwrap();
+        let home_alias = alias_parent.join("new-home");
+        let held = super::auth_state_mutation_lock(&home_alias).lock().unwrap();
+        fs::create_dir(&home_alias).unwrap();
+        assert!(
+            super::auth_state_mutation_lock(&home_alias)
+                .try_lock()
+                .is_err(),
+            "the created folder resolves to the held key"
+        );
+        assert!(
+            super::auth_state_mutation_lock(&real_parent.path().join("new-home"))
+                .try_lock()
+                .is_err(),
+            "the real folder resolves to the held key"
+        );
+        let (sent, answer) = channel();
+        let writer = std::thread::spawn(move || {
+            let done = crate::auth::set_guest_registration_enabled(&home_alias, true, 20);
+            let _ = sent.send(done.map(drop).map_err(|err| err.to_string()));
+        });
+        assert_eq!(
+            answer.recv_timeout(std::time::Duration::from_millis(200)),
+            Err(RecvTimeoutError::Timeout),
+            "the writer waits while the lock is held"
+        );
+        drop(held);
+        writer.join().unwrap();
+        assert_eq!(
+            answer.recv_timeout(std::time::Duration::from_secs(60)),
+            Ok(Ok(()))
+        );
+
+        // A deeper uncreated suffix keeps its key across its creation too.
+        let deep = alias_parent.join("a/b/home");
+        let held_deep = super::auth_state_mutation_lock(&deep).lock().unwrap();
+        fs::create_dir_all(&deep).unwrap();
+        assert!(
+            super::auth_state_mutation_lock(&deep).try_lock().is_err(),
+            "the deep folder resolves to its pre-creation key"
+        );
+        drop(held_deep);
+    }
+
+    /// Every spelling of one Home's folder shares one mutex: a writer holding
+    /// the lock through a symlink keeps another writer out through the real
+    /// folder, and `dir/.` is the same folder. Comparing paths as written
+    /// would call these different keys; the canonical key does not.
+    #[test]
+    fn symlink_and_dot_spellings_share_one_auth_mutation_mutex() {
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+        let real_home = tempfile::tempdir().unwrap();
+        let alias_home = real_home.path().join("alias-home");
+        std::os::unix::fs::symlink(real_home.path(), &alias_home).unwrap();
+        let held = super::auth_state_mutation_lock(&alias_home).lock().unwrap();
+        assert!(
+            super::auth_state_mutation_lock(real_home.path())
+                .try_lock()
+                .is_err(),
+            "the real folder resolves to the held key"
+        );
+        assert!(
+            super::auth_state_mutation_lock(&real_home.path().join("."))
+                .try_lock()
+                .is_err(),
+            "the dot spelling resolves to the held key"
+        );
+        let real_path = real_home.path().to_path_buf();
+        let (sent, answer) = channel();
+        let writer = std::thread::spawn(move || {
+            let done = crate::auth::set_guest_registration_enabled(&real_path, true, 20);
+            let _ = sent.send(done.map(drop).map_err(|err| err.to_string()));
+        });
+        assert_eq!(
+            answer.recv_timeout(std::time::Duration::from_millis(200)),
+            Err(RecvTimeoutError::Timeout),
+            "the writer waits while the lock is held"
+        );
+        drop(held);
+        writer.join().unwrap();
+        assert_eq!(
+            answer.recv_timeout(std::time::Duration::from_secs(60)),
+            Ok(Ok(()))
+        );
     }
 }

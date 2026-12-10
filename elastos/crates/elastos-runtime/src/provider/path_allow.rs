@@ -74,8 +74,13 @@ fn root_specs(provider: RuntimeProviderId) -> Vec<(&'static str, &'static str)> 
             .collect(),
         RuntimeProviderId::Object => OBJECT_ROOTS.to_vec(),
         RuntimeProviderId::Chain => CHAIN_ROOTS.iter().map(|name| (*name, *name)).collect(),
-        RuntimeProviderId::Custody => vec![("Custody", super::CUSTODY_STATE_ROOT_RELATIVE)],
-        RuntimeProviderId::Did | RuntimeProviderId::Wallet | RuntimeProviderId::Model => Vec::new(),
+        RuntimeProviderId::Custody => {
+            vec![("Custody", super::CUSTODY_FENCE_ROOT_RELATIVE)]
+        }
+        RuntimeProviderId::Did
+        | RuntimeProviderId::BundleProvider
+        | RuntimeProviderId::Wallet
+        | RuntimeProviderId::Model => Vec::new(),
     }
 }
 
@@ -303,9 +308,11 @@ pub(super) fn render_with_plan(
     } else {
         metadata_literals(data_dir)?
     };
-    // Custody lstats `protected-content` and `custody-provider` on the way to
-    // its state root. Those directories are not the root. A metadata literal
-    // lets that walk see them. It does not grant their other children.
+    // Custody lstats `protected-content` on the way to its fence root.
+    // That directory is not the root. A metadata literal lets the walk see
+    // it and does not grant its other children. The fence root is
+    // `custody-provider`, so inactive state and pool roots under it are
+    // inside the one grant. `identity/device.key` stays outside.
     if storage && matches!(provider, RuntimeProviderId::Custody) {
         let mut relative = super::CUSTODY_STATE_ROOT_RELATIVE;
         while let Some((parent, _)) = relative.rsplit_once('/') {

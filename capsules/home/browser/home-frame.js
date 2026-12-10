@@ -1,0 +1,201 @@
+// The owner's Home paints one stored document. Each block is an element.
+// Text is textContent. An image is its name, unless the caller supplies a
+// read of a grant the presenting app holds, and that read is a blob: URL.
+// Nothing here builds a script, a link, or a byte URL.
+
+// What each panel last painted, and the picture URLs that paint showed.
+const painted = new WeakMap();
+
+export function paintFrame(root, frame, readImage) {
+  const doc = root.ownerDocument;
+  const app = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
+  const nodes = frame && Array.isArray(frame.nodes) ? frame.nodes : [];
+  // The same document from the same app is not painted again, so focus and
+  // a screen reader's place stay where they were.
+  const seen = app + "\n" + JSON.stringify(nodes);
+  const last = painted.get(root);
+  if (last && last.seen === seen) return;
+  if (last) for (const url of last.urls) forgetUrl(url);
+  const urls = [];
+  painted.set(root, { seen, urls });
+  if (app === "") root.removeAttribute("aria-labelledby");
+  const target = app === "" ? root : openRegion(root, doc, app);
+  target.replaceChildren();
+  box(target);
+  if (target !== root) box(root);
+  // Inside a named region the app's headings start below Home's own h2.
+  const read = { readImage, app, urls, shift: app === "" ? 0 : 2 };
+  for (const block of nodes) {
+    target.appendChild(paintBlock(doc, block, read));
+  }
+  if (nodes.length === 0) root.setAttribute("hidden", "");
+  else root.removeAttribute("hidden");
+}
+
+function forgetUrl(url) {
+  if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+    URL.revokeObjectURL(url);
+  }
+}
+
+// The region stays. A poll replaces the document, not the heading, and
+// aria-live stays off so the panel is not read again every tick.
+function openRegion(root, doc, app) {
+  root.setAttribute("role", "region");
+  root.setAttribute("aria-live", "off");
+  let heading = null;
+  let body = null;
+  for (const child of root.children) {
+    if (child.dataset && child.dataset.framePart === "heading") heading = child;
+    if (child.dataset && child.dataset.framePart === "body") body = child;
+  }
+  if (!heading || !body) {
+    root.replaceChildren();
+    heading = box(doc.createElement("h2"));
+    heading.dataset.framePart = "heading";
+    body = box(doc.createElement("div"));
+    body.dataset.framePart = "body";
+    root.appendChild(heading);
+    root.appendChild(body);
+  }
+  if (heading.textContent !== app) heading.textContent = app;
+  if (!heading.id) heading.id = (root.id || "home-v2-frame") + "-name";
+  root.setAttribute("aria-labelledby", heading.id);
+  return body;
+}
+
+function paintBlock(doc, block, read) {
+  const kind = block && typeof block.kind === "string" ? block.kind : "";
+  if (kind === "heading") {
+    const level = Number(block.level);
+    const tag = level >= 1 && level <= 6 ? "h" + Math.min(6, level + read.shift) : "p";
+    return spans(doc.createElement(tag), block.spans, doc);
+  }
+  if (kind === "paragraph") return spans(doc.createElement("p"), block.spans, doc);
+  if (kind === "code") {
+    const pre = box(doc.createElement("pre"));
+    const code = box(doc.createElement("code"));
+    code.textContent = String(block.text == null ? "" : block.text);
+    pre.appendChild(code);
+    return pre;
+  }
+  if (kind === "quote") {
+    const quote = box(doc.createElement("blockquote"));
+    const paragraphs = Array.isArray(block.paragraphs) ? block.paragraphs : [];
+    for (const paragraph of paragraphs) {
+      quote.appendChild(spans(doc.createElement("p"), paragraph, doc));
+    }
+    return quote;
+  }
+  if (kind === "list") {
+    const list = box(doc.createElement(block.ordered === true ? "ol" : "ul"));
+    const items = Array.isArray(block.items) ? block.items : [];
+    for (const item of items) {
+      const line = box(doc.createElement("li"));
+      if (item && Array.isArray(item.blocks)) {
+        for (const nested of item.blocks) line.appendChild(paintBlock(doc, nested, read));
+      } else {
+        spans(line, item && item.spans, doc);
+      }
+      list.appendChild(line);
+    }
+    return list;
+  }
+  if (kind === "rule") return box(doc.createElement("hr"));
+  if (kind === "image") return paintImage(doc, block, read);
+  return spans(doc.createElement("p"), [], doc);
+}
+
+function paintImage(doc, block, read) {
+  const resource = String(block.resource == null ? "" : block.resource);
+  const alt = String(block.alt == null ? "" : block.alt).trim();
+  const name = alt !== "" ? alt : resource;
+  // No app means the read cannot be bound to that app's grant book.
+  const shown =
+    block.empty === true || read.app === "" || typeof read.readImage !== "function"
+      ? null
+      : read.readImage(read.app, resource);
+  // Only a blob: URL the reader made is a picture. Anything else is the name.
+  if (typeof shown !== "string" || !shown.startsWith("blob:")) {
+    const place = box(doc.createElement("p"));
+    place.textContent = name;
+    return place;
+  }
+  read.urls.push(shown);
+  const image = box(doc.createElement("img"));
+  image.alt = name;
+  image.src = shown;
+  return image;
+}
+
+function spans(el, list, doc) {
+  box(el);
+  const spans = Array.isArray(list) ? list : [];
+  for (const span of spans) {
+    const style = span && span.style;
+    const tag = style === "strong" ? "strong" : style === "emphasis" ? "em" : style === "code" ? "code" : "span";
+    const node = box(doc.createElement(tag));
+    node.textContent = String(span && span.text != null ? span.text : "");
+    el.appendChild(node);
+  }
+  return el;
+}
+
+function box(el) {
+  el.dir = "auto";
+  el.style.maxWidth = "100%";
+  el.style.overflowWrap = "anywhere";
+  return el;
+}
+
+export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {}) {
+  const schedulePoll = options.setInterval || setInterval;
+  const scheduleDeadline = options.setTimeout || setTimeout;
+  const clearDeadline = options.clearTimeout || clearTimeout;
+  const deadlineMs = options.deadlineMs == null ? 1500 : options.deadlineMs;
+  let failures = 0;
+  let busy = false;
+  const hidden = () => {
+    if (typeof options.hidden === "function") return options.hidden();
+    return typeof document !== "undefined" && document.hidden;
+  };
+  const tick = async () => {
+    if (hidden() || busy) return;
+    busy = true;
+    const controller = typeof AbortController === "undefined" ? null : new AbortController();
+    let timer = 0;
+    // The frame answers the app this tick asked about. A switch to another
+    // app while the read is in flight drops the late answer, so its blocks
+    // and its picture reads stay under the app that started them.
+    const app = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
+    try {
+      const frame = await Promise.race([
+        Promise.resolve(readFrame(controller ? controller.signal : undefined)),
+        new Promise((_, reject) => {
+          timer = scheduleDeadline(() => {
+            if (controller) controller.abort();
+            reject(new Error("deadline"));
+          }, deadlineMs);
+        }),
+      ]);
+      failures = 0;
+      const current = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
+      if (current !== app) return;
+      paintFrame(root, frame, options.readImage);
+    } catch {
+      failures += 1;
+      if (failures >= 2) paintFrame(root, { nodes: [] }, options.readImage);
+    } finally {
+      clearDeadline(timer);
+      busy = false;
+    }
+  };
+  tick();
+  const poll = schedulePoll(tick, intervalMs);
+  if (typeof document !== "undefined" && typeof options.hidden !== "function") {
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) tick();
+    });
+  }
+  return poll;
+}

@@ -2,23 +2,22 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use tokio::sync::RwLock;
 
 use crate::bundle_admission::{self, AcceptedSignature, BundleKind, BundleRefusal};
 use crate::model_budget::{AgentKey, ModelBudget};
 use crate::resource_bridge::{BridgePrincipal, LaunchContent};
-use elastos_bundle_identity::{
-    checked_bundle_within, checked_bundle_within_reported, Budget, CheckedBundle, LabCid,
-    WalkReport,
-};
+use elastos_bundle_identity::{checked_bundle_within, Budget, CheckedBundle, LabCid};
 use elastos_common::{AuthorityBound, CapsuleManifest, CapsuleType, ElastosError, Result};
 use elastos_compute::providers::{
     component_bridge_leg, BridgeHostcall, BridgeHostcallAsync, ComponentBridgeLeg,
     ComponentProvider, STOPPED_BEFORE_RUN, STOPPED_DURING_START,
 };
-use elastos_compute::{CapsuleHandle, ComputeProvider};
+use elastos_compute::{CapsuleHandle, ComputeProvider, ResidentLifecycle};
 use elastos_storage::StorageProvider;
 
 use elastos_runtime::capsule::check_entrypoint_file;
@@ -26,6 +25,49 @@ use elastos_runtime::primitives::audit::AuditEvent;
 use elastos_runtime::primitives::SecureTimestamp;
 use elastos_runtime::provider::ProviderRegistry;
 use elastos_runtime::signature::{hash_content, SignatureVerifier};
+
+/// Test only: the next component host call panics inside the guest's call.
+#[cfg(test)]
+static PLANT_HOST_PANIC: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static HOST_PANIC_HOLD: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static HOST_PANIC_RELEASE: AtomicBool = AtomicBool::new(false);
+
+/// Plant one panic in the next host call a guest makes. The flag is consumed
+/// by that call. Release builds do not carry this.
+#[cfg(test)]
+pub(crate) fn plant_host_panic() {
+    PLANT_HOST_PANIC.store(true, Ordering::Release);
+}
+
+/// Keep that panic inside the host call until [`release_planted_host_panic`].
+/// The wait is the host thread, at most 20 seconds, and it is not guest fuel.
+#[cfg(test)]
+pub(crate) fn hold_planted_host_panic() {
+    HOST_PANIC_RELEASE.store(false, Ordering::Release);
+    HOST_PANIC_HOLD.store(true, Ordering::Release);
+}
+
+#[cfg(test)]
+pub(crate) fn release_planted_host_panic() {
+    HOST_PANIC_RELEASE.store(true, Ordering::Release);
+}
+
+#[cfg(test)]
+fn take_planted_host_panic() -> bool {
+    let planted = PLANT_HOST_PANIC.swap(false, Ordering::AcqRel);
+    if planted && HOST_PANIC_HOLD.load(Ordering::Acquire) {
+        let started = std::time::Instant::now();
+        while !HOST_PANIC_RELEASE.load(Ordering::Acquire)
+            && started.elapsed() < std::time::Duration::from_secs(20)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        HOST_PANIC_HOLD.store(false, Ordering::Release);
+    }
+    planted
+}
 
 /// The status of an activation that answered `starting` and whose worker has
 /// not yet reported that the guest entered `run`.
@@ -40,6 +82,12 @@ pub const CAPSULE_FAILED: &str = "failed";
 pub const CAUSE_COMPLETED: &str = "completed";
 pub const BOUNDED_V2_REFUSAL: &str =
     "elastos:bus@2.0.0 is a Home resident: start it with POST /api/capsules";
+/// A capsule whose signed manifest names a paid item (`access`) does not
+/// start: nothing yet checks that the holder owns the item before the
+/// entrypoint compiles (P2-8 slice P8-c). Until that check exists the start
+/// fails closed.
+pub(crate) const ACCESS_NOT_ENFORCED: &str =
+    "access_policy_not_enforced: this Runtime does not yet check that the holder owns the paid item, so a capsule that declares `access` does not start";
 
 /// How long an ended activation stays listed, so its session, status and cause
 /// can still be read after the response that started it has long gone. The end
@@ -209,6 +257,23 @@ enum UnsignedCapsules {
     Refused(Option<PathBuf>),
 }
 
+/// A folder start of a component refuses a requirement: that closure is the
+/// by-CID start's and the install's. An admitted launch already walked its
+/// closure, so the loader does not refuse the requirement again.
+pub(crate) fn component_folder_requires_refusal(
+    admitted_launch: bool,
+    manifest: &CapsuleManifest,
+) -> Option<String> {
+    if admitted_launch {
+        return None;
+    }
+    manifest
+        .requires
+        .first()
+        .filter(|_| manifest.is_component_capsule())
+        .map(|requirement| format!("bundle_requirement_unpinned: {}", requirement.name))
+}
+
 /// A component folder start outside dev mode, as the folder gate's one walk
 /// read it: the manifest that walk read from `capsule.json`, the CID that
 /// names the bytes, the entrypoint bytes from that same walk, and the data dir
@@ -216,9 +281,36 @@ enum UnsignedCapsules {
 /// with no configured Home store.
 struct FolderStart {
     manifest: CapsuleManifest,
-    cid: LabCid,
+    manifest_bytes: Vec<u8>,
+    #[cfg(unix)]
+    left: Budget,
+    cid: FolderIdentity,
     entrypoint: Vec<u8>,
     data_dir: Option<PathBuf>,
+}
+
+enum FolderIdentity {
+    Walk(LabCid),
+    #[cfg(unix)]
+    Archive(String),
+}
+
+impl FolderIdentity {
+    fn archive_verified(&self) -> bool {
+        match self {
+            Self::Walk(_) => false,
+            #[cfg(unix)]
+            Self::Archive(_) => true,
+        }
+    }
+
+    fn cid_text(&self) -> String {
+        match self {
+            Self::Walk(cid) => cid.to_string(),
+            #[cfg(unix)]
+            Self::Archive(cid) => cid.clone(),
+        }
+    }
 }
 
 /// The signer that admitted a capsule: the trusted key that verified it, the
@@ -250,6 +342,109 @@ struct AgentModelCeiling {
     key: AgentKey,
 }
 
+struct AdmittedComponentStart {
+    manifest: CapsuleManifest,
+    entrypoint: Vec<u8>,
+    manifest_bytes: Vec<u8>,
+    model_admission: AgentModelCeiling,
+    live_run: Option<AgentLiveRun>,
+    cid: String,
+}
+
+/// The start/stop gate for one Runtime: the plane generation and one
+/// generation per agent. Off bumps a generation while it holds the mutex.
+///
+/// Lock order for starting and stopping agents. Every path takes these in
+/// this order, and none waits on an earlier one while it holds a later one:
+///
+/// 1. the gateway's Home locks: `confirm`, then `finish`, then the plane's
+///    `home_gate`;
+/// 2. one agent's launch turn (`launch_turns`);
+/// 3. this gate (`hold_off` takes every gate of one Home in address order);
+/// 4. `agent_launches`, then `stop_marks`, then `live_runs`; the registry;
+///    the agent file lock and the auth lock.
+///
+/// The launch turn comes before this gate because a Start holds its turn
+/// while it loads and takes the gate to register. So the gate is held only
+/// for short steps that wait on nothing above it: reading or raising a
+/// generation, the `refuse_start` read, and registration. Nothing keeps the
+/// gate across a Stop, a record write or a gateway lock. Off, Retire and a
+/// plane stop call `hold_off`, which raises the generation and marks this
+/// Home's Starts refused under the gate, then lets the gate go. The value it
+/// returns keeps new Starts refused until the off flag or the tombstone is
+/// written; it is not a lock, so a Stop under it can wait on a launch turn.
+#[derive(Default)]
+pub(crate) struct StartEpoch {
+    plane: u64,
+    agents: HashMap<String, u64>,
+}
+
+impl StartEpoch {
+    pub(crate) fn bump(&mut self, agent_id: Option<&str>) {
+        match agent_id {
+            Some(agent_id) => {
+                let generation = self.agents.entry(agent_id.to_string()).or_insert(0);
+                *generation = generation.saturating_add(1);
+            }
+            None => {
+                self.plane = self.plane.saturating_add(1);
+            }
+        }
+    }
+}
+
+/// The plane generation and one agent's generation, read under the start gate.
+#[derive(Clone, Copy)]
+struct StartStamp {
+    plane: u64,
+    agent: u64,
+}
+
+/// One admitted Start that has not registered its guest yet.
+struct AdmittedLoad {
+    plane: u64,
+    agent: u64,
+    token: u64,
+}
+
+/// Drops this Start's admitted-load note. A later Start for the same agent
+/// has its own token, so this drop leaves that note in place.
+struct AdmittedLoadGuard<'a> {
+    runtime: &'a Runtime,
+    agent_id: String,
+    token: u64,
+}
+
+impl Drop for AdmittedLoadGuard<'_> {
+    fn drop(&mut self) {
+        self.runtime
+            .finish_admitted_load(&self.agent_id, self.token);
+    }
+}
+
+impl<'a> AdmittedLoadGuard<'a> {
+    fn begin(runtime: &'a Runtime, agent_id: &str, stamp: StartStamp) -> Self {
+        static LOAD_TOKENS: AtomicU64 = AtomicU64::new(1);
+        let token = LOAD_TOKENS.fetch_add(1, Ordering::Relaxed);
+        runtime
+            .admitted_loads
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .entry(agent_id.to_string())
+            .or_default()
+            .push(AdmittedLoad {
+                plane: stamp.plane,
+                agent: stamp.agent,
+                token,
+            });
+        Self {
+            runtime,
+            agent_id: agent_id.to_string(),
+            token,
+        }
+    }
+}
+
 /// The main ElastOS runtime
 pub struct Runtime {
     // Keep the storage provider alive for runtime/lifecycle ownership even
@@ -259,6 +454,7 @@ pub struct Runtime {
     compute_providers: Vec<Arc<dyn ComputeProvider>>,
     /// Signature verifier for capsule integrity
     signature_verifier: RwLock<SignatureVerifier>,
+    pub(crate) running_bundle_providers: crate::provider_install::RunningBundleProviders,
     /// Unsigned capsule admission; signed capsules always use the verifier.
     unsigned_capsules: RwLock<UnsignedCapsules>,
     /// Provider registry (optional, set when server mode is active)
@@ -293,6 +489,15 @@ pub struct Runtime {
     /// a turn.
     live_runs: Arc<StdMutex<AgentLiveRuns>>,
     launch_turns: Arc<StdMutex<HashMap<String, LaunchTurn>>>,
+    /// Off takes this gate, raises the plane or one agent's generation and
+    /// marks new Starts refused, then lets the gate go before it stops. A
+    /// Start reads the generation under the gate, loads outside it, and
+    /// registers under the gate only when that generation and the on flag
+    /// are unchanged. The lock order is at [`StartEpoch`].
+    /// Every in-flight Start for one id keeps its own note. Dropping one
+    /// does not erase the others.
+    start_epoch: Arc<tokio::sync::Mutex<StartEpoch>>,
+    admitted_loads: StdMutex<HashMap<String, Vec<AdmittedLoad>>>,
     /// Reference to the component provider for ABI-specific launch.
     component_provider: Option<Arc<ComponentProvider>>,
     /// Per-launch manifest capability ceilings for capsule bridge requests.
@@ -459,19 +664,35 @@ fn new_plan_book() -> Arc<StdMutex<PlanBook>> {
     }))
 }
 
+type PlanHomeSlot = std::sync::Weak<StdMutex<PlanBook>>;
+
+fn plan_homes() -> &'static StdMutex<HashMap<PathBuf, PlanHomeSlot>> {
+    static HOMES: std::sync::OnceLock<StdMutex<HashMap<PathBuf, PlanHomeSlot>>> =
+        std::sync::OnceLock::new();
+    HOMES.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn plan_home_key(home: &Path) -> PathBuf {
+    std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf())
+}
+
+/// The plan book already wired for this Home, when that book is still alive.
+/// The agent plane is the only caller, and that plane listens on Unix.
+#[cfg(unix)]
+pub(crate) fn wired_plan_book(home: &Path) -> Option<Arc<StdMutex<PlanBook>>> {
+    let homes = plan_homes().lock().unwrap_or_else(|err| err.into_inner());
+    homes
+        .get(&plan_home_key(home))
+        .and_then(PlanHomeSlot::upgrade)
+}
+
 /// Within one process, one Home has one plan book for dispatch and Stop.
 /// A second live book fails.
 /// The installed two-process path runs no agent today and its proof comes with the package.
 pub(crate) fn wire_home_runtime(home: &Path, book: &Arc<StdMutex<PlanBook>>) {
-    type Slot = std::sync::Weak<StdMutex<PlanBook>>;
-    static HOMES: std::sync::OnceLock<StdMutex<HashMap<PathBuf, Slot>>> =
-        std::sync::OnceLock::new();
-    let key = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
-    let mut homes = HOMES
-        .get_or_init(|| StdMutex::new(HashMap::new()))
-        .lock()
-        .unwrap_or_else(|err| err.into_inner());
-    let live = homes.get(&key).and_then(Slot::upgrade);
+    let key = plan_home_key(home);
+    let mut homes = plan_homes().lock().unwrap_or_else(|err| err.into_inner());
+    let live = homes.get(&key).and_then(PlanHomeSlot::upgrade);
     if let Some(found) = live.as_ref() {
         if !Arc::ptr_eq(found, book) {
             panic!("one Home runs plan dispatch and Stop on two Runtimes within one process");
@@ -779,6 +1000,8 @@ pub(crate) struct AgentStartFacts<'a> {
     pub(crate) host_cid: &'a str,
     pub(crate) launch_id: &'a str,
     pub(crate) expires_at: u64,
+    /// The Home whose plan waits this Start counts against.
+    pub(crate) data_dir: &'a std::path::Path,
 }
 
 /// One agent session's audit tuple, stored at Start and taken at Stop.
@@ -838,6 +1061,52 @@ struct InstanceAuthority {
     pending_store: Arc<elastos_runtime::capability::pending::PendingRequestStore>,
     capability_manager: Arc<elastos_runtime::capability::CapabilityManager>,
     data_dir: std::path::PathBuf,
+    /// Home writes `capability_store/pending_revocations`. The plane does not.
+    persist_revocations: bool,
+}
+
+impl InstanceAuthority {
+    /// `Some` for Home's runtime. `None` for the agent plane, whose
+    /// revocations stay in the memory store this authority already holds.
+    fn revocation_dir(&self) -> Option<&std::path::Path> {
+        self.persist_revocations.then_some(self.data_dir.as_path())
+    }
+}
+
+/// Settle one instance. `None` revokes nothing and reports success. `Some`
+/// closes that instance's pending plans, revokes its one-use plan token, and
+/// revokes the grants in its store. `guests` hears each revoked grant.
+async fn settle_instance_authority(
+    authority: Option<&InstanceAuthority>,
+    capsule_id: &str,
+    cause: &str,
+    guests: Option<&elastos_compute::providers::ComponentProvider>,
+) -> std::result::Result<(), String> {
+    match authority {
+        Some(authority) => {
+            let _ = crate::api::gateway::close_instance_plans(
+                &authority.data_dir,
+                capsule_id,
+                "instance ended",
+            );
+            crate::resource_bridge::revoke_plan_one_use_tokens(
+                &authority.capability_manager,
+                &authority.data_dir,
+                capsule_id,
+            )
+            .await;
+            crate::api::handlers::settle::settle_and_revoke_guests(
+                &authority.pending_store,
+                &authority.capability_manager,
+                authority.revocation_dir(),
+                capsule_id,
+                cause,
+                guests,
+            )
+            .await
+        }
+        None => Ok(()),
+    }
 }
 
 /// The cause an activation records when the task watching it went away before
@@ -849,7 +1118,6 @@ struct StopCalls {
     cause: Option<String>,
     open: HashSet<u64>,
     committed: u64,
-    next: u64,
 }
 
 /// One activation's stop. The cause and the flag are written on commit.
@@ -857,43 +1125,58 @@ struct StopCalls {
 struct ActivationStop {
     flag: Arc<crate::resource_bridge::ActivationStopFlag>,
     calls: StdMutex<StopCalls>,
+    order: Arc<elastos_compute::providers::ActivationOrder>,
     settled: tokio::sync::Notify,
+    /// The Home this activation ran on, so its stop wakes only that Home's
+    /// parked plan waits. `None` for a stop that cannot name its Home.
+    data_dir: Option<PathBuf>,
 }
 
 impl ActivationStop {
-    fn new() -> Self {
+    fn new(data_dir: Option<PathBuf>) -> Self {
         Self {
             flag: Arc::new(crate::resource_bridge::ActivationStopFlag::default()),
             calls: StdMutex::new(StopCalls {
                 cause: None,
                 open: HashSet::new(),
                 committed: 0,
-                next: 0,
             }),
+            order: Arc::default(),
             settled: tokio::sync::Notify::new(),
+            data_dir,
         }
     }
 
     fn open_id(&self) -> u64 {
         let mut calls = self.calls.lock().unwrap_or_else(|err| err.into_inner());
-        let id = fresh_id(calls.next, |id| calls.open.contains(&id));
-        calls.next = id.wrapping_add(1);
+        let id = loop {
+            let candidate = self.order.stop_intent();
+            if !calls.open.contains(&candidate) {
+                break candidate;
+            }
+        };
         calls.open.insert(id);
         id
     }
 
     /// The first commit writes the cause. A later commit keeps that cause.
     fn finish(&self, id: u64, reason: &str) {
-        let mut calls = self.calls.lock().unwrap_or_else(|err| err.into_inner());
-        if !calls.open.remove(&id) {
-            return;
-        }
-        calls
-            .cause
-            .get_or_insert_with(|| format!("{CAPSULE_STOPPED}: {reason}"));
-        calls.committed = calls.committed.saturating_add(1);
-        self.flag.requested.store(true, Ordering::Release);
-        if calls.open.is_empty() {
+        let quiet = {
+            let mut calls = self.calls.lock().unwrap_or_else(|err| err.into_inner());
+            if !calls.open.remove(&id) {
+                return;
+            }
+            if self.order.precedes_exit(id) {
+                calls
+                    .cause
+                    .get_or_insert_with(|| format!("{CAPSULE_STOPPED}: {reason}"));
+            }
+            calls.committed = calls.committed.saturating_add(1);
+            self.flag.requested.store(true, Ordering::Release);
+            calls.open.is_empty()
+        };
+        crate::resource_bridge::notify_plan_waiters(self.data_dir.as_deref());
+        if quiet || self.cause().is_some() {
             self.settled.notify_one();
         }
     }
@@ -1453,6 +1736,9 @@ struct AgentLiveRun {
     runs: Arc<StdMutex<AgentLiveRuns>>,
     agent_id: String,
     token: u64,
+    plane: u64,
+    agent_epoch: u64,
+    data_dir: PathBuf,
 }
 
 impl Drop for AgentLiveRun {
@@ -1536,7 +1822,11 @@ impl ActivationContextHeld {
             .clone();
         // The stop request lives as long as the activation: the bridge looks
         // it up by capsule id on every call, and the stop route by instance id.
-        let stop = Arc::new(ActivationStop::new());
+        let stop = Arc::new(ActivationStop::new(
+            authority
+                .as_ref()
+                .map(|authority| authority.data_dir.clone()),
+        ));
         runtime
             .activation_stops
             .write()
@@ -1572,8 +1862,11 @@ impl ActivationContextHeld {
         self.stop.cause()
     }
 
-    async fn wait_for_open_stops(&self) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    // Join an open stop until its first cause commits, all tickets withdraw,
+    // or the bounded cleanup window expires.
+    async fn wait_for_open_stops(&self, stop_related: bool) {
+        let bound = std::time::Duration::from_secs(if stop_related { 40 } else { 2 });
+        let deadline = tokio::time::Instant::now() + bound;
         #[cfg(test)]
         let started = std::time::Instant::now();
         #[cfg(test)]
@@ -1581,14 +1874,14 @@ impl ActivationContextHeld {
         loop {
             let notified = self.stop.settled.notified();
             let open = self.stop.any_open();
-            if !open {
+            if !open || self.stop.cause().is_some() {
                 #[cfg(test)]
                 if parked {
                     note_stop_ticket_wait_done(&self.id.0, started.elapsed());
                 }
                 return;
             }
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             if left.is_zero() {
                 #[cfg(test)]
                 note_stop_ticket_wait_done(&self.id.0, started.elapsed());
@@ -1634,7 +1927,12 @@ impl ActivationContextHeld {
     /// The stop request is not this method's: the entry's end takes it away
     /// after the write, so a racing stop still finds it.
     async fn release(&mut self) {
-        crate::resource_bridge::forget_agent_plan_dispatch_authority(&self.id.0);
+        crate::resource_bridge::forget_agent_plan_dispatch_authority(
+            self.authority
+                .as_ref()
+                .map(|authority| authority.data_dir.as_path()),
+            &self.id.0,
+        );
         self.component.forget_instance(&self.id).await;
         if let Ok(mut bounds) = self.manifest_capabilities.write() {
             bounds.remove(&self.id.0);
@@ -1693,23 +1991,21 @@ impl ActivationContextHeld {
         let (status, cause) = match self.settled.clone() {
             Some(settled) => settled,
             None => {
+                // The instance has ended. Raise the stop flag before any
+                // revoke, so a dispatch that has not minted its one-use token
+                // sees this end and does not mint. The recorded cause stays
+                // the one this end was given: the flag is not that cause.
+                self.stop.flag.requested.store(true, Ordering::Release);
                 // An activation that already ended has no entry to stop; an
                 // ending one keeps it until its worker sees the stop flag.
                 let _ = self.component.stop(&self.handle).await;
-                let settled = match &self.authority {
-                    Some(authority) => {
-                        crate::api::handlers::settle::settle_and_revoke_guests(
-                            &authority.pending_store,
-                            &authority.capability_manager,
-                            &authority.data_dir,
-                            &self.id.0,
-                            cause,
-                            Some(self.component.as_ref()),
-                        )
-                        .await
-                    }
-                    None => Ok(()),
-                };
+                let settled = settle_instance_authority(
+                    self.authority.as_ref(),
+                    &self.id.0,
+                    cause,
+                    Some(self.component.as_ref()),
+                )
+                .await;
                 let ended = match settled {
                     Ok(()) => (status.to_string(), cause.to_string()),
                     Err(error) => (
@@ -2042,6 +2338,7 @@ impl Runtime {
             _storage: storage,
             compute_providers: vec![compute],
             signature_verifier: RwLock::new(SignatureVerifier::new()),
+            running_bundle_providers: Default::default(),
             unsigned_capsules: RwLock::new(UnsignedCapsules::Refused(None)),
             provider_registry: RwLock::new(None),
             running_capsules: Arc::new(RwLock::new(HashMap::new())),
@@ -2050,6 +2347,8 @@ impl Runtime {
             plan_book: new_plan_book(),
             live_runs: Arc::new(StdMutex::new(AgentLiveRuns::default())),
             launch_turns: Arc::new(StdMutex::new(HashMap::new())),
+            start_epoch: Arc::new(tokio::sync::Mutex::new(StartEpoch::default())),
+            admitted_loads: StdMutex::new(HashMap::new()),
             component_provider: None,
             bridge_manifest_capabilities: Arc::new(StdRwLock::new(HashMap::new())),
             bridge_model_token_ceilings: Arc::new(StdRwLock::new(HashMap::new())),
@@ -2075,6 +2374,7 @@ impl Runtime {
             _storage: storage,
             compute_providers,
             signature_verifier: RwLock::new(SignatureVerifier::new()),
+            running_bundle_providers: Default::default(),
             unsigned_capsules: RwLock::new(UnsignedCapsules::Refused(None)),
             provider_registry: RwLock::new(None),
             running_capsules: Arc::new(RwLock::new(HashMap::new())),
@@ -2083,6 +2383,8 @@ impl Runtime {
             plan_book: new_plan_book(),
             live_runs: Arc::new(StdMutex::new(AgentLiveRuns::default())),
             launch_turns: Arc::new(StdMutex::new(HashMap::new())),
+            start_epoch: Arc::new(tokio::sync::Mutex::new(StartEpoch::default())),
+            admitted_loads: StdMutex::new(HashMap::new()),
             component_provider,
             bridge_manifest_capabilities: Arc::new(StdRwLock::new(HashMap::new())),
             bridge_model_token_ceilings: Arc::new(StdRwLock::new(HashMap::new())),
@@ -2210,6 +2512,32 @@ impl Runtime {
     ///
     /// Also configures the component hostcall so component capsules can
     /// communicate with providers through Runtime-controlled authority.
+    /// The plane's grants live in its memory store. An end does not write
+    /// Home's pending revocation list. The plane's listener is Unix-only, so
+    /// this setter is too.
+    #[cfg(unix)]
+    pub(crate) fn keep_revocations_in_memory(&self) {
+        if let Some(authority) = self
+            .instance_authority
+            .write()
+            .unwrap_or_else(|err| err.into_inner())
+            .as_mut()
+        {
+            authority.persist_revocations = false;
+        }
+    }
+
+    /// The model answer from the registry this Runtime stored. `None` when
+    /// this Runtime has no registry.
+    #[cfg(all(test, unix))]
+    pub(crate) async fn served_model_answer(
+        &self,
+        body: &serde_json::Value,
+    ) -> Option<serde_json::Value> {
+        let registry = self.provider_registry.read().await.clone()?;
+        registry.send_raw("model", body).await.ok()
+    }
+
     pub async fn set_provider_registry(
         &self,
         registry: Arc<ProviderRegistry>,
@@ -2220,7 +2548,12 @@ impl Runtime {
         wire_home_runtime(&data_dir, &self.plan_book);
         #[cfg(test)]
         self.set_plant_dir_for_test(&data_dir);
-        self.model_budget.bind_home(data_dir.clone());
+        let budget = self.model_budget.clone();
+        let budget_home = data_dir.clone();
+        if let Err(err) = tokio::task::spawn_blocking(move || budget.bind_home(budget_home)).await {
+            tracing::error!(%err, "model budget Home binding worker failed");
+            self.model_budget.mark_bind_failed();
+        }
         // A detached activation's end settles through this pair, so it is held
         // from here rather than read again at the end.
         *self
@@ -2230,6 +2563,7 @@ impl Runtime {
             pending_store: pending_store.clone(),
             capability_manager: capability_manager.clone(),
             data_dir: data_dir.clone(),
+            persist_revocations: true,
         });
         if let Some(ref component) = self.component_provider {
             let tables = ComponentBridgeTables {
@@ -2271,6 +2605,10 @@ impl Runtime {
             // v1 stays on the caller thread. The leg is Caller, so this does
             // not start a thread. v2 awaits `bridge_call` and never comes here.
             component.set_bus_hostcall(Arc::new(move |line, capsule_id, principal_id| {
+                #[cfg(test)]
+                if take_planted_host_panic() {
+                    panic!("planted host panic");
+                }
                 Self::block_on_component_bridge(
                     &host_handle,
                     component_bridge_leg(),
@@ -2336,10 +2674,13 @@ impl Runtime {
     /// Configure capsule admission for the Home at `data_dir`.
     ///
     /// An installed signed release always enforces signatures: its publisher
-    /// keys and `trusted_keys` verify signed capsules, and an unsigned capsule
+    /// DID and `trusted_keys` verify signed capsules, and an unsigned capsule
     /// is admitted only when setup installed it from that release by CID. Other
     /// Homes admit unsigned capsules only with `dev_mode = true`, which source
-    /// and CI Homes set explicitly.
+    /// and CI Homes set explicitly. `[[trusted_publishers]]` in that Home's
+    /// `config.toml` is the other trust input: a bundle whose signature
+    /// verifies under one of those fingerprints is accepted. Anything else
+    /// keeps today's refusal.
     pub async fn configure_capsule_admission(
         &self,
         data_dir: &Path,
@@ -2356,6 +2697,14 @@ impl Runtime {
             let key = crate::crypto::decode_did_key(did)
                 .map_err(|e| ElastosError::InvalidManifest(e.to_string()))?;
             verifier.add_trusted_key(key)?;
+        }
+        for publisher in
+            elastos_runtime::bootstrap::RuntimeConfig::read_trusted_publishers(data_dir)
+        {
+            verifier.add_approved_publisher(publisher);
+        }
+        if !verifier.approved_publishers().is_empty() {
+            tracing::info!("{}", crate::bundle_admission::TRUST_INPUT_LINE);
         }
         let trusted_key_count = verifier.trusted_key_count();
         let unsigned = match (installed, dev_mode) {
@@ -2458,7 +2807,7 @@ impl Runtime {
         self.run_signer(
             path,
             args,
-            (principal_id, None),
+            (principal_id, None, None),
             None,
             LaunchMode::Bounded,
             (|_| {}, |_| {}),
@@ -2482,7 +2831,7 @@ impl Runtime {
         self.run_signer(
             path,
             args,
-            (None, None),
+            (None, None, None),
             None,
             LaunchMode::Bounded,
             (before_folder_walk, after_folder_walk),
@@ -2500,11 +2849,12 @@ impl Runtime {
         args: Vec<String>,
         principal_id: Option<crate::resource_bridge::BridgePrincipal>,
         grant_name: Option<&str>,
+        document_uri: Option<String>,
     ) -> Result<(CapsuleHandle, Signer)> {
         self.run_signer(
             path,
             args,
-            (principal_id, grant_name),
+            (principal_id, grant_name, document_uri),
             None,
             LaunchMode::Detached,
             (|_| {}, |_| {}),
@@ -2520,7 +2870,7 @@ impl Runtime {
     /// beside [`Self::start_local_admitted`] because it is the call the launch
     /// route's F-sync falsifier restores, and the agent rows that assert a
     /// whole run use it.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(all(test, unix))]
     pub(crate) async fn run_local_admitted(
         &self,
         path: &Path,
@@ -2544,6 +2894,86 @@ impl Runtime {
             .await
     }
 
+    fn finish_admitted_load(&self, agent_id: &str, token: u64) {
+        let mut loads = self
+            .admitted_loads
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let Some(list) = loads.get_mut(agent_id) else {
+            return;
+        };
+        list.retain(|load| load.token != token);
+        if list.is_empty() {
+            loads.remove(agent_id);
+        }
+    }
+
+    pub(crate) fn admitted_load_in_flight(&self) -> bool {
+        self.admitted_loads
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .values()
+            .any(|list| !list.is_empty())
+    }
+
+    /// The plane binds the Home gate before this runtime accepts a Start.
+    #[cfg(unix)]
+    pub(crate) fn bind_home_epoch(&mut self, epoch: Arc<tokio::sync::Mutex<StartEpoch>>) {
+        self.start_epoch = epoch;
+    }
+
+    pub(crate) fn start_epoch_handle(&self) -> Arc<tokio::sync::Mutex<StartEpoch>> {
+        Arc::clone(&self.start_epoch)
+    }
+
+    async fn open_start(&self, agent_id: &str, data_dir: &Path) -> Result<StartStamp> {
+        let epoch = self.start_epoch.lock().await;
+        let stamp = StartStamp {
+            plane: epoch.plane,
+            agent: epoch.agents.get(agent_id).copied().unwrap_or(0),
+        };
+        if let Some(reason) = crate::agents::refuse_start(data_dir, agent_id) {
+            return Err(ElastosError::InvalidManifest(reason));
+        }
+        Ok(stamp)
+    }
+
+    fn admitted_stamp_held(&self, agent_id: &str, plane: u64, agent: u64) -> bool {
+        self.admitted_loads
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(agent_id)
+            .is_some_and(|list| {
+                list.iter()
+                    .any(|load| load.plane == plane && load.agent == agent)
+            })
+    }
+
+    async fn claim_agent_register(
+        &self,
+        run: &AgentLiveRun,
+        component: &ComponentProvider,
+        handle: &CapsuleHandle,
+    ) -> Result<tokio::sync::OwnedMutexGuard<StartEpoch>> {
+        let epoch = Arc::clone(&self.start_epoch).lock_owned().await;
+        let current = epoch.agents.get(&run.agent_id).copied().unwrap_or(0);
+        let same = epoch.plane == run.plane && current == run.agent_epoch;
+        let noted = self.admitted_stamp_held(&run.agent_id, run.plane, run.agent_epoch);
+        let off = crate::agents::refuse_start(&run.data_dir, &run.agent_id);
+        if same && noted && off.is_none() {
+            return Ok(epoch);
+        }
+        drop(epoch);
+        let _ = component.stop(handle).await;
+        let reason = off.unwrap_or_else(|| {
+            format!(
+                "agent '{}' cannot start after it was turned off",
+                run.agent_id
+            )
+        });
+        Err(ElastosError::InvalidManifest(reason))
+    }
+
     /// Consume the short grant once. One live run for this agent refuses
     /// another start. The run is admitted under `live_runs` before any await
     /// that follows, and that admission does not read the registry, so a
@@ -2556,6 +2986,17 @@ impl Runtime {
         admission: crate::agent_admission::AdmissionContext,
         facts: AgentStartFacts<'_>,
     ) -> Result<(CapsuleHandle, Signer)> {
+        if crate::resource_bridge::plan_waits_block_another_start(facts.data_dir) {
+            return Err(ElastosError::InvalidManifest(
+                crate::resource_bridge::PLAN_WAIT_FULL.into(),
+            ));
+        }
+        #[cfg(test)]
+        self.live_run_await("before-epoch").await;
+        let stamp = self.open_start(facts.agent_id, facts.data_dir).await?;
+        let _admitted = AdmittedLoadGuard::begin(self, facts.agent_id, stamp);
+        #[cfg(test)]
+        self.live_run_await("admitted").await;
         let capsules = &self.running_capsules;
         let turn = self.launch_turn(facts.agent_id);
         let _turn = turn.lock().await;
@@ -2595,7 +3036,7 @@ impl Runtime {
                     "agent launch grant was already used".into(),
                 ));
             }
-            let Some(live_run) = self.admit_live_run(facts.agent_id) else {
+            let Some(live_run) = self.admit_live_run(facts.agent_id, stamp, facts.data_dir) else {
                 return Err(ElastosError::InvalidManifest(
                     Self::AGENT_ALREADY_RUNNING.into(),
                 ));
@@ -2842,6 +3283,10 @@ impl Runtime {
             .any(|flight| flight.session_id == session_id)
     }
 
+    pub(crate) fn any_plan_effect_inflight(&self) -> bool {
+        !plan_book(&self.plan_book).inflight.is_empty()
+    }
+
     // A flight whose session has ended or is stopping. A live run's own
     // step is not this, so Start says already running. Routes, Start, and
     // the System list all ask this.
@@ -2907,7 +3352,12 @@ impl Runtime {
     }
 
     /// `Some` is this start's token. `None` means this agent already has one.
-    fn admit_live_run(&self, agent_id: &str) -> Option<AgentLiveRun> {
+    fn admit_live_run(
+        &self,
+        agent_id: &str,
+        stamp: StartStamp,
+        data_dir: &Path,
+    ) -> Option<AgentLiveRun> {
         let mut runs = self.live_runs.lock().unwrap_or_else(|err| err.into_inner());
         if runs.holds(agent_id) {
             return None;
@@ -2917,7 +3367,52 @@ impl Runtime {
             runs: Arc::clone(&self.live_runs),
             agent_id: agent_id.to_string(),
             token,
+            plane: stamp.plane,
+            agent_epoch: stamp.agent,
+            data_dir: data_dir.to_path_buf(),
         })
+    }
+
+    /// Revoke this agent's grants on this Runtime's own store. The guest is
+    /// still running after this returns; the caller that turns the agent off
+    /// stops it next. `None` authority revokes nothing.
+    pub(crate) async fn revoke_live_agent_grants(&self, agent_id: &str, cause: &str) {
+        let sessions: Vec<String> = {
+            let capsules = self.running_capsules.read().await;
+            capsules
+                .values()
+                .filter(|info| {
+                    info.ended_at.is_none() && info.principal.as_deref() == Some(agent_id)
+                })
+                .map(|info| info.id.clone())
+                .collect()
+        };
+        let authority = self
+            .instance_authority
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone();
+        let Some(authority) = authority else {
+            return;
+        };
+        let guests = self.component_guests();
+        for session in sessions {
+            let _ = crate::api::handlers::settle::settle_and_revoke_guests(
+                &authority.pending_store,
+                &authority.capability_manager,
+                authority.revocation_dir(),
+                &session,
+                cause,
+                guests.as_deref(),
+            )
+            .await;
+            crate::resource_bridge::revoke_plan_one_use_tokens(
+                &authority.capability_manager,
+                &authority.data_dir,
+                &session,
+            )
+            .await;
+        }
     }
 
     /// Live session ids whose principal is `agent_id`. The capsule name is
@@ -3064,11 +3559,7 @@ impl Runtime {
     }
 
     /// Test only: plant a start record the launch route did not write.
-    ///
-    /// The caller lives in the agents build's launch tests. This allow keeps
-    /// the helper when that build is off, where those tests are not compiled.
     #[cfg(test)]
-    #[allow(dead_code)]
     pub(crate) async fn insert_agent_session_for_test(&self, record: AgentSessionRecord) {
         let session_id = record.session_id.clone();
         self.agent_launches
@@ -3205,7 +3696,7 @@ impl Runtime {
         true
     }
 
-    /// The next stop of this session fails before the row ends.
+    /// The next provider stop of this session is reported as a failure.
     #[cfg(all(test, unix))]
     pub(crate) fn arm_failing_capsule_stop(&self, session_id: &str) {
         FAIL_CAPSULE_STOP
@@ -3235,6 +3726,28 @@ impl Runtime {
     #[cfg(all(test, unix))]
     pub(crate) fn arm_watch_pause_for_test(&self, point: &'static str) -> WatchHold {
         arm_watch_pause(&self.plant_key(), point)
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) async fn prepare_stop_target_for_test(&self, id: &str) {
+        assert!(
+            self.component_provider
+                .as_ref()
+                .unwrap()
+                .prepare_stop_target_for_test(&elastos_common::CapsuleId(id.into()), false)
+                .await
+        );
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) async fn wait_for_stop_ticket_for_test(&self, id: &str) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !stop_ticket_wait_noted(id) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("watcher joins the uncommitted stop ticket");
     }
 
     /// Pauses this session's provider stop after the reason is staged.
@@ -3446,6 +3959,18 @@ impl Runtime {
 
     #[cfg(test)]
     pub(crate) async fn plant_open_agent_stop_for_test(&self, agent_id: &str, session_id: &str) {
+        self.plant_open_agent_row_for_test(agent_id, session_id)
+            .await;
+        self.bind_plan_instance(session_id, agent_id);
+        self.note_planted_live_run(agent_id, session_id);
+    }
+
+    /// A resident row that does not hold this agent's live-run token. A Start
+    /// is still admitted. The settle-stop row uses this so the Start under
+    /// test can launch beside an earlier row and the stop names only the
+    /// session that Start made.
+    #[cfg(test)]
+    pub(crate) async fn plant_open_agent_row_for_test(&self, agent_id: &str, session_id: &str) {
         self.register_capsule(RunningCapsuleInfo {
             id: session_id.to_string(),
             name: "planted".to_string(),
@@ -3469,9 +3994,16 @@ impl Runtime {
         self.activation_stops
             .write()
             .unwrap_or_else(|err| err.into_inner())
-            .insert(session_id.to_string(), Arc::new(ActivationStop::new()));
-        self.bind_plan_instance(session_id, agent_id);
-        self.note_planted_live_run(agent_id, session_id);
+            .insert(
+                session_id.to_string(),
+                Arc::new(ActivationStop::new(
+                    self.instance_authority
+                        .read()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .as_ref()
+                        .map(|authority| authority.data_dir.clone()),
+                )),
+            );
     }
 
     /// The planted row and the live-run token are one fact. Ending the row
@@ -3554,20 +4086,33 @@ impl Runtime {
             key: AgentKey::from_admission(&admission),
         };
         if ceiling > 0 {
-            self.model_budget
-                .open(&model_admission.key, ceiling)
+            let budget = self.model_budget.clone();
+            let key = model_admission.key.clone();
+            tokio::task::spawn_blocking(move || budget.open(&key, ceiling))
+                .await
+                .map_err(|_| {
+                    ElastosError::InvalidManifest("model budget admission worker failed".into())
+                })?
                 .map_err(|refusal| {
                     ElastosError::InvalidManifest(format!(
                         "model budget admission refused: {refusal:?}"
                     ))
                 })?;
         }
-        let (manifest, entrypoint) = admission.into_parts();
+        let cid = admission.bundle_cid().to_string();
+        let (manifest, entrypoint, manifest_bytes) = admission.into_parts();
         self.run_signer(
             path,
             args,
-            (Some(actor), None),
-            Some((manifest, entrypoint, model_admission, live_run)),
+            (Some(actor), None, None),
+            Some(AdmittedComponentStart {
+                manifest,
+                entrypoint,
+                manifest_bytes,
+                model_admission,
+                live_run,
+                cid,
+            }),
             mode,
             (|_| {}, |_| {}),
         )
@@ -3582,20 +4127,15 @@ impl Runtime {
         &self,
         path: &Path,
         args: Vec<String>,
-        launch: (Option<BridgePrincipal>, Option<&str>),
-        admitted: Option<(
-            CapsuleManifest,
-            Vec<u8>,
-            AgentModelCeiling,
-            Option<AgentLiveRun>,
-        )>,
+        launch: (Option<BridgePrincipal>, Option<&str>, Option<String>),
+        admitted: Option<AdmittedComponentStart>,
         mode: LaunchMode,
         walk_hooks: (
             impl FnOnce(&Path) + Send,
             impl FnOnce(&CheckedBundle) + Send,
         ),
     ) -> Result<(CapsuleHandle, Signer)> {
-        let (principal_id, grant_name) = launch;
+        let (principal_id, grant_name, document_uri) = launch;
         let (before_folder_walk, after_folder_walk) = walk_hooks;
         let admitted_launch = admitted.is_some();
         if !admitted_launch {
@@ -3606,15 +4146,25 @@ impl Runtime {
             )
             .map_err(|err| ElastosError::InvalidManifest(err.to_string()))?;
         }
-        let (manifest, walked, admitted_model, live_run) = match admitted {
-            Some((manifest, entrypoint, model_admission, live_run)) => (
-                Some(manifest),
-                Some(entrypoint),
-                Some(model_admission),
-                live_run,
-            ),
-            None => (None, None, None, None),
-        };
+        let (manifest, walked, mut manifest_bytes, admitted_model, live_run, admitted_cid) =
+            match admitted {
+                Some(AdmittedComponentStart {
+                    manifest,
+                    entrypoint,
+                    manifest_bytes,
+                    model_admission,
+                    live_run,
+                    cid,
+                }) => (
+                    Some(manifest),
+                    Some(entrypoint),
+                    manifest_bytes,
+                    Some(model_admission),
+                    live_run,
+                    Some(cid),
+                ),
+                None => (None, None, Vec::new(), None, None, None),
+            };
         let mut manifest: CapsuleManifest = match manifest {
             Some(manifest) => {
                 manifest.validate().map_err(ElastosError::InvalidManifest)?;
@@ -3645,6 +4195,7 @@ impl Runtime {
                         ))
                     })?;
                 manifest.validate().map_err(ElastosError::InvalidManifest)?;
+                manifest_bytes = manifest_data;
                 manifest
             }
         };
@@ -3661,6 +4212,16 @@ impl Runtime {
         };
         if let Some(start) = &folder_start {
             manifest = start.manifest.clone();
+            manifest_bytes = start.manifest_bytes.clone();
+        }
+        if document_uri.is_some()
+            && (manifest.name != "documents"
+                || manifest.bus_contract.as_deref()
+                    != Some(elastos_common::ELASTOS_BUS_V2_CONTRACT))
+        {
+            return Err(ElastosError::InvalidManifest(
+                "document launch requires the Documents Bus v2 capsule".into(),
+            ));
         }
         if grant_name.is_some_and(|name| manifest.name != name) {
             return Err(ElastosError::InvalidManifest(
@@ -3684,10 +4245,16 @@ impl Runtime {
                 "Entrypoint must be a relative path within the capsule directory".into(),
             ));
         }
-        // The same rule for what is on disk, before anything opens it.
+        let archive_verified = folder_start
+            .as_ref()
+            .is_some_and(|start| start.cid.archive_verified());
+        // The archive path already compared the installed files and retains
+        // the authenticated entrypoint. Other starts keep their disk check.
         #[cfg(test)]
         self.live_run_await("entrypoint").await;
-        check_entrypoint_file(path, &manifest.entrypoint).await?;
+        if !archive_verified {
+            check_entrypoint_file(path, &manifest.entrypoint).await?;
+        }
 
         tracing::info!(
             "Loading capsule '{}' ({:?})",
@@ -3704,16 +4271,18 @@ impl Runtime {
         // import check and the compiler below all use these same bytes: the
         // walked ones for an admitted launch, and the ones the folder gate's
         // one walk read otherwise outside dev mode.
-        let (folder_cid, folder_data_dir) = match &folder_start {
-            Some(start) => (Some(start.cid), start.data_dir.clone()),
-            None => (None, None),
+        #[cfg(unix)]
+        let folder_left = folder_start.as_ref().map(|start| start.left);
+        let (folder_cid, folder_data_dir, folder_entrypoint) = match folder_start {
+            Some(start) => (Some(start.cid), start.data_dir, Some(start.entrypoint)),
+            None => (None, None, None),
         };
         // `dev_unsigned` marks the one case with no walk: a dev mode folder
         // start. Its load is the dev-only one, not the checked one.
         let (admitted_bytes, dev_unsigned) = if manifest.is_component_capsule() {
-            match (walked, folder_start) {
+            match (walked, folder_entrypoint) {
                 (Some(bytes), _) => (Some(bytes), false),
-                (None, Some(start)) => (Some(start.entrypoint), false),
+                (None, Some(entrypoint)) => (Some(entrypoint), false),
                 (None, None) => (
                     Some(crate::component::read_admitted_entrypoint(path, &manifest).await?),
                     true,
@@ -3729,21 +4298,80 @@ impl Runtime {
         };
 
         // Verify signature if verifier is configured
-        let signer = self
-            .verify_capsule_signature(&manifest, path, admitted_bytes.as_deref())
-            .await?;
-        // A folder manifest has no dependency CID field. Only the by-CID
-        // entry can verify a signed dependency closure; refuse loose members
-        // before the component provider receives any bytes.
-        if let Some(requirement) = manifest
-            .requires
-            .first()
-            .filter(|_| manifest.is_component_capsule())
+        let signer = if archive_verified
+            && manifest.signature.is_none()
+            && manifest.agent.is_none()
+            && matches!(
+                *self.unsigned_capsules.read().await,
+                UnsignedCapsules::InstalledRelease(_)
+            ) {
+            Signer::InstalledRelease
+        } else {
+            self.verify_capsule_signature(
+                &manifest,
+                path,
+                admitted_bytes.as_deref(),
+                Some(&manifest_bytes),
+            )
+            .await?
+        };
+        // A release folder resolves its dependencies against the installed release.
+        // Other folder starts keep the pinned-bundle admission rule.
+        #[cfg(unix)]
+        let closed_release = if let (Some(data), Some(cid), Some(left)) =
+            (folder_data_dir.as_deref(), folder_cid.as_ref(), folder_left)
         {
-            return Err(ElastosError::InvalidManifest(format!(
-                "bundle_requirement_unpinned: {}",
-                requirement.name
-            )));
+            let pins = crate::setup::installed_launch_release_pins(data)
+                .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?;
+            if let Some(pins) = pins.filter(|pins| pins.member(data, path)) {
+                let row = if archive_verified {
+                    pins.resolve_installed_path(data, path)
+                        .filter(|row| row.name() == manifest.name)
+                        .ok_or_else(|| {
+                            ElastosError::InvalidManifest(
+                                "archive_launch_not_release_member".into(),
+                            )
+                        })?
+                } else {
+                    pins.resolve(&manifest.name, false)
+                        .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?
+                };
+                let expected = pins
+                    .record(&row)
+                    .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?
+                    .bundle_cid
+                    .clone();
+                if cid.cid_text() != expected {
+                    return Err(ElastosError::InvalidManifest(format!(
+                        "installed folder differs from the signed capsule record bundle CID for {}",
+                        manifest.name
+                    )));
+                }
+                bundle_admission::judge_release_closure(
+                    &cid.cid_text(),
+                    &manifest.name,
+                    &manifest_bytes,
+                    &pins
+                        .trust()
+                        .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?,
+                    left,
+                    data,
+                    bundle_admission::RequirementRelease::Pins(&pins),
+                )
+                .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        #[cfg(not(unix))]
+        let closed_release = false;
+        if let Some(text) =
+            component_folder_requires_refusal(admitted_launch || closed_release, &manifest)
+        {
+            return Err(ElastosError::InvalidManifest(text));
         }
         if let Some(bytes) = &admitted_bytes {
             crate::component::validate_component_imports_for_manifest(bytes, &manifest)
@@ -3755,9 +4383,18 @@ impl Runtime {
         // signed bundle, or the CID the Home's own install record holds for
         // this folder. The signature check above names the signer; this names
         // the bytes.
-        if let Some(cid) = folder_cid {
-            self.accept_folder_start(path, &manifest, &cid, folder_data_dir.as_deref())
-                .await?;
+        match &folder_cid {
+            Some(FolderIdentity::Walk(cid)) => {
+                self.accept_folder_start(path, &manifest, cid, folder_data_dir.as_deref())
+                    .await?;
+            }
+            #[cfg(unix)]
+            Some(FolderIdentity::Archive(_)) if !closed_release => {
+                return Err(ElastosError::InvalidManifest(
+                    "archive_launch_not_release_member".into(),
+                ));
+            }
+            _ => {}
         }
 
         // A manifest that declares an agent runs only through a launch that
@@ -3767,6 +4404,15 @@ impl Runtime {
         if !admitted_launch && manifest.agent.is_some() {
             return Err(ElastosError::InvalidManifest(
                 crate::agent_admission::NO_LAUNCHER.to_string(),
+            ));
+        }
+
+        // A paid capsule does not start until the holder's ownership of its
+        // item is checked here, before the entrypoint compiles (P8-c). Until
+        // that check exists, every start that names `access` fails closed.
+        if manifest.access.is_some() {
+            return Err(ElastosError::InvalidManifest(
+                ACCESS_NOT_ENFORCED.to_string(),
             ));
         }
 
@@ -3803,6 +4449,18 @@ impl Runtime {
             }
             (None, _) => provider.load(path, manifest).await?,
         };
+        if handle.manifest.bus_contract.as_deref() == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
+        {
+            self.bind_component_context(
+                &handle,
+                admitted_cid.or_else(|| folder_cid.as_ref().map(FolderIdentity::cid_text)),
+                folder_data_dir.as_deref(),
+            )
+            .await?;
+            if let (Some(uri), Some(component)) = (document_uri, &self.component_provider) {
+                component.set_launch_document(&handle.id, uri).await?;
+            }
+        }
         self.start_loaded(
             provider,
             &mut handle,
@@ -3857,15 +4515,40 @@ impl Runtime {
             }
         };
         before_walk(path);
-        let bundle = checked_bundle_within(path, bundle_admission::BUNDLE_WALK_BUDGET).map_err(
-            |refusal| {
-                ElastosError::InvalidManifest(format!(
+        let walked = match bundle_admission::walk_folder(path, bundle_admission::BUNDLE_WALK_BUDGET)
+        {
+            Ok(walked) => walked,
+            #[cfg(unix)]
+            Err(refusal) if bundle_admission::archive_walk_limit(&refusal) => {
+                let folder = path.to_owned();
+                let data = data_dir.clone();
+                let archive = tokio::task::spawn_blocking(move || {
+                    crate::release_closure::installed_archive_component(data.as_deref(), &folder)
+                })
+                .await
+                .map_err(|error| ElastosError::Io(std::io::Error::other(error)))?
+                .map_err(|error| ElastosError::InvalidManifest(format!("{refusal}: {error:#}")))?;
+                return Ok(Some(FolderStart {
+                    manifest: archive.manifest,
+                    manifest_bytes: archive.manifest_bytes,
+                    left: archive.remaining_closure_budget,
+                    cid: FolderIdentity::Archive(archive.cid),
+                    entrypoint: archive.entrypoint,
+                    data_dir,
+                }));
+            }
+            Err(refusal) => {
+                return Err(ElastosError::InvalidManifest(format!(
                     "Folder {} is not a bundle a folder start accepts: {}",
                     path.display(),
-                    bundle_admission::walk_refusal(refusal)
-                ))
-            },
-        )?;
+                    refusal
+                )));
+            }
+        };
+        #[cfg(unix)]
+        let left =
+            bundle_admission::budget_after(bundle_admission::BUNDLE_WALK_BUDGET, &walked.report);
+        let bundle = walked.bundle;
         after_walk(&bundle);
         let manifest_bytes = bundle.entry("capsule.json").ok_or_else(|| {
             ElastosError::InvalidManifest(format!("capsule.json not found in {}", path.display()))
@@ -3888,7 +4571,10 @@ impl Runtime {
         })?;
         Ok(Some(FolderStart {
             manifest,
-            cid: bundle.cid(),
+            manifest_bytes: manifest_bytes.to_vec(),
+            #[cfg(unix)]
+            left,
+            cid: FolderIdentity::Walk(bundle.cid()),
             entrypoint: entrypoint.to_vec(),
             data_dir,
         }))
@@ -4043,9 +4729,8 @@ impl Runtime {
         // until the last of them is judged: trust cannot change between two
         // bundles of one start. It is let go before anything is loaded.
         let trust = self.signature_verifier.read().await;
-        let (mut admitted, accepted): (VerifiedBundle, AcceptedSignature) = self
-            .admit_closure_member(data_dir, &asked, &trust, &mut left, &mut after_walk)
-            .await?;
+        let (mut admitted, accepted): (VerifiedBundle, AcceptedSignature) =
+            self.admit_closure_member(data_dir, &asked, &trust, &mut left, &mut after_walk)?;
         // What may sit below the bundle asked for follows from what it is. A
         // program pins programs. Content pins exactly one bundle, its
         // viewer, which must be a page. A page is reached through the
@@ -4054,17 +4739,12 @@ impl Runtime {
             (BundleKind::Program, _) => BundleKind::Program,
             (BundleKind::Content, 1) => BundleKind::Page,
             (BundleKind::Content, pins) => return Err(BundleRefusal::ContentRequiresInvalid(pins)),
+            (BundleKind::Provider, _) => {
+                return Err(bundle_admission::misplaced(BundleKind::Provider, None))
+            }
             (BundleKind::Page, _) => {
                 return Err(bundle_admission::misplaced(BundleKind::Page, None))
             }
-        };
-        // The bundles it pins, and the ones those pin, in the manifests'
-        // order and depth first: each is held to the checks just made, then
-        // to its requirement's name and to the kind its place allows. The
-        // flag marks the one program a content's page pins: its core.
-        let below = |depth: usize, kind: BundleKind, core: bool, pins: Vec<(String, String)>| {
-            let pins = pins.into_iter().rev();
-            pins.map(move |(name, pin)| (depth + 1, kind, core, name, pin))
         };
         // For content, what its program may read while it runs: the files
         // this walk has just read, held for the launch. A content whose
@@ -4077,81 +4757,45 @@ impl Runtime {
                     content.map_err(BundleRefusal::ContentListingTooLong)?,
                 ))
             }
-            BundleKind::Program | BundleKind::Page => None,
+            BundleKind::Program | BundleKind::Page | BundleKind::Provider => None,
         };
         let content_name = launch.as_ref().map(|_| admitted.manifest().name.clone());
+        let root_pin = admitted.cid().to_string();
+        let root_name = admitted.manifest().name.clone();
         let pins = admitted.take_pins();
-        // Every bundle admitted so far, by its CID: the name it carries, the
-        // deepest place a pin has reached it at, and its own pins. The
-        // bundle asked for is kept with its pins like any other: a cycle of
-        // pins back to it cannot be built, and if one were, the measuring
-        // would go round until the depth limit refused it.
-        let root = (admitted.manifest().name.clone(), 1, pins.clone());
-        let mut seen = HashMap::from([(admitted.cid().to_string(), root)]);
-        let mut pending: Vec<_> = below(1, below_root, false, pins).collect();
-        let mut members = 1;
+        let child = (below_root, false);
+        let root_pins = pins
+            .into_iter()
+            .map(|(name, pin)| (name, pin, child))
+            .collect();
         // The page a content pins, by its name: the one the launch is for.
         let mut kept_page = None;
         // What starts: the program asked for or, under content, the core.
         let mut starts = (admitted.kind() == BundleKind::Program).then_some(admitted);
-        while let Some((depth, expected, core, name, pin)) = pending.pop() {
-            let refused = |refusal| BundleRefusal::Requirement {
-                name: name.clone(),
-                refusal: Box::new(refusal),
+        // Depth, cycles and the member cap are the install's judge. This
+        // start only admits each pin and holds it to the kind its place allows.
+        let mut admit_pin = |_, name: &str, pin: &str, (expected, core): (BundleKind, bool)| {
+            let pinned = pin
+                .parse::<LabCid>()
+                .map_err(|_| BundleRefusal::CidFormInvalid(pin.to_string()))?;
+            let (mut member, _) = {
+                self.admit_closure_member(data_dir, &pinned, &trust, &mut left, &mut after_walk)?
             };
-            // No pin sits below the depth limit, whatever it pins: also a
-            // pin on a bundle this start has already admitted higher up.
-            if depth > bundle_admission::CLOSURE_MAX_DEPTH {
-                return Err(refused(BundleRefusal::ClosureTooDeep));
-            }
-            let Ok(pinned) = pin.parse::<LabCid>() else {
-                return Err(refused(BundleRefusal::CidFormInvalid(pin)));
-            };
-            // A bundle reached a second time, through another pin, was
-            // admitted on its first reach. Its name must be this
-            // requirement's too. It is not walked or counted again. Reached
-            // deeper than before, its own pins sit deeper too: they are
-            // measured again from here, out of memory, so that the depth
-            // limit does not turn on which pin the walk met first. Its kind
-            // needs no second look: content and its page could be reached
-            // again only by a cycle of pins, which then starts nothing, so
-            // what is reached twice is a program under a program, and what
-            // it pins are programs.
-            if let Some((carried, deepest, pins)) = seen.get_mut(&pinned.to_string()) {
-                if *carried != name {
-                    return Err(refused(BundleRefusal::RequirementMismatch(carried.clone())));
-                }
-                if depth > *deepest {
-                    *deepest = depth;
-                    pending.extend(below(depth, BundleKind::Program, false, pins.clone()));
-                }
-                continue;
-            }
-            members += 1;
-            if members > bundle_admission::CLOSURE_MAX_MEMBERS {
-                return Err(refused(BundleRefusal::ClosureTooMany));
-            }
-            let (mut member, _) = self
-                .admit_closure_member(data_dir, &pinned, &trust, &mut left, &mut after_walk)
-                .await
-                .map_err(refused)?;
             if member.manifest().name != name {
-                return Err(refused(BundleRefusal::RequirementMismatch(
+                return Err(BundleRefusal::RequirementMismatch(
                     member.manifest().name.clone(),
-                )));
+                ));
             }
             if member.kind() != expected {
                 let found = member.kind();
-                return Err(refused(match core {
+                return Err(match core {
                     true => BundleRefusal::ViewerCoreInvalid(format!(
                         "the viewer pins {}, not a program",
                         bundle_admission::kind_word(found)
                     )),
                     false => bundle_admission::misplaced(found, Some(expected)),
-                }));
+                });
             }
-            // A page pins exactly one bundle, its program. Whatever a
-            // program pins is a program.
             let pins = member.take_pins();
             let page = member.kind() == BundleKind::Page;
             if page {
@@ -4162,18 +4806,27 @@ impl Runtime {
                 });
             }
             if page && pins.len() != 1 {
-                return Err(refused(BundleRefusal::ViewerCoreInvalid(format!(
+                return Err(BundleRefusal::ViewerCoreInvalid(format!(
                     "the viewer pins {} bundles, not its one program",
                     pins.len()
-                ))));
+                )));
             }
-            let known = (member.manifest().name.clone(), depth, pins.clone());
-            seen.insert(pinned.to_string(), known);
-            pending.extend(below(depth, BundleKind::Program, page, pins));
+            let next = (BundleKind::Program, page);
             if core {
                 starts = Some(member);
             }
-        }
+            Ok(pins
+                .into_iter()
+                .map(|(name, pin)| (name, pin, next))
+                .collect())
+        };
+        bundle_admission::judge_closure(
+            &root_pin,
+            &root_name,
+            root_pins,
+            (BundleKind::Program, false),
+            &mut admit_pin,
+        )?;
         drop(trust);
 
         let failed = |error: ElastosError| BundleRefusal::StartFailed(error.to_string());
@@ -4195,6 +4848,16 @@ impl Runtime {
                 "no program was found under the viewer".to_string(),
             ));
         };
+        // A v2 component is a Home resident: it stays up after its start
+        // returns, and a start by CID gives a resident no lifecycle yet. So
+        // it is refused here, by name, before anything is loaded: asked for
+        // by its own CID or as the core under a page alike.
+        let resident = |it: &VerifiedBundle| {
+            it.manifest().bus_contract.as_deref() == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
+        };
+        if resident(&starts) {
+            return Err(BundleRefusal::StartFailed(BOUNDED_V2_REFUSAL.to_string()));
+        }
         let (manifest, bytes) = starts.into_component();
         let loaded = match manifest.asks.is_empty() {
             true => component.load_admitted_sealed(bytes, manifest).await,
@@ -4245,7 +4908,7 @@ impl Runtime {
     /// reader refuses. It keeps the name, the role and the type from it and
     /// decides nothing else by it. The manifest that can start, and the
     /// pins that are followed, come from the judgement after the signature.
-    async fn admit_closure_member(
+    fn admit_closure_member(
         &self,
         data_dir: &Path,
         asked: &LabCid,
@@ -4305,11 +4968,18 @@ impl Runtime {
                 )));
             }
         }
-        // The one walk of the slot. The manifest and the component below
-        // come from this value; the slot is not read again.
-        let mut report = WalkReport::default();
-        let bundle = checked_bundle_within_reported(&slot, *left, &mut report)
-            .map_err(bundle_admission::walk_refusal)?;
+        // The one walk of the slot, shared with install. The manifest and
+        // the component below come from this value; the slot is not read
+        // again. A start walks this folder only and admits each pin itself.
+        let walked = bundle_admission::verify_bundle_closure(
+            &slot,
+            trust,
+            *left,
+            None,
+            bundle_admission::RequirementRelease::UnpinnedRefused,
+        )?;
+        let bundle = walked.bundle;
+        let report = walked.report;
         after_walk(asked);
         let bytes = report.bytes;
         left.max_entries = left.max_entries.saturating_sub(report.entries);
@@ -4454,6 +5124,49 @@ impl Runtime {
         }
     }
 
+    /// Use the existing device identity; a launch creates no identity state.
+    async fn bind_component_context(
+        &self,
+        handle: &CapsuleHandle,
+        cid: Option<String>,
+        data_dir: Option<&Path>,
+    ) -> Result<()> {
+        let home = self
+            .instance_authority
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .as_ref()
+            .map(|authority| authority.data_dir.clone());
+        #[cfg(unix)]
+        let device = match data_dir.or(home.as_deref()) {
+            Some(data_dir) => {
+                let data_dir = data_dir.to_path_buf();
+                tokio::task::spawn_blocking(move || {
+                    elastos_identity::store::load_optional_existing_did(&data_dir)
+                })
+                .await
+                .map_err(|err| ElastosError::Compute(err.to_string()))
+                .and_then(|result| result.map_err(|err| ElastosError::Compute(err.to_string())))
+            }
+            None => Ok(None),
+        };
+        #[cfg(not(unix))]
+        let device = {
+            let _ = (data_dir, home);
+            Ok::<Option<String>, ElastosError>(None)
+        };
+        if let Some(component) = &self.component_provider {
+            if let Err(err) = match device {
+                Ok(device) => component.set_launch_context(&handle.id, cid, device).await,
+                Err(err) => Err(err),
+            } {
+                component.stop(handle).await?;
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
     /// The end of every start, and the one place in this file that fills a
     /// capsule's ceiling: from the one bounds function, for a start from a
     /// folder and for a start by CID alike. While the activation runs, that
@@ -4502,6 +5215,12 @@ impl Runtime {
         } else {
             None
         };
+        let register_hold = match (detached_component.as_ref(), carried.as_ref()) {
+            (Some(component), Some(run)) => {
+                Some(self.claim_agent_register(run, component, handle).await?)
+            }
+            _ => None,
+        };
         // The agent id, copied before the token moves into the watcher.
         // The instance is bound before that watcher is spawned.
         let plan_agent = carried.as_ref().map(|run| run.agent_id.clone());
@@ -4535,6 +5254,7 @@ impl Runtime {
             if let Some(agent_id) = plan_agent {
                 self.bind_plan_instance(&id.0, &agent_id);
             }
+            drop(register_hold);
             self.watch_activation(
                 id,
                 handle.clone(),
@@ -4677,7 +5397,16 @@ impl Runtime {
         self.activation_stops
             .write()
             .unwrap_or_else(|err| err.into_inner())
-            .insert(id.to_string(), Arc::new(ActivationStop::new()));
+            .insert(
+                id.to_string(),
+                Arc::new(ActivationStop::new(
+                    self.instance_authority
+                        .read()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .as_ref()
+                        .map(|authority| authority.data_dir.clone()),
+                )),
+            );
     }
 
     #[cfg(test)]
@@ -4791,8 +5520,9 @@ impl Runtime {
     /// [`ENDED_CAPSULE_RETENTION`]. A stop requested before the outcome ends
     /// the activation as `stopped` with the reason it was requested with when
     /// the worker's ending is that stop's doing: a return or a `stopped`
-    /// after the request, a trap after the bridge left the guest's call for
-    /// it, or a start the stop took away or interrupted.
+    /// after the request, a Runtime limit racing the stop flag, a trap after
+    /// the bridge left the guest's call for it, or a start the stop took away
+    /// or interrupted.
     fn watch_activation(
         &self,
         id: elastos_common::CapsuleId,
@@ -4831,6 +5561,10 @@ impl Runtime {
                     }
                 }
             }
+            component
+                .set_activation_order(&handle.id, Arc::clone(&held.stop.order))
+                .await;
+            let component: &dyn ResidentLifecycle = component.as_ref();
             let outcome = match component.start_resident(&handle).await {
                 Ok(mut activation) => {
                     // Only the compute worker's `started` moves the entry from
@@ -4844,26 +5578,39 @@ impl Runtime {
                 }
                 Err(err) => Err(err),
             };
-            held.wait_for_open_stops().await;
+            held.stop.order.observe_exit();
+            #[cfg(all(test, unix))]
+            pause_watch(&held.plant_key, "outcome-ready").await;
+            let limit_ending = held.stop.order.ended_by_runtime_limit();
+            let stop_related = limit_ending
+                || matches!(&outcome, Ok(ActivationOutcome::Stopped))
+                || outcome.as_ref().is_err_and(start_ended_by_stop);
+            held.wait_for_open_stops(stop_related).await;
             let (status, cause) = match outcome {
                 Ok(ActivationOutcome::Returned) => match held.requested_stop() {
                     Some(cause) => (CAPSULE_STOPPED, cause),
                     None => (CAPSULE_STOPPED, CAUSE_COMPLETED.to_string()),
                 },
-                // A trap is the guest's own ending unless the stop is
-                // what ended it: the worker's epoch interrupt, or the
-                // bridge leaving the guest's call for the stop.
-                Ok(ActivationOutcome::Trapped(message)) => match held.requested_stop() {
-                    Some(cause) if held.stop_cancelled_guest() => (CAPSULE_STOPPED, cause),
-                    _ => (CAPSULE_FAILED, message),
-                },
+                // A Runtime limit can win the worker's race with its stop
+                // flag. An accepted stop owns that ending as well as a
+                // bridge cancellation; a guest error keeps its own cause.
+                Ok(ActivationOutcome::Trapped(message) | ActivationOutcome::Limited(message)) => {
+                    match held.requested_stop() {
+                        Some(cause) if held.stop_cancelled_guest() || limit_ending => {
+                            (CAPSULE_STOPPED, cause)
+                        }
+                        _ => (CAPSULE_FAILED, message),
+                    }
+                }
                 Ok(ActivationOutcome::Stopped) => (
                     CAPSULE_STOPPED,
                     held.requested_stop()
                         .unwrap_or_else(|| "stopped by request".to_string()),
                 ),
                 Err(err) => match held.requested_stop() {
-                    Some(cause) if start_ended_by_stop(&err) => (CAPSULE_STOPPED, cause),
+                    Some(cause) if start_ended_by_stop(&err) || limit_ending => {
+                        (CAPSULE_STOPPED, cause)
+                    }
                     _ => (CAPSULE_FAILED, err.to_string()),
                 },
             };
@@ -4890,12 +5637,61 @@ impl Runtime {
         Ok(())
     }
 
+    /// The signature check alone, for a capsule that is loaded outside the
+    /// Runtime's launch path (`elastos serve`'s first microVM, upstream 2.0.2).
+    /// The same admission rules as a launch; the signer is not returned.
+    /// `manifest_bytes` are the capsule.json bytes the caller already read
+    /// with the bounded, no-symlink reader; the check never reads them again.
+    pub async fn check_capsule_signature(
+        &self,
+        manifest: &CapsuleManifest,
+        path: &Path,
+        manifest_bytes: &[u8],
+    ) -> Result<()> {
+        self.verify_capsule_signature(manifest, path, None, Some(manifest_bytes))
+            .await
+            .map(|_signer| ())
+    }
+
+    async fn publisher_keys(&self) -> Vec<ed25519_dalek::VerifyingKey> {
+        let data_dir = {
+            let unsigned = self.unsigned_capsules.read().await;
+            match &*unsigned {
+                UnsignedCapsules::InstalledRelease(dir) => Some(dir.clone()),
+                _ => None,
+            }
+        };
+        let Some(data_dir) = data_dir else {
+            return Vec::new();
+        };
+        let Ok(Some(source)) = crate::setup::installed_release_source(&data_dir) else {
+            return Vec::new();
+        };
+        let Ok(binary) = std::fs::canonicalize(&source.install_path) else {
+            return Vec::new();
+        };
+        let Ok((release, _)) =
+            crate::installed_release::read_signed_release(&data_dir, &binary, &source, false, true)
+        else {
+            return Vec::new();
+        };
+        let Ok(release) = serde_json::from_slice::<serde_json::Value>(&release) else {
+            return Vec::new();
+        };
+        release["signer_did"]
+            .as_str()
+            .and_then(|did| crate::crypto::decode_did_key(did).ok())
+            .into_iter()
+            .collect()
+    }
+
     /// Verify capsule signature if verification is enabled
     async fn verify_capsule_signature(
         &self,
         manifest: &CapsuleManifest,
         path: &Path,
         admitted: Option<&[u8]>,
+        manifest_bytes: Option<&[u8]>,
     ) -> Result<Signer> {
         if manifest.signature.is_none() {
             return match &*self.unsigned_capsules.read().await {
@@ -4934,6 +5730,7 @@ impl Runtime {
 
         #[cfg(test)]
         self.live_run_await("signature").await;
+        let pinned_keys = self.publisher_keys().await;
         let verifier = self.signature_verifier.read().await;
 
         if verifier.trusted_key_count() == 0 {
@@ -4956,12 +5753,57 @@ impl Runtime {
             }
         };
 
+        // A pin is part of the signed bytes. Verify that text before the
+        // ordinary manifest, which has the pin taken off, is what we check.
+        let manifest_path = path.join("capsule.json");
+        let read;
+        let bytes = match manifest_bytes {
+            Some(bytes) => bytes,
+            None => {
+                read = tokio::fs::read(&manifest_path).await.map_err(|error| {
+                    ElastosError::InvalidManifest(format!("Failed to read capsule.json: {error}"))
+                })?;
+                &read
+            }
+        };
+        let parsed = crate::bundle_admission::ordinary_manifest(bytes)
+            .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?;
+        if serde_json::to_value(&parsed).ok() != serde_json::to_value(manifest).ok() {
+            return Err(ElastosError::InvalidManifest(
+                "Capsule manifest differs from the admitted bytes".into(),
+            ));
+        }
+        if crate::agent_admission::manifest_has_pins(bytes) {
+            let Some(key) = crate::agent_admission::manifest_signed_by_release(
+                &verifier,
+                bytes,
+                &content_hash,
+                &pinned_keys,
+            ) else {
+                return Err(ElastosError::InvalidManifest(
+                    "Capsule signature verification failed".into(),
+                ));
+            };
+            let did = crate::crypto::encode_did_key(&key)
+                .map_err(|e| ElastosError::InvalidManifest(e.to_string()))?;
+            return Ok(Signer::Key { did });
+        }
+
         // Verify signature; the matched trusted key names the signer.
         let Some(key) = verifier.verify_capsule(manifest, &content_hash)? else {
             return Err(ElastosError::InvalidManifest(
                 "Capsule signature verification failed".into(),
             ));
         };
+        if matches!(
+            &*self.unsigned_capsules.read().await,
+            UnsignedCapsules::InstalledRelease(_)
+        ) && !pinned_keys.contains(&key)
+        {
+            return Err(ElastosError::InvalidManifest(
+                "Capsule signature verification failed for the installed publisher".into(),
+            ));
+        }
         let did = crate::crypto::encode_did_key(&key)
             .map_err(|e| ElastosError::InvalidManifest(e.to_string()))?;
 
@@ -4982,11 +5824,6 @@ impl Runtime {
             })?;
 
         provider.stop(handle).await
-    }
-
-    /// Check if a capsule type is supported by any provider
-    pub fn supports_capsule_type(&self, capsule_type: &CapsuleType) -> bool {
-        self.get_provider(capsule_type).is_some()
     }
 
     /// Register a running capsule with the runtime
@@ -5021,6 +5858,39 @@ impl Runtime {
         }
     }
 
+    /// Whether this Runtime was given an instance authority. `None` revokes
+    /// nothing and still reports success from the instance end.
+    #[cfg(test)]
+    pub(crate) fn instance_authority_is_set(&self) -> bool {
+        self.instance_authority
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .is_some()
+    }
+
+    /// The plane's own pending store and capability manager, when the
+    /// authority was installed. Startup uses this to see whether a sent
+    /// grant is still live.
+    pub(crate) fn instance_authority_plane(
+        &self,
+    ) -> Option<(
+        Arc<elastos_runtime::capability::pending::PendingRequestStore>,
+        Arc<elastos_runtime::capability::CapabilityManager>,
+        std::path::PathBuf,
+    )> {
+        self.instance_authority
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .as_ref()
+            .map(|authority| {
+                (
+                    Arc::clone(&authority.pending_store),
+                    Arc::clone(&authority.capability_manager),
+                    authority.data_dir.clone(),
+                )
+            })
+    }
+
     /// List all registered capsules, sorted by id. An entry that ended more
     /// than [`ENDED_CAPSULE_RETENTION`] ago leaves the listing here.
     pub async fn list_capsules(&self) -> Vec<RunningCapsuleInfo> {
@@ -5050,6 +5920,15 @@ impl Runtime {
         };
         self.purge_unknown_sessions(&removed);
         listed
+    }
+
+    /// Whether `id` is still running. A lock that is busy counts as running,
+    /// so a startup pass does not close that instance's plan.
+    pub(crate) fn capsule_is_running(&self, id: &str) -> bool {
+        match self.running_capsules.try_read() {
+            Ok(capsules) => capsules.get(id).is_some_and(|info| info.ended_at.is_none()),
+            Err(_) => true,
+        }
     }
 
     /// Get a specific capsule by ID
@@ -5088,15 +5967,6 @@ impl Runtime {
             marks.requested.insert(agent_id);
         }
         ticket.commit();
-    }
-
-    /// Update a capsule's status
-    pub async fn update_capsule_status(&self, id: &str, status: &str) {
-        let mut capsules = self.running_capsules.write().await;
-        if let Some(info) = capsules.get_mut(id) {
-            info.status = status.to_string();
-            tracing::debug!("Updated capsule {} status to: {}", id, status);
-        }
     }
 
     /// Stop a capsule by its ID, with the reason `user`: the route without a
@@ -5157,15 +6027,24 @@ impl Runtime {
 
         let Some(stop) = stop else {
             // No watcher holds this activation: stop it through its provider
-            // and take its entry away, as before. A provider error leaves the
-            // row up, so the plan end is not decided.
-            #[cfg(test)]
-            if self.take_failing_capsule_stop(id) {
-                return Err(ElastosError::Compute("capsule stop failed".into()));
-            }
+            // and take its entry away, as before. A stop that fails still
+            // closes the plan instance: the owner asked to stop, so a later
+            // dispatch cannot run under that failed stop.
             if let Some((handle, provider)) = provider {
                 tracing::info!("Stopping capsule '{}' ({})", info.name, id);
-                provider.stop(handle).await?;
+                #[cfg(test)]
+                self.note_provider_stop_call();
+                let stopped = provider.stop(handle).await;
+                #[cfg(test)]
+                let stopped = if stopped.is_ok() && self.take_failing_capsule_stop(id) {
+                    Err(ElastosError::Compute("provider stop failed".into()))
+                } else {
+                    stopped
+                };
+                if let Err(error) = stopped {
+                    plan_book(&self.plan_book).mark_stopping(id);
+                    return Err(error);
+                }
             }
             // This call removes the row. The end is decided here, for this session.
             plan_book(&self.plan_book).mark_stopping(id);
@@ -5362,6 +6241,90 @@ pub(crate) mod tests {
         ComponentTypeSection, InstanceType,
     };
 
+    #[test]
+    fn the_host_panic_plant_starts_clear() {
+        assert!(!PLANT_HOST_PANIC.load(Ordering::Acquire));
+        #[cfg(unix)]
+        {
+            let _served = Runtime::served_model_answer;
+            let _ = _served;
+        }
+        assert!(!HOST_PANIC_HOLD.load(Ordering::Acquire));
+        assert!(!HOST_PANIC_RELEASE.load(Ordering::Acquire));
+        // The planters stay distinct and uncalled. Calling one here would arm
+        // a guest that shares this process. A default test build still names
+        // them, so they are not dead code when the agents feature is off.
+        assert!(!std::ptr::fn_addr_eq(
+            plant_host_panic as fn(),
+            hold_planted_host_panic as fn()
+        ));
+        assert!(!std::ptr::fn_addr_eq(
+            hold_planted_host_panic as fn(),
+            release_planted_host_panic as fn()
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_new_runtime_has_no_instance_authority() {
+        let (runtime, _dir) = test_runtime().await;
+        assert!(!runtime.instance_authority_is_set());
+        assert!(runtime.instance_authority_plane().is_none());
+    }
+
+    #[tokio::test]
+    async fn an_unset_instance_authority_revokes_nothing_and_succeeds() {
+        let audit = std::sync::Arc::new(elastos_runtime::primitives::audit::AuditLog::new());
+        let store = std::sync::Arc::new(elastos_runtime::capability::CapabilityStore::new());
+        let manager = std::sync::Arc::new(elastos_runtime::capability::CapabilityManager::new(
+            store,
+            audit.clone(),
+            std::sync::Arc::new(elastos_runtime::primitives::metrics::MetricsManager::new()),
+        ));
+        let pending = std::sync::Arc::new(
+            elastos_runtime::capability::pending::PendingRequestStore::new(audit),
+        );
+        let session = "capsule:none";
+        let resource =
+            elastos_runtime::capability::ResourceId::new("localhost://UsersAI/notes/journal");
+        let request = pending
+            .create_request_with_reason(
+                elastos_runtime::session::SessionId::from_string(session),
+                resource.clone(),
+                elastos_runtime::capability::Action::Write,
+                "store a note".to_string(),
+            )
+            .await;
+        let token = manager.grant(
+            session,
+            resource,
+            elastos_runtime::capability::Action::Write,
+            elastos_runtime::capability::TokenConstraints::default(),
+            None,
+        );
+        pending
+            .grant_request(
+                request.id.as_str(),
+                token.clone(),
+                elastos_runtime::capability::pending::GrantDuration::Session,
+            )
+            .await
+            .unwrap();
+        let unset = super::settle_instance_authority(None, session, "stopped", None).await;
+        assert!(unset.is_ok(), "{unset:?}");
+        assert!(manager.can_still_validate(&token).await);
+        let dir = tempfile::tempdir().unwrap();
+        let authority = super::InstanceAuthority {
+            pending_store: pending,
+            capability_manager: std::sync::Arc::clone(&manager),
+            data_dir: dir.path().to_path_buf(),
+            persist_revocations: true,
+        };
+        let set =
+            super::settle_instance_authority(Some(&authority), session, "stopped", None).await;
+        assert!(set.is_ok(), "{set:?}");
+        assert!(!manager.can_still_validate(&token).await);
+    }
+
     static LAUNCH_RELEASE_PLANT: StdMutex<Option<String>> = StdMutex::new(None);
 
     /// The next ceiling read for `capsule_id` drops that entry first.
@@ -5465,6 +6428,102 @@ pub(crate) mod tests {
         assert_eq!(runtime.model_budget.bound_home_for_test(), Some(data_dir));
     }
 
+    #[tokio::test]
+    async fn registry_budget_bind_worker_panic_refuses_model_work() {
+        use crate::model_budget::{AgentKey, Refusal, RunKey, HOME_BIND_FAILED};
+        let (runtime, home) = test_runtime().await;
+        let agent = AgentKey::for_test("agent:bind-panic");
+        runtime.model_budget.open(&agent, 100).unwrap();
+        runtime.model_budget.arm_bind_home_panic_for_test();
+        let audit = Arc::new(AuditLog::new());
+        let capabilities = Arc::new(CapabilityManager::new(
+            Arc::new(CapabilityStore::new()),
+            audit.clone(),
+            Arc::new(MetricsManager::new()),
+        ));
+        let pending =
+            Arc::new(elastos_runtime::capability::pending::PendingRequestStore::new(audit));
+        runtime
+            .set_provider_registry(
+                Arc::new(ProviderRegistry::new()),
+                capabilities,
+                pending,
+                home.path().join("home"),
+            )
+            .await;
+        let run = RunKey::of(
+            &elastos_model_contract::RuntimeCreateBinding {
+                schema: "elastos.runtime.create/v1".into(),
+                principal_id: "agent:bind-panic".into(),
+                session_id: "instance:1".into(),
+                capsule_id: "pkg:agent-host".into(),
+                grant_id: "cap:1".into(),
+                request_id: "request:bind-panic".into(),
+                offer_id: "offer:fixture".into(),
+                operation: "runs_create".into(),
+                input_hash: "sha256:00".into(),
+            },
+            "sha256:revision",
+        );
+        let refused = Err(Refusal::Record(HOME_BIND_FAILED));
+        assert_eq!(runtime.model_budget.open(&agent, 100), refused);
+        assert_eq!(
+            runtime.model_budget.reserve(&agent, &run, 1),
+            Err(Refusal::Record(HOME_BIND_FAILED))
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn registry_budget_bind_progress() {
+        let (runtime, home) = test_runtime().await;
+        let audit = Arc::new(AuditLog::new());
+        let capabilities = Arc::new(CapabilityManager::new(
+            Arc::new(CapabilityStore::new()),
+            audit.clone(),
+            Arc::new(MetricsManager::new()),
+        ));
+        let pending =
+            Arc::new(elastos_runtime::capability::pending::PendingRequestStore::new(audit));
+        crate::model_budget::assert_file_progress(
+            &runtime.model_budget.before_bind_home,
+            runtime.set_provider_registry(
+                Arc::new(ProviderRegistry::new()),
+                capabilities,
+                pending,
+                home.path().join("home"),
+            ),
+        )
+        .await;
+        assert_eq!(
+            runtime.model_budget.bound_home_for_test(),
+            Some(home.path().join("home"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn admission_budget_open_progress() {
+        let (runtime, home) = test_runtime().await;
+        let admission = crate::agent_admission::AdmissionContext::for_test("test-agent")
+            .with_model_ceiling_for_test(100);
+        let result = crate::model_budget::assert_file_progress(
+            &runtime.model_budget.before_open,
+            runtime.run_local_admitted_mode(
+                home.path(),
+                Vec::new(),
+                admission,
+                LaunchMode::Bounded,
+                None,
+            ),
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "empty component refuses after opening the budget"
+        );
+    }
+
     /// Within one process, one Home has one plan book for dispatch and Stop.
     /// A second live book fails. The installed two-process path runs no agent
     /// today and its proof comes with the package.
@@ -5528,10 +6587,9 @@ pub(crate) mod tests {
     /// A counter that wraps does not reuse an id a hung call still holds.
     #[tokio::test]
     async fn wrapping_ids_skip_occupied_slots() {
-        let stop = ActivationStop::new();
+        let stop = ActivationStop::new(Some(std::path::PathBuf::from("/plan-wait-unit-test")));
         {
             let mut calls = stop.calls.lock().unwrap_or_else(|err| err.into_inner());
-            calls.next = 0;
             calls.open.insert(0);
             calls.open.insert(1);
         }
@@ -5669,6 +6727,45 @@ pub(crate) mod tests {
             if let Ok(mut guard) = self.bridge_manifest_capabilities.write() {
                 guard.insert(planted_id.to_string(), bounds);
             }
+        }
+
+        /// What a spend by `other_principal` does on the model account this
+        /// session holds. No account is `UnknownAgent`. An account whose key
+        /// is a different agent is `RunForOtherAgent`. The caller is a Unix
+        /// launch test.
+        #[cfg(unix)]
+        pub(crate) fn other_agent_model_spend(
+            &self,
+            session_id: &str,
+            other_principal: &str,
+        ) -> std::result::Result<(), crate::model_budget::Refusal> {
+            use crate::model_budget::{Refusal, RunKey};
+            use elastos_model_contract::RuntimeCreateBinding;
+            let held = self
+                .bridge_model_token_ceilings
+                .read()
+                .unwrap_or_else(|err| err.into_inner())
+                .get(session_id)
+                .cloned();
+            let Some(admission) = held else {
+                return Err(Refusal::UnknownAgent);
+            };
+            let binding = RuntimeCreateBinding {
+                schema: elastos_model_contract::RUNTIME_CREATE_BINDING_SCHEMA.to_string(),
+                principal_id: other_principal.to_string(),
+                session_id: session_id.to_string(),
+                capsule_id: "capsule:probe".to_string(),
+                grant_id: "grant:cross".to_string(),
+                request_id: format!("request:{other_principal}"),
+                offer_id: "offer:fixture".to_string(),
+                operation: "text.generate".to_string(),
+                input_hash: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                    .to_string(),
+            };
+            let run = RunKey::of(&binding, "rev-test");
+            self.model_budget
+                .reserve(&admission.key, &run, 1)
+                .map(|_| ())
         }
 
         /// The account [`Self::model_dispatch_budget`] would hand this capsule.
@@ -6336,6 +7433,107 @@ pub(crate) mod tests {
         (held, id)
     }
 
+    /// An exit caused by a stop or Runtime limit keeps its open ticket
+    /// across scheduler time. Commit and withdrawal both release the waiter.
+    #[tokio::test(start_paused = true)]
+    async fn routes_stop_related_exit_joins_its_ticket_past_the_old_timeout() {
+        use std::future::Future;
+        use std::task::Poll;
+
+        for commit in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (runtime, component) = retention_runtime(&dir).await;
+            let (held, id) = retained_activation(&runtime, component, "stop-ticket").await;
+            let stop = Arc::clone(&held.stop);
+            let ticket = OpenStop::stage(&stop, "user");
+            {
+                let waiting = held.wait_for_open_stops(true);
+                tokio::pin!(waiting);
+                let first = std::future::poll_fn(|cx| Poll::Ready(waiting.as_mut().poll(cx))).await;
+                assert!(first.is_pending(), "the exit waits for its open stop");
+                tokio::time::advance(std::time::Duration::from_secs(3)).await;
+                let delayed =
+                    std::future::poll_fn(|cx| Poll::Ready(waiting.as_mut().poll(cx))).await;
+                assert!(
+                    delayed.is_pending(),
+                    "scheduler time cannot settle an open stop"
+                );
+                if commit {
+                    ticket.commit();
+                } else {
+                    drop(ticket);
+                }
+                waiting.await;
+            }
+            assert_eq!(stop.cause().as_deref(), commit.then_some("stopped: user"));
+            assert!(runtime.get_capsule(&id).await.unwrap().ended_at.is_none());
+            held.end_instance(CAPSULE_STOPPED, "test cleanup").await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn routes_stop_ticket_wait_is_bounded_and_first_commit_releases_it() {
+        for commit in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (runtime, component) = retention_runtime(&dir).await;
+            let (held, _) = retained_activation(&runtime, component, "bounded-stop").await;
+            let first = OpenStop::stage(&held.stop, "user");
+            let second = OpenStop::stage(&held.stop, "other");
+            let waiting = held.wait_for_open_stops(true);
+            tokio::pin!(waiting);
+            use std::future::Future;
+            use std::task::Poll;
+            assert!(
+                std::future::poll_fn(|cx| Poll::Ready(waiting.as_mut().poll(cx)))
+                    .await
+                    .is_pending()
+            );
+            if commit {
+                first.commit();
+            } else {
+                tokio::time::advance(std::time::Duration::from_secs(41)).await;
+                drop(first);
+            }
+            assert!(
+                std::future::poll_fn(|cx| Poll::Ready(waiting.as_mut().poll(cx)))
+                    .await
+                    .is_ready(),
+                "first commit or the 40 s cleanup bound releases an open second ticket"
+            );
+            drop(second);
+        }
+    }
+
+    #[test]
+    fn routes_stop_intent_and_exit_share_one_order() {
+        for exit_first in [false, true] {
+            let stop = Arc::new(ActivationStop::new(None));
+            if exit_first {
+                stop.order.observe_exit();
+            }
+            let ticket = OpenStop::stage(&stop, "user");
+            stop.order.observe_exit();
+            ticket.commit();
+            assert_eq!(
+                stop.cause().as_deref(),
+                (!exit_first).then_some("stopped: user")
+            );
+        }
+    }
+
+    #[test]
+    fn routes_withdrawn_stop_cannot_authorize_a_late_stop() {
+        let stop = Arc::new(ActivationStop::new(None));
+        let withdrawn = OpenStop::stage(&stop, "withdrawn");
+        stop.order.observe_exit();
+        drop(withdrawn);
+        OpenStop::stage(&stop, "late").commit();
+        assert!(
+            stop.cause().is_none(),
+            "only an accepted pre-exit intent can own the end"
+        );
+    }
+
     /// The instant the end recorded, read from the registry map itself: a
     /// listing would prune.
     async fn recorded_end(runtime: &Runtime, id: &str) -> std::time::Instant {
@@ -6527,10 +7725,10 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn start_loaded_refuses_a_non_component_on_the_token_path() {
-        let (runtime, _dir) = test_runtime().await;
+        let (runtime, dir) = test_runtime().await;
         let agent = "agent:v2:0123456789abcdef0123456789abcdef";
         let token = runtime
-            .admit_live_run(agent)
+            .admit_live_run(agent, StartStamp { plane: 0, agent: 0 }, dir.path())
             .expect("the token path has a token");
         let mut manifest: CapsuleManifest =
             serde_json::from_str(&component_manifest_json("plain-wasm")).unwrap();
@@ -6686,6 +7884,7 @@ pub(crate) mod tests {
             model_content: None,
             agent: None,
             asks: Vec::new(),
+            access: None,
             signature: None,
         }
     }
@@ -6715,7 +7914,7 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
             let result = runtime
-                .verify_capsule_signature(&unsigned_manifest(), temp_dir.path(), None)
+                .verify_capsule_signature(&unsigned_manifest(), temp_dir.path(), None, None)
                 .await;
             assert_eq!(result.is_ok(), dev_mode, "{result:?}");
         }
@@ -6761,7 +7960,6 @@ pub(crate) mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn installed_release_refuses_unsigned_and_foreign_signed_local_capsules() {
-        let mut home = crate::installed_release::tests::Fixture::new();
         let fixture =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/components/bus-v1");
         let manifest_json = std::fs::read(fixture.join("capsule.json")).unwrap();
@@ -6773,28 +7971,19 @@ pub(crate) mod tests {
             std::fs::write(dir.join("capsule.json"), &manifest_json).unwrap();
             std::fs::write(dir.join(&manifest.entrypoint), entrypoint).unwrap();
         };
-        let (cid, sha256) = ("bafkreirelease", "ab".repeat(32));
-        std::fs::write(
-            home.data.join("components.json"),
-            serde_json::to_vec(&serde_json::json!({
-                "external": {(&name): {
-                    "install_path": format!("capsules/{name}"),
-                    "platforms": {(crate::setup::detect_platform()): {
-                        "cid": cid, "checksum": format!("sha256:{sha256}"),
-                        "extract_path": format!("capsules/{name}")
-                    }}
-                }},
-                "capsules": {(&name): {"cid": cid, "sha256": sha256}},
-                "profiles": {}
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        home.bind_components();
+        let archive = crate::setup::tests::pack_manifest(
+            &serde_json::from_slice(&manifest_json).unwrap(),
+            &[(&manifest.entrypoint, entrypoint)],
+        );
+        let (home, admission, _) = crate::setup::release_closure_tests::signed_closure_with_seed(
+            &[(name.clone(), archive.clone())],
+            &[],
+            &[],
+            Some([71; 32]),
+        );
+        crate::setup::release_closure_tests::install_row(&home, &admission, &name, &archive, true)
+            .await;
         let release_dir = home.data.join("capsules").join(&name);
-        install(&release_dir);
-        std::fs::write(release_dir.join(".elastos-cid"), cid).unwrap();
-        std::fs::write(release_dir.join(".elastos-artifact-sha256"), &sha256).unwrap();
         let local_dir = home.data.join("local").join(&name);
         install(&local_dir);
 
@@ -6814,13 +8003,23 @@ pub(crate) mod tests {
         // The installed signed release is named as such, not as a key or dev.
         assert_eq!(
             runtime
-                .verify_capsule_signature(&manifest, &release_dir, None)
+                .verify_capsule_signature(
+                    &manifest,
+                    &release_dir,
+                    None,
+                    Some(&serde_json::to_vec(&manifest).unwrap())
+                )
                 .await
                 .unwrap(),
             Signer::InstalledRelease
         );
         let error = runtime
-            .verify_capsule_signature(&manifest, &local_dir, None)
+            .verify_capsule_signature(
+                &manifest,
+                &local_dir,
+                None,
+                Some(&serde_json::to_vec(&manifest).unwrap()),
+            )
             .await
             .unwrap_err();
         assert!(
@@ -6835,7 +8034,12 @@ pub(crate) mod tests {
             kind: elastos_common::AgentKind::Agent,
         });
         let error = runtime
-            .verify_capsule_signature(&declared, &release_dir, None)
+            .verify_capsule_signature(
+                &declared,
+                &release_dir,
+                None,
+                Some(&serde_json::to_vec(&manifest).unwrap()),
+            )
             .await
             .unwrap_err();
         let expected = format!(
@@ -6856,11 +8060,21 @@ pub(crate) mod tests {
         };
         // The fixture release is signed by key 71.
         runtime
-            .verify_capsule_signature(&signed_by(71), &local_dir, None)
+            .verify_capsule_signature(
+                &signed_by(71),
+                &local_dir,
+                None,
+                Some(&serde_json::to_vec(&signed_by(71)).unwrap()),
+            )
             .await
             .unwrap();
         let error = runtime
-            .verify_capsule_signature(&signed_by(9), &local_dir, None)
+            .verify_capsule_signature(
+                &signed_by(9),
+                &local_dir,
+                None,
+                Some(&serde_json::to_vec(&signed_by(9)).unwrap()),
+            )
             .await
             .unwrap_err();
         assert!(error.to_string().contains("verification failed"), "{error}");
@@ -6868,9 +8082,201 @@ pub(crate) mod tests {
         // A release capsule whose CID receipt no longer matches is refused too.
         std::fs::write(release_dir.join(".elastos-cid"), "bafkreiother").unwrap();
         assert!(runtime
-            .verify_capsule_signature(&manifest, &release_dir, None)
+            .verify_capsule_signature(
+                &manifest,
+                &release_dir,
+                None,
+                Some(&serde_json::to_vec(&manifest).unwrap())
+            )
             .await
             .is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn installed_release_folder_start_enforces_signed_record_bundle_cid() {
+        use elastos_runtime::signature::{sign_capsule, SigningKey};
+        use sha2::Digest;
+
+        let key = SigningKey::from_bytes(&[71; 32]);
+        let wasm = quiet_component();
+        let mut manifest: CapsuleManifest =
+            serde_json::from_str(&component_manifest_json("release-app")).unwrap();
+        sign_capsule(&key, &mut manifest, &hash_content(&wasm)).unwrap();
+        assert!(manifest.signature.is_some());
+        let archive = crate::setup::tests::pack_manifest(
+            &serde_json::to_value(&manifest).unwrap(),
+            &[("app.component.wasm", &wasm), ("asset.bin", b"original")],
+        );
+        let (mut home, admission, _) =
+            crate::setup::release_closure_tests::signed_closure_with_seed(
+                &[("release-app".into(), archive.clone())],
+                &[],
+                &[],
+                Some([71; 32]),
+            );
+        crate::setup::release_closure_tests::install_row(
+            &home,
+            &admission,
+            "release-app",
+            &archive,
+            true,
+        )
+        .await;
+        let dest = home.data.join("capsules/release-app");
+        crate::setup::record_install_cid(&home.data, &dest, &dest);
+        let (runtime, _storage) = component_runtime().await;
+        runtime
+            .configure_capsule_admission(&home.data, &[], false)
+            .await
+            .unwrap();
+        runtime.run_local(&dest, Vec::new()).await.unwrap();
+        let (handle, signer) = runtime
+            .start_local_with_signer(&dest, Vec::new(), None, None, None)
+            .await
+            .unwrap();
+        let did = crate::crypto::encode_signing_key_did(&key);
+        assert_eq!(signer, Signer::Key { did });
+        assert_eq!(
+            wait_capsule_cause(&runtime, &handle.id.0).await,
+            CAUSE_COMPLETED
+        );
+        // Positive controls leave ended entries; refusal cases add no entries.
+        let completed_count = runtime.list_capsules().await.len();
+        let runtime = Arc::new(runtime);
+
+        let valid_release = std::fs::read(home.data.join("installation/release.json")).unwrap();
+        let valid_head = std::fs::read(home.data.join("installation/release-head.json")).unwrap();
+        let signed = |payload: serde_json::Value, domain: &str| {
+            let (signature, signer_did) = crate::crypto::domain_separated_sign(
+                &key,
+                domain,
+                &serde_json::to_vec(&payload).unwrap(),
+            );
+            serde_json::to_vec(&serde_json::json!({
+                "payload": payload, "signature": signature, "signer_did": signer_did
+            }))
+            .unwrap()
+        };
+        let mut release: serde_json::Value = serde_json::from_slice(&valid_release).unwrap();
+        let record = release["payload"]["capsule_records_v2"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|record| record["payload"]["name"] == "release-app")
+            .unwrap();
+        record["payload"]["bundle_cid"] = crate::bundle_admission::tests::CID_A.into();
+        *record = crate::capsule_record::signed_record_v2(&key, record["payload"].clone());
+        let wrong_release = signed(release["payload"].clone(), "elastos.release.v1");
+        let mut head: serde_json::Value = serde_json::from_slice(&valid_head).unwrap();
+        head["payload"]["latest_release_cid"] = crate::setup::catalog_head_cid(&wrong_release)
+            .unwrap()
+            .into();
+        head["payload"]["release_sha256"] =
+            hex::encode(sha2::Sha256::digest(&wrong_release)).into();
+        let wrong_head = signed(head["payload"].clone(), "elastos.release.head.v1");
+        let mut failures = Vec::new();
+        for case in [
+            "wrong record",
+            "changed asset",
+            "changed asset and install CID",
+        ] {
+            std::fs::remove_dir_all(home.data.join("installation")).unwrap();
+            if case == "wrong record" {
+                home.publish_exact("0.7.0", wrong_head.clone(), wrong_release.clone());
+            } else {
+                home.publish_exact("0.7.0", valid_head.clone(), valid_release.clone());
+                std::fs::write(dest.join("asset.bin"), b"changed").unwrap();
+                if case == "changed asset and install CID" {
+                    crate::setup::record_install_cid(&home.data, &dest, &dest);
+                }
+            }
+            home.publish_consumed();
+            for detached in [false, true] {
+                let runtime = Arc::clone(&runtime);
+                let dest = dest.clone();
+                // Collect each result even when the planted fault reaches the
+                // load panic, so a red run exercises all six refusal cases.
+                let result = tokio::spawn(async move {
+                    let _no_load = runtime.arm_live_run_panic("load");
+                    if detached {
+                        runtime
+                            .start_local_with_signer(&dest, Vec::new(), None, None, None)
+                            .await
+                            .map(|_| ())
+                    } else {
+                        runtime.run_local(&dest, Vec::new()).await.map(|_| ())
+                    }
+                })
+                .await;
+                let expected = "installed folder differs from the signed capsule record bundle CID for release-app";
+                if !matches!(&result, Ok(Err(error)) if error.to_string().contains(expected)) {
+                    failures.push(format!("{case}, detached={detached}: {result:?}"));
+                }
+            }
+            let capsules = runtime.list_capsules().await;
+            assert_eq!(capsules.len(), completed_count);
+            assert!(capsules.iter().all(|capsule| capsule.ended_at.is_some()));
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_signature_manifest_fails_closed() {
+        let (runtime, temp) = test_runtime().await;
+        let key = elastos_runtime::signature::SigningKey::from_bytes(&[71; 32]);
+        runtime
+            .configure_capsule_admission(
+                temp.path(),
+                &[hex::encode(key.verifying_key().to_bytes())],
+                false,
+            )
+            .await
+            .unwrap();
+        let mut manifest = unsigned_manifest();
+        elastos_runtime::signature::sign_capsule(&key, &mut manifest, &hash_content(b"entry"))
+            .unwrap();
+        let error = runtime
+            .verify_capsule_signature(&manifest, temp.path(), Some(b"entry"), None)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("Failed to read capsule.json"),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_retired_source_publisher_cannot_sign_a_launch() {
+        let home = crate::installed_release::tests::Fixture::new();
+        let path = home.data.join("sources.json");
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let retired = elastos_runtime::signature::SigningKey::from_bytes(&[9; 32]);
+        config["sources"][0]["publisher_dids"]
+            .as_array_mut()
+            .unwrap()
+            .push(crate::crypto::encode_signing_key_did(&retired).into());
+        std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+        let (runtime, _temp) = test_runtime().await;
+        runtime
+            .configure_capsule_admission(&home.data, &[], false)
+            .await
+            .unwrap();
+        assert_eq!(
+            runtime.publisher_keys().await,
+            vec![elastos_runtime::signature::SigningKey::from_bytes(&[71; 32]).verifying_key()]
+        );
+        let mut manifest = unsigned_manifest();
+        elastos_runtime::signature::sign_capsule(&retired, &mut manifest, &hash_content(b"entry"))
+            .unwrap();
+        let bytes = serde_json::to_vec(&manifest).unwrap();
+        let error = runtime
+            .verify_capsule_signature(&manifest, &home.data, Some(b"entry"), Some(&bytes))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("installed publisher"), "{error}");
     }
 
     /// A signed capsule names its signer by the matched key's DID; dev_mode's
@@ -6901,7 +8307,12 @@ pub(crate) mod tests {
 
         let expected_did = elastos_identity::encode_did_key(&key.verifying_key()).unwrap();
         let signer = runtime
-            .verify_capsule_signature(&manifest, &dir, None)
+            .verify_capsule_signature(
+                &manifest,
+                &dir,
+                None,
+                Some(&serde_json::to_vec(&manifest).unwrap()),
+            )
             .await
             .unwrap();
         assert_eq!(signer, Signer::Key { did: expected_did });
@@ -6916,7 +8327,12 @@ pub(crate) mod tests {
         for capsule in [unsigned_manifest(), manifest] {
             assert_eq!(
                 runtime
-                    .verify_capsule_signature(&capsule, &dir, None)
+                    .verify_capsule_signature(
+                        &capsule,
+                        &dir,
+                        None,
+                        Some(&serde_json::to_vec(&capsule).unwrap())
+                    )
                     .await
                     .unwrap(),
                 Signer::UnsignedDev
@@ -6946,16 +8362,27 @@ pub(crate) mod tests {
         elastos_runtime::signature::sign_capsule(&key, &mut manifest, &hash_content(signed))
             .unwrap();
 
-        // The file was replaced after the read: the signed bytes in hand still pass.
+        // Both files changed after admission; the signed bytes in hand still pass.
         std::fs::write(dir.join("main.wasm"), other).unwrap();
+        std::fs::write(dir.join("capsule.json"), b"replaced after admission").unwrap();
         runtime
-            .verify_capsule_signature(&manifest, &dir, Some(signed))
+            .verify_capsule_signature(
+                &manifest,
+                &dir,
+                Some(signed),
+                Some(&serde_json::to_vec(&manifest).unwrap()),
+            )
             .await
             .expect("the signed bytes that were read pass");
         // The file still holds the signed bytes, but other bytes were read: refused.
         std::fs::write(dir.join("main.wasm"), signed).unwrap();
         let error = runtime
-            .verify_capsule_signature(&manifest, &dir, Some(other))
+            .verify_capsule_signature(
+                &manifest,
+                &dir,
+                Some(other),
+                Some(&serde_json::to_vec(&manifest).unwrap()),
+            )
             .await
             .unwrap_err();
         assert!(
@@ -7272,12 +8699,18 @@ pub(crate) mod tests {
         assert_eq!(handle.manifest.name, "installed-folder");
 
         let (_handle, signer) = runtime
-            .start_local_with_signer(&capsule_dir, Vec::new(), None, None)
+            .start_local_with_signer(&capsule_dir, Vec::new(), None, None, None)
             .await
             .expect("the route starts an installed folder");
         assert_eq!(signer, Signer::Key { did });
         assert!(runtime
-            .start_local_with_signer(&capsule_dir, Vec::new(), None, Some("another-capsule"))
+            .start_local_with_signer(
+                &capsule_dir,
+                Vec::new(),
+                None,
+                Some("another-capsule"),
+                None
+            )
             .await
             .is_err());
     }
@@ -7396,7 +8829,7 @@ pub(crate) mod tests {
             .expect_err("the CLI refuses a folder no install recorded")
             .to_string();
         let route = runtime
-            .start_local_with_signer(&capsule_dir, Vec::new(), None, None)
+            .start_local_with_signer(&capsule_dir, Vec::new(), None, None, None)
             .await
             .map(|_| ())
             .expect_err("the route refuses a folder no install recorded")
@@ -7468,7 +8901,7 @@ pub(crate) mod tests {
             .expect_err("the CLI refuses it")
             .to_string();
         let route = runtime
-            .start_local_with_signer(&capsule_dir, Vec::new(), None, None)
+            .start_local_with_signer(&capsule_dir, Vec::new(), None, None, None)
             .await
             .map(|_| ())
             .expect_err("the route refuses it")
@@ -7565,6 +8998,26 @@ pub(crate) mod tests {
         )
         .unwrap();
         (runtime, temp_dir, dir, loads)
+    }
+
+    /// Upstream 2.0.2's row, on the fork's launch-route entry
+    /// (`start_local_with_signer` carries the route's grant name).
+    #[tokio::test]
+    async fn runtime_launch_requires_the_authorized_manifest_name() {
+        let (runtime, _temp, dir, loads) = entrypoint_fixture(true).await;
+        std::fs::write(dir.join("rootfs.ext4"), b"vm image bytes").unwrap();
+        // Runtime requires the manifest name authorized by the route.
+        let error = runtime
+            .start_local_with_signer(&dir, Vec::new(), None, Some("authorized-capsule"), None)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("launch grant mismatch"));
+        assert_eq!(loads.load(Ordering::SeqCst), 0);
+        runtime
+            .start_local_with_signer(&dir, Vec::new(), None, Some("entrypoint-kind"), None)
+            .await
+            .unwrap();
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -8037,6 +9490,38 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
         }
+        // The model path is not available in this journey: the fixture denies
+        // the guest's model asks, so the guest falls back to its fixed
+        // planner and still submits the plan it asked to submit.
+        let pending_store = fx.pending_store.clone();
+        let deny_model_asks = tokio::spawn(async move {
+            for _ in 0..500 {
+                if let Some(pending) = pending_store
+                    .list_pending()
+                    .await
+                    .into_iter()
+                    .find(|pending| pending.resource.as_str().starts_with("elastos://model/"))
+                {
+                    pending_store
+                        .deny_request_by(pending.id.as_str(), "not now", Settler::Shell)
+                        .await
+                        .unwrap();
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            panic!("the guest did not ask for a model grant");
+        });
+        deny_model_asks.await.unwrap();
+        // The guest now waits for the owner's decision on its plan. The owner
+        // refuses it, which needs no passkey and has no document effect.
+        let request_id = agent_host_plan_request(&fx).await;
+        crate::api::gateway::deny_agent_plan_request(
+            &fx.data_dir,
+            &fx._home.owner.principal_id,
+            &request_id,
+        )
+        .unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(10), launch)
             .await
             .expect("the agent host must finish after its grants")
@@ -8081,6 +9566,41 @@ pub(crate) mod tests {
             outcomes.contains(&("read".to_string(), "ok".to_string())),
             "{outcomes:?}"
         );
+        let block = crate::api::gateway::agent_plan_approval_block(&fx.data_dir, &request_id)
+            .expect("the refused plan cannot be approved");
+        assert!(block.contains("denied"), "{block}");
+        let document = format!("{root}/Documents/note.txt");
+        let document =
+            elastos_common::localhost::rooted_localhost_fs_path(&fx.data_dir, &document).unwrap();
+        assert!(!document.exists(), "a refused plan writes no document");
+    }
+
+    /// The request id of the guest's submitted plan, read from the owner's
+    /// Inbox card once the guest has submitted it.
+    #[cfg(unix)]
+    async fn agent_host_plan_request(fx: &AgentHostRuntime) -> String {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let cards = crate::api::gateway::inbox_request_entries_for_test(
+                    &fx.data_dir,
+                    &fx._home.owner.principal_id,
+                    Some(&fx._home.owner.proof_binding_id),
+                    crate::auth::PrincipalKind::Human,
+                )
+                .await;
+                let card = cards.iter().find_map(|(id, kind, _)| {
+                    (kind == "agent_plan")
+                        .then(|| id.strip_prefix("agent-plan-request:"))
+                        .flatten()
+                });
+                if let Some(request_id) = card {
+                    break request_id.to_string();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the agent host must submit its plan to the owner")
     }
 
     /// A journal written by the agent host's format 1 encoder (examples/
@@ -8251,7 +9771,9 @@ pub(crate) mod tests {
         );
         let registry = Arc::new(ProviderRegistry::new());
         let provider = Arc::new(BusConformanceProvider::default());
-        registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
         runtime
             .set_provider_registry(
                 registry,
@@ -8443,7 +9965,9 @@ pub(crate) mod tests {
         );
         let registry = Arc::new(ProviderRegistry::new());
         let provider = Arc::new(BusConformanceProvider::default());
-        registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
         runtime
             .set_provider_registry(
                 registry.clone(),
@@ -8711,7 +10235,9 @@ pub(crate) mod tests {
         );
         let registry = Arc::new(ProviderRegistry::new());
         let provider = Arc::new(BusConformanceProvider::default());
-        registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
         runtime
             .set_provider_registry(
                 registry,
@@ -8845,7 +10371,9 @@ pub(crate) mod tests {
         );
         let registry = Arc::new(ProviderRegistry::new());
         let provider = Arc::new(BusConformanceProvider::default());
-        registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
         runtime
             .set_provider_registry(
                 registry,
@@ -9007,7 +10535,7 @@ pub(crate) mod tests {
     /// records; a later stop raises the same flag and changes nothing else.
     #[test]
     fn a_later_stop_keeps_the_first_cause() {
-        let stop = ActivationStop::new();
+        let stop = ActivationStop::new(Some(std::path::PathBuf::from("/plan-wait-unit-test")));
         assert_eq!(stop.cause(), None);
         stop.request("first");
         assert!(stop.flag.requested.load(Ordering::Acquire));
@@ -9059,6 +10587,278 @@ pub(crate) mod tests {
             _ => source.to_string(),
         };
         wat::parse_str(source).expect("v2 home guest")
+    }
+
+    /// P2-8: a paid Bus v2 component, signed by a trusted publisher and
+    /// installed, does not start on the launch route while nothing checks
+    /// that the holder owns its item. It is refused by name before any load.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_paid_v2_component_is_refused_before_load_until_access_is_enforced() {
+        let (runtime, temp) = component_runtime().await;
+        let key = elastos_runtime::signature::SigningKey::from_bytes(&[73; 32]);
+        runtime
+            .configure_capsule_admission(
+                temp.path(),
+                &[hex::encode(key.verifying_key().to_bytes())],
+                false,
+            )
+            .await
+            .unwrap();
+        let bytes = wat::parse_str(include_str!(
+            "../../../tests/fixtures/components/v2-context.wat"
+        ))
+        .unwrap();
+        let folder = temp.path().join("paid");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut manifest: CapsuleManifest =
+            serde_json::from_str(&component_manifest_json("paid")).unwrap();
+        manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
+        manifest.wit_world_sha256 = Some(elastos_bus_v2_wit_sha256());
+        manifest.access = Some(elastos_common::AccessPolicy {
+            chain: "base-mainnet".to_string(),
+            contract: format!("0x{}", "ab".repeat(20)),
+            item_id: "7".to_string(),
+        });
+        manifest.validate().expect("a valid signed access policy");
+        elastos_runtime::signature::sign_capsule(&key, &mut manifest, &hash_content(&bytes))
+            .unwrap();
+        std::fs::write(
+            folder.join("capsule.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(folder.join(&manifest.entrypoint), &bytes).unwrap();
+        crate::setup::record_install_cid(temp.path(), &folder, &folder);
+
+        let error = runtime
+            .start_local_with_signer(&folder, Vec::new(), None, None, None)
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("Invalid manifest: {ACCESS_NOT_ENFORCED}")
+        );
+        assert!(runtime.list_capsules().await.is_empty(), "nothing started");
+    }
+
+    /// The guest returns both context records through Wasmtime's task result.
+    /// Signed folder launches exercise run_signer's binding, including its
+    /// existing/absent device identity and the v1 path's independence from it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn v2_runtime_launch_context_is_isolated() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let (runtime, temp) = component_runtime().await;
+        let key = elastos_runtime::signature::SigningKey::from_bytes(&[71; 32]);
+        runtime
+            .configure_capsule_admission(
+                temp.path(),
+                &[hex::encode(key.verifying_key().to_bytes())],
+                false,
+            )
+            .await
+            .unwrap();
+        let bytes = wat::parse_str(include_str!(
+            "../../../tests/fixtures/components/v2-context.wat"
+        ))
+        .unwrap();
+        let mut folders = Vec::new();
+        for name in ["first", "second"] {
+            let folder = temp.path().join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            let mut manifest: CapsuleManifest =
+                serde_json::from_str(&component_manifest_json("agent-host")).unwrap();
+            manifest.description = Some(name.to_string());
+            manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
+            manifest.wit_world_sha256 = Some(elastos_bus_v2_wit_sha256());
+            elastos_runtime::signature::sign_capsule(&key, &mut manifest, &hash_content(&bytes))
+                .unwrap();
+            std::fs::write(
+                folder.join("capsule.json"),
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(folder.join(&manifest.entrypoint), &bytes).unwrap();
+            crate::setup::record_install_cid(temp.path(), &folder, &folder);
+            let cid = crate::stage_cmd::bundle_cid(&folder).unwrap();
+            folders.push((folder, cid));
+        }
+        assert_ne!(folders[0].1, folders[1].1);
+        // Neither launch creates identity files. Then both see the existing DID.
+        for existing in [false, true] {
+            let device = if existing {
+                elastos_identity::store::load_or_create_did(temp.path())
+                    .unwrap()
+                    .1
+            } else {
+                "-".into()
+            };
+            let mut handles = Vec::new();
+            for (folder, _) in &folders {
+                let (handle, _) = runtime
+                    .run_local_with_signer(folder, Vec::new(), None)
+                    .await
+                    .unwrap();
+                handles.push(handle);
+            }
+            assert_ne!(handles[0].id, handles[1].id);
+            for handle in &handles {
+                wait_v2_status(&runtime, handle.id.as_str(), true).await;
+            }
+            for handle in &handles {
+                runtime
+                    .component_provider
+                    .as_ref()
+                    .unwrap()
+                    .deliver_grant_revoked(&handle.id, "context-probe")
+                    .await
+                    .unwrap();
+            }
+            for (handle, (_, cid)) in handles.iter().zip(&folders) {
+                let ended = wait_v2_status(&runtime, handle.id.as_str(), false).await;
+                let report = format!("{cid}|{0}|{0}|{device}", handle.id.0);
+                assert!(
+                    ended.cause.as_deref().unwrap().contains(&report),
+                    "{ended:?}"
+                );
+                runtime
+                    .component_provider
+                    .as_ref()
+                    .unwrap()
+                    .stop(handle)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(temp.path().join("identity").exists(), existing);
+        }
+        let identity = temp.path().join("identity");
+        let device_key = identity.join("device.key");
+        let lock = identity.join("identity.lock");
+        let held_lock = temp.path().join("held-identity.lock");
+        std::fs::rename(&lock, &held_lock).unwrap();
+        assert!(runtime
+            .run_local_with_signer(&folders[0].0, Vec::new(), None)
+            .await
+            .is_err());
+        assert!(!lock.exists());
+        std::fs::rename(&held_lock, &lock).unwrap();
+        // A permissive key and a symlinked identity directory each fail closed.
+        std::fs::set_permissions(&device_key, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let error = runtime
+            .run_local_with_signer(&folders[0].0, Vec::new(), None)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("owner-only"), "{error}");
+        std::fs::set_permissions(&device_key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let held_identity = temp.path().join("held-identity");
+        std::fs::rename(&identity, &held_identity).unwrap();
+        symlink(&held_identity, &identity).unwrap();
+        assert!(runtime
+            .run_local_with_signer(&folders[0].0, Vec::new(), None)
+            .await
+            .is_err());
+        // Bus v1 owns no launch device context, so the same unsafe path is irrelevant.
+        let v1 = temp.path().join("legacy");
+        signed_component_folder(&v1, "legacy", &key);
+        crate::setup::record_install_cid(temp.path(), &v1, &v1);
+        runtime
+            .run_local_with_signer(&v1, Vec::new(), None)
+            .await
+            .unwrap();
+        // A by-CID start consumes the narrow bundle manifest and its external signature.
+        std::fs::write(v1.join("capsule.json"), component_manifest_json("legacy")).unwrap();
+        let cid = crate::stage_cmd::bundle_cid(&v1).unwrap();
+        let signature = temp.path().join("legacy-bundle.sig.json");
+        std::fs::write(
+            &signature,
+            crate::bundle_admission::tests::signed(&cid, &key),
+        )
+        .unwrap();
+        crate::stage_cmd::stage_bundle(&runtime, temp.path(), &v1, &signature)
+            .await
+            .unwrap();
+        runtime
+            .run_by_bundle(temp.path(), &cid, Vec::new(), None)
+            .await
+            .unwrap();
+        std::fs::remove_file(&identity).unwrap();
+        std::fs::rename(&held_identity, &identity).unwrap();
+        // With agents built, the admitted path carries the walked CID and
+        // resolves its device from this Runtime's Home, independent of folders.
+        for (folder, _) in &folders {
+            let mut manifest: CapsuleManifest =
+                serde_json::from_slice(&std::fs::read(folder.join("capsule.json")).unwrap())
+                    .unwrap();
+            manifest.agent = Some(elastos_common::AgentDeclaration {
+                kind: elastos_common::AgentKind::Agent,
+            });
+            elastos_runtime::signature::sign_capsule(&key, &mut manifest, &hash_content(&bytes))
+                .unwrap();
+            std::fs::write(
+                folder.join("capsule.json"),
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .unwrap();
+            let cid = crate::stage_cmd::bundle_cid(folder).unwrap();
+            let Some((home, agents)) = crate::agents::tests::home_with_agents_if_built(1, &cid)
+            else {
+                continue;
+            };
+            let device = elastos_identity::store::load_or_create_did(home.path())
+                .unwrap()
+                .1;
+            let audit = Arc::new(elastos_runtime::primitives::audit::AuditLog::new());
+            runtime
+                .set_provider_registry(
+                    Arc::new(ProviderRegistry::new()),
+                    Arc::new(elastos_runtime::capability::CapabilityManager::new(
+                        Arc::new(elastos_runtime::capability::CapabilityStore::new()),
+                        audit.clone(),
+                        Arc::new(elastos_runtime::primitives::metrics::MetricsManager::new()),
+                    )),
+                    Arc::new(elastos_runtime::capability::pending::PendingRequestStore::new(audit)),
+                    home.path().to_path_buf(),
+                )
+                .await;
+            let admission = crate::agent_admission::admit_launch(
+                home.path(),
+                home.path(),
+                Some(crate::agents::tests::OWNER_ID),
+                Some(&agents[0]),
+                crate::agent_admission::walk_launch(folder).unwrap(),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(admission.bundle_cid(), cid);
+            let (handle, _) = runtime
+                .run_local_admitted(folder, Vec::new(), admission)
+                .await
+                .unwrap();
+            wait_v2_status(&runtime, handle.id.as_str(), true).await;
+            runtime
+                .component_provider
+                .as_ref()
+                .unwrap()
+                .deliver_grant_revoked(&handle.id, "context-probe")
+                .await
+                .unwrap();
+            let ended = wait_v2_status(&runtime, handle.id.as_str(), false).await;
+            let report = format!("{cid}|{0}|{0}|{device}", handle.id.0);
+            assert!(
+                ended.cause.as_deref().unwrap().contains(&report),
+                "{ended:?}"
+            );
+            runtime
+                .component_provider
+                .as_ref()
+                .unwrap()
+                .stop(&handle)
+                .await
+                .unwrap();
+        }
     }
 
     /// Loads a v2 guest, registers it, and lets the watcher start it.
@@ -9461,8 +11261,43 @@ pub(crate) mod tests {
     /// A v1 bridge future runs on the `spawn_blocking` thread that called it.
     /// That thread has a runtime handle entered, so a choice made by
     /// `Handle::try_current` would add a thread for the call.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn v1_bridge_on_a_blocking_thread_adds_no_thread() {
+    ///
+    /// The thread count is for the whole process, and other tests start
+    /// threads at any time. So the measurement runs in a fresh process of
+    /// this test binary with only this test selected: every thread there
+    /// belongs to this test, and any thread the bridge starts is counted.
+    #[test]
+    fn v1_bridge_on_a_blocking_thread_adds_no_thread() {
+        const CHILD: &str = "ELASTOS_TEST_V1_BRIDGE_THREAD_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let qualified = concat!(
+                module_path!(),
+                "::v1_bridge_on_a_blocking_thread_adds_no_thread"
+            );
+            let name = qualified.split_once("::").unwrap().1;
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--test-threads=1", "--color", "never"])
+                .env(CHILD, "1")
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed;"),
+                "the measuring process failed or did not run the test\n{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(v1_bridge_on_a_blocking_thread_measured());
+    }
+
+    async fn v1_bridge_on_a_blocking_thread_measured() {
         let handle = tokio::runtime::Handle::current();
         let joined = tokio::task::spawn_blocking(move || {
             assert!(
@@ -9507,7 +11342,7 @@ pub(crate) mod tests {
         .unwrap();
         std::fs::write(folder.join("app.component.wasm"), quiet_component()).unwrap();
         let (handle, _) = runtime
-            .start_local_with_signer(&folder, Vec::new(), None, None)
+            .start_local_with_signer(&folder, Vec::new(), None, None, None)
             .await
             .expect("the quiet guest starts");
         handle.id.0
@@ -9635,7 +11470,7 @@ pub(crate) mod tests {
         std::fs::write(folder.join("capsule.json"), component_manifest_json(name)).unwrap();
         std::fs::write(folder.join("app.component.wasm"), bytes).unwrap();
         let (handle, _) = runtime
-            .start_local_with_signer(&folder, Vec::new(), None, None)
+            .start_local_with_signer(&folder, Vec::new(), None, None, None)
             .await
             .expect("the guest starts");
         handle.id.0
@@ -9881,7 +11716,7 @@ pub(crate) mod tests {
         std::fs::write(folder.join("capsule.json"), component_manifest_json(name)).unwrap();
         std::fs::write(folder.join("app.component.wasm"), bytes).unwrap();
         runtime
-            .start_local_with_signer(&folder, Vec::new(), None, None)
+            .start_local_with_signer(&folder, Vec::new(), None, None, None)
             .await
             .expect("the guest starts")
             .0

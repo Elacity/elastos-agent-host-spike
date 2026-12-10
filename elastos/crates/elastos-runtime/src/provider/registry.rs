@@ -7,7 +7,7 @@
 //! All first-party providers (did, peer, model) use the `elastos://` namespace
 //! exclusively: `elastos://did/*`, `elastos://peer/*`, `elastos://model/*`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -17,14 +17,62 @@ use tokio::sync::RwLock;
 use base64::Engine as _;
 use elastos_common::localhost::{parse_localhost_path, parse_localhost_uri};
 
-fn private_ipfs_operation(op: &str) -> bool {
+pub const STAGED_CONTENT_PUBLISH_OP: &str = "runtime_publish_staged_content";
+
+fn private_storage_operation(op: &str) -> bool {
     matches!(
         op,
-        "runtime_prepare_backend"
+        STAGED_CONTENT_PUBLISH_OP
+            | "runtime_prepare_backend"
             | "runtime_hash_staged_directory"
             | "runtime_check_capacity"
             | "runtime_add_local_object"
+            | "runtime_export_car"
+            | "runtime_public_import_car"
+            | "runtime_public_pin"
+            | "runtime_public_provide"
+            | "runtime_public_peers"
     )
+}
+
+/// The Runtime-only target of the public IPFS store, which the Home runs while
+/// the admin's consent is enabled. Only [`ProviderRegistry::send_public_ipfs`]
+/// reaches it.
+pub const PUBLIC_IPFS_TARGET: &str = "public-ipfs";
+
+/// The bound of a Runtime public Provide, the provider's own Provide deadline.
+const PUBLIC_IPFS_PROVIDE_TIMEOUT_SECS: u64 = 120;
+
+/// One request to the public IPFS store. Stop is not an op: it goes through
+/// [`ProviderRegistry::unregister_runtime_provider_target`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum PublicIpfsOp {
+    Init(serde_json::Value),
+    EnsureStarted,
+    Status,
+    ImportCar { root: String, car_base64: String },
+    Pin { cid: String },
+    Provide { cid: String },
+    Peers,
+}
+
+impl PublicIpfsOp {
+    fn request(self) -> serde_json::Value {
+        match self {
+            Self::Init(config) => serde_json::json!({"op":"init","config":config}),
+            Self::EnsureStarted => serde_json::json!({"op":"ensure_started"}),
+            Self::Status => serde_json::json!({"op":"status"}),
+            Self::ImportCar { root, car_base64 } => serde_json::json!({
+                "op":"runtime_public_import_car","root":root,"car_base64":car_base64
+            }),
+            Self::Pin { cid } => serde_json::json!({"op":"runtime_public_pin","cid":cid}),
+            Self::Provide { cid } => serde_json::json!({
+                "op":"runtime_public_provide","cid":cid,
+                "timeout_secs":PUBLIC_IPFS_PROVIDE_TIMEOUT_SECS
+            }),
+            Self::Peers => serde_json::json!({"op":"runtime_public_peers"}),
+        }
+    }
 }
 
 fn private_ipfs_unavailable() -> ProviderError {
@@ -32,7 +80,10 @@ fn private_ipfs_unavailable() -> ProviderError {
 }
 
 fn private_provider_configuration(target: &str, op: &str) -> bool {
-    (target.eq_ignore_ascii_case("model") || target.eq_ignore_ascii_case("ipfs")) && op == "init"
+    ["model", "ipfs", "chain", PUBLIC_IPFS_TARGET]
+        .iter()
+        .any(|private| target.eq_ignore_ascii_case(private))
+        && op == "init"
 }
 
 fn model_index_stream(invocation: &ProviderInvocation) -> bool {
@@ -301,6 +352,27 @@ pub enum ProviderError {
     NotEnoughFreeSpace(elastos_common::NotEnoughFreeSpace),
 }
 
+/// The caller may restore staged files only while Init remains unaccepted.
+#[derive(Debug)]
+pub enum ModelRefreshError {
+    BeforeProviderAccept(ProviderError),
+    /// Acceptance confirmed, or transport loss makes acceptance uncertain.
+    AfterProviderAccept(ProviderError),
+}
+impl From<ProviderError> for ModelRefreshError {
+    fn from(error: ProviderError) -> Self {
+        Self::BeforeProviderAccept(error)
+    }
+}
+impl std::fmt::Display for ModelRefreshError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BeforeProviderAccept(error) | Self::AfterProviderAccept(error) => error.fmt(f),
+        }
+    }
+}
+impl std::error::Error for ModelRefreshError {}
+
 /// Provider-to-provider invocation transfer contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderTransfer {
@@ -341,6 +413,10 @@ pub enum ProviderCarrierRoute {
         peer_did: Option<String>,
         /// Optional per-hop timeout. Runtime rejects zero-duration values.
         timeout_ms: Option<u64>,
+        /// Optional bound on the wait for the peer's answer, as on
+        /// [`Self::PeerDid`] (Plan B T4.3, S4-Q7). `None` keeps the
+        /// Carrier's open-ended answer wait.
+        reply_wait_ms: Option<u64>,
     },
     /// Internal Carrier peer-DID route. Runtime resolves addressing privately.
     PeerDid {
@@ -355,10 +431,34 @@ pub enum ProviderCarrierRoute {
 }
 
 impl ProviderCarrierRoute {
+    /// A connect-ticket route. Build it here rather than as a literal, so a
+    /// field the route gains leaves every caller alone.
+    pub fn connect_ticket(
+        connect_ticket: String,
+        peer_did: Option<String>,
+        timeout_ms: Option<u64>,
+    ) -> Self {
+        Self::ConnectTicket {
+            connect_ticket,
+            peer_did,
+            timeout_ms,
+            reply_wait_ms: None,
+        }
+    }
+
     pub fn timeout_ms(&self) -> Option<u64> {
         match self {
             Self::ConnectTicket { timeout_ms, .. } | Self::PeerDid { timeout_ms, .. } => {
                 *timeout_ms
+            }
+        }
+    }
+
+    /// The bound on the wait for the peer's answer, on either route.
+    pub fn reply_wait_ms(&self) -> Option<u64> {
+        match self {
+            Self::ConnectTicket { reply_wait_ms, .. } | Self::PeerDid { reply_wait_ms, .. } => {
+                *reply_wait_ms
             }
         }
     }
@@ -676,11 +776,22 @@ pub trait Provider: Send + Sync {
     async fn shutdown(&self) -> Result<(), ProviderError> {
         Ok(())
     }
+
+    /// Ordinary scheme claims answer `<scheme>://`. A bundle namespace answers
+    /// only `elastos://<scheme>/...`.
+    fn top_level_scheme(&self) -> bool {
+        true
+    }
+
+    /// The scheme table refused this provider. Registration returns this name.
+    fn scheme_refusal(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 /// Reserved sub-provider names for `elastos://` hierarchical dispatch.
 /// Only these names can be registered as sub-providers (guards against typos).
-const RESERVED_SUB_NAMES: &[&str] = &[
+pub const RESERVED_SUB_NAMES: &[&str] = &[
     "peer",
     "did",
     "model",
@@ -696,40 +807,82 @@ const RESERVED_SUB_NAMES: &[&str] = &[
     "browser-engine",
     "wallet",
     "library",
-    "drm",
-    "rights",
-    "key",
-    "decrypt",
     "inspect",
     "availability",
     "block-graph",
     "object",
+    "collaboration-custody",
     "collaboration-direct",
     "collaboration-profile",
 ];
 
 /// Reserved names for provider targets that only Runtime invocation can reach.
-const RESERVED_RUNTIME_PROVIDER_TARGETS: &[&str] = &[
+pub const RESERVED_RUNTIME_PROVIDER_TARGETS: &[&str] = &[
     "protect",
     "media",
     "custody",
+    // Plan B T3.4: a pool member's viewing-session service.
+    "custody-pool",
     "protected-content-decrypt",
     "collaboration.history",
+    "collaboration.link.status",
     "collaboration.shared",
+    PUBLIC_IPFS_TARGET,
 ];
+
+/// Schemes a capsule or bundle claim cannot take. One list for admission,
+/// claim registration, and `elastos://` routing.
+pub const RESERVED_SCHEMES: &[&str] = &[
+    "launch",
+    "operator-drive-adapter",
+    "localhost",
+    "elastos",
+    "webspace",
+    "content",
+    "documents",
+    "inspect",
+    "collaboration",
+    "collaboration-direct",
+    "collaboration-profile",
+    // Legacy protected-content names that upstream 2.0.2 dropped from the
+    // reserved sub-provider names stay refused to capsule claims.
+    "drm",
+    "rights",
+    "key",
+    "decrypt",
+];
+
+/// A reserved scheme, sub-provider name, or Runtime-only target.
+pub fn scheme_is_reserved(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let name = name.as_str();
+    RESERVED_SCHEMES.contains(&name)
+        || RESERVED_SUB_NAMES.contains(&name)
+        || RESERVED_RUNTIME_PROVIDER_TARGETS.contains(&name)
+}
+
+fn bundle_namespace(name: &str) -> bool {
+    !scheme_is_reserved(name)
+}
+
+type SchemeClaim = (String, Arc<dyn Provider>);
 
 /// Registry of providers
 pub struct ProviderRegistry {
-    /// Map of scheme -> provider
-    providers: RwLock<HashMap<String, Arc<dyn Provider>>>,
+    /// Map of normalized scheme -> owner and provider
+    providers: RwLock<HashMap<String, SchemeClaim>>,
     /// Sub-providers for elastos:// hierarchical dispatch (e.g., elastos://peer/...)
-    sub_providers: RwLock<HashMap<String, SubProviderRegistration>>,
+    sub_providers: Arc<RwLock<HashMap<String, SubProviderRegistration>>>,
+    /// Model registration and accepted Init share one dispatch boundary.
+    model_slot: Arc<RwLock<()>>,
     /// Optional Carrier transport for Runtime-mediated provider invocation.
     carrier_invoker: RwLock<Option<Arc<dyn ProviderCarrierInvoker>>>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    local_model_sockets: RwLock<Option<LocalModelSocketPool>>,
+    local_model_sockets: Arc<RwLock<Option<LocalModelSocketPool>>>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    local_model_refresh: Mutex<()>,
+    pub(super) local_model_owner: RwLock<Option<super::engine_owner::EngineOwner>>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    local_model_refresh: Arc<Mutex<()>>,
     #[cfg(target_os = "macos")]
     hosted_model_socket: RwLock<Option<String>>,
 }
@@ -786,12 +939,15 @@ impl ProviderRegistry {
     pub fn new() -> Self {
         Self {
             providers: RwLock::new(HashMap::new()),
-            sub_providers: RwLock::new(HashMap::new()),
+            sub_providers: Arc::new(RwLock::new(HashMap::new())),
+            model_slot: Arc::new(RwLock::new(())),
             carrier_invoker: RwLock::new(None),
             #[cfg(any(target_os = "macos", target_os = "linux"))]
-            local_model_sockets: RwLock::new(None),
+            local_model_sockets: Arc::new(RwLock::new(None)),
             #[cfg(any(target_os = "macos", target_os = "linux"))]
-            local_model_refresh: Mutex::new(()),
+            local_model_owner: RwLock::new(None),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            local_model_refresh: Arc::new(Mutex::new(())),
             #[cfg(target_os = "macos")]
             hosted_model_socket: RwLock::new(None),
         }
@@ -808,6 +964,29 @@ impl ProviderRegistry {
             assigned: sockets,
             vacant,
         });
+    }
+
+    /// Engine status: how the running local engine is kept from host
+    /// networking. `Unavailable` reports a Linux host that refused the engine
+    /// its private network namespace; `None` means no engine is running.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub async fn local_engine_network_isolation(
+        &self,
+    ) -> Option<super::engine_plan::NetworkIsolation> {
+        let owner = self.local_model_owner.read().await.clone()?;
+        owner.network_isolation().await
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub async fn clear_local_model_ownership(&self) {
+        if let Some(owner) = self.local_model_owner.write().await.take() {
+            owner.provider_exited().await;
+        }
+        *self.local_model_sockets.write().await = None;
+        #[cfg(target_os = "macos")]
+        {
+            *self.hosted_model_socket.write().await = None;
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -891,35 +1070,81 @@ impl ProviderRegistry {
         invoker.remember_peer_ticket(peer_did, ticket).await
     }
 
-    /// Register a provider for its schemes
-    pub async fn register(&self, provider: Arc<dyn Provider>) {
-        let mut providers = self.providers.write().await;
-        for scheme in provider.schemes() {
-            tracing::info!(
-                "Registered provider '{}' for scheme '{}'",
-                provider.name(),
-                scheme
-            );
-            providers.insert(scheme.to_string(), provider.clone());
+    fn refused_scheme(provider: &dyn Provider) -> Result<(), ProviderError> {
+        match provider.scheme_refusal() {
+            Some(refusal) => Err(ProviderError::PermissionDenied(refusal.to_string())),
+            None => Ok(()),
         }
     }
 
-    /// Unregister a provider
-    pub async fn unregister(&self, scheme: &str) {
+    /// Claim every scheme atomically; replacement requires the same owner.
+    pub async fn register(
+        &self,
+        owner: &str,
+        provider: Arc<dyn Provider>,
+        replace_own: bool,
+    ) -> Result<(), ProviderError> {
+        Self::refused_scheme(provider.as_ref())?;
+        let schemes: Vec<String> = provider
+            .schemes()
+            .iter()
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
         let mut providers = self.providers.write().await;
-        if let Some(provider) = providers.remove(scheme) {
-            tracing::info!(
-                "Unregistered provider '{}' for scheme '{}'",
-                provider.name(),
-                scheme
-            );
+        let mut seen = std::collections::HashSet::new();
+        for scheme in &schemes {
+            if owner.trim().is_empty()
+                || scheme.trim().is_empty()
+                || scheme != scheme.trim()
+                || !seen.insert(scheme)
+            {
+                return Err(ProviderError::PermissionDenied(format!(
+                    "invalid claim '{scheme}'"
+                )));
+            }
+            if let Some((held, _)) = providers.get(scheme) {
+                if !replace_own || held != owner {
+                    return Err(ProviderError::PermissionDenied(format!(
+                        "scheme '{scheme}' is held by '{held}'"
+                    )));
+                }
+            }
         }
+        if schemes.is_empty() {
+            return Err(ProviderError::PermissionDenied("empty scheme claim".into()));
+        }
+        let displaced: Vec<_> = schemes
+            .into_iter()
+            .filter_map(|scheme| providers.insert(scheme, (owner.to_string(), provider.clone())))
+            .collect();
+        drop(providers);
+        drop(displaced);
+        Ok(())
+    }
+
+    /// Only the recorded owner may withdraw a claim; absent claims are settled.
+    pub async fn unregister(&self, owner: &str, scheme: &str) -> Result<(), ProviderError> {
+        let mut providers = self.providers.write().await;
+        let scheme = scheme.to_ascii_lowercase();
+        if let Some((held, _)) = providers.get(&scheme) {
+            if held != owner {
+                return Err(ProviderError::PermissionDenied(format!(
+                    "scheme '{scheme}' is owned by '{held}'"
+                )));
+            }
+        }
+        let displaced = providers.remove(&scheme);
+        drop(providers);
+        drop(displaced);
+        Ok(())
     }
 
     /// Get a provider for a scheme
     pub async fn get(&self, scheme: &str) -> Option<Arc<dyn Provider>> {
         let providers = self.providers.read().await;
-        providers.get(scheme).cloned()
+        providers
+            .get(&scheme.to_ascii_lowercase())
+            .map(|(_, provider)| provider.clone())
     }
 
     /// Register a sub-provider for `elastos://` hierarchical dispatch.
@@ -965,6 +1190,12 @@ impl ProviderRegistry {
         provider: Arc<dyn Provider>,
         visibility: ProviderTargetVisibility,
     ) -> Result<(), ProviderError> {
+        Self::refused_scheme(provider.as_ref())?;
+        let _model_slot = if name == "model" {
+            Some(self.model_slot.write().await)
+        } else {
+            None
+        };
         let mut sub_providers = self.sub_providers.write().await;
         if sub_providers.contains_key(&name) {
             let label = match visibility {
@@ -1029,6 +1260,11 @@ impl ProviderRegistry {
 
     async fn unregister_provider_target(&self, name: &str) -> Result<(), ProviderError> {
         let key = name.to_lowercase();
+        let _model_slot = if key == "model" {
+            Some(self.model_slot.write().await)
+        } else {
+            None
+        };
         let (provider, visibility) = {
             let mut sub_providers = self.sub_providers.write().await;
             let Some(entry) = sub_providers.get_mut(&key) else {
@@ -1084,6 +1320,11 @@ impl ProviderRegistry {
                     .unwrap_or(false);
                 if remove {
                     sub_providers.remove(&key);
+                }
+                drop(sub_providers);
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                if remove && key == "model" {
+                    self.clear_local_model_ownership().await;
                 }
                 match visibility {
                     ProviderTargetVisibility::CapsuleResource => tracing::info!(
@@ -1186,7 +1427,7 @@ impl ProviderRegistry {
         // elastos:// sub-dispatch: try sub-provider before main lookup
         if scheme == "elastos" {
             if let Some((sub_name, sub_path)) = Self::split_sub_path(&path) {
-                if let Some(provider) = self.get_sub_provider(sub_name).await {
+                if let Some(provider) = self.namespace_provider(sub_name).await {
                     let request = ResourceRequest {
                         uri: uri.to_string(),
                         _scheme: sub_name.to_string(),
@@ -1206,6 +1447,9 @@ impl ProviderRegistry {
             .get(&scheme)
             .await
             .ok_or_else(|| ProviderError::NoProvider(scheme.clone()))?;
+        if !provider.top_level_scheme() {
+            return Err(ProviderError::NoProvider(scheme));
+        }
 
         let request = ResourceRequest {
             uri: uri.to_string(),
@@ -1220,6 +1464,14 @@ impl ProviderRegistry {
         provider.handle(request).await
     }
 
+    async fn namespace_provider(&self, name: &str) -> Option<Arc<dyn Provider>> {
+        match self.get_sub_provider(name).await {
+            Some(provider) => Some(provider),
+            None if bundle_namespace(&name.to_ascii_lowercase()) => self.get(name).await,
+            None => None,
+        }
+    }
+
     /// Parse a URI into scheme and path
     fn parse_uri(uri: &str) -> Result<(String, String), ProviderError> {
         // Handle URIs like "localhost://Users/self/Documents/path" or "elastos://cid"
@@ -1230,7 +1482,7 @@ impl ProviderRegistry {
         }
 
         if let Some(pos) = uri.find("://") {
-            let scheme = uri[..pos].to_string();
+            let scheme = uri[..pos].to_ascii_lowercase();
             let path = uri[pos + 3..].to_string();
             Ok((scheme, path))
         } else {
@@ -1259,7 +1511,7 @@ impl ProviderRegistry {
     /// Check if a scheme has a registered provider
     pub async fn has_provider(&self, scheme: &str) -> bool {
         let providers = self.providers.read().await;
-        providers.contains_key(scheme)
+        providers.contains_key(&scheme.to_ascii_lowercase())
     }
 
     /// Check whether a Runtime-only provider target is ready for invocation.
@@ -1277,16 +1529,45 @@ impl ProviderRegistry {
         )
     }
 
+    /// Whether a Runtime-only provider target has any registration, Ready or
+    /// Settling. Read-only: the public store's closed-gate cleanup (META-PUBLIC
+    /// A5) uses it to find a registration in any state.
+    pub async fn has_runtime_provider_target_registration(&self, target: &str) -> bool {
+        let key = target.to_lowercase();
+        if !RESERVED_RUNTIME_PROVIDER_TARGETS.contains(&key.as_str()) {
+            return false;
+        }
+        matches!(
+            self.sub_providers.read().await.get(&key),
+            Some(
+                SubProviderRegistration::Ready {
+                    visibility: ProviderTargetVisibility::RuntimeOnly,
+                    ..
+                } | SubProviderRegistration::Settling {
+                    visibility: ProviderTargetVisibility::RuntimeOnly,
+                    ..
+                }
+            )
+        )
+    }
+
     /// Snapshot the routes actually registered in this Runtime process.
     pub async fn registrations(&self) -> Vec<ProviderRegistration> {
         let providers = self.providers.read().await;
         let sub_providers = self.sub_providers.read().await;
         let mut registrations = providers
             .iter()
-            .map(|(route, provider)| ProviderRegistration {
-                route_kind: "scheme".to_string(),
-                route: route.clone(),
-                provider: provider.name().to_string(),
+            .map(|(route, (_, provider))| {
+                let route_kind = if provider.top_level_scheme() {
+                    "scheme"
+                } else {
+                    "elastos-sub-provider"
+                };
+                ProviderRegistration {
+                    route_kind: route_kind.to_string(),
+                    route: route.clone(),
+                    provider: provider.name().to_string(),
+                }
             })
             .chain(sub_providers.iter().filter_map(|(route, provider)| {
                 provider
@@ -1321,7 +1602,7 @@ impl ProviderRegistry {
         }
         if scheme == "elastos" {
             let (route, _) = Self::split_sub_path(&path)?;
-            let provider = self.get_sub_provider(route).await?;
+            let provider = self.namespace_provider(route).await?;
             return Some(ProviderRegistration {
                 route_kind: "elastos-sub-provider".to_string(),
                 route: route.to_string(),
@@ -1329,6 +1610,9 @@ impl ProviderRegistry {
             });
         }
         let provider = self.get(&scheme).await?;
+        if !provider.top_level_scheme() {
+            return None;
+        }
         Some(ProviderRegistration {
             route_kind: "scheme".to_string(),
             route: scheme,
@@ -1366,28 +1650,104 @@ impl ProviderRegistry {
             .await
     }
 
+    /// Runtime-only Init refresh of the running Chain plane. The Chain
+    /// provider replaces only what the Init names, so a custody node can trust
+    /// the pool owner it now serves without restarting the plane.
+    pub async fn refresh_chain_configuration(
+        &self,
+        config: &super::BridgeProviderConfig,
+    ) -> Result<(), ProviderError> {
+        let provider = self
+            .sub_providers
+            .read()
+            .await
+            .get("chain")
+            .and_then(SubProviderRegistration::ready_provider)
+            .ok_or_else(|| ProviderError::NoProvider("chain".into()))?;
+        let request = serde_json::json!({"op":"init", "config":config});
+        let response =
+            tokio::time::timeout(super::bridge::REQUEST_TIMEOUT, provider.send_raw(&request))
+                .await
+                .map_err(|_| ProviderError::Provider("chain configuration timed out".into()))??;
+        if response["status"] != "ok" {
+            return Err(ProviderError::Provider(format!(
+                "chain configuration refused: {}",
+                response["code"].as_str().unwrap_or("unknown")
+            )));
+        }
+        Ok(())
+    }
+
     /// Runtime-only Init refresh of the existing local model slot. The provider
     /// coordinator owns the atomic run/engine check and in-place configuration.
     pub async fn refresh_local_model_configuration(
         &self,
         config: &super::BridgeProviderConfig,
-    ) -> Result<(), ProviderError> {
-        let unavailable = || ProviderError::Provider("model activation pending".into());
+        retiring: bool,
+    ) -> Result<super::BridgeProviderConfig, ModelRefreshError> {
+        self.refresh_model_configuration(config, None, retiring)
+            .await
+    }
+
+    /// Settle recovery on the private startup bridge before registration.
+    pub async fn refresh_startup_model_configuration(
+        &self,
+        bridge: &Arc<super::ProviderBridge>,
+        config: &super::BridgeProviderConfig,
+    ) -> Result<super::BridgeProviderConfig, ModelRefreshError> {
+        let provider = super::CapsuleProvider::with_scheme(bridge.clone(), "model");
+        self.refresh_model_configuration(config, Some(Arc::new(provider)), false)
+            .await
+    }
+
+    async fn refresh_model_configuration(
+        &self,
+        config: &super::BridgeProviderConfig,
+        startup: Option<Arc<dyn Provider>>,
+        retiring: bool,
+    ) -> Result<super::BridgeProviderConfig, ModelRefreshError> {
+        let unavailable = || {
+            ModelRefreshError::BeforeProviderAccept(ProviderError::Provider(
+                "model activation pending".into(),
+            ))
+        };
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let _refresh = self.local_model_refresh.lock().await;
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let config = {
+        let (refresh, config) = {
+            let refresh = self.local_model_refresh.clone().lock_owned().await;
             let mut config = config.clone();
             self.apply_local_model_sockets(&mut config).await?;
-            config
+            (refresh, config)
         };
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let (config, pending) = {
+            let mut config = config;
+            let owner = self.local_model_owner.read().await.clone();
+            let pending = match owner {
+                Some(owner) => {
+                    let slots = owner
+                        .prepare_refresh(&mut config, retiring)
+                        .await
+                        .map_err(ProviderError::Provider)?;
+                    Some((owner, slots))
+                }
+                None => None,
+            };
+            (config, pending)
+        };
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let (config, _) = (config.clone(), retiring);
         // Retain registration ownership through dispatch; unregister cannot
         // replace this slot while its configuration request is in flight.
-        let slots = self.sub_providers.read().await;
-        let provider = slots
+        // Serialize public dispatch until the accepted Init and owner/socket
+        // commit agree. The private startup bridge uses this same transaction.
+        let slot = self.model_slot.clone().write_owned().await;
+        let registered = self
+            .sub_providers
+            .read()
+            .await
             .get("model")
-            .and_then(SubProviderRegistration::ready_provider)
-            .ok_or_else(unavailable)?;
+            .and_then(SubProviderRegistration::ready_provider);
+        let provider = startup.or(registered).ok_or_else(unavailable)?;
         let request = serde_json::json!({"op":"init", "config":config});
         if serde_json::to_vec(&request)
             .map_err(|_| unavailable())?
@@ -1396,64 +1756,106 @@ impl ProviderRegistry {
         {
             return Err(unavailable());
         }
-        let response =
-            tokio::time::timeout(super::bridge::REQUEST_TIMEOUT, provider.send_raw(&request))
-                .await
-                .map_err(|_| unavailable())?
-                .map_err(|error| {
-                    tracing::info!("local model activation request failed");
-                    tracing::debug!(?error, "private model activation failed");
-                    unavailable()
-                })?;
-        let data = &response["data"];
-        if response["status"] != "ok" {
-            let code = response["code"].as_str().unwrap_or("");
-            let message = response["message"].as_str().unwrap_or("");
-            let reason = match message {
-                "model activation pending" => "model activation pending",
-                "model activation closure unconfirmed" => "model activation closure unconfirmed",
-                _ => "model activation refused",
-            };
-            tracing::info!(reason, "local model activation refused");
-            let detail = [code, message]
-                .into_iter()
-                .filter(|part| !part.is_empty())
-                .collect::<Vec<_>>()
-                .join(": ");
-            return Err(ProviderError::Provider(if detail.is_empty() {
-                "model activation pending".into()
-            } else {
-                detail
-            }));
-        }
-        if data["provider"] != "model-provider"
-            || data["protocol_version"] != "elastos.model-provider/v1"
-            || data["offers_ready"].as_u64().is_none_or(|n| n > 64)
-        {
-            return Err(unavailable());
-        }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        {
-            let mut pool = self.local_model_sockets.write().await;
-            if let Some(pool) = pool.as_mut() {
-                let sockets: std::collections::BTreeMap<String, String> =
-                    serde_json::from_value(config.extra["runtime_local_sockets"].clone())
-                        .map_err(|_| unavailable())?;
-                let used = sockets
-                    .values()
-                    .cloned()
-                    .collect::<std::collections::BTreeSet<_>>();
-                let all = pool
-                    .assigned
-                    .values()
-                    .chain(pool.vacant.iter())
-                    .cloned()
-                    .collect::<std::collections::BTreeSet<_>>();
-                pool.vacant = all.difference(&used).cloned().collect();
-                pool.assigned = sockets;
+        let pool = self.local_model_sockets.clone();
+        // The transport owns an uncancelled task. Keep the whole acceptance
+        // transaction with it if the caller times out or disconnects.
+        let transaction = tokio::spawn(async move {
+            // Transport loss can hide an applied Init. Keep staged files until
+            // reconciliation; only an explicit refusal proves non-acceptance.
+            let unavailable = || {
+                ModelRefreshError::AfterProviderAccept(ProviderError::Provider(
+                    "model activation pending".into(),
+                ))
+            };
+            let _slot = slot;
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            let _refresh = refresh;
+            let response = match tokio::time::timeout(
+                super::bridge::REQUEST_TIMEOUT,
+                provider.send_raw(&request),
+            )
+            .await
+            {
+                Ok(response) => response,
+                Err(_) => {
+                    let _ = provider.shutdown().await;
+                    return Err(unavailable());
+                }
             }
-        }
-        Ok(())
+            .map_err(|error| {
+                tracing::debug!(?error, "private model activation failed");
+                unavailable()
+            })?;
+            let data = &response["data"];
+            if response["status"] != "ok" {
+                if response["status"] != "error" {
+                    return Err(unavailable());
+                }
+                let code = response["code"].as_str().unwrap_or("");
+                let message = response["message"].as_str().unwrap_or("");
+                let reason = match message {
+                    "model activation pending" => "model activation pending",
+                    "model activation closure unconfirmed" => {
+                        "model activation closure unconfirmed"
+                    }
+                    _ => "model activation refused",
+                };
+                tracing::info!(reason, "local model activation refused");
+                let detail = [code, message]
+                    .into_iter()
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(": ");
+                return Err(ModelRefreshError::BeforeProviderAccept(
+                    ProviderError::Provider(if detail.is_empty() {
+                        "model activation pending".into()
+                    } else {
+                        detail
+                    }),
+                ));
+            }
+            if data["provider"] != "model-provider"
+                || data["protocol_version"] != "elastos.model-provider/v1"
+                || data["offers_ready"].as_u64().is_none_or(|n| n > 64)
+            {
+                return Err(unavailable());
+            }
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            {
+                let reconcile = match pending {
+                    Some((owner, slots)) => owner.commit_refresh(slots).await,
+                    None => Ok(()),
+                };
+                let mut pool = pool.write().await;
+                if let Some(pool) = pool.as_mut() {
+                    let sockets: std::collections::BTreeMap<String, String> =
+                        serde_json::from_value(config.extra["runtime_local_sockets"].clone())
+                            .map_err(|_| unavailable())?;
+                    let used = sockets
+                        .values()
+                        .cloned()
+                        .collect::<std::collections::BTreeSet<_>>();
+                    let all = pool
+                        .assigned
+                        .values()
+                        .chain(pool.vacant.iter())
+                        .cloned()
+                        .collect::<std::collections::BTreeSet<_>>();
+                    pool.vacant = all.difference(&used).cloned().collect();
+                    pool.assigned = sockets;
+                }
+                reconcile.map_err(|error| {
+                    ModelRefreshError::AfterProviderAccept(ProviderError::Provider(error))
+                })?;
+            }
+            Ok(config)
+        });
+        transaction.await.map_err(|_| {
+            ModelRefreshError::AfterProviderAccept(ProviderError::Provider(
+                "model activation pending".into(),
+            ))
+        })?
     }
 
     /// Observe offers from the exact current local model registration. Holding
@@ -1461,8 +1863,11 @@ impl ProviderRegistry {
     pub async fn local_model_offers(&self) -> Result<Vec<serde_json::Value>, ProviderError> {
         let unavailable = || ProviderError::Provider("model offers unavailable".into());
         let read = async {
-            let slots = self.sub_providers.read().await;
-            let provider = slots
+            let _slot = self.model_slot.read().await;
+            let provider = self
+                .sub_providers
+                .read()
+                .await
                 .get("model")
                 .and_then(SubProviderRegistration::ready_provider)
                 .ok_or_else(unavailable)?;
@@ -1558,6 +1963,43 @@ impl ProviderRegistry {
         root: &std::path::Path,
         files: &[(String, u64)],
     ) -> Result<String, ProviderError> {
+        let request = Self::local_ipfs_object_request(root, files)?;
+        let result = self.send_local_ipfs_preparation(&request).await?;
+        LocalDirectoryHashResult::directory_cid(result)
+    }
+
+    /// Stream an unpinned local object and return the complete file CID table
+    /// from that same add. Content validates the table and decides retention.
+    pub async fn add_local_ipfs_object_with_file_cids(
+        &self,
+        root: &std::path::Path,
+        files: &[(String, u64)],
+    ) -> Result<(String, BTreeMap<String, String>), ProviderError> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct AddedObject {
+            cid: String,
+            file_cids: BTreeMap<String, String>,
+        }
+
+        let mut request = Self::local_ipfs_object_request(root, files)?;
+        request["include_file_cids"] = true.into();
+        let LocalIpfsResult::Ok {
+            data: Some(AddedObject { cid, file_cids }),
+        } = self.send_local_ipfs_preparation(&request).await?
+        else {
+            return Err(private_ipfs_unavailable());
+        };
+        let cid = LocalDirectoryHashResult::directory_cid(LocalIpfsResult::Ok {
+            data: Some(LocalDirectoryHashResult { cid }),
+        })?;
+        Ok((cid, file_cids))
+    }
+
+    fn local_ipfs_object_request(
+        root: &std::path::Path,
+        files: &[(String, u64)],
+    ) -> Result<serde_json::Value, ProviderError> {
         let root = checked_local_root(root)?;
         if files.is_empty() || files.len() > MAX_LOCAL_OBJECT_FILES {
             return Err(private_ipfs_unavailable());
@@ -1569,12 +2011,7 @@ impl ProviderRegistry {
                 .map(|(path, size)| LocalStagedFile { path, size: *size })
                 .collect(),
         };
-        let result = self
-            .send_local_ipfs_preparation(
-                &serde_json::json!({"op":"runtime_add_local_object","object":object}),
-            )
-            .await?;
-        LocalDirectoryHashResult::directory_cid(result)
+        Ok(serde_json::json!({"op":"runtime_add_local_object","object":object}))
     }
 
     /// Observe the actual Ready backend volume through the exact local provider.
@@ -1635,6 +2072,79 @@ impl ProviderRegistry {
         serde_json::from_value(response).map_err(|_| private_ipfs_unavailable())
     }
 
+    /// Export one DAG as a CAR from the private store, through the exact local
+    /// `ipfs` sub-provider only: no URI, alias or Carrier fallback.
+    pub async fn send_local_ipfs_export_car(
+        &self,
+        cid: &str,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, ProviderError> {
+        if !cfg!(any(target_os = "linux", target_os = "macos")) {
+            return Err(private_ipfs_unavailable());
+        }
+        let failed = || ProviderError::Provider("local CAR export failed".into());
+        if max_bytes == 0 {
+            return Err(failed());
+        }
+        let provider = self
+            .sub_providers
+            .read()
+            .await
+            .get("ipfs")
+            .and_then(SubProviderRegistration::ready_provider)
+            .ok_or_else(private_ipfs_unavailable)?;
+        let response = provider
+            .send_raw(&serde_json::json!({
+                "op":"runtime_export_car","cid":cid,"max_bytes":max_bytes
+            }))
+            .await?;
+        if response["status"] != "ok" {
+            tracing::debug!(
+                code = response["code"].as_str().unwrap_or_default(),
+                message = response["message"].as_str().unwrap_or_default(),
+                "local CAR export refused"
+            );
+            return Err(failed());
+        }
+        let car = response["data"]["car_base64"]
+            .as_str()
+            .filter(|encoded| encoded.len() as u64 <= max_bytes.div_ceil(3).saturating_mul(4))
+            .and_then(|encoded| {
+                base64::engine::general_purpose::STANDARD
+                    .decode(encoded)
+                    .ok()
+            })
+            .ok_or_else(failed)?;
+        if car.len() as u64 > max_bytes {
+            return Err(failed());
+        }
+        Ok(car)
+    }
+
+    /// Send one op to the exact Runtime-only public IPFS target, with the
+    /// caller's dispatch fence, if any, held through the provider's dispatch.
+    pub async fn send_public_ipfs(
+        &self,
+        op: PublicIpfsOp,
+    ) -> Result<serde_json::Value, ProviderError> {
+        let provider = self
+            .sub_providers
+            .read()
+            .await
+            .get(PUBLIC_IPFS_TARGET)
+            .and_then(|entry| match entry {
+                SubProviderRegistration::Ready {
+                    provider,
+                    visibility: ProviderTargetVisibility::RuntimeOnly,
+                } => Some(provider.clone()),
+                _ => None,
+            })
+            .ok_or_else(|| ProviderError::NoProvider(PUBLIC_IPFS_TARGET.to_string()))?;
+        provider
+            .send_raw_fenced(&op.request(), super::dispatch::current())
+            .await
+    }
+
     /// Send an already validated Runtime envelope to one exact private target.
     pub async fn send_runtime_provider_target_raw(
         &self,
@@ -1649,7 +2159,7 @@ impl ProviderRegistry {
         if request
             .get("op")
             .and_then(|v| v.as_str())
-            .is_some_and(private_ipfs_operation)
+            .is_some_and(private_storage_operation)
         {
             return Err(private_ipfs_unavailable());
         }
@@ -1677,12 +2187,35 @@ impl ProviderRegistry {
         provider.send_raw(request).await
     }
 
+    /// Dispatch the internal staged publication to the registered Content plane.
+    /// A local path is an implementation detail and has no capability resource.
+    pub async fn publish_staged_content(
+        &self,
+        request: &serde_json::Value,
+    ) -> Result<serde_json::Value, ProviderError> {
+        if request["op"] != STAGED_CONTENT_PUBLISH_OP {
+            return Err(private_ipfs_unavailable());
+        }
+        let provider = self
+            .sub_providers
+            .read()
+            .await
+            .get("content")
+            .and_then(SubProviderRegistration::ready_provider)
+            .ok_or_else(|| ProviderError::NoProvider("content".into()))?;
+        provider
+            .send_raw_fenced(request, super::dispatch::current())
+            .await
+    }
+
     async fn send_raw_with_target_visibility(
         &self,
         scheme: &str,
         request: &serde_json::Value,
         include_runtime_only: bool,
     ) -> Result<serde_json::Value, ProviderError> {
+        let normalized = scheme.to_ascii_lowercase();
+        let scheme = normalized.as_str();
         if private_provider_configuration(scheme, request["op"].as_str().unwrap_or_default()) {
             return Err(ProviderError::Provider(
                 "provider configuration is Runtime-owned".into(),
@@ -1691,7 +2224,7 @@ impl ProviderRegistry {
         if request
             .get("op")
             .and_then(|v| v.as_str())
-            .is_some_and(private_ipfs_operation)
+            .is_some_and(private_storage_operation)
         {
             return Err(private_ipfs_unavailable());
         }
@@ -1702,7 +2235,10 @@ impl ProviderRegistry {
                 .is_some_and(Self::is_webspaces_localhost_path)
         {
             let providers = self.providers.read().await;
-            if let Some(provider) = providers.get("webspace").cloned() {
+            if let Some(provider) = providers
+                .get("webspace")
+                .map(|(_, provider)| provider.clone())
+            {
                 drop(providers);
                 return provider
                     .send_raw_fenced(request, super::dispatch::current())
@@ -1710,10 +2246,15 @@ impl ProviderRegistry {
             }
         }
 
+        let _model_slot = if scheme == "model" {
+            Some(self.model_slot.read().await)
+        } else {
+            None
+        };
         // Try main providers first (clone Arc to avoid holding lock across await)
         {
             let providers = self.providers.read().await;
-            if let Some(provider) = providers.get(scheme).cloned() {
+            if let Some(provider) = providers.get(scheme).map(|(_, provider)| provider.clone()) {
                 drop(providers);
                 return provider
                     .send_raw_fenced(request, super::dispatch::current())
@@ -1722,9 +2263,8 @@ impl ProviderRegistry {
         }
         // Try sub-providers (case-insensitive)
         {
-            let key = scheme.to_lowercase();
             let sub = self.sub_providers.read().await;
-            if let Some(provider) = sub.get(&key).and_then(|entry| {
+            if let Some(provider) = sub.get(scheme).and_then(|entry| {
                 if include_runtime_only {
                     entry.ready_provider()
                 } else {
@@ -1760,12 +2300,12 @@ impl ProviderRegistry {
                 "provider configuration is Runtime-owned".into(),
             ));
         }
-        if private_ipfs_operation(&invocation.op)
+        if private_storage_operation(&invocation.op)
             || invocation
                 .request
                 .get("op")
                 .and_then(|v| v.as_str())
-                .is_some_and(private_ipfs_operation)
+                .is_some_and(private_storage_operation)
         {
             return Err(private_ipfs_unavailable());
         }
@@ -1939,23 +2479,19 @@ fn validate_provider_transfer_contract(
                     ));
                 }
             }
-            ProviderCarrierRoute::PeerDid {
-                peer_did,
-                reply_wait_ms,
-                ..
-            } => {
+            ProviderCarrierRoute::PeerDid { peer_did, .. } => {
                 if peer_did.trim().is_empty() {
                     return Err(ProviderError::Provider(
                         "Carrier provider invocation requires peer_did".to_string(),
                     ));
                 }
-                if *reply_wait_ms == Some(0) {
-                    return Err(ProviderError::Provider(
-                        "Carrier provider invocation reply_wait_ms must be greater than zero"
-                            .to_string(),
-                    ));
-                }
             }
+        }
+        // Both routes bound the answer wait the same way.
+        if route.reply_wait_ms() == Some(0) {
+            return Err(ProviderError::Provider(
+                "Carrier provider invocation reply_wait_ms must be greater than zero".to_string(),
+            ));
         }
         if route.timeout_ms() == Some(0) {
             return Err(ProviderError::Provider(
@@ -2715,6 +3251,30 @@ impl ProviderRegistry {
 
 #[cfg(test)]
 mod tests {
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn r24_clear_model_ownership_releases_socket_pool_and_actor() {
+        let registry = super::ProviderRegistry::new();
+        registry
+            .set_local_model_sockets(std::collections::BTreeMap::new(), vec!["vacant".into()])
+            .await;
+        *registry.local_model_owner.write().await =
+            Some(crate::provider::engine_owner::EngineOwner::new(
+                crate::provider::engine_owner::tests::authority(),
+            ));
+        #[cfg(target_os = "macos")]
+        registry.set_hosted_model_socket("hosted".into()).await;
+        registry
+            .register_sub_provider("model", Arc::new(MockProvider::new()))
+            .await
+            .unwrap();
+        registry.unregister_sub_provider("model").await.unwrap();
+        assert!(registry.local_model_owner.read().await.is_none());
+        assert!(registry.local_model_sockets.read().await.is_none());
+        #[cfg(target_os = "macos")]
+        assert!(registry.hosted_model_socket.read().await.is_none());
+    }
     use super::*;
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -2780,7 +3340,7 @@ mod tests {
             .await
             .unwrap();
         assert!(registry
-            .refresh_local_model_configuration(&config)
+            .refresh_local_model_configuration(&config, false)
             .await
             .is_err());
         let pool = registry.local_model_sockets.read().await;
@@ -2791,7 +3351,7 @@ mod tests {
             "provider":"model-provider", "protocol_version":"elastos.model-provider/v1", "offers_ready":2
         }}));
         registry
-            .refresh_local_model_configuration(&config)
+            .refresh_local_model_configuration(&config, false)
             .await
             .unwrap();
         let pool = registry.local_model_sockets.read().await;
@@ -2803,7 +3363,7 @@ mod tests {
             .unwrap()
             .retain(|offer| offer["id"] == "local-a" || offer["id"] == "hosted");
         registry
-            .refresh_local_model_configuration(&config)
+            .refresh_local_model_configuration(&config, false)
             .await
             .unwrap();
         let pool = registry.local_model_sockets.read().await;
@@ -3095,10 +3655,15 @@ mod tests {
         hold: std::sync::atomic::AtomicBool,
         entered: Notify,
         release: Notify,
+        stopped: std::sync::atomic::AtomicBool,
     }
 
     #[async_trait::async_trait]
     impl Provider for PrivateIpfsMock {
+        async fn shutdown(&self) -> Result<(), ProviderError> {
+            self.stopped.store(true, Ordering::Release);
+            Ok(())
+        }
         async fn handle(&self, _: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
             Err(ProviderError::Provider("fixture raw only".into()))
         }
@@ -3236,14 +3801,491 @@ mod tests {
         let reading = registry.clone();
         let read = tokio::spawn(async move { reading.local_model_offers().await });
         provider.entered.notified().await;
-        assert!(registry.sub_providers.try_write().is_err());
+        assert!(registry.model_slot.try_write().is_err());
         tokio::time::advance(super::super::bridge::REQUEST_TIMEOUT).await;
         assert!(read.await.unwrap().is_err());
-        assert!(registry.sub_providers.try_write().is_ok());
+        assert!(registry.model_slot.try_write().is_ok());
         assert!(Arc::ptr_eq(
             &registry.get_sub_provider("model").await.unwrap(),
             &(provider.clone() as Arc<dyn Provider>)
         ));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn r33_hosted_save_remove_refresh_prunes_last_local_offer() {
+        use super::super::engine_owner::tests::{authority, slot_alias, Fixture};
+        let fixture = Fixture::new();
+        let owner = fixture.owner(authority()).await;
+        let registry = ProviderRegistry::new();
+        registry
+            .set_local_model_sockets(
+                std::collections::BTreeMap::from([("a".into(), "slot-a".into())]),
+                vec!["slot-b".into()],
+            )
+            .await;
+        *registry.local_model_owner.write().await = Some(owner.clone());
+        let provider = Arc::new(PrivateIpfsMock::default());
+        *provider.response.lock().await = Some(serde_json::json!({"status":"ok", "data":{
+            "provider":"model-provider", "protocol_version":"elastos.model-provider/v1", "offers_ready":1}}));
+        registry
+            .register_sub_provider("model", provider.clone())
+            .await
+            .unwrap();
+        let mut config = fixture.config.clone();
+        config.extra["offers"][0]["adapter"]["engine"]["sha256"] =
+            serde_json::json!(format!("sha256:{}", "0".repeat(64)));
+        let hosted =
+            serde_json::json!({"id":"hosted-a", "adapter":{"kind":"open_ai_compatible_text"}});
+        config.extra["offers"]
+            .as_array_mut()
+            .unwrap()
+            .push(hosted.clone());
+        config.extra["runtime_admitted_offers"] = serde_json::json!([{"offer_id":"a"}]);
+        for saving in [true, false] {
+            let mut update = config.clone();
+            if saving {
+                let mut second = hosted.clone();
+                second["id"] = serde_json::json!("hosted-b");
+                update.extra["offers"].as_array_mut().unwrap().push(second);
+            }
+            let accepted = registry
+                .refresh_local_model_configuration(&update, false)
+                .await
+                .unwrap();
+            let expected = if saving { 2 } else { 1 };
+            assert_eq!(accepted.extra["offers"].as_array().unwrap().len(), expected);
+            assert_eq!(accepted.extra["offers"][0], hosted);
+            assert_eq!(
+                accepted.extra["runtime_local_sockets"],
+                serde_json::json!({})
+            );
+            assert_eq!(
+                accepted.extra["runtime_local_aliases"],
+                serde_json::json!({})
+            );
+            assert_eq!(
+                accepted.extra["runtime_admitted_offers"],
+                serde_json::json!([])
+            );
+            let requests = provider.requests.lock().await;
+            assert_eq!(
+                requests.last().unwrap()["config"],
+                serde_json::to_value(&accepted).unwrap()
+            );
+            drop(requests);
+            assert!(slot_alias(&owner, "slot-a").await.is_none());
+            let pool = registry.local_model_sockets.read().await;
+            let pool = pool.as_ref().unwrap();
+            assert!(pool.assigned.is_empty());
+            assert_eq!(
+                pool.vacant,
+                vec!["slot-a".to_string(), "slot-b".to_string()]
+            );
+        }
+        assert_eq!(provider.requests.lock().await.len(), 2);
+        registry.unregister_sub_provider("model").await.unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn r45_retiring_refresh_prunes_last_local_offer_instead_of_refusing() {
+        use super::super::engine_owner::tests::{authority, slot_alias, Fixture};
+        let fixture = Fixture::new();
+        let owner = fixture.owner(authority()).await;
+        let registry = ProviderRegistry::new();
+        registry
+            .set_local_model_sockets(
+                std::collections::BTreeMap::from([("a".into(), "slot-a".into())]),
+                vec!["slot-b".into()],
+            )
+            .await;
+        *registry.local_model_owner.write().await = Some(owner.clone());
+        let provider = Arc::new(PrivateIpfsMock::default());
+        *provider.response.lock().await = Some(serde_json::json!({"status":"ok", "data":{
+            "provider":"model-provider", "protocol_version":"elastos.model-provider/v1", "offers_ready":0}}));
+        registry
+            .register_sub_provider("model", provider.clone())
+            .await
+            .unwrap();
+        let mut config = fixture.config.clone();
+        config.extra["offers"][0]["adapter"]["model"]["sha256"] =
+            serde_json::json!(format!("sha256:{}", "g".repeat(64)));
+        let accepted = registry
+            .refresh_local_model_configuration(&config, true)
+            .await
+            .unwrap();
+        assert_eq!(accepted.extra["offers"].as_array().unwrap().len(), 0);
+        assert_eq!(
+            accepted.extra["runtime_local_sockets"],
+            serde_json::json!({})
+        );
+        assert_eq!(
+            accepted.extra["runtime_local_aliases"],
+            serde_json::json!({})
+        );
+        assert!(accepted.extra["runtime_admitted_offers"]
+            .as_array()
+            .is_none_or(|offers| offers.is_empty()));
+        assert_eq!(
+            accepted.extra["runtime_pruned_offers"],
+            serde_json::json!(["a"])
+        );
+        assert!(slot_alias(&owner, "slot-a").await.is_none());
+        {
+            let pool = registry.local_model_sockets.read().await;
+            let pool = pool.as_ref().unwrap();
+            assert!(pool.assigned.is_empty());
+            assert_eq!(
+                pool.vacant,
+                vec!["slot-a".to_string(), "slot-b".to_string()]
+            );
+        }
+        assert_eq!(provider.requests.lock().await.len(), 1);
+        registry.unregister_sub_provider("model").await.unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn r45_refused_retiring_refresh_leaves_slots_and_pool_untouched() {
+        use super::super::engine_owner::tests::{authority, Fixture};
+        let fixture = Fixture::new();
+        let owner = fixture.owner(authority()).await;
+        let registry = ProviderRegistry::new();
+        registry
+            .set_local_model_sockets(
+                std::collections::BTreeMap::from([("a".into(), "slot-a".into())]),
+                vec!["slot-b".into()],
+            )
+            .await;
+        *registry.local_model_owner.write().await = Some(owner.clone());
+        let provider = Arc::new(PrivateIpfsMock::default());
+        *provider.response.lock().await = Some(serde_json::json!({"status":"error",
+            "code":"E_REFUSED", "message":"model activation refused"}));
+        registry
+            .register_sub_provider("model", provider.clone())
+            .await
+            .unwrap();
+        let mut config = fixture.config.clone();
+        config.extra["offers"][0]["adapter"]["model"]["sha256"] =
+            serde_json::json!(format!("sha256:{}", "g".repeat(64)));
+        let error = registry
+            .refresh_local_model_configuration(&config, true)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ModelRefreshError::BeforeProviderAccept(_)));
+        assert!(owner.assigned("slot-a").await.is_ok());
+        {
+            let pool = registry.local_model_sockets.read().await;
+            let pool = pool.as_ref().unwrap();
+            assert_eq!(
+                pool.assigned,
+                std::collections::BTreeMap::from([("a".into(), "slot-a".into())])
+            );
+            assert_eq!(pool.vacant, vec!["slot-b".to_string()]);
+        }
+        registry.unregister_sub_provider("model").await.unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn r27_refresh_returns_reconcile_failure_after_pool_commit() {
+        use super::super::engine_owner::tests::failed_reconcile_owner;
+        let registry = ProviderRegistry::new();
+        let owner = failed_reconcile_owner();
+        registry
+            .set_local_model_sockets(
+                std::collections::BTreeMap::from([("a".into(), "slot-a".into())]),
+                vec![],
+            )
+            .await;
+        *registry.local_model_owner.write().await = Some(owner);
+        let provider = Arc::new(PrivateIpfsMock::default());
+        *provider.response.lock().await = Some(serde_json::json!({"status":"ok", "data":{
+            "provider":"model-provider", "protocol_version":"elastos.model-provider/v1", "offers_ready":0}}));
+        registry
+            .register_sub_provider("model", provider)
+            .await
+            .unwrap();
+        let config = super::super::BridgeProviderConfig {
+            extra: serde_json::json!({"offers":[]}),
+            ..Default::default()
+        };
+        let error = registry
+            .refresh_local_model_configuration(&config, false)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("reaper lost"), "{error}");
+        assert!(matches!(error, ModelRefreshError::AfterProviderAccept(_)));
+        let pool = registry.local_model_sockets.read().await;
+        let pool = pool.as_ref().unwrap();
+        assert!(pool.assigned.is_empty());
+        assert_eq!(pool.vacant, vec!["slot-a"]);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn r27_partial_drop_commits_pruned_init_and_returns_slot_to_pool() {
+        use super::super::engine_owner::tests::{authority, Fixture};
+        let fixture = Fixture::new();
+        let owner = fixture.owner(authority()).await;
+        let registry = ProviderRegistry::new();
+        registry
+            .set_local_model_sockets(
+                std::collections::BTreeMap::from([
+                    ("a".into(), "slot-a".into()),
+                    ("bad".into(), "slot-b".into()),
+                ]),
+                vec![],
+            )
+            .await;
+        *registry.local_model_owner.write().await = Some(owner.clone());
+        let provider = Arc::new(PrivateIpfsMock::default());
+        *provider.response.lock().await = Some(serde_json::json!({"status":"ok", "data":{
+            "provider":"model-provider", "protocol_version":"elastos.model-provider/v1", "offers_ready":1}}));
+        registry
+            .register_sub_provider("model", provider.clone())
+            .await
+            .unwrap();
+        let mut config = fixture.config.clone();
+        let mut bad = config.extra["offers"][0].clone();
+        bad["id"] = serde_json::json!("bad");
+        bad["adapter"]["settings"]["parallel"] = serde_json::json!(0);
+        config.extra["offers"].as_array_mut().unwrap().push(bad);
+        config.extra["runtime_engine_receipts"]["bad"] =
+            config.extra["runtime_engine_receipts"]["a"].clone();
+        config.extra["runtime_admitted_offers"] =
+            serde_json::json!([{"offer_id":"a"},{"offer_id":"bad"}]);
+        let accepted = registry
+            .refresh_local_model_configuration(&config, false)
+            .await
+            .unwrap();
+        assert_eq!(accepted.extra["offers"].as_array().unwrap().len(), 1);
+        let requests = provider.requests.lock().await;
+        let extra = &requests[0]["config"]["extra"];
+        assert_eq!(extra["offers"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            extra["runtime_admitted_offers"],
+            serde_json::json!([{"offer_id":"a"}])
+        );
+        assert!(extra["runtime_local_sockets"].get("bad").is_none());
+        assert!(extra["runtime_local_aliases"].get("bad").is_none());
+        assert!(owner.assigned("slot-b").await.is_err());
+        let pool = registry.local_model_sockets.read().await;
+        let pool = pool.as_ref().unwrap();
+        assert_eq!(
+            pool.assigned,
+            std::collections::BTreeMap::from([("a".into(), "slot-a".into())])
+        );
+        assert_eq!(pool.vacant, vec!["slot-b"]);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn r10_refresh_serializes_new_offer_dispatch_until_owner_commit() {
+        use super::super::engine_owner::tests::{authority, slot_alias, Fixture};
+        for cancel_caller in [false, true] {
+            let fixture = Fixture::new();
+            let owner = fixture.owner(authority()).await;
+            let registry = Arc::new(ProviderRegistry::new());
+            registry
+                .set_local_model_sockets(
+                    std::collections::BTreeMap::from([("a".into(), "slot-a".into())]),
+                    vec!["slot-b".into()],
+                )
+                .await;
+            *registry.local_model_owner.write().await = Some(owner.clone());
+            let provider = Arc::new(PrivateIpfsMock::default());
+            provider.hold.store(true, Ordering::Release);
+            *provider.response.lock().await = Some(serde_json::json!({"status":"ok", "data":{
+            "provider":"model-provider", "protocol_version":"elastos.model-provider/v1", "offers_ready":2}}));
+            registry
+                .register_sub_provider("model", provider.clone())
+                .await
+                .unwrap();
+            let mut config = fixture.config.clone();
+            let mut offer = config.extra["offers"][0].clone();
+            offer["id"] = serde_json::json!("b");
+            config.extra["offers"].as_array_mut().unwrap().push(offer);
+            config.extra["runtime_engine_receipts"]["b"] =
+                config.extra["runtime_engine_receipts"]["a"].clone();
+            let copy = registry.clone();
+            let refresh = tokio::spawn(async move {
+                copy.refresh_local_model_configuration(&config, false).await
+            });
+            provider.entered.notified().await;
+            if cancel_caller {
+                refresh.abort();
+                tokio::task::yield_now().await;
+            }
+            assert!(slot_alias(&owner, "slot-b").await.is_none());
+            assert!(
+                registry.model_slot.try_read().is_err(),
+                "Init must exclude dispatch through commit"
+            );
+            let copy = registry.clone();
+            let dispatch = tokio::spawn(async move {
+                copy.send_raw(
+                    "model",
+                    &serde_json::json!({"op":"runs_create", "offer_id":"b"}),
+                )
+                .await
+            });
+            tokio::task::yield_now().await;
+            assert_eq!(provider.requests.lock().await.len(), 1);
+            provider.hold.store(false, Ordering::Release);
+            provider.release.notify_one();
+            if cancel_caller {
+                assert!(refresh.await.unwrap_err().is_cancelled());
+            } else {
+                refresh.await.unwrap().unwrap();
+            }
+            dispatch.await.unwrap().unwrap();
+            assert!(slot_alias(&owner, "slot-b").await.is_some());
+            assert_eq!(provider.requests.lock().await.len(), 2);
+            // The same transaction handles a private startup withdrawal before the
+            // target is registered, including slot and socket retirement.
+            registry.unregister_sub_provider("model").await.unwrap();
+            assert!(registry.local_model_owner.read().await.is_none());
+            assert!(registry.local_model_sockets.read().await.is_none());
+            let owner = fixture.owner(authority()).await;
+            registry
+                .set_local_model_sockets(
+                    std::collections::BTreeMap::from([("a".into(), "slot-a".into())]),
+                    vec!["slot-b".into()],
+                )
+                .await;
+            *registry.local_model_owner.write().await = Some(owner.clone());
+            let mut empty = fixture.config.clone();
+            empty.extra["offers"] = serde_json::json!([]);
+            registry
+                .refresh_model_configuration(&empty, Some(provider.clone()), false)
+                .await
+                .unwrap();
+            assert!(slot_alias(&owner, "slot-a").await.is_none());
+            let pool = registry.local_model_sockets.read().await;
+            let pool = pool.as_ref().unwrap();
+            assert!(pool.assigned.is_empty());
+            assert_eq!(pool.vacant.len(), 2);
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test(start_paused = true)]
+    async fn r22_refresh_near_deadline_reports_committed_owner_and_sockets() {
+        use super::super::engine_owner::tests::{authority, slot_alias, Fixture};
+        let fixture = Fixture::new();
+        let owner = fixture.owner(authority()).await;
+        let registry = Arc::new(ProviderRegistry::new());
+        registry
+            .set_local_model_sockets(
+                std::collections::BTreeMap::from([("a".into(), "slot-a".into())]),
+                vec![],
+            )
+            .await;
+        *registry.local_model_owner.write().await = Some(owner.clone());
+        let provider = Arc::new(PrivateIpfsMock::default());
+        provider.hold.store(true, Ordering::Release);
+        *provider.response.lock().await = Some(serde_json::json!({"status":"ok", "data":{
+            "provider":"model-provider", "protocol_version":"elastos.model-provider/v1", "offers_ready":0}}));
+        registry
+            .register_sub_provider("model", provider.clone())
+            .await
+            .unwrap();
+        let mut config = fixture.config.clone();
+        config.extra["offers"] = serde_json::json!([]);
+        let copy = registry.clone();
+        let refresh =
+            tokio::spawn(
+                async move { copy.refresh_local_model_configuration(&config, false).await },
+            );
+        provider.entered.notified().await;
+        let pool = registry.local_model_sockets.read().await;
+        tokio::time::advance(
+            super::super::bridge::REQUEST_TIMEOUT - std::time::Duration::from_millis(1),
+        )
+        .await;
+        provider.release.notify_one();
+        // The provider accepts just before its deadline; hold the socket commit
+        // beyond that deadline while the owner commits the accepted withdrawal.
+        while slot_alias(&owner, "slot-a").await.is_some() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(pool.as_ref().unwrap().assigned.len(), 1);
+        tokio::time::advance(std::time::Duration::from_millis(2)).await;
+        tokio::task::yield_now().await;
+        assert!(!refresh.is_finished());
+        drop(pool);
+        refresh.await.unwrap().unwrap();
+        assert!(slot_alias(&owner, "slot-a").await.is_none());
+        let pool = registry.local_model_sockets.read().await;
+        let pool = pool.as_ref().unwrap();
+        assert!(pool.assigned.is_empty());
+        assert_eq!(pool.vacant, vec!["slot-a".to_string()]);
+        owner.release(None).await.unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn r9_owner_slots_commit_only_after_the_provider_accepts_init() {
+        use super::super::engine_owner::tests::{authority, slot_alias, Fixture};
+        let fixture = Fixture::new();
+        let owner = fixture.owner(authority()).await;
+        let registry = Arc::new(ProviderRegistry::new());
+        registry
+            .set_local_model_sockets(
+                std::collections::BTreeMap::from([("a".into(), "slot-a".into())]),
+                vec![],
+            )
+            .await;
+        *registry.local_model_owner.write().await = Some(owner.clone());
+        let provider = Arc::new(PrivateIpfsMock::default());
+        provider
+            .hold
+            .store(true, std::sync::atomic::Ordering::Release);
+        *provider.response.lock().await =
+            Some(serde_json::json!({"status":"error", "message":"busy"}));
+        registry
+            .register_sub_provider("model", provider.clone())
+            .await
+            .unwrap();
+        let old = slot_alias(&owner, "slot-a").await.unwrap();
+        let mut removed = fixture.config.clone();
+        removed.extra["offers"] = serde_json::json!([]);
+        let copy = registry.clone();
+        let config = removed.clone();
+        let refresh =
+            tokio::spawn(
+                async move { copy.refresh_local_model_configuration(&config, false).await },
+            );
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            provider.entered.notified(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            slot_alias(&owner, "slot-a").await.as_deref(),
+            Some(old.as_str())
+        );
+        owner.release(Some("slot-a")).await.unwrap();
+        provider.release.notify_one();
+        assert!(refresh.await.unwrap().is_err());
+        assert_eq!(
+            slot_alias(&owner, "slot-a").await.as_deref(),
+            Some(old.as_str())
+        );
+        provider
+            .hold
+            .store(false, std::sync::atomic::Ordering::Release);
+        *provider.response.lock().await = Some(
+            serde_json::json!({"status":"ok", "data":{"provider":"model-provider", "protocol_version":"elastos.model-provider/v1", "offers_ready":0}}),
+        );
+        registry
+            .refresh_local_model_configuration(&removed, false)
+            .await
+            .unwrap();
+        assert!(slot_alias(&owner, "slot-a").await.is_none());
     }
 
     #[tokio::test]
@@ -3286,7 +4328,7 @@ mod tests {
         assert!(carrier.requests.lock().await.is_empty());
         for _ in 0..2 {
             registry
-                .refresh_local_model_configuration(&config)
+                .refresh_local_model_configuration(&config, false)
                 .await
                 .unwrap();
         }
@@ -3302,7 +4344,7 @@ mod tests {
             Some(serde_json::json!({"status":"error", "message":"private failure"}));
         assert_eq!(
             registry
-                .refresh_local_model_configuration(&config)
+                .refresh_local_model_configuration(&config, false)
                 .await
                 .unwrap_err()
                 .to_string(),
@@ -3324,7 +4366,10 @@ mod tests {
             .await
             .unwrap();
         let err = registry
-            .refresh_local_model_configuration(&super::super::BridgeProviderConfig::default())
+            .refresh_local_model_configuration(
+                &super::super::BridgeProviderConfig::default(),
+                false,
+            )
             .await
             .unwrap_err()
             .to_string();
@@ -3339,7 +4384,51 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn model_refresh_withheld_init_reply_is_bounded_and_keeps_slot() {
+    async fn r12_model_refresh_leaves_unrelated_provider_dispatch_available() {
+        let registry = Arc::new(ProviderRegistry::new());
+        let model = Arc::new(PrivateIpfsMock::default());
+        model.hold.store(true, Ordering::Release);
+        registry
+            .register_sub_provider("model", model.clone())
+            .await
+            .unwrap();
+        let did = Arc::new(PrivateIpfsMock::default());
+        *did.response.lock().await = Some(serde_json::json!({"status":"ok"}));
+        registry
+            .register_sub_provider("did", did.clone())
+            .await
+            .unwrap();
+        let copy = registry.clone();
+        let pending = tokio::spawn(async move {
+            copy.refresh_local_model_configuration(
+                &super::super::BridgeProviderConfig::default(),
+                false,
+            )
+            .await
+        });
+        model.entered.notified().await;
+        for after_timeout in [false, true] {
+            if after_timeout {
+                tokio::time::advance(super::super::bridge::REQUEST_TIMEOUT).await;
+                tokio::task::yield_now().await;
+            }
+            tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                registry.send_raw("did", &serde_json::json!({"op":"resolve"})),
+            )
+            .await
+            .expect("model Init leaves did available")
+            .unwrap();
+        }
+        assert_eq!(did.requests.lock().await.len(), 2);
+        assert!(pending.await.unwrap().is_err());
+        *model.response.lock().await = Some(serde_json::json!({"status":"ok", "data":{
+            "provider":"model-provider", "protocol_version":"elastos.model-provider/v1", "offers_ready":0}}));
+        model.release.notify_one();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn model_refresh_withheld_init_reply_stops_provider_and_releases_slot() {
         let registry = Arc::new(ProviderRegistry::new());
         let provider = Arc::new(PrivateIpfsMock::default());
         provider.hold.store(true, Ordering::Release);
@@ -3350,17 +4439,63 @@ mod tests {
         let executing = registry.clone();
         let pending = tokio::spawn(async move {
             executing
-                .refresh_local_model_configuration(&super::super::BridgeProviderConfig::default())
+                .refresh_local_model_configuration(
+                    &super::super::BridgeProviderConfig::default(),
+                    false,
+                )
                 .await
         });
         provider.entered.notified().await;
-        assert!(registry.sub_providers.try_write().is_err());
+        assert!(registry.model_slot.try_write().is_err());
         tokio::time::advance(super::super::bridge::REQUEST_TIMEOUT).await;
         assert!(pending.await.unwrap().is_err());
-        assert!(Arc::ptr_eq(
-            &registry.get_sub_provider("model").await.unwrap(),
-            &(provider.clone() as Arc<dyn Provider>)
+        tokio::task::yield_now().await;
+        assert!(provider.stopped.load(Ordering::Acquire));
+        assert!(registry.model_slot.try_write().is_ok());
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            registry.unregister_sub_provider("model"),
+        )
+        .await
+        .expect("wedged Init releases unregister")
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn chain_init_is_runtime_owned_and_refreshes_the_running_slot() {
+        let registry = ProviderRegistry::new();
+        let config = super::super::BridgeProviderConfig {
+            extra: serde_json::json!({ "protected_content_runtime_issuer": "0x42" }),
+            ..Default::default()
+        };
+        assert!(matches!(
+            registry.refresh_chain_configuration(&config).await,
+            Err(ProviderError::NoProvider(_))
         ));
+        let provider = Arc::new(PrivateIpfsMock::default());
+        registry
+            .register_sub_provider("chain", provider.clone())
+            .await
+            .unwrap();
+        let request = serde_json::json!({"op":"init", "config":config});
+        assert!(registry.send_raw("chain", &request).await.is_err());
+        assert!(registry.send_raw("Chain", &request).await.is_err());
+        assert!(registry
+            .send_runtime_provider_target_raw("chain", &request)
+            .await
+            .is_err());
+        assert!(provider.requests.lock().await.is_empty());
+
+        *provider.response.lock().await = Some(serde_json::json!({"status":"ok", "data":{}}));
+        registry.refresh_chain_configuration(&config).await.unwrap();
+        assert_eq!(provider.requests.lock().await.clone(), vec![request]);
+        *provider.response.lock().await =
+            Some(serde_json::json!({"status":"error", "code":"invalid_config"}));
+        let refused = registry.refresh_chain_configuration(&config).await;
+        assert!(
+            matches!(&refused, Err(ProviderError::Provider(detail)) if detail.contains("invalid_config")),
+            "{refused:?}"
+        );
     }
 
     #[tokio::test]
@@ -3662,6 +4797,7 @@ mod tests {
                     connect_ticket,
                     peer_did,
                     timeout_ms,
+                    ..
                 } => (
                     Some(connect_ticket.as_str()),
                     peer_did.as_deref(),
@@ -3753,24 +4889,328 @@ mod tests {
         let registry = ProviderRegistry::new();
         let provider = Arc::new(MockProvider::new());
 
-        registry.register(provider).await;
+        registry.register("test", provider, true).await.unwrap();
 
         assert!(registry.has_provider("localhost").await);
         assert!(!registry.has_provider("unknown").await);
     }
 
+    struct SchemeAnswerProvider {
+        name: &'static str,
+        schemes: Vec<&'static str>,
+        answer: &'static str,
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for SchemeAnswerProvider {
+        async fn handle(
+            &self,
+            _request: ResourceRequest,
+        ) -> Result<ResourceResponse, ProviderError> {
+            Ok(ResourceResponse::Data(self.answer.as_bytes().to_vec()))
+        }
+
+        fn schemes(&self) -> Vec<&'static str> {
+            self.schemes.clone()
+        }
+
+        fn name(&self) -> &'static str {
+            self.name
+        }
+    }
+
+    #[tokio::test]
+    async fn register_unheld_leaves_a_held_scheme_with_its_holder() {
+        let registry = ProviderRegistry::new();
+        let first: Arc<dyn Provider> = Arc::new(SchemeAnswerProvider {
+            name: "first-provider",
+            schemes: vec!["held"],
+            answer: "first",
+        });
+        // The claim guard's `register(owner, _, false)` is the unheld door.
+        registry
+            .register("first-provider", first.clone(), false)
+            .await
+            .unwrap();
+        let before = registry.providers.read().await.clone();
+        let error = registry
+            .register(
+                "second-provider",
+                Arc::new(SchemeAnswerProvider {
+                    name: "second-provider",
+                    schemes: vec!["held"],
+                    answer: "second",
+                }),
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("held"));
+        assert!(error.to_string().contains("first-provider"));
+        let after = registry.providers.read().await;
+        assert_eq!(after.len(), before.len());
+        assert!(after.iter().all(|(scheme, (owner, provider))| {
+            owner == &before[scheme].0 && Arc::ptr_eq(provider, &before[scheme].1)
+        }));
+        drop(after);
+        assert!(matches!(
+            registry.route("held://item", "capsule", ResourceAction::Read, None).await,
+            Ok(ResourceResponse::Data(data)) if data == b"first"
+        ));
+    }
+
+    #[tokio::test]
+    async fn register_unheld_registers_nothing_when_any_scheme_is_held() {
+        let registry = ProviderRegistry::new();
+        registry
+            .register(
+                "first-provider",
+                Arc::new(SchemeAnswerProvider {
+                    name: "first-provider",
+                    schemes: vec!["held"],
+                    answer: "first",
+                }),
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(registry
+            .register(
+                "second-provider",
+                Arc::new(SchemeAnswerProvider {
+                    name: "second-provider",
+                    schemes: vec!["free", "held"],
+                    answer: "second",
+                }),
+                false,
+            )
+            .await
+            .is_err());
+        assert!(registry.get("free").await.is_none());
+        assert_eq!(registry.providers.read().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn register_unheld_registers_a_free_scheme() {
+        let registry = ProviderRegistry::new();
+        registry
+            .register(
+                "first-provider",
+                Arc::new(SchemeAnswerProvider {
+                    name: "first-provider",
+                    schemes: vec!["free"],
+                    answer: "first",
+                }),
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            registry.route("free://item", "capsule", ResourceAction::Read, None).await,
+            Ok(ResourceResponse::Data(data)) if data == b"first"
+        ));
+    }
+
+    #[tokio::test]
+    async fn register_replacing_preserves_a_different_holder() {
+        let registry = ProviderRegistry::new();
+        let earlier: Arc<dyn Provider> = Arc::new(SchemeAnswerProvider {
+            name: "same-name",
+            schemes: vec!["held"],
+            answer: "earlier",
+        });
+        let holder: Arc<dyn Provider> = Arc::new(SchemeAnswerProvider {
+            name: "same-name",
+            schemes: vec!["held"],
+            answer: "holder",
+        });
+        // A replacement keyed to the earlier holder refuses once a different
+        // holder took the scheme after the earlier one withdrew.
+        registry
+            .register("earlier", earlier.clone(), false)
+            .await
+            .unwrap();
+        registry.unregister("earlier", "held").await.unwrap();
+        registry
+            .register("holder", holder.clone(), false)
+            .await
+            .unwrap();
+        assert!(registry
+            .register("earlier", earlier.clone(), true)
+            .await
+            .is_err());
+        assert!(Arc::ptr_eq(&registry.get("held").await.unwrap(), &holder));
+    }
+
+    #[tokio::test]
+    async fn register_replacing_is_atomic_with_a_queued_claim() {
+        use std::future::Future;
+        use std::task::Poll;
+        let registry = ProviderRegistry::new();
+        let earlier: Arc<dyn Provider> = Arc::new(SchemeAnswerProvider {
+            name: "earlier",
+            schemes: vec!["held"],
+            answer: "earlier",
+        });
+        let replacement: Arc<dyn Provider> = Arc::new(SchemeAnswerProvider {
+            name: "replacement",
+            schemes: vec!["held"],
+            answer: "replacement",
+        });
+        let claimant: Arc<dyn Provider> = Arc::new(SchemeAnswerProvider {
+            name: "claimant",
+            schemes: vec!["held"],
+            answer: "claimant",
+        });
+        registry
+            .register("owner", earlier.clone(), false)
+            .await
+            .unwrap();
+        let read = registry.providers.read().await;
+        let mut replace = Box::pin(registry.register("owner", replacement.clone(), true));
+        std::future::poll_fn(|cx| {
+            assert!(replace.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        let mut claim = Box::pin(registry.register("claimant", claimant, false));
+        std::future::poll_fn(|cx| {
+            assert!(claim.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        drop(read);
+        let (replaced, claimed) = tokio::join!(replace, claim);
+        assert!(replaced.is_ok(), "{replaced:?}");
+        assert!(claimed.is_err(), "{claimed:?}");
+        assert!(Arc::ptr_eq(
+            &registry.get("held").await.unwrap(),
+            &replacement
+        ));
+    }
+
+    #[tokio::test]
+    async fn register_still_replaces_for_built_in_callers() {
+        let registry = ProviderRegistry::new();
+        for answer in ["first", "second"] {
+            registry
+                .register(
+                    "builtin",
+                    Arc::new(SchemeAnswerProvider {
+                        name: "provider",
+                        schemes: vec!["held"],
+                        answer,
+                    }),
+                    true,
+                )
+                .await
+                .unwrap();
+        }
+        assert!(matches!(
+            registry.route("held://item", "capsule", ResourceAction::Read, None).await,
+            Ok(ResourceResponse::Data(data)) if data == b"second"
+        ));
+    }
+
+    #[tokio::test]
+    async fn normalized_schemes_keep_webspace_redirect_and_sub_dispatch() {
+        struct Routed(&'static str);
+        #[async_trait::async_trait]
+        impl Provider for Routed {
+            fn schemes(&self) -> Vec<&'static str> {
+                vec![self.0]
+            }
+            fn name(&self) -> &'static str {
+                self.0
+            }
+            async fn handle(&self, _: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+                Ok(ResourceResponse::Data(self.0.as_bytes().to_vec()))
+            }
+            async fn send_raw(
+                &self,
+                _: &serde_json::Value,
+            ) -> Result<serde_json::Value, ProviderError> {
+                Ok(serde_json::json!({"route":self.0}))
+            }
+        }
+        let registry = ProviderRegistry::new();
+        for scheme in ["localhost", "webspace", "elastos"] {
+            registry
+                .register("fixture", Arc::new(Routed(scheme)), false)
+                .await
+                .unwrap();
+        }
+        registry
+            .register_sub_provider_unchecked("ipfs", Arc::new(Routed("ipfs")))
+            .await;
+        for scheme in ["localhost", "LOCALHOST", "LocalHost"] {
+            let uri = format!("{scheme}://WebSpaces/x");
+            let ResourceResponse::Data(data) = registry
+                .route(&uri, "fixture", ResourceAction::Read, None)
+                .await
+                .unwrap()
+            else {
+                panic!("data required")
+            };
+            assert_eq!(data, b"webspace", "route: {scheme}");
+            assert_eq!(
+                registry.registration_for_uri(&uri).await.unwrap().route,
+                "webspace",
+                "registration: {scheme}"
+            );
+            assert_eq!(
+                registry
+                    .send_raw(
+                        scheme,
+                        &serde_json::json!({"op":"read", "path":"WebSpaces/x"})
+                    )
+                    .await
+                    .unwrap()["route"],
+                "webspace",
+                "raw: {scheme}"
+            );
+            assert_eq!(
+                registry
+                    .send_raw(
+                        scheme,
+                        &serde_json::json!({"op":"read", "path":"Users/self/x"})
+                    )
+                    .await
+                    .unwrap()["route"],
+                "localhost"
+            );
+        }
+        for scheme in ["elastos", "ELASTOS", "Elastos"] {
+            let uri = format!("{scheme}://ipfs/x");
+            let ResourceResponse::Data(data) = registry
+                .route(&uri, "fixture", ResourceAction::Read, None)
+                .await
+                .unwrap()
+            else {
+                panic!("data required")
+            };
+            assert_eq!(data, b"ipfs");
+            assert_eq!(
+                registry.registration_for_uri(&uri).await.unwrap().route,
+                "ipfs"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn registration_snapshot_uses_live_runtime_routes() {
         let registry = ProviderRegistry::new();
-        registry.register(Arc::new(RawMockProvider)).await;
+        registry
+            .register("test", Arc::new(RawMockProvider), true)
+            .await
+            .unwrap();
         registry
             .register_sub_provider_unchecked("ipfs", Arc::new(RawMockProvider))
             .await;
-        registry
-            .providers
-            .write()
-            .await
-            .insert("webspace".to_string(), Arc::new(RawMockProvider));
+        registry.providers.write().await.insert(
+            "webspace".to_string(),
+            ("test".into(), Arc::new(RawMockProvider)),
+        );
 
         let ipfs = registry
             .registration_for_uri("elastos://ipfs/*")
@@ -3787,12 +5227,52 @@ mod tests {
         assert_eq!(registry.registrations().await.len(), 3);
     }
 
+    struct BundleNamespace;
+
+    #[async_trait::async_trait]
+    impl Provider for BundleNamespace {
+        fn schemes(&self) -> Vec<&'static str> {
+            vec!["example"]
+        }
+
+        fn name(&self) -> &'static str {
+            "bundle-namespace"
+        }
+
+        fn top_level_scheme(&self) -> bool {
+            false
+        }
+
+        async fn handle(&self, _: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+            Err(ProviderError::Provider("bundle namespace fixture".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn registrations_report_a_bundle_namespace_as_elastos_sub_provider() {
+        let registry = ProviderRegistry::new();
+        registry
+            .register("bundle", Arc::new(BundleNamespace), true)
+            .await
+            .unwrap();
+        registry
+            .register("raw-owner", Arc::new(RawMockProvider), true)
+            .await
+            .unwrap();
+        let rows = registry.registrations().await;
+        let namespace = rows.iter().find(|row| row.route == "example").unwrap();
+        assert_eq!(namespace.route_kind, "elastos-sub-provider");
+        assert_eq!(namespace.provider, "bundle-namespace");
+        let raw = rows.iter().find(|row| row.route == "raw").unwrap();
+        assert_eq!(raw.route_kind, "scheme");
+    }
+
     #[tokio::test]
     async fn test_registry_route() {
         let registry = ProviderRegistry::new();
         let provider = Arc::new(MockProvider::new());
 
-        registry.register(provider).await;
+        registry.register("test", provider, true).await.unwrap();
 
         // Write via registry
         let response = registry
@@ -3843,7 +5323,10 @@ mod tests {
     #[tokio::test]
     async fn test_provider_invocation_routes_raw_request() {
         let registry = ProviderRegistry::new();
-        registry.register(Arc::new(RawMockProvider)).await;
+        registry
+            .register("test", Arc::new(RawMockProvider), true)
+            .await
+            .unwrap();
 
         let response = registry
             .invoke_provider(ProviderInvocation {
@@ -4267,7 +5750,10 @@ mod tests {
     #[tokio::test]
     async fn test_provider_invocation_attaches_range_progress_transfer_receipt() {
         let registry = ProviderRegistry::new();
-        registry.register(Arc::new(RawMockProvider)).await;
+        registry
+            .register("test", Arc::new(RawMockProvider), true)
+            .await
+            .unwrap();
 
         let response = registry
             .invoke_provider(ProviderInvocation {
@@ -4318,7 +5804,10 @@ mod tests {
     #[tokio::test]
     async fn test_provider_invocation_rejects_invalid_range_contract() {
         let registry = ProviderRegistry::new();
-        registry.register(Arc::new(RawMockProvider)).await;
+        registry
+            .register("test", Arc::new(RawMockProvider), true)
+            .await
+            .unwrap();
 
         let err = registry
             .invoke_provider(ProviderInvocation {
@@ -4343,7 +5832,10 @@ mod tests {
     #[tokio::test]
     async fn test_provider_invocation_stream_normalizes_range_progress_transfer_receipt() {
         let registry = ProviderRegistry::new();
-        registry.register(Arc::new(RawMockProvider)).await;
+        registry
+            .register("test", Arc::new(RawMockProvider), true)
+            .await
+            .unwrap();
 
         let response = registry
             .invoke_provider(ProviderInvocation {
@@ -4418,7 +5910,10 @@ mod tests {
     #[tokio::test]
     async fn test_provider_stream_session_reads_partially_and_cancels() {
         let registry = ProviderRegistry::new();
-        registry.register(Arc::new(RawMockProvider)).await;
+        registry
+            .register("test", Arc::new(RawMockProvider), true)
+            .await
+            .unwrap();
 
         let mut session = registry
             .open_provider_stream(
@@ -4471,7 +5966,10 @@ mod tests {
     #[tokio::test]
     async fn test_provider_invocation_rejects_malformed_stream_payload() {
         let registry = ProviderRegistry::new();
-        registry.register(Arc::new(RawMockProvider)).await;
+        registry
+            .register("test", Arc::new(RawMockProvider), true)
+            .await
+            .unwrap();
 
         let err = registry
             .invoke_provider(ProviderInvocation {
@@ -4513,7 +6011,10 @@ mod tests {
     #[tokio::test]
     async fn test_provider_invocation_rejects_predeclared_runtime_metadata() {
         let registry = ProviderRegistry::new();
-        registry.register(Arc::new(RawMockProvider)).await;
+        registry
+            .register("test", Arc::new(RawMockProvider), true)
+            .await
+            .unwrap();
         let err = registry
             .invoke_provider(ProviderInvocation {
                 source: "content-provider".to_string(),
@@ -4581,11 +6082,11 @@ mod tests {
                 range: None,
                 progress: None,
                 transport: ProviderInvocationTransport::Carrier(
-                    ProviderCarrierRoute::ConnectTicket {
-                        connect_ticket: "ticket-secret".to_string(),
-                        peer_did: Some("did:key:zRemote".to_string()),
-                        timeout_ms: Some(5_000),
-                    },
+                    ProviderCarrierRoute::connect_ticket(
+                        "ticket-secret".to_string(),
+                        Some("did:key:zRemote".to_string()),
+                        Some(5_000),
+                    ),
                 ),
             })
             .await
@@ -4596,6 +6097,54 @@ mod tests {
         assert!(error.contains("carrier-provider-plane"));
         assert!(error.contains("failed_closed"));
         assert!(!error.contains("ticket-secret"));
+    }
+
+    /// Plan B T4.3 (S4-Q7): both route kinds refuse a zero answer wait
+    /// before any Carrier call, and both report the bound they carry.
+    #[tokio::test]
+    async fn carrier_routes_refuse_a_zero_reply_wait() {
+        let registry = ProviderRegistry::new();
+        let invoker = Arc::new(MockCarrierInvoker::default());
+        registry.set_carrier_invoker(invoker.clone()).await;
+        let ticket = |reply_wait_ms| ProviderCarrierRoute::ConnectTicket {
+            connect_ticket: "ticket-secret".to_string(),
+            peer_did: Some("did:key:zRemote".to_string()),
+            timeout_ms: Some(5_000),
+            reply_wait_ms,
+        };
+        let peer = |reply_wait_ms| ProviderCarrierRoute::PeerDid {
+            peer_did: "did:key:zRemote".to_string(),
+            timeout_ms: Some(5_000),
+            reply_wait_ms,
+        };
+        assert_eq!(ticket(Some(800)).reply_wait_ms(), Some(800));
+        assert_eq!(peer(Some(900)).reply_wait_ms(), Some(900));
+        assert_eq!(ticket(None).reply_wait_ms(), None);
+        for route in [ticket(Some(0)), peer(Some(0))] {
+            let error = registry
+                .invoke_provider(ProviderInvocation {
+                    source: "content-provider".to_string(),
+                    target: "content".to_string(),
+                    op: "status".to_string(),
+                    request: serde_json::json!({ "op": "status" }),
+                    transfer: ProviderTransfer::Json,
+                    range: None,
+                    progress: None,
+                    transport: ProviderInvocationTransport::Carrier(route),
+                })
+                .await
+                .expect_err("a zero answer wait is refused");
+            assert!(
+                error
+                    .to_string()
+                    .contains("reply_wait_ms must be greater than zero"),
+                "{error}"
+            );
+        }
+        assert!(
+            invoker.requests.lock().await.is_empty(),
+            "no Carrier call was made"
+        );
     }
 
     #[tokio::test]
@@ -4620,11 +6169,11 @@ mod tests {
                     expected_bytes: Some(4),
                 }),
                 transport: ProviderInvocationTransport::Carrier(
-                    ProviderCarrierRoute::ConnectTicket {
-                        connect_ticket: "ticket-secret".to_string(),
-                        peer_did: Some("did:key:zRemote".to_string()),
-                        timeout_ms: Some(5_000),
-                    },
+                    ProviderCarrierRoute::connect_ticket(
+                        "ticket-secret".to_string(),
+                        Some("did:key:zRemote".to_string()),
+                        Some(5_000),
+                    ),
                 ),
             })
             .await
@@ -4772,10 +6321,6 @@ mod tests {
             "chain",
             "model",
             "wallet",
-            "drm",
-            "rights",
-            "key",
-            "decrypt",
             "availability",
             "block-graph",
             "object",
@@ -4792,11 +6337,37 @@ mod tests {
         assert!(registry.get_sub_provider("did").await.is_none());
     }
 
+    /// Plan B T3.4: a pool member's `custody-pool` target is a reserved
+    /// runtime target; a near name is not.
+    #[tokio::test]
+    async fn custody_pool_is_a_reserved_runtime_provider_target() {
+        let registry = ProviderRegistry::new();
+        registry
+            .register_runtime_provider_target("custody-pool", Arc::new(RawMockProvider))
+            .await
+            .unwrap();
+        assert!(
+            registry
+                .has_ready_runtime_provider_target("custody-pool")
+                .await
+        );
+        assert!(registry
+            .send_runtime_provider_target_raw("custody-pool", &serde_json::json!({"op": "status"}))
+            .await
+            .is_ok());
+        assert!(registry
+            .register_runtime_provider_target("custody-pools", Arc::new(RawMockProvider))
+            .await
+            .is_err());
+        // A runtime target is not a capsule resource scheme.
+        assert!(registry.sub_provider_schemes().await.is_empty());
+    }
+
     #[tokio::test]
     async fn runtime_only_targets_coexist_without_capsule_resource_exposure() {
         let registry = ProviderRegistry::new();
         registry
-            .register_sub_provider("decrypt", Arc::new(RawMockProvider))
+            .register_sub_provider("library", Arc::new(RawMockProvider))
             .await
             .unwrap();
         for target in [
@@ -4805,6 +6376,7 @@ mod tests {
             "custody",
             "protected-content-decrypt",
             "collaboration.history",
+            "collaboration.link.status",
             "collaboration.shared",
         ] {
             registry
@@ -4813,10 +6385,10 @@ mod tests {
                 .unwrap();
         }
 
-        let provisional = registry
+        let capsule_scheme = registry
             .invoke_provider(ProviderInvocation {
                 source: "runtime".to_string(),
-                target: "decrypt".to_string(),
+                target: "library".to_string(),
                 op: "status".to_string(),
                 request: serde_json::json!({"op":"status"}),
                 transfer: ProviderTransfer::Json,
@@ -4827,11 +6399,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            provisional["data"]["runtime_invocation"]["target"],
-            "decrypt"
+            capsule_scheme["data"]["runtime_invocation"]["target"],
+            "library"
         );
-        assert_eq!(registry.sub_provider_schemes().await, vec!["decrypt"]);
-        assert!(!registry.has_ready_runtime_provider_target("decrypt").await);
+        assert_eq!(registry.sub_provider_schemes().await, vec!["library"]);
+        assert!(!registry.has_ready_runtime_provider_target("library").await);
         let registrations = registry.registrations().await;
         for target in [
             "protect",
@@ -4839,6 +6411,7 @@ mod tests {
             "custody",
             "protected-content-decrypt",
             "collaboration.history",
+            "collaboration.link.status",
             "collaboration.shared",
         ] {
             let protected = registry
@@ -4891,7 +6464,7 @@ mod tests {
     async fn unregister_api_enforces_provider_target_class() {
         let registry = ProviderRegistry::new();
         registry
-            .register_sub_provider("decrypt", Arc::new(MockProvider::new()))
+            .register_sub_provider("library", Arc::new(MockProvider::new()))
             .await
             .unwrap();
         for target in [
@@ -4900,6 +6473,7 @@ mod tests {
             "custody",
             "protected-content-decrypt",
             "collaboration.history",
+            "collaboration.link.status",
             "collaboration.shared",
         ] {
             registry
@@ -4928,7 +6502,7 @@ mod tests {
         }
 
         let wrong_runtime_api = registry
-            .unregister_runtime_provider_target("decrypt")
+            .unregister_runtime_provider_target("library")
             .await
             .unwrap_err();
         assert!(wrong_runtime_api
@@ -4937,7 +6511,7 @@ mod tests {
         assert!(matches!(
             registry
                 .route(
-                    "elastos://decrypt/probe",
+                    "elastos://library/probe",
                     "capsule:test",
                     ResourceAction::Write,
                     Some(b"still-registered".to_vec()),
@@ -5252,7 +6826,10 @@ mod tests {
         let provider = Arc::new(MockProvider::new());
 
         // Register under both localhost:// and elastos://mock/
-        registry.register(provider.clone()).await;
+        registry
+            .register("test", provider.clone(), true)
+            .await
+            .unwrap();
         registry
             .register_sub_provider_unchecked("mock", provider)
             .await;
@@ -5343,7 +6920,10 @@ mod tests {
     async fn test_e2e_write_native_read_elastos_and_vice_versa() {
         let registry = ProviderRegistry::new();
         let provider = Arc::new(MockProvider::new());
-        registry.register(provider.clone()).await;
+        registry
+            .register("test", provider.clone(), true)
+            .await
+            .unwrap();
         registry
             .register_sub_provider_unchecked("mock", provider)
             .await;
@@ -5401,7 +6981,10 @@ mod tests {
     async fn test_e2e_delete_via_either_uri_form() {
         let registry = ProviderRegistry::new();
         let provider = Arc::new(MockProvider::new());
-        registry.register(provider.clone()).await;
+        registry
+            .register("test", provider.clone(), true)
+            .await
+            .unwrap();
         registry
             .register_sub_provider_unchecked("mock", provider)
             .await;
@@ -5434,5 +7017,546 @@ mod tests {
             )
             .await;
         assert!(matches!(result, Err(ProviderError::NotFound(_))));
+    }
+
+    // ── Public IPFS store: trusted typed dispatch only ─────────────────
+
+    const PUBLIC_IPFS_OPS: [&str; 5] = [
+        "runtime_export_car",
+        "runtime_public_import_car",
+        "runtime_public_pin",
+        "runtime_public_provide",
+        "runtime_public_peers",
+    ];
+
+    fn public_ipfs_ops() -> Vec<(PublicIpfsOp, serde_json::Value)> {
+        vec![
+            (
+                PublicIpfsOp::Init(serde_json::json!({"extra":{"runtime_store_mode":"public"}})),
+                serde_json::json!({"op":"init","config":{"extra":{"runtime_store_mode":"public"}}}),
+            ),
+            (
+                PublicIpfsOp::EnsureStarted,
+                serde_json::json!({"op":"ensure_started"}),
+            ),
+            (PublicIpfsOp::Status, serde_json::json!({"op":"status"})),
+            (
+                PublicIpfsOp::ImportCar {
+                    root: "bafkroot".into(),
+                    car_base64: "Q0FS".into(),
+                },
+                serde_json::json!({"op":"runtime_public_import_car","root":"bafkroot","car_base64":"Q0FS"}),
+            ),
+            (
+                PublicIpfsOp::Pin {
+                    cid: "bafkroot".into(),
+                },
+                serde_json::json!({"op":"runtime_public_pin","cid":"bafkroot"}),
+            ),
+            (
+                PublicIpfsOp::Provide {
+                    cid: "bafkroot".into(),
+                },
+                serde_json::json!({"op":"runtime_public_provide","cid":"bafkroot","timeout_secs":120}),
+            ),
+            (
+                PublicIpfsOp::Peers,
+                serde_json::json!({"op":"runtime_public_peers"}),
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn public_ipfs_trusted_dispatch_reaches_exact_target() {
+        let registry = ProviderRegistry::new();
+        assert!(matches!(
+            registry.send_public_ipfs(PublicIpfsOp::Status).await,
+            Err(ProviderError::NoProvider(_))
+        ));
+        let public = Arc::new(PrivateIpfsMock::default());
+        let private = Arc::new(PrivateIpfsMock::default());
+        *public.response.lock().await = Some(serde_json::json!({"status":"ok","data":{"peers":2}}));
+        registry
+            .register_runtime_provider_target(PUBLIC_IPFS_TARGET, public.clone())
+            .await
+            .unwrap();
+        registry
+            .register_sub_provider("ipfs", private.clone())
+            .await
+            .unwrap();
+        for (op, wire) in public_ipfs_ops() {
+            let answer = registry.send_public_ipfs(op).await.unwrap();
+            assert_eq!(
+                answer,
+                serde_json::json!({"status":"ok","data":{"peers":2}})
+            );
+            assert_eq!(public.requests.lock().await.pop().unwrap(), wire);
+        }
+        assert!(private.requests.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn public_ipfs_ops_refused_by_generic_target_dispatch() {
+        let registry = ProviderRegistry::new();
+        let public = Arc::new(PrivateIpfsMock::default());
+        let private = Arc::new(PrivateIpfsMock::default());
+        registry
+            .register_runtime_provider_target(PUBLIC_IPFS_TARGET, public.clone())
+            .await
+            .unwrap();
+        registry
+            .register_sub_provider("ipfs", private.clone())
+            .await
+            .unwrap();
+        for op in PUBLIC_IPFS_OPS.iter().chain(&["init"]) {
+            let request = serde_json::json!({"op":op,"cid":"bafkroot","root":"bafkroot",
+                "car_base64":"Q0FS","max_bytes":1,"timeout_secs":1,"config":{}});
+            for target in [PUBLIC_IPFS_TARGET, "ipfs"] {
+                assert!(
+                    registry.send_raw(target, &request).await.is_err(),
+                    "{op} {target}"
+                );
+                assert!(
+                    registry
+                        .send_runtime_provider_target_raw(target, &request)
+                        .await
+                        .is_err(),
+                    "{op} {target}"
+                );
+                let (mut invocation, _) = bounded_read_fixture(ProviderTransfer::Json);
+                invocation.source = "runtime".into();
+                invocation.target = target.into();
+                invocation.op = op.to_string();
+                invocation.request = request.clone();
+                invocation.range = None;
+                assert!(
+                    registry.invoke_provider(invocation).await.is_err(),
+                    "{op} {target}"
+                );
+            }
+        }
+        assert!(public.requests.lock().await.is_empty());
+        assert!(private.requests.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn public_ipfs_not_capsule_reachable() {
+        let registry = ProviderRegistry::new();
+        let public = Arc::new(PrivateIpfsMock::default());
+        assert!(registry
+            .register_sub_provider(PUBLIC_IPFS_TARGET, public.clone())
+            .await
+            .is_err());
+        registry
+            .register_runtime_provider_target(PUBLIC_IPFS_TARGET, public.clone())
+            .await
+            .unwrap();
+        assert!(
+            registry
+                .has_ready_runtime_provider_target(PUBLIC_IPFS_TARGET)
+                .await
+        );
+        assert!(registry
+            .route(
+                "elastos://public-ipfs/status",
+                "capsule",
+                ResourceAction::Read,
+                None
+            )
+            .await
+            .is_err());
+        assert!(registry
+            .registration_for_uri("elastos://public-ipfs/status")
+            .await
+            .is_none());
+        // A non-private op still cannot reach it through the capsule path.
+        assert!(registry
+            .send_raw(PUBLIC_IPFS_TARGET, &serde_json::json!({"op":"status"}))
+            .await
+            .is_err());
+        assert!(public.requests.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn public_ipfs_not_on_carrier_allow_list() {
+        let registry = ProviderRegistry::new();
+        let public = Arc::new(PrivateIpfsMock::default());
+        registry
+            .register_runtime_provider_target(PUBLIC_IPFS_TARGET, public.clone())
+            .await
+            .unwrap();
+        let carrier = Arc::new(MockCarrierInvoker::default());
+        registry.set_carrier_invoker(carrier.clone()).await;
+        for op in PUBLIC_IPFS_OPS.iter().chain(&["status", "ensure_started"]) {
+            let (mut invocation, _) = bounded_read_fixture(ProviderTransfer::Json);
+            invocation.source = "runtime".into();
+            invocation.target = PUBLIC_IPFS_TARGET.into();
+            invocation.op = op.to_string();
+            invocation.request = serde_json::json!({"op":op,"cid":"bafkroot"});
+            invocation.range = None;
+            invocation.transport =
+                ProviderInvocationTransport::Carrier(ProviderCarrierRoute::PeerDid {
+                    peer_did: "did:key:zFixture".into(),
+                    timeout_ms: Some(5000),
+                    reply_wait_ms: None,
+                });
+            let _ = registry.invoke_provider(invocation).await;
+        }
+        let forwarded = carrier.requests.lock().await.clone();
+        assert!(
+            forwarded.iter().all(|request| !PUBLIC_IPFS_OPS
+                .iter()
+                .any(|op| request.to_string().contains(op))),
+            "{forwarded:?}"
+        );
+        assert!(public.requests.lock().await.is_empty());
+    }
+
+    struct IpfsSchemeAlias(Arc<PrivateIpfsMock>);
+
+    #[async_trait::async_trait]
+    impl Provider for IpfsSchemeAlias {
+        async fn handle(&self, _: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+            Err(ProviderError::Provider("fixture raw only".into()))
+        }
+        fn schemes(&self) -> Vec<&'static str> {
+            vec!["ipfs"]
+        }
+        fn name(&self) -> &'static str {
+            "ipfs-scheme-alias"
+        }
+        async fn send_raw(
+            &self,
+            request: &serde_json::Value,
+        ) -> Result<serde_json::Value, ProviderError> {
+            self.0.send_raw(request).await
+        }
+    }
+
+    #[tokio::test]
+    async fn local_export_car_uses_exact_ipfs_sub_provider_only() {
+        let registry = ProviderRegistry::new();
+        let private = Arc::new(PrivateIpfsMock::default());
+        *private.response.lock().await =
+            Some(serde_json::json!({"status":"ok","data":{"car_base64":"Q0FS"}}));
+        // A main-scheme alias, a Runtime-only target and Carrier are never used.
+        registry
+            .register("test", Arc::new(IpfsSchemeAlias(private.clone())), true)
+            .await
+            .unwrap();
+        assert!(registry.has_provider("ipfs").await);
+        registry
+            .register_runtime_provider_target(PUBLIC_IPFS_TARGET, private.clone())
+            .await
+            .unwrap();
+        let carrier = Arc::new(MockCarrierInvoker::default());
+        registry.set_carrier_invoker(carrier.clone()).await;
+        assert!(registry
+            .send_local_ipfs_export_car("bafkroot", 16)
+            .await
+            .is_err());
+        assert!(private.requests.lock().await.is_empty());
+
+        let exact = Arc::new(PrivateIpfsMock::default());
+        *exact.response.lock().await =
+            Some(serde_json::json!({"status":"ok","data":{"car_base64":"Q0FS"}}));
+        registry
+            .register_sub_provider("ipfs", exact.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            registry
+                .send_local_ipfs_export_car("bafkroot", 16)
+                .await
+                .unwrap(),
+            b"CAR".to_vec()
+        );
+        assert_eq!(
+            exact.requests.lock().await.clone(),
+            vec![serde_json::json!({"op":"runtime_export_car","cid":"bafkroot","max_bytes":16})]
+        );
+        // The bound holds on the Runtime side too, and errors carry no payload.
+        assert!(registry
+            .send_local_ipfs_export_car("bafkroot", 2)
+            .await
+            .is_err());
+        *exact.response.lock().await =
+            Some(serde_json::json!({"status":"error","code":"export_failed","message":"x"}));
+        assert!(registry
+            .send_local_ipfs_export_car("bafkroot", 16)
+            .await
+            .is_err());
+        assert!(registry
+            .send_local_ipfs_export_car("bafkroot", 0)
+            .await
+            .is_err());
+        assert!(private.requests.lock().await.is_empty());
+        assert!(carrier.requests.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn public_ipfs_dispatch_honours_the_callers_dispatch_fence() {
+        let registry = ProviderRegistry::new();
+        let public = Arc::new(PrivateIpfsMock::default());
+        *public.response.lock().await = Some(serde_json::json!({"status":"ok"}));
+        registry
+            .register_runtime_provider_target(PUBLIC_IPFS_TARGET, public.clone())
+            .await
+            .unwrap();
+        let fence = super::super::dispatch::DispatchFence::new(|| Ok(()));
+        fence
+            .scope(registry.send_public_ipfs(PublicIpfsOp::Pin {
+                cid: "bafkroot".into(),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(public.requests.lock().await.len(), 1);
+        fence.revoke().await;
+        assert!(fence
+            .scope(registry.send_public_ipfs(PublicIpfsOp::Provide {
+                cid: "bafkroot".into(),
+            }))
+            .await
+            .is_err());
+        assert_eq!(public.requests.lock().await.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod claim_guard_tests {
+    use super::*;
+    struct Claims(Vec<&'static str>);
+    #[async_trait::async_trait]
+    impl Provider for Claims {
+        async fn handle(&self, _: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+            Ok(ResourceResponse::Data(vec![]))
+        }
+        fn schemes(&self) -> Vec<&'static str> {
+            self.0.clone()
+        }
+        fn name(&self) -> &'static str {
+            "same-provider-name"
+        }
+    }
+    fn claim(schemes: Vec<&'static str>) -> Arc<dyn Provider> {
+        Arc::new(Claims(schemes))
+    }
+    #[tokio::test]
+    async fn bundle_elastos_namespace_routes_only_unreserved_claims() {
+        let registry = ProviderRegistry::new();
+        registry
+            .register("capsule:fixture", claim(vec!["example"]), false)
+            .await
+            .unwrap();
+        assert!(registry
+            .route(
+                "elastos://example/read",
+                "fixture",
+                ResourceAction::Read,
+                None
+            )
+            .await
+            .is_ok());
+        assert!(registry
+            .route("example://read", "fixture", ResourceAction::Read, None)
+            .await
+            .is_ok());
+        assert!(registry
+            .registration_for_uri("elastos://example/read")
+            .await
+            .is_some());
+        assert!(registry
+            .registration_for_uri("example://read")
+            .await
+            .is_some());
+        for reserved in RESERVED_SUB_NAMES
+            .iter()
+            .chain(RESERVED_RUNTIME_PROVIDER_TARGETS)
+            .chain(
+                [
+                    "localhost",
+                    "launch",
+                    "webspace",
+                    "documents",
+                    "collaboration",
+                ]
+                .iter(),
+            )
+        {
+            registry
+                .register("builtin:fixture", claim(vec![reserved]), false)
+                .await
+                .unwrap();
+            assert!(
+                registry
+                    .route(
+                        &format!("elastos://{reserved}/read"),
+                        "fixture",
+                        ResourceAction::Read,
+                        None
+                    )
+                    .await
+                    .is_err(),
+                "{reserved}"
+            );
+            assert!(
+                registry
+                    .registration_for_uri(&format!("elastos://{reserved}/read"))
+                    .await
+                    .is_none(),
+                "{reserved}"
+            );
+            assert!(
+                registry
+                    .registration_for_uri(&format!(
+                        "elastos://{}/read",
+                        reserved.to_ascii_uppercase()
+                    ))
+                    .await
+                    .is_none(),
+                "{reserved}"
+            );
+        }
+        registry
+            .register("builtin:fixture", claim(vec!["elastos"]), false)
+            .await
+            .unwrap();
+        assert!(registry
+            .registration_for_uri("elastos://elastos/read")
+            .await
+            .is_none());
+        assert!(registry
+            .registration_for_uri("elastos://ELASTOS/read")
+            .await
+            .is_none());
+    }
+
+    struct DropProbe(std::sync::Weak<ProviderRegistry>);
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            assert!(
+                self.0.upgrade().unwrap().providers.try_write().is_ok(),
+                "provider dropped under claim lock"
+            );
+        }
+    }
+    #[async_trait::async_trait]
+    impl Provider for DropProbe {
+        async fn handle(&self, _: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+            unreachable!()
+        }
+        fn schemes(&self) -> Vec<&'static str> {
+            vec!["http"]
+        }
+        fn name(&self) -> &'static str {
+            "drop-probe"
+        }
+    }
+    #[tokio::test]
+    async fn claim_guard_drops_displaced_provider_after_unlock() {
+        let registry = Arc::new(ProviderRegistry::new());
+        registry
+            .register(
+                "owner",
+                Arc::new(DropProbe(Arc::downgrade(&registry))),
+                false,
+            )
+            .await
+            .unwrap();
+        registry
+            .register(
+                "owner",
+                Arc::new(DropProbe(Arc::downgrade(&registry))),
+                true,
+            )
+            .await
+            .unwrap();
+        registry.unregister("owner", "http").await.unwrap();
+    }
+    #[tokio::test]
+    async fn claim_guard_atomic_replacement_and_owner_withdrawal() {
+        let registry = ProviderRegistry::new();
+        let first = claim(vec!["http"]);
+        registry
+            .register("owner", first.clone(), false)
+            .await
+            .unwrap();
+        assert!(registry
+            .register("owner", claim(vec!["http"]), false)
+            .await
+            .is_err());
+        let error = registry
+            .register("other", claim(vec!["fresh", "HTTP"]), true)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("http"));
+        assert!(registry.get("fresh").await.is_none());
+        assert!(registry.unregister("other", "HTTP").await.is_err());
+        assert!(Arc::ptr_eq(&registry.get("HTTP").await.unwrap(), &first));
+        let second = claim(vec!["http"]);
+        registry
+            .register("owner", second.clone(), true)
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&registry.get("http").await.unwrap(), &second));
+        registry.unregister("owner", "http").await.unwrap();
+        registry.unregister("owner", "http").await.unwrap();
+    }
+    #[tokio::test]
+    async fn registry_claim_guard_invalid_claims_are_atomic() {
+        let registry = ProviderRegistry::new();
+        for (owner, schemes) in [
+            ("", vec!["http"]),
+            ("  ", vec!["http"]),
+            ("owner", vec![]),
+            ("owner", vec!["fresh", ""]),
+            ("owner", vec!["http", "HTTP"]),
+        ] {
+            assert!(registry
+                .register(owner, claim(schemes), false)
+                .await
+                .is_err());
+            assert!(registry.schemes().await.is_empty());
+        }
+    }
+    #[tokio::test]
+    async fn claim_guard_whitespace_padded_scheme_is_refused_by_name() {
+        let registry = ProviderRegistry::new();
+        let first = claim(vec!["http"]);
+        registry
+            .register("owner", first.clone(), false)
+            .await
+            .unwrap();
+        for scheme in [" http ", "http ", " http", "\thttp\n"] {
+            let error = registry
+                .register("other", claim(vec!["fresh", scheme]), true)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, ProviderError::PermissionDenied(_)));
+            assert!(error
+                .to_string()
+                .contains(&format!("invalid claim '{scheme}'")));
+            assert_eq!(registry.schemes().await, vec!["http"]);
+            assert!(Arc::ptr_eq(&registry.get("http").await.unwrap(), &first));
+        }
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn claim_guard_concurrent_claim_has_one_winner() {
+        let registry = Arc::new(ProviderRegistry::new());
+        let barrier = Arc::new(tokio::sync::Barrier::new(3));
+        let mut tasks = Vec::new();
+        for owner in ["a", "b"] {
+            let registry = registry.clone();
+            let barrier = barrier.clone();
+            tasks.push(tokio::spawn(async move {
+                barrier.wait().await;
+                registry.register(owner, claim(vec!["http"]), false).await
+            }));
+        }
+        barrier.wait().await;
+        let a = tasks.remove(0).await.unwrap();
+        let b = tasks.remove(0).await.unwrap();
+        assert_ne!(a.is_ok(), b.is_ok());
+        assert_eq!(registry.schemes().await, vec!["http"]);
     }
 }

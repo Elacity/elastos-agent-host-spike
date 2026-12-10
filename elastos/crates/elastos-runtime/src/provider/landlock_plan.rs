@@ -455,6 +455,12 @@ fn glibc_libraries(
 ) -> Result<PlannedLoaders, String> {
     let needed = program_needed()?;
     let mut names = vec![loader_name(arch), "libc.so.6", "libgcc_s.so.1"];
+    if needed
+        .as_ref()
+        .is_some_and(|names| names.iter().any(|name| name == "libstdc++.so.6"))
+    {
+        names.push("libstdc++.so.6");
+    }
     names.extend(OPTIONAL_LIBRARIES.iter().copied());
     let (mut files, mut omitted) = (Vec::new(), Vec::new());
     for name in names {
@@ -857,9 +863,36 @@ fn query_abi() -> io::Result<u32> {
         Ok(abi as u32)
     }
 }
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(test)))]
 pub(super) fn kernel_abi() -> Result<u32, String> {
     query_abi().map_err(|_| NO_LANDLOCK.to_string())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    static KERNEL_ABI_FOR_TEST: std::cell::RefCell<Option<Result<u32, String>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn kernel_abi() -> Result<u32, String> {
+    KERNEL_ABI_FOR_TEST
+        .with(|slot| slot.borrow().clone())
+        .unwrap_or_else(|| query_abi().map_err(|_| NO_LANDLOCK.to_string()))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn with_kernel_abi_for_test<T>(
+    reported: Result<u32, String>,
+    body: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<Result<u32, String>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            KERNEL_ABI_FOR_TEST.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = Restore(KERNEL_ABI_FOR_TEST.with(|slot| slot.replace(Some(reported))));
+    body()
 }
 
 #[cfg(all(test, not(target_os = "linux")))]
@@ -973,6 +1006,156 @@ fn build_for_arch(
     Ok(plan)
 }
 
+/// Hold every engine rule before fork. Provider storage never enters this plan.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn build_engine(
+    authority: &elastos_common::ProviderAuthority,
+    inputs: &super::engine_plan::EngineInputs,
+    abi: u32,
+) -> Result<Plan, String> {
+    if abi < 3 {
+        return Err(format!(
+            "engine start refused: Landlock ABI {abi}; ABI 3 required"
+        ));
+    }
+    let mapped = super::engine_plan::build_landlock(authority, inputs, &inputs.weight)?;
+    let mut rules = Vec::new();
+    let mut held = Vec::new();
+    let mut file_pins = Vec::new();
+    for rule in mapped {
+        let directory = std::fs::symlink_metadata(&rule.path)
+            .map_err(|error| error.to_string())?
+            .is_dir();
+        let fd = if rule.name == "ENGINE_COPY" {
+            hold_regular_nofollow(&rule.path)
+        } else {
+            // O_PATH (0x200000) exists only on Linux; on macOS that value is
+            // O_SYMLINK, so the hold there opens read-only.
+            #[cfg(target_os = "linux")]
+            let access = libc::O_PATH;
+            #[cfg(not(target_os = "linux"))]
+            let access = libc::O_RDONLY;
+            hold_if(
+                &rule.path,
+                access | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                directory,
+            )
+        }
+        .ok_or_else(|| format!("engine start refused: cannot hold {}", rule.name))?;
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::File::from(fd.try_clone().map_err(|error| error.to_string())?)
+            .metadata()
+            .map_err(|error| error.to_string())?;
+        file_pins.push(Some((meta.dev(), meta.ino())));
+        rules.push(PathRule(rule.name, rule.path, rule.access));
+        held.push(Some(fd));
+    }
+    let loaders = plan_loaders(RuntimeProviderId::Model, LoaderArch::host())?;
+    for file in loaders.files {
+        file_pins.push(file.pinned.then_some((file.dev, file.ino)));
+        rules.push(PathRule("LANDLOCK_LOADER_PATHS", file.path, BINARY));
+        held.push(file.held);
+    }
+    let (root_dev, root_ino) = rules
+        .iter()
+        .zip(&file_pins)
+        .map(|(rule, pin)| {
+            if matches!(
+                rule.0,
+                "ENGINE_BIND" | "ENGINE_LIB_DIR" | "MODEL_JOURNAL" | "MODEL_ADMITTED"
+            ) {
+                pin.expect("held directory identity")
+            } else {
+                (0, 0)
+            }
+        })
+        .unzip();
+    Ok(Plan {
+        abi,
+        handled: handled_fs(abi),
+        rules,
+        storage_dev: 0,
+        storage_ino: 0,
+        root_dev,
+        root_ino,
+        file_pins,
+        omitted_libraries: loaders.omitted,
+        held,
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn build_model(
+    admitted: &AdmittedRights,
+    inputs: &super::model_plan::ModelInputs,
+    executable: &Path,
+    abi: u32,
+) -> Result<Plan, String> {
+    let abi = require_abi(RuntimeProviderId::Model, admitted, Ok(abi))?;
+    inputs.check()?;
+    let mut rules = Vec::new();
+    let mut held = Vec::new();
+    let mut file_pins = Vec::new();
+    for (index, (path, dev, ino)) in inputs.roots.iter().enumerate() {
+        let fd = hold_directory_path(path).ok_or("model start refused: root unavailable")?;
+        let meta = std::fs::File::from(fd.try_clone().map_err(|error| error.to_string())?)
+            .metadata()
+            .map_err(|error| error.to_string())?;
+        use std::os::unix::fs::MetadataExt;
+        if (meta.dev(), meta.ino()) != (*dev, *ino) {
+            return Err("model start refused: root changed".into());
+        }
+        rules.push(PathRule(
+            if index == 0 {
+                "MODEL_JOURNAL"
+            } else {
+                "MODEL_ADMITTED"
+            },
+            path.clone(),
+            if index == 0 { STORAGE } else { READ_FILE | 8 },
+        ));
+        held.push(Some(fd));
+        file_pins.push(Some((*dev, *ino)));
+    }
+    rules.push(PathRule("PROVIDER_EXECUTABLE", executable.into(), BINARY));
+    held.push(Some(
+        hold_regular_nofollow(executable).ok_or("model start refused: executable unavailable")?,
+    ));
+    file_pins.push(None);
+    let planned = plan_loaders(RuntimeProviderId::Model, LoaderArch::host())?;
+    for file in planned.files {
+        file_pins.push(file.pinned.then_some((file.dev, file.ino)));
+        rules.push(PathRule("LANDLOCK_LOADER_PATHS", file.path, BINARY));
+        held.push(file.held);
+    }
+    let (root_dev, root_ino) = rules
+        .iter()
+        .zip(&file_pins)
+        .map(|(rule, pin)| {
+            if matches!(
+                rule.0,
+                "ENGINE_BIND" | "ENGINE_LIB_DIR" | "MODEL_JOURNAL" | "MODEL_ADMITTED"
+            ) {
+                pin.expect("held directory identity")
+            } else {
+                (0, 0)
+            }
+        })
+        .unzip();
+    Ok(Plan {
+        abi,
+        handled: handled_fs(abi),
+        rules,
+        storage_dev: 0,
+        storage_ino: 0,
+        root_dev,
+        root_ino,
+        file_pins,
+        omitted_libraries: planned.omitted,
+        held,
+    })
+}
+
 /// One helper directory, with the device and inode of that directory.
 pub(super) struct AllowRoot {
     pub name: &'static str,
@@ -1075,6 +1258,59 @@ pub(super) fn build_path_allow_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slice1_provider_landlock_golden() {
+        let executable = elf_file(None);
+        let manifest: elastos_common::CapsuleManifest =
+            serde_json::from_str(include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../../capsules/model-provider/capsule.json"
+            )))
+            .unwrap();
+        let mut authority = manifest.authority.unwrap();
+        let signed = authority.engine_rights.clone();
+        let mut extra = signed.clone();
+        extra[0].rules.push("(allow network*)".into());
+        for engine_rights in [signed, Vec::new(), extra] {
+            authority.engine_rights = engine_rights;
+            let admitted = super::super::rights::check_rights_against_runtime_templates(
+                RuntimeProviderId::Model,
+                &authority,
+                super::super::rights_table::RIGHTS,
+            )
+            .unwrap();
+            let bindings = Bindings {
+                storage_root: PathBuf::from("/provider/storage"),
+                provider_executable: PathBuf::from("/provider/executable"),
+                storage_dev: 17,
+                storage_ino: 23,
+            };
+            let plan = with_interpreter_fd(executable.as_raw_fd(), || {
+                build_for_arch(
+                    RuntimeProviderId::Model,
+                    &admitted,
+                    &bindings,
+                    LoaderArch::X86_64,
+                    5,
+                )
+                .unwrap()
+            });
+            let bytes = serde_json::to_string(&serde_json::json!({
+                "abi": plan.abi, "handled": plan.handled,
+                "rules": plan.rules.iter().map(|r| (r.0, &r.1, r.2)).collect::<Vec<_>>(),
+                "storage": [plan.storage_dev, plan.storage_ino],
+                "roots": [plan.root_dev, plan.root_ino],
+                "file_pins": plan.file_pins, "omitted": plan.omitted_libraries,
+            }))
+            .unwrap();
+            assert_eq!(
+                bytes.trim(),
+                include_str!("tests/model-provider-slice1-landlock.json").trim()
+            );
+        }
+    }
+
     use std::collections::HashMap;
     use std::os::unix::io::AsRawFd;
     use RuntimeProviderId::*;
@@ -1201,7 +1437,7 @@ mod tests {
             LoaderArch::X86_64 => lab_section(LAB, "const LIBM_LOADER_USERS_X86_64:"),
         };
         let name = match provider {
-            Did => "DID_PROVIDER",
+            Did | BundleProvider => "DID_PROVIDER",
             Wallet => "WALLET_PROVIDER",
             Model => "MODEL_PROVIDER",
             Localhost => "LOCALHOST_PROVIDER",
@@ -1325,7 +1561,7 @@ mod tests {
         // Projections are separate and in order: paths, masks, then handled.
         for provider in [Did, Wallet, Model] {
             let name = match provider {
-                Did => "did-provider",
+                Did | BundleProvider => "did-provider",
                 Wallet => "wallet-provider",
                 Model => "model-provider",
                 Localhost => "localhost-provider",
@@ -2261,6 +2497,19 @@ mod tests {
             plant(present.path(), &libc_so, 0o755);
             plant(present.path(), &libgcc, 0o755);
             let program = open_elf(&elf_with_needed(&["libc.so.6", "libgcc_s.so.1"]));
+            let cpp = open_elf(&elf_with_needed(&[
+                "libc.so.6",
+                "libgcc_s.so.1",
+                "libstdc++.so.6",
+            ]));
+            let error = plan(present.path(), &cpp).unwrap_err();
+            assert!(error.contains("libstdc++.so.6"), "{error}");
+            plant(present.path(), &format!("{dir}/libstdc++.so.6"), 0o755);
+            let cpp_plan = plan(present.path(), &cpp).unwrap();
+            assert!(cpp_plan
+                .files
+                .iter()
+                .any(|file| file.path.ends_with("libstdc++.so.6")));
             let planned = plan(present.path(), &program).unwrap();
             assert!(
                 planned

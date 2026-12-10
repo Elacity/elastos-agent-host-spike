@@ -4,20 +4,33 @@
 #   test-source-gate.sh           runs every section
 #   test-source-gate.sh SECTION   runs one section (CI names one per step):
 #                                 product-data, prepush, product-ui, release,
-#                                 redteam, audit, trusted
+#                                 redteam, audit, trusted, bus-wit
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 product_data() {
+  python3 scripts/capsule-authority-stable-check.py
+  bash scripts/vendor-ui-tokens.sh --check
+  python3 scripts/check-carrier-vendor.py
+  python3 scripts/check-carrier-vendor-test.py
+  python3 scripts/check-shell-pipe-readers.py
+  python3 scripts/check-shell-pipe-readers-test.py
   node scripts/check-product-data.mjs
   python3 -I scripts/check-generic-runtime-inventory.py
+  node scripts/check-elastos-bus-wit.mjs
+  node scripts/check-capsule-templates.mjs
+  node scripts/carrier-dependency-generation-check.mjs
+  node scripts/run-node-tests.mjs scripts/carrier-dependency-generation-check.test.mjs
 }
 
 prepush() {
   python3 scripts/ci-local-prepush-test.py
+  node scripts/run-node-tests.mjs scripts/capsule-script-browser-ci.test.mjs
 }
 
 redteam() {
+  python3 -I scripts/redteam-gate-test.py
+  python3 -I scripts/redteam-gate.py source
   # Every plant's anchor must appear exactly once in its committed target file.
   # This test builds nothing and needs no rustc or wasm32 target, so CI and the
   # local pre-push both run it. A skip is not a pass: unittest exits 0 on an
@@ -55,12 +68,14 @@ product_ui() {
   node scripts/home-shell-recovery-smoke.mjs
   node scripts/home-agent-shell-smoke.mjs
   node scripts/people-discovery-smoke.mjs
+  node scripts/run-node-tests.mjs scripts/walletconnect-capsule.test.mjs
   node scripts/home-clipboard-source-gate.mjs
-  node --test scripts/home-clipboard-source-gate.test.mjs
-  node --test scripts/chat-summary-smoke-client.test.mjs
+  node scripts/run-node-tests.mjs scripts/home-clipboard-source-gate.test.mjs
+  node scripts/run-node-tests.mjs scripts/chat-summary-smoke-client.test.mjs
   node scripts/public-copy-entropy-check.mjs
+  node scripts/run-node-tests.mjs scripts/lib/community-recovery-copy.test.mjs
   node scripts/library-product-behavior-smoke.mjs
-  node --test scripts/gba-launch-page.test.mjs
+  node scripts/run-node-tests.mjs scripts/gba-launch-page.test.mjs
 }
 
 audit() {
@@ -82,11 +97,18 @@ trusted() {
   fi
 }
 
+bus_wit() {
+  node scripts/check-elastos-bus-wit.mjs
+  node scripts/run-node-tests.mjs scripts/check-elastos-bus-wit.test.mjs
+}
+
 release() {
-  node --test scripts/ci-model-package.test.mjs scripts/ci-installed-home-failure.test.mjs
+  node scripts/run-node-tests.mjs scripts/ci-model-package.test.mjs scripts/ci-installed-home-failure.test.mjs scripts/ci-installed-two-home.test.mjs
+  python3 scripts/holder-canary-fixture-test.py
   python3 scripts/ci-release-policy-test.py
   python3 scripts/ci-installed-app-paths-test.py
   python3 scripts/ci-archive-viewer-paths-test.py
+  python3 scripts/ci-installed-two-home-test.py
   python3 scripts/ci-download-cache-test.py
   python3 scripts/components-release-integrity-check.py --self-test
   python3 scripts/publish-platform-artifacts-test.py
@@ -114,6 +136,7 @@ case "${1:-all}" in
   redteam) redteam ;;
   audit) audit ;;
   trusted) trusted ;;
-  all) product_data; prepush; product_ui; release; redteam; audit; trusted ;;
-  *) echo "usage: $0 [product-data|prepush|product-ui|release|redteam|audit|trusted]" >&2; exit 2 ;;
+  bus-wit) bus_wit ;;
+  all) product_data; prepush; product_ui; release; redteam; audit; trusted; bus_wit ;;
+  *) echo "usage: $0 [product-data|prepush|product-ui|release|redteam|audit|trusted|bus-wit]" >&2; exit 2 ;;
 esac

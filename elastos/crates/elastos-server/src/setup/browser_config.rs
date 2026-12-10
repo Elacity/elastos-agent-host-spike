@@ -2,11 +2,34 @@
 use std::fs;
 #[cfg(unix)]
 use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 #[cfg(unix)]
 const GENERATOR: &str = include_str!("../../../../../scripts/browser-source-home-config.mjs");
+/// Browser and WalletConnect share the short IPC names used by the source-home generator.
+pub(super) fn runtime_socket_path(data: &Path, platform: &str, role: &str) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    // Match path.resolve in the generator: normalize lexical components, preserving symlinks.
+    let mut absolute = PathBuf::new();
+    for component in data.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                absolute.pop();
+            }
+            std::path::Component::CurDir => {}
+            component => absolute.push(component.as_os_str()),
+        }
+    }
+    let scope = hex::encode(Sha256::digest(absolute.to_string_lossy().as_bytes()));
+    PathBuf::from(format!(
+        "/tmp/elastos-browser-{platform}-{}-{role}.sock",
+        &scope[..16]
+    ))
+}
+
 #[cfg(unix)]
 const CONFIG_FILES: [&str; 4] = [
     "exit-provider.json",
@@ -48,6 +71,7 @@ pub(super) async fn ensure_host_components(
     platform: &str,
     context: super::FirstPartyCarrierContext,
 ) -> anyhow::Result<()> {
+    refuse_unsafe_host_paths(manifest)?;
     ensure_viewer_ingress(data)?;
     if matches!(context, super::FirstPartyCarrierContext::Runtime)
         && platform == "linux-arm64"
@@ -154,13 +178,8 @@ fn host_rows<'a>(
         let relative = super::resolve_install_path(component, Some(info)).ok_or_else(|| {
             anyhow::anyhow!("Browser host component '{name}' has no install path")
         })?;
-        crate::install_transaction::validate_support_path(Path::new(relative))?;
-        anyhow::ensure!(
-            info.release_path
-                .as_deref()
-                .is_some_and(|p| !p.trim().is_empty()),
-            "Browser host component '{name}' must come from the signed release"
-        );
+        super::refuse_unsafe_install_path(name, relative)?;
+        super::required_release_path(name, info)?;
         rows.push(HostRow {
             name,
             component,
@@ -169,6 +188,25 @@ fn host_rows<'a>(
         });
     }
     Ok(Some(rows))
+}
+
+/// Every install path of every platform of the release's Browser host
+/// helpers, refused before setup, open or retirement writes a config file.
+fn refuse_unsafe_host_paths(manifest: &super::ComponentsManifest) -> anyhow::Result<()> {
+    let Some(profile) = manifest.profiles.get("browser-host") else {
+        return Ok(());
+    };
+    for name in &profile.components {
+        let Some(component) = manifest.external.get(name) else {
+            continue; // host_rows names an absent helper.
+        };
+        for info in component.platforms.values() {
+            if let Some(relative) = super::resolve_install_path(component, Some(info)) {
+                super::refuse_unsafe_install_path(name, relative)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn local_vm_selected(data: &Path, platform: &str) -> anyhow::Result<bool> {
@@ -504,6 +542,7 @@ pub(super) fn pending_download_bytes(
 /// under `Users/` belong to their owner and stay.
 #[cfg(unix)]
 fn retire_host(data: &Path, manifest: &super::ComponentsManifest) -> anyhow::Result<()> {
+    refuse_unsafe_host_paths(manifest)?;
     let browser_installed = data.join("capsules/browser").is_dir();
     let selection = data.join("config/browser-engine-adapter.json");
     if browser_installed || selection.symlink_metadata().is_ok() {
@@ -531,7 +570,6 @@ fn retire_host(data: &Path, manifest: &super::ComponentsManifest) -> anyhow::Res
             // Every platform's path: an earlier release may have used another.
             for info in component.platforms.values() {
                 if let Some(relative) = super::resolve_install_path(component, Some(info)) {
-                    crate::install_transaction::validate_support_path(Path::new(relative))?;
                     paths.push(PathBuf::from(relative));
                 }
                 if info.binary_path.is_some() {
@@ -583,6 +621,72 @@ fn retire_host(_data: &Path, _manifest: &super::ComponentsManifest) -> anyhow::R
     Err(super::windows_unsupported("Browser host retirement"))
 }
 
+// Keep this install-time list aligned with browser-source-home-config.mjs and docs/MAC.md.
+const DEBUGFS_OS_PATHS: &[&str] = &[
+    "/opt/homebrew/opt/e2fsprogs/sbin/debugfs",
+    "/usr/local/opt/e2fsprogs/sbin/debugfs",
+    "/usr/sbin/debugfs",
+    "/sbin/debugfs",
+];
+
+fn resolve_debugfs(data: &Path, os_paths: &[&str]) -> anyhow::Result<PathBuf> {
+    std::iter::once(data.join("bin/debugfs"))
+        .chain(os_paths.iter().map(PathBuf::from))
+        .find(|path| path.is_absolute() && executable(path))
+        .ok_or_else(|| anyhow::anyhow!("Browser setup needs debugfs. Install e2fsprogs (brew install e2fsprogs on macOS), then run setup again; or set ELASTOS_DEBUGFS_BIN to an absolute executable path in config/browser-engine-adapter.json."))
+}
+
+fn migrate_debugfs(
+    data: &Path,
+    existing: &mut serde_json::Value,
+    os_paths: &[&str],
+) -> anyhow::Result<()> {
+    let mut changed = false;
+    if let Some(adapters) = existing["adapters"].as_array_mut() {
+        let mut resolved = None;
+        for adapter in adapters {
+            if adapter["kind"] != "chromium_microvm"
+                || adapter["supervisor"]["program"].as_str()
+                    != data.join("bin/browser-vm-engine-supervisor").to_str()
+            {
+                continue;
+            }
+            let supervisor = &mut adapter["supervisor"];
+            let remote = supervisor["env"]["ELASTOS_BROWSER_VM_CONTROL_LAUNCHER"]
+                .as_str()
+                .and_then(|launcher| Path::new(launcher).file_name())
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("browser-vm-remote-vz-launcher"));
+            if remote {
+                continue;
+            }
+            if supervisor["env"]["ELASTOS_DEBUGFS_BIN"].is_null() {
+                if resolved.is_none() {
+                    resolved = Some(resolve_debugfs(data, os_paths)?);
+                }
+                if supervisor["env"].is_null() {
+                    supervisor["env"] = serde_json::json!({});
+                }
+                anyhow::ensure!(supervisor["env"].is_object(), "Browser supervisor env must be an object in config/browser-engine-adapter.json");
+                supervisor["env"]["ELASTOS_DEBUGFS_BIN"] = serde_json::json!(resolved);
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        super::atomic_write_file(
+            &data.join("config/browser-engine-adapter.json"),
+            &serde_json::to_vec_pretty(existing)?,
+        )?;
+        #[cfg(unix)]
+        fs::set_permissions(
+            data.join("config/browser-engine-adapter.json"),
+            fs::Permissions::from_mode(0o600),
+        )?;
+    }
+    Ok(())
+}
+
 pub(super) fn configure(data: &Path, platform: &str, release_image: bool) -> anyhow::Result<()> {
     if !data.join("capsules/browser").is_dir() {
         return Ok(());
@@ -595,7 +699,7 @@ pub(super) fn configure(data: &Path, platform: &str, release_image: bool) -> any
     let mut replace_selection = inline.is_none()
         && fs::read(config.join("browser-engine-adapter.json"))
             .is_ok_and(|bytes| bytes == RETIRED_SELECTION);
-    if let Some(existing) = read_engine_selection(data, inline.as_deref())? {
+    if let Some(mut existing) = read_engine_selection(data, inline.as_deref())? {
         if existing["adapters"].as_array().is_some_and(|adapters| {
             adapters
                 .iter()
@@ -615,6 +719,9 @@ pub(super) fn configure(data: &Path, platform: &str, release_image: bool) -> any
                         == data.join("bin/browser-vm-local-crosvm-launcher").to_str()
             });
         if !replace_selection {
+            if platform == "darwin-arm64" && inline.is_none() {
+                migrate_debugfs(data, &mut existing, DEBUGFS_OS_PATHS)?;
+            }
             return Ok(());
         }
     }
@@ -672,10 +779,26 @@ pub(super) fn configure(data: &Path, platform: &str, release_image: bool) -> any
         data,
         platform,
         release_image,
-        &node.unwrap(),
+        &checked_node(data, &node.unwrap())?,
         &turn.unwrap(),
         replace_selection,
     )
+}
+
+#[cfg(unix)]
+fn checked_node(
+    data: &Path,
+    node: &Path,
+) -> anyhow::Result<elastos_runtime::provider::CheckedExecutable> {
+    super::checked_installed_component_start(data, "node", node)
+}
+
+#[cfg(windows)]
+fn checked_node(
+    _data: &Path,
+    _node: &Path,
+) -> anyhow::Result<elastos_runtime::provider::CheckedExecutable> {
+    anyhow::bail!("Browser configuration requires a verified Node executable")
 }
 
 #[cfg(unix)]
@@ -687,7 +810,8 @@ fn generate(
     node: &Path,
     turn: &Path,
 ) -> anyhow::Result<()> {
-    generate_with_migration(data, platform, release_image, node, turn, false)
+    let checked = crate::test_support::fixture_executable(node).with_home_data_dir(data);
+    generate_with_migration(data, platform, release_image, &checked, turn, false)
 }
 
 #[cfg(unix)]
@@ -695,30 +819,44 @@ fn generate_with_migration(
     data: &Path,
     platform: &str,
     release_image: bool,
-    node: &Path,
+    node: &elastos_runtime::provider::CheckedExecutable,
     turn: &Path,
     replace_selection: bool,
 ) -> anyhow::Result<()> {
     fs::create_dir_all(data.join("config"))?;
     let staged = tempfile::tempdir_in(data.join("config"))?;
-    let mut command = Command::new(node);
+    let prepared = node.verify_at_spawn().map_err(anyhow::Error::msg)?;
+    let debugfs = if platform == "darwin-arm64" {
+        resolve_debugfs(data, DEBUGFS_OS_PATHS)?
+    } else {
+        data.join("bin/debugfs")
+    };
+    let mut command = tokio::process::Command::new(prepared.exec_path());
     command
         .env_clear()
         .env("ELASTOS_BROWSER_VM_TURN_PROGRAM", turn)
         .env("ELASTOS_BROWSER_VM_TURNSERVER_BIN", turn)
         .env("ELASTOS_BROWSER_VM_PYTHON", data.join("bin/python3"))
-        .env("ELASTOS_DEBUGFS_BIN", data.join("bin/debugfs"))
+        .env("ELASTOS_DEBUGFS_BIN", debugfs)
         .args(["--input-type=module", "-", "--data-dir"])
         .arg(data)
         .args(["--platform", platform, "--out-dir"])
         .arg(staged.path())
+        .arg("--vm-control-socket")
+        .arg(runtime_socket_path(data, platform, "vm-control"))
+        .arg("--exit-adapter-socket")
+        .arg(runtime_socket_path(data, platform, "exit-adapter"))
+        .arg("--exit-relay-socket")
+        .arg(runtime_socket_path(data, platform, "exit-relay"))
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
     if release_image {
         command.arg("--release-image");
     }
-    let mut child = command.spawn()?;
+    #[cfg(target_os = "linux")]
+    prepared.configure_command(&mut command);
+    let mut child = command.as_std_mut().spawn()?;
     let written = child.stdin.take().unwrap().write_all(GENERATOR.as_bytes());
     let output = child.wait_with_output()?;
     written?;
@@ -750,7 +888,7 @@ fn generate_with_migration(
     _data: &Path,
     _platform: &str,
     _release_image: bool,
-    _node: &Path,
+    _node: &elastos_runtime::provider::CheckedExecutable,
     _turn: &Path,
     _replace_selection: bool,
 ) -> anyhow::Result<()> {
@@ -767,11 +905,139 @@ mod tests {
     use sha2::Digest;
 
     #[test]
+    fn debugfs_upgrade_persists_fixed_path_and_preserves_owner_selection() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path();
+        fs::create_dir_all(data.join("config")).unwrap();
+        let tool = data.join("os-debugfs");
+        fs::copy("/bin/sh", &tool).unwrap();
+        let mut old = serde_json::json!({"adapters": [{"kind": "chromium_microvm", "supervisor": {
+            "program": data.join("bin/browser-vm-engine-supervisor"), "env": {"OWNER_VALUE": "keep"}
+        }}]});
+        let file = data.join("config/browser-engine-adapter.json");
+        fs::write(&file, serde_json::to_vec(&old).unwrap()).unwrap();
+        migrate_debugfs(data, &mut old, &[tool.to_str().unwrap()]).unwrap();
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let upgraded: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(
+            upgraded["adapters"][0]["supervisor"]["env"]["ELASTOS_DEBUGFS_BIN"],
+            tool.to_str().unwrap()
+        );
+        assert_eq!(
+            upgraded["adapters"][0]["supervisor"]["env"]["OWNER_VALUE"],
+            "keep"
+        );
+        // Once saved, setup keeps the selected path without discovery.
+        migrate_debugfs(data, &mut old, &[]).unwrap();
+        assert_eq!(old, upgraded);
+    }
+
+    #[test]
+    fn debugfs_upgrade_keeps_remote_engine_selection_without_local_tools() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path();
+        let mut config = serde_json::json!({"adapters": [{"kind": "chromium_microvm", "supervisor": {
+            "program": data.join("bin/browser-vm-engine-supervisor"), "env": {
+                "ELASTOS_BROWSER_VM_CONTROL_LAUNCHER": "/remote/browser-vm-remote-vz-launcher"
+            }
+        }}]});
+        let original = config.clone();
+        migrate_debugfs(data, &mut config, &[]).unwrap();
+        assert_eq!(config, original);
+        assert!(!data.join("config/browser-engine-adapter.json").exists());
+    }
+
+    #[test]
+    fn debugfs_setup_migrates_existing_local_home() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path();
+        for directory in ["capsules/browser", "config", "bin"] {
+            fs::create_dir_all(data.join(directory)).unwrap();
+        }
+        fs::copy("/bin/sh", data.join("bin/debugfs")).unwrap();
+        let old = serde_json::json!({"adapters": [{"kind": "chromium_microvm", "supervisor": {
+            "program": data.join("bin/browser-vm-engine-supervisor"), "env": {"OWNER_VALUE": "keep"}
+        }}]});
+        let file = data.join("config/browser-engine-adapter.json");
+        fs::write(&file, serde_json::to_vec(&old).unwrap()).unwrap();
+        configure(data, "darwin-arm64", true).unwrap();
+        let upgraded: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+        assert_eq!(
+            upgraded["adapters"][0]["supervisor"]["env"]["ELASTOS_DEBUGFS_BIN"],
+            data.join("bin/debugfs").to_str().unwrap()
+        );
+        assert_eq!(
+            upgraded["adapters"][0]["supervisor"]["env"]["OWNER_VALUE"],
+            "keep"
+        );
+    }
+
+    #[test]
+    fn debugfs_upgrade_without_tool_refuses_with_remedy_and_preserves_config() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path();
+        fs::create_dir_all(data.join("config")).unwrap();
+        let mut old = serde_json::json!({"adapters": [{"kind": "chromium_microvm", "supervisor": {
+            "program": data.join("bin/browser-vm-engine-supervisor")
+        }}]});
+        let file = data.join("config/browser-engine-adapter.json");
+        let bytes = serde_json::to_vec(&old).unwrap();
+        fs::write(&file, &bytes).unwrap();
+        let error = migrate_debugfs(data, &mut old, &[])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("brew install e2fsprogs"));
+        assert!(error.contains("config/browser-engine-adapter.json"));
+        assert_eq!(fs::read(file).unwrap(), bytes);
+    }
+
+    #[test]
+    fn walletconnect_and_browser_native_socket_names_match_the_existing_generator() {
+        for platform in ["darwin-arm64", "linux-amd64", "linux-arm64"] {
+            let data = Path::new("/tmp/Application Support/long folder/../elastos");
+            let mut child = Command::new("node")
+                .args([
+                    "--input-type=module",
+                    "-",
+                    "--walletconnect-socket-paths",
+                    "--data-dir",
+                ])
+                .arg(data)
+                .args(["--platform", platform])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(GENERATOR.as_bytes())
+                .unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.success());
+            let names: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            for (field, role) in [("adapter", "wc-adapter"), ("relay", "wc-relay")] {
+                assert_eq!(
+                    names[field].as_str().unwrap(),
+                    runtime_socket_path(data, platform, role).to_str().unwrap()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn native_host_probe_requires_its_contract_and_has_a_deadline() {
-        use std::os::unix::fs::PermissionsExt;
         use std::time::Duration;
         let temp = tempfile::tempdir().unwrap();
-        let program = temp.path().join("probe");
+        // Keep the executable immutable: a parallel fork can inherit a writable
+        // script descriptor and make exec fail with ETXTBSY on Linux.
+        let program =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/native-host-probe.sh");
         let prepare = || {
             let checksum = format!(
                 "sha256:{}",
@@ -792,23 +1058,24 @@ mod tests {
             (r#"{"schema":"other","available":true}"#, false),
             ("invalid", false),
         ] {
-            fs::write(&program, format!("#!/bin/sh\n[ \"$1\" = --host-capabilities ] || exit 2\nprintf '%s\\n' '{output}'\n")).unwrap();
-            fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::write(temp.path().join("probe-output"), output).unwrap();
+            // macOS can take several seconds to start a newly created script,
+            // including the checked private copy. Give these contract cases
+            // time to start; the separate busy-loop case tests the deadline.
+            let result = probe_native_host(&prepare(), temp.path(), Duration::from_secs(10));
             assert_eq!(
-                probe_native_host(&prepare(), temp.path(), Duration::from_secs(1)).is_ok(),
-                accepted
+                result.is_ok(),
+                accepted,
+                "probe output {output:?}: {result:?}"
             );
         }
-        fs::write(&program, "#!/bin/sh\nwhile :; do :; done\n").unwrap();
-        assert!(
-            probe_native_host(&prepare(), temp.path(), Duration::from_millis(20))
-                .unwrap_err()
-                .to_string()
-                .contains("did not complete")
-        );
+        fs::write(temp.path().join("probe-hang"), b"").unwrap();
+        let error =
+            probe_native_host(&prepare(), temp.path(), Duration::from_millis(20)).unwrap_err();
+        assert!(error.to_string().contains("did not complete"), "{error:#}");
         // Admission precedes execution even when the named file is executable.
         fs::create_dir(temp.path().join("bin")).unwrap();
-        fs::rename(
+        fs::copy(
             &program,
             temp.path().join("bin/browser-vz-engine-supervisor"),
         )
@@ -823,6 +1090,77 @@ mod tests {
             .unwrap();
         assert!(output.status.success());
         PathBuf::from(String::from_utf8(output.stdout).unwrap().trim())
+    }
+
+    fn install_signed_node(data: &Path, node: &Path) {
+        use std::os::unix::fs::symlink;
+        let relative = "libexec/browser/node/fixture";
+        let binary = data.join(relative).join("bin/node");
+        fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        crate::test_support::write_from_child(
+            &binary,
+            format!(
+                "#!/bin/sh\nexec {} \"$@\"\n",
+                crate::install_transaction::shell_quote_path(node)
+            ),
+            0o700,
+        );
+        symlink(&binary, data.join("bin/node")).unwrap();
+        let digest = format!(
+            "sha256:{:x}",
+            sha2::Sha256::digest(fs::read(&binary).unwrap())
+        );
+        fs::write(
+            data.join("components.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schema":"elastos.components/v1", "capsules":{}, "profiles":{},
+                "external":{"node":{"platforms":{(super::super::detect_platform()):{
+                    "install_path":relative, "binary_path":"bin/node",
+                    "extract_path":"node-fixture", "checksum":format!("sha256:{}", "a".repeat(64)),
+                    "executable_checksum":digest
+                }}}}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        crate::installed_release::tests::sign_test_install(data);
+    }
+
+    fn configure_refuses_changed_node(data: &Path, platform: &str) {
+        let binary = data.join("libexec/browser/node/fixture/bin/node");
+        let backup = binary.with_file_name("node.signed");
+        fs::rename(&binary, &backup).unwrap();
+        crate::test_support::write_from_child(&binary, b"#!/bin/sh\nexit 0\n", 0o700);
+        let result = configure(data, platform, true);
+        fs::rename(&backup, &binary).unwrap();
+        let error = result.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("signed release digest"),
+            "{error:#}"
+        );
+    }
+
+    /// A Browser host row's release path passes the one release path check.
+    #[test]
+    fn host_rows_refuse_a_release_path_of_parts_that_are_not_plain() {
+        for path in ["a/./b", "a/", "A/b", "a\\b"] {
+            let manifest: super::super::ComponentsManifest =
+                serde_json::from_value(serde_json::json!({
+                    "schema": "elastos.components/v1", "capsules": {},
+                    "profiles": {"browser-host": {"components": ["helper"]}},
+                    "external": {"helper": {"platforms": {"darwin-arm64": {
+                        "checksum": format!("sha256:{}", "a".repeat(64)),
+                        "release_path": path, "install_path": "bin/helper"}}}}
+                }))
+                .unwrap();
+            let Err(error) = host_rows(&manifest, "darwin-arm64") else {
+                panic!("host_rows admitted release path {path:?}");
+            };
+            assert!(
+                format!("{error:#}").contains("component 'helper' release_path"),
+                "{error:#}"
+            );
+        }
     }
 
     #[test]
@@ -956,6 +1294,12 @@ mod tests {
             } else {
                 format!("{name} release fixture").into_bytes()
             };
+            if info.binary_path.is_some() {
+                info.extra.insert(
+                    "executable_checksum".into(),
+                    serde_json::json!(format!("sha256:{:x}", sha2::Sha256::digest(&program))),
+                );
+            }
             let bytes = match (&info.extract_path, &info.binary_path) {
                 (Some(root), Some(binary)) => {
                     let encoder =
@@ -1022,10 +1366,16 @@ mod tests {
             "{platform}: {error:#}"
         );
         assert!(!data.join("config/browser-engine-adapter.json").exists());
-        // Setup uses the helpers that open installed.
-        ensure_host_components(data, &manifest, platform, setup)
+        // The source-only transport fixture installs helpers, but configuration
+        // waits for a signed release. Generator behavior has its own explicit pin.
+        let error = ensure_host_components(data, &manifest, platform, setup)
             .await
-            .unwrap();
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("No trusted source configured"),
+            "{error:#}"
+        );
+        generate(data, platform, true, &node, Path::new("/host/turnserver")).unwrap();
         assert!(data.join("config/browser-engine-adapter.json").is_file());
         assert!(data.join("config/exit-provider.json").is_file());
         assert!(data.join("bin/node").is_symlink());
@@ -1099,6 +1449,214 @@ mod tests {
         .unwrap_err();
         assert!(error.to_string().contains("signed release"));
         assert!(!temp.path().join("bin").exists());
+    }
+
+    /// A release names a whole support folder or the model catalogue as a
+    /// Browser host helper's install path. The host rows, open/setup and
+    /// retirement refuse it by the helper's name before any write: the data
+    /// folder and its config files are unchanged.
+    #[tokio::test]
+    async fn browser_host_refuses_a_support_folder_or_the_catalogue() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path();
+        for (path, bytes) in [
+            ("model-catalog.json", "catalog"),
+            ("capsules/browser/capsule.json", "{}"),
+            ("bin/kept", "kept"),
+            (
+                "config/browser-engine-adapter.json",
+                r#"{"adapters":[{"kind":"chromium_microvm"}]}"#,
+            ),
+        ] {
+            fs::create_dir_all(data.join(path).parent().unwrap()).unwrap();
+            fs::write(data.join(path), bytes).unwrap();
+        }
+        for install_path in ["model-catalog.json", "capsules", "bin"] {
+            let manifest: super::super::ComponentsManifest =
+                serde_json::from_value(serde_json::json!({
+                    "schema": "elastos.components/v1", "capsules": {},
+                    "profiles": {"browser-host": {"components": ["helper"]}},
+                    "external": {"helper": {"install_path": install_path, "platforms": {
+                        "darwin-arm64": {"checksum": format!("sha256:{}", "a".repeat(64)),
+                            "release_path": "helper-darwin-arm64", "install_path": install_path}
+                    }}}
+                }))
+                .unwrap();
+            let refused = format!("helper install path {install_path} is refused");
+            let before = crate::setup::tests::tree_snapshot(data);
+            let Err(error) = host_rows(&manifest, "darwin-arm64") else {
+                panic!("host_rows admitted {install_path}");
+            };
+            assert!(format!("{error:#}").contains(&refused), "{error:#}");
+            let error = ensure_host_components(
+                data,
+                &manifest,
+                "darwin-arm64",
+                super::super::FirstPartyCarrierContext::Setup,
+            )
+            .await
+            .expect_err("Browser setup took a whole support folder or the catalogue");
+            assert!(format!("{error:#}").contains(&refused), "{error:#}");
+            let error = retire_host(data, &manifest)
+                .expect_err("retirement took a whole support folder or the catalogue");
+            assert!(format!("{error:#}").contains(&refused), "{error:#}");
+            prepare_home(data, &manifest, "linux-amd64", true).await;
+            assert_eq!(
+                crate::setup::tests::tree_snapshot(data),
+                before,
+                "{install_path}"
+            );
+        }
+    }
+
+    /// A release names a store the Runtime owns under `capsules/` or `bin/`:
+    /// a helper installed at the bundle store, the install-CID ledger or the
+    /// archive cache, or a helper named after the install lock or the update
+    /// journal (retirement unlinks `bin/<name>`). Retirement, read from the
+    /// release bytes as the Home reads them, refuses by name, and the host
+    /// rows and open/setup refuse the install path: nothing is written or
+    /// deleted.
+    #[tokio::test]
+    async fn browser_host_refuses_a_name_the_runtime_owns() {
+        let temp = tempfile::tempdir().unwrap();
+        // Retirement keeps a path under a linked folder, so the data folder is
+        // the canonical one: a removal would happen.
+        let data = &temp.path().canonicalize().unwrap();
+        for (path, bytes) in [
+            ("capsules/browser/capsule.json", "{}"),
+            ("capsules/by-cid/bundle.sig.json", "signed"),
+            ("capsules/install-cids.json", "{}"),
+            ("capsules/.archives/release", "archive"),
+            ("bin/.elastos.install.lock", ""),
+            ("bin/.elastos.update-journal.json", "{}"),
+        ] {
+            fs::create_dir_all(data.join(path).parent().unwrap()).unwrap();
+            fs::write(data.join(path), bytes).unwrap();
+        }
+        let release = |name: &str, install_path: &str| {
+            serde_json::to_vec(&serde_json::json!({
+                "schema": "elastos.components/v1", "capsules": {},
+                "profiles": {"browser-host": {"components": [name]}},
+                "external": {name: {"install_path": install_path, "platforms": {
+                    "linux-amd64": {"checksum": format!("sha256:{}", "a".repeat(64)),
+                        "release_path": "helper-linux-amd64", "install_path": install_path,
+                        "binary_path": "h"}
+                }}}
+            }))
+            .unwrap()
+        };
+        let retire = |bytes: &[u8]| {
+            serde_json::from_slice::<super::super::ComponentsManifest>(bytes)
+                .map_err(anyhow::Error::from)
+                .and_then(|manifest| retire_host(data, &manifest))
+        };
+        let before = crate::setup::tests::tree_snapshot(data);
+        for name in [".elastos.install.lock", ".elastos.update-journal.json"] {
+            let error = retire(&release(name, "libexec/h/1"))
+                .expect_err("retirement unlinked a file the Runtime owns");
+            let refused = format!("release name {name:?} is refused");
+            assert!(format!("{error:#}").contains(&refused), "{error:#}");
+            assert_eq!(crate::setup::tests::tree_snapshot(data), before, "{name}");
+        }
+        for install_path in [
+            "capsules/by-cid",
+            "capsules/install-cids.json",
+            "capsules/.archives",
+        ] {
+            let bytes = release("helper", install_path);
+            let refused = format!("helper install path {install_path} is refused");
+            let error = retire(&bytes).expect_err("retirement removed a Runtime store");
+            assert!(format!("{error:#}").contains(&refused), "{error:#}");
+            let manifest: super::super::ComponentsManifest =
+                serde_json::from_slice(&bytes).unwrap();
+            let Err(error) = host_rows(&manifest, "linux-amd64") else {
+                panic!("host_rows admitted {install_path}");
+            };
+            assert!(format!("{error:#}").contains(&refused), "{error:#}");
+            let error = ensure_host_components(
+                data,
+                &manifest,
+                "linux-amd64",
+                super::super::FirstPartyCarrierContext::Setup,
+            )
+            .await
+            .expect_err("Browser setup took a Runtime store");
+            assert!(format!("{error:#}").contains(&refused), "{error:#}");
+            assert_eq!(
+                crate::setup::tests::tree_snapshot(data),
+                before,
+                "{install_path}"
+            );
+        }
+    }
+
+    /// The Runtime binary lives at `bin/elastos` on a source or live Home. A
+    /// release names a Browser host helper `elastos` (retirement unlinks
+    /// `bin/<name>`), or installs one at `bin/elastos` in any case.
+    /// Retirement refuses by name, the host rows and open/setup refuse the
+    /// install path, and the Runtime binary is neither replaced nor unlinked.
+    #[tokio::test]
+    async fn browser_host_never_touches_the_runtime_binary() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = &temp.path().canonicalize().unwrap();
+        for (path, bytes) in [
+            ("capsules/browser/capsule.json", "{}"),
+            ("bin/elastos", "runtime"),
+        ] {
+            fs::create_dir_all(data.join(path).parent().unwrap()).unwrap();
+            fs::write(data.join(path), bytes).unwrap();
+        }
+        let release = |name: &str, install_path: &str| {
+            serde_json::to_vec(&serde_json::json!({
+                "schema": "elastos.components/v1", "capsules": {},
+                "profiles": {"browser-host": {"components": [name]}},
+                "external": {name: {"install_path": install_path, "platforms": {
+                    "linux-amd64": {"checksum": format!("sha256:{}", "a".repeat(64)),
+                        "release_path": "helper-linux-amd64", "install_path": install_path,
+                        "binary_path": "h"}
+                }}}
+            }))
+            .unwrap()
+        };
+        let retire = |bytes: &[u8]| {
+            serde_json::from_slice::<super::super::ComponentsManifest>(bytes)
+                .map_err(anyhow::Error::from)
+                .and_then(|manifest| retire_host(data, &manifest))
+        };
+        let before = crate::setup::tests::tree_snapshot(data);
+        let error = retire(&release("elastos", "libexec/h/1"))
+            .expect_err("retirement unlinked the Runtime binary");
+        assert!(
+            format!("{error:#}").contains(r#"release name "elastos" is refused"#),
+            "{error:#}"
+        );
+        assert_eq!(crate::setup::tests::tree_snapshot(data), before);
+        for install_path in ["bin/elastos", "bin/Elastos"] {
+            let bytes = release("helper", install_path);
+            let refused = format!("helper install path {install_path} is refused");
+            let error = retire(&bytes).expect_err("retirement removed the Runtime binary");
+            assert!(format!("{error:#}").contains(&refused), "{error:#}");
+            let manifest: super::super::ComponentsManifest =
+                serde_json::from_slice(&bytes).unwrap();
+            let Err(error) = host_rows(&manifest, "linux-amd64") else {
+                panic!("host_rows admitted {install_path}");
+            };
+            assert!(format!("{error:#}").contains(&refused), "{error:#}");
+            let error = ensure_host_components(
+                data,
+                &manifest,
+                "linux-amd64",
+                super::super::FirstPartyCarrierContext::Setup,
+            )
+            .await
+            .expect_err("Browser setup replaced the Runtime binary");
+            assert!(format!("{error:#}").contains(&refused), "{error:#}");
+            assert_eq!(
+                crate::setup::tests::tree_snapshot(data),
+                before,
+                "{install_path}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1526,6 +2084,8 @@ mod tests {
         for platform in ["darwin-arm64", "linux-arm64"] {
             let temp = tempfile::tempdir().unwrap();
             let data = temp.path();
+            fs::create_dir_all(data.join("bin")).unwrap();
+            fs::copy("/bin/sh", data.join("bin/debugfs")).unwrap();
             generate(data, platform, true, &node, Path::new("/host/turnserver")).unwrap();
             let read = |name| -> Value {
                 serde_json::from_slice(&fs::read(data.join("config").join(name)).unwrap()).unwrap()
@@ -1612,10 +2172,12 @@ mod tests {
 
     #[test]
     fn normal_browser_setup_initializes_only_after_host_helpers_arrive() {
-        use std::os::unix::{fs::symlink, fs::PermissionsExt};
+        use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
         let data = temp.path();
         fs::create_dir_all(data.join("capsules/browser")).unwrap();
+        configure(data, "darwin-arm64", true).unwrap();
+        assert!(!data.join("config/browser-engine-adapter.json").exists());
         let node = fixture_node();
         for name in [
             "bin/browser-engine-adapter",
@@ -1629,18 +2191,28 @@ mod tests {
             "scripts/browser-vm-artifact-preflight.sh",
             "scripts/browser-selkies-control-service.mjs",
             "bin/turnserver",
+            "bin/debugfs",
         ] {
             let file = data.join(name);
             fs::create_dir_all(file.parent().unwrap()).unwrap();
             fs::write(&file, b"isolated helper presence fixture").unwrap();
             fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
         }
-        symlink(node, data.join("bin/node")).unwrap();
+        install_signed_node(data, &node);
+        configure_refuses_changed_node(data, "darwin-arm64");
+        assert!(!data.join("config/browser-engine-adapter.json").exists());
         configure(data, "darwin-arm64", true).unwrap();
-        assert!(data.join("config/browser-engine-adapter.json").is_file());
+        let selection = data.join("config/browser-engine-adapter.json");
+        let generated = fs::read(&selection).unwrap();
+        let adapter: Value = serde_json::from_slice(&generated).unwrap();
+        assert_eq!(adapter["adapters"][0]["kind"], "chromium_microvm");
         assert!(data
             .join("config/browser-vz-vsock-transport.json")
             .is_file());
+        // A later setup also replaces this release's exact retired selection.
+        fs::write(&selection, RETIRED_SELECTION).unwrap();
+        configure(data, "darwin-arm64", true).unwrap();
+        assert_eq!(fs::read(selection).unwrap(), generated);
     }
 
     #[test]
@@ -1661,7 +2233,7 @@ mod tests {
 
     #[test]
     fn arm_setup_migrates_only_its_retired_or_default_local_selection() {
-        use std::os::unix::{fs::symlink, fs::PermissionsExt};
+        use std::os::unix::fs::PermissionsExt;
         let node = fixture_node();
         for selection in ["retired", "legacy", "owner-off", "remote"] {
             let temp = tempfile::tempdir().unwrap();
@@ -1686,7 +2258,7 @@ mod tests {
                 fs::write(data.join(name), b"presence fixture").unwrap();
                 fs::set_permissions(data.join(name), fs::Permissions::from_mode(0o700)).unwrap();
             }
-            symlink(&node, data.join("bin/node")).unwrap();
+            install_signed_node(data, &node);
             let bytes = match selection {
                 "retired" => RETIRED_SELECTION.to_vec(),
                 "owner-off" => br#"{"adapters":[]}"#.to_vec(),
@@ -1702,20 +2274,30 @@ mod tests {
             };
             let file = data.join("config/browser-engine-adapter.json");
             fs::write(&file, &bytes).unwrap();
-            configure(data, "linux-arm64", true).unwrap();
-            let after = fs::read(&file).unwrap();
             if matches!(selection, "retired" | "legacy") {
-                let config: Value = serde_json::from_slice(&after).unwrap();
+                configure_refuses_changed_node(data, "linux-arm64");
+                assert_eq!(fs::read(&file).unwrap(), bytes, "{selection}");
+            }
+            configure(data, "linux-arm64", true).unwrap();
+            let migrated = fs::read(&file).unwrap();
+            if matches!(selection, "retired" | "legacy") {
+                assert_ne!(migrated, bytes, "{selection}");
+                let adapter: Value = serde_json::from_slice(&migrated).unwrap();
+                let supervisor = &adapter["adapters"][0]["supervisor"];
+                assert_eq!(adapter["adapters"][0]["kind"], "chromium_microvm");
                 assert_eq!(
-                    config["adapters"][0]["supervisor"]["env"]
-                        ["ELASTOS_BROWSER_VM_CONTROL_LAUNCHER"],
+                    supervisor["env"]["ELASTOS_BROWSER_VM_CONTROL_LAUNCHER"],
                     data.join("bin/browser-vz-engine-supervisor")
                         .to_str()
                         .unwrap()
                 );
-                assert!(!data.join("runtime-turn/turn-credentials.env").exists());
+                assert!(data.join("config/exit-provider.json").is_file());
+                configure(data, "linux-arm64", true).unwrap();
+                assert_eq!(fs::read(&file).unwrap(), migrated);
             } else {
-                assert_eq!(after, bytes, "{selection}");
+                assert_eq!(migrated, bytes, "{selection}");
+                assert!(!data.join("config/exit-provider.json").exists());
+                assert!(!data.join("runtime-turn/turn-credentials.env").exists());
             }
         }
     }
@@ -1731,6 +2313,8 @@ mod tests {
         )
         .unwrap();
         let node = fixture_node();
+        fs::create_dir_all(data.join("bin")).unwrap();
+        fs::copy("/bin/sh", data.join("bin/debugfs")).unwrap();
         generate(
             data,
             "darwin-arm64",
@@ -1745,5 +2329,48 @@ mod tests {
         );
         assert!(data.join("config/browser-engine-adapter.json").is_file());
         assert!(data.join("config/browser-local-exit.json").is_file());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod checked_bytes_swap_tests {
+    use super::*;
+
+    #[test]
+    fn swapped_program_refuses_before_spawn() {
+        crate::test_support::assert_prepared_spawn(
+            include_str!("browser_config.rs"),
+            "generate_with_migration",
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("program");
+        let marker = temp.path().join("started");
+        crate::test_support::write_from_child(&path, b"#!/bin/sh\nexit 0\n", 0o700);
+        let checked =
+            crate::test_support::fixture_executable(&path).with_home_data_dir(temp.path());
+        // Replace the directory entry after admission, before the production spawn.
+        let replacement = temp.path().join("replacement");
+        crate::test_support::write_from_child(
+            &replacement,
+            format!("#!/bin/sh\ntouch '{}'\nexit 0\n", marker.display()),
+            0o700,
+        );
+        std::fs::rename(replacement, &path).unwrap();
+        let error = generate_with_migration(
+            temp.path(),
+            "darwin-arm64",
+            false,
+            &checked,
+            Path::new("/unused/turnserver"),
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("differs from verified release checksum"),
+            "{error:#}"
+        );
+        assert!(!marker.exists(), "replaced executable started");
     }
 }

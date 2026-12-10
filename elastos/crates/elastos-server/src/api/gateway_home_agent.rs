@@ -423,3 +423,7 @@ mod r8d_passkey_rows {
         person.assert_child_holds_only(&[]);
     }
 }
+
+#[cfg(test)]
+#[path = "gateway_tests/cs_child_saves/home_agent_row.rs"]
+mod cs_rows;

@@ -1,0 +1,10 @@
+id: S1-audit-refused
+file: elastos/crates/elastos-server/src/provider_claims.rs
+test: provider_claims::tests::claim_audit_records_grant_withdrawal_and_refusal
+--- old
+        (Err(error), _) => eprintln!(
+            "[provider-claims] refused schemes={schemes:?} owner={owner:?} reason={error:?}"
+        ),
+--- new
+        (Err(_error), _) => {},
+--- end

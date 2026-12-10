@@ -101,11 +101,12 @@ pub async fn request_capability(
         "delete" => Action::Delete,
         "message" => Action::Message,
         "admin" => Action::Admin,
+        "buy" => Action::Buy,
         _ => {
             return Err((
                 StatusCode::BAD_REQUEST,
                 format!(
-                    "Invalid action: {}. Expected: read, write, execute, delete, message, admin",
+                    "Invalid action: {}. Expected: read, write, execute, delete, message, admin, buy",
                     input.action
                 ),
             ));
@@ -139,7 +140,7 @@ pub async fn request_capability(
             request_id: None,
             token: None,
             reason: Some(
-                "The Home owner grants Browser internet access from its current Inbox request."
+                "An admin of this Home can allow Browser to use the internet from its request in Inbox."
                     .into(),
             ),
         }));
@@ -398,15 +399,21 @@ pub async fn grant_request(
         request.resource.clone(),
         request.action,
         constraints,
-        None, // No expiry for now (session-scoped)
+        None, // A shell grant has no unix expiry. It stays until revoke.
     );
 
     // Mark request as granted
-    state
+    if let Err(error) = state
         .pending_store
         .grant_request(&input.request_id, token.clone(), duration)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    {
+        let _ = state
+            .capability_manager
+            .revoke(*token.id(), "the grant was not stored")
+            .await;
+        return Err((StatusCode::INTERNAL_SERVER_ERROR, error));
+    }
 
     Ok(Json(GrantRequestOutput {
         success: true,
@@ -556,6 +563,11 @@ async fn is_live(
 /// The one way a server path creates a pending request: retire dead grants,
 /// then create. `POST /api/capability/request`, the resource bridge and
 /// Browser operator admission each call it with their own store and manager.
+///
+/// A repeated plan submit keeps the earlier pending card, and only in a build
+/// that has agents. Every other resource, and a default build, always receives
+/// a new request. The Browser operator stores its record under that request
+/// id, so a reused id would replace the record the operator already holds.
 pub async fn create_request_retiring(
     store: &PendingRequestStore,
     manager: &CapabilityManager,
@@ -566,8 +578,24 @@ pub async fn create_request_retiring(
     reason: String,
 ) -> PendingCapabilityRequest {
     retire_dead_grants(store, manager, guests).await;
+    if plan_submit_reuses_its_card(&resource) {
+        if let Some(existing) = store.list_requests().await.into_iter().find(|request| {
+            request.is_pending()
+                && request.session_id.as_str() == session_id.as_str()
+                && request.resource.as_str() == resource.as_str()
+                && request.action == action
+        }) {
+            return existing;
+        }
+    }
     let request = store.create_request_with_reason(session_id, resource, action, reason);
     request.await
+}
+
+/// One plan submit keeps one live card. A denied or expired row is not
+/// pending, so the next submit is new. Any other ask is a new request.
+fn plan_submit_reuses_its_card(resource: &ResourceId) -> bool {
+    crate::agents::build_allows() && resource.as_str() == "elastos://inspect/submit_agent_plan"
 }
 
 /// At capacity, settle each granted record whose token can no longer
@@ -1003,7 +1031,28 @@ mod tests {
     async fn capability_route_refuses_user_area_roots_before_pending() {
         let state = test_state();
         for area in ["Users", "UsersAI"] {
-            for suffix in ["", "/", "/.", "/./", "//.", "/./.", "/x/..", "/self/.."] {
+            for suffix in [
+                "",
+                "/",
+                "/.",
+                "/./",
+                "//.",
+                "/./.",
+                "/x/..",
+                "/self/..",
+                "/ /",
+                "/\t/",
+                "/\u{a0}/",
+                "// /",
+                "/. /",
+                "/.\t/",
+                "/.\u{a0}/",
+                "//.\u{a0}/",
+                "/.\u{3000}/",
+                "/.\u{2028}/",
+                "//. /",
+                "/. //",
+            ] {
                 let resource = format!("localhost://{area}{suffix}");
                 let error = request_capability(
                     State(state.clone()),
@@ -1057,6 +1106,78 @@ mod tests {
                 assert!(result.token.is_none());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_repeated_ask_reuses_the_earlier_card() {
+        let state = test_state();
+        let session = elastos_runtime::session::SessionId::from_string("session:one-step");
+        let resource = ResourceId::new("elastos://inspect/submit_agent_plan");
+        let first = create_request_retiring(
+            &state.pending_store,
+            &state.capability_manager,
+            None,
+            session.clone(),
+            resource.clone(),
+            Action::Write,
+            "first".to_string(),
+        )
+        .await;
+        let second = create_request_retiring(
+            &state.pending_store,
+            &state.capability_manager,
+            None,
+            session,
+            resource,
+            Action::Write,
+            "again".to_string(),
+        )
+        .await;
+        // The rule is the plan submit and the feature. A default build keeps
+        // the earlier behaviour: the second submit is its own card.
+        if crate::agents::build_allows() {
+            assert_eq!(first.id.as_str(), second.id.as_str());
+            assert_eq!(state.pending_store.list_pending().await.len(), 1);
+        } else {
+            assert_ne!(first.id.as_str(), second.id.as_str());
+            assert_eq!(state.pending_store.list_pending().await.len(), 2);
+        }
+    }
+
+    /// A Browser operator ask is a new request in every build. Reusing its id
+    /// would replace the admission record the operator already stored.
+    #[tokio::test]
+    async fn a_repeated_browser_ask_is_a_new_card() {
+        let state = test_state();
+        let session = elastos_runtime::session::SessionId::from_string("session:page");
+        let resource = ResourceId::new("elastos://browser/pages/page/input");
+        let first = create_request_retiring(
+            &state.pending_store,
+            &state.capability_manager,
+            None,
+            session.clone(),
+            resource.clone(),
+            Action::Write,
+            "type".to_string(),
+        )
+        .await;
+        let second = create_request_retiring(
+            &state.pending_store,
+            &state.capability_manager,
+            None,
+            session,
+            resource,
+            Action::Write,
+            "type again".to_string(),
+        )
+        .await;
+        assert_ne!(first.id.as_str(), second.id.as_str());
+        assert_eq!(state.pending_store.list_pending().await.len(), 2);
+        let mut records = std::collections::HashMap::new();
+        records.insert(first.id.as_str().to_string(), "first page");
+        records.insert(second.id.as_str().to_string(), "second page");
+        assert_eq!(records.get(first.id.as_str()), Some(&"first page"));
+        assert_eq!(records.len(), 2);
     }
 
     #[test]
@@ -2548,6 +2669,16 @@ mod tests {
         assert_eq!(store.list_requests().await.len(), MAX_PENDING_REQUESTS);
     }
 
+    /// A revoked picture stays as a named empty place. No block shows one.
+    fn shows_no_picture(nodes: &[elastos_compute::providers::bus2_ui::Block]) -> bool {
+        nodes.iter().all(|node| {
+            !matches!(
+                node,
+                elastos_compute::providers::bus2_ui::Block::Image { empty: false, .. }
+            )
+        })
+    }
+
     /// Retirement through the Supervisor microVM bridge's guests view.
     async fn push_past_retirement_via_supervisor(
         state: &CapabilityState,
@@ -2580,10 +2711,10 @@ mod tests {
         guests.testing_store_v2_frame(
             handle.id.as_str(),
             None,
-            vec![elastos_compute::providers::bus2_ui::FrameNode::Image {
-                grant: encoded.clone(),
-                resource: "localhost://Public/note.txt".into(),
-            }],
+            vec![elastos_compute::providers::bus2_ui::Block::image(
+                encoded.clone(),
+                "localhost://Public/note.txt",
+            )],
         );
         assert!(
             guests
@@ -2615,7 +2746,7 @@ mod tests {
             guests
                 .read_v2_frame(None, handle.id.as_str())
                 .await
-                .is_none_or(|frame| frame.nodes.is_empty()),
+                .is_none_or(|frame| shows_no_picture(&frame.nodes)),
             "DELETE ends the image"
         );
         ComputeProvider::stop(guests.as_ref(), &handle)
@@ -2671,10 +2802,10 @@ mod tests {
         guests.testing_store_v2_frame(
             handle.id.as_str(),
             None,
-            vec![elastos_compute::providers::bus2_ui::FrameNode::Image {
-                grant: encoded.clone(),
-                resource: "localhost://Public/note.txt".into(),
-            }],
+            vec![elastos_compute::providers::bus2_ui::Block::image(
+                encoded.clone(),
+                "localhost://Public/note.txt",
+            )],
         );
         let dir = tempfile::tempdir().unwrap();
         let registry = Arc::new(ProviderRegistry::new());
@@ -2723,7 +2854,7 @@ mod tests {
             guests
                 .read_v2_frame(None, handle.id.as_str())
                 .await
-                .is_none_or(|frame| frame.nodes.is_empty()),
+                .is_none_or(|frame| shows_no_picture(&frame.nodes)),
             "DELETE ends the image"
         );
         ComputeProvider::stop(guests.as_ref(), &handle)
@@ -2800,10 +2931,10 @@ mod tests {
         guests.testing_store_v2_frame(
             handle.id.as_str(),
             None,
-            vec![elastos_compute::providers::bus2_ui::FrameNode::Image {
-                grant: encoded.clone(),
-                resource: "localhost://Public/note.txt".into(),
-            }],
+            vec![elastos_compute::providers::bus2_ui::Block::image(
+                encoded.clone(),
+                "localhost://Public/note.txt",
+            )],
         );
         assert!(
             guests
@@ -2839,7 +2970,7 @@ mod tests {
             guests
                 .read_v2_frame(None, handle.id.as_str())
                 .await
-                .is_none(),
+                .is_none_or(|frame| shows_no_picture(&frame.nodes)),
             "the image stayed"
         );
         ComputeProvider::stop(guests.as_ref(), &handle)

@@ -1,0 +1,8 @@
+id: S1-reserved
+file: elastos/crates/elastos-server/src/provider_claims.rs
+test: provider_claims::tests::reserved_unheld_and_held_refused
+--- old
+        .any(|reserved| reserved.contains(&normalized.as_str()))
+--- new
+        .any(|reserved| false && reserved.contains(&normalized.as_str()))
+--- end

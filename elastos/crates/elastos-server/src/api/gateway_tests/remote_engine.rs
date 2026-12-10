@@ -363,12 +363,33 @@ async fn remote_engine_preparation_replay_close_and_late_input_keep_exact_native
     let base = json!({"op":"launch","principal_id":grant.requester_principal_id,"grant_id":grant.grant_id,
         "page_id":page_id,"lifecycle_generation":generation});
     provider.hold_launch.store(true, SeqCst);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(30), call(base.clone()))
+    let lost = tokio::spawn(call(base.clone()));
+    // The detached launch worker reaches the fixture only after admission and
+    // scheduling delays that grow under load, so wait for the dispatch itself
+    // instead of guessing a wall-clock bound.
+    loop {
+        let wake = provider.entered.notified();
+        if provider
+            .calls
+            .lock()
             .await
-            .is_err(),
+            .iter()
+            .any(|r| r["op"] == "launch")
+        {
+            break;
+        }
+        tokio::time::timeout(Duration::from_secs(30), wake)
+            .await
+            .expect("detached launch worker reaches the fixture");
+    }
+    // The fixture still holds the launch, so the lost caller cannot have
+    // completed: it waits for the retained worker's result. Dropping it here
+    // is the lost waiter the retained launch task must outlive.
+    assert!(
+        !lost.is_finished(),
         "a lost waiter retains the actual launch task"
     );
+    lost.abort();
     assert_eq!(
         provider
             .calls

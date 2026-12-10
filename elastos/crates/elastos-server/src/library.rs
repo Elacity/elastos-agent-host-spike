@@ -1,3 +1,4 @@
+use crate::object_store::LibraryContext;
 use std::collections::BTreeSet;
 #[cfg(not(test))]
 use std::fs;
@@ -9,11 +10,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{anyhow, bail, Context as _};
 use base64::Engine as _;
 use elastos_common::localhost::rooted_localhost_fs_path;
-use elastos_common::protected_content::{
-    DecryptSessionRequestV1, KeyReleaseRequestV1, ReleaseReceiptV1, RightsDecisionReceiptV1,
-    SealedObjectV1, DECRYPT_SESSION_REQUEST_SCHEMA, DECRYPT_SESSION_SCHEMA,
-    KEY_RELEASE_REQUEST_SCHEMA, RELEASE_RECEIPT_SCHEMA, RIGHTS_DECISION_RECEIPT_SCHEMA,
-};
 use elastos_runtime::provider::{
     Provider, ProviderError, ProviderInvocation, ProviderInvocationTransport, ProviderRegistry,
     ProviderTransfer, ResourceRequest, ResourceResponse,
@@ -95,6 +91,12 @@ const RUNTIME_CUSTODY_PUBLISH_INPUT_INVALID_MESSAGE: &str = "Runtime custody pub
 const RUNTIME_CUSTODY_SHARE_UNAVAILABLE_MESSAGE: &str =
     "Runtime custody sharing is not available yet";
 const RUNTIME_CUSTODY_PUBLISHED_PAYLOAD: &str = "runtime_custody_encrypted";
+pub(crate) const RUNTIME_CUSTODY_PUBLISH_UNSUPPORTED_TYPE_MESSAGE: &str =
+    "Runtime custody publish does not support this file type";
+/// Refusal for the three protected viewer operations on any route that does
+/// not verify `executable_actor`. See [`LibraryRequestRoute`].
+pub(crate) const RUNTIME_CUSTODY_VIEWER_ROUTE_DENIED_MESSAGE: &str =
+    "Runtime custody viewer operations require the verified viewer gateway route";
 
 static LIBRARY_EVENT_NOTIFY: OnceLock<tokio::sync::Notify> = OnceLock::new();
 
@@ -219,6 +221,29 @@ struct LibraryEvent {
     at: u64,
     #[serde(default, skip_serializing_if = "Value::is_null")]
     details: Value,
+}
+
+/// Which route one Library request arrived on.
+///
+/// Only [`LibraryRequestRoute::VerifiedGatewayLaunchToken`] —
+/// `api::gateway_provider_proxy::gateway_provider_proxy` — cryptographically
+/// verifies the home launch token and then strips any client-supplied
+/// `executable_actor` before inserting the verified
+/// `required.launch_context.executable_actor`. Every other entry point
+/// (`ObjectProvider::send_raw`, the capsule resource-bridge route, and
+/// `handle_object_provider_runtime_request`) leaves that field exactly as the
+/// caller wrote it, so the three protected viewer operations — whose session
+/// binding is keyed on it — are refused there instead of trusting it.
+///
+/// The route records launch-token verification for all three viewer operations.
+/// `open_viewer` also carries gateway Wallet authority to pin the verified
+/// player bundle; `read_viewer` and `close_viewer` use the stored session binding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LibraryRequestRoute {
+    /// The gateway provider proxy, after home-launch-token verification.
+    VerifiedGatewayLaunchToken,
+    /// Any route whose request fields are entirely caller-supplied.
+    UnverifiedCaller,
 }
 
 #[derive(Debug, Deserialize)]
@@ -366,7 +391,17 @@ enum ObjectProviderRequest {
         #[serde(default)]
         if_revision: Option<String>,
         #[serde(default)]
-        protection: Option<LibraryPublishProtectionRequest>,
+        /// Boxed because this one variant carries every term of a mint --
+        /// channel, token, price scale, access method, royalty split, the
+        /// whole listing -- and an enum is as large as its largest variant.
+        /// Every other request here would otherwise pay for it.
+        protection: Option<Box<LibraryPublishProtectionRequest>>,
+    },
+    /// Read-only: how far this object's publish has got. Takes no revision
+    /// and no protection terms, because it changes nothing.
+    PublishProgress {
+        principal_id: String,
+        uri: String,
     },
     Unpublish {
         principal_id: String,
@@ -375,6 +410,19 @@ enum ObjectProviderRequest {
         if_revision: Option<String>,
     },
     Repair {
+        principal_id: String,
+        uri: String,
+    },
+    /// Start over: set this object's unfinished protection attempt aside --
+    /// archived, never deleted -- so protecting it again starts a new attempt.
+    /// A settled and listed mint is refused beneath this request.
+    DiscardProtection {
+        principal_id: String,
+        uri: String,
+    },
+    /// The unfinished mints of the files in one folder: the recoverable ones
+    /// to offer back, while the unrecoverable ones are archived on the way.
+    UnfinishedProtections {
         principal_id: String,
         uri: String,
     },
@@ -406,9 +454,49 @@ enum ObjectProviderRequest {
         principal_id: String,
         mint_id: String,
     },
+    /// Buy one copy of a live market offer on the terms the buyer agreed to.
+    /// The wire is exactly §5.2 (R20); `item`, `asset_uri` and `seller` are
+    /// claims the purchase re-derives before trusting any of them.
+    BuyOffer {
+        principal_id: String,
+        item: crate::protected_content_market::RuntimeMarketBuyItemClaim,
+        asset_uri: String,
+        seller: String,
+        agreed: crate::protected_content_market::RuntimeMarketAgreedTerms,
+    },
+    /// Rebuild the local copy of an item this principal owns.
+    ///
+    /// A `.ddrm` capsule is made out of public material: the metadata document
+    /// the token URI resolves to, and the content the listing names. Owning the
+    /// access token is what makes the copy theirs, and that lives on the chain,
+    /// so the local file can always be built again from those same sources.
+    /// Buying and minting both write it as a side effect; this is how a person
+    /// asks for it on its own, when that write never happened, when the file
+    /// was deleted, or when they hold the token on a Home that never held it.
+    ///
+    /// Exactly one of `mint_id` and `item`: a copy bought on the market is
+    /// named by its item (§5.2's shape), since until it is adopted there is
+    /// no mint for it on this Home.
+    DownloadOwnedCopy {
+        principal_id: String,
+        #[serde(default)]
+        mint_id: Option<String>,
+        #[serde(default)]
+        item: Option<crate::protected_content_market::RuntimeMarketBuyItemClaim>,
+    },
     OpenViewer {
         principal_id: String,
         mint_id: String,
+        /// The verified viewer capsule (`elacity-player` or
+        /// `elacity-reader`). Never trusted from the client: the gateway
+        /// proxy overwrites this with `required.launch_context.executable_actor`
+        /// before this request reaches here, exactly as it already does for
+        /// `launch_id`/`session_id`/`grant_id`, and
+        /// `handle_runtime_custody_library_request` refuses the viewer
+        /// operations outright on every route that does not do that overwrite
+        /// (see [`LibraryRequestRoute`]).
+        #[serde(default)]
+        executable_actor: Option<String>,
         #[serde(default)]
         launch_id: Option<String>,
         #[serde(default)]
@@ -423,6 +511,8 @@ enum ObjectProviderRequest {
         mint_id: String,
         viewer_session_handle: String,
         #[serde(default)]
+        executable_actor: Option<String>,
+        #[serde(default)]
         launch_id: Option<String>,
         #[serde(default)]
         proof_binding_id: Option<String>,
@@ -430,14 +520,24 @@ enum ObjectProviderRequest {
         session_id: Option<String>,
         #[serde(default)]
         grant_id: Option<String>,
+        /// Media's part selector: absent means the init segment, `Some(n)`
+        /// means segment `n`. Refused outright on an object session.
         #[serde(default)]
         segment_index: Option<u32>,
+        /// The object's part selector: which framed chunk to decrypt.
+        /// Required on an object session (an object has no init part, so
+        /// there is nothing for "absent" to mean) and refused outright on a
+        /// media session — never accepted and ignored.
+        #[serde(default)]
+        chunk_index: Option<u32>,
     },
     CloseViewer {
         principal_id: String,
         mint_id: String,
         viewer_session_handle: String,
         #[serde(default)]
+        executable_actor: Option<String>,
+        #[serde(default)]
         launch_id: Option<String>,
         #[serde(default)]
         proof_binding_id: Option<String>,
@@ -447,16 +547,251 @@ enum ObjectProviderRequest {
         grant_id: Option<String>,
     },
 }
+impl ObjectProviderRequest {
+    fn principal_id(&self) -> &str {
+        match self {
+            Self::Roots { principal_id, .. }
+            | Self::List { principal_id, .. }
+            | Self::Stat { principal_id, .. }
+            | Self::Read { principal_id, .. }
+            | Self::Download { principal_id, .. }
+            | Self::ExtractArchive { principal_id, .. }
+            | Self::ArchiveEntries { principal_id, .. }
+            | Self::ArchivePreviewEntry { principal_id, .. }
+            | Self::ArchiveExtractEntries { principal_id, .. }
+            | Self::CompressArchive { principal_id, .. }
+            | Self::Write { principal_id, .. }
+            | Self::Mkdir { principal_id, .. }
+            | Self::Rename { principal_id, .. }
+            | Self::Move { principal_id, .. }
+            | Self::Copy { principal_id, .. }
+            | Self::Trash { principal_id, .. }
+            | Self::Restore { principal_id, .. }
+            | Self::DeletePermanently { principal_id, .. }
+            | Self::EmptyTrash { principal_id, .. }
+            | Self::Status { principal_id, .. }
+            | Self::Sync { principal_id, .. }
+            | Self::Events { principal_id, .. }
+            | Self::Publish { principal_id, .. }
+            | Self::PublishProgress { principal_id, .. }
+            | Self::Unpublish { principal_id, .. }
+            | Self::Repair { principal_id, .. }
+            | Self::DiscardProtection { principal_id, .. }
+            | Self::UnfinishedProtections { principal_id, .. }
+            | Self::Share { principal_id, .. }
+            | Self::SharedAccess { principal_id, .. }
+            | Self::ListRuntimeCustody { principal_id, .. }
+            | Self::ImportRuntimeCustody { principal_id, .. }
+            | Self::Buy { principal_id, .. }
+            | Self::BuyOffer { principal_id, .. }
+            | Self::DownloadOwnedCopy { principal_id, .. }
+            | Self::OpenViewer { principal_id, .. }
+            | Self::ReadViewer { principal_id, .. }
+            | Self::CloseViewer { principal_id, .. } => principal_id,
+        }
+    }
+}
+
+impl ObjectProviderRequest {
+    /// A buy the Marketplace page asks for (`buy`, `buy_offer`): its answers
+    /// must never carry this Home's account (D14, R31).
+    fn is_marketplace_buy(&self) -> bool {
+        matches!(self, Self::Buy { .. } | Self::BuyOffer { .. })
+    }
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
 enum LibraryPublishProtectionRequest {
-    RuntimeCustody { copies: String, price: String },
+    /// Boxed: the mint terms are large, and the resume variant carries none.
+    RuntimeCustody(Box<RuntimeCustodyPublishTerms>),
+    /// Resume the mint already recorded for this object, at its recorded
+    /// terms. Carries no terms on purpose: the person types nothing, and a
+    /// resume can only ever continue what was agreed.
+    RuntimeCustodyResume {},
+}
+
+/// The terms of one runtime-custody mint.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuntimeCustodyPublishTerms {
+    copies: String,
+    /// What a buyer pays for one copy, as a decimal amount of the pay
+    /// token below -- "0.001", not its base units.
+    ///
+    /// The amount rather than the integer, because an integer of some
+    /// token's smallest unit says nothing about which token, and a caller
+    /// that scaled for six decimals while the mint settles in eighteen
+    /// agrees on the digits and disagrees by a factor of a million. The
+    /// decimals live with the pay token in this Runtime's configuration,
+    /// so the scaling happens where they are known and no caller has to
+    /// declare what its number meant.
+    price: String,
+    /// The channel this mint publishes into.
+    ///
+    /// A mint term, beside copies and price, rather than part of the
+    /// listing below: the listing is optional metadata a marketplace
+    /// displays, while a mint without a channel has nowhere to settle.
+    ///
+    /// Defaulted so the field's absence is a clear refusal rather than a
+    /// decode error, and required in `runtime_custody_listing_terms`.
+    #[serde(default)]
+    channel: String,
+    /// The token the sale is priced in. Absent takes the mint source's
+    /// first offered token, which is what a caller that does not choose
+    /// means.
+    #[serde(default)]
+    pay_token: Option<String>,
+
+    /// The listing a marketplace actually displays. Optional: absent means
+    /// the pre-listing behaviour, a mint with no Elacity metadata folder,
+    /// so an existing caller keeps working unchanged.
+    #[serde(default)]
+    listing: Option<LibraryPublishListingRequest>,
+    /// A new mint of this file, as opposed to a retry or a poll of the one
+    /// in flight: whatever attempt is unfinished is set aside first.
+    #[serde(default)]
+    new_attempt: bool,
+    /// Plan B S7-lite T7.6: the pool to mint into, by DID. Absent takes
+    /// this Home's own pool, else the only pool that admits this Home.
+    #[serde(default)]
+    pool_did: Option<String>,
+}
+
+/// Creator-supplied listing terms.
+///
+/// `deny_unknown_fields` on purpose: a caller that sends a field this build
+/// does not understand is asking for something it will not get, and silently
+/// dropping it is how a listing ends up claiming terms nobody applied.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LibraryPublishListingRequest {
+    title: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    category: String,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    thumbnail: Option<LibraryPublishThumbnailRequest>,
+    /// Must total exactly `RUNTIME_CUSTODY_ROYALTY_TOTAL_UNITS`. The protocol's
+    /// own 50 units are minted by the contracts and are not the creator's to
+    /// set, so they never appear here.
+    #[serde(default)]
+    royalties: Vec<LibraryPublishRoyaltyRequest>,
+    /// How people reach the asset: `free`, `buy_once` or `buy_and_resell`.
+    /// Absent means buy once, which is what every caller written before
+    /// creators could choose meant.
+    #[serde(default)]
+    access_method: Option<String>,
+    /// The resale cut in deci-percent (900 is 90%), for `buy_and_resell` only.
+    #[serde(default)]
+    reseller_cut: Option<u16>,
+    /// How many decimal places the caller scaled `price` by.
+    ///
+    /// The price crosses this boundary as an integer of the pay token's
+    /// smallest unit, which says nothing about which token that is. A caller
+    /// that scaled for a six-decimal token and a mint that settles in an
+    /// eighteen-decimal one agree on the digits and disagree by a factor of a
+    /// million, so the meaning has to travel with the number and be checked
+    /// against the token the mint will actually use.
+    ///
+
+    #[serde(default)]
+    adult: bool,
+    #[serde(default)]
+    licensing: Option<Value>,
+    #[serde(default)]
+    legal_attestation: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LibraryPublishThumbnailRequest {
+    mime: String,
+    bytes_base64: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LibraryPublishRoyaltyRequest {
+    address: String,
+    units: u32,
+}
+
+/// The creator's whole share of a primary sale, in ERC-1155 `ROYALTY_SHARE`
+/// units. 1000 exist per asset and one unit is 0.1% of the sale: the creator
+/// splits 950 and the protocol owner's 50 are minted by the contracts
+/// themselves. A split that does not total this is not one the chain can
+/// honour, and a listing showing it would describe a payout that will not
+/// happen.
+const RUNTIME_CUSTODY_ROYALTY_TOTAL_UNITS: u32 = 950;
+
+/// Upper bound on a cover thumbnail, before base64. Large enough for a real
+/// cover, small enough that a publish cannot be used to push arbitrary bulk
+/// through the metadata directory.
+const RUNTIME_CUSTODY_THUMBNAIL_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+/// Validated listing terms. Distinct from the request type so nothing
+/// downstream can reach an unvalidated field.
+#[derive(Debug, Clone)]
+pub(crate) struct RuntimeCustodyListingTerms {
+    pub(crate) title: String,
+    pub(crate) description: String,
+    pub(crate) category: String,
+    pub(crate) tags: Vec<String>,
+    pub(crate) thumbnail: Option<RuntimeCustodyListingThumbnail>,
+    pub(crate) royalties: Vec<RuntimeCustodyListingRoyalty>,
+    /// The access method this mint creates, alongside the royalty split it
+    /// sits with: both are terms the chain call is re-encoded from on a
+    /// retry, not descriptions of the asset.
+    pub(crate) access_method: elastos_protected_content_runtime::RuntimeMintAccessMethod,
+    pub(crate) reseller_cut: Option<u16>,
+    /// The decimal scale the creator's price was expressed in, checked against
+    /// the pay token the mint settles in before anything is signed.
+    pub(crate) adult: bool,
+    pub(crate) licensing: Option<Value>,
+    pub(crate) legal_attestation: Option<Value>,
+}
+
+#[derive(Clone)]
+pub(crate) struct RuntimeCustodyListingThumbnail {
+    pub(crate) mime: String,
+    pub(crate) bytes: Vec<u8>,
+}
+
+/// Never renders the image bytes: a debug line is for an operator, and an
+/// operator needs the size, not the picture.
+impl std::fmt::Debug for RuntimeCustodyListingThumbnail {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RuntimeCustodyListingThumbnail")
+            .field("mime", &self.mime)
+            .field("bytes", &self.bytes.len())
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RuntimeCustodyListingRoyalty {
+    pub(crate) address: String,
+    pub(crate) units: u32,
 }
 
 struct LoadedRuntimeCustodyPublishInput {
     copies: String,
     price: String,
+    /// The channel this mint publishes into, lower-cased. Never empty: a
+    /// publish that named none was refused before this was built.
+    channel: String,
+    /// The token the sale is priced in, lower-cased. Empty means the mint
+    /// source's first offered token.
+    pay_token: String,
+    listing: Option<RuntimeCustodyListingTerms>,
+    new_attempt: bool,
+    /// Plan B S7-lite T7.6: the chosen pool's DID; `None` takes the default.
+    pool_did: Option<String>,
 }
 
 pub struct ObjectProvider {
@@ -493,6 +828,7 @@ impl Provider for ObjectProvider {
         };
 
         let data_dir = self.data_dir.clone();
+        let marketplace_buy = request.is_marketplace_buy();
         let result = match request {
             ObjectProviderRequest::Publish {
                 principal_id,
@@ -500,19 +836,23 @@ impl Provider for ObjectProvider {
                 if_revision,
                 protection,
             } => {
+                let context = match LibraryContext::existing(&data_dir, &principal_id) {
+                    Ok(context) => context,
+                    Err(err) => return Ok(provider_error_from("library_error", &err)),
+                };
                 let Some(registry) = self.registry.upgrade() else {
                     return Ok(provider_error(
                         "library_error",
                         "object provider registry unavailable",
                     ));
                 };
-                library_publish(
+                library_publish_in_context(
                     &data_dir,
                     registry,
-                    &principal_id,
+                    &context,
                     &uri,
                     if_revision.as_deref(),
-                    protection,
+                    protection.map(|protection| *protection),
                     None,
                 )
                 .await
@@ -522,43 +862,45 @@ impl Provider for ObjectProvider {
                 uri,
                 if_revision,
             } => {
+                let context = match LibraryContext::existing(&data_dir, &principal_id) {
+                    Ok(context) => context,
+                    Err(err) => return Ok(provider_error_from("library_error", &err)),
+                };
                 let Some(registry) = self.registry.upgrade() else {
                     return Ok(provider_error(
                         "library_error",
                         "object provider registry unavailable",
                     ));
                 };
-                library_unpublish(
+                library_unpublish_in_context(
                     &data_dir,
                     registry,
-                    &principal_id,
+                    &context,
                     &uri,
                     if_revision.as_deref(),
                 )
                 .await
             }
             ObjectProviderRequest::Repair { principal_id, uri } => {
+                let context = match LibraryContext::existing(&data_dir, &principal_id) {
+                    Ok(context) => context,
+                    Err(err) => return Ok(provider_error_from("library_error", &err)),
+                };
                 let Some(registry) = self.registry.upgrade() else {
                     return Ok(provider_error(
                         "library_error",
                         "object provider registry unavailable",
                     ));
                 };
-                library_repair(&data_dir, registry, &principal_id, &uri).await
-            }
-            request @ (ObjectProviderRequest::Status { .. }
-            | ObjectProviderRequest::Share { .. }
-            | ObjectProviderRequest::SharedAccess { .. }) => {
-                handle_library_request_with_protected_content_status(
-                    data_dir,
-                    request,
-                    self.registry.upgrade(),
-                )
-                .await
+                library_repair_in_context(&data_dir, registry, &context, &uri).await
             }
             request @ (ObjectProviderRequest::ListRuntimeCustody { .. }
             | ObjectProviderRequest::ImportRuntimeCustody { .. }
+            | ObjectProviderRequest::DiscardProtection { .. }
+            | ObjectProviderRequest::UnfinishedProtections { .. }
             | ObjectProviderRequest::Buy { .. }
+            | ObjectProviderRequest::BuyOffer { .. }
+            | ObjectProviderRequest::DownloadOwnedCopy { .. }
             | ObjectProviderRequest::OpenViewer { .. }
             | ObjectProviderRequest::ReadViewer { .. }
             | ObjectProviderRequest::CloseViewer { .. }) => {
@@ -568,14 +910,21 @@ impl Provider for ObjectProvider {
                         "object provider registry unavailable",
                     ));
                 };
-                handle_runtime_custody_library_request(data_dir, registry, request, None).await
+                handle_runtime_custody_library_request(
+                    data_dir,
+                    registry,
+                    request,
+                    None,
+                    LibraryRequestRoute::UnverifiedCaller,
+                )
+                .await
             }
             request => handle_library_request_serialized(data_dir, request).await,
         };
 
         Ok(match result {
             Ok(data) => provider_ok(data),
-            Err(err) => provider_error_from("library_error", &err),
+            Err(err) => marketplace_buy_error_from(marketplace_buy, &err),
         })
     }
 }
@@ -596,9 +945,13 @@ pub fn handle_object_provider_raw_request(data_dir: &Path, request: &Value) -> V
         ObjectProviderRequest::Publish { .. }
         | ObjectProviderRequest::Unpublish { .. }
         | ObjectProviderRequest::Repair { .. }
+        | ObjectProviderRequest::DiscardProtection { .. }
+        | ObjectProviderRequest::UnfinishedProtections { .. }
         | ObjectProviderRequest::ListRuntimeCustody { .. }
         | ObjectProviderRequest::ImportRuntimeCustody { .. }
         | ObjectProviderRequest::Buy { .. }
+        | ObjectProviderRequest::BuyOffer { .. }
+        | ObjectProviderRequest::DownloadOwnedCopy { .. }
         | ObjectProviderRequest::OpenViewer { .. }
         | ObjectProviderRequest::ReadViewer { .. }
         | ObjectProviderRequest::CloseViewer { .. } => Err(anyhow!(
@@ -699,8 +1052,9 @@ pub(crate) fn handle_library_download_bytes_with_format(
     uri: &str,
     archive_format: LibraryArchiveFormat,
 ) -> anyhow::Result<LibraryDownloadBytes> {
+    let context = LibraryContext::existing(data_dir, principal_id)?;
     let (object, filename, bytes) =
-        library_download_object(data_dir, principal_id, uri, archive_format)?;
+        library_download_object_in_context(data_dir, &context, uri, archive_format)?;
     Ok(LibraryDownloadBytes {
         filename,
         mime: object.mime,
@@ -714,8 +1068,8 @@ pub(crate) fn handle_library_download_selection_bytes_with_format(
     uris: &[String],
     archive_format: LibraryArchiveFormat,
 ) -> anyhow::Result<LibraryDownloadBytes> {
-    let (filename, bytes) =
-        archive_library_selection(data_dir, principal_id, uris, archive_format)?;
+    let context = LibraryContext::existing(data_dir, principal_id)?;
+    let (filename, bytes) = archive_library_selection(data_dir, &context, uris, archive_format)?;
     Ok(LibraryDownloadBytes {
         filename,
         mime: archive_format.mime().to_string(),
@@ -762,24 +1116,46 @@ pub async fn handle_object_provider_runtime_request(
     registry: Arc<ProviderRegistry>,
     request: &Value,
 ) -> Value {
-    handle_object_provider_runtime_request_with_gateway(data_dir, registry, request, None).await
+    handle_object_provider_runtime_request_with_gateway(ObjectProviderRuntimeRequest {
+        data_dir,
+        registry,
+        request,
+        gateway_authority: None,
+        route: LibraryRequestRoute::UnverifiedCaller,
+    })
+    .await
+}
+
+/// One object-provider request the Runtime mediates. A field added here leaves
+/// every caller that builds it alone.
+pub(crate) struct ObjectProviderRuntimeRequest<'a> {
+    pub(crate) data_dir: &'a Path,
+    pub(crate) registry: Arc<ProviderRegistry>,
+    pub(crate) request: &'a Value,
+    pub(crate) gateway_authority: Option<(
+        &'a crate::api::gateway::GatewayState,
+        &'a crate::api::gateway::RuntimeWalletAuthority,
+    )>,
+    pub(crate) route: LibraryRequestRoute,
 }
 
 pub(crate) async fn handle_object_provider_runtime_request_with_gateway(
-    data_dir: &Path,
-    registry: Arc<ProviderRegistry>,
-    request: &Value,
-    gateway_authority: Option<(
-        &crate::api::gateway::GatewayState,
-        &crate::api::gateway::RuntimeWalletAuthority,
-    )>,
+    runtime_request: ObjectProviderRuntimeRequest<'_>,
 ) -> Value {
+    let ObjectProviderRuntimeRequest {
+        data_dir,
+        registry,
+        request,
+        gateway_authority,
+        route,
+    } = runtime_request;
     let request = match serde_json::from_value::<ObjectProviderRequest>(request.clone()) {
         Ok(request) => request,
         Err(err) => return provider_error("invalid_request", &err.to_string()),
     };
 
     let data_dir = data_dir.to_path_buf();
+    let marketplace_buy = request.is_marketplace_buy();
     if library_request_touches_webspace(&request) {
         let result = handle_library_webspace_request(&data_dir, &registry, request).await;
         return match result {
@@ -795,55 +1171,77 @@ pub(crate) async fn handle_object_provider_runtime_request_with_gateway(
             if_revision,
             protection,
         } => {
-            library_publish(
+            let context = match LibraryContext::existing(&data_dir, &principal_id) {
+                Ok(context) => context,
+                Err(err) => return provider_error_from("library_error", &err),
+            };
+            Box::pin(library_publish_in_context(
                 &data_dir,
                 registry,
-                &principal_id,
+                &context,
                 &uri,
                 if_revision.as_deref(),
-                protection,
+                protection.map(|protection| *protection),
                 gateway_authority,
-            )
+            ))
             .await
+        }
+        ObjectProviderRequest::PublishProgress { principal_id, uri } => {
+            library_publish_progress(&data_dir, &principal_id, &uri)
         }
         ObjectProviderRequest::Unpublish {
             principal_id,
             uri,
             if_revision,
         } => {
-            library_unpublish(
+            let context = match LibraryContext::existing(&data_dir, &principal_id) {
+                Ok(context) => context,
+                Err(err) => return provider_error_from("library_error", &err),
+            };
+            library_unpublish_in_context(
                 &data_dir,
                 registry,
-                &principal_id,
+                &context,
                 &uri,
                 if_revision.as_deref(),
             )
             .await
         }
         ObjectProviderRequest::Repair { principal_id, uri } => {
-            library_repair(&data_dir, registry, &principal_id, &uri).await
+            let context = match LibraryContext::existing(&data_dir, &principal_id) {
+                Ok(context) => context,
+                Err(err) => return provider_error_from("library_error", &err),
+            };
+            library_repair_in_context(&data_dir, registry, &context, &uri).await
         }
         request @ (ObjectProviderRequest::ListRuntimeCustody { .. }
         | ObjectProviderRequest::ImportRuntimeCustody { .. }
+        | ObjectProviderRequest::DiscardProtection { .. }
+        | ObjectProviderRequest::UnfinishedProtections { .. }
         | ObjectProviderRequest::Buy { .. }
+        | ObjectProviderRequest::BuyOffer { .. }
+        | ObjectProviderRequest::DownloadOwnedCopy { .. }
         | ObjectProviderRequest::OpenViewer { .. }
         | ObjectProviderRequest::ReadViewer { .. }
         | ObjectProviderRequest::CloseViewer { .. }) => {
-            handle_runtime_custody_library_request(data_dir, registry, request, gateway_authority)
-                .await
-        }
-        request @ (ObjectProviderRequest::Status { .. }
-        | ObjectProviderRequest::Share { .. }
-        | ObjectProviderRequest::SharedAccess { .. }) => {
-            handle_library_request_with_protected_content_status(data_dir, request, Some(registry))
-                .await
+            // Boxed: the runtime custody operations are large futures, and
+            // inlining them here would copy each one through every caller's
+            // stack frame on the way down.
+            Box::pin(handle_runtime_custody_library_request(
+                data_dir,
+                registry,
+                request,
+                gateway_authority,
+                route,
+            ))
+            .await
         }
         request => handle_library_request_serialized(data_dir, request).await,
     };
 
     match result {
         Ok(data) => provider_ok(data),
-        Err(err) => provider_error_from("library_error", &err),
+        Err(err) => marketplace_buy_error_from(marketplace_buy, &err),
     }
 }
 
@@ -871,275 +1269,6 @@ async fn handle_library_request_serialized(
         .await
         .map_err(|err| anyhow!("object provider task failed: {err}"))
         .and_then(|result| result)
-}
-
-async fn handle_library_request_with_protected_content_status(
-    data_dir: PathBuf,
-    request: ObjectProviderRequest,
-    registry: Option<Arc<ProviderRegistry>>,
-) -> anyhow::Result<Value> {
-    let request_is_shared_access = matches!(request, ObjectProviderRequest::SharedAccess { .. });
-    let mut data = tokio::task::spawn_blocking(move || handle_library_request(&data_dir, request))
-        .await
-        .map_err(|err| anyhow!("object provider task failed: {err}"))
-        .and_then(|result| result)?;
-    if let Some(registry) = registry {
-        if request_is_shared_access {
-            attach_protected_content_open_chain(&registry, &mut data).await?;
-        }
-        attach_protected_content_provider_status(&registry, &mut data).await;
-    }
-    Ok(data)
-}
-
-async fn attach_protected_content_open_chain(
-    registry: &ProviderRegistry,
-    data: &mut Value,
-) -> anyhow::Result<()> {
-    let object_cid = data
-        .get("cid")
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| anyhow!("protected shared_access missing cid"))?
-        .to_string();
-    let Some(access) = data.get_mut("access") else {
-        return Ok(());
-    };
-    let key_release_required = access
-        .get("key_release")
-        .and_then(|value| value.get("required"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    if !key_release_required {
-        return Ok(());
-    }
-
-    let content_security = access
-        .get("content_security")
-        .cloned()
-        .ok_or_else(|| anyhow!("protected shared_access missing content_security"))?;
-    let sealed_object = protected_content_sealed_object_from_security(&content_security)?;
-    let recipient_proof = access
-        .get("recipient_proof")
-        .cloned()
-        .ok_or_else(|| anyhow!("protected shared_access missing recipient_proof"))?;
-    let principal_id = recipient_proof
-        .get("recipient")
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| anyhow!("protected shared_access recipient proof missing recipient"))?
-        .to_string();
-    let session_id = recipient_proof
-        .get("session_id")
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| anyhow!("protected shared_access recipient proof missing session_id"))?
-        .to_string();
-    let now = now_ts();
-    let expires_at = now.saturating_add(900);
-    let action = "view";
-    let reason = "library protected shared_access open";
-
-    let drm_receipt = protected_provider_data(
-        registry,
-        "drm",
-        "open",
-        &json!({
-            "op": "open",
-            "request": {
-                "object": sealed_object,
-                "principal_id": principal_id,
-                "session_id": session_id,
-                "action": action,
-                "reason": reason
-            }
-        }),
-    )
-    .await?;
-    reject_forbidden_protected_content_fields(&drm_receipt)?;
-
-    let rights_receipt_value = protected_provider_data(
-        registry,
-        "rights",
-        "has_access_by_content_id",
-        &json!({
-            "op": "has_access_by_content_id",
-            "request": {
-                "principal_id": principal_id,
-                "session_id": session_id,
-                "content_id": object_cid,
-                "right": action,
-                "reason": reason,
-                "policy_ref": sealed_object.rights_policy_cid
-            }
-        }),
-    )
-    .await?;
-    reject_forbidden_protected_content_fields(&rights_receipt_value)?;
-    let rights_receipt: RightsDecisionReceiptV1 =
-        serde_json::from_value(rights_receipt_value.clone())
-            .context("rights provider returned invalid protected-content receipt")?;
-    if rights_receipt.schema != RIGHTS_DECISION_RECEIPT_SCHEMA || !rights_receipt.allowed {
-        bail!("rights provider did not allow protected shared_access");
-    }
-
-    let key_release_request = KeyReleaseRequestV1 {
-        schema: KEY_RELEASE_REQUEST_SCHEMA.to_string(),
-        request_id: protected_request_id("key-release", &object_cid, &principal_id, now),
-        principal_id: principal_id.clone(),
-        session_id: session_id.clone(),
-        object_cid: object_cid.clone(),
-        action: action.to_string(),
-        rights_receipt,
-        key_envelope: sealed_object.key_envelope.clone(),
-        reason: reason.to_string(),
-        expires_at,
-    };
-    let release_receipt_value = protected_provider_data(
-        registry,
-        "key",
-        "release",
-        &json!({
-            "op": "release",
-            "request": key_release_request
-        }),
-    )
-    .await?;
-    reject_forbidden_protected_content_fields(&release_receipt_value)?;
-    let release_receipt: ReleaseReceiptV1 =
-        serde_json::from_value(release_receipt_value.clone())
-            .context("key provider returned invalid release receipt")?;
-    if release_receipt.schema != RELEASE_RECEIPT_SCHEMA {
-        bail!("key provider returned unsupported release receipt schema");
-    }
-
-    let decrypt_request = DecryptSessionRequestV1 {
-        schema: DECRYPT_SESSION_REQUEST_SCHEMA.to_string(),
-        request_id: protected_request_id("decrypt-session", &object_cid, &principal_id, now),
-        principal_id: principal_id.clone(),
-        session_id: session_id.clone(),
-        object_cid: object_cid.clone(),
-        action: action.to_string(),
-        viewer_interface: sealed_object.viewer.required_interface.clone(),
-        release_receipt,
-        output_kind: "rendered".to_string(),
-        reason: reason.to_string(),
-        expires_at,
-    };
-    let decrypt_session_value = protected_provider_data(
-        registry,
-        "decrypt",
-        "open_session",
-        &json!({
-            "op": "open_session",
-            "request": decrypt_request
-        }),
-    )
-    .await?;
-    reject_forbidden_protected_content_fields(&decrypt_session_value)?;
-    if decrypt_session_value.get("schema").and_then(Value::as_str) != Some(DECRYPT_SESSION_SCHEMA) {
-        bail!("decrypt provider returned unsupported decrypt session schema");
-    }
-
-    if let Some(open) = access.get_mut("open").and_then(Value::as_object_mut) {
-        open.insert(
-            "provider".to_string(),
-            Value::String("decrypt-provider".to_string()),
-        );
-        open.insert(
-            "transport".to_string(),
-            Value::String("runtime-protected-provider-chain".to_string()),
-        );
-        open.insert(
-            "status".to_string(),
-            Value::String("ready_for_protected_viewer_session".to_string()),
-        );
-        open.insert(
-            "protected_content".to_string(),
-            json!({
-                "schema": "elastos.library.protected-open/v1",
-                "action": action,
-                "provider_chain": ["drm-provider.open", "rights-provider.has_access_by_content_id", "key-provider.release", "decrypt-provider.open_session"],
-                "drm_receipt": drm_receipt,
-                "rights_receipt": rights_receipt_value,
-                "key_release_receipt": release_receipt_value,
-                "decrypt_session": decrypt_session_value,
-                "viewer": {
-                    "required_interface": sealed_object.viewer.required_interface,
-                    "handoff": "viewer_capsule_session"
-                },
-                "raw_cek_exposed": false,
-                "raw_plaintext_exposed": false
-            }),
-        );
-    }
-    Ok(())
-}
-
-async fn protected_provider_data(
-    registry: &ProviderRegistry,
-    scheme: &str,
-    op: &str,
-    request: &Value,
-) -> anyhow::Result<Value> {
-    let response = registry
-        .send_raw(scheme, request)
-        .await
-        .map_err(|err| anyhow!("{scheme} provider unavailable for protected {op}: {err}"))?;
-    if response.get("status").and_then(Value::as_str) == Some("error") {
-        let message = response
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("provider returned error");
-        bail!("{scheme} provider rejected protected {op}: {message}");
-    }
-    response
-        .get("data")
-        .cloned()
-        .ok_or_else(|| anyhow!("{scheme} provider protected {op} response missing data"))
-}
-
-fn protected_request_id(kind: &str, object_cid: &str, principal_id: &str, now: u64) -> String {
-    let digest = Sha256::digest(format!("{kind}:{object_cid}:{principal_id}:{now}"));
-    format!("{kind}:{}", hex::encode(&digest[..16]))
-}
-
-fn reject_forbidden_protected_content_fields(value: &Value) -> anyhow::Result<()> {
-    const FORBIDDEN: &[&str] = &[
-        "raw_cek",
-        "cek",
-        "raw_plaintext",
-        "plaintext",
-        "private_key",
-        "provider_credentials",
-        "kms_node_credentials",
-        "wallet_rpc",
-        "chain_rpc",
-        "kubo_api",
-        "kubo_api_url",
-        "ipfs_api",
-        "ipfs_api_url",
-        "elacity_sdk",
-        "elacity_sdk_token",
-        "contract_sdk",
-        "key_backend_sdk",
-    ];
-    let mut stack = vec![value];
-    while let Some(value) = stack.pop() {
-        match value {
-            Value::Object(map) => {
-                for (key, value) in map {
-                    if FORBIDDEN.contains(&key.as_str()) {
-                        bail!("protected provider response exposed forbidden field: {key}");
-                    }
-                    stack.push(value);
-                }
-            }
-            Value::Array(values) => stack.extend(values),
-            _ => {}
-        }
-    }
-    Ok(())
 }
 
 async fn handle_library_webspace_request(
@@ -1327,15 +1456,33 @@ fn handle_library_request(
     data_dir: &Path,
     request: ObjectProviderRequest,
 ) -> anyhow::Result<Value> {
+    let context = LibraryContext::existing(data_dir, request.principal_id())?;
+    handle_library_request_in_context(data_dir, &context, request)
+}
+
+/// Every arm uses this admitted context. Every arm that can change storage
+/// asks the store's mutation guard before touching anything.
+fn handle_library_request_in_context(
+    data_dir: &Path,
+    context: &LibraryContext<'_>,
+    request: ObjectProviderRequest,
+) -> anyhow::Result<Value> {
+    if request.principal_id() != context.principal_id() {
+        bail!("Library context principal does not match the request");
+    }
     match request {
-        ObjectProviderRequest::Roots { principal_id } => {
-            Ok(json!({ "roots": library_roots(data_dir, &principal_id)? }))
+        ObjectProviderRequest::Roots { principal_id: _ } => {
+            Ok(json!({ "roots": library_roots_in_context(data_dir, context)? }))
         }
-        ObjectProviderRequest::List { principal_id, uri } => {
-            let root =
-                crate::auth::ResolvedPrincipalRoot::resolve(data_dir, data_dir, &principal_id)?
-                    .localhost_root()
-                    .to_string();
+        ObjectProviderRequest::PublishProgress {
+            principal_id: _,
+            uri,
+        } => library_publish_progress(data_dir, context.principal_id(), &uri),
+        ObjectProviderRequest::List {
+            principal_id: _,
+            uri,
+        } => {
+            let root = context.root().to_string();
             let uri = uri.unwrap_or_else(|| root.clone());
             let target = library_target_from_root(data_dir, &root, &uri)
                 .with_context(|| format!("Library list at {uri}"))?;
@@ -1355,12 +1502,7 @@ fn handle_library_request(
                     continue;
                 }
                 let child_uri = format!("{}/{}", target.uri.trim_end_matches('/'), name);
-                objects.push(library_object_from_root(
-                    data_dir,
-                    &principal_id,
-                    &root,
-                    &child_uri,
-                )?);
+                objects.push(library_object_in_context(data_dir, context, &child_uri)?);
             }
             objects.sort_by(|a, b| {
                 a.kind
@@ -1369,25 +1511,32 @@ fn handle_library_request(
             });
             Ok(json!({ "uri": target.uri, "objects": objects }))
         }
-        ObjectProviderRequest::Stat { principal_id, uri } => {
-            Ok(json!({ "object": library_object(data_dir, &principal_id, &uri)? }))
-        }
-        ObjectProviderRequest::Read { principal_id, uri } => {
-            let target = library_target(data_dir, &principal_id, &uri)?;
+        ObjectProviderRequest::Stat {
+            principal_id: _,
+            uri,
+        } => Ok(json!({ "object": library_object_in_context(data_dir, context, &uri)? })),
+        ObjectProviderRequest::Read {
+            principal_id: _,
+            uri,
+        } => {
+            let target = library_target_in_context(data_dir, context, &uri)?;
             if !target.path.is_file() {
                 bail!("library read target must be a file");
             }
-            let bytes = read_library_file_bytes(data_dir, &principal_id, &target)?;
+            let bytes = read_library_file_bytes_in_context(data_dir, context, &target)?;
             Ok(json!({
-                "object": library_object(data_dir, &principal_id, &target.uri)?,
+                "object": library_object_in_context(data_dir, context, &target.uri)?,
                 "encoding": "base64",
                 "data": base64::engine::general_purpose::STANDARD.encode(bytes),
             }))
         }
-        ObjectProviderRequest::Download { principal_id, uri } => {
-            let (object, filename, bytes) = library_download_object(
+        ObjectProviderRequest::Download {
+            principal_id: _,
+            uri,
+        } => {
+            let (object, filename, bytes) = library_download_object_in_context(
                 data_dir,
-                &principal_id,
+                context,
                 &uri,
                 LibraryArchiveFormat::TarGz,
             )?;
@@ -1399,17 +1548,18 @@ fn handle_library_request(
             }))
         }
         ObjectProviderRequest::ExtractArchive {
-            principal_id,
+            principal_id: _,
             uri,
             if_revision,
         } => {
-            let target = library_target(data_dir, &principal_id, &uri)?;
-            check_revision(data_dir, &principal_id, &target.uri, if_revision.as_deref())?;
-            let extracted_uri = extract_library_archive(data_dir, &principal_id, &target)?;
-            let object = library_object(data_dir, &principal_id, &extracted_uri)?;
-            append_library_event(
+            context.guard_mutation()?;
+            let target = library_target_in_context(data_dir, context, &uri)?;
+            check_revision_in_context(data_dir, context, &target.uri, if_revision.as_deref())?;
+            let extracted_uri = extract_library_archive(data_dir, context, &target)?;
+            let object = library_object_in_context(data_dir, context, &extracted_uri)?;
+            append_library_event_in_context(
                 data_dir,
-                &principal_id,
+                context,
                 "extract_archive",
                 &extracted_uri,
                 json!({
@@ -1422,22 +1572,25 @@ fn handle_library_request(
                 "source_uri": target.uri,
             }))
         }
-        ObjectProviderRequest::ArchiveEntries { principal_id, uri } => {
-            let target = library_target(data_dir, &principal_id, &uri)?;
-            Ok(library_archive_entries(data_dir, &principal_id, &target)?)
+        ObjectProviderRequest::ArchiveEntries {
+            principal_id: _,
+            uri,
+        } => {
+            let target = library_target_in_context(data_dir, context, &uri)?;
+            library_archive_entries(data_dir, context, &target)
         }
         ObjectProviderRequest::ArchivePreviewEntry {
-            principal_id,
+            principal_id: _,
             uri,
             entry,
             if_revision,
         } => {
-            let target = library_target(data_dir, &principal_id, &uri)?;
-            check_revision(data_dir, &principal_id, &target.uri, if_revision.as_deref())?;
-            archive_preview_entry(data_dir, &principal_id, &target, &entry)
+            let target = library_target_in_context(data_dir, context, &uri)?;
+            check_revision_in_context(data_dir, context, &target.uri, if_revision.as_deref())?;
+            archive_preview_entry(data_dir, context, &target, &entry)
         }
         ObjectProviderRequest::ArchiveExtractEntries {
-            principal_id,
+            principal_id: _,
             uri,
             destination_uri,
             entries,
@@ -1445,11 +1598,12 @@ fn handle_library_request(
             if_revision,
             cancel,
         } => {
-            let target = library_target(data_dir, &principal_id, &uri)?;
-            check_revision(data_dir, &principal_id, &target.uri, if_revision.as_deref())?;
+            context.guard_mutation()?;
+            let target = library_target_in_context(data_dir, context, &uri)?;
+            check_revision_in_context(data_dir, context, &target.uri, if_revision.as_deref())?;
             extract_library_archive_entries(
                 data_dir,
-                &principal_id,
+                context,
                 &target,
                 &destination_uri,
                 &entries,
@@ -1458,14 +1612,15 @@ fn handle_library_request(
             )
         }
         ObjectProviderRequest::CompressArchive {
-            principal_id,
+            principal_id: _,
             uri,
             uris,
             if_revision,
         } => {
+            context.guard_mutation()?;
             let object = compress_library_archive(
                 data_dir,
-                &principal_id,
+                context,
                 uri.as_deref(),
                 &uris,
                 if_revision.as_deref(),
@@ -1473,23 +1628,24 @@ fn handle_library_request(
             Ok(json!({ "object": object }))
         }
         ObjectProviderRequest::Write {
-            principal_id,
+            principal_id: _,
             uri,
             data,
             mime,
             if_revision,
             create_only,
         } => {
+            context.guard_mutation()?;
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(data.trim())
                 .context("library write data must be base64")?;
-            let target = library_target(data_dir, &principal_id, &uri)?;
+            let target = library_target_in_context(data_dir, context, &uri)?;
             if is_trash_uri(&target.localhost_root, &target.uri) {
                 bail!("library Trash accepts objects only through delete");
             }
-            let object = write_library_file_bytes(
+            let object = write_library_file_bytes_in_context(
                 data_dir,
-                &principal_id,
+                context,
                 &target.uri,
                 mime.as_deref(),
                 if_revision.as_deref(),
@@ -1499,11 +1655,12 @@ fn handle_library_request(
             Ok(json!({ "object": object }))
         }
         ObjectProviderRequest::Mkdir {
-            principal_id,
+            principal_id: _,
             parent_uri,
             name,
         } => {
-            let parent = library_target(data_dir, &principal_id, &parent_uri)?;
+            context.guard_mutation()?;
+            let parent = library_target_in_context(data_dir, context, &parent_uri)?;
             if parent.path.exists() && !parent.path.is_dir() {
                 bail!("library mkdir parent must be a directory");
             }
@@ -1511,13 +1668,13 @@ fn handle_library_request(
                 bail!("library Trash accepts objects only through delete");
             }
             let child_uri = child_uri(&parent.uri, &name)?;
-            let child = library_target(data_dir, &principal_id, &child_uri)?;
+            let child = library_target_in_context(data_dir, context, &child_uri)?;
             StartWalkRule::new(data_dir, &child.localhost_root).folder(&child.uri)?;
             fs::create_dir_all(&child.path)?;
-            let object = library_object(data_dir, &principal_id, &child.uri)?;
-            append_library_event(
+            let object = library_object_in_context(data_dir, context, &child.uri)?;
+            append_library_event_in_context(
                 data_dir,
-                &principal_id,
+                context,
                 "mkdir",
                 &child.uri,
                 json!({
@@ -1527,13 +1684,14 @@ fn handle_library_request(
             Ok(json!({ "object": object }))
         }
         ObjectProviderRequest::Rename {
-            principal_id,
+            principal_id: _,
             uri,
             name,
             if_revision,
         } => {
-            let target = library_target(data_dir, &principal_id, &uri)?;
-            check_revision(data_dir, &principal_id, &target.uri, if_revision.as_deref())?;
+            context.guard_mutation()?;
+            let target = library_target_in_context(data_dir, context, &uri)?;
+            check_revision_in_context(data_dir, context, &target.uri, if_revision.as_deref())?;
             if is_trash_uri(&target.localhost_root, &target.uri) {
                 bail!("library Trash objects can be restored or deleted permanently");
             }
@@ -1543,11 +1701,11 @@ fn handle_library_request(
                 .map(|(parent, _)| parent)
                 .ok_or_else(|| anyhow!("library rename target has no parent"))?;
             let new_uri = child_uri(parent_uri, &name)?;
-            move_library_object(data_dir, &principal_id, &target.uri, &new_uri)?;
-            let object = library_object(data_dir, &principal_id, &new_uri)?;
-            append_library_event(
+            move_library_object_in_context(data_dir, context, &target.uri, &new_uri)?;
+            let object = library_object_in_context(data_dir, context, &new_uri)?;
+            append_library_event_in_context(
                 data_dir,
-                &principal_id,
+                context,
                 "rename",
                 &new_uri,
                 json!({
@@ -1558,14 +1716,15 @@ fn handle_library_request(
             Ok(json!({ "object": object }))
         }
         ObjectProviderRequest::Move {
-            principal_id,
+            principal_id: _,
             uri,
             target_parent_uri,
             if_revision,
         } => {
-            let target = library_target(data_dir, &principal_id, &uri)?;
-            check_revision(data_dir, &principal_id, &target.uri, if_revision.as_deref())?;
-            let parent = library_target(data_dir, &principal_id, &target_parent_uri)?;
+            context.guard_mutation()?;
+            let target = library_target_in_context(data_dir, context, &uri)?;
+            check_revision_in_context(data_dir, context, &target.uri, if_revision.as_deref())?;
+            let parent = library_target_in_context(data_dir, context, &target_parent_uri)?;
             if parent.path.exists() && !parent.path.is_dir() {
                 bail!("library move target parent must be a directory");
             }
@@ -1583,12 +1742,12 @@ fn handle_library_request(
                 .next()
                 .filter(|name| !name.is_empty())
                 .ok_or_else(|| anyhow!("library move target has no name"))?;
-            let new_uri = unique_child_uri(data_dir, &principal_id, &parent.uri, name)?;
-            move_library_object(data_dir, &principal_id, &target.uri, &new_uri)?;
-            let object = library_object(data_dir, &principal_id, &new_uri)?;
-            append_library_event(
+            let new_uri = unique_child_uri_in_context(data_dir, context, &parent.uri, name)?;
+            move_library_object_in_context(data_dir, context, &target.uri, &new_uri)?;
+            let object = library_object_in_context(data_dir, context, &new_uri)?;
+            append_library_event_in_context(
                 data_dir,
-                &principal_id,
+                context,
                 "move",
                 &new_uri,
                 json!({
@@ -1600,14 +1759,15 @@ fn handle_library_request(
             Ok(json!({ "object": object }))
         }
         ObjectProviderRequest::Copy {
-            principal_id,
+            principal_id: _,
             uri,
             target_parent_uri,
             if_revision,
         } => {
-            let target = library_target(data_dir, &principal_id, &uri)?;
-            check_revision(data_dir, &principal_id, &target.uri, if_revision.as_deref())?;
-            let parent = library_target(data_dir, &principal_id, &target_parent_uri)?;
+            context.guard_mutation()?;
+            let target = library_target_in_context(data_dir, context, &uri)?;
+            check_revision_in_context(data_dir, context, &target.uri, if_revision.as_deref())?;
+            let parent = library_target_in_context(data_dir, context, &target_parent_uri)?;
             if parent.path.exists() && !parent.path.is_dir() {
                 bail!("library copy target parent must be a directory");
             }
@@ -1625,12 +1785,12 @@ fn handle_library_request(
                 .next()
                 .filter(|name| !name.is_empty())
                 .ok_or_else(|| anyhow!("library copy target has no name"))?;
-            let new_uri = unique_child_uri(data_dir, &principal_id, &parent.uri, name)?;
-            copy_library_object(data_dir, &principal_id, &target.uri, &new_uri)?;
-            let object = library_object(data_dir, &principal_id, &new_uri)?;
-            append_library_event(
+            let new_uri = unique_child_uri_in_context(data_dir, context, &parent.uri, name)?;
+            copy_library_object_in_context(data_dir, context, &target.uri, &new_uri)?;
+            let object = library_object_in_context(data_dir, context, &new_uri)?;
+            append_library_event_in_context(
                 data_dir,
-                &principal_id,
+                context,
                 "copy",
                 &new_uri,
                 json!({
@@ -1642,19 +1802,20 @@ fn handle_library_request(
             Ok(json!({ "object": object }))
         }
         ObjectProviderRequest::Trash {
-            principal_id,
+            principal_id: _,
             uri,
             if_revision,
         } => {
-            let target = library_target(data_dir, &principal_id, &uri)?;
-            check_revision(data_dir, &principal_id, &target.uri, if_revision.as_deref())?;
+            context.guard_mutation()?;
+            let target = library_target_in_context(data_dir, context, &uri)?;
+            check_revision_in_context(data_dir, context, &target.uri, if_revision.as_deref())?;
             if is_trash_uri(&target.localhost_root, &target.uri) {
                 bail!("library object is already in Trash");
             }
             if is_runtime_private_uri(&target.localhost_root, &target.uri) {
                 bail!("runtime-private Library objects cannot be moved to Trash");
             }
-            refuse_deleting_published(data_dir, &principal_id, &target.uri)?;
+            refuse_deleting_published_in_context(data_dir, context, &target.uri)?;
             let name = target
                 .uri
                 .rsplit('/')
@@ -1662,11 +1823,11 @@ fn handle_library_request(
                 .filter(|name| !name.is_empty())
                 .ok_or_else(|| anyhow!("library trash target has no name"))?;
             let trash_root = format!("{}/.Trash", target.localhost_root);
-            let trash_uri = unique_child_uri(data_dir, &principal_id, &trash_root, name)?;
-            move_library_object(data_dir, &principal_id, &target.uri, &trash_uri)?;
-            write_trash_record(
+            let trash_uri = unique_child_uri_in_context(data_dir, context, &trash_root, name)?;
+            move_library_object_in_context(data_dir, context, &target.uri, &trash_uri)?;
+            write_trash_record_in_context(
                 data_dir,
-                &principal_id,
+                context,
                 &LibraryTrashRecord {
                     schema: LIBRARY_TRASH_RECORD_SCHEMA.to_string(),
                     trash_uri: trash_uri.clone(),
@@ -1675,10 +1836,10 @@ fn handle_library_request(
                     trashed_at: now_ts(),
                 },
             )?;
-            let object = library_object(data_dir, &principal_id, &trash_uri)?;
-            append_library_event(
+            let object = library_object_in_context(data_dir, context, &trash_uri)?;
+            append_library_event_in_context(
                 data_dir,
-                &principal_id,
+                context,
                 "trash",
                 &trash_uri,
                 json!({
@@ -1692,17 +1853,18 @@ fn handle_library_request(
             }))
         }
         ObjectProviderRequest::Restore {
-            principal_id,
+            principal_id: _,
             uri,
             target_uri,
             if_revision,
         } => {
-            let target = library_target(data_dir, &principal_id, &uri)?;
+            context.guard_mutation()?;
+            let target = library_target_in_context(data_dir, context, &uri)?;
             if !is_trash_child_uri(&target.localhost_root, &target.uri) {
                 bail!("library restore target must be in Trash");
             }
-            check_revision(data_dir, &principal_id, &target.uri, if_revision.as_deref())?;
-            let trash_record = read_trash_record(data_dir, &principal_id, &target.uri).ok();
+            check_revision_in_context(data_dir, context, &target.uri, if_revision.as_deref())?;
+            let trash_record = read_trash_record_in_context(data_dir, context, &target.uri).ok();
             let restore_uri = target_uri
                 .as_deref()
                 .filter(|uri| !uri.trim().is_empty())
@@ -1710,23 +1872,23 @@ fn handle_library_request(
                 .transpose()?
                 .map(Ok)
                 .unwrap_or_else(|| {
-                    restore_uri_from_trash_record(
+                    restore_uri_from_trash_record_in_context(
                         data_dir,
-                        &principal_id,
+                        context,
                         &target,
                         trash_record.as_ref(),
                     )
                 })?;
-            let restore_target = library_target(data_dir, &principal_id, &restore_uri)?;
+            let restore_target = library_target_in_context(data_dir, context, &restore_uri)?;
             if is_trash_uri(&restore_target.localhost_root, &restore_target.uri) {
                 bail!("library restore target cannot be inside Trash");
             }
-            move_library_object(data_dir, &principal_id, &target.uri, &restore_target.uri)?;
-            remove_trash_record(data_dir, &principal_id, &target.uri)?;
-            let object = library_object(data_dir, &principal_id, &restore_target.uri)?;
-            append_library_event(
+            move_library_object_in_context(data_dir, context, &target.uri, &restore_target.uri)?;
+            remove_trash_record_in_context(data_dir, context, &target.uri)?;
+            let object = library_object_in_context(data_dir, context, &restore_target.uri)?;
+            append_library_event_in_context(
                 data_dir,
-                &principal_id,
+                context,
                 "restore",
                 &restore_target.uri,
                 json!({
@@ -1738,40 +1900,39 @@ fn handle_library_request(
             Ok(json!({ "object": object }))
         }
         ObjectProviderRequest::DeletePermanently {
-            principal_id,
+            principal_id: _,
             uri,
             if_revision,
         } => {
-            let target = library_target(data_dir, &principal_id, &uri)?;
+            context.guard_mutation()?;
+            let target = library_target_in_context(data_dir, context, &uri)?;
             if !is_trash_child_uri(&target.localhost_root, &target.uri) {
                 bail!("library delete_permanently target must be in Trash");
             }
-            check_revision(data_dir, &principal_id, &target.uri, if_revision.as_deref())?;
-            refuse_deleting_published(data_dir, &principal_id, &target.uri)?;
+            check_revision_in_context(data_dir, context, &target.uri, if_revision.as_deref())?;
+            refuse_deleting_published_in_context(data_dir, context, &target.uri)?;
             if target.path.is_dir() {
                 fs::remove_dir_all(&target.path)?;
             } else {
                 fs::remove_file(&target.path)?;
             }
-            remove_trash_record(data_dir, &principal_id, &target.uri)?;
-            append_library_event(
+            remove_trash_record_in_context(data_dir, context, &target.uri)?;
+            append_library_event_in_context(
                 data_dir,
-                &principal_id,
+                context,
                 "delete_permanently",
                 &target.uri,
                 json!({}),
             )?;
             Ok(json!({ "deleted_uri": target.uri }))
         }
-        ObjectProviderRequest::EmptyTrash { principal_id } => {
-            let root =
-                crate::auth::ResolvedPrincipalRoot::resolve(data_dir, data_dir, &principal_id)?
-                    .localhost_root()
-                    .to_string();
+        ObjectProviderRequest::EmptyTrash { principal_id: _ } => {
+            context.guard_mutation()?;
+            let root = context.root().to_string();
             let trash_root = format!("{root}/.Trash");
             let target = library_target_from_root(data_dir, &root, &trash_root)
                 .with_context(|| format!("Library empty Trash at {trash_root}"))?;
-            refuse_deleting_published_with_root(data_dir, &principal_id, &root, &target.uri)?;
+            refuse_deleting_published_in_context(data_dir, context, &target.uri)?;
             let mut deleted_uris = Vec::new();
             if target.path.exists() {
                 if !target.path.is_dir() {
@@ -1789,15 +1950,14 @@ fn handle_library_request(
                     } else {
                         fs::remove_file(&child.path)?;
                     }
-                    remove_trash_record_with_root(data_dir, &principal_id, &root, &child.uri)?;
+                    remove_trash_record_in_context(data_dir, context, &child.uri)?;
                     deleted_uris.push(child.uri);
                 }
             }
             let deleted_count = deleted_uris.len();
-            append_library_event_with_root(
+            append_library_event_in_context(
                 data_dir,
-                &principal_id,
-                &root,
+                context,
                 "empty_trash",
                 &target.uri,
                 json!({
@@ -1807,9 +1967,12 @@ fn handle_library_request(
             )?;
             Ok(json!({ "deleted_count": deleted_count }))
         }
-        ObjectProviderRequest::Status { principal_id, uri } => {
-            let object = library_object(data_dir, &principal_id, &uri)?;
-            let record = read_publish_record(data_dir, &principal_id, &uri).ok();
+        ObjectProviderRequest::Status {
+            principal_id: _,
+            uri,
+        } => {
+            let object = library_object_in_context(data_dir, context, &uri)?;
+            let record = read_publish_record_in_context(data_dir, context, &uri).ok();
             Ok(json!({
                 "object": object,
                 "published": record,
@@ -1820,23 +1983,24 @@ fn handle_library_request(
             bail!("library sync is only supported for Spaces objects")
         }
         ObjectProviderRequest::Events {
-            principal_id,
+            principal_id: _,
             uri,
             since,
             limit,
         } => Ok(json!({
             "schema": "elastos.library.events/v1",
-            "events": library_events(data_dir, &principal_id, uri.as_deref(), since, limit)?,
+            "events": library_events_in_context(data_dir, context, uri.as_deref(), since, limit)?,
         })),
         ObjectProviderRequest::Share {
-            principal_id,
+            principal_id: _,
             uri,
             recipients,
             policy,
             key_release_policy,
         } => {
-            let object = library_object(data_dir, &principal_id, &uri)?;
-            let mut record = read_publish_record(data_dir, &principal_id, &uri)
+            context.guard_mutation()?;
+            let object = library_object_in_context(data_dir, context, &uri)?;
+            let mut record = read_publish_record_in_context(data_dir, context, &uri)
                 .context("library share requires a published object")?;
             if !record_is_published(&record) {
                 bail!("library share requires an actively published object");
@@ -1847,10 +2011,7 @@ fn handle_library_request(
             let shared_at = now_ts();
             let recipients = normalized_share_recipients(&recipients)?;
             let share_policy = normalized_share_policy(policy.as_deref(), recipients.is_empty())?;
-            let key_release = normalized_key_release_policy(
-                key_release_policy.as_deref(),
-                &record.content_security,
-            )?;
+            let key_release = normalized_key_release_policy(key_release_policy.as_deref())?;
             let remote_enforcement = share_remote_enforcement_contract(&share_policy, &key_release);
             record.shared_at = Some(shared_at);
             record.share_policy = Some(share_policy.clone());
@@ -1867,10 +2028,10 @@ fn handle_library_request(
                     )
                 })
                 .collect();
-            write_publish_record(data_dir, &principal_id, &record)?;
-            append_library_event(
+            write_publish_record_in_context(data_dir, context, &record)?;
+            append_library_event_in_context(
                 data_dir,
-                &principal_id,
+                context,
                 "share",
                 &uri,
                 json!({
@@ -1884,7 +2045,7 @@ fn handle_library_request(
             )?;
             Ok(json!({
                 "schema": "elastos.library.share/v1",
-                "object": library_object(data_dir, &principal_id, &uri)?,
+                "object": library_object_in_context(data_dir, context, &uri)?,
                 "uri": format!("elastos://{}", record.cid),
                 "cid": record.cid,
                 "policy": record.share_policy,
@@ -1899,13 +2060,14 @@ fn handle_library_request(
             }))
         }
         ObjectProviderRequest::SharedAccess {
-            principal_id,
+            principal_id: _,
             uri,
             recipient,
             recipient_proof,
         } => {
-            let object = library_object(data_dir, &principal_id, &uri)?;
-            let record = read_publish_record(data_dir, &principal_id, &uri)
+            context.guard_mutation()?;
+            let object = library_object_in_context(data_dir, context, &uri)?;
+            let record = read_publish_record_in_context(data_dir, context, &uri)
                 .context("library shared_access requires a published object")?;
             if !record_is_published(&record) || record.shared_at.is_none() {
                 bail!("library shared_access requires an actively shared object");
@@ -1917,9 +2079,9 @@ fn handle_library_request(
             {
                 Ok(access) => access,
                 Err(err) => {
-                    append_library_event(
+                    append_library_event_in_context(
                         data_dir,
-                        &principal_id,
+                        context,
                         "shared_access",
                         &uri,
                         json!({
@@ -1933,9 +2095,9 @@ fn handle_library_request(
                     return Err(err);
                 }
             };
-            append_library_event(
+            append_library_event_in_context(
                 data_dir,
-                &principal_id,
+                context,
                 "shared_access",
                 &uri,
                 json!({
@@ -1960,12 +2122,18 @@ fn handle_library_request(
         ObjectProviderRequest::Publish { .. }
         | ObjectProviderRequest::Unpublish { .. }
         | ObjectProviderRequest::Repair { .. }
+        | ObjectProviderRequest::DiscardProtection { .. }
+        | ObjectProviderRequest::UnfinishedProtections { .. }
         | ObjectProviderRequest::ListRuntimeCustody { .. }
         | ObjectProviderRequest::ImportRuntimeCustody { .. }
         | ObjectProviderRequest::Buy { .. }
+        | ObjectProviderRequest::BuyOffer { .. }
+        | ObjectProviderRequest::DownloadOwnedCopy { .. }
         | ObjectProviderRequest::OpenViewer { .. }
         | ObjectProviderRequest::ReadViewer { .. }
         | ObjectProviderRequest::CloseViewer { .. } => {
+            // Publish, Unpublish and Repair are admitted by the coordinator
+            // entries (`library_*_in_context`), never routed here.
             unreachable!("runtime custody library operations are handled asynchronously")
         }
     }
@@ -1979,7 +2147,24 @@ async fn handle_runtime_custody_library_request(
         &crate::api::gateway::GatewayState,
         &crate::api::gateway::RuntimeWalletAuthority,
     )>,
+    route: LibraryRequestRoute,
 ) -> anyhow::Result<Value> {
+    // Session binding v3 is keyed on `executable_actor`, and only the gateway
+    // proxy verifies that field (it discards whatever the client sent and
+    // re-inserts the value from the verified home launch token). Refuse the
+    // three viewer operations on every other route rather than bind a session
+    // to a caller-chosen actor. The route proves launch-token verification for
+    // all three operations; `open_viewer` also uses `gateway_authority` to
+    // bind its installed player bundle.
+    if matches!(
+        request,
+        ObjectProviderRequest::OpenViewer { .. }
+            | ObjectProviderRequest::ReadViewer { .. }
+            | ObjectProviderRequest::CloseViewer { .. }
+    ) && route != LibraryRequestRoute::VerifiedGatewayLaunchToken
+    {
+        anyhow::bail!(RUNTIME_CUSTODY_VIEWER_ROUTE_DENIED_MESSAGE);
+    }
     match request {
         ObjectProviderRequest::ListRuntimeCustody { principal_id } => {
             crate::protected_content_runtime::list_runtime_custody_listings(
@@ -1987,15 +2172,57 @@ async fn handle_runtime_custody_library_request(
                 &principal_id,
             )
         }
+        ObjectProviderRequest::DiscardProtection { principal_id, uri } => {
+            library_discard_protection(&data_dir, &principal_id, &uri, gateway_authority).await
+        }
+        ObjectProviderRequest::UnfinishedProtections { principal_id, uri } => {
+            library_unfinished_protections(&data_dir, &principal_id, &uri, gateway_authority).await
+        }
         ObjectProviderRequest::ImportRuntimeCustody {
             principal_id,
             listing_uri,
         } => {
-            crate::protected_content_runtime::import_runtime_custody_listing(
-                &data_dir,
-                registry,
-                &principal_id,
-                &listing_uri,
+            Box::pin(
+                crate::protected_content_runtime::import_runtime_custody_listing(
+                    &data_dir,
+                    registry,
+                    &principal_id,
+                    &listing_uri,
+                ),
+            )
+            .await
+        }
+        ObjectProviderRequest::DownloadOwnedCopy {
+            principal_id,
+            mint_id,
+            item,
+        } => {
+            let Some((state, authority)) = gateway_authority else {
+                anyhow::bail!(
+                    crate::protected_content_runtime::RUNTIME_CUSTODY_DOWNLOAD_DENIED_MESSAGE
+                );
+            };
+            let copy = match (mint_id, item) {
+                (Some(mint_id), None) => {
+                    crate::protected_content_runtime::RuntimeCustodyOwnedCopy::Mint(mint_id)
+                }
+                (None, Some(item)) => {
+                    crate::protected_content_runtime::RuntimeCustodyOwnedCopy::MarketItem(item)
+                }
+                _ => anyhow::bail!(
+                    crate::protected_content_runtime::RUNTIME_CUSTODY_DOWNLOAD_DENIED_MESSAGE
+                ),
+            };
+            Box::pin(
+                crate::api::gateway::runtime_custody_download_owned_copy_via_gateway(
+                    state,
+                    authority,
+                    registry,
+                    crate::protected_content_runtime::RuntimeCustodyDownloadInput {
+                        principal_id,
+                        copy,
+                    },
+                ),
             )
             .await
         }
@@ -2008,7 +2235,7 @@ async fn handle_runtime_custody_library_request(
                     crate::protected_content_runtime::RUNTIME_CUSTODY_PURCHASE_DENIED_MESSAGE
                 );
             };
-            crate::api::gateway::runtime_custody_buy_via_gateway(
+            Box::pin(crate::api::gateway::runtime_custody_buy_via_gateway(
                 state,
                 authority,
                 registry,
@@ -2016,28 +2243,66 @@ async fn handle_runtime_custody_library_request(
                     principal_id,
                     mint_id,
                 },
-            )
+            ))
+            .await
+        }
+        ObjectProviderRequest::BuyOffer {
+            principal_id,
+            item,
+            asset_uri,
+            seller,
+            agreed,
+        } => {
+            let Some((state, authority)) = gateway_authority else {
+                anyhow::bail!(
+                    crate::protected_content_runtime::RUNTIME_CUSTODY_PURCHASE_DENIED_MESSAGE
+                );
+            };
+            Box::pin(crate::api::gateway::runtime_custody_buy_offer_via_gateway(
+                state,
+                authority,
+                registry,
+                crate::protected_content_market::RuntimeMarketBuyInput {
+                    principal_id,
+                    item,
+                    asset_uri,
+                    seller,
+                    agreed,
+                },
+            ))
             .await
         }
         ObjectProviderRequest::OpenViewer {
             principal_id,
             mint_id,
+            executable_actor,
             launch_id,
             proof_binding_id,
             session_id,
             grant_id,
         } => {
-            crate::protected_content_runtime::open_runtime_custody_viewer(
+            let (_, authority) =
+                gateway_authority.ok_or_else(|| anyhow::anyhow!("play_receipt_player_unbound"))?;
+            let player_pin = crate::protected_content_runtime::runtime_viewer_player_pin(
                 &data_dir,
-                registry,
-                crate::protected_content_runtime::RuntimeCustodyViewerOpenInput {
-                    principal_id,
-                    mint_id,
-                    launch_id,
-                    proof_binding_id,
-                    session_id,
-                    grant_id,
-                },
+                authority.verified_context().actor(),
+            )
+            .await?;
+            Box::pin(
+                crate::protected_content_runtime::open_runtime_custody_viewer(
+                    &data_dir,
+                    registry,
+                    crate::protected_content_runtime::RuntimeCustodyViewerOpenInput {
+                        player_pin: Some(player_pin),
+                        principal_id,
+                        mint_id,
+                        executable_actor: executable_actor.unwrap_or_default(),
+                        launch_id,
+                        proof_binding_id,
+                        session_id,
+                        grant_id,
+                    },
+                ),
             )
             .await
         }
@@ -2045,23 +2310,29 @@ async fn handle_runtime_custody_library_request(
             principal_id,
             mint_id,
             viewer_session_handle,
+            executable_actor,
             launch_id,
             proof_binding_id,
             session_id,
             grant_id,
             segment_index,
+            chunk_index,
         } => {
-            crate::protected_content_runtime::read_runtime_custody_viewer(
-                &data_dir,
-                registry,
-                &principal_id,
-                &mint_id,
-                &viewer_session_handle,
-                launch_id.as_deref(),
-                proof_binding_id.as_deref(),
-                session_id.as_deref(),
-                grant_id.as_deref(),
-                segment_index,
+            Box::pin(
+                crate::protected_content_runtime::read_runtime_custody_viewer(
+                    &data_dir,
+                    registry,
+                    &principal_id,
+                    &mint_id,
+                    &viewer_session_handle,
+                    executable_actor.as_deref().unwrap_or_default(),
+                    launch_id.as_deref(),
+                    proof_binding_id.as_deref(),
+                    session_id.as_deref(),
+                    grant_id.as_deref(),
+                    segment_index,
+                    chunk_index,
+                ),
             )
             .await
         }
@@ -2069,21 +2340,25 @@ async fn handle_runtime_custody_library_request(
             principal_id,
             mint_id,
             viewer_session_handle,
+            executable_actor,
             launch_id,
             proof_binding_id,
             session_id,
             grant_id,
         } => {
-            crate::protected_content_runtime::close_runtime_custody_viewer(
-                &data_dir,
-                registry,
-                &principal_id,
-                &mint_id,
-                &viewer_session_handle,
-                launch_id.as_deref(),
-                proof_binding_id.as_deref(),
-                session_id.as_deref(),
-                grant_id.as_deref(),
+            Box::pin(
+                crate::protected_content_runtime::close_runtime_custody_viewer(
+                    &data_dir,
+                    registry,
+                    &principal_id,
+                    &mint_id,
+                    &viewer_session_handle,
+                    executable_actor.as_deref().unwrap_or_default(),
+                    launch_id.as_deref(),
+                    proof_binding_id.as_deref(),
+                    session_id.as_deref(),
+                    grant_id.as_deref(),
+                ),
             )
             .await
         }
@@ -2091,10 +2366,294 @@ async fn handle_runtime_custody_library_request(
     }
 }
 
-async fn library_publish(
+/// Start over: set the unfinished attempt to protect one object aside, so
+/// protecting it again starts a new attempt with an identity of its own.
+///
+/// Only an attempt that sent nothing on chain is archived (never deleted), and
+/// one with a Wallet approval out only once the decline is confirmed. An
+/// attempt whose transaction was sent or mined, or that is listed, is refused
+/// with its terms and finished by Resume.
+async fn library_discard_protection(
+    data_dir: &Path,
+    principal_id: &str,
+    uri: &str,
+    gateway_authority: Option<(
+        &crate::api::gateway::GatewayState,
+        &crate::api::gateway::RuntimeWalletAuthority,
+    )>,
+) -> anyhow::Result<Value> {
+    let Some((state, authority)) = gateway_authority else {
+        bail!("Runtime custody creator mint requires verified gateway Wallet authority");
+    };
+    let context = LibraryContext::existing(data_dir, principal_id)?;
+    let target = library_target_in_context(data_dir, &context, uri)?;
+    let source_storage = published_source_storage(data_dir, &context)?;
+    let source = crate::protected_content_runtime::runtime_custody_source_lock(
+        data_dir,
+        principal_id,
+        &target.uri,
+        source_storage,
+    )?;
+    let _source = source.lock().await;
+    let outcome = crate::api::gateway::archive_runtime_custody_creator_attempt(
+        state,
+        authority,
+        principal_id,
+        &target.uri,
+        source_storage,
+        crate::protected_content_runtime::RuntimeCustodyAttemptArchiveReason::StartOver,
+    )
+    .await?;
+    // A transaction that was sent or mined keeps its attempt: Resume, not
+    // Start over.
+    if let Some(refusal) = outcome.kept_refusal(None) {
+        return Err(refusal);
+    }
+    let archived = match outcome {
+        crate::api::gateway::RuntimeCustodyAttemptArchiveOutcome::Archived(archived) => {
+            Some(archived)
+        }
+        _ => None,
+    };
+    Ok(json!({
+        "schema": "elastos.library.protection-discarded/v1",
+        "uri": target.uri,
+        "discarded": archived.is_some(),
+        // Which attempt was set aside; the next protect is a new one.
+        "archived_attempt": archived.as_ref().map(|archived| archived.attempt()),
+    }))
+}
+
+/// How many entries of one folder a single look for unfinished mints reads.
+/// Creator's folder holds what a person protected by hand; past this the rest
+/// waits for the next open rather than making one open slow.
+const UNFINISHED_PROTECTIONS_MAX_ENTRIES: usize = 512;
+
+/// The unfinished mints of the files directly in one folder.
+///
+/// Each one is classified by the single rule in
+/// `RuntimeCustodyUnfinishedMintStage::recoverable`: a recoverable attempt is
+/// listed for the creator to resume or start over, an unrecoverable one is
+/// archived here without asking, and a finished one is not mentioned. One
+/// object that cannot be read is skipped rather than failing the whole answer.
+async fn library_unfinished_protections(
+    data_dir: &Path,
+    principal_id: &str,
+    uri: &str,
+    gateway_authority: Option<(
+        &crate::api::gateway::GatewayState,
+        &crate::api::gateway::RuntimeWalletAuthority,
+    )>,
+) -> anyhow::Result<Value> {
+    let Some((state, authority)) = gateway_authority else {
+        bail!("Runtime custody creator mint requires verified gateway Wallet authority");
+    };
+    let context = LibraryContext::existing(data_dir, principal_id)?;
+    let folder = library_target_in_context(data_dir, &context, uri)?;
+    // An archive a crash interrupted is finished before anything is classified.
+    if let Err(error) = crate::protected_content_runtime::runtime_mint_journal(data_dir)
+        .finish_interrupted_archives()
+    {
+        tracing::warn!(error = ?error, "runtime custody creator mint: an interrupted archive could not be finished");
+    }
+    let mut unfinished = Vec::new();
+    let mut archived = 0usize;
+    if folder.path.is_dir() {
+        let mut names = fs::read_dir(&folder.path)
+            .with_context(|| format!("failed to list {:?}", folder.path))?
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .collect::<Vec<_>>();
+        names.sort();
+        names.truncate(UNFINISHED_PROTECTIONS_MAX_ENTRIES);
+        for name in names {
+            let object_uri = format!("{}/{}", folder.uri.trim_end_matches('/'), name);
+            // A finished publish is answered from the Library's own record,
+            // without reading the mint journal at all.
+            if read_publish_record_in_context(data_dir, &context, &object_uri)
+                .is_ok_and(|record| record.listing_uri.is_some())
+            {
+                continue;
+            }
+            let outcome = match library_target_in_context(data_dir, &context, &object_uri)
+                .and_then(|_target| published_source_storage(data_dir, &context))
+            {
+                Ok(source_storage) => {
+                    match crate::protected_content_runtime::runtime_custody_source_lock(
+                        data_dir,
+                        principal_id,
+                        &object_uri,
+                        source_storage,
+                    ) {
+                        // A file whose publish is running right now is in
+                        // progress, not unfinished.
+                        Ok(source) => match source.try_lock() {
+                            Ok(_source) => {
+                                crate::api::gateway::runtime_custody_unfinished_mint_via_gateway(
+                                    state,
+                                    authority,
+                                    principal_id,
+                                    &object_uri,
+                                    source_storage,
+                                )
+                                .await
+                            }
+                            Err(_) => continue,
+                        },
+                        Err(error) => Err(error),
+                    }
+                }
+                Err(error) => Err(error),
+            };
+            match outcome {
+                Ok(crate::api::gateway::RuntimeCustodyUnfinishedMintOutcome::Unfinished(
+                    mut entry,
+                )) => {
+                    entry["uri"] = json!(object_uri);
+                    entry["name"] = json!(name);
+                    unfinished.push(entry);
+                }
+                Ok(crate::api::gateway::RuntimeCustodyUnfinishedMintOutcome::Archived) => {
+                    archived += 1;
+                }
+                Ok(crate::api::gateway::RuntimeCustodyUnfinishedMintOutcome::Nothing) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        "runtime custody creator mint: skipped an object whose mint could not be read"
+                    );
+                }
+            }
+        }
+    }
+    Ok(json!({
+        "schema": "elastos.library.unfinished-protections/v1",
+        "uri": folder.uri,
+        "unfinished": unfinished,
+        "archived": archived,
+    }))
+}
+
+/// One runtime-custody publish: the target, its type, its terms and where
+/// they come from.
+struct RuntimeCustodyPublishRun<'a> {
+    principal_id: &'a str,
+    target: &'a LibraryTarget,
+    content_type: &'a str,
+    loaded: &'a LoadedRuntimeCustodyPublishInput,
+    terms_source: crate::protected_content_runtime::RuntimeCustodyCreatorTermsSource,
+    source_storage: &'a str,
+}
+
+/// Bind the creator's account and run one runtime-custody publish of `target`:
+/// protect, escrow, publish, then the creator tail.
+async fn run_runtime_custody_publish(
     data_dir: &Path,
     registry: Arc<ProviderRegistry>,
-    principal_id: &str,
+    (state, authority): (
+        &crate::api::gateway::GatewayState,
+        &crate::api::gateway::RuntimeWalletAuthority,
+    ),
+    run: RuntimeCustodyPublishRun<'_>,
+) -> anyhow::Result<crate::protected_content_runtime::RuntimeCustodyLibraryPublishFacts> {
+    let RuntimeCustodyPublishRun {
+        principal_id,
+        target,
+        content_type,
+        loaded,
+        terms_source,
+        source_storage,
+    } = run;
+    // Plan B S7-lite T7.6: a Home with no pool to mint into is told so
+    // before any media is processed.
+    crate::protected_content_runtime::load_runtime_custody_mint_pool(
+        data_dir,
+        Arc::clone(&registry),
+        loaded.pool_did.as_deref(),
+        Some((principal_id, &target.uri, source_storage)),
+    )?;
+    let creator_binding = crate::api::gateway::resolve_runtime_custody_creator_publish_binding(
+        state,
+        authority,
+        principal_id,
+        &target.uri,
+        source_storage,
+    )
+    .await?;
+    // Video/audio keep the existing media-provider transcode path
+    // unchanged (D5: audio also transcodes to fMP4). Every other type
+    // takes the EPC1 object path, which now runs the SAME creator tail
+    // (chain mint, metadata document, portable listing) so an object mint
+    // can be bought and opened exactly like a media one.
+    if content_type.starts_with("video/") || content_type.starts_with("audio/") {
+        let runtime_input = crate::protected_content_runtime::RuntimeCustodyLibrarySourceInput {
+            object_uri: target.uri.clone(),
+            principal_id: principal_id.to_string(),
+            source_file_path: target.path.clone(),
+            wallet_account_id: creator_binding.account_id,
+            wallet_account_address: creator_binding.address,
+            creator_mint_source_digest: creator_binding.source_digest,
+            copies: loaded.copies.clone(),
+            price: loaded.price.clone(),
+            channel: loaded.channel.clone(),
+            pay_token: loaded.pay_token.clone(),
+            listing: loaded.listing.clone(),
+            source_storage: source_storage.to_string(),
+            pool_did: loaded.pool_did.clone(),
+        };
+        crate::api::gateway::runtime_custody_publish_via_gateway(
+            state,
+            authority,
+            registry,
+            runtime_input,
+            terms_source,
+        )
+        .await
+    } else {
+        let clear_plaintext = crate::protected_content_runtime::read_runtime_object_source(
+            data_dir,
+            principal_id,
+            &target.uri,
+            &target.path,
+        )?;
+        let runtime_input =
+            crate::protected_content_runtime::RuntimeCustodyLibraryPublishObjectInput {
+                object_uri: target.uri.clone(),
+                principal_id: principal_id.to_string(),
+                content_type: content_type.to_string(),
+                wallet_account_id: creator_binding.account_id,
+                wallet_account_address: creator_binding.address,
+                creator_mint_source_digest: creator_binding.source_digest,
+                copies: loaded.copies.clone(),
+                price: loaded.price.clone(),
+                channel: loaded.channel.clone(),
+                pay_token: loaded.pay_token.clone(),
+                listing: loaded.listing.clone(),
+                clear_plaintext,
+                source_storage: source_storage.to_string(),
+                pool_did: loaded.pool_did.clone(),
+            };
+
+        crate::api::gateway::runtime_custody_publish_object_via_gateway(
+            state,
+            authority,
+            registry,
+            runtime_input,
+            terms_source,
+        )
+        .await
+    }
+}
+
+/// The caller admits `context` once, before the registry, the publications
+/// lock and any content call. Library reads no Auth below; the store
+/// reauthorizes its own reads and writes. Records use the admitted root, so a
+/// root change while waiting is the store's to refuse, as before this slice.
+async fn library_publish_in_context(
+    data_dir: &Path,
+    registry: Arc<ProviderRegistry>,
+    context: &LibraryContext<'_>,
     uri: &str,
     if_revision: Option<&str>,
     protection: Option<LibraryPublishProtectionRequest>,
@@ -2103,75 +2662,175 @@ async fn library_publish(
         &crate::api::gateway::RuntimeWalletAuthority,
     )>,
 ) -> anyhow::Result<Value> {
-    let target = library_target(data_dir, principal_id, uri)?;
+    context.guard_mutation()?;
+    let principal_id = context.principal_id();
+    let target = library_target_in_context(data_dir, context, uri)?;
     if let Some(protection) = protection {
-        check_revision(data_dir, principal_id, &target.uri, if_revision)?;
+        check_revision_in_context(data_dir, context, &target.uri, if_revision)?;
         anyhow::ensure!(
             crate::protected_content_runtime::protected_content_enabled(data_dir),
             "protected content is not available in this release"
         );
-        let loaded =
-            validate_runtime_custody_publish_input(data_dir, principal_id, &target, protection)?;
-        let source_storage = published_source_storage(data_dir, principal_id, &target)?.to_string();
+        let (loaded, terms_source) = match protection {
+            LibraryPublishProtectionRequest::RuntimeCustodyResume {} => (
+                resumed_runtime_custody_publish_input(data_dir, context, &target)?,
+                crate::protected_content_runtime::RuntimeCustodyCreatorTermsSource::Recorded,
+            ),
+            protection => (
+                validate_runtime_custody_publish_input(data_dir, context, &target, protection)?,
+                crate::protected_content_runtime::RuntimeCustodyCreatorTermsSource::Requested,
+            ),
+        };
+        let filename = target
+            .uri
+            .rsplit('/')
+            .next()
+            .filter(|name| !name.is_empty())
+            .unwrap_or("object.bin");
+        let content_type = mime_for_name(filename);
+        // Fail closed on an unrecognised type, before any Wallet or custody
+        // work. `mime_for_name` returns `application/octet-stream` for
+        // everything its table does not know, and minting that as an EPC1
+        // object would produce content nothing can open (the object open/read
+        // path is deferred) while also burning the source's `same_authority_as`
+        // shape, so a later retry as media would be refused as "conflicts with
+        // existing authority". A clear refusal before any mint is the only safe
+        // answer until object open lands.
+        //
+        // This refusal set has exactly one member, and Library's "Protect and
+        // List" predicate depends on that: it decides whether to offer the
+        // action by testing the object's type against this same one value
+        // rather than restating the `mime_for_name` table, so that a new
+        // extension added above needs no capsule change. Adding a SECOND
+        // refused type here therefore silently makes Library offer an action
+        // this function will reject. If that ever happens, widen
+        // `isRuntimeCustodyProtectable` in
+        // `capsules/library/browser/src/model.js` in the same change.
+        if content_type == "application/octet-stream" {
+            anyhow::bail!(RUNTIME_CUSTODY_PUBLISH_UNSUPPORTED_TYPE_MESSAGE);
+        }
+        let source_storage = published_source_storage(data_dir, context)?.to_string();
         let Some((state, authority)) = gateway_authority else {
             anyhow::bail!(
                 "Runtime custody creator mint requires verified gateway Wallet authority"
             );
         };
-        let creator_binding = crate::api::gateway::resolve_runtime_custody_creator_publish_binding(
-            state,
-            authority,
+        // A new mint of a file never waits on an earlier attempt at it: Creator
+        // asks for one explicitly, and whatever attempt is unfinished is set
+        // aside first so this one starts with an identity of its own.
+        // One publish of a source at a time, and never beside a Start over of
+        // it: a request still running after a reload must not write into an
+        // attempt that is being moved aside.
+        let source = crate::protected_content_runtime::runtime_custody_source_lock(
+            data_dir,
             principal_id,
             &target.uri,
             &source_storage,
-        )
-        .await?;
-        let runtime_input = crate::protected_content_runtime::RuntimeCustodyLibrarySourceInput {
-            object_uri: target.uri.clone(),
-            principal_id: principal_id.to_string(),
-            source_file_path: target.path.clone(),
-            wallet_account_id: creator_binding.account_id,
-            wallet_account_address: creator_binding.address,
-            creator_mint_source_digest: creator_binding.source_digest,
-            copies: loaded.copies,
-            price: loaded.price,
-            source_storage,
+        )?;
+        let _source = source.lock().await;
+        // An attempt that was sent or mined is not set aside: the publish goes
+        // on, and the tail refuses other terms against it, naming them.
+        // Boxed: the custody futures are large, and a plain publish shares
+        // this function's state machine.
+        if loaded.new_attempt {
+            Box::pin(crate::api::gateway::archive_runtime_custody_creator_attempt(
+                state,
+                authority,
+                principal_id,
+                &target.uri,
+                &source_storage,
+                crate::protected_content_runtime::RuntimeCustodyAttemptArchiveReason::NewAttempt,
+            ))
+            .await?;
+        }
+        let publish = || {
+            Box::pin(run_runtime_custody_publish(
+                data_dir,
+                Arc::clone(&registry),
+                (state, authority),
+                RuntimeCustodyPublishRun {
+                    principal_id,
+                    target: &target,
+                    content_type,
+                    loaded: &loaded,
+                    terms_source,
+                    source_storage: &source_storage,
+                },
+            ))
         };
-        let facts = crate::api::gateway::runtime_custody_publish_via_gateway(
-            state,
-            authority,
-            registry,
-            runtime_input,
-        )
-        .await?;
-        let record = LibraryPublishRecord {
-            schema: "elastos.library.publish-record/v1".to_string(),
-            object_uri: target.uri.clone(),
-            cid: facts.content_cid.clone(),
-            published_at: now_ts(),
-            unpublished_at: None,
-            shared_at: None,
-            share_policy: None,
-            share_grants: Vec::new(),
-            content_security: facts.content_security,
-            receipt: facts.receipt,
-            availability: facts.availability,
-            listing_uri: facts.listing_uri,
-            revision: None,
-            publication_id: None,
-            size_bytes: None,
+        let facts = match publish().await {
+            // The earlier attempt met other terms and was set aside; this
+            // publish runs again as the new attempt it now is.
+            Err(error)
+                if error
+                    .downcast_ref::<crate::protected_content_runtime::RuntimeCustodyCreatorAttemptArchived>()
+                    .is_some() =>
+            {
+                publish().await
+            }
+            result => result,
         };
-        write_publish_record(data_dir, principal_id, &record)?;
-        let object = library_object(data_dir, principal_id, &target.uri)?;
-        append_library_event(
+        let facts = match facts {
+            Ok(facts) => facts,
+            Err(mut error) => {
+                // A fail-closed refusal is answered by Start over only when
+                // Start over could set the attempt aside.
+                if let Some(conflict) = error
+                    .downcast_mut::<crate::protected_content_runtime::RuntimeCustodyAttemptConflict>()
+                {
+                    if conflict.answered_by_start_over() {
+                        conflict.set_can_start_over(
+                            crate::api::gateway::runtime_custody_attempt_may_start_over(
+                                state,
+                                authority,
+                                principal_id,
+                                &target.uri,
+                                &source_storage,
+                            )
+                            .await,
+                        );
+                    }
+                }
+                return Err(error);
+            }
+        };
+        let record = runtime_custody_publish_record(&target.uri, &facts);
+        write_publish_record_in_context(data_dir, context, &record)?;
+        // MC-F1: the listing is persisted and its publication recorded, so
+        // the members of its pool can now read it back to keep a copy.
+        // STAB-18: the publish answers without waiting for them; each member
+        // still pulls its copy before it answers the placement.
+        if record.listing_uri.is_some() {
+            let registry = Arc::clone(&registry);
+            let data_dir = data_dir.to_path_buf();
+            let mint_id = facts.mint_id;
+            tokio::spawn(async move {
+                crate::api::gateway::place_runtime_custody_listing_copies(
+                    &registry, &data_dir, mint_id,
+                )
+                .await;
+            });
+        }
+        // The capsule the tail filed for this mint is the openable item, so it
+        // is what the publish answers with. The source keeps its own record --
+        // which is what stops the Library offering to mint the same bytes a
+        // second time -- and stays exactly where the creator put it.
+        let capsule_uri = facts.capsule_uri.clone();
+        let object = library_object_in_context(
             data_dir,
-            principal_id,
+            context,
+            capsule_uri.as_deref().unwrap_or(&target.uri),
+        )?;
+        append_library_event_in_context(
+            data_dir,
+            context,
             "publish",
             &target.uri,
             json!({
                 "cid": facts.content_cid,
                 "content_id": facts.content_id,
                 "mint_id": hex::encode(facts.mint_id.as_bytes()),
+                "capsule_uri": capsule_uri,
                 "listing_uri": record.listing_uri,
                 "availability": record.availability,
                 "object": object,
@@ -2189,7 +2848,7 @@ async fn library_publish(
         }));
     }
     Ok(
-        publish_plain_library_file(data_dir, &registry, principal_id, &target, if_revision)
+        publish_plain_library_file(data_dir, &registry, context, &target, if_revision)
             .await?
             .data,
     )
@@ -2235,7 +2894,7 @@ static PUBLICATIONS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 async fn publish_library_uri_locked(
     data_dir: &Path,
     registry: &ProviderRegistry,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     uri: &str,
     if_revision: Option<&str>,
     publication_id: Option<String>,
@@ -2246,11 +2905,11 @@ async fn publish_library_uri_locked(
             PUBLISH_NOT_ALLOWED_HERE,
         ));
     }
-    let target = library_target(data_dir, principal_id, uri)?;
+    let target = library_target_in_context(data_dir, context, uri)?;
     publish_plain_locked(
         data_dir,
         registry,
-        principal_id,
+        context,
         &target,
         if_revision,
         publication_id,
@@ -2261,23 +2920,23 @@ async fn publish_library_uri_locked(
 async fn publish_plain_library_file(
     data_dir: &Path,
     registry: &ProviderRegistry,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     target: &LibraryTarget,
     if_revision: Option<&str>,
 ) -> anyhow::Result<LibraryFilePublication> {
     let _serialized = PUBLICATIONS.lock().await;
-    publish_plain_locked(data_dir, registry, principal_id, target, if_revision, None).await
+    publish_plain_locked(data_dir, registry, context, target, if_revision, None).await
 }
 
 async fn publish_plain_locked(
     data_dir: &Path,
     registry: &ProviderRegistry,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     target: &LibraryTarget,
     if_revision: Option<&str>,
     publication_id: Option<String>,
 ) -> anyhow::Result<LibraryFilePublication> {
-    let (bytes, revision) = read_publish_source(data_dir, principal_id, target, if_revision)?;
+    let (bytes, revision) = read_publish_source(data_dir, context, target, if_revision)?;
     let name = target
         .uri
         .rsplit('/')
@@ -2286,7 +2945,7 @@ async fn publish_plain_locked(
         .unwrap_or("object.bin")
         .to_string();
     let size_bytes = bytes.len() as u64;
-    if let Some(record) = read_publish_record(data_dir, principal_id, &target.uri)
+    if let Some(record) = read_publish_record_in_context(data_dir, context, &target.uri)
         .ok()
         .filter(record_is_published)
     {
@@ -2302,7 +2961,7 @@ async fn publish_plain_locked(
                 PUBLISH_CHANGED_SINCE_PUBLISH,
             ));
         }
-        let object = library_object(data_dir, principal_id, &target.uri)?;
+        let object = library_object_in_context(data_dir, context, &target.uri)?;
         return Ok(LibraryFilePublication {
             data: publication_response(&record, object),
             publication_id: record_publication_id(&record),
@@ -2323,9 +2982,12 @@ async fn publish_plain_locked(
         "data": base64::engine::general_purpose::STANDARD.encode(&bytes),
         "pin": true,
         "availability_policy": crate::content::LOCAL_PIN_AVAILABILITY_POLICY,
-        "publisher_did": principal_id,
+        "publisher_did": context.principal_id(),
     });
     drop(bytes);
+    // M0R3-F6: the pin and its record are one step for a pool's Stop, which
+    // takes the same host lock, so it never unpins between them.
+    let pin_and_record = crate::protected_content_runtime::lock_host_share_writes().await;
     let response = registry.send_raw("content", &publish_request).await;
     drop(publish_request);
     let data = match response {
@@ -2359,7 +3021,7 @@ async fn publish_plain_locked(
         .get("availability")
         .cloned()
         .unwrap_or_else(|| json!({"status": "unknown"}));
-    let content_security = published_content_security(data_dir, principal_id, target)?;
+    let content_security = published_content_security(data_dir, context, target)?;
     let record = LibraryPublishRecord {
         schema: "elastos.library.publish-record/v1".to_string(),
         object_uri: target.uri.clone(),
@@ -2377,11 +3039,12 @@ async fn publish_plain_locked(
         publication_id: Some(publication_id.clone()),
         size_bytes: Some(size_bytes),
     };
-    write_publish_record(data_dir, principal_id, &record)?;
-    let object = library_object(data_dir, principal_id, &target.uri)?;
-    append_library_event(
+    write_publish_record_in_context(data_dir, context, &record)?;
+    drop(pin_and_record);
+    let object = library_object_in_context(data_dir, context, &target.uri)?;
+    append_library_event_in_context(
         data_dir,
-        principal_id,
+        context,
         "publish",
         &target.uri,
         json!({
@@ -2427,7 +3090,7 @@ fn is_publishable_place(localhost_root: &str, uri: &str) -> bool {
 /// before any oversized read, and when its revision is stale.
 fn read_publish_source(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     target: &LibraryTarget,
     if_revision: Option<&str>,
 ) -> anyhow::Result<(Vec<u8>, String)> {
@@ -2468,7 +3131,7 @@ fn read_publish_source(
             "This file is too large to publish.",
         ));
     }
-    let bytes = read_library_file_bytes(data_dir, principal_id, target)?;
+    let bytes = read_library_file_bytes_in_context(data_dir, context, target)?;
     let revision = format!("rev:{}", hex::encode(Sha256::digest(&bytes)));
     if if_revision.is_some_and(|expected| !expected.trim().is_empty() && expected != revision) {
         return Err(library_refusal(
@@ -2511,6 +3174,7 @@ fn remove_runtime_file(data_dir: &Path, uri: &str) -> anyhow::Result<()> {
     }
 }
 
+#[cfg(all(test, unix))]
 fn write_runtime_json(
     data_dir: &Path,
     principal_id: &str,
@@ -2523,10 +3187,9 @@ fn write_runtime_json(
     write_runtime_json_with_root(data_dir, principal_id, &root, uri, value)
 }
 
-fn write_runtime_json_with_root(
+fn write_runtime_json_with_root_in_context(
     data_dir: &Path,
-    principal_id: &str,
-    root: &str,
+    context: &LibraryContext<'_>,
     uri: &str,
     value: &impl Serialize,
 ) -> anyhow::Result<()> {
@@ -2535,16 +3198,16 @@ fn write_runtime_json_with_root(
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    crate::auth::write_principal_root_object(
+    context.write(
         data_dir,
-        principal_id,
-        root,
         uri,
         &path,
         &serde_json::to_vec_pretty(value)?,
+        false,
     )
 }
 
+#[cfg(all(test, unix))]
 fn read_runtime_json<T: serde::de::DeserializeOwned>(
     data_dir: &Path,
     principal_id: &str,
@@ -2556,23 +3219,21 @@ fn read_runtime_json<T: serde::de::DeserializeOwned>(
     read_runtime_json_with_root(data_dir, principal_id, &root, uri)
 }
 
-fn read_runtime_json_with_root<T: serde::de::DeserializeOwned>(
+fn read_runtime_json_with_root_in_context<T: serde::de::DeserializeOwned>(
     data_dir: &Path,
-    principal_id: &str,
-    root: &str,
+    context: &LibraryContext<'_>,
     uri: &str,
 ) -> anyhow::Result<T> {
     let path =
         rooted_localhost_fs_path(data_dir, uri).ok_or_else(|| anyhow!("invalid Library path"))?;
-    let bytes = crate::auth::read_principal_root_object(data_dir, principal_id, root, uri, &path)?;
+    let bytes = context.read(data_dir, uri, &path)?;
     Ok(serde_json::from_slice(&bytes)?)
 }
 
 /// Every readable `.json` entry of one Runtime Library folder.
-fn read_runtime_json_dir<T: serde::de::DeserializeOwned>(
+fn read_runtime_json_dir_in_context<T: serde::de::DeserializeOwned>(
     data_dir: &Path,
-    principal_id: &str,
-    root: &str,
+    context: &LibraryContext<'_>,
     dir_uri: &str,
 ) -> Vec<T> {
     let Some(dir) = rooted_localhost_fs_path(data_dir, dir_uri) else {
@@ -2588,51 +3249,84 @@ fn read_runtime_json_dir<T: serde::de::DeserializeOwned>(
         .map(|entry| entry.file_name().to_string_lossy().to_string())
         .filter(|name| name.ends_with(".json"))
         .filter_map(|name| {
-            read_runtime_json_with_root(data_dir, principal_id, root, &format!("{dir_uri}/{name}"))
+            read_runtime_json_with_root_in_context(data_dir, context, &format!("{dir_uri}/{name}"))
                 .ok()
         })
         .collect()
 }
 
 /// Every publish record of this person, active or not.
-fn publish_records(data_dir: &Path, principal_id: &str) -> Vec<LibraryPublishRecord> {
-    let root = match crate::auth::ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal_id) {
-        Ok(root) => root.localhost_root().to_string(),
-        Err(error) => {
-            tracing::warn!(%error, "library: skipping unresolved publish-record principal");
-            return Vec::new();
-        }
-    };
-    publish_records_with_root(data_dir, principal_id, &root)
-}
-
-fn publish_records_with_root(
+fn publish_records_in_context(
     data_dir: &Path,
-    principal_id: &str,
-    root: &str,
+    context: &LibraryContext<'_>,
 ) -> Vec<LibraryPublishRecord> {
-    read_runtime_json_dir::<LibraryPublishRecord>(
+    let root = context.root();
+    read_runtime_json_dir_in_context::<LibraryPublishRecord>(
         data_dir,
-        principal_id,
-        root,
+        context,
         &format!("{root}/{LIBRARY_RUNTIME_DIR}/Published"),
     )
 }
 
-/// Every plain (not protected) publish record of this person, active or not.
-fn plain_publish_records(data_dir: &Path, principal_id: &str) -> Vec<LibraryPublishRecord> {
-    publish_records(data_dir, principal_id)
-        .into_iter()
-        .filter(|record| !record_is_runtime_custody(record))
-        .collect()
+/// The publish record a creator's protected publish writes for `object_uri`
+/// once its tail answered with `facts`: the Library's publication of the mint.
+fn runtime_custody_publish_record(
+    object_uri: &str,
+    facts: &crate::protected_content_runtime::RuntimeCustodyLibraryPublishFacts,
+) -> LibraryPublishRecord {
+    LibraryPublishRecord {
+        schema: "elastos.library.publish-record/v1".to_string(),
+        object_uri: object_uri.to_string(),
+        cid: facts.content_cid.clone(),
+        published_at: now_ts(),
+        unpublished_at: None,
+        shared_at: None,
+        share_policy: None,
+        share_grants: Vec::new(),
+        content_security: facts.content_security.clone(),
+        receipt: facts.receipt.clone(),
+        availability: facts.availability.clone(),
+        listing_uri: facts.listing_uri.clone(),
+        revision: None,
+        publication_id: None,
+        size_bytes: None,
+    }
 }
 
-fn plain_publish_records_with_root(
+/// Test twin of the publish's last step: record the publication the way the
+/// production publish does after its creator tail answered with `facts`.
+#[cfg(test)]
+pub(crate) fn record_runtime_custody_publication_for_test(
     data_dir: &Path,
     principal_id: &str,
-    root: &str,
+    object_uri: &str,
+    facts: &crate::protected_content_runtime::RuntimeCustodyLibraryPublishFacts,
+) -> anyhow::Result<()> {
+    write_publish_record_in_context(
+        data_dir,
+        &LibraryContext::existing(data_dir, principal_id)?,
+        &runtime_custody_publish_record(object_uri, facts),
+    )
+}
+
+/// Whether this person's Library recorded the publication of the protected
+/// listing at `listing_uri`: the last step of a creator's mint (STAB-13).
+pub(crate) fn listing_publication_recorded(
+    data_dir: &Path,
+    principal_id: &str,
+    listing_uri: &str,
+) -> bool {
+    publish_records(data_dir, principal_id)
+        .iter()
+        .any(|record| record.listing_uri.as_deref() == Some(listing_uri))
+}
+
+/// Every plain (not protected) publish record of this person, active or not.
+fn plain_publish_records_in_context(
+    data_dir: &Path,
+    context: &LibraryContext<'_>,
 ) -> Vec<LibraryPublishRecord> {
-    publish_records_with_root(data_dir, principal_id, root)
+    publish_records_in_context(data_dir, context)
         .into_iter()
         .filter(|record| !record_is_runtime_custody(record))
         .collect()
@@ -2656,18 +3350,10 @@ struct ChatAttachBinding {
     size_bytes: Option<u64>,
 }
 
-fn chat_attach_binding_uri(
-    data_dir: &Path,
-    principal_id: &str,
-    request_id: &str,
-) -> anyhow::Result<String> {
-    let root = crate::auth::ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal_id)?
-        .localhost_root()
-        .to_string();
+fn chat_attach_binding_uri(context: &LibraryContext<'_>, request_id: &str) -> String {
+    let root = context.root();
     let digest = hex::encode(Sha256::digest(request_id.as_bytes()));
-    Ok(format!(
-        "{root}/{LIBRARY_RUNTIME_DIR}/ChatAttach/{digest}.json"
-    ))
+    format!("{root}/{LIBRARY_RUNTIME_DIR}/ChatAttach/{digest}.json")
 }
 
 /// The publication for one Chat attach request, under the publications lock
@@ -2680,19 +3366,28 @@ fn chat_attach_binding_uri(
 ///   wherever the file is now, and one withdrawn since answers `withdrawn`
 ///   and is never published again;
 /// - a new request passes `check_send_allowed` (the send rate limit) first.
+///
+/// The caller admits `context` before the lock; the store's mutation guard
+/// runs before any binding, record or index changes.
 pub(crate) async fn chat_attach_publication(
     data_dir: &Path,
     registry: &ProviderRegistry,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     request_id: &str,
     uri: &str,
     if_revision: Option<&str>,
     check_send_allowed: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<LibraryFilePublication> {
+    context.guard_mutation()?;
     let _serialized = PUBLICATIONS.lock().await;
     let uri = uri.trim();
-    let binding_uri = chat_attach_binding_uri(data_dir, principal_id, request_id)?;
-    let saved = read_runtime_json::<ChatAttachBinding>(data_dir, principal_id, &binding_uri).ok();
+    let binding_uri = chat_attach_binding_uri(context, request_id);
+    let saved = read_runtime_json_with_root_in_context::<ChatAttachBinding>(
+        data_dir,
+        context,
+        &binding_uri,
+    )
+    .ok();
     if let Some(mut binding) = saved {
         if binding.uri != uri || binding.if_revision.as_deref() != if_revision {
             return Err(library_refusal(
@@ -2700,14 +3395,14 @@ pub(crate) async fn chat_attach_publication(
                 "This request was already used for another file.",
             ));
         }
-        let by_id = plain_publish_records(data_dir, principal_id)
+        let by_id = plain_publish_records_in_context(data_dir, context)
             .into_iter()
             .find(|record| record_publication_id(record) == binding.publication_id);
         // Interrupted after reusing the file's existing publication, before
         // its id was saved here: that publication is the one for this file
         // and revision, withdrawn since this request began or still active.
         let reused = || {
-            read_publish_record(data_dir, principal_id, &binding.uri)
+            read_publish_record_in_context(data_dir, context, &binding.uri)
                 .ok()
                 .filter(|record| !record_is_runtime_custody(record))
                 .filter(|record| {
@@ -2729,9 +3424,14 @@ pub(crate) async fn chat_attach_publication(
                         .name
                         .or_else(|| binding.uri.rsplit('/').next().map(str::to_string));
                     binding.size_bytes = binding.size_bytes.or(record.size_bytes);
-                    write_runtime_json(data_dir, principal_id, &binding_uri, &binding)?;
+                    write_runtime_json_with_root_in_context(
+                        data_dir,
+                        context,
+                        &binding_uri,
+                        &binding,
+                    )?;
                 }
-                let object = library_object(data_dir, principal_id, &record.object_uri)?;
+                let object = library_object_in_context(data_dir, context, &record.object_uri)?;
                 return Ok(LibraryFilePublication {
                     data: publication_response(&record, object),
                     name: binding.name.unwrap_or_default(),
@@ -2756,11 +3456,11 @@ pub(crate) async fn chat_attach_publication(
         name: None,
         size_bytes: None,
     };
-    write_runtime_json(data_dir, principal_id, &binding_uri, &binding)?;
+    write_runtime_json_with_root_in_context(data_dir, context, &binding_uri, &binding)?;
     let publication = match publish_library_uri_locked(
         data_dir,
         registry,
-        principal_id,
+        context,
         uri,
         if_revision,
         Some(binding.publication_id.clone()),
@@ -2771,7 +3471,7 @@ pub(crate) async fn chat_attach_publication(
         Err(err) => {
             // A record this request wrote keeps its binding; otherwise
             // nothing was published and nothing stays bound to this id.
-            let recorded = plain_publish_records(data_dir, principal_id)
+            let recorded = plain_publish_records_in_context(data_dir, context)
                 .iter()
                 .any(|record| record_publication_id(record) == binding.publication_id);
             if !recorded {
@@ -2785,7 +3485,7 @@ pub(crate) async fn chat_attach_publication(
     binding.publication_id = publication.publication_id.clone();
     binding.name = Some(publication.name.clone());
     binding.size_bytes = Some(publication.size_bytes);
-    write_runtime_json(data_dir, principal_id, &binding_uri, &binding)?;
+    write_runtime_json_with_root_in_context(data_dir, context, &binding_uri, &binding)?;
     Ok(publication)
 }
 
@@ -2848,17 +3548,19 @@ pub(crate) fn find_library_refusal(error: &anyhow::Error) -> Option<&LibraryRefu
         .find_map(|cause| cause.downcast_ref::<LibraryRefusal>())
 }
 
-async fn library_unpublish(
+/// Admitted like `library_publish_in_context`.
+async fn library_unpublish_in_context(
     data_dir: &Path,
     registry: Arc<ProviderRegistry>,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     uri: &str,
     if_revision: Option<&str>,
 ) -> anyhow::Result<Value> {
+    context.guard_mutation()?;
     let _serialized = PUBLICATIONS.lock().await;
-    let target = library_target(data_dir, principal_id, uri)?;
-    check_revision(data_dir, principal_id, &target.uri, if_revision)?;
-    let mut record = read_publish_record(data_dir, principal_id, &target.uri)
+    let target = library_target_in_context(data_dir, context, uri)?;
+    check_revision_in_context(data_dir, context, &target.uri, if_revision)?;
+    let mut record = read_publish_record_in_context(data_dir, context, &target.uri)
         .context("library unpublish requires a published object")?;
     if !record_is_published(&record) {
         bail!("library object is not actively published");
@@ -2877,7 +3579,7 @@ async fn library_unpublish(
                     "op": "unpublish",
                     "cid": record.cid,
                     "object_did": target.uri,
-                    "publisher_did": principal_id,
+                    "publisher_did": context.principal_id(),
                 }),
             )
             .await
@@ -2911,11 +3613,11 @@ async fn library_unpublish(
         .get("availability")
         .cloned()
         .unwrap_or_else(|| json!({"status": "local_unpinned"}));
-    write_publish_record(data_dir, principal_id, &record)?;
-    let object = library_object(data_dir, principal_id, &target.uri)?;
-    append_library_event(
+    write_publish_record_in_context(data_dir, context, &record)?;
+    let object = library_object_in_context(data_dir, context, &target.uri)?;
+    append_library_event_in_context(
         data_dir,
-        principal_id,
+        context,
         "unpublish",
         &target.uri,
         json!({
@@ -2934,21 +3636,23 @@ async fn library_unpublish(
     }))
 }
 
-async fn library_repair(
+/// Admitted like `library_publish_in_context`.
+async fn library_repair_in_context(
     data_dir: &Path,
     registry: Arc<ProviderRegistry>,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     uri: &str,
 ) -> anyhow::Result<Value> {
+    context.guard_mutation()?;
     let _serialized = PUBLICATIONS.lock().await;
-    let target = library_target(data_dir, principal_id, uri)?;
-    let mut record = read_publish_record(data_dir, principal_id, &target.uri)
+    let target = library_target_in_context(data_dir, context, uri)?;
+    let mut record = read_publish_record_in_context(data_dir, context, &target.uri)
         .context("library repair requires a published object")?;
     let mut request = json!({
         "op": "repair",
         "cid": record.cid,
         "object_did": target.uri,
-        "publisher_did": principal_id,
+        "publisher_did": context.principal_id(),
     });
     if !record_is_runtime_custody(&record) {
         // A plain publication stays on this Home: Repair pins it here again.
@@ -2979,11 +3683,11 @@ async fn library_repair(
         .get("availability")
         .cloned()
         .unwrap_or_else(|| json!({"status": "unknown"}));
-    write_publish_record(data_dir, principal_id, &record)?;
-    let object = library_object(data_dir, principal_id, &target.uri)?;
-    append_library_event(
+    write_publish_record_in_context(data_dir, context, &record)?;
+    let object = library_object_in_context(data_dir, context, &target.uri)?;
+    append_library_event_in_context(
         data_dir,
-        principal_id,
+        context,
         "repair",
         &target.uri,
         json!({
@@ -3974,16 +4678,287 @@ fn inferred_webspace_target_uri(uri: &str) -> Option<String> {
     }
 }
 
+// Upload still uses `write_library_file_bytes`. Slice 4b: the WebSpace/local
+// mixed arm keeps `library_target`, `read_library_file_bytes`,
+// `check_revision`, `append_library_event` and
+// `extract_archive_entries_to_local_destination`. Every other operation
+// passes its admitted context.
 fn library_target(data_dir: &Path, principal_id: &str, uri: &str) -> anyhow::Result<LibraryTarget> {
-    let localhost_root =
-        crate::auth::ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal_id)?
-            .localhost_root()
-            .to_string();
-    crate::auth_state_files::refuse_object_helper_recovery_key_create(
+    library_target_in_context(
         data_dir,
-        principal_id,
-        &localhost_root,
-    )?;
+        &LibraryContext::existing(data_dir, principal_id)?,
+        uri,
+    )
+}
+
+fn read_library_file_bytes(
+    data_dir: &Path,
+    principal_id: &str,
+    target: &LibraryTarget,
+) -> anyhow::Result<Vec<u8>> {
+    read_library_file_bytes_in_context(
+        data_dir,
+        &LibraryContext::existing(data_dir, principal_id)?,
+        target,
+    )
+}
+
+fn write_library_file_bytes(
+    data_dir: &Path,
+    principal_id: &str,
+    uri: &str,
+    _mime: Option<&str>,
+    if_revision: Option<&str>,
+    create_only: bool,
+    bytes: &[u8],
+) -> anyhow::Result<LibraryObject> {
+    write_library_file_bytes_in_context(
+        data_dir,
+        &LibraryContext::existing(data_dir, principal_id)?,
+        uri,
+        _mime,
+        if_revision,
+        create_only,
+        bytes,
+    )
+}
+
+#[cfg(all(test, unix))]
+fn copy_library_directory(
+    data_dir: &Path,
+    principal_id: &str,
+    rule: &StartWalkRule,
+    from: &LibraryTarget,
+    to: &LibraryTarget,
+) -> anyhow::Result<()> {
+    copy_library_directory_in_context(
+        data_dir,
+        &LibraryContext::existing(data_dir, principal_id)?,
+        rule,
+        from,
+        to,
+    )
+}
+
+#[cfg(all(test, unix))]
+fn move_library_directory(
+    data_dir: &Path,
+    principal_id: &str,
+    rule: &StartWalkRule,
+    from: &LibraryTarget,
+    to: &LibraryTarget,
+) -> anyhow::Result<()> {
+    move_library_directory_in_context(
+        data_dir,
+        &LibraryContext::existing(data_dir, principal_id)?,
+        rule,
+        from,
+        to,
+    )
+}
+
+fn check_revision(
+    data_dir: &Path,
+    principal_id: &str,
+    uri: &str,
+    expected: Option<&str>,
+) -> anyhow::Result<()> {
+    check_revision_in_context(
+        data_dir,
+        &LibraryContext::existing(data_dir, principal_id)?,
+        uri,
+        expected,
+    )
+}
+
+#[cfg(all(test, unix))]
+fn read_trash_record(
+    data_dir: &Path,
+    principal_id: &str,
+    trash_uri: &str,
+) -> anyhow::Result<LibraryTrashRecord> {
+    read_trash_record_in_context(
+        data_dir,
+        &LibraryContext::existing(data_dir, principal_id)?,
+        trash_uri,
+    )
+}
+
+#[cfg(all(test, unix))]
+fn write_trash_record(
+    data_dir: &Path,
+    principal_id: &str,
+    record: &LibraryTrashRecord,
+) -> anyhow::Result<()> {
+    write_trash_record_in_context(
+        data_dir,
+        &LibraryContext::existing(data_dir, principal_id)?,
+        record,
+    )
+}
+
+#[cfg(all(test, unix))]
+fn remove_trash_record(data_dir: &Path, principal_id: &str, trash_uri: &str) -> anyhow::Result<()> {
+    remove_trash_record_in_context(
+        data_dir,
+        &LibraryContext::existing(data_dir, principal_id)?,
+        trash_uri,
+    )
+}
+
+#[cfg(all(test, unix))]
+fn read_publish_record(
+    data_dir: &Path,
+    principal_id: &str,
+    object_uri: &str,
+) -> anyhow::Result<LibraryPublishRecord> {
+    read_publish_record_in_context(
+        data_dir,
+        &LibraryContext::existing(data_dir, principal_id)?,
+        object_uri,
+    )
+}
+
+#[cfg(all(test, unix))]
+fn write_publish_record(
+    data_dir: &Path,
+    principal_id: &str,
+    record: &LibraryPublishRecord,
+) -> anyhow::Result<()> {
+    write_publish_record_in_context(
+        data_dir,
+        &LibraryContext::existing(data_dir, principal_id)?,
+        record,
+    )
+}
+
+#[cfg(all(test, unix))]
+fn remove_publish_record(
+    data_dir: &Path,
+    principal_id: &str,
+    object_uri: &str,
+) -> anyhow::Result<()> {
+    remove_publish_record_in_context(
+        data_dir,
+        &LibraryContext::existing(data_dir, principal_id)?,
+        object_uri,
+    )
+}
+
+#[cfg(all(test, unix))]
+fn move_publish_record(
+    data_dir: &Path,
+    principal_id: &str,
+    from_uri: &str,
+    to_uri: &str,
+) -> anyhow::Result<()> {
+    move_publish_record_in_context(
+        data_dir,
+        &LibraryContext::existing(data_dir, principal_id)?,
+        from_uri,
+        to_uri,
+    )
+}
+
+#[cfg(all(test, unix))]
+fn plain_publish_records(data_dir: &Path, principal_id: &str) -> Vec<LibraryPublishRecord> {
+    publish_records(data_dir, principal_id)
+        .into_iter()
+        .filter(|record| !record_is_runtime_custody(record))
+        .collect()
+}
+
+/// Start-up reconciliation admits each stored principal here, one context each.
+fn publish_records(data_dir: &Path, principal_id: &str) -> Vec<LibraryPublishRecord> {
+    let context = match LibraryContext::existing(data_dir, principal_id) {
+        Ok(context) => context,
+        Err(error) => {
+            tracing::warn!(%error, "library: skipping unresolved publish-record principal");
+            return Vec::new();
+        }
+    };
+    publish_records_in_context(data_dir, &context)
+}
+
+#[cfg(all(test, unix))]
+fn write_runtime_json_with_root(
+    data_dir: &Path,
+    principal_id: &str,
+    root: &str,
+    uri: &str,
+    value: &impl Serialize,
+) -> anyhow::Result<()> {
+    let context = LibraryContext::existing(data_dir, principal_id)?;
+    if context.root() != root {
+        bail!("Library context root mismatch");
+    }
+    write_runtime_json_with_root_in_context(data_dir, &context, uri, value)
+}
+
+#[cfg(all(test, unix))]
+fn read_runtime_json_with_root<T: serde::de::DeserializeOwned>(
+    data_dir: &Path,
+    principal_id: &str,
+    root: &str,
+    uri: &str,
+) -> anyhow::Result<T> {
+    let context = LibraryContext::existing(data_dir, principal_id)?;
+    if context.root() != root {
+        bail!("Library context root mismatch");
+    }
+    read_runtime_json_with_root_in_context(data_dir, &context, uri)
+}
+
+fn append_library_event(
+    data_dir: &Path,
+    principal_id: &str,
+    op: &str,
+    uri: &str,
+    details: Value,
+) -> anyhow::Result<LibraryEvent> {
+    append_library_event_in_context(
+        data_dir,
+        &LibraryContext::existing(data_dir, principal_id)?,
+        op,
+        uri,
+        details,
+    )
+}
+
+#[cfg(all(test, unix))]
+fn read_library_events_with_root(
+    data_dir: &Path,
+    principal_id: &str,
+    root: &str,
+) -> anyhow::Result<Vec<LibraryEvent>> {
+    let context = LibraryContext::existing(data_dir, principal_id)?;
+    if context.root() != root {
+        bail!("Library context root mismatch");
+    }
+    read_library_events_with_root_in_context(data_dir, &context)
+}
+
+#[cfg(all(test, unix))]
+fn write_library_events_with_root(
+    data_dir: &Path,
+    principal_id: &str,
+    root: &str,
+    events: &[LibraryEvent],
+) -> anyhow::Result<()> {
+    let context = LibraryContext::existing(data_dir, principal_id)?;
+    if context.root() != root {
+        bail!("Library context root mismatch");
+    }
+    write_library_events_with_root_in_context(data_dir, &context, events)
+}
+
+fn library_target_in_context(
+    data_dir: &Path,
+    context: &LibraryContext<'_>,
+    uri: &str,
+) -> anyhow::Result<LibraryTarget> {
+    let localhost_root = context.root().to_string();
+    context.store.guard_target(data_dir, &context.authority)?;
     library_target_from_root(data_dir, &localhost_root, uri)
 }
 
@@ -4013,7 +4988,52 @@ pub(crate) fn refuse_linked_library_object(
     principal_id: &str,
     uri: &str,
 ) -> anyhow::Result<()> {
-    let target = library_target(data_dir, principal_id, uri)?;
+    let context = LibraryContext::existing(data_dir, principal_id)?;
+    refuse_linked_library_object_in_context(data_dir, &context, uri)
+}
+
+/// Documents launch uses Library visible places and raw-file viewer routing.
+/// Metadata and the bounded envelope probe establish eligibility without a read
+/// or migration of the file body, including legacy plaintext.
+pub(crate) fn authorize_document_launch_object(
+    data_dir: &Path,
+    principal_id: &str,
+    uri: &str,
+    require_viewer_extension: bool,
+) -> anyhow::Result<()> {
+    let context = LibraryContext::existing(data_dir, principal_id)?;
+    refuse_linked_library_object_in_context(data_dir, &context, uri)?;
+    let target = library_target_from_root(data_dir, context.root(), uri)?;
+    if target.uri != uri
+        || !is_publishable_place(context.root(), &target.uri)
+        || (require_viewer_extension && !viewer_ids_for_name(&target.uri).contains(&"documents"))
+        || !fs::symlink_metadata(&target.path)?.is_file()
+    {
+        bail!("Library object is not a Documents file");
+    }
+    let key_id = context.protection_key_id(data_dir)?;
+    crate::object_store::ObjectStore {
+        data_dir,
+        path: &target.path,
+        expected: crate::auth::PrincipalRootObjectExpectation {
+            principal_id,
+            localhost_root: context.root(),
+            object_uri: &target.uri,
+            data_key_id: key_id.as_deref(),
+        },
+    }
+    .validate_viewer_header()
+}
+
+/// Link inspection reads no content and needs no recovery key, so it skips
+/// the store's target guard (which refuses recovery-key creation in the
+/// object helper).
+fn refuse_linked_library_object_in_context(
+    data_dir: &Path,
+    context: &LibraryContext<'_>,
+    uri: &str,
+) -> anyhow::Result<()> {
+    let target = library_target_from_root(data_dir, context.root(), uri)?;
     crate::auth::ensure_no_symlink_components(data_dir, &target.path).map_err(|_| {
         anyhow!("This file is a link or is in a linked folder, so it is not viewable in Home.")
     })
@@ -4160,6 +5180,9 @@ fn library_request_touches_webspace(request: &ObjectProviderRequest) -> bool {
     }
 
     match request {
+        // Named for the same reason `Buy` is: it carries a mint, never a URI,
+        // so no WebSpace path can be hiding in it.
+        ObjectProviderRequest::DownloadOwnedCopy { .. } => false,
         ObjectProviderRequest::List { uri: Some(uri), .. } => any_webspace(&[uri]),
         ObjectProviderRequest::Stat { uri, .. }
         | ObjectProviderRequest::Read { uri, .. }
@@ -4176,6 +5199,8 @@ fn library_request_touches_webspace(request: &ObjectProviderRequest) -> bool {
         | ObjectProviderRequest::Publish { uri, .. }
         | ObjectProviderRequest::Unpublish { uri, .. }
         | ObjectProviderRequest::Repair { uri, .. }
+        | ObjectProviderRequest::DiscardProtection { uri, .. }
+        | ObjectProviderRequest::UnfinishedProtections { uri, .. }
         | ObjectProviderRequest::Share { uri, .. }
         | ObjectProviderRequest::SharedAccess { uri, .. } => any_webspace(&[uri]),
         ObjectProviderRequest::CompressArchive { uri, uris, .. } => {
@@ -4206,39 +5231,34 @@ fn library_request_touches_webspace(request: &ObjectProviderRequest) -> bool {
             .as_deref()
             .map(|target_uri| any_webspace(&[uri, target_uri]))
             .unwrap_or_else(|| any_webspace(&[uri])),
-        ObjectProviderRequest::Roots { .. }
+        ObjectProviderRequest::PublishProgress { .. }
+        | ObjectProviderRequest::Roots { .. }
         | ObjectProviderRequest::List { uri: None, .. }
         | ObjectProviderRequest::EmptyTrash { .. }
         | ObjectProviderRequest::Events { .. }
         | ObjectProviderRequest::ListRuntimeCustody { .. }
         | ObjectProviderRequest::ImportRuntimeCustody { .. }
         | ObjectProviderRequest::Buy { .. }
+        | ObjectProviderRequest::BuyOffer { .. }
         | ObjectProviderRequest::OpenViewer { .. }
         | ObjectProviderRequest::ReadViewer { .. }
         | ObjectProviderRequest::CloseViewer { .. } => false,
     }
 }
 
-fn library_object(data_dir: &Path, principal_id: &str, uri: &str) -> anyhow::Result<LibraryObject> {
-    let root = crate::auth::ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal_id)?
-        .localhost_root()
-        .to_string();
-    library_object_from_root(data_dir, principal_id, &root, uri)
-}
-
-fn library_object_from_root(
+fn library_object_in_context(
     data_dir: &Path,
-    principal_id: &str,
-    localhost_root: &str,
+    context: &LibraryContext<'_>,
     uri: &str,
 ) -> anyhow::Result<LibraryObject> {
+    let localhost_root = context.root();
     let target = library_target_from_root(data_dir, localhost_root, uri)?;
     // A place with no directory yet is the empty folder `list` already shows;
     // its times are unknown (0).
     let metadata = match fs::metadata(&target.path) {
         Ok(metadata) => Some(metadata),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            if library_roots(data_dir, principal_id)?
+            if library_roots_in_context(data_dir, context)?
                 .iter()
                 .any(|root| root.uri == target.uri)
             {
@@ -4274,7 +5294,7 @@ fn library_object_from_root(
     let (size, revision, content_cid) = if is_dir {
         (0, directory_revision(&target.path, &target.uri)?, None)
     } else {
-        match read_library_file_bytes(data_dir, principal_id, &target) {
+        match read_library_file_bytes_in_context(data_dir, context, &target) {
             Ok(bytes) => {
                 let revision = format!("rev:{}", hex::encode(Sha256::digest(&bytes)));
                 let content_cid = raw_sha256_cid(&bytes)?;
@@ -4291,7 +5311,7 @@ fn library_object_from_root(
             Err(err) => return Err(err),
         }
     };
-    let record = read_publish_record(data_dir, principal_id, &target.uri).ok();
+    let record = read_publish_record_in_context(data_dir, context, &target.uri).ok();
     let active_record = record.as_ref().filter(|record| record_is_published(record));
     let published_cid = active_record.map(|record| record.cid.clone());
     let is_trash_root = is_trash_root_uri(&target.localhost_root, &target.uri);
@@ -4380,13 +5400,21 @@ fn library_object_from_root(
         }
         metadata
     };
-    if let Some(protected_content) =
-        active_record.and_then(runtime_custody_library_identity_metadata)
+    if let Some(protected_content) = active_record
+        .and_then(runtime_custody_library_identity_metadata)
+        .or_else(|| {
+            runtime_custody_capsule_identity_metadata(
+                data_dir,
+                context.principal_id(),
+                &target,
+                &name,
+            )
+        })
     {
         local_metadata["protected_content"] = protected_content;
     }
     if in_trash && !is_trash_root {
-        if let Ok(record) = read_trash_record(data_dir, principal_id, &target.uri) {
+        if let Ok(record) = read_trash_record_in_context(data_dir, context, &target.uri) {
             local_metadata["trash"] = json!({
                 "schema": LIBRARY_TRASH_RECORD_SCHEMA,
                 "trash_uri": record.trash_uri,
@@ -4532,66 +5560,38 @@ fn blocked_object_projection(
     )
 }
 
-fn read_library_file_bytes(
+fn read_library_file_bytes_in_context(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     target: &LibraryTarget,
 ) -> anyhow::Result<Vec<u8>> {
-    match crate::auth::read_principal_root_object(
-        data_dir,
-        principal_id,
-        &target.localhost_root,
-        &target.uri,
-        &target.path,
-    ) {
-        Ok(bytes) => Ok(bytes),
-        Err(err) if is_unencrypted_principal_root_object(&err) => {
-            protect_legacy_plaintext_library_file(data_dir, principal_id, target)
-        }
-        Err(err) => Err(err),
-    }
+    context
+        .store
+        .read_file(data_dir, &context.authority, &target.uri, &target.path)
 }
 
-fn write_library_file_bytes(
+fn write_library_file_bytes_in_context(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     uri: &str,
     _mime: Option<&str>,
     if_revision: Option<&str>,
     create_only: bool,
     bytes: &[u8],
 ) -> anyhow::Result<LibraryObject> {
-    let target = library_target(data_dir, principal_id, uri)?;
+    let target = library_target_in_context(data_dir, context, uri)?;
     if is_trash_uri(&target.localhost_root, &target.uri) {
         bail!("library Trash accepts objects only through delete");
     }
     if create_only && if_revision.is_some_and(|value| !value.trim().is_empty()) {
         bail!("library create-only write does not accept if_revision");
     }
-    check_revision(data_dir, principal_id, &target.uri, if_revision)?;
+    check_revision_in_context(data_dir, context, &target.uri, if_revision)?;
     StartWalkRule::new(data_dir, &target.localhost_root).file(&target.uri)?;
     if let Some(parent) = target.path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let write = if create_only {
-        crate::auth::create_principal_root_object(
-            data_dir,
-            principal_id,
-            &target.localhost_root,
-            &target.uri,
-            &target.path,
-            bytes,
-        )
-    } else {
-        crate::auth::write_principal_root_object(
-            data_dir,
-            principal_id,
-            &target.localhost_root,
-            &target.uri,
-            &target.path,
-            bytes,
-        )
-    };
+    let write = context.write(data_dir, &target.uri, &target.path, bytes, create_only);
     match write {
         Ok(()) => {}
         Err(err)
@@ -4604,10 +5604,10 @@ fn write_library_file_bytes(
         }
         Err(err) => return Err(err),
     }
-    let object = library_object(data_dir, principal_id, &target.uri)?;
-    append_library_event(
+    let object = library_object_in_context(data_dir, context, &target.uri)?;
+    append_library_event_in_context(
         data_dir,
-        principal_id,
+        context,
         "write",
         &target.uri,
         json!({
@@ -4617,23 +5617,23 @@ fn write_library_file_bytes(
     Ok(object)
 }
 
-fn library_download_object(
+fn library_download_object_in_context(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     uri: &str,
     archive_format: LibraryArchiveFormat,
 ) -> anyhow::Result<(LibraryObject, String, Vec<u8>)> {
-    let target = library_target(data_dir, principal_id, uri)?;
-    let object = library_object(data_dir, principal_id, &target.uri)?;
+    let target = library_target_in_context(data_dir, context, uri)?;
+    let object = library_object_in_context(data_dir, context, &target.uri)?;
     if target.path.is_file() {
-        let bytes = read_library_file_bytes(data_dir, principal_id, &target)?;
+        let bytes = read_library_file_bytes_in_context(data_dir, context, &target)?;
         let filename = object.name.clone();
         return Ok((object, filename, bytes));
     }
     if !target.path.is_dir() {
         bail!("library download target must be a file or directory");
     }
-    let bytes = archive_library_directory(data_dir, principal_id, &target, archive_format)?;
+    let bytes = archive_library_directory(data_dir, context, &target, archive_format)?;
     let filename = format!(
         "{}.{}",
         safe_archive_name(&object.name),
@@ -4647,7 +5647,7 @@ fn library_download_object(
 
 fn compress_library_archive(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     uri: Option<&str>,
     uris: &[String],
     if_revision: Option<&str>,
@@ -4659,29 +5659,23 @@ fn compress_library_archive(
         if if_revision.is_some() {
             bail!("library selected compress_archive does not accept if_revision");
         }
-        let (parent_uri, targets) =
-            library_selection_archive_targets(data_dir, principal_id, uris)?;
-        ensure_library_archive_budget(
-            data_dir,
-            principal_id,
-            &targets,
-            LibraryArchiveBudget::Compress,
-        )?;
-        let bytes = archive_library_selection_zip(data_dir, principal_id, &targets)?;
+        let (parent_uri, targets) = library_selection_archive_targets(data_dir, context, uris)?;
+        ensure_library_archive_budget(data_dir, context, &targets, LibraryArchiveBudget::Compress)?;
+        let bytes = archive_library_selection_zip(data_dir, context, &targets)?;
         let filename = library_selection_archive_filename(&parent_uri, LibraryArchiveFormat::Zip);
-        let archive_uri = unique_child_uri(data_dir, principal_id, &parent_uri, &filename)?;
-        let object = write_library_file_bytes(
+        let archive_uri = unique_child_uri_in_context(data_dir, context, &parent_uri, &filename)?;
+        let object = write_library_file_bytes_in_context(
             data_dir,
-            principal_id,
+            context,
             &archive_uri,
             Some(LibraryArchiveFormat::Zip.mime()),
             None,
             false,
             &bytes,
         )?;
-        append_library_event(
+        append_library_event_in_context(
             data_dir,
-            principal_id,
+            context,
             "compress_archive",
             &archive_uri,
             json!({
@@ -4693,9 +5687,9 @@ fn compress_library_archive(
     }
 
     let uri = uri.ok_or_else(|| anyhow!("library compress_archive requires uri or uris"))?;
-    let target = library_target(data_dir, principal_id, uri)?;
+    let target = library_target_in_context(data_dir, context, uri)?;
     if target.uri == target.localhost_root {
-        bail!("library root compress is not supported; use Recovery Kit for full backups");
+        bail!("Library cannot download or compress all of Library at once. Choose the folders you want. A Recovery Kit does not contain your files.");
     }
     if is_runtime_private_uri(&target.localhost_root, &target.uri) {
         bail!("runtime-private Library folders cannot be compressed");
@@ -4706,11 +5700,11 @@ fn compress_library_archive(
     // Before the revision check, which reads the whole object.
     ensure_library_archive_budget(
         data_dir,
-        principal_id,
+        context,
         std::slice::from_ref(&target),
         LibraryArchiveBudget::Compress,
     )?;
-    check_revision(data_dir, principal_id, &target.uri, if_revision)?;
+    check_revision_in_context(data_dir, context, &target.uri, if_revision)?;
     let parent_uri = target
         .uri
         .rsplit_once('/')
@@ -4723,20 +5717,20 @@ fn compress_library_archive(
         .filter(|name| !name.is_empty())
         .unwrap_or("Library");
     let filename = format!("{}.zip", safe_archive_name(name));
-    let bytes = archive_library_single_zip(data_dir, principal_id, &target)?;
-    let archive_uri = unique_child_uri(data_dir, principal_id, &parent_uri, &filename)?;
-    let object = write_library_file_bytes(
+    let bytes = archive_library_single_zip(data_dir, context, &target)?;
+    let archive_uri = unique_child_uri_in_context(data_dir, context, &parent_uri, &filename)?;
+    let object = write_library_file_bytes_in_context(
         data_dir,
-        principal_id,
+        context,
         &archive_uri,
         Some(LibraryArchiveFormat::Zip.mime()),
         None,
         false,
         &bytes,
     )?;
-    append_library_event(
+    append_library_event_in_context(
         data_dir,
-        principal_id,
+        context,
         "compress_archive",
         &archive_uri,
         json!({
@@ -4747,43 +5741,27 @@ fn compress_library_archive(
     Ok(object)
 }
 
-fn protect_legacy_plaintext_library_file(
-    data_dir: &Path,
-    principal_id: &str,
-    target: &LibraryTarget,
-) -> anyhow::Result<Vec<u8>> {
-    crate::auth::protect_legacy_plaintext_principal_root_object(
-        data_dir,
-        principal_id,
-        &target.localhost_root,
-        &target.uri,
-        &target.path,
-    )
-}
-
 fn archive_library_directory(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     target: &LibraryTarget,
     archive_format: LibraryArchiveFormat,
 ) -> anyhow::Result<Vec<u8>> {
     if target.uri == target.localhost_root {
-        bail!("library root download is not supported; use Recovery Kit for full backups");
+        bail!("Library cannot download or compress all of Library at once. Choose the folders you want. A Recovery Kit does not contain your files.");
     }
     if is_runtime_private_uri(&target.localhost_root, &target.uri) {
         bail!("runtime-private Library folders cannot be downloaded");
     }
     ensure_library_archive_budget(
         data_dir,
-        principal_id,
+        context,
         std::slice::from_ref(target),
         LibraryArchiveBudget::Download,
     )?;
     match archive_format {
-        LibraryArchiveFormat::TarGz => {
-            archive_library_directory_tar_gz(data_dir, principal_id, target)
-        }
-        LibraryArchiveFormat::Zip => archive_library_directory_zip(data_dir, principal_id, target),
+        LibraryArchiveFormat::TarGz => archive_library_directory_tar_gz(data_dir, context, target),
+        LibraryArchiveFormat::Zip => archive_library_directory_zip(data_dir, context, target),
     }
 }
 
@@ -4834,27 +5812,24 @@ impl std::fmt::Display for LibraryArchiveTooLarge {
 impl std::error::Error for LibraryArchiveTooLarge {}
 
 /// Reads no content: each file counts the most a read of it can return,
-/// judged from its head and tail (`principal_root_object_content_bound`).
+/// judged from its head and tail (the store's `content_bound`). The root's
+/// protection key comes from the store once, never from Auth per child.
 fn ensure_library_archive_budget(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     targets: &[LibraryTarget],
     budget: LibraryArchiveBudget,
 ) -> anyhow::Result<()> {
-    let Some(localhost_root) = targets.first().map(|target| target.localhost_root.as_str()) else {
+    if targets.is_empty() {
         return Ok(());
-    };
-    let protection =
-        crate::auth::load_principal_root_protection(data_dir, principal_id, localhost_root)?;
-    let data_key_id = protection
-        .as_ref()
-        .map(|protection| protection.data_key_id.as_str());
+    }
+    let data_key_id = context.protection_key_id(data_dir)?;
     let (mut total, mut largest) = (0u64, 0u64);
     for target in targets {
         add_library_archive_source_bytes(
             data_dir,
-            principal_id,
-            data_key_id,
+            context,
+            data_key_id.as_deref(),
             target,
             &mut total,
             &mut largest,
@@ -4868,43 +5843,30 @@ fn ensure_library_archive_budget(
 
 fn add_library_archive_source_bytes(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     data_key_id: Option<&str>,
     target: &LibraryTarget,
     total: &mut u64,
     largest: &mut u64,
 ) -> anyhow::Result<()> {
     if !fs::metadata(&target.path)?.is_dir() {
-        let content = crate::auth::principal_root_object_content_bound(
-            data_dir,
-            principal_id,
-            &target.localhost_root,
-            &target.uri,
-            &target.path,
-            data_key_id,
-        )?;
+        let content = context.content_bound(data_dir, &target.uri, &target.path, data_key_id)?;
         *total = total.saturating_add(content);
         *largest = (*largest).max(content);
         return Ok(());
     }
     for entry in fs::read_dir(&target.path)? {
         let name = entry?.file_name().to_string_lossy().to_string();
-        let child = library_target(data_dir, principal_id, &format!("{}/{}", target.uri, name))?;
-        add_library_archive_source_bytes(
-            data_dir,
-            principal_id,
-            data_key_id,
-            &child,
-            total,
-            largest,
-        )?;
+        let child_uri = format!("{}/{}", target.uri, name);
+        let child = library_target_from_root(data_dir, context.root(), &child_uri)?;
+        add_library_archive_source_bytes(data_dir, context, data_key_id, &child, total, largest)?;
     }
     Ok(())
 }
 
 fn archive_library_directory_tar_gz(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     target: &LibraryTarget,
 ) -> anyhow::Result<Vec<u8>> {
     let encoder = GzEncoder::new(Vec::new(), Compression::default());
@@ -4917,7 +5879,7 @@ fn archive_library_directory_tar_gz(
             .filter(|name| !name.is_empty())
             .unwrap_or("Library"),
     ));
-    append_library_archive_entry(&mut builder, data_dir, principal_id, target, &archive_root)?;
+    append_library_archive_entry(&mut builder, data_dir, context, target, &archive_root)?;
     let encoder = builder.into_inner()?;
     let bytes = encoder.finish()?;
     Ok(bytes)
@@ -4925,7 +5887,7 @@ fn archive_library_directory_tar_gz(
 
 fn archive_library_directory_zip(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     target: &LibraryTarget,
 ) -> anyhow::Result<Vec<u8>> {
     let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
@@ -4937,30 +5899,23 @@ fn archive_library_directory_zip(
             .filter(|name| !name.is_empty())
             .unwrap_or("Library"),
     ));
-    append_library_zip_entry(&mut writer, data_dir, principal_id, target, &archive_root)?;
+    append_library_zip_entry(&mut writer, data_dir, context, target, &archive_root)?;
     Ok(writer.finish()?.into_inner())
 }
 
 fn archive_library_selection(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     uris: &[String],
     archive_format: LibraryArchiveFormat,
 ) -> anyhow::Result<(String, Vec<u8>)> {
-    let (parent_uri, targets) = library_selection_archive_targets(data_dir, principal_id, uris)?;
-    ensure_library_archive_budget(
-        data_dir,
-        principal_id,
-        &targets,
-        LibraryArchiveBudget::Download,
-    )?;
+    let (parent_uri, targets) = library_selection_archive_targets(data_dir, context, uris)?;
+    ensure_library_archive_budget(data_dir, context, &targets, LibraryArchiveBudget::Download)?;
     let bytes = match archive_format {
         LibraryArchiveFormat::TarGz => {
-            archive_library_selection_tar_gz(data_dir, principal_id, &targets)?
+            archive_library_selection_tar_gz(data_dir, context, &targets)?
         }
-        LibraryArchiveFormat::Zip => {
-            archive_library_selection_zip(data_dir, principal_id, &targets)?
-        }
+        LibraryArchiveFormat::Zip => archive_library_selection_zip(data_dir, context, &targets)?,
     };
     Ok((
         library_selection_archive_filename(&parent_uri, archive_format),
@@ -4970,7 +5925,7 @@ fn archive_library_selection(
 
 fn library_selection_archive_targets(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     uris: &[String],
 ) -> anyhow::Result<(String, Vec<LibraryTarget>)> {
     if uris.len() < 2 {
@@ -4980,12 +5935,12 @@ fn library_selection_archive_targets(
     let mut parent_uri: Option<String> = None;
     let mut targets = Vec::new();
     for uri in uris {
-        let target = library_target(data_dir, principal_id, uri)?;
+        let target = library_target_in_context(data_dir, context, uri)?;
         if !seen.insert(target.uri.clone()) {
             continue;
         }
         if target.uri == target.localhost_root {
-            bail!("library root download is not supported; use Recovery Kit for full backups");
+            bail!("Library cannot download or compress all of Library at once. Choose the folders you want. A Recovery Kit does not contain your files.");
         }
         if is_runtime_private_uri(&target.localhost_root, &target.uri) {
             bail!("runtime-private Library folders cannot be downloaded");
@@ -5032,7 +5987,7 @@ fn library_selection_archive_filename(
 
 fn archive_library_selection_tar_gz(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     targets: &[LibraryTarget],
 ) -> anyhow::Result<Vec<u8>> {
     let encoder = GzEncoder::new(Vec::new(), Compression::default());
@@ -5047,7 +6002,7 @@ fn archive_library_selection_tar_gz(
         append_library_archive_entry(
             &mut builder,
             data_dir,
-            principal_id,
+            context,
             target,
             &PathBuf::from(safe_archive_name(name)),
         )?;
@@ -5058,7 +6013,7 @@ fn archive_library_selection_tar_gz(
 
 fn archive_library_selection_zip(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     targets: &[LibraryTarget],
 ) -> anyhow::Result<Vec<u8>> {
     let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
@@ -5072,7 +6027,7 @@ fn archive_library_selection_zip(
         append_library_zip_entry(
             &mut writer,
             data_dir,
-            principal_id,
+            context,
             target,
             &PathBuf::from(safe_archive_name(name)),
         )?;
@@ -5082,7 +6037,7 @@ fn archive_library_selection_zip(
 
 fn archive_library_single_zip(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     target: &LibraryTarget,
 ) -> anyhow::Result<Vec<u8>> {
     let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
@@ -5095,7 +6050,7 @@ fn archive_library_single_zip(
     append_library_zip_entry(
         &mut writer,
         data_dir,
-        principal_id,
+        context,
         target,
         &PathBuf::from(safe_archive_name(name)),
     )?;
@@ -5104,7 +6059,7 @@ fn archive_library_single_zip(
 
 fn library_archive_entries(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     target: &LibraryTarget,
 ) -> anyhow::Result<Value> {
     if !target.path.is_file() {
@@ -5117,9 +6072,9 @@ fn library_archive_entries(
     if !is_extractable_archive_name(&name) {
         bail!("library archive listing only supports .tar, .tar.gz, .tgz, and .zip archives");
     }
-    let bytes = read_library_file_bytes(data_dir, principal_id, target)?;
+    let bytes = read_library_file_bytes_in_context(data_dir, context, target)?;
     archive_entries_for_object(
-        library_object(data_dir, principal_id, &target.uri)?,
+        library_object_in_context(data_dir, context, &target.uri)?,
         &target.uri,
         &name,
         bytes,
@@ -5128,7 +6083,7 @@ fn library_archive_entries(
 
 fn archive_preview_entry(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     target: &LibraryTarget,
     entry: &str,
 ) -> anyhow::Result<Value> {
@@ -5142,10 +6097,10 @@ fn archive_preview_entry(
     if !is_extractable_archive_name(&name) {
         bail!("library archive preview only supports .tar, .tar.gz, .tgz, and .zip archives");
     }
-    let bytes = read_library_file_bytes(data_dir, principal_id, target)?;
+    let bytes = read_library_file_bytes_in_context(data_dir, context, target)?;
     archive_preview_entry_for_object(
         data_dir,
-        library_object(data_dir, principal_id, &target.uri)?,
+        library_object_in_context(data_dir, context, &target.uri)?,
         &target.uri,
         &name,
         bytes,
@@ -5760,7 +6715,7 @@ struct ArchiveExtractResponseInput<'a> {
 
 fn extract_library_archive_entries(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     target: &LibraryTarget,
     destination_uri: &str,
     entries: &[String],
@@ -5779,7 +6734,7 @@ fn extract_library_archive_entries(
             "library archive selected extraction only supports .tar, .tar.gz, .tgz, and .zip archives"
         );
     }
-    let bytes = read_library_file_bytes(data_dir, principal_id, target)?;
+    let bytes = read_library_file_bytes_in_context(data_dir, context, target)?;
     let request = ArchiveExtractRequest {
         source_uri: &target.uri,
         archive_name: &name,
@@ -5788,12 +6743,27 @@ fn extract_library_archive_entries(
         conflict_policy,
         cancel,
     };
-    extract_archive_entries_to_local_destination(data_dir, principal_id, bytes, request)
+    extract_archive_entries_to_local_destination_in_context(data_dir, context, bytes, request)
 }
 
+// Slice 4b: only the WebSpace/local mixed arm still admits here.
 fn extract_archive_entries_to_local_destination(
     data_dir: &Path,
     principal_id: &str,
+    bytes: Vec<u8>,
+    request: ArchiveExtractRequest<'_>,
+) -> anyhow::Result<Value> {
+    extract_archive_entries_to_local_destination_in_context(
+        data_dir,
+        &LibraryContext::existing(data_dir, principal_id)?,
+        bytes,
+        request,
+    )
+}
+
+fn extract_archive_entries_to_local_destination_in_context(
+    data_dir: &Path,
+    context: &LibraryContext<'_>,
     bytes: Vec<u8>,
     request: ArchiveExtractRequest<'_>,
 ) -> anyhow::Result<Value> {
@@ -5802,7 +6772,7 @@ fn extract_archive_entries_to_local_destination(
             "library archive selected extraction only supports .tar, .tar.gz, .tgz, and .zip archives"
         );
     }
-    let destination = library_target(data_dir, principal_id, request.destination_uri)?;
+    let destination = library_target_in_context(data_dir, context, request.destination_uri)?;
     if destination.path.exists() && !destination.path.is_dir() {
         bail!("library archive selected extraction destination must be a directory");
     }
@@ -5810,7 +6780,7 @@ fn extract_archive_entries_to_local_destination(
     let selected_entries = selected_archive_entries(request.entries)?;
     let mut outcome = ArchiveExtractOutcome::new(selected_entries);
     if request.cancel {
-        let destination_object = library_object(data_dir, principal_id, &destination.uri)?;
+        let destination_object = library_object_in_context(data_dir, context, &destination.uri)?;
         return Ok(archive_extract_entries_response(
             ArchiveExtractResponseInput {
                 destination_object,
@@ -5837,7 +6807,7 @@ fn extract_archive_entries_to_local_destination(
         &mut |write, outcome| {
             apply_selected_archive_write_to_local(
                 data_dir,
-                principal_id,
+                context,
                 &destination,
                 &rule,
                 write,
@@ -5852,7 +6822,7 @@ fn extract_archive_entries_to_local_destination(
     } else {
         "completed_with_blocked_entries"
     };
-    let destination_object = library_object(data_dir, principal_id, &destination.uri)?;
+    let destination_object = library_object_in_context(data_dir, context, &destination.uri)?;
     let response = archive_extract_entries_response(ArchiveExtractResponseInput {
         destination_object,
         source_uri: request.source_uri,
@@ -5863,9 +6833,9 @@ fn extract_archive_entries_to_local_destination(
         outcome,
         cancel_requested: false,
     });
-    append_library_event(
+    append_library_event_in_context(
         data_dir,
-        principal_id,
+        context,
         "archive_extract_entries",
         &destination.uri,
         json!({
@@ -6078,7 +7048,7 @@ fn read_selected_zip_entries(
 /// is listed as blocked, with its path, and nothing is written for it.
 fn apply_selected_archive_write_to_local(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     destination: &LibraryTarget,
     rule: &StartWalkRule,
     write: ArchiveExtractWrite,
@@ -6104,7 +7074,7 @@ fn apply_selected_archive_write_to_local(
     }
     match write {
         ArchiveExtractWrite::Directory { path } => {
-            create_selected_archive_directory(data_dir, principal_id, destination, &path)?;
+            create_selected_archive_directory(data_dir, context, destination, &path)?;
             outcome.written.push(json!({
                 "path": path,
                 "uri": uri,
@@ -6114,7 +7084,7 @@ fn apply_selected_archive_write_to_local(
         ArchiveExtractWrite::File { path, bytes } => {
             write_selected_archive_file(
                 data_dir,
-                principal_id,
+                context,
                 destination,
                 &path,
                 &bytes,
@@ -6325,19 +7295,19 @@ async fn ensure_webspace_archive_parent_dirs(
 
 fn create_selected_archive_directory(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     destination: &LibraryTarget,
     normalized_path: &str,
 ) -> anyhow::Result<()> {
     let uri = archive_entry_uri(&destination.uri, Path::new(normalized_path))?;
-    let target = library_target(data_dir, principal_id, &uri)?;
+    let target = library_target_from_root(data_dir, context.root(), &uri)?;
     fs::create_dir_all(&target.path)?;
     Ok(())
 }
 
 fn write_selected_archive_file(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     destination: &LibraryTarget,
     normalized_path: &str,
     bytes: &[u8],
@@ -6347,7 +7317,7 @@ fn write_selected_archive_file(
     let candidate_uri = archive_entry_uri(&destination.uri, Path::new(normalized_path))?;
     let target_uri = selected_archive_conflict_uri(
         data_dir,
-        principal_id,
+        context,
         &candidate_uri,
         normalized_path,
         policy,
@@ -6356,18 +7326,11 @@ fn write_selected_archive_file(
     let Some(target_uri) = target_uri else {
         return Ok(());
     };
-    let target = library_target(data_dir, principal_id, &target_uri)?;
+    let target = library_target_from_root(data_dir, context.root(), &target_uri)?;
     if let Some(parent) = target.path.parent() {
         fs::create_dir_all(parent)?;
     }
-    crate::auth::write_principal_root_object(
-        data_dir,
-        principal_id,
-        &target.localhost_root,
-        &target.uri,
-        &target.path,
-        bytes,
-    )?;
+    context.write(data_dir, &target.uri, &target.path, bytes, false)?;
     outcome.written.push(json!({
         "path": normalized_path,
         "uri": target.uri,
@@ -6379,13 +7342,13 @@ fn write_selected_archive_file(
 
 fn selected_archive_conflict_uri(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     candidate_uri: &str,
     normalized_path: &str,
     policy: ArchiveConflictPolicy,
     outcome: &mut ArchiveExtractOutcome,
 ) -> anyhow::Result<Option<String>> {
-    let target = library_target(data_dir, principal_id, candidate_uri)?;
+    let target = library_target_from_root(data_dir, context.root(), candidate_uri)?;
     if !target.path.exists() {
         return Ok(Some(candidate_uri.to_string()));
     }
@@ -6410,7 +7373,7 @@ fn selected_archive_conflict_uri(
             let (parent_uri, name) = candidate_uri
                 .rsplit_once('/')
                 .ok_or_else(|| anyhow!("archive selected extraction target has no parent"))?;
-            unique_child_uri(data_dir, principal_id, parent_uri, name).map(Some)
+            unique_child_uri_in_context(data_dir, context, parent_uri, name).map(Some)
         }
     }
 }
@@ -6462,7 +7425,7 @@ fn archive_extract_entries_response(input: ArchiveExtractResponseInput<'_>) -> V
 
 fn extract_library_archive(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     target: &LibraryTarget,
 ) -> anyhow::Result<String> {
     if !target.path.is_file() {
@@ -6486,17 +7449,18 @@ fn extract_library_archive(
         .map(|(parent, _)| parent)
         .ok_or_else(|| anyhow!("library archive extraction target has no parent"))?;
     let destination_name = archive_extract_folder_name(name);
-    let destination_uri = unique_child_uri(data_dir, principal_id, parent_uri, &destination_name)?;
-    let destination = library_target(data_dir, principal_id, &destination_uri)?;
+    let destination_uri =
+        unique_child_uri_in_context(data_dir, context, parent_uri, &destination_name)?;
+    let destination = library_target_in_context(data_dir, context, &destination_uri)?;
     let rule = StartWalkRule::new(data_dir, &destination.localhost_root);
     rule.folder(&destination.uri)?;
 
-    let bytes = read_library_file_bytes(data_dir, principal_id, target)?;
+    let bytes = read_library_file_bytes_in_context(data_dir, context, target)?;
     let archive_display =
         crate::auth::principal_root_home_relative_path(&destination.localhost_root, &target.uri);
     let archive = WholeArchiveExtract {
         data_dir,
-        principal_id,
+        context,
         archive: &archive_display,
         destination: &destination,
         rule: &rule,
@@ -6559,7 +7523,7 @@ thread_local! {
 /// or the archive.
 struct WholeArchiveExtract<'a> {
     data_dir: &'a Path,
-    principal_id: &'a str,
+    context: &'a LibraryContext<'a>,
     /// Printable, for refusals.
     archive: &'a str,
     destination: &'a LibraryTarget,
@@ -6654,13 +7618,12 @@ impl WholeArchiveExtract<'_> {
                 if let Some(parent) = entry_target.path.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                crate::auth::write_principal_root_object(
+                self.context.write(
                     self.data_dir,
-                    self.principal_id,
-                    &entry_target.localhost_root,
                     &entry_target.uri,
                     &entry_target.path,
                     &entry_bytes,
+                    false,
                 )?;
             }
         }
@@ -6686,7 +7649,7 @@ impl WholeArchiveExtract<'_> {
                 bail!("library archive extraction rejects non-file archive entries")
             }
         }
-        library_target(self.data_dir, self.principal_id, &entry_uri).map(Some)
+        library_target_from_root(self.data_dir, self.context.root(), &entry_uri).map(Some)
     }
 }
 
@@ -7071,7 +8034,7 @@ fn archive_extract_folder_name(name: &str) -> String {
 fn append_library_archive_entry(
     builder: &mut tar::Builder<GzEncoder<Vec<u8>>>,
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     target: &LibraryTarget,
     archive_path: &Path,
 ) -> anyhow::Result<()> {
@@ -7082,19 +8045,19 @@ fn append_library_archive_entry(
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().to_string();
             let child_uri = format!("{}/{}", target.uri, name);
-            let child_target = library_target(data_dir, principal_id, &child_uri)?;
+            let child_target = library_target_from_root(data_dir, context.root(), &child_uri)?;
             let child_archive_path = archive_path.join(safe_archive_name(&name));
             append_library_archive_entry(
                 builder,
                 data_dir,
-                principal_id,
+                context,
                 &child_target,
                 &child_archive_path,
             )?;
         }
         return Ok(());
     }
-    let bytes = read_library_file_bytes(data_dir, principal_id, target)?;
+    let bytes = read_library_file_bytes_in_context(data_dir, context, target)?;
     let mut header = tar::Header::new_gnu();
     header.set_size(bytes.len() as u64);
     header.set_mode(0o644);
@@ -7110,7 +8073,7 @@ fn append_library_archive_entry(
 fn append_library_zip_entry(
     writer: &mut ZipWriter<Cursor<Vec<u8>>>,
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     target: &LibraryTarget,
     archive_path: &Path,
 ) -> anyhow::Result<()> {
@@ -7123,19 +8086,19 @@ fn append_library_zip_entry(
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().to_string();
             let child_uri = format!("{}/{}", target.uri, name);
-            let child_target = library_target(data_dir, principal_id, &child_uri)?;
+            let child_target = library_target_from_root(data_dir, context.root(), &child_uri)?;
             let child_archive_path = archive_path.join(safe_archive_name(&name));
             append_library_zip_entry(
                 writer,
                 data_dir,
-                principal_id,
+                context,
                 &child_target,
                 &child_archive_path,
             )?;
         }
         return Ok(());
     }
-    let bytes = read_library_file_bytes(data_dir, principal_id, target)?;
+    let bytes = read_library_file_bytes_in_context(data_dir, context, target)?;
     let options = zip_file_options_for_entry(archive_path, bytes.len());
     writer.start_file(zip_archive_entry_name(archive_path, false)?, options)?;
     writer.write_all(&bytes)?;
@@ -7245,6 +8208,7 @@ pub(crate) fn principal_root_protected_object_inventory(
         "Documents",
         "Pictures",
         "Videos",
+        "Music",
         "Downloads",
         "Public",
         ".Trash",
@@ -7275,8 +8239,8 @@ fn default_publish_content_security() -> Value {
         "source_storage": "unknown",
         "published_payload": "plain_content",
         "key_release_required": false,
-        "status": "not_required_for_plain_published_content",
-        "required_providers": protected_content_provider_requirements(false),
+        "status": "plain_published_content",
+        "protected_content": "runtime_custody_publish_only",
     })
 }
 
@@ -7285,210 +8249,45 @@ fn default_share_key_release() -> Value {
         "schema": "elastos.library.key-release/v1",
         "required": false,
         "status": "not_required_for_plain_published_content",
-        "required_providers": protected_content_provider_requirements(false),
-        "next": "Protected encrypted-content sharing requires drm/rights/key/decrypt providers before content is opened."
+        "protected_content": "runtime_custody_publish_only",
+        "next": "Library share carries plain published content. Protected content is published through Runtime custody and opened in the viewer, not shared through a key-release policy."
     })
 }
 
-fn protected_content_provider_requirements(required: bool) -> Value {
-    let status = if required {
-        "required_for_encrypted_recipient_payload"
-    } else {
-        "not_required_for_plain_published_content"
-    };
-    json!({
-        "schema": "elastos.library.protected-content-provider-requirements/v1",
-        "required": required,
-        "status": status,
-        "providers": [
-            {
-                "id": "drm-provider",
-                "scheme": "drm",
-                "role": "protected-content open orchestration",
-                "operation": "open",
-                "required": required
-            },
-            {
-                "id": "rights-provider",
-                "scheme": "rights",
-                "role": "recipient rights/ACL decision",
-                "operation": "has_access_by_content_id",
-                "required": required
-            },
-            {
-                "id": "key-provider",
-                "scheme": "key",
-                "role": "recipient-scoped key release",
-                "operation": "release",
-                "required": required
-            },
-            {
-                "id": "decrypt-provider",
-                "scheme": "decrypt",
-                "role": "viewer-scoped decrypt/render session",
-                "operation": "open_session",
-                "required": required
-            }
-        ],
-        "authority_boundary": "Library records grants; drm/rights/key/decrypt providers enforce protected-content access without exposing raw CEKs or broad plaintext authority."
-    })
-}
-
-async fn attach_protected_content_provider_status(registry: &ProviderRegistry, data: &mut Value) {
-    let status = protected_content_provider_status(registry).await;
-    if let Some(object) = data.as_object_mut() {
-        object.insert("protected_content".to_string(), status.clone());
-        if let Some(published) = object.get_mut("published").and_then(Value::as_object_mut) {
-            published.insert("protected_content".to_string(), status);
-        }
-    }
-}
-
-async fn protected_content_provider_status(registry: &ProviderRegistry) -> Value {
-    let providers = [
-        protected_content_provider_runtime_status(registry, "drm-provider", "drm", "open").await,
-        protected_content_provider_runtime_status(
-            registry,
-            "rights-provider",
-            "rights",
-            "has_access_by_content_id",
-        )
-        .await,
-        protected_content_provider_runtime_status(registry, "key-provider", "key", "release").await,
-        protected_content_provider_runtime_status(
-            registry,
-            "decrypt-provider",
-            "decrypt",
-            "open_session",
-        )
-        .await,
-    ];
-    let available_count = providers
-        .iter()
-        .filter(|provider| {
-            provider
-                .get("available")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-        })
-        .count();
-    let configured_count = providers
-        .iter()
-        .filter(|provider| {
-            provider
-                .get("configured")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-        })
-        .count();
-    let provider_chain_ready = configured_count == providers.len();
-    json!({
-        "schema": "elastos.library.protected-content-provider-status/v1",
-        "authority_boundary": "Apps receive provider readiness and receipts only; drm/rights/key/decrypt providers retain protected-content open, dDRM, key-release, and decrypt authority.",
-        "available_provider_count": available_count,
-        "configured_provider_count": configured_count,
-        "required_provider_count": providers.len(),
-        "providers": providers,
-        "encrypted_recipient_sharing": {
-            "schema": "elastos.library.encrypted-recipient-sharing-readiness/v1",
-            "providers_ready": provider_chain_ready,
-            "production_encrypted_publish_mode_ready": false,
-            "status": if provider_chain_ready {
-                "provider_chain_ready"
-            } else {
-                "blocked_until_drm_rights_key_decrypt_providers_configured"
-            },
-            "required_published_payload": "encrypted_recipient_content",
-            "next": if provider_chain_ready {
-                "Protected-content provider chain is configured. Runtime custody publish mode remains inactive until the protected publish path is activated."
-            } else {
-                "Configure drm/rights/key/decrypt providers before protected-content key release can proceed."
-            }
-        }
-    })
-}
-
-async fn protected_content_provider_runtime_status(
-    registry: &ProviderRegistry,
-    id: &str,
-    scheme: &str,
-    primary_operation: &str,
-) -> Value {
-    if registry.get(scheme).await.is_none() {
-        return json!({
-            "id": id,
-            "scheme": scheme,
-            "primary_operation": primary_operation,
-            "available": false,
-            "configured": false,
-            "status": "provider_not_registered",
-            "next": format!("{id} must be installed and registered on the Runtime provider plane.")
-        });
-    }
-    match registry.send_raw(scheme, &json!({ "op": "status" })).await {
-        Ok(response) => {
-            let data = response
-                .get("data")
-                .filter(|_| response.get("status").and_then(Value::as_str) == Some("ok"))
-                .unwrap_or(&response);
-            let configured = data
-                .get("configured")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            json!({
-                "id": id,
-                "scheme": scheme,
-                "primary_operation": primary_operation,
-                "available": true,
-                "configured": configured,
-                "provider": data.get("provider").and_then(Value::as_str).unwrap_or(scheme),
-                "version": data.get("version").cloned().unwrap_or(Value::Null),
-                "contract_schema": data
-                    .get("contract")
-                    .and_then(|contract| contract.get("schema"))
-                    .cloned()
-                    .unwrap_or(Value::Null),
-                "supported_operations": data
-                    .get("supported_operations")
-                    .cloned()
-                    .unwrap_or_else(|| json!([])),
-                "blocked_authority": data
-                    .get("blocked_authority")
-                    .cloned()
-                    .unwrap_or_else(|| json!([])),
-                "status": if configured {
-                    "configured"
-                } else {
-                    "provider_registered_not_configured"
-                },
-                "next": if configured {
-                    "Provider is configured; encrypted publish mode still controls whether Library requests key release."
-                } else {
-                    "Provider is installed but still fail-closed until its backend policy/key/decrypt configuration is complete."
-                }
-            })
-        }
-        Err(err) => json!({
-            "id": id,
-            "scheme": scheme,
-            "primary_operation": primary_operation,
-            "available": false,
-            "configured": false,
-            "status": "provider_status_unavailable",
-            "error": err.to_string(),
-            "next": format!("Inspect {id} registration and provider health.")
-        }),
-    }
-}
-
-fn published_source_storage(
+/// Reports how far this object's publish has got, without disturbing it.
+///
+/// The publish itself is one long blocking request, so this is the only way
+/// the page can learn which stage it is in while that request is still open.
+/// It reads the mint journal and nothing else: no provider call, no wallet
+/// authority, no write. An object that was never protected simply has no
+/// progress to report, which is not an error.
+fn library_publish_progress(
     data_dir: &Path,
     principal_id: &str,
-    target: &LibraryTarget,
+    uri: &str,
+) -> anyhow::Result<Value> {
+    let context = LibraryContext::existing(data_dir, principal_id)?;
+    let target = library_target_in_context(data_dir, &context, uri)?;
+    let source_storage = published_source_storage(data_dir, &context)?.to_string();
+    let progress = crate::protected_content_runtime::runtime_custody_publish_progress(
+        data_dir,
+        principal_id,
+        &target.uri,
+        &source_storage,
+    )?;
+    Ok(json!({
+        "uri": target.uri,
+        "progress": progress,
+    }))
+}
+
+/// The admitted store says whether the root is protected; Library never
+/// reads the protection record itself.
+fn published_source_storage(
+    data_dir: &Path,
+    context: &LibraryContext<'_>,
 ) -> anyhow::Result<&'static str> {
-    if crate::auth::load_principal_root_protection(data_dir, principal_id, &target.localhost_root)?
-        .is_some()
-    {
+    if context.protection_key_id(data_dir)?.is_some() {
         Ok("protected_principal_root")
     } else {
         Ok("plain_localhost_root")
@@ -7501,6 +8300,265 @@ fn record_is_runtime_custody(record: &LibraryPublishRecord) -> bool {
         .get("published_payload")
         .and_then(Value::as_str)
         == Some(RUNTIME_CUSTODY_PUBLISHED_PAYLOAD)
+}
+
+/// The Library folder a freshly minted protected item is filed under, so it
+/// lands where the shelf for its kind already is: images in Pictures, video in
+/// Videos, audio in Music, and everything else -- PDF, text, EPUB, 3D, source
+/// -- in Documents.
+///
+/// Placement keys off the ORIGINAL asset mime, never off the on-disk name: the
+/// item written is a `.ddrm` capsule whose own extension says nothing about
+/// what it protects. Every folder named here must also be a `library_roots`
+/// entry, or the item lands somewhere the sidebar cannot reach.
+/// A capsule is a JSON document; its `.ddrm` suffix names the kind of item it
+/// is, not a media type the Library can render on its own.
+const RUNTIME_CUSTODY_CAPSULE_MIME: &str = "application/json";
+/// How many names a capsule tries before giving up, so a collision suffixes
+/// rather than overwrites and a pathological loop still terminates.
+const RUNTIME_CUSTODY_CAPSULE_NAME_ATTEMPTS: usize = 64;
+/// A capsule is a small JSON document. Anything larger is not one, and is not
+/// read into memory to find out.
+const RUNTIME_CUSTODY_CAPSULE_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+pub(crate) fn library_folder_for_mime(mime: &str) -> &'static str {
+    let mime = mime.trim().to_ascii_lowercase();
+    if mime.starts_with("image/") {
+        "Pictures"
+    } else if mime.starts_with("video/") {
+        "Videos"
+    } else if mime.starts_with("audio/") {
+        "Music"
+    } else {
+        "Documents"
+    }
+}
+
+/// The Library name for a minted capsule: the source object's name with its
+/// original extension dropped, since the capsule carries the real MIME in its
+/// record and its own `.ddrm` suffix is what names the kind of file it is.
+fn runtime_custody_capsule_base_name(display_name: &str) -> String {
+    // `file_stem` drops the source extension and, on anything that still looks
+    // like a path, keeps only the final segment -- so a name can never walk out
+    // of the folder the capsule is being filed into.
+    let stem = Path::new(display_name)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or_default();
+    let cleaned = stem
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || matches!(ch, '/' | '\\' | ':') {
+                '-'
+            } else {
+                ch
+            }
+        })
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if cleaned.is_empty() || cleaned.chars().all(|ch| ch == '.') {
+        "protected-content".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Write the minted asset into the Library as a `.ddrm` capsule, filed on the
+/// shelf its kind belongs to, and answer the URI it landed at.
+///
+/// The capsule is the openable item: it carries the mint identity the viewer
+/// binds a session to, and it names the encrypted content by CID rather than
+/// carrying any of it, so no plaintext and no second copy of the ciphertext
+/// comes to rest here. The creator's original file is left exactly where it
+/// was -- publishing is not a reason to move or delete someone's file.
+///
+/// A name already taken is suffixed rather than overwritten, so minting the
+/// same source twice produces two items instead of silently replacing one.
+/// Write an owned protected item into the Library as a `.ddrm` capsule, filed
+/// on the shelf its kind belongs to, and answer the URI it landed at.
+///
+/// The capsule is the openable item and describes itself: the caller builds the
+/// document (see `runtime_custody_capsule_document`), and this places it. Which
+/// shelf is decided by what the capsule protects, never by its own `.ddrm`
+/// extension, which says nothing about whether it holds a film or a PDF.
+///
+/// Whatever the item was made from is left alone -- acquiring an asset is not a
+/// reason to move or delete someone's file. A name already taken is suffixed
+/// rather than overwritten, so owning the same asset twice produces two items
+/// instead of silently replacing one.
+/// Every shelf a capsule can be filed on, which is every folder
+/// `library_folder_for_mime` can answer.
+///
+/// The trash is deliberately not among them: a capsule the person threw away
+/// is not one to resurrect and rewrite in place. Owning that asset again puts
+/// a fresh item back on a shelf, which is what throwing it away asked for.
+const RUNTIME_CUSTODY_CAPSULE_SHELVES: [&str; 4] = ["Pictures", "Videos", "Music", "Documents"];
+
+/// Where this mint's capsule is already filed, if it is.
+///
+/// Reads each candidate's own identity rather than guessing from its name: a
+/// capsule's file name comes from the source object, so two different assets
+/// can share one, and the same asset can be filed under a name that no longer
+/// matches anything. The mint id inside the document is what actually says
+/// "this is that asset".
+fn runtime_custody_capsule_uri_for_mint(
+    data_dir: &Path,
+    principal_id: &str,
+    mint_id: &str,
+) -> Option<String> {
+    // The principal's stored root, never one derived from its id (P2-4).
+    let context = LibraryContext::existing(data_dir, principal_id).ok()?;
+    let localhost_root = context.root();
+    for folder in RUNTIME_CUSTODY_CAPSULE_SHELVES {
+        let folder_uri = format!("{localhost_root}/{folder}");
+        let Ok(folder_target) = library_target(data_dir, principal_id, &folder_uri) else {
+            continue;
+        };
+        let Ok(entries) = fs::read_dir(&folder_target.path) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.to_ascii_lowercase().ends_with(".ddrm") {
+                continue;
+            }
+            let uri = format!("{folder_uri}/{name}");
+            let Ok(target) = library_target(data_dir, principal_id, &uri) else {
+                continue;
+            };
+            let Some(identity) =
+                runtime_custody_capsule_identity_metadata(data_dir, principal_id, &target, &name)
+            else {
+                continue;
+            };
+            if identity.get("mint_id").and_then(Value::as_str) == Some(mint_id) {
+                return Some(uri);
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn write_runtime_custody_capsule(
+    data_dir: &Path,
+    principal_id: &str,
+    display_name: &str,
+    content_type: &str,
+    capsule: &Value,
+) -> anyhow::Result<String> {
+    // The principal's stored root, never one derived from its id (P2-4).
+    let context = LibraryContext::existing(data_dir, principal_id)?;
+    let localhost_root = context.root();
+    let folder = library_folder_for_mime(content_type);
+    let base = runtime_custody_capsule_base_name(display_name);
+    let bytes = serde_json::to_vec_pretty(capsule)?;
+    // Owning the same asset again is the same item, not a second one. The
+    // repair path re-files a capsule for an asset that already has one, and
+    // suffixing there leaves the person with two files where only one is
+    // current -- and the ownership record pointing at whichever was written
+    // last. Rewrite the capsule already filed for this mint instead.
+    if let Some(mint_id) = capsule
+        .get("mintId")
+        .and_then(Value::as_str)
+        .filter(|mint_id| !mint_id.is_empty())
+    {
+        if let Some(existing) =
+            runtime_custody_capsule_uri_for_mint(data_dir, principal_id, mint_id)
+        {
+            write_library_file_bytes(
+                data_dir,
+                principal_id,
+                &existing,
+                Some(RUNTIME_CUSTODY_CAPSULE_MIME),
+                None,
+                false,
+                &bytes,
+            )?;
+            return Ok(existing);
+        }
+    }
+    let mut last_error = None;
+    for attempt in 1..=RUNTIME_CUSTODY_CAPSULE_NAME_ATTEMPTS {
+        let name = if attempt == 1 {
+            format!("{base}.ddrm")
+        } else {
+            format!("{base} ({attempt}).ddrm")
+        };
+        let uri = format!("{localhost_root}/{folder}/{name}");
+        match write_library_file_bytes(
+            data_dir,
+            principal_id,
+            &uri,
+            Some(RUNTIME_CUSTODY_CAPSULE_MIME),
+            None,
+            true,
+            &bytes,
+        ) {
+            Ok(_) => return Ok(uri),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| anyhow!("library could not write the protected capsule")))
+}
+
+/// What a `.ddrm` says about itself.
+///
+/// A capsule is the item for an owned protected asset however it was acquired,
+/// and a buyer never publishes anything -- so there is no publish record to
+/// read this from, and inventing one would assert a publish that never
+/// happened. The capsule is self-describing instead, which is also what lets an
+/// asset be repaired by writing its file.
+///
+/// Nothing here is trusted as authority. It decides which viewer opens and what
+/// the Library shows; whether this principal may open it at all is the
+/// entitlement check, which answers from the chain. A hand-written capsule
+/// therefore buys nothing: it can only name a mint whose open is refused.
+fn runtime_custody_capsule_identity_metadata(
+    data_dir: &Path,
+    principal_id: &str,
+    target: &LibraryTarget,
+    name: &str,
+) -> Option<Value> {
+    if !name.to_ascii_lowercase().ends_with(".ddrm") {
+        return None;
+    }
+    let metadata = fs::metadata(&target.path).ok()?;
+    if !metadata.is_file() || metadata.len() > RUNTIME_CUSTODY_CAPSULE_MAX_BYTES {
+        return None;
+    }
+    // Read it the way the Library reads any of its files: what is on disk is a
+    // principal-root object carrying the document, not the document itself.
+    let capsule: Value =
+        serde_json::from_slice(&read_library_file_bytes(data_dir, principal_id, target).ok()?)
+            .ok()?;
+    if capsule.get("schema").and_then(Value::as_str)
+        != Some(crate::protected_content_runtime::RUNTIME_CUSTODY_CAPSULE_SCHEMA_V1)
+    {
+        return None;
+    }
+    // Capsules written before the metadata document was embedded spell these
+    // in snake_case. They are on real disks and must keep opening, so both
+    // spellings are read rather than migrating every file to find out.
+    let field = |camel: &str, snake: &str| {
+        capsule
+            .get(camel)
+            .or_else(|| capsule.get(snake))
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
+    Some(json!({
+        "schema": "elastos.library.protected-content-identity/v1",
+        "content_id": field("contentId", "content_id"),
+        "mint_id": field("mintId", "mint_id"),
+        "kid": field("kid", "kid"),
+        "token_id": field("tokenId", "token_id"),
+        "ledger": field("ledger", "ledger"),
+        "authority": field("authority", "authority"),
+        "asset_mime": field("contentType", "asset_mime"),
+        "acquisition": field("acquisition", "acquisition"),
+        "published_cid": field("contentCid", "content_cid"),
+    }))
 }
 
 fn runtime_custody_library_identity_metadata(record: &LibraryPublishRecord) -> Option<Value> {
@@ -7517,114 +8575,240 @@ fn runtime_custody_library_identity_metadata(record: &LibraryPublishRecord) -> O
 
 fn published_content_security(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     target: &LibraryTarget,
 ) -> anyhow::Result<Value> {
     Ok(json!({
         "schema": "elastos.library.published-content-security/v1",
         "object_uri": target.uri,
-        "source_storage": published_source_storage(data_dir, principal_id, target)?,
+        "source_storage": published_source_storage(data_dir, context)?,
         "published_payload": "plain_content",
         "key_release_required": false,
-        "status": "not_required_for_plain_published_content",
-        "required_providers": protected_content_provider_requirements(false),
-        "next": "Publishing currently materializes a plain content payload through content-provider. Encrypted recipient payloads require drm/rights/key/decrypt providers and encrypted-content publish mode."
+        "status": "plain_published_content",
+        "protected_content": "runtime_custody_publish_only",
+        "next": "Publishing materializes a plain content payload through content-provider. Protected content is published through Runtime custody publish."
     }))
 }
 
 fn validate_runtime_custody_publish_input(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     target: &LibraryTarget,
     protection: LibraryPublishProtectionRequest,
 ) -> anyhow::Result<LoadedRuntimeCustodyPublishInput> {
-    let LibraryPublishProtectionRequest::RuntimeCustody { copies, price } = protection;
+    let LibraryPublishProtectionRequest::RuntimeCustody(terms) = protection else {
+        bail!(RUNTIME_CUSTODY_PUBLISH_INPUT_INVALID_MESSAGE);
+    };
+    let RuntimeCustodyPublishTerms {
+        copies,
+        price,
+        channel,
+        pay_token,
+        listing,
+        new_attempt,
+        pool_did,
+    } = *terms;
+    // The channel is the creator's choice and there is no default to fall back
+    // on. Publishing into whichever channel a deployment happens to name is
+    // the behaviour this replaces, so a mint that names none is refused here
+    // rather than quietly settling somewhere.
+    let channel = channel.trim().to_ascii_lowercase();
+    if !is_evm_address(&channel) {
+        bail!(RUNTIME_CUSTODY_PUBLISH_INPUT_INVALID_MESSAGE);
+    }
+    let pay_token = match pay_token.as_deref().map(str::trim) {
+        None | Some("") => String::new(),
+        Some(pay_token) => {
+            let pay_token = pay_token.to_ascii_lowercase();
+            if !is_evm_address(&pay_token) {
+                bail!(RUNTIME_CUSTODY_PUBLISH_INPUT_INVALID_MESSAGE);
+            }
+            pay_token
+        }
+    };
     let target_metadata = fs::symlink_metadata(&target.path)
         .map_err(|_| anyhow!(RUNTIME_CUSTODY_PUBLISH_INPUT_INVALID_MESSAGE))?;
     if target_metadata.file_type().is_symlink() || !target_metadata.is_file() {
         bail!(RUNTIME_CUSTODY_PUBLISH_INPUT_INVALID_MESSAGE);
     }
-    let _ = (data_dir, principal_id);
-    Ok(LoadedRuntimeCustodyPublishInput { copies, price })
+    let _ = (data_dir, context);
+    let listing = listing.map(validate_runtime_custody_listing).transpose()?;
+    let pool_did = pool_did
+        .map(|did| did.trim().to_string())
+        .filter(|did| !did.is_empty());
+    if pool_did.as_deref().is_some_and(|did| {
+        elastos_protected_content_contracts::PoolDidV1::parse_did_key(did).is_err()
+    }) {
+        bail!(RUNTIME_CUSTODY_PUBLISH_INPUT_INVALID_MESSAGE);
+    }
+    Ok(LoadedRuntimeCustodyPublishInput {
+        copies,
+        price,
+        channel,
+        pay_token,
+        listing,
+        new_attempt,
+        pool_did,
+    })
 }
 
-fn protected_content_sealed_object_from_security(
-    content_security: &Value,
-) -> anyhow::Result<SealedObjectV1> {
-    let sealed = content_security
-        .get("sealed_object")
-        .cloned()
-        .ok_or_else(|| anyhow!("protected content security missing sealed_object"))?;
-    serde_json::from_value(sealed).context("protected content sealed_object is invalid")
+/// The publish input a resume runs with, read from the mint's own record.
+///
+/// The creator tail takes its terms from the record when resuming and reads
+/// none of these; they are filled from it only so that every stage before the
+/// tail sees the same terms the record holds rather than blanks.
+fn resumed_runtime_custody_publish_input(
+    data_dir: &Path,
+    context: &LibraryContext<'_>,
+    target: &LibraryTarget,
+) -> anyhow::Result<LoadedRuntimeCustodyPublishInput> {
+    let source_storage = published_source_storage(data_dir, context)?;
+    let recorded = crate::protected_content_runtime::runtime_custody_recorded_creator_terms(
+        data_dir,
+        context.principal_id(),
+        &target.uri,
+        source_storage,
+    )?;
+    Ok(LoadedRuntimeCustodyPublishInput {
+        copies: recorded.copies().to_string(),
+        price: recorded.price().to_string(),
+        channel: recorded.ledger().to_string(),
+        pay_token: recorded.pay_token().to_string(),
+        listing: None,
+        new_attempt: false,
+        // A resume keeps the pool its intent recorded (S7-lite T7.6).
+        pool_did: None,
+    })
 }
 
-fn normalized_key_release_policy(
-    policy: Option<&str>,
-    content_security: &Value,
-) -> anyhow::Result<Value> {
-    let policy = policy
+/// `0x` followed by exactly 40 hex digits.
+fn is_evm_address(value: &str) -> bool {
+    let Some(body) = value.strip_prefix("0x") else {
+        return false;
+    };
+    body.len() == 40 && body.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Validate creator-supplied listing terms, failing closed on each rule.
+///
+/// Every one of these is a claim the listing will make publicly, so an invalid
+/// one is refused rather than normalised: a silently corrected royalty split or
+/// a dropped over-size thumbnail produces a listing that says something the
+/// creator did not ask for. Nothing here is logged — it is the creator's own
+/// title, description and payees.
+fn validate_runtime_custody_listing(
+    listing: LibraryPublishListingRequest,
+) -> anyhow::Result<RuntimeCustodyListingTerms> {
+    let title = listing.title.trim().to_string();
+    if title.is_empty() {
+        bail!(RUNTIME_CUSTODY_PUBLISH_INPUT_INVALID_MESSAGE);
+    }
+
+    let thumbnail = match listing.thumbnail {
+        None => None,
+        Some(thumbnail) => {
+            let mime = thumbnail.mime.trim().to_ascii_lowercase();
+            if !mime.starts_with("image/") {
+                bail!(RUNTIME_CUSTODY_PUBLISH_INPUT_INVALID_MESSAGE);
+            }
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(thumbnail.bytes_base64.trim())
+                .map_err(|_| anyhow!(RUNTIME_CUSTODY_PUBLISH_INPUT_INVALID_MESSAGE))?;
+            if bytes.is_empty() || bytes.len() > RUNTIME_CUSTODY_THUMBNAIL_MAX_BYTES {
+                bail!(RUNTIME_CUSTODY_PUBLISH_INPUT_INVALID_MESSAGE);
+            }
+            Some(RuntimeCustodyListingThumbnail { mime, bytes })
+        }
+    };
+
+    // An empty split is not "no royalties": it is a caller that did not say.
+    // Absent stays absent; present must be exactly what the chain applies.
+    let mut royalties = Vec::with_capacity(listing.royalties.len());
+    if !listing.royalties.is_empty() {
+        let mut total: u32 = 0;
+        for royalty in listing.royalties {
+            let address = royalty.address.trim().to_ascii_lowercase();
+            // 0x + 40 lowercase hex. Kept local rather than reaching into the
+            // gateway's wallet module: this validates a creator-supplied payee
+            // for a metadata document, not a wallet the Runtime will act on.
+            if !is_evm_address(&address) {
+                bail!(RUNTIME_CUSTODY_PUBLISH_INPUT_INVALID_MESSAGE);
+            }
+            if royalty.units == 0 {
+                bail!(RUNTIME_CUSTODY_PUBLISH_INPUT_INVALID_MESSAGE);
+            }
+            total = total
+                .checked_add(royalty.units)
+                .ok_or_else(|| anyhow!(RUNTIME_CUSTODY_PUBLISH_INPUT_INVALID_MESSAGE))?;
+            royalties.push(RuntimeCustodyListingRoyalty {
+                address,
+                units: royalty.units,
+            });
+        }
+        if total != RUNTIME_CUSTODY_ROYALTY_TOTAL_UNITS {
+            bail!(RUNTIME_CUSTODY_PUBLISH_INPUT_INVALID_MESSAGE);
+        }
+    }
+
+    let access_method = match listing.access_method.as_deref().map(str::trim) {
+        None | Some("") | Some("buy_once") => {
+            elastos_protected_content_runtime::RuntimeMintAccessMethod::BuyOnce
+        }
+        Some("free") => elastos_protected_content_runtime::RuntimeMintAccessMethod::Free,
+        Some("buy_and_resell") => {
+            elastos_protected_content_runtime::RuntimeMintAccessMethod::BuyAndResell
+        }
+        Some(_) => bail!(RUNTIME_CUSTODY_PUBLISH_INPUT_INVALID_MESSAGE),
+    };
+    // The cut belongs to exactly one method. Anywhere else it would be
+    // accepted and then never encoded; on resale its absence shifts the ABI
+    // layout the operative factory decodes positionally.
+    match (access_method, listing.reseller_cut) {
+        (elastos_protected_content_runtime::RuntimeMintAccessMethod::BuyAndResell, Some(cut))
+            if cut <= elastos_protected_content_runtime::RUNTIME_MINT_RESELLER_CUT_MAX => {}
+        (_, None)
+            if access_method
+                != elastos_protected_content_runtime::RuntimeMintAccessMethod::BuyAndResell => {}
+        _ => bail!(RUNTIME_CUSTODY_PUBLISH_INPUT_INVALID_MESSAGE),
+    }
+    // A free mint creates no operative, so it has no royalty share to split.
+    if !access_method.is_paid() && !royalties.is_empty() {
+        bail!(RUNTIME_CUSTODY_PUBLISH_INPUT_INVALID_MESSAGE);
+    }
+
+    Ok(RuntimeCustodyListingTerms {
+        title,
+        description: listing.description.trim().to_string(),
+        category: listing.category.trim().to_string(),
+        tags: listing
+            .tags
+            .into_iter()
+            .map(|tag| tag.trim().to_string())
+            .filter(|tag| !tag.is_empty())
+            .collect(),
+        thumbnail,
+        royalties,
+        access_method,
+        reseller_cut: listing.reseller_cut,
+
+        adult: listing.adult,
+        licensing: listing.licensing,
+        legal_attestation: listing.legal_attestation,
+    })
+}
+
+fn normalized_key_release_policy(policy: Option<&str>) -> anyhow::Result<Value> {
+    match policy
         .map(str::trim)
         .filter(|policy| !policy.is_empty())
-        .unwrap_or("auto");
-    let content_requires_key_release = content_security
-        .get("key_release_required")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    match policy {
-        "auto" if content_requires_key_release => {
-            protected_content_key_release_policy(content_security)
-        }
-        "auto" | "none" | "plain_published_content" => Ok(json!({
-            "schema": "elastos.library.key-release/v1",
-            "required": false,
-            "status": content_security
-                .get("status")
-                .and_then(Value::as_str)
-                .unwrap_or("not_required_for_plain_published_content"),
-            "published_payload": content_security
-                .get("published_payload")
-                .and_then(Value::as_str)
-                .unwrap_or("plain_content"),
-            "source_storage": content_security
-                .get("source_storage")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown"),
-            "required_providers": protected_content_provider_requirements(false),
-            "next": "No recipient key release is needed for the current plain published payload. Encrypted recipient payloads require drm/rights/key/decrypt providers."
-        })),
-        "recipient_key_release" | "protected_content" | "encrypted_recipient"
-            if content_requires_key_release =>
-        {
-            protected_content_key_release_policy(content_security)
-        }
+        .unwrap_or("auto")
+    {
+        "auto" | "none" | "plain_published_content" => Ok(default_share_key_release()),
         "recipient_key_release" | "protected_content" | "encrypted_recipient" => bail!(
-            "recipient key release requires drm/rights/key/decrypt providers and encrypted-content publish mode"
+            "protected content is published through Runtime custody publish; it is not a Library share key-release policy"
         ),
         _ => bail!("unsupported library key_release_policy"),
     }
-}
-
-fn protected_content_key_release_policy(content_security: &Value) -> anyhow::Result<Value> {
-    let sealed_object = protected_content_sealed_object_from_security(content_security)?;
-    Ok(json!({
-        "schema": "elastos.library.key-release/v1",
-        "required": true,
-        "status": "provider_receipt_chain_required",
-        "published_payload": content_security
-            .get("published_payload")
-            .and_then(Value::as_str)
-            .unwrap_or("protected_content"),
-        "payload_cid": sealed_object.payload_cid,
-        "sealed_cid": content_security
-            .get("sealed_cid")
-            .cloned()
-            .unwrap_or(Value::Null),
-        "viewer_interface": sealed_object.viewer.required_interface,
-        "key_envelope": sealed_object.key_envelope,
-        "required_providers": protected_content_provider_requirements(true),
-        "authority_boundary": "Library records the recipient grant; drm/rights/key/decrypt providers must issue receipts before a viewer opens protected content.",
-        "next": "Runtime shared_access must invoke drm, rights, key, and decrypt providers before returning a protected viewer session."
-    }))
 }
 
 fn record_availability_label(record: Option<&LibraryPublishRecord>) -> String {
@@ -7685,40 +8869,24 @@ fn normalized_share_policy(policy: Option<&str>, public_link: bool) -> anyhow::R
 }
 
 fn share_remote_enforcement_contract(policy: &str, key_release: &Value) -> Value {
-    let key_release_required = key_release
-        .get("required")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
     let recipient_proof_required = policy == "recipient_scoped";
     json!({
         "schema": "elastos.library.remote-access-policy/v1",
         "policy": policy,
         "provider_gate": "object-provider shared_access",
         "recipient_proof_required": recipient_proof_required,
-        "key_release_required": key_release_required,
+        "key_release_required": false,
         "key_release_status": key_release
             .get("status")
             .and_then(Value::as_str)
-            .unwrap_or("unknown"),
-        "required_providers": protected_content_provider_requirements(key_release_required),
-        "provider_invocation": {
-            "drm": "drm-provider.open",
-            "rights": "rights-provider.has_access_by_content_id",
-            "key": "key-provider.release",
-            "decrypt": "decrypt-provider.open_session",
-            "transport": "Carrier provider invocation when encrypted payloads are enabled"
-        },
-        "plain_content_fetch": !key_release_required,
-        "status": if key_release_required {
-            "blocked_until_drm_rights_key_decrypt_providers"
-        } else if recipient_proof_required {
+            .unwrap_or("not_required_for_plain_published_content"),
+        "plain_content_fetch": true,
+        "status": if recipient_proof_required {
             "recipient_proof_enforced_by_runtime"
         } else {
             "public_link_ready"
         },
-        "next": if key_release_required {
-            "Attach drm/rights/key/decrypt providers before releasing encrypted payload keys."
-        } else if recipient_proof_required {
+        "next": if recipient_proof_required {
             "Remote recipients must present a Runtime recipient proof before object-provider returns the shared open contract."
         } else {
             "Published plain content is available to holders of the content URI."
@@ -7821,7 +8989,9 @@ fn validate_shared_access_recipient_proof(
         .ok_or_else(|| {
             anyhow!("library shared_access recipient_proof requires proof_binding_id")
         })?;
-    if !proof_binding_id.starts_with("proof:passkey:") {
+    if !proof_binding_id.starts_with("proof:passkey:")
+        && !proof_binding_id.starts_with("proof:signin-wallet:")
+    {
         bail!("library shared_access recipient_proof requires passkey proof binding");
     }
     let claimed = proof
@@ -7891,10 +9061,6 @@ fn shared_access_open_contract(
     key_release: &Value,
     recipient_proof_verified: bool,
 ) -> Value {
-    let key_release_required = key_release
-        .get("required")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
     json!({
         "schema": "elastos.library.shared-open/v1",
         "uri": format!("elastos://{}", record.cid),
@@ -7910,25 +9076,17 @@ fn shared_access_open_contract(
             .and_then(Value::as_str)
             .unwrap_or("plain_content"),
         "recipient_proof_verified": recipient_proof_verified,
-        "key_release_required": key_release_required,
-        "drm_provider_required": key_release_required,
-        "rights_provider_required": key_release_required,
-        "key_provider_required": key_release_required,
-        "decrypt_provider_required": key_release_required,
-        "required_providers": protected_content_provider_requirements(key_release_required),
-        "status": if key_release_required {
-            "blocked_until_drm_rights_key_decrypt_providers"
-        } else {
-            "ready_for_plain_content_fetch"
-        },
+        "key_release_required": false,
+        "status": "ready_for_plain_content_fetch",
         "remote_enforcement": share_remote_enforcement_contract(policy, key_release),
     })
 }
 
-fn library_roots(data_dir: &Path, principal_id: &str) -> anyhow::Result<Vec<LibraryRoot>> {
-    let root = crate::auth::ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal_id)?
-        .localhost_root()
-        .to_string();
+fn library_roots_in_context(
+    data_dir: &Path,
+    context: &LibraryContext<'_>,
+) -> anyhow::Result<Vec<LibraryRoot>> {
+    let root = context.root().to_string();
     let mut roots: Vec<_> = [
         ("home", "Home", root.clone(), "principal-root"),
         ("desktop", "Desktop", format!("{root}/Desktop"), "directory"),
@@ -7945,6 +9103,7 @@ fn library_roots(data_dir: &Path, principal_id: &str) -> anyhow::Result<Vec<Libr
             "directory",
         ),
         ("videos", "Videos", format!("{root}/Videos"), "directory"),
+        ("music", "Music", format!("{root}/Music"), "directory"),
         (
             "downloads",
             "Downloads",
@@ -7964,7 +9123,7 @@ fn library_roots(data_dir: &Path, principal_id: &str) -> anyhow::Result<Vec<Libr
         // The Public place says whether it holds items, so Library can list
         // it only while it does.
         let metadata = (id == "public").then(|| {
-            let (empty, item_count) = root_item_state(data_dir, principal_id, &uri);
+            let (empty, item_count) = root_item_state_in_context(data_dir, context, &uri);
             json!({
                 "schema": "elastos.library.public-root/v1",
                 "empty": empty,
@@ -7982,7 +9141,7 @@ fn library_roots(data_dir: &Path, principal_id: &str) -> anyhow::Result<Vec<Libr
     })
     .collect();
     let trash_uri = format!("{root}/.Trash");
-    let (empty, item_count) = root_item_state(data_dir, principal_id, &trash_uri);
+    let (empty, item_count) = root_item_state_in_context(data_dir, context, &trash_uri);
     roots.push(LibraryRoot {
         schema: LIBRARY_ROOT_SCHEMA,
         id: "trash",
@@ -7998,8 +9157,12 @@ fn library_roots(data_dir: &Path, principal_id: &str) -> anyhow::Result<Vec<Libr
     Ok(roots)
 }
 
-fn root_item_state(data_dir: &Path, principal_id: &str, uri: &str) -> (bool, usize) {
-    let Ok(target) = library_target(data_dir, principal_id, uri) else {
+fn root_item_state_in_context(
+    data_dir: &Path,
+    context: &LibraryContext<'_>,
+    uri: &str,
+) -> (bool, usize) {
+    let Ok(target) = library_target_in_context(data_dir, context, uri) else {
         return (true, 0);
     };
     let Ok(entries) = fs::read_dir(&target.path) else {
@@ -8009,14 +9172,14 @@ fn root_item_state(data_dir: &Path, principal_id: &str, uri: &str) -> (bool, usi
     (count == 0, count)
 }
 
-fn move_library_object(
+fn move_library_object_in_context(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     from_uri: &str,
     to_uri: &str,
 ) -> anyhow::Result<()> {
-    let from = library_target(data_dir, principal_id, from_uri)?;
-    let to = library_target(data_dir, principal_id, to_uri)?;
+    let from = library_target_in_context(data_dir, context, from_uri)?;
+    let to = library_target_in_context(data_dir, context, to_uri)?;
     if !from.path.exists() {
         bail!("library source object not found");
     }
@@ -8026,21 +9189,21 @@ fn move_library_object(
     let rule = StartWalkRule::new(data_dir, &to.localhost_root);
     rule.tree(&from.path, &to.uri)?;
     if from.path.is_dir() {
-        move_library_directory(data_dir, principal_id, &rule, &from, &to)?;
+        move_library_directory_in_context(data_dir, context, &rule, &from, &to)?;
     } else {
-        move_library_file(data_dir, principal_id, &rule, &from, &to)?;
+        move_library_file_in_context(data_dir, context, &rule, &from, &to)?;
     }
     Ok(())
 }
 
-fn copy_library_object(
+fn copy_library_object_in_context(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     from_uri: &str,
     to_uri: &str,
 ) -> anyhow::Result<()> {
-    let from = library_target(data_dir, principal_id, from_uri)?;
-    let to = library_target(data_dir, principal_id, to_uri)?;
+    let from = library_target_in_context(data_dir, context, from_uri)?;
+    let to = library_target_in_context(data_dir, context, to_uri)?;
     if !from.path.exists() {
         bail!("library source object not found");
     }
@@ -8050,9 +9213,9 @@ fn copy_library_object(
     let rule = StartWalkRule::new(data_dir, &to.localhost_root);
     rule.tree(&from.path, &to.uri)?;
     if from.path.is_dir() {
-        copy_library_directory(data_dir, principal_id, &rule, &from, &to)?;
+        copy_library_directory_in_context(data_dir, context, &rule, &from, &to)?;
     } else {
-        copy_library_file(data_dir, principal_id, &rule, &from, &to)?;
+        copy_library_file_in_context(data_dir, context, &rule, &from, &to)?;
     }
     Ok(())
 }
@@ -8060,9 +9223,9 @@ fn copy_library_object(
 /// The copy and move writers check every path they create with `rule`, so a
 /// file or folder added to the source after `StartWalkRule::tree` cannot land
 /// deeper than Home starts with (#449).
-fn copy_library_directory(
+fn copy_library_directory_in_context(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     rule: &StartWalkRule,
     from: &LibraryTarget,
     to: &LibraryTarget,
@@ -8074,43 +9237,36 @@ fn copy_library_directory(
         let name = entry.file_name().to_string_lossy().to_string();
         let child_from_uri = format!("{}/{}", from.uri, name);
         let child_to_uri = format!("{}/{}", to.uri, name);
-        let child_from = library_target(data_dir, principal_id, &child_from_uri)?;
-        let child_to = library_target(data_dir, principal_id, &child_to_uri)?;
+        let child_from = library_target_in_context(data_dir, context, &child_from_uri)?;
+        let child_to = library_target_in_context(data_dir, context, &child_to_uri)?;
         if child_from.path.is_dir() {
-            copy_library_directory(data_dir, principal_id, rule, &child_from, &child_to)?;
+            copy_library_directory_in_context(data_dir, context, rule, &child_from, &child_to)?;
         } else {
-            copy_library_file(data_dir, principal_id, rule, &child_from, &child_to)?;
+            copy_library_file_in_context(data_dir, context, rule, &child_from, &child_to)?;
         }
     }
     Ok(())
 }
 
-fn copy_library_file(
+fn copy_library_file_in_context(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     rule: &StartWalkRule,
     from: &LibraryTarget,
     to: &LibraryTarget,
 ) -> anyhow::Result<()> {
     rule.file(&to.uri)?;
-    let bytes = read_library_file_bytes(data_dir, principal_id, from)?;
+    let bytes = read_library_file_bytes_in_context(data_dir, context, from)?;
     if let Some(parent) = to.path.parent() {
         fs::create_dir_all(parent)?;
     }
-    crate::auth::write_principal_root_object(
-        data_dir,
-        principal_id,
-        &to.localhost_root,
-        &to.uri,
-        &to.path,
-        &bytes,
-    )?;
+    context.write(data_dir, &to.uri, &to.path, &bytes, false)?;
     Ok(())
 }
 
-fn move_library_directory(
+fn move_library_directory_in_context(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     rule: &StartWalkRule,
     from: &LibraryTarget,
     to: &LibraryTarget,
@@ -8122,52 +9278,45 @@ fn move_library_directory(
         let name = entry.file_name().to_string_lossy().to_string();
         let child_from_uri = format!("{}/{}", from.uri, name);
         let child_to_uri = format!("{}/{}", to.uri, name);
-        let child_from = library_target(data_dir, principal_id, &child_from_uri)?;
-        let child_to = library_target(data_dir, principal_id, &child_to_uri)?;
+        let child_from = library_target_in_context(data_dir, context, &child_from_uri)?;
+        let child_to = library_target_in_context(data_dir, context, &child_to_uri)?;
         if child_from.path.is_dir() {
-            move_library_directory(data_dir, principal_id, rule, &child_from, &child_to)?;
+            move_library_directory_in_context(data_dir, context, rule, &child_from, &child_to)?;
         } else {
-            move_library_file(data_dir, principal_id, rule, &child_from, &child_to)?;
+            move_library_file_in_context(data_dir, context, rule, &child_from, &child_to)?;
         }
     }
     fs::remove_dir(&from.path)?;
     Ok(())
 }
 
-fn move_library_file(
+fn move_library_file_in_context(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     rule: &StartWalkRule,
     from: &LibraryTarget,
     to: &LibraryTarget,
 ) -> anyhow::Result<()> {
     rule.file(&to.uri)?;
-    let bytes = read_library_file_bytes(data_dir, principal_id, from)?;
+    let bytes = read_library_file_bytes_in_context(data_dir, context, from)?;
     if let Some(parent) = to.path.parent() {
         fs::create_dir_all(parent)?;
     }
-    crate::auth::write_principal_root_object(
-        data_dir,
-        principal_id,
-        &to.localhost_root,
-        &to.uri,
-        &to.path,
-        &bytes,
-    )?;
+    context.write(data_dir, &to.uri, &to.path, &bytes, false)?;
     fs::remove_file(&from.path)?;
-    move_publish_record(data_dir, principal_id, &from.uri, &to.uri)
+    move_publish_record_in_context(data_dir, context, &from.uri, &to.uri)
 }
 
-fn check_revision(
+fn check_revision_in_context(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     uri: &str,
     expected: Option<&str>,
 ) -> anyhow::Result<()> {
     let Some(expected) = expected.filter(|value| !value.trim().is_empty()) else {
         return Ok(());
     };
-    let object = library_object(data_dir, principal_id, uri)?;
+    let object = library_object_in_context(data_dir, context, uri)?;
     if object.revision != expected {
         bail!("library object revision precondition failed");
     }
@@ -8179,14 +9328,14 @@ fn child_uri(parent_uri: &str, name: &str) -> anyhow::Result<String> {
     Ok(format!("{}/{}", parent_uri.trim_end_matches('/'), name))
 }
 
-fn unique_child_uri(
+fn unique_child_uri_in_context(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     parent_uri: &str,
     name: &str,
 ) -> anyhow::Result<String> {
     let mut candidate = child_uri(parent_uri, name)?;
-    if !library_target(data_dir, principal_id, &candidate)?
+    if !library_target_in_context(data_dir, context, &candidate)?
         .path
         .exists()
     {
@@ -8206,7 +9355,7 @@ fn unique_child_uri(
             format!("{stem} ({suffix}).{ext}")
         };
         candidate = child_uri(parent_uri, &fallback)?;
-        if !library_target(data_dir, principal_id, &candidate)?
+        if !library_target_in_context(data_dir, context, &candidate)?
             .path
             .exists()
         {
@@ -8250,9 +9399,9 @@ fn is_trash_child_uri(localhost_root: &str, uri: &str) -> bool {
         .is_some_and(|rest| !rest.is_empty())
 }
 
-fn restore_uri_from_trash_record(
+fn restore_uri_from_trash_record_in_context(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     trash_target: &LibraryTarget,
     trash_record: Option<&LibraryTrashRecord>,
 ) -> anyhow::Result<String> {
@@ -8265,7 +9414,7 @@ fn restore_uri_from_trash_record(
         .next()
         .filter(|name| !name.is_empty())
         .unwrap_or(record.original_name.as_str());
-    unique_child_uri(data_dir, principal_id, parent_uri, name)
+    unique_child_uri_in_context(data_dir, context, parent_uri, name)
 }
 
 fn trash_record_uri(localhost_root: &str, trash_uri: &str) -> String {
@@ -8273,35 +9422,25 @@ fn trash_record_uri(localhost_root: &str, trash_uri: &str) -> String {
     format!("{localhost_root}/.AppData/LocalHost/.Runtime/Library/Trash/{digest}.json")
 }
 
-fn read_trash_record(
+fn read_trash_record_in_context(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     trash_uri: &str,
 ) -> anyhow::Result<LibraryTrashRecord> {
-    let root = crate::auth::ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal_id)?
-        .localhost_root()
-        .to_string();
+    let root = context.root().to_string();
     let record_uri = trash_record_uri(&root, trash_uri);
     let record_path = rooted_localhost_fs_path(data_dir, &record_uri)
         .ok_or_else(|| anyhow!("invalid library Trash record path"))?;
-    let bytes = crate::auth::read_principal_root_object(
-        data_dir,
-        principal_id,
-        &root,
-        &record_uri,
-        &record_path,
-    )?;
+    let bytes = context.read(data_dir, &record_uri, &record_path)?;
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-fn write_trash_record(
+fn write_trash_record_in_context(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     record: &LibraryTrashRecord,
 ) -> anyhow::Result<()> {
-    let root = crate::auth::ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal_id)?
-        .localhost_root()
-        .to_string();
+    let root = context.root().to_string();
     let record_uri = trash_record_uri(&root, &record.trash_uri);
     let record_path = rooted_localhost_fs_path(data_dir, &record_uri)
         .ok_or_else(|| anyhow!("invalid library Trash record path"))?;
@@ -8309,29 +9448,15 @@ fn write_trash_record(
         fs::create_dir_all(parent)?;
     }
     let bytes = serde_json::to_vec_pretty(record)?;
-    crate::auth::write_principal_root_object(
-        data_dir,
-        principal_id,
-        &root,
-        &record_uri,
-        &record_path,
-        &bytes,
-    )
+    context.write(data_dir, &record_uri, &record_path, &bytes, false)
 }
 
-fn remove_trash_record(data_dir: &Path, principal_id: &str, trash_uri: &str) -> anyhow::Result<()> {
-    let root = crate::auth::ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal_id)?
-        .localhost_root()
-        .to_string();
-    remove_trash_record_with_root(data_dir, principal_id, &root, trash_uri)
-}
-
-fn remove_trash_record_with_root(
+fn remove_trash_record_in_context(
     data_dir: &Path,
-    _principal_id: &str,
-    root: &str,
+    context: &LibraryContext<'_>,
     trash_uri: &str,
 ) -> anyhow::Result<()> {
+    let root = context.root();
     let record_uri = trash_record_uri(root, trash_uri);
     let record_path = rooted_localhost_fs_path(data_dir, &record_uri)
         .ok_or_else(|| anyhow!("invalid library Trash record path"))?;
@@ -8350,25 +9475,22 @@ fn publish_record_uri(localhost_root: &str, object_uri: &str) -> String {
     format!("{localhost_root}/.AppData/LocalHost/.Runtime/Library/Published/{digest}.json")
 }
 
-fn read_publish_record(
+fn read_publish_record_in_context(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     object_uri: &str,
 ) -> anyhow::Result<LibraryPublishRecord> {
-    let root = crate::auth::ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal_id)?
-        .localhost_root()
-        .to_string();
-    read_runtime_json_with_root(
+    let root = context.root().to_string();
+    read_runtime_json_with_root_in_context(
         data_dir,
-        principal_id,
-        &root,
+        context,
         &publish_record_uri(&root, object_uri),
     )
 }
 
-fn write_publish_record(
+fn write_publish_record_in_context(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     record: &LibraryPublishRecord,
 ) -> anyhow::Result<()> {
     // No public Library operation calls this for an unstored principal;
@@ -8376,23 +9498,20 @@ fn write_publish_record(
     // for that principal. A publication that ends leaves the index before
     // its record changes, and one that starts joins it after, so a crash
     // in between serves less, never more.
-    let root = crate::auth::ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal_id)?
-        .localhost_root()
-        .to_string();
+    let root = context.root().to_string();
     let active = record_is_published(record);
     if !active {
-        set_published_index_entry(data_dir, principal_id, record, false)?;
+        set_published_index_entry(data_dir, context.principal_id(), record, false)?;
     }
-    write_runtime_json_with_root(
+    write_runtime_json_with_root_in_context(
         data_dir,
-        principal_id,
-        &root,
+        context,
         &publish_record_uri(&root, &record.object_uri),
         record,
     )?;
     if active {
         stop_before_publish_index()?;
-        set_published_index_entry(data_dir, principal_id, record, true)?;
+        set_published_index_entry(data_dir, context.principal_id(), record, true)?;
     }
     Ok(())
 }
@@ -8420,16 +9539,113 @@ struct PublishedEntry {
     /// needs the key release a purchase grants.
     #[serde(default)]
     any_peer: bool,
+    /// STAB-21 (D4): a protected publication's metadata folder, whose
+    /// document names the cover that joins `cids` once it is read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    metadata_cid: Option<String>,
+    /// When that document was last read for its cover (0: never).
+    #[serde(default)]
+    cover_checked_at: u64,
 }
 
 impl PublishedEntry {
-    fn of(principal_id: &str, record: &LibraryPublishRecord) -> Self {
+    fn of(data_dir: &Path, principal_id: &str, record: &LibraryPublishRecord) -> Self {
+        let artifacts = ProtectedListingArtifacts::of(data_dir, record);
         Self {
             principal_id: principal_id.to_string(),
-            cids: record_shared_cids(record),
+            metadata_cid: artifacts
+                .as_ref()
+                .map(|artifacts| artifacts.metadata_cid.clone()),
+            cids: artifacts
+                .map(ProtectedListingArtifacts::cids)
+                .unwrap_or_else(|| record_shared_cids(data_dir, record)),
             any_peer: record_is_runtime_custody(record),
+            cover_checked_at: 0,
         }
     }
+}
+
+/// The document a protected item's metadata folder holds.
+pub(crate) const METADATA_DOCUMENT_PATH: &str = "metadata.json";
+/// The most of a metadata document read for its cover.
+pub(crate) const MAX_METADATA_DOCUMENT_BYTES: usize = 256 * 1024;
+/// How long a cover read that found none holds before the document is read
+/// again.
+const COVER_RECHECK_SECS: u64 = 10 * 60;
+
+/// STAB-21 (S4, D4): the cover a metadata document names (`image`, an
+/// `ipfs://` CID). The cover is public by nature: the document that names it
+/// is the on-chain tokenURI.
+pub(crate) fn cover_cid_named_by_metadata(document: &[u8]) -> Option<String> {
+    let document: Value = serde_json::from_slice(document).ok()?;
+    let cid = document
+        .get("image")
+        .and_then(Value::as_str)?
+        .strip_prefix("ipfs://")?
+        .split(['/', '?', '#'])
+        .next()?;
+    crate::carrier::validate_content_cid(cid).ok()?;
+    Some(cid.to_string())
+}
+
+/// STAB-21 (S4, D4): whether `cid` is the cover of a protected publication
+/// of this Home, a public, cover-only artifact served to any peer like the
+/// folder that names it. Each publication's cover is learnt once from its
+/// metadata document in this Home's store and kept in the index; a document
+/// that names none, or cannot be read now, is read again after a while.
+pub(crate) async fn published_cover_is_shared(
+    registry: &ProviderRegistry,
+    data_dir: &Path,
+    cid: &str,
+) -> bool {
+    let now = crate::auth::now_ts();
+    let pending: Vec<(String, String)> = {
+        let _guard = PUBLISHED_INDEX_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Ok(index) = load_published_index(data_dir) else {
+            return false;
+        };
+        index
+            .publications
+            .iter()
+            .filter(|(_, entry)| {
+                entry.any_peer && now.saturating_sub(entry.cover_checked_at) >= COVER_RECHECK_SECS
+            })
+            .filter_map(|(key, entry)| Some((key.clone(), entry.metadata_cid.clone()?)))
+            .collect()
+    };
+    for (key, metadata_cid) in pending {
+        let cover = match crate::content::fetch_verified_local_bytes_via_provider(
+            registry,
+            &metadata_cid,
+            Some(METADATA_DOCUMENT_PATH),
+            MAX_METADATA_DOCUMENT_BYTES,
+        )
+        .await
+        {
+            Ok(document) => cover_cid_named_by_metadata(&document),
+            Err(error) => {
+                tracing::debug!(
+                    cid = %metadata_cid,
+                    error = %format!("{error:#}"),
+                    "library: a protected publication's metadata document is unreadable; its cover is not shared yet"
+                );
+                None
+            }
+        };
+        if let Err(error) = update_published_index(data_dir, |index| {
+            if let Some(entry) = index.publications.get_mut(&key) {
+                entry.cover_checked_at = now;
+                if let Some(cover) = cover {
+                    entry.cids.insert(cover);
+                }
+            }
+        }) {
+            tracing::warn!(error = %error, "library: a publication's cover was not recorded");
+        }
+    }
+    published_cid_audience(data_dir, cid).is_some_and(|audience| audience.any_peer)
 }
 
 static PUBLISHED_INDEX_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -8482,20 +9698,115 @@ fn published_index_key(principal_id: &str, record: &LibraryPublishRecord) -> Str
     )))
 }
 
-/// The CIDs one publication shares: its content, and a protected
-/// publication's listing.
-fn record_shared_cids(record: &LibraryPublishRecord) -> BTreeSet<String> {
+/// The CIDs one publication shares: a protected publication's artifact set,
+/// or a Library publication's content. A protected publication whose listing
+/// this Home cannot read shares its content and listing, as it always did.
+fn record_shared_cids(data_dir: &Path, record: &LibraryPublishRecord) -> BTreeSet<String> {
+    if let Some(artifacts) = ProtectedListingArtifacts::of(data_dir, record) {
+        return artifacts.cids();
+    }
     let mut cids = BTreeSet::from([record.cid.clone()]);
-    if let Some(listing_cid) = record
+    if let Some(listing_cid) = record_listing_cid(record) {
+        cids.insert(listing_cid.to_string());
+    }
+    cids
+}
+
+/// The CID of the listing package a protected publication names.
+fn record_listing_cid(record: &LibraryPublishRecord) -> Option<&str> {
+    record
         .listing_uri
         .as_deref()
         .and_then(|uri| uri.strip_prefix("elastos://"))
         .and_then(|rest| rest.split(['/', '?', '#']).next())
         .filter(|cid| !cid.is_empty())
-    {
-        cids.insert(listing_cid.to_string());
+}
+
+/// What a protected publication shares with any peer: the sealed payload,
+/// the listing package, and the tokenURI metadata folder the listing names.
+/// The folder is public by nature -- it is the on-chain tokenURI, and the
+/// public metadata store publishes the same folder -- and a buyer's listing
+/// read starts from it, so its creator's Home serves it with the payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProtectedListingArtifacts {
+    content_cid: String,
+    listing_cid: String,
+    metadata_cid: String,
+}
+
+impl ProtectedListingArtifacts {
+    /// The artifact set of `record`, from the creator listing it names:
+    /// `None` for a Library publication, and for a protected one whose
+    /// listing this Home cannot read or that names another publication.
+    fn of(data_dir: &Path, record: &LibraryPublishRecord) -> Option<Self> {
+        if !record_is_runtime_custody(record) {
+            return None;
+        }
+        let listing_uri = record.listing_uri.as_deref()?;
+        let listing_cid = record_listing_cid(record)?;
+        let mint_id = record
+            .content_security
+            .get("mint_id")
+            .and_then(Value::as_str)
+            .and_then(|mint_id| {
+                crate::protected_content_runtime::parse_mint_id_hex(mint_id).ok()
+            })?;
+        let listing = match crate::protected_content_runtime::load_runtime_custody_listing(
+            data_dir, mint_id,
+        ) {
+            Ok(Some(listing)) => listing,
+            Ok(None) => {
+                tracing::warn!(
+                    cid = %record.cid,
+                    "library: a protected publication has no listing; its metadata folder is not shared"
+                );
+                return None;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    cid = %record.cid,
+                    %error,
+                    "library: a protected publication's listing is unreadable; its metadata folder is not shared"
+                );
+                return None;
+            }
+        };
+        if listing.origin.listing_uri() != Some(listing_uri)
+            || listing.package.content_cid != record.cid
+        {
+            tracing::warn!(
+                cid = %record.cid,
+                "library: a protected publication's listing names another publication; its metadata folder is not shared"
+            );
+            return None;
+        }
+        Some(Self::of_package(listing_cid, &listing.package))
     }
-    cids
+
+    /// The artifact set of the listing package published at `listing_cid`.
+    fn of_package(
+        listing_cid: &str,
+        package: &crate::protected_content_runtime::RuntimePortableListingPackage,
+    ) -> Self {
+        Self {
+            content_cid: package.content_cid.clone(),
+            listing_cid: listing_cid.to_string(),
+            metadata_cid: package.metadata_cid.clone(),
+        }
+    }
+
+    fn cids(self) -> BTreeSet<String> {
+        BTreeSet::from([self.content_cid, self.listing_cid, self.metadata_cid])
+    }
+}
+
+/// MEMBER-COPIES: the CIDs a pool member keeps for the listing package
+/// published at `listing_cid`, the same set its creator's Home shares.
+pub(crate) fn protected_listing_artifact_cids(
+    listing_cid: &str,
+    package: &crate::protected_content_runtime::RuntimePortableListingPackage,
+) -> BTreeSet<String> {
+    ProtectedListingArtifacts::of_package(listing_cid, package).cids()
 }
 
 fn set_published_index_entry(
@@ -8509,7 +9820,7 @@ fn set_published_index_entry(
         if active {
             index
                 .publications
-                .insert(key, PublishedEntry::of(principal_id, record));
+                .insert(key, PublishedEntry::of(data_dir, principal_id, record));
         } else {
             index.publications.remove(&key);
         }
@@ -8544,10 +9855,32 @@ pub(crate) fn published_cid_audience(data_dir: &Path, cid: &str) -> Option<Publi
     (!audience.principals.is_empty()).then_some(audience)
 }
 
+/// Every CID this Home's own publications name, from the published index
+/// (rebuilt from the publish records at start). An index that cannot be read
+/// is an error, so a caller never gives up a pin on a guess.
+pub(crate) fn published_cids(data_dir: &Path) -> anyhow::Result<BTreeSet<String>> {
+    let _guard = PUBLISHED_INDEX_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Ok(load_published_index(data_dir)?
+        .publications
+        .into_values()
+        .flat_map(|entry| entry.cids)
+        .collect())
+}
+
 #[cfg(unix)]
 #[cfg(test)]
 pub(crate) fn cid_is_published_here(data_dir: &Path, cid: &str) -> bool {
     published_cid_audience(data_dir, cid).is_some()
+}
+
+/// Leaves the published CID index unreadable, as a damaged file would.
+#[cfg(test)]
+pub(crate) fn break_published_index_for_test(data_dir: &Path) {
+    let path = published_index_path(data_dir);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, b"not a published index").unwrap();
 }
 
 /// Rewrites `object_uri`'s publish record as alpha.25 withdrew it after an
@@ -8586,7 +9919,7 @@ pub fn reconcile_published_cids(data_dir: &Path) {
             if record_is_published(&record) {
                 publications.insert(
                     published_index_key(principal, &record),
-                    PublishedEntry::of(principal, &record),
+                    PublishedEntry::of(data_dir, principal, &record),
                 );
             }
         }
@@ -8609,6 +9942,8 @@ pub(crate) fn publish_cid_for_test(data_dir: &Path, cid: &str) {
                 principal_id: "test".to_string(),
                 cids: BTreeSet::from([cid.to_string()]),
                 any_peer: true,
+                metadata_cid: None,
+                cover_checked_at: 0,
             },
         );
     })
@@ -8626,6 +9961,8 @@ pub(crate) fn publish_cid_for_contacts_for_test(data_dir: &Path, principal_id: &
                 principal_id: principal_id.to_string(),
                 cids: BTreeSet::from([cid.to_string()]),
                 any_peer: false,
+                metadata_cid: None,
+                cover_checked_at: 0,
             },
         );
     })
@@ -8641,14 +9978,12 @@ pub(crate) fn withdraw_cid_for_test(data_dir: &Path, cid: &str) {
     .unwrap();
 }
 
-fn remove_publish_record(
+fn remove_publish_record_in_context(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     object_uri: &str,
 ) -> anyhow::Result<()> {
-    let root = crate::auth::ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal_id)?
-        .localhost_root()
-        .to_string();
+    let root = context.root().to_string();
     remove_runtime_file(data_dir, &publish_record_uri(&root, object_uri))
 }
 
@@ -8657,28 +9992,28 @@ fn remove_publish_record(
 ///
 /// The old record goes before the new one, and the index names the new place
 /// only inside that write. A crash in between leaves one record or none.
-fn move_publish_record(
+fn move_publish_record_in_context(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     from_uri: &str,
     to_uri: &str,
 ) -> anyhow::Result<()> {
-    let Ok(mut record) = read_publish_record(data_dir, principal_id, from_uri) else {
+    let Ok(mut record) = read_publish_record_in_context(data_dir, context, from_uri) else {
         return Ok(());
     };
     if record_is_runtime_custody(&record) {
         return Ok(());
     }
     if record_is_published(&record) {
-        set_published_index_entry(data_dir, principal_id, &record, false)?;
+        set_published_index_entry(data_dir, context.principal_id(), &record, false)?;
     }
-    remove_publish_record(data_dir, principal_id, from_uri)?;
+    remove_publish_record_in_context(data_dir, context, from_uri)?;
     stop_before_new_publish_record()?;
     record.object_uri = to_uri.to_string();
     if let Some(object_uri) = record.content_security.get_mut("object_uri") {
         *object_uri = Value::String(to_uri.to_string());
     }
-    write_publish_record(data_dir, principal_id, &record)
+    write_publish_record_in_context(data_dir, context, &record)
 }
 
 #[cfg(test)]
@@ -8729,20 +10064,17 @@ fn stop_before_publish_index() -> anyhow::Result<()> {
 
 /// Refuses to delete `uri` (a file, or a folder and everything in it) while it
 /// holds an active plain publication: Unpublish withdraws it first.
-fn refuse_deleting_published(data_dir: &Path, principal_id: &str, uri: &str) -> anyhow::Result<()> {
-    refuse_published_records(uri, &plain_publish_records(data_dir, principal_id))
-}
-
-fn refuse_deleting_published_with_root(
+fn refuse_deleting_published_in_context(
     data_dir: &Path,
-    principal_id: &str,
-    root: &str,
+    context: &LibraryContext<'_>,
     uri: &str,
 ) -> anyhow::Result<()> {
-    refuse_published_records(
-        uri,
-        &plain_publish_records_with_root(data_dir, principal_id, root),
-    )
+    // A store that refuses this authority would read no records and so treat
+    // published files as unpublished: its refusal stops the delete here. The
+    // existing store refuses nothing, so a missing records folder still means
+    // nothing is published.
+    context.guard_mutation()?;
+    refuse_published_records(uri, &plain_publish_records_in_context(data_dir, context))
 }
 
 fn refuse_published_records(uri: &str, records: &[LibraryPublishRecord]) -> anyhow::Result<()> {
@@ -8767,6 +10099,7 @@ fn refuse_published_records(uri: &str, records: &[LibraryPublishRecord]) -> anyh
     Ok(())
 }
 
+#[cfg(all(test, unix))]
 fn library_events(
     data_dir: &Path,
     principal_id: &str,
@@ -8774,14 +10107,22 @@ fn library_events(
     since: Option<u64>,
     limit: Option<usize>,
 ) -> anyhow::Result<Vec<LibraryEvent>> {
-    let root = crate::auth::ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal_id)?
-        .localhost_root()
-        .to_string();
+    let context = LibraryContext::existing(data_dir, principal_id)?;
+    library_events_in_context(data_dir, &context, uri_filter, since, limit)
+}
+
+fn library_events_in_context(
+    data_dir: &Path,
+    context: &LibraryContext<'_>,
+    uri_filter: Option<&str>,
+    since: Option<u64>,
+    limit: Option<usize>,
+) -> anyhow::Result<Vec<LibraryEvent>> {
     let uri_filter = uri_filter
-        .map(|uri| clean_library_uri(&root, uri))
+        .map(|uri| clean_library_uri(context.root(), uri))
         .transpose()?;
     let limit = limit.unwrap_or(64).clamp(1, MAX_LIBRARY_EVENTS);
-    let mut events = read_library_events_with_root(data_dir, principal_id, &root)?;
+    let mut events = read_library_events_with_root_in_context(data_dir, context)?;
     events.retain(|event| {
         since.map(|since| event.at > since).unwrap_or(true)
             && uri_filter
@@ -8796,28 +10137,14 @@ fn library_events(
     Ok(events)
 }
 
-fn append_library_event(
+fn append_library_event_in_context(
     data_dir: &Path,
-    principal_id: &str,
+    context: &LibraryContext<'_>,
     op: &str,
     uri: &str,
     details: Value,
 ) -> anyhow::Result<LibraryEvent> {
-    let root = crate::auth::ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal_id)?
-        .localhost_root()
-        .to_string();
-    append_library_event_with_root(data_dir, principal_id, &root, op, uri, details)
-}
-
-fn append_library_event_with_root(
-    data_dir: &Path,
-    principal_id: &str,
-    root: &str,
-    op: &str,
-    uri: &str,
-    details: Value,
-) -> anyhow::Result<LibraryEvent> {
-    let mut events = read_library_events_with_root(data_dir, principal_id, root)?;
+    let mut events = read_library_events_with_root_in_context(data_dir, context)?;
     let event = LibraryEvent {
         schema: LIBRARY_EVENT_SCHEMA.to_string(),
         event_id: library_event_id(op, uri, &details),
@@ -8831,16 +10158,16 @@ fn append_library_event_with_root(
         let keep_from = events.len() - MAX_LIBRARY_EVENTS;
         events.drain(0..keep_from);
     }
-    write_library_events_with_root(data_dir, principal_id, root, &events)?;
+    write_library_events_with_root_in_context(data_dir, context, &events)?;
     library_event_notifier().notify_waiters();
     Ok(event)
 }
 
-fn read_library_events_with_root(
+fn read_library_events_with_root_in_context(
     data_dir: &Path,
-    principal_id: &str,
-    root: &str,
+    context: &LibraryContext<'_>,
 ) -> anyhow::Result<Vec<LibraryEvent>> {
+    let root = context.root();
     let event_uri = library_event_log_uri(root);
     let event_path = rooted_localhost_fs_path(data_dir, &event_uri)
         .ok_or_else(|| anyhow!("invalid library event log path"))?;
@@ -8850,13 +10177,7 @@ fn read_library_events_with_root(
     if !event_path.exists() {
         return Ok(Vec::new());
     }
-    let bytes = crate::auth::read_principal_root_object(
-        data_dir,
-        principal_id,
-        root,
-        &event_uri,
-        &event_path,
-    )?;
+    let bytes = context.read(data_dir, &event_uri, &event_path)?;
     let text = String::from_utf8(bytes).context("library event log must be utf-8 jsonl")?;
     text.lines()
         .filter(|line| !line.trim().is_empty())
@@ -8864,12 +10185,12 @@ fn read_library_events_with_root(
         .collect()
 }
 
-fn write_library_events_with_root(
+fn write_library_events_with_root_in_context(
     data_dir: &Path,
-    principal_id: &str,
-    root: &str,
+    context: &LibraryContext<'_>,
     events: &[LibraryEvent],
 ) -> anyhow::Result<()> {
+    let root = context.root();
     let event_uri = library_event_log_uri(root);
     let event_path = rooted_localhost_fs_path(data_dir, &event_uri)
         .ok_or_else(|| anyhow!("invalid library event log path"))?;
@@ -8881,14 +10202,7 @@ fn write_library_events_with_root(
         serde_json::to_writer(&mut bytes, event)?;
         bytes.push(b'\n');
     }
-    crate::auth::write_principal_root_object(
-        data_dir,
-        principal_id,
-        root,
-        &event_uri,
-        &event_path,
-        &bytes,
-    )
+    context.write(data_dir, &event_uri, &event_path, &bytes, false)
 }
 
 fn library_event_log_uri(localhost_root: &str) -> String {
@@ -8975,34 +10289,74 @@ fn now_nanos() -> u128 {
         .as_nanos()
 }
 
+/// Content type for one Library object name.
+///
+/// The `video/*` and `audio/*` arms are load-bearing beyond metadata: they are
+/// the dispatch gate `library_publish` uses to route protected publishing to
+/// the ffmpeg-backed media provider instead of the EPC1 object path, so a
+/// media container missing here would be sealed as an object rather than
+/// transcoded (and, until the object open/read path lands, could not be opened
+/// at all). The media extensions are therefore taken from the provider's own
+/// accepted input rather than guessed: `capsules/media-provider/src/lib.rs`
+/// imposes no container restriction of its own (it runs `ffprobe`/`ffmpeg`
+/// over a generic `-i input.bin` and only requires a video stream), so the set
+/// below is ffmpeg's own container registry — the "Common extensions" line of
+/// `ffmpeg -h demuxer=<name>` / `ffmpeg -h muxer=<name>` (ffmpeg 7.1.1) for the
+/// A/V container formats. Image-only extensions that ffmpeg's `mov` demuxer
+/// also claims (`avif`, `heic`, `heif`) are deliberately NOT treated as media.
 fn mime_for_name(name: &str) -> &'static str {
     let lower = name.to_lowercase();
-    if lower.ends_with(".md") || lower.ends_with(".txt") {
-        "text/plain"
-    } else if lower.ends_with(".html") {
-        "text/html"
-    } else if lower.ends_with(".json") {
-        "application/json"
-    } else if lower.ends_with(".png") {
-        "image/png"
-    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
-        "image/jpeg"
-    } else if lower.ends_with(".gif") {
-        "image/gif"
-    } else if lower.ends_with(".pdf") {
-        "application/pdf"
-    } else if lower.ends_with(".tar") {
-        "application/x-tar"
-    } else if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
-        "application/gzip"
-    } else if lower.ends_with(".zip") {
-        "application/zip"
-    } else if lower.ends_with(".mp4") {
-        "video/mp4"
-    } else if lower.ends_with(".mp3") {
-        "audio/mpeg"
-    } else {
-        "application/octet-stream"
+    // Two-part suffix: checked before the single-extension table below.
+    if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        return "application/gzip";
+    }
+    let Some((_, extension)) = lower.rsplit_once('.') else {
+        return "application/octet-stream";
+    };
+    match extension {
+        "md" | "txt" => "text/plain",
+        "html" => "text/html",
+        "json" => "application/json",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "pdf" => "application/pdf",
+        "tar" => "application/x-tar",
+        "zip" => "application/zip",
+        // Video containers (ffmpeg demuxers: mov, m4v, matroska, webm, ogg,
+        // avi, flv, mpeg, mpegts, asf, vob).
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "3gp" | "3g2" => "video/3gpp",
+        "mkv" | "mk3d" => "video/x-matroska",
+        "webm" => "video/webm",
+        // `ogv` is ffmpeg's `ogg` demuxer, the same one `ogg`/`oga` below
+        // already route to the media path; it was publishable before the
+        // media allowlist landed and is restored here.
+        "ogv" => "video/ogg",
+        // `asf` is ffmpeg's `asf` demuxer -- literally the same demuxer
+        // `wmv` below already routes to the media path, so the provider
+        // demonstrably handles it.
+        "asf" => "video/x-ms-asf",
+        "avi" => "video/x-msvideo",
+        "flv" | "f4v" => "video/x-flv",
+        "mpg" | "mpeg" | "vob" => "video/mpeg",
+        "ts" | "m2t" | "m2ts" | "mts" => "video/mp2t",
+        "wmv" => "video/x-ms-wmv",
+        // Audio containers (ffmpeg demuxers: mp3, mov, aac, wav, flac, ogg,
+        // opus, oga, matroska, asf). Audio follows the media path too: it is
+        // transcoded to an fMP4 audio rendition rather than sealed as an
+        // object.
+        "mp3" | "mp2" | "m2a" | "mpa" => "audio/mpeg",
+        "m4a" | "m4b" => "audio/mp4",
+        "aac" => "audio/aac",
+        "wav" => "audio/wav",
+        "flac" => "audio/flac",
+        "ogg" | "oga" => "audio/ogg",
+        "opus" => "audio/opus",
+        "mka" => "audio/x-matroska",
+        "wma" => "audio/x-ms-wma",
+        _ => "application/octet-stream",
     }
 }
 
@@ -9116,14 +10470,6 @@ fn viewer_ids_for_name(name: &str) -> Vec<&'static str> {
         vec!["archive-manager"]
     } else if lower.ends_with(".md") || lower.ends_with(".txt") {
         vec!["documents"]
-    } else if lower.ends_with(".png")
-        || lower.ends_with(".jpg")
-        || lower.ends_with(".jpeg")
-        || lower.ends_with(".gif")
-    {
-        vec!["image-viewer"]
-    } else if lower.ends_with(".mp4") {
-        vec!["video-viewer"]
     } else if lower.ends_with(".gba") {
         vec!["gba-emulator"]
     } else {
@@ -9146,8 +10492,6 @@ fn installed_viewer_option(data_dir: &Path, id: &str) -> Option<LibraryViewerOpt
 fn viewer_label(id: &str) -> &str {
     match id {
         "documents" => "Documents",
-        "image-viewer" => "Image Viewer",
-        "video-viewer" => "Video Viewer",
         "gba-emulator" => "GBA Emulator",
         "archive-manager" => "Archive",
         _ => id,
@@ -9169,41 +10513,465 @@ fn provider_error(code: &str, message: &str) -> Value {
     })
 }
 
-/// Error envelope for a failed provider request: `message` stays the stable,
-/// app-facing sentence (the outermost error), and `detail` carries the cause
-/// chain beneath it (fail-closed site, provider verdict, RPC revert data) so
-/// an operator or driver can see why without the runtime log.
+/// The `message` a caller receives when the error's own text would show a
+/// local file path or a raw OS or parse error.
+const LIBRARY_INTERNAL_ERROR_MESSAGE: &str =
+    "Library request failed on this Runtime; the Runtime log has the cause";
+
+/// Error envelope for a failed provider request. `message` is the outermost
+/// error's own sentence, with the refusal code and reason when there is one.
+/// When that sentence names an absolute local path, or is itself a raw OS or
+/// parse error, the caller gets one fixed sentence instead. The cause chain
+/// beneath it goes to the Runtime log only, never to the caller.
 fn provider_error_from(code: &str, error: &anyhow::Error) -> Value {
     let refusal = find_library_refusal(error);
-    let mut response = provider_error(
-        refusal.map_or(code, |refusal| refusal.code),
-        &error.to_string(),
-    );
+    let text = error.to_string();
+    let hidden = hides_a_local_path(&text) || is_raw_fault(error);
+    if hidden || error.chain().nth(1).is_some() {
+        tracing::warn!("Library request failed: {error:#}");
+    }
+    let message = if hidden {
+        LIBRARY_INTERNAL_ERROR_MESSAGE
+    } else {
+        text.as_str()
+    };
+    let mut response = provider_error(refusal.map_or(code, |refusal| refusal.code), message);
+    attach_typed_library_error(&mut response, error);
     if let Some(reason) = refusal.and_then(|refusal| refusal.reason) {
         response["reason"] = Value::String(reason.to_string());
-    }
-    let detail = anyhow_error_detail(error);
-    if !detail.is_empty() {
-        response["detail"] = Value::String(detail);
     }
     response
 }
 
-fn anyhow_error_detail(error: &anyhow::Error) -> String {
-    let mut detail = error
+/// Whether the outermost error is itself a file system or parse error, whose
+/// text is OS or parser output rather than a sentence for the caller.
+pub(crate) fn is_raw_fault(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .next()
+        .is_some_and(|outer| outer.is::<std::io::Error>() || outer.is::<serde_json::Error>())
+}
+
+/// Whether an error text must be replaced by a fixed sentence before it
+/// reaches a caller: it names an absolute local path.
+pub(crate) fn hides_a_local_path(text: &str) -> bool {
+    text_names_a_local_path(text)
+}
+
+/// Whether `text` names an absolute local path: a `/` that starts a word
+/// (after a space, quote or bracket) and is followed by a name, or a Windows
+/// drive path such as `C:\`. A URI such as `localhost://Users/x` and a
+/// relative name such as `Documents/a.txt` do not count.
+fn text_names_a_local_path(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.iter().enumerate().any(|(at, &byte)| {
+        let before = at.checked_sub(1).map(|i| bytes[i]);
+        let after = bytes.get(at + 1).copied();
+        let starts_word = matches!(
+            before,
+            None | Some(
+                b' ' | b'"'
+                    | b'\''
+                    | b'('
+                    | b'['
+                    | b'{'
+                    | b'<'
+                    | b'|'
+                    | b'@'
+                    | b'`'
+                    | b'='
+                    | b':'
+                    | b','
+                    | b';'
+                    | b'\t'
+                    | b'\n'
+            )
+        );
+        let file_uri_path =
+            bytes[..at].ends_with(b"file://") || bytes[..at].ends_with(b"file://localhost");
+        let unix = byte == b'/'
+            && (starts_word || file_uri_path)
+            && after.is_some_and(|next| {
+                next.is_ascii_alphanumeric() || matches!(next, b'.' | b'_' | b'~')
+            });
+        let windows = byte == b':'
+            && after == Some(b'\\')
+            && before.is_some_and(|letter| letter.is_ascii_alphabetic());
+        unix || windows
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn provider_error_from_for_test(error: &anyhow::Error) -> Value {
+    provider_error_from("library_error", error)
+}
+
+fn attach_typed_library_error(response: &mut Value, error: &anyhow::Error) {
+    // The typed error's own sentence. It is product text for the caller.
+    // A generic cause chain stays in the Runtime log.
+    let mut typed_sentence = None;
+    if let Some(blocked) =
+        error.downcast_ref::<crate::protected_content_runtime::RuntimeCustodyCreatorMintBlocked>()
+    {
+        response["creator_mint"] = blocked.as_json();
+        typed_sentence = Some(blocked.to_string());
+    }
+    // An attempt that cannot continue as it stands. Refused, and answered by
+    // Start over: the field is what tells an app to offer it.
+    if let Some(conflict) =
+        error.downcast_ref::<crate::protected_content_runtime::RuntimeCustodyAttemptConflict>()
+    {
+        response["attempt_conflict"] = conflict.as_json();
+        typed_sentence = Some(conflict.to_string());
+    }
+    if let Some(unusable) = error
+        .downcast_ref::<crate::protected_content_runtime::RuntimeCustodyWalletDefaultUnusable>(
+    ) {
+        response["wallet_default"] = unusable.as_json();
+        typed_sentence = Some(unusable.to_string());
+    }
+    // A mint bound to an account the wallet no longer defaults to. Its own key,
+    // not `wallet_default`: the default here is fine, and an app that conflated
+    // the two would tell the creator to set a default they have already set.
+    if let Some(drift) =
+        error.downcast_ref::<crate::protected_content_runtime::RuntimeCustodyCreatorWalletDrift>()
+    {
+        response["wallet_drift"] = drift.as_json();
+        typed_sentence = Some(drift.to_string());
+    }
+    // A waiting state, not a failure. Carried as data so an app stops deciding
+    // control flow by matching the word "pending" in a sentence written for a
+    // person to read.
+    if let Some(pending) =
+        error.downcast_ref::<crate::protected_content_runtime::RuntimeCustodyEffectPending>()
+    {
+        response["effect_pending"] = pending.as_json();
+        typed_sentence = Some(pending.to_string());
+    }
+    // The buy twin of `open_progress`. A purchase is a sequence of waits, and
+    // an app has to tell "approve this in your wallet" from "the network is
+    // confirming it" from "you declined". All three arrived as one sentence
+    // that Marketplace then dropped, so a purchase in progress read as a
+    // purchase that had failed.
+    if let Some(progress) =
+        error.downcast_ref::<crate::protected_content_runtime::RuntimeCustodyBuyProgress>()
+    {
+        response["buy_progress"] = progress.as_json();
+        typed_sentence = Some(progress.to_string());
+    }
+    // A market buy refused before anything was raised (§5.3). Its typed code
+    // replaces the generic one: `code` is the field Marketplace branches on,
+    // and `terms_changed` carries the offer the buyer has to decide on anew.
+    if let Some(refusal) = error.downcast_ref::<crate::api::gateway::RuntimeMarketBuyRefusal>() {
+        refusal.project_onto(response);
+    }
+    // An item whose pool this Home cannot reach (Plan B T4.7): the page says
+    // so from `code` rather than reporting a failure.
+    if crate::protected_content_runtime::RuntimeCustodyElsewhere::is(error) {
+        response["code"] = Value::String(
+            crate::protected_content_runtime::RuntimeCustodyElsewhere::CODE.to_string(),
+        );
+    }
+    // Plan B T4.5 (C3): a pool session at its end. The Player or Reader
+    // keeps its place and runs the open once, from `code`.
+    if crate::protected_content_runtime::RuntimeCustodyPoolSessionRenewalRequired::is(error) {
+        response["code"] = Value::String(
+            crate::protected_content_runtime::RuntimeCustodyPoolSessionRenewalRequired::CODE
+                .to_string(),
+        );
+    }
+    // OPEN-LOOP F2: a pool open that failed after the Wallet signed. The
+    // Player or Reader offers Retry and opens nothing on its own, from `code`.
+    if crate::protected_content_runtime::RuntimeCustodyPoolContentUnavailable::is(error) {
+        response["code"] = Value::String(
+            crate::protected_content_runtime::RuntimeCustodyPoolContentUnavailable::CODE
+                .to_string(),
+        );
+    }
+    // J3-F10 (D6): a pool read that got no part before the session's end.
+    // The Player asks it again a few times on a short backoff, from `code`.
+    if crate::protected_content_runtime::RuntimeCustodyPoolReadUnavailable::is(error) {
+        response["code"] = Value::String(
+            crate::protected_content_runtime::RuntimeCustodyPoolReadUnavailable::CODE.to_string(),
+        );
+    }
+    // A download refused for a reason a person can act on: the page says
+    // what is missing from `code`.
+    if let Some(refusal) =
+        error.downcast_ref::<crate::protected_content_runtime::RuntimeCustodyDownloadRefusal>()
+    {
+        response["code"] = Value::String(refusal.code().to_string());
+    }
+    // The opposite of pending: an approval that is finished and did not
+    // succeed. Its own key, so an app polling for completion can tell "stop
+    // waiting" from "keep waiting" without reading either sentence.
+    if let Some(closed) =
+        error.downcast_ref::<crate::protected_content_runtime::RuntimeCustodyApprovalClosed>()
+    {
+        response["approval_closed"] = closed.as_json();
+        typed_sentence = Some(closed.to_string());
+    }
+    // How far an open has got. A viewer reads `resumable` here to choose
+    // between waiting for the person's Wallet approval and offering them a
+    // retry, so that choice stops depending on the words in `message`.
+    if let Some(progress) =
+        error.downcast_ref::<crate::protected_content_runtime::RuntimeCustodyOpenProgress>()
+    {
+        response["open_progress"] = progress.as_json();
+        typed_sentence = Some(progress.to_string());
+    }
+    // A mint whose metadata did not reach the public IPFS store, so no
+    // approval was raised: the typed code says why, and its progress names
+    // the `public_metadata` stage that failed.
+    if let Some(failure) =
+        error.downcast_ref::<crate::public_metadata_publisher::PublicMetadataFailure>()
+    {
+        response["public_metadata"] = failure.as_json();
+        typed_sentence = Some(failure.to_string());
+    }
+    // STAB-33: a pool node refused the mint's key share for its host storage.
+    // Creator names the pool and the host action, and offers the publish again.
+    if let Some(refused) =
+        error.downcast_ref::<crate::protected_content_runtime::RuntimeCustodyMintPoolNodeRefused>()
+    {
+        response["pool_node_refused"] = refused.as_json();
+        typed_sentence = Some(refused.to_string());
+    }
+    if let Some(sentence) = typed_sentence {
+        if !sentence.is_empty() && !hides_a_local_path(&sentence) {
+            response["detail"] = Value::String(sentence);
+        }
+    }
+}
+
+fn provider_error_with_detail(code: &str, error: &anyhow::Error, detail: String) -> Value {
+    let text = error.to_string();
+    let hidden = hides_a_local_path(&text) || is_raw_fault(error);
+    if hidden || error.chain().nth(1).is_some() {
+        tracing::warn!("Library request failed: {error:#}");
+    }
+    let message = if hidden {
+        LIBRARY_INTERNAL_ERROR_MESSAGE
+    } else {
+        text.as_str()
+    };
+    let mut response = provider_error(code, message);
+    if !detail.is_empty() && !hides_a_local_path(&detail) {
+        response["detail"] = Value::String(detail);
+    }
+    attach_typed_library_error(&mut response, error);
+    response
+}
+
+/// The error envelope for any object request; for a Marketplace buy (`buy`,
+/// `buy_offer`) with every account address taken out of the text (R31).
+fn marketplace_buy_error_from(marketplace_buy: bool, error: &anyhow::Error) -> Value {
+    if !marketplace_buy {
+        return provider_error_from("library_error", error);
+    }
+    // R42: the whole cause chain is redacted before it is bounded, so the
+    // bound can never cut an address into a run too short to be recognised.
+    let detail = bounded_error_detail(redact_evm_address_runs(&error_cause_chain(error)));
+    let mut response = provider_error_with_detail("library_error", error, detail);
+    redact_account_addresses(&mut response);
+    response
+}
+
+/// D14 for a Marketplace buy (R31): the page never learns this Home's account.
+/// A node's own sentence can name it ("insufficient funds ... address 0x…"),
+/// and `detail` carries such sentences, so every `0x` + 40-hex run in `message`
+/// and `detail` becomes `0x…`. Typed fields (`code`, `current`,
+/// `buy_progress`) are left exactly as they are: they are built to carry no
+/// account, and `current` names a seller the page was already shown.
+fn redact_account_addresses(response: &mut Value) {
+    for key in ["message", "detail"] {
+        if let Some(Value::String(text)) = response.get_mut(key) {
+            *text = redact_evm_address_runs(text);
+        }
+    }
+}
+
+/// Replace every `0x` followed by at least 40 hex digits with `0x…`.
+fn redact_evm_address_runs(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let is_prefix = bytes[index] == b'0' && matches!(bytes.get(index + 1), Some(b'x' | b'X'));
+        if is_prefix {
+            let digits = bytes[index + 2..]
+                .iter()
+                .take_while(|byte| byte.is_ascii_hexdigit())
+                .count();
+            if digits >= 40 {
+                out.push_str("0x\u{2026}");
+                index += 2 + digits;
+                continue;
+            }
+        }
+        let ch = text[index..].chars().next().unwrap_or('\u{fffd}');
+        out.push(ch);
+        index += ch.len_utf8();
+    }
+    out
+}
+
+/// The cause chain beneath the outermost error, outermost first.
+fn error_cause_chain(error: &anyhow::Error) -> String {
+    error
         .chain()
         .skip(1)
         .map(|cause| cause.to_string())
         .collect::<Vec<_>>()
-        .join(" <- ");
-    if detail.len() > 1024 {
-        detail.truncate(1024);
+        .join(" <- ")
+}
+
+/// `detail` bounded to 1024 bytes, cut on a character boundary.
+fn bounded_error_detail(mut detail: String) -> String {
+    const MAX_DETAIL_BYTES: usize = 1024;
+    if detail.len() > MAX_DETAIL_BYTES {
+        detail.truncate(detail.floor_char_boundary(MAX_DETAIL_BYTES));
     }
     detail
 }
 
 #[cfg(test)]
 mod tests {
+    /// A minted item must land on the shelf its own kind lives on, and every
+    /// shelf named here must be reachable from the sidebar -- an item filed
+    /// into a folder that is not a Library root is an item the creator cannot
+    /// get to.
+    #[test]
+    fn minted_items_are_filed_by_kind_onto_reachable_shelves() {
+        for (mime, expected) in [
+            ("image/png", "Pictures"),
+            ("IMAGE/JPEG", "Pictures"),
+            ("video/mp4", "Videos"),
+            ("audio/mpeg", "Music"),
+            ("  audio/aac  ", "Music"),
+            ("application/pdf", "Documents"),
+            ("text/plain", "Documents"),
+            ("", "Documents"),
+        ] {
+            let folder = super::library_folder_for_mime(mime);
+            assert_eq!(folder, expected, "mime={mime}");
+            let dir = tempfile::tempdir().unwrap();
+            let human = crate::auth::PrincipalKind::Human;
+            crate::auth::r4_fixture::store(dir.path(), human);
+            let context = crate::object_store::LibraryContext::existing(
+                dir.path(),
+                crate::auth::r4_fixture::principal_id(human),
+            )
+            .unwrap();
+            let roots = super::library_roots_in_context(dir.path(), &context).unwrap();
+            assert!(
+                roots
+                    .iter()
+                    .any(|root| root.uri.ends_with(&format!("/{folder}"))),
+                "{folder} must be a Library root, or a {mime} mint lands out of reach"
+            );
+        }
+    }
+
+    /// The capsule drops the source extension (its own `.ddrm` names the kind
+    /// of item it is) and never lets a name escape its folder.
+    #[test]
+    fn capsule_names_drop_the_source_extension_and_cannot_traverse() {
+        for (display_name, expected) in [
+            ("holiday.jpeg", "holiday"),
+            ("report.final.pdf", "report.final"),
+            ("no-extension", "no-extension"),
+            ("../../etc/passwd", "passwd"),
+            ("..", "protected-content"),
+            (".hidden", ".hidden"),
+            ("", "protected-content"),
+        ] {
+            let base = super::runtime_custody_capsule_base_name(display_name);
+            assert_eq!(base, expected, "display_name={display_name}");
+            assert!(!base.contains('/'), "display_name={display_name}");
+        }
+    }
+
+    #[test]
+    fn viewer_ids_for_name_only_names_installed_capsule_ids() {
+        for name in ["clip.mp4", "photo.png", "photo.jpg", "art.gif", "song.mp3"] {
+            assert!(
+                super::viewer_ids_for_name(name).is_empty(),
+                "{name} must not name a phantom viewer"
+            );
+        }
+        assert_eq!(super::viewer_ids_for_name("notes.md"), vec!["documents"]);
+        // Documents edits text only; a PDF is offered as a download.
+        assert!(super::viewer_ids_for_name("paper.pdf").is_empty());
+        assert_eq!(super::viewer_ids_for_name("game.gba"), vec!["gba-emulator"]);
+        assert_eq!(
+            super::viewer_ids_for_name("bundle.zip"),
+            vec!["archive-manager"]
+        );
+    }
+
+    #[test]
+    fn marketplace_buy_errors_redact_every_account_address() {
+        let address = "0x19E7e376E7C213B7E7e7e46cc70A5dD086DAff2A";
+        let error = anyhow::anyhow!("insufficient funds: address {address} have 0")
+            .context("Runtime custody purchase is unavailable");
+        let redacted = super::marketplace_buy_error_from(true, &error);
+        assert_eq!(
+            redacted["detail"],
+            "insufficient funds: address 0x\u{2026} have 0"
+        );
+        assert_eq!(
+            redacted["message"],
+            "Runtime custody purchase is unavailable"
+        );
+        // Another op keeps the cause in the Runtime log. The response has no detail.
+        let plain = super::marketplace_buy_error_from(false, &error);
+        assert!(plain.get("detail").is_none());
+        assert!(!plain["message"].as_str().unwrap_or("").contains(address));
+        // Short hex (a quantity, a code) is not an address; a longer run (a
+        // transaction hash) is redacted all the same.
+        assert_eq!(
+            super::redact_evm_address_runs("value 0x2710 code 0x3 é"),
+            "value 0x2710 code 0x3 é"
+        );
+        assert_eq!(
+            super::redact_evm_address_runs(&format!("tx 0x{} done", "ab".repeat(32))),
+            "tx 0x\u{2026} done"
+        );
+    }
+
+    /// R42 (m1): the bound on `detail` never cuts an address into a run too
+    /// short to be recognised. The whole cause chain is redacted first, and
+    /// only then bounded.
+    #[test]
+    fn marketplace_buy_errors_redact_an_address_the_detail_bound_would_cut() {
+        let address = "0x19E7e376E7C213B7E7e7e46cc70A5dD086DAff2A";
+        for pad in [1000, 1010, 1020, 1023] {
+            let error = anyhow::anyhow!("{} {address} have 0", "n".repeat(pad))
+                .context("Runtime custody purchase is unavailable");
+            let redacted = super::marketplace_buy_error_from(true, &error);
+            let detail = redacted["detail"].as_str().unwrap();
+            assert!(detail.len() <= 1024, "pad {pad}: {} bytes", detail.len());
+            assert!(
+                !detail.contains("0x19"),
+                "pad {pad}: part of the address survived: {detail:?}"
+            );
+        }
+    }
+
+    /// The bound on `detail` lands on a character boundary, whatever the text.
+    #[test]
+    fn error_detail_bound_keeps_multibyte_text_whole() {
+        // One ASCII byte first, so byte 1024 falls inside a two-byte 'é'.
+        let error = anyhow::anyhow!("a{}", "é".repeat(700)).context("outer");
+        let hidden = super::marketplace_buy_error_from(false, &error);
+        assert!(hidden.get("detail").is_none());
+        let value = super::marketplace_buy_error_from(true, &error);
+        let detail = value["detail"].as_str().unwrap();
+        assert!(detail.len() <= 1024);
+        assert!(detail.chars().skip(1).all(|ch| ch == 'é'));
+    }
+
     #[test]
     fn archive_preview_viewers_match_the_unfenced_answer_including_an_empty_list() {
         let data = tempfile::tempdir().unwrap();
@@ -9317,20 +11085,999 @@ mod tests {
     }
 
     #[test]
-    fn provider_error_from_keeps_the_stable_message_and_exposes_the_cause_chain() {
+    fn provider_error_from_keeps_the_stable_message_and_not_the_cause_chain() {
         let error = anyhow::anyhow!("(400, \"upstream_rpc_error: reverted\")")
             .context("gateway_provider_proxy.rs:1")
             .context("Runtime custody purchase is unavailable");
         let value = super::provider_error_from("library_error", &error);
-        assert_eq!(value["status"], "error");
-        assert_eq!(value["code"], "library_error");
-        assert_eq!(value["message"], "Runtime custody purchase is unavailable");
         assert_eq!(
-            value["detail"],
-            "gateway_provider_proxy.rs:1 <- (400, \"upstream_rpc_error: reverted\")"
+            value,
+            serde_json::json!({
+                "status": "error",
+                "code": "library_error",
+                "message": "Runtime custody purchase is unavailable",
+            })
         );
         let plain = super::provider_error_from("library_error", &anyhow::anyhow!("only"));
+        assert_eq!(plain["message"], "only");
         assert!(plain.get("detail").is_none());
+    }
+
+    #[test]
+    fn provider_error_from_keeps_the_stable_message_and_hides_the_cause_chain() {
+        let error = anyhow::anyhow!("(400, \"upstream_rpc_error: reverted\")")
+            .context("gateway_provider_proxy.rs:1")
+            .context("Runtime custody purchase is unavailable");
+        let value = super::provider_error_from("library_error", &error);
+        assert_eq!(value["message"], "Runtime custody purchase is unavailable");
+        assert!(value.get("detail").is_none());
+        assert!(!value.to_string().contains("upstream_rpc_error"));
+    }
+
+    #[test]
+    fn provider_error_from_answers_a_fixed_sentence_for_a_local_path_or_raw_fault() {
+        let fixed = serde_json::json!({
+            "status": "error",
+            "code": "library_error",
+            "message": super::LIBRARY_INTERNAL_ERROR_MESSAGE,
+        });
+        let io = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        let error = anyhow::Error::new(io).context("failed to list \"/data/Users/abc/Documents\"");
+        assert_eq!(super::provider_error_from("library_error", &error), fixed);
+        let parse = serde_json::from_slice::<serde_json::Value>(b"not json").unwrap_err();
+        let error = anyhow::Error::new(parse).context("failed to parse auth state \"/data/x\"");
+        assert_eq!(super::provider_error_from("library_error", &error), fixed);
+        let raw = anyhow::Error::new(std::io::Error::other("os text"));
+        assert_eq!(super::provider_error_from("library_error", &raw), fixed);
+        let windows = anyhow::anyhow!("failed to read C:\\Users\\abc\\file");
+        assert_eq!(super::provider_error_from("library_error", &windows), fixed);
+    }
+
+    #[test]
+    fn provider_error_from_keeps_a_sentence_without_a_local_path() {
+        let missing = std::io::Error::new(std::io::ErrorKind::NotFound, "gone");
+        let error =
+            anyhow::Error::new(missing).context("library share requires a published object");
+        let value = super::provider_error_from("library_error", &error);
+        assert_eq!(
+            value["message"],
+            "library share requires a published object"
+        );
+        assert!(value.get("detail").is_none());
+        for kept in [
+            "Documents/a.txt does not carry the label",
+            "uri must be under localhost://Users/abc",
+            "path a / b",
+        ] {
+            assert!(!super::text_names_a_local_path(kept), "{kept}");
+        }
+        for notice in [
+            format!(
+                "{}: Documents/a.txt is damaged. Restore it, or move it out of /data/Users/abc/Documents.",
+                crate::auth::PROTECTED_PRINCIPAL_ROOT_OBJECT_DAMAGED
+            ),
+            "Documents/big.bin is not encrypted and is 17 MiB. Move it out of /data/Users/abc/Documents and try again.".to_string(),
+        ] {
+            assert!(super::hides_a_local_path(&notice), "{notice}");
+        }
+        assert!(super::hides_a_local_path(
+            "failed to list \"/data/Users/abc\""
+        ));
+        for named in [
+            "at /var/x",
+            "\"/tmp/y\"",
+            "(/home/z)",
+            "/etc/passwd",
+            "D:\\data",
+        ] {
+            assert!(super::text_names_a_local_path(named), "{named}");
+        }
+    }
+
+    #[test]
+    fn provider_error_path_spellings_use_fixed_response() {
+        let mut shown = Vec::new();
+        for text in [
+            "prefix{/data/private}",
+            "prefix</data/private>",
+            "prefix|/data/private",
+            "prefix@/data/private",
+            "file://localhost/data/private",
+        ] {
+            let error = anyhow::anyhow!("{text}");
+            let answer = super::provider_error_from("library_error", &error);
+            if answer["message"] != super::LIBRARY_INTERNAL_ERROR_MESSAGE {
+                shown.push(text);
+            }
+            assert_eq!(answer["code"], "library_error");
+            assert_eq!(answer["status"], "error");
+        }
+        assert!(shown.is_empty(), "paths shown: {shown:?}");
+        for kept in [
+            "resource localhost://Users/person/Documents/a.txt",
+            "Documents/a.txt needs recovery",
+        ] {
+            let answer = super::provider_error_from("library_error", &anyhow::anyhow!(kept));
+            assert_eq!(answer["message"], kept);
+        }
+    }
+
+    #[test]
+    fn local_path_after_punctuation_is_hidden() {
+        for text in [
+            "file:///Users/alice/private",
+            "file:/Users/alice/private",
+            "at:/Users/alice/private",
+            "at,/Users/alice/private",
+            "at;/Users/alice/private",
+        ] {
+            assert!(super::hides_a_local_path(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn owner_recovery_notice_keeps_the_import_steps_without_disk_path() {
+        let notice = crate::auth::PrincipalRootObjectNotice::new(
+            std::path::Path::new("/Users/private/Home"),
+            "localhost://Users/person",
+            "localhost://Users/person/Documents/a.txt",
+            crate::auth::PrincipalRootObjectDamage::NoKey,
+        );
+        let error = crate::auth::principal_root_object_damaged_error(&notice);
+        let answer = super::provider_error_from("library_error", &error);
+        let message = answer["message"].as_str().unwrap();
+        assert!(message.contains("Documents/a.txt"), "{message}");
+        assert!(message.contains("Import the Recovery Kit"), "{message}");
+        assert!(message.contains("System → Recovery"), "{message}");
+        assert!(!message.contains("/Users/private"), "{message}");
+    }
+
+    /// A refusal that carries its reason as data must reach the caller as data.
+    /// Apps decide what to offer from this field; the sentence is only a
+    /// fallback, and matching patterns against it is what once turned a
+    /// recoverable state into a dead end.
+    #[test]
+    fn provider_error_from_carries_the_typed_creator_mint_refusal() {
+        let recorded = elastos_protected_content_runtime::RuntimeMintCreatorState::new(
+            elastos_protected_content_runtime::RuntimeMintCreatorDesiredTerms::new(
+                "wallet-account-1",
+                "0xa",
+                "0xf4240",
+                Vec::new(),
+                elastos_protected_content_runtime::RuntimeMintAccessMethod::BuyOnce,
+                None,
+                String::new(),
+                String::new(),
+            )
+            .unwrap(),
+            "bafycreatorcid",
+            "ipfs://bafymetadata/metadata.json",
+        )
+        .unwrap();
+        let blocked = crate::protected_content_runtime::RuntimeCustodyCreatorMintBlocked::new(
+            elastos_protected_content_contracts::Digest32::new([0x11; 32]),
+            &recorded,
+        );
+        let sentence = blocked.to_string();
+        let value = super::provider_error_from("library_error", &anyhow::Error::new(blocked));
+
+        assert_eq!(value["status"], "error");
+        assert_eq!(value["message"], sentence);
+        assert_eq!(value["creator_mint"]["state"], "recorded_only");
+        assert_eq!(value["creator_mint"]["recorded_copies"], "0xa");
+        assert_eq!(value["creator_mint"]["recorded_price"], "0xf4240");
+        assert_eq!(value["creator_mint"]["can_start_over"], false);
+
+        // Every other failure keeps the envelope it always had.
+        let plain = super::provider_error_from("library_error", &anyhow!("only"));
+        assert!(plain.get("creator_mint").is_none());
+    }
+
+    /// Each fail-closed refusal of an unfinished attempt keeps its sentence and
+    /// adds the code Creator answers with Start over.
+    #[test]
+    fn provider_error_from_carries_the_typed_attempt_conflict() {
+        use crate::protected_content_runtime::{
+            RuntimeCustodyAttemptConflict, RuntimeCustodyAttemptConflictReason,
+        };
+        for (reason, wire, sentence) in [
+            (
+                RuntimeCustodyAttemptConflictReason::SourceChanged,
+                "source_changed",
+                "Runtime custody media preparation conflicts with existing authority",
+            ),
+            (
+                RuntimeCustodyAttemptConflictReason::AuthorityChanged,
+                "authority_changed",
+                "Runtime custody mint intent conflicts with existing authority",
+            ),
+            (
+                RuntimeCustodyAttemptConflictReason::DispatchUncertain,
+                "dispatch_uncertain",
+                "Runtime custody mint requires cleanup reconciliation",
+            ),
+        ] {
+            let value = super::provider_error_from(
+                "library_error",
+                &RuntimeCustodyAttemptConflict::error(reason).context("outer"),
+            );
+            assert_eq!(value["attempt_conflict"]["reason"], wire);
+            // Start over is offered only once the gateway has asked whether
+            // the attempt could be set aside.
+            assert_eq!(value["attempt_conflict"]["can_start_over"], false);
+            let mut error = RuntimeCustodyAttemptConflict::error(reason);
+            error
+                .downcast_mut::<RuntimeCustodyAttemptConflict>()
+                .unwrap()
+                .set_can_start_over(true);
+            let value = super::provider_error_from("library_error", &error);
+            assert_eq!(value["attempt_conflict"]["can_start_over"], true);
+            assert_eq!(value["message"], sentence);
+        }
+        // The two refusals that need the Wallet or an operator are never
+        // answered by Start over.
+        for reason in [
+            RuntimeCustodyAttemptConflictReason::ApprovalOpen,
+            RuntimeCustodyAttemptConflictReason::ListingUnreadable,
+        ] {
+            let mut error = RuntimeCustodyAttemptConflict::error(reason);
+            error
+                .downcast_mut::<RuntimeCustodyAttemptConflict>()
+                .unwrap()
+                .set_can_start_over(true);
+            let value = super::provider_error_from("library_error", &error);
+            assert_eq!(value["attempt_conflict"]["can_start_over"], false);
+        }
+        let plain = super::provider_error_from("library_error", &anyhow!("only"));
+        assert!(plain.get("attempt_conflict").is_none());
+    }
+
+    /// The wallet-default refusal is additive: the opaque sentence every caller
+    /// already matches on stays the `message`, and the typed field beneath it
+    /// says which of the five conditions failed and names the network, so an
+    /// app can offer "link your wallet" rather than "unavailable".
+    #[test]
+    fn provider_error_from_carries_the_typed_wallet_default_refusal() {
+        let unusable =
+            crate::protected_content_runtime::RuntimeCustodyWalletDefaultUnusable::new(
+                crate::protected_content_runtime::RuntimeCustodyWalletDefaultReason::DefaultAccountSigningUnavailable,
+                "eip155:8453",
+            );
+        let actionable = unusable.to_string();
+        let value = super::provider_error_from(
+            "library_error",
+            &anyhow::Error::new(unusable).context("Runtime custody creator mint is unavailable"),
+        );
+
+        assert_eq!(value["status"], "error");
+        assert_eq!(
+            value["message"],
+            "Runtime custody creator mint is unavailable"
+        );
+        assert_eq!(
+            value["wallet_default"]["schema"],
+            crate::protected_content_runtime::RUNTIME_CUSTODY_WALLET_DEFAULT_UNUSABLE_SCHEMA_V1
+        );
+        assert_eq!(
+            value["wallet_default"]["reason"],
+            "default_account_signing_unavailable"
+        );
+        assert_eq!(value["wallet_default"]["chain_namespace"], "eip155:8453");
+
+        // The actionable sentence rides in the cause chain, never displacing
+        // the stable one, and it names the way out rather than the cause only.
+        assert_eq!(value["detail"], actionable);
+        assert!(actionable.contains("eip155:8453"));
+        assert!(actionable.contains("link it in Wallet"));
+
+        // Nothing sensitive travels: the answer is a reason and a network.
+        let fields = value["wallet_default"]
+            .as_object()
+            .expect("the typed answer must be an object");
+        assert_eq!(fields.len(), 3);
+
+        let plain = super::provider_error_from("library_error", &anyhow!("only"));
+        assert!(plain.get("wallet_default").is_none());
+    }
+
+    /// Wallet drift gets its own key, not `wallet_default`. The default is
+    /// perfectly usable in this case -- it is simply not the account the mint
+    /// already started on -- so an app that read this as a default problem
+    /// would tell the creator to set a default they have already set.
+    #[test]
+    fn provider_error_from_carries_the_typed_wallet_drift_refusal() {
+        let bound = "0x7ba979fa244b930c01bdc84de851e5bca64b9f81";
+        let current_default = "0xab5028bdbb0826ad6f1885478e421db677b0001a";
+        let drift = crate::protected_content_runtime::RuntimeCustodyCreatorWalletDrift::new(
+            "eip155:8453",
+            bound,
+            current_default,
+        );
+        let actionable = drift.to_string();
+        let value = super::provider_error_from(
+            "library_error",
+            &anyhow::Error::new(drift).context("Runtime custody creator mint is unavailable"),
+        );
+
+        assert_eq!(value["status"], "error");
+        assert_eq!(
+            value["message"],
+            "Runtime custody creator mint is unavailable"
+        );
+        assert_eq!(
+            value["wallet_drift"]["schema"],
+            crate::protected_content_runtime::RUNTIME_CUSTODY_CREATOR_WALLET_DRIFT_SCHEMA_V1
+        );
+        assert_eq!(
+            value["wallet_drift"]["reason"],
+            "creator_mint_bound_account_is_not_the_transaction_default"
+        );
+        assert_eq!(value["wallet_drift"]["chain_namespace"], "eip155:8453");
+
+        // Both accounts travel, and they are the point: a refusal that says
+        // "these two differ" without naming them leaves an app nothing to show.
+        assert_eq!(value["wallet_drift"]["bound_address"], bound);
+        assert_eq!(value["wallet_drift"]["default_address"], current_default);
+
+        // The sentence names both ways out, not just the cause.
+        assert_eq!(value["detail"], actionable);
+        assert!(actionable.contains(bound), "{actionable}");
+        assert!(actionable.contains(current_default), "{actionable}");
+        assert!(
+            actionable.contains("discard the recorded terms"),
+            "{actionable}"
+        );
+
+        // Drift is not a default problem; the two answers stay separate so an
+        // app branching on one never sees the other.
+        assert!(value.get("wallet_default").is_none());
+        let plain = super::provider_error_from("library_error", &anyhow!("only"));
+        assert!(plain.get("wallet_drift").is_none());
+    }
+
+    /// A waiting state carried as data. The distinction the typed answer adds
+    /// over the old shared sentence is `awaits_person`: one of these needs the
+    /// creator to go and approve something, and the other needs them to do
+    /// nothing at all.
+    #[test]
+    fn provider_error_from_carries_the_typed_effect_pending_state() {
+        let external =
+            crate::protected_content_runtime::RuntimeCustodyEffectPending::awaiting_wallet_approval(
+                true,
+                Some("metamask"),
+            );
+        assert!(external.awaits_person());
+        let actionable = external.to_string();
+        let value = super::provider_error_from(
+            "library_error",
+            &anyhow::Error::new(external).context(
+                "Runtime custody creator mint is pending exact Wallet or Chain settlement",
+            ),
+        );
+        assert_eq!(
+            value["message"],
+            "Runtime custody creator mint is pending exact Wallet or Chain settlement"
+        );
+        assert_eq!(
+            value["effect_pending"]["schema"],
+            crate::protected_content_runtime::RUNTIME_CUSTODY_EFFECT_PENDING_SCHEMA_V1
+        );
+        assert_eq!(value["effect_pending"]["reason"], "wallet_approval");
+        assert_eq!(value["effect_pending"]["awaits_person"], true);
+        assert_eq!(value["effect_pending"]["connector_id"], "metamask");
+        // Names where to go, not merely that something is pending.
+        assert_eq!(value["detail"], actionable);
+        assert!(actionable.contains("metamask"), "{actionable}");
+
+        // A managed approval is outstanding too, but nobody has to act on it.
+        let managed =
+            crate::protected_content_runtime::RuntimeCustodyEffectPending::awaiting_wallet_approval(
+                false, None,
+            );
+        assert!(!managed.awaits_person());
+        let value = super::provider_error_from("library_error", &anyhow::Error::new(managed));
+        assert_eq!(value["effect_pending"]["awaits_person"], false);
+
+        // A chain wait states no signer at all: the signer already did their
+        // part, and the site that raises it has no account in hand to describe.
+        let chain = crate::protected_content_runtime::RuntimeCustodyEffectPending::
+            awaiting_chain_settlement();
+        assert!(!chain.awaits_person());
+        let value = super::provider_error_from("library_error", &anyhow::Error::new(chain));
+        assert_eq!(value["effect_pending"]["reason"], "chain_settlement");
+        assert_eq!(value["effect_pending"]["awaits_person"], false);
+        assert!(value["effect_pending"].get("external_signer").is_none());
+        assert!(value["effect_pending"].get("connector_id").is_none());
+
+        let plain = super::provider_error_from("library_error", &anyhow!("only"));
+        assert!(plain.get("effect_pending").is_none());
+    }
+
+    /// How far an open has got, carried as data. The fact a viewer needs is
+    /// `resumable`: one of these means "ask again once the person answers the
+    /// Wallet" and another means "asking again answers the same". Both used to
+    /// arrive as one sentence, so the viewer showed the sentence and stopped --
+    /// which turned the ordinary first open of every protected item into a dead
+    /// end, because every first rights-signature request needs an approval.
+    #[test]
+    fn provider_error_from_carries_the_typed_open_progress_state() {
+        let external =
+            crate::protected_content_runtime::RuntimeCustodyOpenProgress::awaiting_rights_approval(
+                true,
+                Some("metamask"),
+                "approval-7",
+                1_700_000_290,
+            );
+        assert!(external.awaits_person());
+        assert_eq!(external.stage_label(), "rights_approval");
+        let actionable = external.to_string();
+        let value = super::provider_error_from(
+            "library_error",
+            &anyhow::Error::new(external)
+                .context("Runtime custody viewer release is pending exact Wallet approval"),
+        );
+        assert_eq!(
+            value["message"],
+            "Runtime custody viewer release is pending exact Wallet approval"
+        );
+        assert_eq!(
+            value["open_progress"]["schema"],
+            crate::protected_content_runtime::RUNTIME_CUSTODY_OPEN_PROGRESS_SCHEMA_V1
+        );
+        assert_eq!(value["open_progress"]["stage"], "rights_approval");
+        assert_eq!(value["open_progress"]["resumable"], true);
+        assert_eq!(value["open_progress"]["awaits_person"], true);
+        assert_eq!(value["open_progress"]["connector_id"], "metamask");
+        // The exact approval the person answers, as data. It already reached
+        // callers inside the cause chain; a viewer can now name it without
+        // parsing it back out of a sentence.
+        assert_eq!(value["open_progress"]["approval_request_id"], "approval-7");
+        assert_eq!(value["open_progress"]["expires_at"], 1_700_000_290u64);
+        // Names where to go, not merely that something is pending.
+        assert_eq!(value["detail"], actionable);
+        assert!(actionable.contains("metamask"), "{actionable}");
+
+        // A managed approval is outstanding too, and nobody has to act on it.
+        // The open still resumes, so the viewer keeps waiting either way.
+        let managed =
+            crate::protected_content_runtime::RuntimeCustodyOpenProgress::awaiting_rights_approval(
+                false,
+                None,
+                "approval-8",
+                1_700_000_290,
+            );
+        assert!(!managed.awaits_person());
+        let value = super::provider_error_from("library_error", &anyhow::Error::new(managed));
+        assert_eq!(value["open_progress"]["awaits_person"], false);
+        assert_eq!(value["open_progress"]["resumable"], true);
+        assert_eq!(
+            value["open_progress"]["connector_id"],
+            serde_json::Value::Null
+        );
+
+        // Absent for now: the same open can succeed later, and nobody is being
+        // waited on, so no approval is described.
+        let unavailable =
+            crate::protected_content_runtime::RuntimeCustodyOpenProgress::unavailable();
+        let value = super::provider_error_from("library_error", &anyhow::Error::new(unavailable));
+        assert_eq!(value["open_progress"]["stage"], "unavailable");
+        assert_eq!(value["open_progress"]["resumable"], true);
+        assert_eq!(value["open_progress"]["awaits_person"], false);
+        assert!(value["open_progress"].get("approval_request_id").is_none());
+        assert!(value["open_progress"].get("expires_at").is_none());
+
+        // Refused: this is the one a viewer must not keep asking about.
+        let denied = crate::protected_content_runtime::RuntimeCustodyOpenProgress::denied();
+        let value = super::provider_error_from("library_error", &anyhow::Error::new(denied));
+        assert_eq!(value["open_progress"]["stage"], "denied");
+        assert_eq!(value["open_progress"]["resumable"], false);
+        assert_eq!(value["open_progress"]["awaits_person"], false);
+
+        let plain = super::provider_error_from("library_error", &anyhow!("only"));
+        assert!(plain.get("open_progress").is_none());
+    }
+
+    /// How far a purchase has got, carried as data. A buyer's three waits look
+    /// the same from the outside and mean different things: one asks them to
+    /// answer their wallet, one asks nothing while the network confirms, and
+    /// one is their own refusal. All three used to arrive as the same sentence,
+    /// which Marketplace then dropped for containing the word "Runtime", so a
+    /// purchase that was proceeding normally read as one that had failed.
+    #[test]
+    fn provider_error_from_carries_the_typed_buy_progress_state() {
+        use crate::protected_content_runtime::{RuntimeCustodyBuyProgress, RuntimeCustodyBuyStage};
+
+        let external = RuntimeCustodyBuyProgress::awaiting_approval(
+            RuntimeCustodyBuyStage::PurchaseApproval,
+            true,
+            Some("wallet-metamask"),
+        );
+        assert!(external.awaits_person());
+        assert_eq!(external.stage_label(), "purchase_approval");
+        let actionable = external.to_string();
+        let value = super::provider_error_from(
+            "library_error",
+            &anyhow::Error::new(external).context(
+                crate::protected_content_runtime::RUNTIME_CUSTODY_PURCHASE_PENDING_MESSAGE,
+            ),
+        );
+        assert_eq!(
+            value["message"],
+            crate::protected_content_runtime::RUNTIME_CUSTODY_PURCHASE_PENDING_MESSAGE,
+            "the sentence older callers match on stays outermost"
+        );
+        assert_eq!(
+            value["buy_progress"]["schema"],
+            crate::protected_content_runtime::RUNTIME_CUSTODY_BUY_PROGRESS_SCHEMA_V1
+        );
+        assert_eq!(value["buy_progress"]["stage"], "purchase_approval");
+        assert_eq!(value["buy_progress"]["resumable"], true);
+        assert_eq!(value["buy_progress"]["awaits_person"], true);
+        assert_eq!(value["buy_progress"]["connector_id"], "wallet-metamask");
+        // Names where to go, not merely that something is pending.
+        assert_eq!(value["detail"], actionable);
+        assert!(actionable.contains("wallet-metamask"), "{actionable}");
+
+        // An allowance is a different approval from the purchase, and a buyer
+        // asked for two in a row needs to know which one they are answering.
+        let allowance = RuntimeCustodyBuyProgress::awaiting_approval(
+            RuntimeCustodyBuyStage::AllowanceApproval,
+            true,
+            None,
+        );
+        assert!(allowance.to_string().contains("Allow the payment"));
+        let value = super::provider_error_from("library_error", &anyhow::Error::new(allowance));
+        assert_eq!(value["buy_progress"]["stage"], "allowance_approval");
+        assert_eq!(value["buy_progress"]["awaits_person"], true);
+
+        // A managed account has an approval outstanding too, and nobody has to
+        // act on it.
+        let managed = RuntimeCustodyBuyProgress::awaiting_approval(
+            RuntimeCustodyBuyStage::PurchaseApproval,
+            false,
+            None,
+        );
+        assert!(!managed.awaits_person());
+        let value = super::provider_error_from("library_error", &anyhow::Error::new(managed));
+        assert_eq!(value["buy_progress"]["awaits_person"], false);
+        assert_eq!(value["buy_progress"]["resumable"], true);
+
+        // Two waits that name nobody: the chain, and the right becoming
+        // readable. The signer has already done everything asked of them.
+        for (stage, wire) in [
+            (RuntimeCustodyBuyStage::ChainSettlement, "chain_settlement"),
+            (RuntimeCustodyBuyStage::AccessEvidence, "access_evidence"),
+        ] {
+            let waiting = RuntimeCustodyBuyProgress::waiting(stage);
+            assert!(!waiting.awaits_person());
+            let value = super::provider_error_from("library_error", &anyhow::Error::new(waiting));
+            assert_eq!(value["buy_progress"]["stage"], wire);
+            assert_eq!(value["buy_progress"]["resumable"], true);
+            assert!(value["buy_progress"].get("external_signer").is_none());
+            assert!(value["buy_progress"].get("connector_id").is_none());
+        }
+
+        // Declining is an answer, and asking again cannot change it. That is
+        // what stops an app polling a purchase that will never settle.
+        let declined = RuntimeCustodyBuyProgress::declined();
+        assert!(!declined.awaits_person());
+        assert_eq!(declined.stage_label(), "declined");
+        let value = super::provider_error_from("library_error", &anyhow::Error::new(declined));
+        assert_eq!(value["buy_progress"]["stage"], "declined");
+        assert_eq!(value["buy_progress"]["resumable"], false);
+
+        let plain = super::provider_error_from("library_error", &anyhow!("only"));
+        assert!(plain.get("buy_progress").is_none());
+    }
+
+    fn listing_request(json: serde_json::Value) -> super::LibraryPublishListingRequest {
+        serde_json::from_value(json).expect("fixture must parse")
+    }
+
+    fn valid_listing_json() -> serde_json::Value {
+        json!({
+            "title": "  My asset  ",
+            "description": " What it is ",
+            "category": "art",
+            "tags": ["one", "  ", "two"],
+            "royalties": [
+                { "address": "0xAB5028BDBB0826AD6F1885478E421DB677B0001A", "units": 900 },
+                { "address": "0x7ba979fa244b930c01bdc84de851e5bca64b9f81", "units": 50 }
+            ],
+            "adult": false
+        })
+    }
+
+    /// Listing terms are claims the listing makes publicly, so each rule fails
+    /// closed rather than normalising: a silently corrected royalty split or a
+    /// dropped over-size cover produces a listing that says something the
+    /// creator never asked for.
+    #[test]
+    fn listing_terms_are_normalised_and_accepted_when_every_rule_holds() {
+        let terms = super::validate_runtime_custody_listing(listing_request(valid_listing_json()))
+            .expect("a complete, consistent listing must be accepted");
+        assert_eq!(terms.title, "My asset");
+        assert_eq!(terms.description, "What it is");
+        // Blank tags are dropped, real ones trimmed and kept in order.
+        assert_eq!(terms.tags, vec!["one".to_string(), "two".to_string()]);
+        // Addresses are lowercased so two spellings of one payee cannot read
+        // as two payees downstream.
+        assert_eq!(
+            terms.royalties[0].address,
+            "0xab5028bdbb0826ad6f1885478e421db677b0001a"
+        );
+        assert_eq!(terms.royalties.len(), 2);
+    }
+
+    #[test]
+    fn listing_terms_require_a_title() {
+        for title in ["", "   "] {
+            let mut value = valid_listing_json();
+            value["title"] = json!(title);
+            super::validate_runtime_custody_listing(listing_request(value))
+                .expect_err("a listing with no title must fail closed");
+        }
+    }
+
+    #[test]
+    fn listing_royalties_must_total_exactly_the_creator_share() {
+        // The chain applies 9500 to the creator and 500 to the protocol. A
+        // split that does not total 9500 is not one the chain can honour, so
+        // showing it would describe a payout that will not happen.
+        for total in [949_u32, 951, 1000] {
+            let mut value = valid_listing_json();
+            value["royalties"] = json!([
+                { "address": "0xab5028bdbb0826ad6f1885478e421db677b0001a", "units": total }
+            ]);
+            super::validate_runtime_custody_listing(listing_request(value))
+                .expect_err("a split that does not total the creator share must fail closed");
+        }
+        let mut value = valid_listing_json();
+        value["royalties"] = json!([
+            { "address": "0xab5028bdbb0826ad6f1885478e421db677b0001a", "units": 950 }
+        ]);
+        super::validate_runtime_custody_listing(listing_request(value))
+            .expect("a split totalling exactly the creator share is accepted");
+    }
+
+    #[test]
+    fn listing_royalties_reject_a_malformed_payee_or_an_empty_share() {
+        for address in [
+            "0xnothex",
+            "ab5028bdbb0826ad6f1885478e421db677b0001a",
+            "0xab50",
+            "",
+        ] {
+            let mut value = valid_listing_json();
+            value["royalties"] = json!([
+                { "address": address, "units": 950 }
+            ]);
+            super::validate_runtime_custody_listing(listing_request(value))
+                .expect_err("a malformed payee address must fail closed");
+        }
+        // A zero share is a payee who is owed nothing: almost certainly a
+        // mistake, and never something to encode on chain.
+        let mut value = valid_listing_json();
+        value["royalties"] = json!([
+            { "address": "0xab5028bdbb0826ad6f1885478e421db677b0001a", "units": 950 },
+            { "address": "0x7ba979fa244b930c01bdc84de851e5bca64b9f81", "units": 0 }
+        ]);
+        super::validate_runtime_custody_listing(listing_request(value))
+            .expect_err("a zero-share payee must fail closed");
+    }
+
+    #[test]
+    fn listing_royalties_may_be_omitted_entirely() {
+        // Absent is not the same as an invalid split: a caller that says
+        // nothing gets the chain's own default, and nothing is claimed.
+        let mut value = valid_listing_json();
+        value["royalties"] = json!([]);
+        let terms = super::validate_runtime_custody_listing(listing_request(value))
+            .expect("an absent split is not an invalid one");
+        assert!(terms.royalties.is_empty());
+    }
+
+    #[test]
+    fn listing_thumbnail_must_be_an_image_within_the_byte_cap() {
+        use base64::Engine as _;
+        let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+
+        let mut value = valid_listing_json();
+        value["thumbnail"] = json!({ "mime": "image/png", "bytes_base64": encode(b"cover") });
+        let terms = super::validate_runtime_custody_listing(listing_request(value))
+            .expect("a small image cover is accepted");
+        assert_eq!(terms.thumbnail.as_ref().unwrap().mime, "image/png");
+        assert_eq!(terms.thumbnail.as_ref().unwrap().bytes, b"cover");
+
+        // Not an image: the cover is published, so its type is a claim too.
+        let mut value = valid_listing_json();
+        value["thumbnail"] = json!({ "mime": "application/pdf", "bytes_base64": encode(b"x") });
+        super::validate_runtime_custody_listing(listing_request(value))
+            .expect_err("a non-image cover must fail closed");
+
+        // Empty, unparseable, and over the cap.
+        for bad in [
+            json!({ "mime": "image/png", "bytes_base64": "" }),
+            json!({ "mime": "image/png", "bytes_base64": "!!not base64!!" }),
+        ] {
+            let mut value = valid_listing_json();
+            value["thumbnail"] = bad;
+            super::validate_runtime_custody_listing(listing_request(value))
+                .expect_err("an unusable cover must fail closed");
+        }
+        let mut value = valid_listing_json();
+        value["thumbnail"] = json!({
+            "mime": "image/png",
+            "bytes_base64": encode(&vec![0u8; super::RUNTIME_CUSTODY_THUMBNAIL_MAX_BYTES + 1]),
+        });
+        super::validate_runtime_custody_listing(listing_request(value))
+            .expect_err("a cover past the byte cap must fail closed");
+    }
+
+    /// A caller that sends a field this build does not understand is asking
+    /// for something it will not get; dropping it silently is how a listing
+    /// ends up claiming terms nobody applied.
+    #[test]
+    fn listing_terms_reject_an_unknown_field() {
+        let mut value = valid_listing_json();
+        value["resale_royalty_percent"] = json!(10);
+        serde_json::from_value::<super::LibraryPublishListingRequest>(value)
+            .expect_err("an unknown listing field must be refused, not ignored");
+    }
+
+    /// A publish with no listing block keeps the pre-listing behaviour, so an
+    /// existing caller is unaffected.
+    #[test]
+    fn a_publish_without_listing_terms_still_parses() {
+        let request: super::LibraryPublishProtectionRequest = serde_json::from_value(json!({
+            "mode": "runtime_custody",
+            "copies": "0x1",
+            "price": "0x1"
+        }))
+        .expect("the pre-listing shape must still parse");
+        let super::LibraryPublishProtectionRequest::RuntimeCustody(terms) = request else {
+            panic!("a runtime custody publish must parse as one");
+        };
+        assert!(terms.listing.is_none());
+    }
+
+    /// A resume names no terms, and cannot be made to: the record supplies
+    /// them, so a resume that also carried some would be asking for terms it
+    /// will not get.
+    #[test]
+    fn a_resume_carries_no_terms() {
+        let request: super::LibraryPublishProtectionRequest =
+            serde_json::from_value(json!({ "mode": "runtime_custody_resume" }))
+                .expect("a resume parses");
+        assert!(matches!(
+            request,
+            super::LibraryPublishProtectionRequest::RuntimeCustodyResume {}
+        ));
+        assert!(
+            serde_json::from_value::<super::LibraryPublishProtectionRequest>(json!({
+                "mode": "runtime_custody_resume",
+                "copies": "0x1"
+            }))
+            .is_err()
+        );
+    }
+
+    /// The opposite of pending, and it used to be indistinguishable from it: a
+    /// declined transaction answered "transaction approval is not completed",
+    /// exactly like one the person simply had not got to, so anything polling
+    /// for completion waited on it forever.
+    #[test]
+    fn provider_error_from_carries_a_closed_wallet_approval() {
+        for (reason, wire, expected_words) in [
+            (
+                crate::protected_content_runtime::RuntimeCustodyApprovalClosedReason::Rejected,
+                "approval_rejected",
+                "declined",
+            ),
+            (
+                crate::protected_content_runtime::RuntimeCustodyApprovalClosedReason::Expired,
+                "approval_expired",
+                "expired",
+            ),
+        ] {
+            let closed =
+                crate::protected_content_runtime::RuntimeCustodyApprovalClosed::new(reason);
+            let actionable = closed.to_string();
+            let value = super::provider_error_from(
+                "library_error",
+                &anyhow::Error::new(closed).context("Runtime custody creator mint is unavailable"),
+            );
+            assert_eq!(
+                value["approval_closed"]["schema"],
+                crate::protected_content_runtime::RUNTIME_CUSTODY_APPROVAL_CLOSED_SCHEMA_V1
+            );
+            assert_eq!(value["approval_closed"]["reason"], wire);
+            assert_eq!(value["detail"], actionable);
+            assert!(actionable.contains(expected_words), "{actionable}");
+            // Terminal and pending are separate answers, so an app polling for
+            // completion can stop on one without parsing the other.
+            assert!(value.get("effect_pending").is_none());
+        }
+
+        let plain = super::provider_error_from("library_error", &anyhow!("only"));
+        assert!(plain.get("approval_closed").is_none());
+    }
+
+    use super::*;
+
+    /// The media families the ffmpeg-backed media provider accepts must be
+    /// recognised as `video/*`/`audio/*`, because `library_publish` uses that
+    /// prefix to keep protected publishing on the media transcode path. Before
+    /// this table was widened only `.mp4`/`.mp3` were, so every other
+    /// container silently fell through to the EPC1 object path — a real
+    /// regression that no test caught, since every protected-content test uses
+    /// `.mp4` or `.mp3` filenames.
+    #[test]
+    fn mime_for_name_routes_every_media_family_to_the_media_path() {
+        for name in [
+            "clip.mov",
+            "CLIP.MOV",
+            "clip.mkv",
+            "clip.webm",
+            "clip.m4v",
+            "clip.mp4",
+            "clip.avi",
+            "clip.3gp",
+            "clip.flv",
+            "clip.mpg",
+            "clip.mpeg",
+            "clip.ts",
+            "clip.m2ts",
+            "clip.wmv",
+            "clip.vob",
+        ] {
+            let mime = mime_for_name(name);
+            assert!(
+                mime.starts_with("video/"),
+                "{name} must stay on the media path, got {mime}"
+            );
+        }
+        for name in [
+            "song.mp3",
+            "song.m4a",
+            "song.aac",
+            "song.wav",
+            "song.flac",
+            "song.ogg",
+            "song.oga",
+            "song.opus",
+            "song.mka",
+            "song.wma",
+        ] {
+            let mime = mime_for_name(name);
+            assert!(
+                mime.starts_with("audio/"),
+                "{name} must stay on the media path, got {mime}"
+            );
+        }
+    }
+
+    /// Non-media names must NOT leak onto the media path, and anything the
+    /// table does not know must stay `application/octet-stream` so
+    /// `library_publish` refuses it instead of minting an un-openable object.
+    /// `avif`/`heic`/`heif` matter specifically: ffmpeg's `mov` demuxer claims
+    /// them, so a naive "whatever ffmpeg reads is media" list would capture
+    /// still images.
+    #[test]
+    fn mime_for_name_keeps_non_media_off_the_media_path() {
+        for (name, expected) in [
+            ("notes.md", "text/plain"),
+            ("notes.txt", "text/plain"),
+            ("page.html", "text/html"),
+            ("data.json", "application/json"),
+            ("shot.png", "image/png"),
+            ("shot.jpg", "image/jpeg"),
+            ("shot.jpeg", "image/jpeg"),
+            ("shot.gif", "image/gif"),
+            ("book.pdf", "application/pdf"),
+            ("bundle.tar", "application/x-tar"),
+            ("bundle.tar.gz", "application/gzip"),
+            ("bundle.tgz", "application/gzip"),
+            ("bundle.zip", "application/zip"),
+            ("shot.avif", "application/octet-stream"),
+            ("shot.heic", "application/octet-stream"),
+            ("shot.heif", "application/octet-stream"),
+            ("model.glb", "application/octet-stream"),
+            ("noextension", "application/octet-stream"),
+        ] {
+            assert_eq!(mime_for_name(name), expected, "{name}");
+        }
+    }
+
+    /// The three protected viewer operations bind a session to
+    /// `executable_actor`, which only the gateway proxy verifies. On the raw
+    /// provider route every request field is caller-supplied, so they must be
+    /// refused there rather than trust it.
+    #[tokio::test]
+    async fn raw_object_provider_route_refuses_protected_viewer_operations() {
+        let registry = Arc::new(ProviderRegistry::new());
+        let temp = tempfile::tempdir().unwrap();
+        let provider = ObjectProvider::new(temp.path().to_path_buf(), Arc::downgrade(&registry));
+        for request in [
+            json!({
+                "op": "open_viewer",
+                "principal_id": "person:local:raw-viewer",
+                "mint_id": "00".repeat(32),
+                "executable_actor": "elacity-player",
+            }),
+            json!({
+                "op": "read_viewer",
+                "principal_id": "person:local:raw-viewer",
+                "mint_id": "00".repeat(32),
+                "viewer_session_handle": "00".repeat(32),
+                "executable_actor": "elacity-player",
+            }),
+            json!({
+                "op": "close_viewer",
+                "principal_id": "person:local:raw-viewer",
+                "mint_id": "00".repeat(32),
+                "viewer_session_handle": "00".repeat(32),
+                "executable_actor": "elacity-player",
+            }),
+        ] {
+            let response = provider.send_raw(&request).await.unwrap();
+            assert_eq!(response["status"], "error", "{request}");
+            assert_eq!(
+                response["message"], RUNTIME_CUSTODY_VIEWER_ROUTE_DENIED_MESSAGE,
+                "{request}"
+            );
+        }
+    }
+
+    /// `chunk_index` is now a DECLARED and honoured selector on `read_viewer`
+    /// (it names the object chunk to decrypt), so a request carrying one must
+    /// no longer be refused as an unknown field — it must reach the ordinary
+    /// viewer-route gate, which still refuses viewer operations on the raw
+    /// provider route. An undeclared selector must still be a request error,
+    /// which is what keeps a future third selector from being accepted and
+    /// silently ignored.
+    #[tokio::test]
+    async fn raw_object_provider_route_parses_a_chunk_index_selector_and_denies_the_route() {
+        let registry = Arc::new(ProviderRegistry::new());
+        let temp = tempfile::tempdir().unwrap();
+        let provider = ObjectProvider::new(temp.path().to_path_buf(), Arc::downgrade(&registry));
+        let response = provider
+            .send_raw(&json!({
+                "op": "read_viewer",
+                "principal_id": "person:local:raw-viewer",
+                "mint_id": "00".repeat(32),
+                "viewer_session_handle": "00".repeat(32),
+                "executable_actor": "elacity-reader",
+                "chunk_index": 0,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(response["status"], "error", "{response}");
+        assert_eq!(
+            response["message"], RUNTIME_CUSTODY_VIEWER_ROUTE_DENIED_MESSAGE,
+            "{response}"
+        );
+
+        let unknown_selector = provider
+            .send_raw(&json!({
+                "op": "read_viewer",
+                "principal_id": "person:local:raw-viewer",
+                "mint_id": "00".repeat(32),
+                "viewer_session_handle": "00".repeat(32),
+                "executable_actor": "elacity-reader",
+                "frame_index": 0,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(unknown_selector["status"], "error");
+        assert_eq!(unknown_selector["code"], "invalid_request");
+        assert!(
+            unknown_selector["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("frame_index"),
+            "{unknown_selector}"
+        );
     }
 
     /// Documents edits text: a name routes to it only when its manifest
@@ -9379,8 +12126,6 @@ mod tests {
             );
         }
     }
-
-    use super::*;
 
     /// #449: a folder added to a copy or move source after the tree check
     /// is refused by the writer itself.
@@ -9433,6 +12178,8 @@ mod tests {
     /// past the limit, then refused.
     #[test]
     fn archive_expansion_stops_reading_an_entry_larger_than_it_declares() {
+        #[cfg(unix)]
+        let _heavy = crate::test_support::enter_heavy_test_blocking();
         let mut expansion = ArchiveExpansion::new("Lies.zip");
         let mut body = std::io::Read::take(std::io::repeat(0), MAX_ARCHIVE_ENTRY_BYTES + 10);
         let message = expansion
@@ -9660,7 +12407,8 @@ mod tests {
         )
         .unwrap();
         let target = library_target(dir.path(), principal_id, &archive_uri).unwrap();
-        let whole = extract_library_archive(dir.path(), principal_id, &target);
+        let context = LibraryContext::existing(dir.path(), principal_id).unwrap();
+        let whole = extract_library_archive(dir.path(), &context, &target);
         assert_eq!(
             whole.unwrap_err().to_string(),
             "Documents/Pax.tar holds a sparse file entry; Library does not open archives like \
@@ -9782,7 +12530,8 @@ mod tests {
                 fs::write(destination.join("ok.txt"), b"theirs").unwrap();
             }));
         });
-        let message = extract_library_archive(dir.path(), principal_id, &target)
+        let context = LibraryContext::existing(dir.path(), principal_id).unwrap();
+        let message = extract_library_archive(dir.path(), &context, &target)
             .unwrap_err()
             .to_string();
         assert_eq!(
@@ -9963,41 +12712,11 @@ mod tests {
         assert_eq!(provider.name(), "object-provider");
     }
 
-    #[test]
-    fn protected_content_provider_response_rejects_authority_fields() {
-        let forbidden = [
-            "raw_cek",
-            "wallet_rpc",
-            "chain_rpc",
-            "kubo_api",
-            "ipfs_api",
-            "elacity_sdk",
-            "elacity_sdk_token",
-            "contract_sdk",
-            "key_backend_sdk",
-        ];
-        for key in forbidden {
-            let value = json!({
-                "schema": "elastos.test/v1",
-                "nested": [{ key: "must-not-cross-boundary" }]
-            });
-            assert!(
-                reject_forbidden_protected_content_fields(&value).is_err(),
-                "{key} must be rejected before app/viewer handoff"
-            );
-        }
-
-        assert!(reject_forbidden_protected_content_fields(&json!({
-            "schema": "elastos.decrypt.session/v1",
-            "output": "viewer_capsule_session:fixture"
-        }))
-        .is_ok());
-    }
-
     #[cfg(unix)]
     #[tokio::test]
     #[ignore = "requires ELASTOS_LIVE_IPFS_PROVIDER_BIN and ELASTOS_LIVE_IPFS_DATA_DIR"]
     async fn library_live_ipfs_publish_provider_route_smoke() {
+        let heavy = crate::test_support::enter_heavy_test().await;
         let Ok(ipfs_provider_bin) = std::env::var("ELASTOS_LIVE_IPFS_PROVIDER_BIN") else {
             eprintln!("skipping live Library publish smoke: ELASTOS_LIVE_IPFS_PROVIDER_BIN unset");
             return;
@@ -10019,20 +12738,28 @@ mod tests {
             ipfs_data_dir.display()
         );
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = Arc::new(tempfile::tempdir().unwrap());
         let registry = Arc::new(ProviderRegistry::new());
         let ipfs_config = elastos_runtime::provider::BridgeProviderConfig {
             base_path: ipfs_data_dir.to_string_lossy().to_string(),
             ..Default::default()
         };
         let bridge = Arc::new(
-            elastos_runtime::provider::ProviderBridge::spawn(
-                &crate::test_support::fixture_executable(&ipfs_provider_bin),
-                ipfs_config,
+            crate::test_support::on_provider_runtime(
+                elastos_runtime::provider::ProviderBridge::spawn(
+                    &crate::test_support::fixture_executable(&ipfs_provider_bin),
+                    ipfs_config,
+                ),
             )
             .await
             .expect("spawn live ipfs-provider"),
         );
+        let settling = bridge.clone();
+        let dir_hold = dir.clone();
+        heavy.keep_until_released(dir_hold);
+        heavy.on_release(async move {
+            settling.shutdown().await.expect("test provider cleanup");
+        });
         let ipfs_provider: Arc<dyn Provider> = Arc::new(
             elastos_runtime::provider::CapsuleProvider::with_scheme(Arc::clone(&bridge), "ipfs"),
         );
@@ -10044,7 +12771,9 @@ mod tests {
             dir.path().to_path_buf(),
             Arc::downgrade(&registry),
         ));
-        registry.register(content_provider.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", content_provider.clone())
+            .await
+            .expect("test provider claim");
         registry
             .register_sub_provider("content", content_provider)
             .await
@@ -10551,6 +13280,7 @@ mod publish_tests {
     struct RecordingContent {
         requests: Mutex<Vec<Value>>,
         down: AtomicBool,
+        remote_cover: Mutex<Option<String>>,
     }
 
     #[cfg(unix)]
@@ -10570,6 +13300,18 @@ mod publish_tests {
         }
         async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
             self.requests.lock().unwrap().push(request.clone());
+            if request["op"] == "fetch" {
+                if let Some(cid) = self.remote_cover.lock().unwrap().clone() {
+                    return Ok(if request["local_only"] == true {
+                        json!({"status": "error", "code": "not_found"})
+                    } else {
+                        json!({"status": "ok", "data": {"data":
+                        base64::engine::general_purpose::STANDARD.encode(
+                            serde_json::to_vec(&json!({"image": format!("ipfs://{cid}")})).unwrap()
+                        )}})
+                    });
+                }
+            }
             // A real Content call takes time; another request can run meanwhile.
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             if self.down.load(Ordering::SeqCst) {
@@ -10630,8 +13372,14 @@ mod publish_tests {
         async fn call(&self, op: &str, mut body: Value) -> Value {
             body["op"] = json!(op);
             body["principal_id"] = json!(self.principal);
-            handle_object_provider_runtime_request(self.dir.path(), self.registry.clone(), &body)
-                .await
+            // Boxed: the request future is large, and a test that awaits many
+            // calls would otherwise hold one copy per await in its own frame.
+            Box::pin(handle_object_provider_runtime_request(
+                self.dir.path(),
+                self.registry.clone(),
+                &body,
+            ))
+            .await
         }
 
         fn uri(&self, path: &str) -> String {
@@ -10809,6 +13557,140 @@ mod publish_tests {
     }
 
     #[cfg(unix)]
+    const SEALED_CID: &str = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+    #[cfg(unix)]
+    const FOLDER_CID: &str = "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG";
+    #[cfg(unix)]
+    const LISTING_CID: &str = "bafybeiczsscdsbs7ffqz55asqdf3smv6klcw3gofszvwlyarci47bgf354";
+
+    /// A minted film: its creator's listing names the three artifacts, and
+    /// the Library publication record names the payload and the listing.
+    #[cfg(unix)]
+    async fn minted_film(home: &Home) -> String {
+        home.write("Documents/film.mp4", b"sealed source").await;
+        let uri = home.uri("Documents/film.mp4");
+        let mint_id = elastos_protected_content_contracts::Digest32::new([0x4d; 32]);
+        crate::protected_content_runtime::tests::persist_creator_listing_for_test(
+            home.dir.path(),
+            home.principal,
+            mint_id,
+            SEALED_CID,
+            FOLDER_CID,
+            LISTING_CID,
+        );
+        let mut content_security = default_publish_content_security();
+        content_security["published_payload"] = json!(RUNTIME_CUSTODY_PUBLISHED_PAYLOAD);
+        content_security["mint_id"] = json!(hex::encode(mint_id.as_bytes()));
+        write_publish_record(
+            home.dir.path(),
+            home.principal,
+            &LibraryPublishRecord {
+                schema: "elastos.library.publish-record/v1".to_string(),
+                object_uri: uri.clone(),
+                cid: SEALED_CID.to_string(),
+                published_at: 1,
+                unpublished_at: None,
+                shared_at: None,
+                share_policy: None,
+                share_grants: Vec::new(),
+                content_security,
+                receipt: json!({}),
+                availability: json!({ "status": "local_pinned" }),
+                listing_uri: Some(format!("elastos://{LISTING_CID}")),
+                revision: None,
+                publication_id: None,
+                size_bytes: None,
+            },
+        )
+        .unwrap();
+        uri
+    }
+
+    /// Whether a peer that is no contact of anyone here may read `cid`.
+    #[cfg(unix)]
+    async fn any_peer_reads(home: &Home, cid: &str) -> bool {
+        let stranger = iroh::PublicKey::from_bytes(
+            &ed25519_dalek::SigningKey::from_bytes(&[0x51; 32])
+                .verifying_key()
+                .to_bytes(),
+        )
+        .unwrap();
+        let transport = crate::carrier::iroh_transport_observation(&stranger).unwrap();
+        crate::carrier::admit_carrier_peer_content_fetch(crate::carrier::CarrierPeerContentFetch {
+            registry: &ProviderRegistry::new(),
+            data_dir: home.dir.path(),
+            network: None,
+            transport: &transport,
+            request: &json!({ "cid": cid }),
+            count_read: true,
+        })
+        .await
+        .is_ok()
+    }
+
+    /// A protected publication shares its whole artifact set with any peer:
+    /// the sealed payload, the listing package, and the tokenURI metadata
+    /// folder a buyer's listing read starts from. Unpublish stops all three.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_protected_publication_serves_its_metadata_folder_to_any_peer() {
+        let home = home("did:key:z6MkPublishProtectedFolder").await;
+        let uri = minted_film(&home).await;
+        for cid in [SEALED_CID, LISTING_CID, FOLDER_CID] {
+            assert!(any_peer_reads(&home, cid).await, "{cid}");
+        }
+
+        let unpublish = home.call("unpublish", json!({ "uri": uri })).await;
+        assert_eq!(unpublish["status"], "ok", "{unpublish}");
+        for cid in [SEALED_CID, LISTING_CID, FOLDER_CID] {
+            assert!(!any_peer_reads(&home, cid).await, "{cid}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stab_r1_f1_a_remote_metadata_answer_cannot_make_a_private_cid_public() {
+        let home = home("did:key:z6MkUntrustedCover").await;
+        minted_film(&home).await;
+        let private_cid = "QmQRymQvJvzZQmsWurAjabCFENe44BsRneqtrUnxd9hUhM";
+        *home.content.remote_cover.lock().unwrap() = Some(private_cid.to_string());
+        assert!(published_cid_audience(home.dir.path(), private_cid).is_none());
+
+        assert!(
+            !published_cover_is_shared(&home.registry, home.dir.path(), private_cid).await,
+            "unverified holder bytes cannot grant public authority to a private CID"
+        );
+        assert!(!published_cid_audience(home.dir.path(), private_cid)
+            .is_some_and(|audience| audience.any_peer));
+    }
+
+    /// A Library publication shares only its file, and only with the
+    /// publisher's contacts, as before.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_library_publication_shares_only_its_file_with_contacts() {
+        let home = home("did:key:z6MkPublishLibraryUnchanged").await;
+        home.write("Documents/notes.txt", b"hello").await;
+        let publish = home.publish("Documents/notes.txt").await;
+        assert_eq!(publish["status"], "ok", "{publish}");
+        let cid = publish["data"]["cid"].as_str().unwrap();
+
+        let audience = published_cid_audience(home.dir.path(), cid).unwrap();
+        assert!(!audience.any_peer);
+        assert_eq!(
+            audience.principals,
+            BTreeSet::from([home.principal.to_string()])
+        );
+        let index = load_published_index(home.dir.path()).unwrap();
+        let shared: Vec<_> = index
+            .publications
+            .values()
+            .map(|entry| entry.cids.clone())
+            .collect();
+        assert_eq!(shared, vec![BTreeSet::from([cid.to_string()])]);
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn publish_refuses_empty_oversized_stale_folder_and_missing_in_plain_words() {
         let home = home("did:key:z6MkPublishRefusals").await;
@@ -10886,7 +13768,7 @@ mod publish_tests {
         let refused = publish_library_uri_locked(
             home.dir.path(),
             &home.registry,
-            home.principal,
+            &LibraryContext::existing(home.dir.path(), home.principal).unwrap(),
             "file:///etc/passwd",
             None,
             None,
@@ -10941,7 +13823,7 @@ mod publish_tests {
             let refused = publish_library_uri_locked(
                 home.dir.path(),
                 &home.registry,
-                home.principal,
+                &LibraryContext::existing(home.dir.path(), home.principal).unwrap(),
                 &home.uri(hidden),
                 None,
                 None,
@@ -11137,11 +14019,12 @@ mod publish_tests {
         let home = home("did:key:z6MkAttachInterrupted").await;
         home.write("Documents/post.txt", b"post me").await;
         let uri = home.uri("Documents/post.txt");
+        let library = LibraryContext::existing(home.dir.path(), home.principal).unwrap();
         let bind = |request_id: &str, publication_id: &str| {
             write_runtime_json(
                 home.dir.path(),
                 home.principal,
-                &chat_attach_binding_uri(home.dir.path(), home.principal, request_id).unwrap(),
+                &chat_attach_binding_uri(&library, request_id),
                 &ChatAttachBinding {
                     schema: "elastos.library.chat-attach/v1".to_string(),
                     request_id: request_id.to_string(),
@@ -11159,7 +14042,7 @@ mod publish_tests {
             chat_attach_publication(
                 home.dir.path(),
                 &home.registry,
-                home.principal,
+                &library,
                 request_id,
                 &uri,
                 None,
@@ -11173,7 +14056,7 @@ mod publish_tests {
             publish_library_uri_locked(
                 home.dir.path(),
                 &home.registry,
-                home.principal,
+                &library,
                 &uri,
                 None,
                 Some("intended-id".to_string()),
@@ -11342,6 +14225,18 @@ mod publish_tests {
         assert!(read_publish_record(home.dir.path(), home.principal, &to).is_err());
         assert!(read_publish_record(home.dir.path(), home.principal, &later).is_ok());
         assert!(cid_is_published_here(home.dir.path(), "cid-move-order"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wallet_signin_library_recipient_proof_preserves_runtime_source_and_recipient() {
+        let mut proof = serde_json::json!({"schema":"elastos.library.recipient-proof/v1","source":"runtime-launch-grant","proof_binding_id":"proof:signin-wallet:fixture","recipient":"person:local:alice","session_id":"auth:wallet:fixture"});
+        assert!(validate_shared_access_recipient_proof("person:local:alice", Some(&proof)).is_ok());
+        assert!(validate_shared_access_recipient_proof("person:local:bob", Some(&proof)).is_err());
+        proof["source"] = serde_json::json!("wallet-input");
+        assert!(
+            validate_shared_access_recipient_proof("person:local:alice", Some(&proof)).is_err()
+        );
     }
 }
 
@@ -12290,8 +15185,8 @@ mod r5a_tests {
             (PrincipalKind::Human, r4_fixture::HUMAN_ROOT),
         ] {
             let dir = home(kind);
-            let result =
-                chat_attach_binding_uri(dir.path(), r4_fixture::principal_id(kind), "r5b-attach");
+            let result = LibraryContext::existing(dir.path(), r4_fixture::principal_id(kind))
+                .map(|context| chat_attach_binding_uri(&context, "r5b-attach"));
             assert!(
                 result.as_ref().is_ok_and(|uri| uri.starts_with(&format!(
                     "{root}/.AppData/LocalHost/.Runtime/Library/ChatAttach/"
@@ -12305,7 +15200,8 @@ mod r5a_tests {
             "localhost://Users/b2caa01d2e3d5fb2ec0d1478/.AppData/LocalHost/.Runtime/Library/ChatAttach/8fef004934571f09cf782aad202bffc7b697cb5556927323270becfd7073c080.json",
             b"id-rule attach",
         );
-        let result = chat_attach_binding_uri(dir.path(), r4_fixture::ID, "r5b-attach");
+        let result = LibraryContext::existing(dir.path(), r4_fixture::ID)
+            .map(|context| chat_attach_binding_uri(&context, "r5b-attach"));
         assert!(
             result
                 .as_ref()
@@ -12432,48 +15328,47 @@ mod r5a_tests {
     }
 
     #[cfg(unix)]
+    fn provider_reply(reply: Value) -> anyhow::Result<()> {
+        match reply["status"].as_str() {
+            Some("ok") => Ok(()),
+            _ => Err(anyhow!("{}", reply["message"].as_str().unwrap_or_default())),
+        }
+    }
+
+    #[cfg(unix)]
+    /// The router the gateway calls for Publish, Unpublish and Repair.
+    fn unstored_runtime_op(op: &str, dir: &Path, uri: &str) -> anyhow::Result<()> {
+        let request = json!({ "op": op, "principal_id": principal(), "uri": uri });
+        provider_reply(block(handle_object_provider_runtime_request(
+            dir,
+            Arc::new(ProviderRegistry::new()),
+            &request,
+        )))
+    }
+
+    #[cfg(unix)]
+    /// The in-process object provider with its registry already dropped. It
+    /// admits the principal before it needs the registry, so the refusal
+    /// names the principal, not "object provider registry unavailable".
+    fn unstored_send_raw_op(op: &str, dir: &Path, uri: &str) -> anyhow::Result<()> {
+        let registry = Arc::new(ProviderRegistry::new());
+        let provider = ObjectProvider::new(dir.to_path_buf(), Arc::downgrade(&registry));
+        drop(registry);
+        let request = json!({ "op": op, "principal_id": principal(), "uri": uri });
+        provider_reply(block(provider.send_raw(&request)).unwrap())
+    }
+
+    #[cfg(unix)]
     fn unstored_publish_op(op: &str, dir: &Path) -> anyhow::Result<()> {
         let file = "localhost://Users/b2caa01d2e3d5fb2ec0d1478/Documents/p.txt";
         let trash = "localhost://Users/b2caa01d2e3d5fb2ec0d1478/.Trash/p.txt";
         let parent = "localhost://Users/b2caa01d2e3d5fb2ec0d1478/Pictures";
         match op {
-            "publish" => block(library_publish(
-                dir,
-                Arc::new(ProviderRegistry::new()),
-                r4_fixture::ID,
-                file,
-                None,
-                None,
-                None,
-            ))
-            .map(|_| ()),
-            "unpublish" => block(library_unpublish(
-                dir,
-                Arc::new(ProviderRegistry::new()),
-                r4_fixture::ID,
-                file,
-                None,
-            ))
-            .map(|_| ()),
-            "repair" => block(library_repair(
-                dir,
-                Arc::new(ProviderRegistry::new()),
-                r4_fixture::ID,
-                file,
-            ))
-            .map(|_| ()),
-            "chat_attach" => {
-                let registry = ProviderRegistry::new();
-                block(chat_attach_publication(
-                    dir,
-                    &registry,
-                    r4_fixture::ID,
-                    "r5b-unstored",
-                    file,
-                    None,
-                    || Ok(()),
-                ))
-                .map(|_| ())
+            // Publish, Unpublish and Repair through the runtime router the
+            // gateway calls, and through the in-process object provider.
+            "publish" | "unpublish" | "repair" => unstored_runtime_op(op, dir, file),
+            "send_raw_publish" | "send_raw_unpublish" | "send_raw_repair" => {
+                unstored_send_raw_op(op.trim_start_matches("send_raw_"), dir, file)
             }
             "share" => handle_library_request(
                 dir,
@@ -12571,8 +15466,18 @@ mod r5a_tests {
     }
     #[cfg(unix)]
     #[test]
-    fn chat_attach_of_an_unstored_principal_keeps_the_shared_index() {
-        unstored_publish_row("chat_attach");
+    fn send_raw_publish_of_an_unstored_principal_refuses_before_the_registry() {
+        unstored_publish_row("send_raw_publish");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn send_raw_unpublish_of_an_unstored_principal_refuses_before_the_registry() {
+        unstored_publish_row("send_raw_unpublish");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn send_raw_repair_of_an_unstored_principal_refuses_before_the_registry() {
+        unstored_publish_row("send_raw_repair");
     }
     #[cfg(unix)]
     #[test]
@@ -12678,3 +15583,6 @@ mod windows_published_index_refusal {
         assert!(std::fs::read_dir(temp.path()).unwrap().next().is_none());
     }
 }
+
+#[cfg(all(test, unix))]
+mod context_tests;

@@ -65,7 +65,7 @@ export async function standIn({ app, browserRoot, files, routes }) {
         // Runtime's app policy, as served (browser_capsules.rs).
         headers["content-security-policy"] =
           `sandbox allow-scripts allow-forms allow-downloads; default-src ${origin}; ` +
-          `script-src 'self' 'wasm-unsafe-eval'; style-src ${origin} 'unsafe-inline'; ` +
+          `script-src 'self' 'wasm-unsafe-eval' ${origin}; style-src ${origin} 'unsafe-inline'; ` +
           `img-src ${origin} blob: data:; connect-src ${origin} ws://${request.headers.host}; ` +
           `frame-src ${origin}; object-src 'none'; base-uri 'none'; form-action ${origin}`;
       }

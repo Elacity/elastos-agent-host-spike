@@ -57,6 +57,16 @@ pub enum ContentProtection<'a> {
     Protected { data_key: &'a [u8; 32] },
 }
 
+/// Which access the envelope grants, so a store classifies without reading
+/// error text. Test-only until the protected store lands.
+#[cfg(all(test, unix))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum AuthorityAccess {
+    Metadata,
+    StoredUnprotected,
+    Protected,
+}
+
 /// The canonical walk trims, then resolves. Its final component has to be the
 /// raw directory, so a trimmed mark cannot select `Users` or `self`. Call it
 /// after `validate_principal_localhost_root`, which leaves the directory as the
@@ -127,6 +137,15 @@ impl ObjectAuthorityV1 {
 
     pub fn root(&self) -> &str {
         &self.root
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn access_kind(&self) -> AuthorityAccess {
+        match self.access {
+            Access::Metadata {} => AuthorityAccess::Metadata,
+            Access::StoredUnprotected {} => AuthorityAccess::StoredUnprotected,
+            Access::Protected { .. } => AuthorityAccess::Protected,
+        }
     }
 
     /// Admit content using an explicitly supplied key, without acquiring one.

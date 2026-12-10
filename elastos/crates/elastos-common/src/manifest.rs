@@ -101,6 +101,14 @@ pub struct CapsuleManifest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub asks: Vec<ManifestAsk>,
 
+    /// The chain item a holder must own before this capsule's main module
+    /// (the entrypoint) runs. Only a Bus v2 component may declare it. A
+    /// condition only: it grants nothing. Skipped when absent so every
+    /// existing signing message is unchanged; an older Runtime refuses the
+    /// field (`deny_unknown_fields`), failing closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<AccessPolicy>,
+
     /// Capabilities this capsule needs from other capsules (URI list)
     #[serde(default)]
     pub capabilities: Vec<String>,
@@ -196,6 +204,7 @@ impl ModelContentMetadata {
             || !manifest.capabilities.is_empty()
             || !manifest.asks.is_empty()
             || !manifest.interfaces.is_empty()
+            || manifest.access.is_some()
             || manifest.permissions.host_process
             || manifest.permissions.guest_network
             || !manifest.permissions.storage.is_empty()
@@ -464,6 +473,7 @@ impl CapsuleManifest {
             ("capabilities", !self.capabilities.is_empty()),
             ("asks", !self.asks.is_empty()),
             ("interfaces", !self.interfaces.is_empty()),
+            ("access", self.access.is_some()),
             ("permissions.host_process", permissions.host_process),
             ("permissions.guest_network", permissions.guest_network),
             ("permissions.storage", !permissions.storage.is_empty()),
@@ -718,6 +728,7 @@ impl CapsuleManifest {
 
         self.validate_interfaces()?;
         self.validate_asks()?;
+        self.validate_access()?;
         self.resources.validate()?;
 
         for storage in &self.permissions.storage {
@@ -780,6 +791,53 @@ impl CapsuleManifest {
                 "asks_conflict: a manifest with asks may not also declare capabilities or storage permissions"
                     .to_string(),
             );
+        }
+        Ok(())
+    }
+
+    /// A paid item's policy: on a Bus v2 component only, each field in its
+    /// one spelling.
+    fn validate_access(&self) -> Result<(), String> {
+        let Some(access) = &self.access else {
+            return Ok(());
+        };
+        // A component is already held to type wasm and its contract's WIT.
+        if !self.is_component_capsule()
+            || self.bus_contract.as_deref() != Some(ELASTOS_BUS_V2_CONTRACT)
+        {
+            return Err(format!(
+                "access_policy_not_allowed_for_role: only a Bus v2 component may declare access, not a {} {:?} capsule",
+                self.role.as_str(),
+                self.execution_type()
+            ));
+        }
+        let chain = access.chain.as_bytes();
+        let chain_byte = |b: &u8| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-';
+        if !(1..=64).contains(&chain.len()) || !chain.iter().all(chain_byte) {
+            return Err(format!(
+                "access_policy_invalid_chain: {:?} is not 1 to 64 of a-z, 0-9 and -",
+                access.chain
+            ));
+        }
+        let hex = access.contract.strip_prefix("0x").unwrap_or_default();
+        let lower_hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+        if hex.len() != 40 || !hex.bytes().all(lower_hex) {
+            return Err(format!(
+                "access_policy_invalid_contract: {:?} is not 0x and 40 lowercase hex digits",
+                access.contract
+            ));
+        }
+        let id = access.item_id.as_str();
+        let too_big = id.len() == UINT256_MAX.len() && id > UINT256_MAX;
+        if !(1..=UINT256_MAX.len()).contains(&id.len())
+            || !id.bytes().all(|b| b.is_ascii_digit())
+            || (id.len() > 1 && id.starts_with('0'))
+            || too_big
+        {
+            return Err(format!(
+                "access_policy_invalid_item_id: {:?} is not a uint256 in decimal without leading zeros",
+                access.item_id
+            ));
         }
         Ok(())
     }
@@ -1087,7 +1145,7 @@ pub struct AuthorityBound {
 }
 
 impl AuthorityBound {
-    /// Whether this entry lets `action`, one of the Runtime's six action
+    /// Whether this entry lets `action`, one of the Runtime's seven action
     /// words in lower case, be asked for on a resource its pattern covers.
     pub fn allows_action(&self, action: &str) -> bool {
         let listed = |actions: &Vec<AskAction>| actions.iter().any(|it| it.as_str() == action);
@@ -1151,7 +1209,7 @@ pub struct ManifestAsk {
     pub actions: Vec<AskAction>,
 }
 
-/// The Runtime's six action words. They are spelled here because the
+/// The Runtime's seven action words. They are spelled here because the
 /// Runtime's own `Action` lives in a crate that depends on this one; a test
 /// in that crate fails if the two lists differ.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -1163,16 +1221,18 @@ pub enum AskAction {
     Message,
     Delete,
     Admin,
+    Buy,
 }
 
 impl AskAction {
-    pub const ALL: [AskAction; 6] = [
+    pub const ALL: [AskAction; 7] = [
         AskAction::Read,
         AskAction::Write,
         AskAction::Execute,
         AskAction::Message,
         AskAction::Delete,
         AskAction::Admin,
+        AskAction::Buy,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -1183,6 +1243,7 @@ impl AskAction {
             AskAction::Message => "message",
             AskAction::Delete => "delete",
             AskAction::Admin => "admin",
+            AskAction::Buy => "buy",
         }
     }
 }
@@ -1196,6 +1257,34 @@ impl TryFrom<String> for AskAction {
             .find(|action| action.as_str() == word)
             .ok_or_else(|| format!("ask_invalid: \"{word}\" is not a Runtime action"))
     }
+}
+
+/// A paid item's signed policy: the chain, the item contract and the item
+/// id a holder must own. Read only from the signed manifest.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AccessPolicy {
+    /// The chain-provider id, as `base-mainnet`.
+    pub chain: String,
+    /// `0x` and 40 hex digits; read in either case and kept lowercase.
+    #[serde(deserialize_with = "lowercase_hex")]
+    pub contract: String,
+    /// A uint256 in decimal, as a string.
+    pub item_id: String,
+}
+
+/// 2^256 - 1 in decimal: the largest item id.
+const UINT256_MAX: &str =
+    "115792089237316195423570985008687907853269984665640564039457584007913129639935";
+
+/// Lowercases the hex digits after a `0x`, so one address has one spelling
+/// in the signed text. Any other text is kept for `validate` to refuse.
+fn lowercase_hex<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<String, D::Error> {
+    let text = String::deserialize(reader)?;
+    Ok(match text.strip_prefix("0x") {
+        Some(hex) => format!("0x{}", hex.to_ascii_lowercase()),
+        None => text,
+    })
 }
 
 /// What a capsule's signer declares about it as an agent.
@@ -1228,6 +1317,10 @@ pub struct ProviderAuthority {
     /// Runtime refuse a manifest that carries this field, which fails closed.
     #[serde(default)]
     pub rights: Vec<ProviderRight>,
+    /// Signed engine-only rights; absence grants no engine authority.
+    /// Omitted rights keep existing manifests' signing bytes stable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub engine_rights: Vec<ProviderRight>,
 }
 
 /// One approved confinement right in provider authority metadata.
@@ -1242,7 +1335,7 @@ pub struct ProviderRight {
 }
 
 /// The right ids the Runtime's confinement generator approves.
-pub const APPROVED_RIGHT_IDS: [&str; 3] = ["storage", "bound-executable", "model-gpu"];
+pub const APPROVED_RIGHT_IDS: [&str; 4] = ["storage", "bound-executable", "model-gpu", "engine"];
 
 impl ProviderAuthority {
     fn validate(&self) -> Result<(), String> {
@@ -1265,39 +1358,41 @@ impl ProviderAuthority {
                 return Err("provider authority audit event must not be empty".to_string());
             }
         }
-        let mut seen_ids: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
-        for right in &self.rights {
-            if !APPROVED_RIGHT_IDS.contains(&right.id.as_str()) {
-                return Err(format!(
-                    "provider authority right \"{}\" is not an approved right id",
-                    right.id
-                ));
-            }
-            if !seen_ids.insert(right.id.as_str()) {
-                return Err(format!(
-                    "provider authority right \"{}\" is declared more than once",
-                    right.id
-                ));
-            }
-            if right.rules.is_empty() {
-                return Err(format!(
-                    "provider authority right \"{}\" must declare its rules",
-                    right.id
-                ));
-            }
-            if right.rules.iter().any(|rule| rule.trim().is_empty()) {
-                return Err(format!(
-                    "provider authority right \"{}\" must not declare an empty rule",
-                    right.id
-                ));
-            }
-            let mut rules: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
-            for rule in &right.rules {
-                if !rules.insert(rule.trim()) {
+        for rights in [&self.rights, &self.engine_rights] {
+            let mut seen_ids: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+            for right in rights {
+                if !APPROVED_RIGHT_IDS.contains(&right.id.as_str()) {
                     return Err(format!(
-                        "provider authority right \"{}\" declares the same rule more than once",
+                        "provider authority right \"{}\" is not an approved right id",
                         right.id
                     ));
+                }
+                if !seen_ids.insert(right.id.as_str()) {
+                    return Err(format!(
+                        "provider authority right \"{}\" is declared more than once",
+                        right.id
+                    ));
+                }
+                if right.rules.is_empty() {
+                    return Err(format!(
+                        "provider authority right \"{}\" must declare its rules",
+                        right.id
+                    ));
+                }
+                if right.rules.iter().any(|rule| rule.trim().is_empty()) {
+                    return Err(format!(
+                        "provider authority right \"{}\" must not declare an empty rule",
+                        right.id
+                    ));
+                }
+                let mut rules: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+                for rule in &right.rules {
+                    if !rules.insert(rule.trim()) {
+                        return Err(format!(
+                            "provider authority right \"{}\" declares the same rule more than once",
+                            right.id
+                        ));
+                    }
                 }
             }
         }
@@ -1331,7 +1426,7 @@ impl ProviderCapabilitySchema {
         for action in &self.actions {
             if !matches!(
                 action.as_str(),
-                "read" | "write" | "execute" | "delete" | "message" | "admin"
+                "read" | "write" | "execute" | "delete" | "message" | "admin" | "buy"
             ) {
                 return Err(format!(
                     "unsupported provider authority action \"{}\"",
@@ -1462,10 +1557,6 @@ pub enum CapsuleRole {
 impl CapsuleRole {
     pub fn is_shell_launchable(&self) -> bool {
         matches!(self, Self::Shell | Self::App | Self::Viewer)
-    }
-
-    pub fn is_content(&self) -> bool {
-        matches!(self, Self::Content)
     }
 
     pub fn is_app_viewer_or_content(&self) -> bool {
@@ -1602,6 +1693,59 @@ fn default_boot_args() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manifest_engine_rights_default_and_malformed_rows() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../capsules/model-provider/capsule.json"
+        );
+        let manifest: CapsuleManifest =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        manifest.validate().unwrap();
+        let authority = manifest.authority.unwrap();
+        for (id, rules, reason) in [
+            ("unknown-engine", vec!["rule"], "unknown-engine"),
+            ("engine", vec![], "must declare its rules"),
+            ("engine", vec![" "], "empty rule"),
+            ("engine", vec!["rule", "rule"], "same rule"),
+        ] {
+            let mut changed = authority.clone();
+            changed.engine_rights = vec![ProviderRight {
+                id: id.into(),
+                rules: rules.into_iter().map(str::to_string).collect(),
+            }];
+            assert!(changed.validate().unwrap_err().contains(reason));
+        }
+        let mut duplicate = authority.clone();
+        duplicate
+            .engine_rights
+            .push(duplicate.engine_rights[0].clone());
+        assert!(duplicate.validate().unwrap_err().contains("more than once"));
+        let mut raw = serde_json::to_value(&authority).unwrap();
+        raw.as_object_mut().unwrap().remove("engine_rights");
+        let old: ProviderAuthority = serde_json::from_value(raw.clone()).unwrap();
+        assert!(old.engine_rights.is_empty());
+        raw["engine_rights"] =
+            serde_json::json!([{"id":"engine", "rules":["rule"], "linux_syscalls":"socket"}]);
+        assert!(serde_json::from_value::<ProviderAuthority>(raw)
+            .unwrap_err()
+            .to_string()
+            .contains("linux_syscalls"));
+    }
+    #[test]
+    fn manifest_engine_rights_schema_plant() {
+        let raw = serde_json::json!({
+            "reason": "engine fixture", "capabilities": [], "audit_events": [],
+            "engine_rights": [{"id": "engine", "rules": ["engine row"]}]
+        });
+        let authority: ProviderAuthority = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(authority).unwrap()["engine_rights"],
+            raw["engine_rights"]
+        );
+        assert!(APPROVED_RIGHT_IDS.contains(&"engine"));
+    }
 
     fn agent_app_fixture() -> Value {
         serde_json::json!({
@@ -1770,6 +1914,134 @@ mod tests {
                 "{pointer}"
             );
         }
+    }
+
+    /// P8-a: `access` is for a Bus v2 component only, and each of its
+    /// fields has one spelling. The contract is read in either case and
+    /// kept lowercase; an unknown key in the policy is refused.
+    #[test]
+    fn access_policy_is_for_a_bus_v2_component_and_each_field_has_one_spelling() {
+        let contract = format!("0x{}", "aB".repeat(20));
+        let paid = serde_json::json!({
+            "schema": SCHEMA_V1, "version": "0.1.0", "name": "paid",
+            "role": "app", "type": "wasm", "runtime_abi": "elastos.component/v1",
+            "execution": "component", "entrypoint": "main.component.wasm",
+            "bus_contract": ELASTOS_BUS_V2_CONTRACT,
+            "wit_world_sha256": elastos_bus_v2_wit_sha256(),
+            "access": {"chain": "base-mainnet", "contract": contract, "item_id": "7"}
+        });
+        let manifest: CapsuleManifest = serde_json::from_value(paid.clone()).unwrap();
+        manifest.validate().unwrap();
+        let access = manifest.access.as_ref().unwrap();
+        assert_eq!(access.contract, format!("0x{}", "ab".repeat(20)));
+        assert_eq!(
+            manifest.active_fields(),
+            [
+                "role",
+                "type",
+                "runtime_abi",
+                "execution",
+                "bus_contract",
+                "wit_world_sha256",
+                "access"
+            ]
+        );
+        let mut extra = paid.clone();
+        extra["access"]["holder"] = serde_json::json!("0x00");
+        assert!(serde_json::from_value::<CapsuleManifest>(extra).is_err());
+
+        let refused = |value: Value| {
+            let manifest: CapsuleManifest = serde_json::from_value(value).unwrap();
+            let error = manifest.validate().unwrap_err();
+            error.split(':').next().unwrap().to_string()
+        };
+        let mut v1 = paid.clone();
+        v1["bus_contract"] = serde_json::json!(ELASTOS_BUS_V1_CONTRACT);
+        v1["wit_world_sha256"] = serde_json::json!(elastos_bus_v1_wit_sha256());
+        let mut page = paid.clone();
+        for (key, value) in [
+            ("type", "web-projection"),
+            ("runtime_abi", ELASTOS_RUNTIME_PROJECTION_V1_CONTRACT),
+            ("bus_contract", ELASTOS_RUNTIME_PROJECTION_V1_CONTRACT),
+            ("execution", "web-projection"),
+            ("entrypoint", "index.html"),
+        ] {
+            page[key] = serde_json::json!(value);
+        }
+        page["projections"] = serde_json::json!(["web"]);
+        page.as_object_mut().unwrap().remove("wit_world_sha256");
+        let mut content = model_content_fixture();
+        content["access"] = paid["access"].clone();
+        let mut plain_content = content.clone();
+        plain_content
+            .as_object_mut()
+            .unwrap()
+            .remove("model_content");
+        assert_eq!(refused(v1), "access_policy_not_allowed_for_role");
+        assert_eq!(refused(page), "access_policy_not_allowed_for_role");
+        assert_eq!(refused(plain_content), "access_policy_not_allowed_for_role");
+        assert!(refused(content).starts_with("model_content requires passive"));
+
+        let with = |field: &str, value: String| {
+            let mut changed = paid.clone();
+            changed["access"][field] = serde_json::json!(value);
+            changed
+        };
+        for (field, good) in [
+            ("chain", "0".to_string()),
+            ("chain", "a".repeat(64)),
+            ("item_id", "0".to_string()),
+            ("item_id", UINT256_MAX.to_string()),
+        ] {
+            let manifest: CapsuleManifest = serde_json::from_value(with(field, good)).unwrap();
+            manifest.validate().unwrap();
+        }
+        let mut too_big: Vec<u8> = UINT256_MAX.bytes().collect();
+        *too_big.last_mut().unwrap() += 1;
+        let too_big = String::from_utf8(too_big).unwrap();
+        for (field, bad) in [
+            ("chain", String::new()),
+            ("chain", "a".repeat(65)),
+            ("chain", "Base".to_string()),
+            ("chain", "base_mainnet".to_string()),
+            ("chain", "base\n".to_string()),
+            ("contract", "ab".repeat(20)),
+            ("contract", format!("0X{}", "ab".repeat(20))),
+            ("contract", format!("0x{}", "a".repeat(39))),
+            ("contract", format!("0x{}", "a".repeat(41))),
+            ("contract", format!("0x{}g", "a".repeat(39))),
+            ("item_id", String::new()),
+            ("item_id", "01".to_string()),
+            ("item_id", "-1".to_string()),
+            ("item_id", "1a".to_string()),
+            ("item_id", " 1".to_string()),
+            ("item_id", "1".repeat(79)),
+            ("item_id", too_big.clone()),
+        ] {
+            let code = format!("access_policy_invalid_{field}");
+            assert_eq!(refused(with(field, bad.clone())), code, "{bad:?}");
+        }
+    }
+
+    /// The largest item id is 2^256 - 1: doubled from 1 in decimal here,
+    /// not typed twice.
+    #[test]
+    fn the_largest_item_id_is_two_to_the_256_minus_one() {
+        let mut digits = vec![1u8]; // least significant first
+        for _ in 0..256 {
+            let mut carry = 0;
+            for digit in digits.iter_mut() {
+                let doubled = *digit * 2 + carry;
+                *digit = doubled % 10;
+                carry = doubled / 10;
+            }
+            if carry > 0 {
+                digits.push(carry);
+            }
+        }
+        digits[0] -= 1; // 2^256 ends in 6, so no borrow
+        let text: String = digits.iter().rev().map(|d| char::from(b'0' + d)).collect();
+        assert_eq!(text, UINT256_MAX);
     }
 
     #[test]
@@ -2030,7 +2302,7 @@ mod tests {
     fn v2_manifest_requires_the_v2_wit_hash() {
         assert_eq!(
             elastos_bus_v2_wit_sha256(),
-            "1abe7ecc6d17b55f16a46e9c0081e6c37fa4fec49bba5e3413b25b773cd24b1e"
+            "e38ffe5f8f8a8d82f7763a111e92596810b85d8f69e7953c0a29cdd0d11d1f1f"
         );
         let mut value = serde_json::json!({
             "schema": SCHEMA_V1, "version": "0.1.0", "name": "v2-fixture",
@@ -2160,7 +2432,7 @@ mod tests {
                 "model-provider",
                 include_str!("../../../../capsules/model-provider/capsule.json"),
                 include_str!(
-                    "../../../../capsules/model-provider/tests/fixtures/confine/declared-rights.json"
+                    "../../../../capsules/model-provider/tests/fixtures/manifest-rights.json"
                 ),
             ),
         ] {
@@ -3876,7 +4148,7 @@ mod tests {
     }
 
     /// The one list of what makes a manifest something other than passive
-    /// content. Passive content has none of them; each of the nineteen, set
+    /// content. Passive content has none of them; each of the twenty, set
     /// alone, is named, by its key; two set together are named in the list's
     /// order. Each row is parsed from text, without validation: the list
     /// reads fields, and what a field may hold is not its business.
@@ -3934,6 +4206,11 @@ mod tests {
             ),
             ("interfaces", "interfaces", json(interface)),
             (
+                "access",
+                "access",
+                json(r#"{"chain": "c", "contract": "", "item_id": ""}"#),
+            ),
+            (
                 "permissions.host_process",
                 "permissions",
                 json(r#"{"host_process": true}"#),
@@ -3958,7 +4235,7 @@ mod tests {
             assert_eq!(active(&[(key, value.clone())]), [*named], "{named}");
         }
         let names: Vec<&str> = rows.iter().map(|(named, _, _)| *named).collect();
-        assert_eq!(names.len(), 19);
+        assert_eq!(names.len(), 20);
 
         let (asks, role) = (rows[13].2.clone(), rows[0].2.clone());
         assert_eq!(active(&[("asks", asks), ("role", role)]), ["role", "asks"]);
@@ -3967,7 +4244,7 @@ mod tests {
         let all_permissions = json(
             r#"{"host_process": true, "guest_network": true, "storage": ["shared"], "messaging": ["chat"]}"#,
         );
-        let mut every: Vec<(&str, serde_json::Value)> = rows[..15]
+        let mut every: Vec<(&str, serde_json::Value)> = rows[..16]
             .iter()
             .map(|(_, key, value)| (*key, value.clone()))
             .collect();
@@ -4015,7 +4292,9 @@ mod tests {
         // An entry with actions lets exactly those words through; one
         // without lets any word through; and an entry with actions is never
         // equal to a bare pattern.
-        let words = ["read", "write", "execute", "message", "delete", "admin"];
+        let words = [
+            "read", "write", "execute", "message", "delete", "admin", "buy",
+        ];
         let passing = |bound: &AuthorityBound| -> Vec<&str> {
             let all = words.into_iter().chain(["no-such-action", "READ"]);
             all.filter(|word| bound.allows_action(word)).collect()
@@ -4023,7 +4302,7 @@ mod tests {
         assert_eq!(passing(&asked[0]), ["read"]);
         assert_eq!(passing(&asked[1]), ["read", "write"]);
         let bare = AuthorityBound::from("elastos://did/*");
-        assert_eq!(passing(&bare).len(), 8);
+        assert_eq!(passing(&bare).len(), 9);
         assert_ne!(asked[0], "elastos://did/*");
         assert_eq!(bare, "elastos://did/*");
         assert_eq!(
@@ -4085,7 +4364,7 @@ mod tests {
             .collect();
         assert_eq!(
             words,
-            ["read", "write", "execute", "message", "delete", "admin"]
+            ["read", "write", "execute", "message", "delete", "admin", "buy"]
         );
         for action in AskAction::ALL {
             assert_eq!(
@@ -4096,7 +4375,7 @@ mod tests {
         // No wildcard arm: a variant added to the type stops this compiling
         // until it is given an arm here, which points whoever adds it at the
         // list. It does not prove the new variant was added to `ALL`: with a
-        // seventh arm and `ALL` left at six, this still passes.
+        // eighth arm and `ALL` left at seven, this still passes.
         let place = |action: AskAction| match action {
             AskAction::Read => 0,
             AskAction::Write => 1,
@@ -4104,8 +4383,9 @@ mod tests {
             AskAction::Message => 3,
             AskAction::Delete => 4,
             AskAction::Admin => 5,
+            AskAction::Buy => 6,
         };
         let places: Vec<usize> = AskAction::ALL.into_iter().map(place).collect();
-        assert_eq!(places, [0, 1, 2, 3, 4, 5]);
+        assert_eq!(places, [0, 1, 2, 3, 4, 5, 6]);
     }
 }

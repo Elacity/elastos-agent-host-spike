@@ -1,5 +1,5 @@
 ;; Pending events read, then a counted loop of ui.present.
-;; Each present is one image, so the host call waits inside present.
+;; Each present is one image block, so the host call waits inside present.
 (component
   (import "elastos:bus/types@2.0.0" (instance $types
     (type $error (variant
@@ -10,28 +10,55 @@
     (type $grant-id string)
     (export "grant-id" (type (eq $grant-id)))
     (type $event (variant (case "stop-requested") (case "user-input" (list u8))
-      (case "message" (list u8)) (case "grant-revoked" $grant-id)))
+      (case "message" (list u8)) (case "grant-revoked" $grant-id)
+      (case "opened") (case "closed") (case "pressed" string)))
     (export "event" (type (eq $event)))))
   (alias export $types "bus-error" (type $error))
   (alias export $types "event" (type $event))
-  (type $unit-result (result (error $error)))
-  (type $present (func async (param "media-type" string) (param "document" (list u8)) (result $unit-result)))
   (import "elastos:bus/ui@2.0.0" (instance $ui
-    (export "bus-error" (type (eq $error)))
+    (type $span-record (variant
+      (case "plain" string) (case "strong" string)
+      (case "emphasis" string) (case "code" string)))
+    (export "span" (type $span (eq $span-record)))
+    (type $spans (list $span))
+    (type $heading (tuple u8 $spans))
+    (type $rows (list $spans))
+    (type $nested-list (tuple bool $rows))
+    (type $image-record (record (field "grant" string) (field "alt" string)))
+    (export "image" (type $image (eq $image-record)))
+    (type $button-record (record (field "action" string) (field "label" $spans) (field "grant" (option string))))
+    (export "button" (type $button (eq $button-record)))
+    (type $nested-record (variant
+      (case "heading" $heading) (case "paragraph" $spans) (case "code-block" string)
+      (case "quote" $rows) (case "list" $nested-list) (case "rule") (case "image" $image) (case "button" $button)))
+    (export "nested" (type $nested (eq $nested-record)))
+    (type $nested-blocks (list $nested))
+    (type $item-record (variant (case "spans" $spans) (case "blocks" $nested-blocks)))
+    (export "item" (type $item (eq $item-record)))
+    (type $items (list $item))
+    (type $block-list (tuple bool $items))
+    (type $block-record (variant
+      (case "heading" $heading) (case "paragraph" $spans) (case "code-block" string)
+      (case "quote" $rows) (case "list" $block-list) (case "rule") (case "image" $image) (case "button" $button)))
+    (export "block" (type $block (eq $block-record)))
+    (type $document (list $block))
+    (export "bus-error" (type $ui-error (eq $error)))
+    (type $present-result (result (error $ui-error)))
+    (type $present (func async (param "document" $document) (result $present-result)))
     (export "present" (func (type $present)))))
   (alias export $ui "present" (func $present-f))
   (type $events (stream $event))
   (type $reply (result (error $error)))
   (type $run (func async (param "events" $events) (result $reply)))
   (core module $shim
-    (type $present-call (func (param i32 i32 i32 i32 i32) (result i32)))
+    (type $present-call (func (param i32 i32 i32) (result i32)))
     (type $read (func (param i32 i32 i32) (result i32)))
     (type $done (func (param i32 i32 i32 i32)))
     (type $new (func (result i32)))
     (type $join (func (param i32 i32)))
     (table (export "table") 5 funcref)
     (func (export "present") (type $present-call)
-      local.get 0 local.get 1 local.get 2 local.get 3 local.get 4 i32.const 0 call_indirect (type $present-call))
+      local.get 0 local.get 1 local.get 2 i32.const 0 call_indirect (type $present-call))
     (func (export "read") (type $read)
       local.get 0 local.get 1 local.get 2 i32.const 1 call_indirect (type $read))
     (func (export "done") (type $done)
@@ -51,14 +78,15 @@
     (export "done" (func $shim-done)) (export "new" (func $shim-new))
     (export "join" (func $shim-join)))
   (core module $guest
-    (import "host" "present" (func $present (param i32 i32 i32 i32 i32) (result i32)))
+    (import "host" "present" (func $present (param i32 i32 i32) (result i32)))
     (import "host" "read" (func $read (param i32 i32 i32) (result i32)))
     (import "host" "done" (func $done (param i32 i32 i32 i32)))
     (import "host" "new" (func $new (result i32)))
     (import "host" "join" (func $join (param i32 i32)))
     (memory (export "memory") 1)
-    (data (i32.const 128) "application/vnd.elastos.ui+json;v=0")
-    (data (i32.const 192) "{\"frame\":[{\"image\":{\"grant\":\"g\"}}]}")
+    ;; One image block at 192: case 6, grant "g" at 128, no alt.
+    (data (i32.const 128) "g")
+    (data (i32.const 192) "\06\00\00\00\80\00\00\00\01\00\00\00\00\00\00\00\00\00\00\00")
     (global $heap (mut i32) (i32.const 1024))
     (global $events (mut i32) (i32.const 0))
     (global $set (mut i32) (i32.const 0))
@@ -79,7 +107,7 @@
       global.get $left i32.eqz
       if call $finish return end
       global.get $left i32.const 1 i32.sub global.set $left
-      i32.const 128 i32.const 35 i32.const 192 i32.const 35 i32.const 256 call $present local.set $code
+      i32.const 192 i32.const 1 i32.const 256 call $present local.set $code
       local.get $code i32.const 15 i32.and i32.const 2 i32.eq
       if
         i32.const 256 i32.load8_u
@@ -113,7 +141,7 @@
   (core func $new (canon waitable-set.new))
   (core func $join (canon waitable.join))
   (core module $fix
-    (import "" "0" (func $present (param i32 i32 i32 i32 i32) (result i32)))
+    (import "" "0" (func $present (param i32 i32 i32) (result i32)))
     (import "" "1" (func $read (param i32 i32 i32) (result i32)))
     (import "" "2" (func $done (param i32 i32 i32 i32)))
     (import "" "3" (func $new (result i32)))

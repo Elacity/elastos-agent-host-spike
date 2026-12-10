@@ -5,6 +5,7 @@
 //! - Capability request/grant/deny flow
 //! - Health and status endpoints
 
+pub(crate) mod agent_plane;
 pub mod auth_gateway;
 pub mod browser_capsules;
 pub mod browser_engine_protocol;
@@ -24,12 +25,12 @@ pub mod handlers;
 mod hosted_egress_admission;
 pub mod middleware;
 mod model_provider_config;
+#[cfg(unix)]
+pub use model_provider_config::publish_model_offer_projection;
 #[cfg(target_os = "macos")]
 pub mod model_provider_egress;
 #[cfg(unix)]
 mod model_provider_egress_decision;
-#[cfg(target_os = "macos")]
-pub use model_provider_config::model_provider_engine_bundle;
 pub(crate) use model_provider_config::{
     ai_provider_status, any_hosted_model_shared, hosted_model_offer_hint, hosted_model_share_cards,
     load_model_provider_operator_offers, offer_is_shareable, operator_has_hosted_offer,
@@ -46,3 +47,6 @@ pub(crate) use model_provider_egress_decision::{approved_for_owner, plant_offer_
 pub mod routes;
 pub mod server;
 pub mod viewer_gateway;
+
+#[cfg(test)]
+mod debug_session_route;

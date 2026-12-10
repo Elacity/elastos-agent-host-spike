@@ -40,11 +40,14 @@ struct Artifact {
 struct AdmittedMetadata {
     file: File,
     admitted: StatStamp,
+    sha256: String,
 }
 
 /// Open files retain the admitted directory and inode identities. Artifact
 /// reads and snapshots also verify the signed bytes before publication/use.
 pub struct Publication {
+    #[cfg(test)]
+    full_checks: std::sync::atomic::AtomicUsize,
     root_path: PathBuf,
     _root: File,
     _artifact_directory: File,
@@ -261,6 +264,8 @@ impl Publication {
         }
         let descriptors = artifacts.values().map(|a| a.descriptor.clone()).collect();
         let publication = Self {
+            #[cfg(test)]
+            full_checks: std::sync::atomic::AtomicUsize::new(0),
             root_path: path.to_owned(),
             _root: root,
             _artifact_directory: artifact_directory,
@@ -310,10 +315,77 @@ impl Publication {
     }
 
     /// Cached publication bytes belong to this admitted immutable generation.
-    /// This check observes file identities and metadata without reading content.
+    /// Check identity and content: timestamps can miss same-size in-place writes.
+    /// Read only the admitted set, once per check, using a 64 KiB stream buffer;
+    /// large artifacts are hashed against their signed digests without buffering
+    /// the whole artifact.
     pub fn unchanged_published(&self) -> Result<()> {
         ensure!(self.published, "published layout required");
+        self.unchanged()?;
+        self.contents_unchanged()?;
         self.unchanged()
+    }
+
+    /// Cheap per-request namespace and identity check. Content is checked at
+    /// admission, on the gateway's bounded interval, and for each served file.
+    pub(crate) fn check_published_identity(&self) -> Result<()> {
+        ensure!(self.published, "published layout required");
+        self.unchanged()
+    }
+
+    /// Hash the held metadata file before returning the admitted memory bytes.
+    /// Same-size writes inside a coarse timestamp tick still fail this check.
+    pub(crate) fn verify_published_metadata(&self, name: &str) -> Result<()> {
+        ensure!(self.published, "published layout required");
+        let index = METADATA
+            .iter()
+            .position(|candidate| *candidate == name)
+            .context("metadata outside current signed set")?;
+        let metadata = &self.metadata_files[index];
+        ensure!(
+            stream_file(&metadata.file, metadata.admitted.size, |_| Ok(()))? == metadata.sha256,
+            "publication metadata hash differs"
+        );
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn full_check_count(&self) -> usize {
+        self.full_checks.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn model_coarse_ctime(&mut self, name: &str) {
+        let (file, admitted) = if let Some(index) = METADATA.iter().position(|item| *item == name) {
+            let metadata = &mut self.metadata_files[index];
+            (&metadata.file, &mut metadata.admitted)
+        } else {
+            let artifact = self
+                .artifacts
+                .get_mut(name.strip_prefix("artifacts/").unwrap())
+                .unwrap();
+            (&artifact.file, &mut artifact.admitted)
+        };
+        let actual = stamp(file).unwrap();
+        admitted.ctime = actual.ctime;
+        admitted.ctime_nsec = actual.ctime_nsec;
+        self.check_published_identity().unwrap();
+    }
+
+    fn contents_unchanged(&self) -> Result<()> {
+        #[cfg(test)]
+        self.full_checks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        for metadata in &self.metadata_files {
+            ensure!(
+                stream_file(&metadata.file, metadata.admitted.size, |_| Ok(()))? == metadata.sha256,
+                "publication metadata hash differs"
+            );
+        }
+        for artifact in self.artifacts.values() {
+            stream_verified(artifact, |_| Ok(()))?;
+        }
+        Ok(())
     }
 
     fn held_unchanged(&self) -> Result<()> {
@@ -868,7 +940,15 @@ fn admitted_metadata(dir: &File, name: &str, limit: u64) -> Result<(AdmittedMeta
         stamp(&file)? == admitted,
         "metadata changed during admission"
     );
-    Ok((AdmittedMetadata { file, admitted }, bytes))
+    let sha256 = digest(&bytes);
+    Ok((
+        AdmittedMetadata {
+            file,
+            admitted,
+            sha256,
+        },
+        bytes,
+    ))
 }
 fn stream_file(
     file: &File,
@@ -1111,10 +1191,22 @@ mod tests {
             ] {
                 std::fs::write(input.join(name), data).unwrap();
             }
-            let release = json!({"schema":"elastos.release/v1","version":"0.7.1","channel":"canary",
+            let record = crate::capsule_record::signed_record_v2(
+                &key,
+                json!({
+                    "schema":"elastos.capsule.record/v2", "name":"home", "platform":"*",
+                    "capsule_version":null, "sha256":digest(support), "size":support.len(),
+                    "cid":raw_cid(support), "bundle_cid":raw_cid(b"fixture folder"),
+                    "release_path":"home.tar.gz", "signer_did":did
+                }),
+            );
+            let release = crate::capsule_record::with_record_fields(
+                json!({"schema":"elastos.release/v1","version":"0.7.1","channel":"canary",
                 "source":{"commit":"a".repeat(40),"tree":"b".repeat(40)},
                 "released_at":1,"prev_release_cid":null,"installer_sha256":digest(installer),
-                "platforms":{"aarch64-darwin":{"binary":descriptor(binary),"components":descriptor(&components)}}});
+                "platforms":{"aarch64-darwin":{"binary":descriptor(binary),"components":descriptor(&components)}}}),
+                crate::capsule_record::record_release_fields(&key, vec![record]),
+            );
             let fixture = Self {
                 _temporary: temporary,
                 parent,
@@ -1193,27 +1285,44 @@ mod tests {
     }
 
     #[test]
-    fn published_cache_check_keeps_hash_reads_at_admission_and_requested_artifact() {
-        let fixture = PublicPublicationFixture::new();
+    fn published_cache_check_hashes_each_admitted_file_once_per_check() {
+        let mut fixture = PublicPublicationFixture::new();
+        // Include an artifact that crosses stream-buffer boundaries.
+        let binary = vec![7u8; 2 * 64 * 1024 + 1];
+        std::fs::write(fixture.input.join("elastos-aarch64-darwin"), &binary).unwrap();
+        fixture.release["platforms"]["aarch64-darwin"]["binary"] = descriptor(&binary);
+        fixture.write_signed();
         let output = fixture.parent.join("published");
         fixture.open().unwrap().snapshot_into(&output).unwrap();
         let publication = Publication::open_published(&output, &fixture.did).unwrap();
         let reads = STREAM_READS.with(|reads| reads.get());
+        let reads_per_check: u64 = publication
+            .metadata_files
+            .iter()
+            .map(|metadata| metadata.admitted.size)
+            .chain(publication.artifacts().iter().map(|artifact| artifact.size))
+            .map(|size| size.div_ceil(64 * 1024))
+            .sum();
         for _ in 0..3 {
             publication.unchanged_published().unwrap();
         }
-        assert_eq!(STREAM_READS.with(|reads| reads.get()), reads);
+        assert_eq!(
+            STREAM_READS.with(|reads| reads.get()),
+            reads + 3 * reads_per_check
+        );
+        let reads = STREAM_READS.with(|reads| reads.get());
         publication.read_verified_artifact("home.tar.gz").unwrap();
         assert!(STREAM_READS.with(|reads| reads.get()) > reads);
     }
 
     #[test]
-    fn published_cache_accepts_ledger_updates_and_unadvertised_history_without_hash_reads() {
+    fn published_cache_hashes_only_admitted_files_despite_ledger_and_history_updates() {
         let fixture = PublicPublicationFixture::new();
         let output = fixture.parent.join("published");
         fixture.open().unwrap().snapshot_into(&output).unwrap();
         let publication = Publication::open_published(&output, &fixture.did).unwrap();
         let reads = STREAM_READS.with(|reads| reads.get());
+        let reads_per_check = (METADATA.len() + publication.artifacts().len()) as u64;
         let ledger = output.join("release-ledger.json");
         std::fs::write(&ledger, br#"{"receipts":[]}"#).unwrap();
         publication.unchanged_published().unwrap();
@@ -1226,7 +1335,11 @@ mod tests {
         )
         .unwrap();
         publication.unchanged_published().unwrap();
-        assert_eq!(STREAM_READS.with(|reads| reads.get()), reads);
+        assert_eq!(
+            STREAM_READS.with(|reads| reads.get()),
+            reads + 2 * reads_per_check
+        );
+        let reads = STREAM_READS.with(|reads| reads.get());
         assert_eq!(
             publication.read_verified_artifact("home.tar.gz").unwrap(),
             b"public qualified support archive"
@@ -1258,6 +1371,53 @@ mod tests {
             file.sync_all().unwrap();
             assert_eq!(std::fs::metadata(&path).unwrap().len(), before);
             assert!(publication.unchanged_published().is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn published_cache_refuses_same_size_edits_with_restored_mtime() {
+        for name in METADATA.into_iter().chain([
+            "artifacts/elastos-aarch64-darwin",
+            "artifacts/components-aarch64-darwin.json",
+            "artifacts/home.tar.gz",
+            "artifacts/model-catalog.json",
+        ]) {
+            let fixture = PublicPublicationFixture::new();
+            let output = fixture.parent.join("published");
+            fixture.open().unwrap().snapshot_into(&output).unwrap();
+            let path = output.join(name);
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let mut publication = Publication::open_published(&output, &fixture.did).unwrap();
+            let before = std::fs::metadata(&path).unwrap();
+            let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            let first = std::fs::read(&path).unwrap()[0];
+            file.write_at(&[first ^ 1], 0).unwrap();
+            file.set_times(std::fs::FileTimes::new().set_modified(before.modified().unwrap()))
+                .unwrap();
+            file.sync_all().unwrap();
+            let after = std::fs::metadata(&path).unwrap();
+            assert_eq!(after.len(), before.len());
+            assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+            // The OS owns ctime. Model a coarse ctime tick by aligning only
+            // those cached fields; the real mtime was restored above.
+            let admitted =
+                if let Some(index) = METADATA.iter().position(|metadata| *metadata == name) {
+                    &mut publication.metadata_files[index].admitted
+                } else {
+                    &mut publication
+                        .artifacts
+                        .get_mut(name.strip_prefix("artifacts/").unwrap())
+                        .unwrap()
+                        .admitted
+                };
+            admitted.ctime = after.ctime();
+            admitted.ctime_nsec = after.ctime_nsec();
+            publication.unchanged().unwrap();
+            let error = publication.unchanged_published().unwrap_err();
+            assert!(
+                error.to_string().contains("hash differs"),
+                "{name}: {error}"
+            );
         }
     }
 
@@ -1603,7 +1763,7 @@ mod tests {
     fn signed_capsule_records_are_admitted_only_when_each_matches_its_row() {
         let support = b"public qualified support archive";
         let record = |key: &SigningKey, did: &str, change: Value| {
-            let mut payload = json!({"schema":"elastos.capsule.record/v1","name":"home",
+            let mut payload = json!({"schema":"elastos.capsule.record/v2", "bundle_cid": "bafkreid46p2l75p47opclbxhh56vvq2355cg3ohh7ruypnygjuy2p52ibu","name":"home",
                 "platform":"*","capsule_version":null,"sha256":digest(support),
                 "size":support.len(),"cid":raw_cid(support),"release_path":"home.tar.gz",
                 "signer_did":did});
@@ -1611,10 +1771,16 @@ mod tests {
                 .as_object_mut()
                 .unwrap()
                 .extend(change.as_object().unwrap().clone());
-            crate::capsule_record::signed_record(key, payload)
+            crate::capsule_record::signed_record_v2(key, payload)
         };
         let mut fixture = PublicPublicationFixture::new();
-        fixture.release["capsule_records"] = json!([record(&fixture.key, &fixture.did, json!({}))]);
+        fixture.release = crate::capsule_record::with_record_fields(
+            fixture.release,
+            crate::capsule_record::record_release_fields(
+                &fixture.key,
+                vec![record(&fixture.key, &fixture.did, json!({}))],
+            ),
+        );
         fixture.write_signed();
         assert_eq!(fixture.open().unwrap().artifacts().len(), 4);
 
@@ -1644,12 +1810,24 @@ mod tests {
                 ]),
             ),
         ] {
-            fixture.release["capsule_records"] = records;
+            fixture.release = crate::capsule_record::with_record_fields(
+                fixture.release,
+                crate::capsule_record::record_release_fields(
+                    &fixture.key,
+                    records.as_array().unwrap().clone(),
+                ),
+            );
             fixture.write_signed();
             assert!(fixture.open().is_err(), "{case}");
         }
         // Records belong at the release top level; platform descriptors stay strict.
-        fixture.release["capsule_records"] = json!([record(&fixture.key, &fixture.did, json!({}))]);
+        fixture.release = crate::capsule_record::with_record_fields(
+            fixture.release,
+            crate::capsule_record::record_release_fields(
+                &fixture.key,
+                vec![record(&fixture.key, &fixture.did, json!({}))],
+            ),
+        );
         fixture.release["platforms"]["aarch64-darwin"]["capsule_records"] = json!([]);
         fixture.write_signed();
         let error = fixture.open().err().expect("platform records admitted");

@@ -366,11 +366,12 @@ class CheckTest(unittest.TestCase):
         subprocess.run(["git", "-C", str(self.root), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
                         *args], check=True, capture_output=True, env=environment)
 
-    def write(self, lines, budget):
+    def write(self, lines, budget, fmt_skip_budget=0):
         source = self.root / core_size.CRATE / "src/lib.rs"
         source.parent.mkdir(parents=True, exist_ok=True)
         source.write_text("// header\n" + "".join(f"fn f{n}() {{}}\n" for n in range(lines)))
         (self.root / core_size.BUDGET).write_text(f"# budget\n{budget}\n")
+        (self.root / core_size.FMT_SKIP_BUDGET).write_text(f"# fmt-skip budget\n{fmt_skip_budget}\n")
 
     def commit(self, message):
         self.git("add", "-A")
@@ -463,6 +464,73 @@ class CheckTest(unittest.TestCase):
         status, output = self.run_check("--base", "main")
         self.assertEqual(status, 1)
         self.assertIn("elastos/CORE-BUDGET: unchanged.", output)
+
+    def test_fmt_skip_planted_extra_fails_and_excludes_target(self):
+        other = self.root / "elastos/crates/other/src/lib.rs"
+        other.parent.mkdir(parents=True, exist_ok=True)
+        other.write_text("#[rustfmt::skip]\nfn packed() { a(); b(); }\n")
+        ignored = self.root / "elastos/target/debug/gen.rs"
+        ignored.parent.mkdir(parents=True, exist_ok=True)
+        ignored.write_text("#![rustfmt::skip]\nfn generated() {}\n")
+        for step in ("uncommitted", "committed"):
+            if step == "committed":
+                self.commit("plant skip")
+            status, output = self.run_check()
+            self.assertEqual(status, 1, step)
+            self.assertIn("FAIL: rustfmt::skip count is 1, above the budget of 0", output, step)
+            self.assertIn("elastos/crates/other/src/lib.rs (0 -> 1)", output, step)
+            self.assertNotIn("elastos/target/debug/gen.rs", output, step)
+
+    def test_fmt_skip_marked_table_and_below_budget_pass(self):
+        other = self.root / "elastos/crates/other/src/lib.rs"
+        other.parent.mkdir(parents=True, exist_ok=True)
+        other.write_text("// fmt-skip: table\n#[rustfmt::skip]\nconst T: &[u8] = &[1, 2];\n")
+        status, output = self.run_check()
+        self.assertEqual(status, 0)
+        self.assertIn("OK: rustfmt::skip count is 0, at the budget of 0", output)
+        other.write_text("#[rustfmt::skip]\nfn legacy() {}\n")
+        (self.root / core_size.FMT_SKIP_BUDGET).write_text("# fmt-skip budget\n2\n")
+        status, output = self.run_check()
+        self.assertEqual(status, 0)
+        self.assertIn("OK: rustfmt::skip count is 1, below the budget of 2 in elastos/FMT-SKIP-BUDGET:"
+                      " lower elastos/FMT-SKIP-BUDGET to 1 in this change.", output)
+
+    def test_fmt_skip_missing_budget_is_refused(self):
+        (self.root / core_size.FMT_SKIP_BUDGET).unlink()
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            self.assertEqual(self.run_check()[0], 2)
+        self.assertIn("refused: elastos/FMT-SKIP-BUDGET is missing", errors.getvalue())
+
+
+class FmtSkipTest(unittest.TestCase):
+    def test_counts_skips_and_enforces_table_comment_rule(self):
+        cases = {
+            "#[rustfmt::skip]\nfn a() {}\n": 1,
+            "#![rustfmt::skip]\nfn a() {}\n": 1,
+            "#[ rustfmt :: skip ]\nfn a() {}\n": 1,
+            "#[cfg_attr(all(), rustfmt::skip)]\nfn a() {}\n": 1,
+            "#[cfg(test)]\nmod t {\n    #[rustfmt::skip]\n    fn a() {}\n}\n": 1,
+            '// #[rustfmt::skip]\nconst S: &str = "#[rustfmt::skip]";\n': 0,
+            "// fmt-skip: table\n#[rustfmt::skip]\nconst T: &[u8] = &[1, 2];\n": 0,
+            "// fmt-skip: table\n\n#[rustfmt::skip]\nfn a() {}\n": 1,
+            "fn a() {} // fmt-skip: table\n#[rustfmt::skip]\nfn b() {}\n": 1,
+            "// fmt-skip: table\n#[rustfmt::skip] const A: u8 = 1; #[rustfmt::skip] fn b() {}\n": 1,
+        }
+        for source, expected in cases.items():
+            self.assertEqual(core_size.count_file_fmt_skips(source), expected, source)
+
+    def test_real_repo_passes_fmt_skip_budget(self):
+        budget = core_size.read_budget(
+            (core_size.ROOT / core_size.FMT_SKIP_BUDGET).read_text(encoding="utf-8"),
+            core_size.FMT_SKIP_BUDGET,
+        )
+        total = sum(core_size.fmt_skip_counts(core_size.ROOT).values())
+        self.assertLessEqual(budget, 47)
+        self.assertLessEqual(total, budget)
+        failed, note = core_size.check_fmt_skip(core_size.ROOT)
+        self.assertFalse(failed, note)
+        self.assertIn(f"OK: rustfmt::skip count is {total}", note)
 
 
 if __name__ == "__main__":

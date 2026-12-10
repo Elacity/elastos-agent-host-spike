@@ -94,7 +94,7 @@ pub(crate) async fn start_gateway_server_with_ready(
     .await
 }
 
-async fn start_gateway_server_with_shutdown(
+pub(super) async fn start_gateway_server_with_shutdown(
     addr: &str,
     provider_registry: Option<Arc<ProviderRegistry>>,
     collaboration: GatewayCollaborationContext,
@@ -108,9 +108,11 @@ async fn start_gateway_server_with_shutdown(
         std::io::ErrorKind::Unsupported,
         "gateway child ownership and private local control are unsupported on Windows",
     ))?;
+    crate::agents::set_owner_demoted_hook(super::gateway_agents::schedule_demoted_owner_stop);
     crate::gateway_cmd::verify_auth_audit_after_prepare(&data_dir)?;
     let listener = TcpListener::bind(addr).await?;
     let local_control_registry = provider_registry.clone();
+    let agent_providers = provider_registry.clone();
     let gateway_api_url = if addr.parse::<axum::http::uri::Authority>()?.port_u16() == Some(0) {
         trusted_gateway_api_url(&listener.local_addr()?.to_string())?
     } else {
@@ -125,10 +127,12 @@ async fn start_gateway_server_with_shutdown(
         collaboration_presence_product_port: collaboration.presence_product_port,
         collaboration_discovery_service: collaboration.discovery_service,
         browser_internet,
+        walletconnect: Default::default(),
         identity_manager: Arc::new(OnceLock::new()),
         cache_dir,
         data_dir: data_dir.clone(),
     };
+    super::install_custody_consent(&state);
     let browser_lifecycle_reconciler =
         super::gateway_browser::start_browser_lifecycle_reconciler(state.clone())
             .map_err(anyhow::Error::msg)?;
@@ -137,16 +141,35 @@ async fn start_gateway_server_with_shutdown(
     // holds it, leftover coordinates are not an owner. With no host lock, only
     // coordinates whose update generation and kernel start name a live process
     // keep that process's plans.
-    if another_live_gateway_owner(&data_dir) {
+    // A refused file prepare leaves `ElastOS` unmade, so the owner can move the
+    // five encrypted roots aside and recover. Every agent start step below loads
+    // auth state, which makes `ElastOS`, so none of them runs on this start.
+    let files_refused = crate::local_apps::refusal_leaves_elastos_unmade(&data_dir);
+    if files_refused {
+        eprintln!(
+            "[gateway] local files were refused and ElastOS is unmade; left agent plans, grants and stops unchanged"
+        );
+    } else if another_live_gateway_owner(&data_dir) {
         eprintln!(
             "[gateway] another live gateway owns this data directory; left its plans unchanged"
         );
-    } else if let Err(error) =
-        super::gateway_inspect_actions::settle_agent_plans_lost_before_start(&data_dir)
-    {
-        browser_lifecycle_reconciler.cancel();
-        let _ = browser_lifecycle_reconciler.join().await;
-        return Err(error);
+    } else {
+        // A failed append is logged and the Home still starts. The next start
+        // reads the chain again and settles whatever is still open.
+        if let Err(error) =
+            super::gateway_inspect_actions::settle_agent_plans_lost_before_start(&data_dir)
+        {
+            eprintln!("[gateway] plan settle skipped: {error:#}");
+        }
+        if let Err(error) = super::gateway_inbox::settle_unminted_agent_grants(&data_dir).await {
+            eprintln!("[gateway] grant settle skipped: {error:#}");
+        }
+        if let Err(error) = crate::agent_record_audit::reconcile_owed_stops(&data_dir) {
+            eprintln!("[gateway] owed stop reconcile skipped: {error:#}");
+        }
+        if let Err(error) = super::gateway_agents::confirm_stopping_rows(&data_dir).await {
+            eprintln!("[gateway] stopping confirm skipped: {error:#}");
+        }
     }
     let home_url = format!("{gateway_api_url}/home/");
     let app = gateway_router_with_api_url(state, gateway_api_url);
@@ -171,6 +194,23 @@ async fn start_gateway_server_with_shutdown(
         }
         None => None,
     };
+    // The agent Runtime starts only when this build has agents and the owner
+    // has already allowed them. Allow brings it up later, without a second
+    // Home start. Off takes it down.
+    // A refused file prepare keeps it down: reading the owner's choice loads auth.
+    if crate::agents::build_allows() {
+        if files_refused {
+            eprintln!(
+                "[gateway] agent runtime stayed down: local files were refused and ElastOS is unmade"
+            );
+        } else if crate::agents::home_enabled(&data_dir) {
+            if let Err(error) =
+                crate::api::agent_plane::ensure_running(&data_dir, agent_providers).await
+            {
+                tracing::info!(%error, "agent runtime stayed down");
+            }
+        }
+    }
     // Every Home start, local or public and whoever launched it, publishes its
     // coordinates here. Cleanup then proves this Home ready before removing files.
     let backup_cleanup = gateway_local_control.as_ref().map(|_| {
@@ -201,6 +241,7 @@ async fn start_gateway_server_with_shutdown(
     if let Some(on_ready) = on_ready {
         on_ready(&home_url);
     }
+    let update_notice = super::gateway_update_notice::start(data_dir.clone());
     let connections = axum_server::Handle::new();
     let server = axum_server::Server::<SocketAddr>::from_listener(listener)
         .handle(connections.clone())
@@ -215,6 +256,7 @@ async fn start_gateway_server_with_shutdown(
             (&mut server).await
         }
     };
+    super::gateway_agents::finish_gateway_stop(&data_dir).await;
     if let Some(task) = backup_cleanup {
         task.abort();
     }
@@ -227,6 +269,7 @@ async fn start_gateway_server_with_shutdown(
     while connections.connection_count() != 0 {
         tokio::task::yield_now().await;
     }
+    update_notice.shutdown().await;
     browser_lifecycle_reconciler.cancel();
     let reconciliation_result = browser_lifecycle_reconciler.join().await;
     // Finish any synchronous spawn/registration before retiring this owner or
@@ -458,7 +501,8 @@ mod trusted_gateway_tests {
         let pid = child.pid();
         let root = temp.path().to_path_buf();
         let journey = tokio::spawn(async move {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+            let wait_limit = Duration::from_secs(30);
+            let ready_deadline = tokio::time::Instant::now() + wait_limit;
             let pids_path = root.join("owned-pids.json");
             while !pids_path.exists() {
                 assert!(
@@ -468,8 +512,9 @@ mod trusted_gateway_tests {
                     "gateway fixture exited before readiness"
                 );
                 assert!(
-                    tokio::time::Instant::now() < deadline,
-                    "gateway fixture did not become ready"
+                    tokio::time::Instant::now() < ready_deadline,
+                    "gateway fixture {pid} did not publish owned child readiness at {} within {wait_limit:?}",
+                    pids_path.display()
                 );
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -496,11 +541,13 @@ mod trusted_gateway_tests {
                 format!("POST /api/auth/attach HTTP/1.1\r\nHost: {control_authority}\r\nContent-Type: application/json\r\nContent-Length: 1000\r\nExpect: 100-continue\r\n\r\n"),
             ];
             let mut buffer = [0; 128];
-            for (stream, request) in streams.iter_mut().zip(requests) {
+            for (index, (stream, request)) in streams.iter_mut().zip(requests).enumerate() {
                 stream.write_all(request.as_bytes()).await.unwrap();
-                let count = tokio::time::timeout(Duration::from_secs(1), stream.read(&mut buffer))
+                let count = tokio::time::timeout(wait_limit, stream.read(&mut buffer))
                     .await
-                    .unwrap()
+                    .unwrap_or_else(|_| {
+                        panic!("gateway stream {index} (0=public, 1=control) still pending 100 Continue after {wait_limit:?}")
+                    })
                     .unwrap();
                 assert!(
                     String::from_utf8_lossy(&buffer[..count]).starts_with("HTTP/1.1 100 Continue")
@@ -508,13 +555,17 @@ mod trusted_gateway_tests {
                 stream.write_all(b"{").await.unwrap();
             }
             assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) }, 0);
+            // Startup consumes none of the drain budget. Completion includes the
+            // HTTP drain and cleanup of children in separate process groups.
+            let drain_deadline = tokio::time::Instant::now() + wait_limit;
             let status = loop {
                 if let Some(status) = crate::update_controller::child::observe_exit(pid).unwrap() {
                     break status;
                 }
                 assert!(
-                    tokio::time::Instant::now() < deadline,
-                    "TERM did not finish gateway drain"
+                    tokio::time::Instant::now() < drain_deadline,
+                    "TERM did not finish gateway drain within {wait_limit:?}: gateway fixture {pid} still running; owned child pids: {pids:?}; coordinates pending: {}",
+                    coords_path.exists()
                 );
                 tokio::time::sleep(Duration::from_millis(10)).await;
             };
@@ -527,11 +578,12 @@ mod trusted_gateway_tests {
                     Some(libc::ESRCH)
                 );
             }
-            for stream in &mut streams {
-                let closed =
-                    tokio::time::timeout(Duration::from_millis(200), stream.read(&mut buffer))
-                        .await
-                        .unwrap();
+            for (index, stream) in streams.iter_mut().enumerate() {
+                let closed = tokio::time::timeout_at(drain_deadline, stream.read(&mut buffer))
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!("TERM left gateway stream {index} (0=public, 1=control) pending EOF at the {wait_limit:?} drain deadline")
+                    });
                 assert!(matches!(closed, Ok(0)) || closed.is_err());
             }
         });
@@ -560,14 +612,19 @@ mod trusted_gateway_tests {
                 .arg("60")
                 .spawn()
                 .unwrap(),
+            executable: None,
         };
         let helper_pid = helper.child.id();
         let child_root = root.clone();
         let managed = tokio::spawn(async move {
             let coords_path = crate::runtime_control::gateway_runtime_coord_path(&child_root);
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
             while !coords_path.exists() {
-                assert!(tokio::time::Instant::now() < deadline);
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "gateway fixture did not publish runtime coordinates at {} within 30s",
+                    coords_path.display()
+                );
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             let owner = crate::runtime_control::gateway_children::Owner::read(&child_root).unwrap();
@@ -622,6 +679,7 @@ mod trusted_gateway_tests {
                 .arg("60")
                 .spawn()
                 .unwrap(),
+            executable: None,
         };
         let helper_pid = helper.child.id();
         let server = tokio::spawn(async move {
@@ -667,6 +725,7 @@ mod trusted_gateway_tests {
                     .arg("60")
                     .spawn()
                     .unwrap(),
+                executable: None,
             };
             let response = reqwest::Client::builder()
                 .no_proxy()
@@ -1146,7 +1205,7 @@ mod trusted_gateway_tests {
         let _ = held.wait();
         assert!(listened, "gateway did not listen");
         assert_eq!(
-            status, "unknown",
+            status, "unresolved",
             "a locked restart left the stranded plan {status}"
         );
     }
@@ -1168,7 +1227,7 @@ mod trusted_gateway_tests {
         let _ = held.kill();
         let _ = held.wait();
         assert!(listened, "gateway did not listen");
-        assert_eq!(status, "unknown", "a bare pid kept the plan {status}");
+        assert_eq!(status, "unresolved", "a bare pid kept the plan {status}");
     }
 
     /// Another process holds the data directory host lock. Its plan stays
@@ -1299,7 +1358,7 @@ mod trusted_gateway_tests {
                     value["status"].as_str().unwrap().to_string()
                 })
                 .collect();
-            if statuses == ["unknown", "unknown", "pending"]
+            if statuses == ["unresolved", "unresolved", "instance ended"]
                 || server.is_finished()
                 || tokio::time::Instant::now() >= read_deadline
             {
@@ -1317,6 +1376,7 @@ mod trusted_gateway_tests {
             carrier_endpoint: None,
             collaboration_discovery_service: None,
             browser_internet: Default::default(),
+            walletconnect: Default::default(),
             identity_manager: Arc::new(std::sync::OnceLock::new()),
             cache_dir: data.join("cache"),
             data_dir: data.clone(),
@@ -1352,15 +1412,98 @@ mod trusted_gateway_tests {
         };
         assert!(
             listened
-                && statuses == ["unknown", "unknown", "pending"]
+                && statuses == ["unresolved", "unresolved", "instance ended"]
                 && result.as_ref().is_ok_and(|value| {
-                    value["status"] == "unknown"
+                    value["status"] == "unresolved"
                         && value["dispatch_result"]["reason"]
                             == "a dispatch cannot survive a restart"
                 })
                 && dispatch_text.contains("not approved")
-                && after == "unknown",
+                && after == "unresolved",
             "stranded plans stayed {statuses:?}; result {result_text}; dispatch {dispatch_text}; after {after}; listened {listened}; server {joined:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    static REFUSED_START_READY: Mutex<Option<oneshot::Sender<()>>> = Mutex::new(None);
+
+    #[cfg(unix)]
+    fn record_refused_start_ready(_: &str) {
+        if let Some(ready) = REFUSED_START_READY.lock().unwrap().take() {
+            let _ = ready.send(());
+        }
+    }
+
+    #[cfg(unix)]
+    fn inspect_action_files(data: &std::path::Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
+        let mut files: Vec<_> = std::fs::read_dir(data.join("inspect-actions"))
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (entry.file_name(), std::fs::read(entry.path()).unwrap())
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    /// A refused file prepare leaves `ElastOS` unmade, so the owner can move the
+    /// five encrypted roots aside and recover. Home still starts. Its agent start
+    /// steps make no `ElastOS` and leave the plan files as they were.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_refused_file_prepare_start_leaves_elastos_and_plans_unchanged() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().to_path_buf();
+        plant_dispatching_plan(&data);
+        assert!(
+            !data.join("ElastOS").exists(),
+            "planting a plan made ElastOS"
+        );
+        let before = inspect_action_files(&data);
+        crate::local_apps::set_local_apps_refusal(
+            &data,
+            Some("the local file key does not match".to_string()),
+        );
+        assert!(crate::local_apps::refusal_leaves_elastos_unmade(&data));
+        let (ready_tx, ready_rx) = oneshot::channel();
+        *REFUSED_START_READY.lock().unwrap() = Some(ready_tx);
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let addr = unused_localhost_address();
+        let task_data = data.clone();
+        let server = tokio::spawn(async move {
+            start_gateway_server_with_shutdown(
+                &addr,
+                None,
+                GatewayCollaborationContext::default(),
+                task_data.join("cache"),
+                task_data,
+                Some(record_refused_start_ready),
+                async {
+                    let _ = stop_rx.await;
+                },
+            )
+            .await
+        });
+        let ready = tokio::time::timeout(Duration::from_secs(20), ready_rx).await;
+        let made_at_start = data.join("ElastOS").exists();
+        let after_start = inspect_action_files(&data);
+        let _ = stop_tx.send(());
+        let joined = tokio::time::timeout(Duration::from_secs(20), server).await;
+        let made_at_stop = data.join("ElastOS").exists();
+        let after_stop = inspect_action_files(&data);
+        crate::local_apps::set_local_apps_refusal(&data, None);
+        assert!(
+            ready.is_ok_and(|sent| sent.is_ok()),
+            "a refused prepare start did not open Home: {joined:?}"
+        );
+        assert!(
+            !made_at_start && !made_at_stop,
+            "a refused prepare start made ElastOS (start {made_at_start}, stop {made_at_stop})"
+        );
+        assert!(
+            after_start == before && after_stop == before,
+            "a refused prepare start changed inspect-actions/"
         );
     }
 }

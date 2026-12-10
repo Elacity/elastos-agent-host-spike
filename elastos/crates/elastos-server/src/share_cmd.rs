@@ -185,7 +185,10 @@ pub async fn run_open(uri: String, browser: bool, port: Option<u16>) -> anyhow::
 
 /// Serves a fetched shared capsule on Runtime storage under the Home.
 async fn open_capsule_dir(capsule_dir: PathBuf, addr: &str, browser: bool) -> anyhow::Result<()> {
-    let runtime = crate::create_runtime(crate::default_data_dir().join("storage")).await?;
+    let data_dir = crate::default_data_dir();
+    let _host_lock =
+        elastos_server::host_lock::acquire_host_process_lock(&data_dir, "share", addr)?;
+    let runtime = crate::create_runtime(data_dir.join("storage")).await?;
     crate::serve_web_capsule(runtime, capsule_dir, addr, browser, None).await
 }
 
@@ -305,7 +308,8 @@ mod tests {
     async fn open_defaults_storage_to_home() {
         // As `main` does, so a planted default reaches the assertion, not a
         // missing-provider panic in the serve path.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        elastos_server::tls_provider::install_process_provider()
+            .expect("aws-lc-rs crypto provider");
         let _guard = HOME_CMD_ENV_LOCK.lock().await;
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join("home");

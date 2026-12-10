@@ -4,7 +4,7 @@ use elastos_protected_content_contracts::{
     EncryptedContentIdentityV1, NodeCustodyPublicKeyV1, NodePublicKey, ShareCoordinateV1,
     ThresholdV1, ValidatedCustodyCommitteeV1,
 };
-use hpke::rand_core::{CryptoRng as HpkeCryptoRng, RngCore as HpkeRngCore};
+use rand09::rand_core::{CryptoRng as HpkeCryptoRng, RngCore as HpkeRngCore};
 use rand09::{rngs::StdRng as HpkeStdRng, SeedableRng as _};
 use rand10::{
     rngs::{StdRng as ShamirStdRng, SysRng as ShamirSysRng},

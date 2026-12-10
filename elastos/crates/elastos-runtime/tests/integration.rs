@@ -391,7 +391,7 @@ mod tests {
         let registry = ProviderRegistry::new();
         let provider = Arc::new(MockProvider::new());
 
-        registry.register(provider).await;
+        registry.register("test", provider, true).await.unwrap();
 
         // Write via registry
         let write_result = registry

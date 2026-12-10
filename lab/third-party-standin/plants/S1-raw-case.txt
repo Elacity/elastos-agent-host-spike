@@ -1,0 +1,8 @@
+id: S1-raw-case
+file: elastos/crates/elastos-runtime/src/provider/registry.rs
+test: scheme_case_rule_applies_to_uri_and_raw_dispatch
+--- old
+let normalized = scheme.to_ascii_lowercase();
+--- new
+let normalized = scheme.to_string();
+--- end

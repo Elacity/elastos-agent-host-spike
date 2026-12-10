@@ -1,8 +1,4 @@
-pub(super) use super::gateway_home_system_ai_provider::{
-    clear_hosted_ai_validate_doubles, install_openrouter_key_response,
-    install_openrouter_models_double, install_venice_validate_double, OpenRouterModelsDouble,
-    VeniceAuthDouble,
-};
+pub(super) use super::gateway_home_system_ai_provider::install_openrouter_key_response;
 use super::*;
 use crate::sources::{save_trusted_sources, TrustedSource, TrustedSourcesConfig};
 use axum::body::Body;
@@ -187,6 +183,7 @@ fn test_state(cache_dir: &std::path::Path) -> GatewayState {
         carrier_endpoint: None,
         collaboration_discovery_service: None,
         browser_internet: Default::default(),
+        walletconnect: Default::default(),
         identity_manager: Arc::new(std::sync::OnceLock::new()),
         cache_dir: cache_dir.to_path_buf(),
         data_dir: cache_dir.to_path_buf(),
@@ -302,12 +299,16 @@ async fn local_store_state(
         .await
         .unwrap();
     let holder = Arc::new(HolderFixture::default());
-    registry.register(holder.clone()).await;
+    crate::provider_claims::replace_builtin(&registry, "test", holder.clone())
+        .await
+        .expect("test provider claim");
     let content = Arc::new(crate::content::ContentProvider::new(
         dir.join("content-data"),
         Arc::downgrade(&registry),
     ));
-    registry.register(content.clone()).await;
+    crate::provider_claims::replace_builtin(&registry, "test", content.clone())
+        .await
+        .expect("test provider claim");
     registry
         .register_sub_provider("content", content)
         .await
@@ -360,15 +361,129 @@ async fn gateway_allows_opaque_capsule_preflight_without_granting_unrelated_orig
         .is_none());
 }
 
+#[tokio::test]
+async fn opaque_capsule_step_up_preflight_keeps_approval_routes_and_origins_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = gateway_router(test_state(dir.path()));
+    for path in [
+        "/api/apps/system/access/guest-registration",
+        "/api/apps/system/community/presence",
+        "/api/auth/passkeys/proof:test/promote-admin",
+        "/api/auth/passkeys/proof:test/demote-guest",
+        "/api/auth/passkeys/proof:test/revoke",
+        "/api/apps/chat-room/requests/test/approve",
+    ] {
+        for (origin, allowed) in [("null", true), ("https://evil.example", false)] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("OPTIONS")
+                        .uri(path)
+                        .header("origin", origin)
+                        .header("access-control-request-method", "POST")
+                        .header(
+                            "access-control-request-headers",
+                            "content-type,x-elastos-home-token,x-elastos-step-up-token",
+                        )
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            if allowed {
+                assert_eq!(response.status(), StatusCode::NO_CONTENT, "{path}");
+                let headers = response.headers()["access-control-allow-headers"]
+                    .to_str()
+                    .unwrap();
+                assert!(
+                    headers
+                        .split(',')
+                        .any(|header| header.trim() == "x-elastos-step-up-token"),
+                    "{path}: {headers}"
+                );
+            } else {
+                assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+                assert!(
+                    response
+                        .headers()
+                        .get("access-control-allow-origin")
+                        .is_none(),
+                    "{path}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn direct_delivery_profile_preflight_keeps_the_released_header_names_and_authority() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = gateway_router(test_state(dir.path()));
+    let path = "/api/apps/chat-room/direct/conversations/fixture/messages?retry_details=true";
+    let requested = ["content-type", "x-elastos-home-token"];
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("OPTIONS")
+                .uri(path)
+                .header("origin", "null")
+                .header("access-control-request-method", "GET")
+                .header("access-control-request-headers", requested.join(","))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_eq!(response.headers()["access-control-allow-origin"], "null");
+    let allowed = response.headers()["access-control-allow-headers"]
+        .to_str()
+        .unwrap();
+    for name in requested {
+        assert!(
+            allowed
+                .split(',')
+                .any(|item| item.trim().eq_ignore_ascii_case(name)),
+            "missing requested header {name}"
+        );
+    }
+    // Accept's token-only media parameter is CORS-safelisted. It changes the
+    // requested representation and carries no Home authority of its own.
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri(path)
+                .header("origin", "null")
+                .header(
+                    "accept",
+                    "application/json;elastos-direct-delivery-details=1",
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        response.status().is_client_error(),
+        "content negotiation cannot grant authority"
+    );
+}
+
 async fn documents_test_state(cache_dir: &std::path::Path) -> GatewayState {
     seed_test_browser_capsules(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
-    registry
-        .register(Arc::new(crate::documents::DocumentsProvider::new(
+    crate::provider_claims::replace_builtin(
+        &registry,
+        "test",
+        Arc::new(crate::documents::DocumentsProvider::new(
             cache_dir.to_path_buf(),
             Arc::downgrade(&registry),
-        )))
-        .await;
+        )),
+    )
+    .await
+    .expect("test provider claim");
     GatewayState {
         provider_registry: Some(registry),
         collaboration_chat_product_port: None,
@@ -376,6 +491,7 @@ async fn documents_test_state(cache_dir: &std::path::Path) -> GatewayState {
         carrier_endpoint: None,
         collaboration_discovery_service: None,
         browser_internet: Default::default(),
+        walletconnect: Default::default(),
         identity_manager: Arc::new(std::sync::OnceLock::new()),
         cache_dir: cache_dir.to_path_buf(),
         data_dir: cache_dir.to_path_buf(),
@@ -413,6 +529,7 @@ async fn library_external_provider_test_state(cache_dir: &std::path::Path) -> Ga
         carrier_endpoint: None,
         collaboration_discovery_service: None,
         browser_internet: Default::default(),
+        walletconnect: Default::default(),
         identity_manager: Arc::new(std::sync::OnceLock::new()),
         cache_dir: cache_dir.to_path_buf(),
         data_dir: cache_dir.to_path_buf(),
@@ -431,15 +548,27 @@ async fn library_webspace_test_state(cache_dir: &std::path::Path) -> GatewayStat
         )
         .await
         .unwrap();
-    registry
-        .register(Arc::new(MockWebSpaceProvider::default()))
-        .await;
-    registry
-        .register(Arc::new(MockWebSpaceAdapterProvider))
-        .await;
-    registry
-        .register(Arc::new(MockOperatorWebSpaceAdapterProvider))
-        .await;
+    crate::provider_claims::replace_builtin(
+        &registry,
+        "test",
+        Arc::new(MockWebSpaceProvider::default()),
+    )
+    .await
+    .expect("test provider claim");
+    crate::provider_claims::replace_builtin(
+        &registry,
+        "test",
+        Arc::new(MockWebSpaceAdapterProvider),
+    )
+    .await
+    .expect("test provider claim");
+    crate::provider_claims::replace_builtin(
+        &registry,
+        "test",
+        Arc::new(MockOperatorWebSpaceAdapterProvider),
+    )
+    .await
+    .expect("test provider claim");
     GatewayState {
         provider_registry: Some(registry),
         collaboration_chat_product_port: None,
@@ -447,6 +576,7 @@ async fn library_webspace_test_state(cache_dir: &std::path::Path) -> GatewayStat
         carrier_endpoint: None,
         collaboration_discovery_service: None,
         browser_internet: Default::default(),
+        walletconnect: Default::default(),
         identity_manager: Arc::new(std::sync::OnceLock::new()),
         cache_dir: cache_dir.to_path_buf(),
         data_dir: cache_dir.to_path_buf(),
@@ -506,7 +636,9 @@ impl Provider for UnmountedWebSpaceProvider {
 async fn library_unmounted_operator_webspace_state(cache_dir: &std::path::Path) -> GatewayState {
     seed_test_browser_capsules(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
-    registry.register(Arc::new(UnmountedWebSpaceProvider)).await;
+    crate::provider_claims::replace_builtin(&registry, "test", Arc::new(UnmountedWebSpaceProvider))
+        .await
+        .expect("test provider claim");
     GatewayState {
         provider_registry: Some(registry),
         collaboration_chat_product_port: None,
@@ -517,6 +649,7 @@ async fn library_unmounted_operator_webspace_state(cache_dir: &std::path::Path) 
         cache_dir: cache_dir.to_path_buf(),
         data_dir: cache_dir.to_path_buf(),
         browser_internet: Default::default(),
+        walletconnect: Default::default(),
     }
 }
 
@@ -549,6 +682,7 @@ async fn library_test_state_with_content(
         carrier_endpoint: None,
         collaboration_discovery_service: None,
         browser_internet: Default::default(),
+        walletconnect: Default::default(),
         identity_manager: Arc::new(std::sync::OnceLock::new()),
         cache_dir: cache_dir.to_path_buf(),
         data_dir: cache_dir.to_path_buf(),
@@ -569,6 +703,7 @@ async fn chain_test_state(cache_dir: &std::path::Path) -> GatewayState {
         carrier_endpoint: None,
         collaboration_discovery_service: None,
         browser_internet: Default::default(),
+        walletconnect: Default::default(),
         identity_manager: Arc::new(std::sync::OnceLock::new()),
         cache_dir: cache_dir.to_path_buf(),
         data_dir: cache_dir.to_path_buf(),
@@ -589,6 +724,7 @@ async fn content_test_state(cache_dir: &std::path::Path) -> GatewayState {
         carrier_endpoint: None,
         collaboration_discovery_service: None,
         browser_internet: Default::default(),
+        walletconnect: Default::default(),
         identity_manager: Arc::new(std::sync::OnceLock::new()),
         cache_dir: cache_dir.to_path_buf(),
         data_dir: cache_dir.to_path_buf(),
@@ -609,6 +745,7 @@ async fn net_test_state(cache_dir: &std::path::Path) -> GatewayState {
         carrier_endpoint: None,
         collaboration_discovery_service: None,
         browser_internet: granted_browser_internet(cache_dir),
+        walletconnect: Default::default(),
         identity_manager: Arc::new(std::sync::OnceLock::new()),
         cache_dir: cache_dir.to_path_buf(),
         data_dir: cache_dir.to_path_buf(),
@@ -633,15 +770,61 @@ async fn net_exit_test_state(cache_dir: &std::path::Path) -> GatewayState {
         carrier_endpoint: None,
         collaboration_discovery_service: None,
         browser_internet: granted_browser_internet(cache_dir),
+        walletconnect: Default::default(),
         identity_manager: Arc::new(std::sync::OnceLock::new()),
         cache_dir: cache_dir.to_path_buf(),
         data_dir: cache_dir.to_path_buf(),
     }
 }
 
+/// A Linux ARM64 Home opens Browser only after `elastos setup --browser`
+/// admitted its native Engine. Browser route fixtures model that finished
+/// setup with a signed native supervisor that reports host capability. Runtime
+/// still checks KVM, the signed release and the probe on every open.
+fn install_browser_home_fixture(data: &std::path::Path) {
+    install_linux_arm64_browser_supervisor(data);
+    crate::setup::install_signed_browser_vm_image_fixture(data);
+}
+
+/// For a Browser Home built without the image fixture: a Linux ARM64 Home
+/// still needs the finished setup; every other host stays as it was.
+fn install_linux_arm64_browser_setup(data: &std::path::Path) {
+    if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        install_browser_home_fixture(data);
+    }
+}
+
+/// Adds the native supervisor and its `components.json` row; the image
+/// fixture then signs that row into the release.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn install_linux_arm64_browser_supervisor(data: &std::path::Path) {
+    use sha2::Digest as _;
+    let platform = crate::setup::detect_platform();
+    let supervisor = data.join("bin/browser-vz-engine-supervisor");
+    std::fs::create_dir_all(supervisor.parent().unwrap()).unwrap();
+    let script = b"#!/bin/sh\nprintf '%s\\n' '{\"schema\":\"elastos.browser.vm-host-capabilities/v1\",\"available\":true}'\n";
+    crate::test_support::write_from_child(&supervisor, script, 0o755);
+    let path = data.join("components.json");
+    let mut components: serde_json::Value = match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap(),
+        Err(_) => serde_json::json!({"external":{},"profiles":{}}),
+    };
+    components["external"]["browser-vz-engine-supervisor"] = serde_json::json!({
+        "install_path": "bin/browser-vz-engine-supervisor",
+        "platforms": {(platform): {
+            "install_path": "bin/browser-vz-engine-supervisor",
+            "checksum": format!("sha256:{}", hex::encode(sha2::Sha256::digest(script)))
+        }}
+    });
+    std::fs::write(&path, serde_json::to_vec(&components).unwrap()).unwrap();
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+fn install_linux_arm64_browser_supervisor(_data: &std::path::Path) {}
+
 async fn browser_engine_test_state(cache_dir: &std::path::Path) -> GatewayState {
     let state = net_exit_test_state(cache_dir).await;
-    crate::setup::install_signed_browser_vm_image_fixture(cache_dir);
+    install_browser_home_fixture(cache_dir);
     let registry = state.provider_registry.as_ref().unwrap().clone();
     registry
         .register_sub_provider("browser-engine", Arc::new(MockBrowserEngineProvider))
@@ -721,7 +904,7 @@ async fn browser_engine_reconciliation_test_state(
     BrowserReconciliationCallRecorder,
 ) {
     seed_test_browser_capsules(cache_dir);
-    crate::setup::install_signed_browser_vm_image_fixture(cache_dir);
+    install_browser_home_fixture(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
     registry
         .register_sub_provider("net", Arc::new(MockNetProvider))
@@ -760,6 +943,7 @@ async fn browser_engine_reconciliation_test_state(
             carrier_endpoint: None,
             collaboration_discovery_service: None,
             browser_internet: granted_browser_internet(cache_dir),
+            walletconnect: Default::default(),
             identity_manager: Arc::new(std::sync::OnceLock::new()),
             cache_dir: cache_dir.to_path_buf(),
             data_dir: cache_dir.to_path_buf(),
@@ -795,7 +979,7 @@ async fn browser_engine_retrying_close_test_state(
         None
     };
     seed_test_browser_capsules(cache_dir);
-    crate::setup::install_signed_browser_vm_image_fixture(cache_dir);
+    install_browser_home_fixture(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
     registry
         .register_sub_provider("net", Arc::new(MockNetProvider))
@@ -845,6 +1029,7 @@ async fn browser_engine_retrying_close_test_state(
         carrier_endpoint,
         collaboration_discovery_service: None,
         browser_internet: granted_browser_internet(cache_dir),
+        walletconnect: Default::default(),
         identity_manager: Arc::new(std::sync::OnceLock::new()),
         cache_dir: cache_dir.to_path_buf(),
         data_dir: cache_dir.to_path_buf(),
@@ -853,7 +1038,7 @@ async fn browser_engine_retrying_close_test_state(
 
 async fn browser_engine_policy_blocked_test_state(cache_dir: &std::path::Path) -> GatewayState {
     seed_test_browser_capsules(cache_dir);
-    crate::setup::install_signed_browser_vm_image_fixture(cache_dir);
+    install_browser_home_fixture(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
     registry
         .register_sub_provider("net", Arc::new(MockNetProvider))
@@ -874,6 +1059,7 @@ async fn browser_engine_policy_blocked_test_state(cache_dir: &std::path::Path) -
         carrier_endpoint: None,
         collaboration_discovery_service: None,
         browser_internet: granted_browser_internet(cache_dir),
+        walletconnect: Default::default(),
         identity_manager: Arc::new(std::sync::OnceLock::new()),
         cache_dir: cache_dir.to_path_buf(),
         data_dir: cache_dir.to_path_buf(),
@@ -904,7 +1090,7 @@ async fn browser_engine_remote_carrier_exit_test_state_with_close_failures(
     close_failures: usize,
 ) -> GatewayState {
     seed_test_browser_capsules(cache_dir);
-    crate::setup::install_signed_browser_vm_image_fixture(cache_dir);
+    install_browser_home_fixture(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
     registry
         .register_sub_provider("net", Arc::new(MockNetProvider))
@@ -938,6 +1124,7 @@ async fn browser_engine_remote_carrier_exit_test_state_with_close_failures(
         ),
         collaboration_discovery_service: None,
         browser_internet: granted_browser_internet(cache_dir),
+        walletconnect: Default::default(),
         identity_manager: Arc::new(std::sync::OnceLock::new()),
         cache_dir: cache_dir.to_path_buf(),
         data_dir: cache_dir.to_path_buf(),
@@ -962,7 +1149,7 @@ async fn rejecting_browser_engine_remote_carrier_exit_test_state_with_close_fail
     close_failures: usize,
 ) -> GatewayState {
     seed_test_browser_capsules(cache_dir);
-    crate::setup::install_signed_browser_vm_image_fixture(cache_dir);
+    install_browser_home_fixture(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
     registry
         .register_sub_provider("net", Arc::new(MockNetProvider))
@@ -999,6 +1186,7 @@ async fn rejecting_browser_engine_remote_carrier_exit_test_state_with_close_fail
         ),
         collaboration_discovery_service: None,
         browser_internet: granted_browser_internet(cache_dir),
+        walletconnect: Default::default(),
         identity_manager: Arc::new(std::sync::OnceLock::new()),
         cache_dir: cache_dir.to_path_buf(),
         data_dir: cache_dir.to_path_buf(),
@@ -1007,6 +1195,7 @@ async fn rejecting_browser_engine_remote_carrier_exit_test_state_with_close_fail
 
 async fn malformed_browser_summary_test_state(cache_dir: &std::path::Path) -> GatewayState {
     seed_test_browser_capsules(cache_dir);
+    install_linux_arm64_browser_setup(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
     registry
         .register_sub_provider("net", Arc::new(MockMalformedNetProvider))
@@ -1030,6 +1219,7 @@ async fn malformed_browser_summary_test_state(cache_dir: &std::path::Path) -> Ga
         carrier_endpoint: None,
         collaboration_discovery_service: None,
         browser_internet: granted_browser_internet(cache_dir),
+        walletconnect: Default::default(),
         identity_manager: Arc::new(std::sync::OnceLock::new()),
         cache_dir: cache_dir.to_path_buf(),
         data_dir: cache_dir.to_path_buf(),
@@ -1043,7 +1233,7 @@ async fn browser_engine_attached_test_state_with_relay(
 ) -> GatewayState {
     seed_test_browser_capsules(cache_dir);
     if install_image {
-        crate::setup::install_signed_browser_vm_image_fixture(cache_dir);
+        install_browser_home_fixture(cache_dir);
     }
     let registry = Arc::new(ProviderRegistry::new());
     registry
@@ -1071,6 +1261,7 @@ async fn browser_engine_attached_test_state_with_relay(
         carrier_endpoint: None,
         collaboration_discovery_service: None,
         browser_internet: granted_browser_internet(cache_dir),
+        walletconnect: Default::default(),
         identity_manager: Arc::new(std::sync::OnceLock::new()),
         cache_dir: cache_dir.to_path_buf(),
         data_dir: cache_dir.to_path_buf(),
@@ -1120,6 +1311,7 @@ async fn wallet_test_state_with_shared_provider(
         carrier_endpoint: None,
         collaboration_discovery_service: None,
         browser_internet: granted_browser_internet(cache_dir),
+        walletconnect: Default::default(),
         identity_manager: Arc::new(std::sync::OnceLock::new()),
         cache_dir: cache_dir.to_path_buf(),
         data_dir: cache_dir.to_path_buf(),
@@ -1159,6 +1351,9 @@ async fn wallet_chain_test_state_with_shared_wallet_provider(
     wallet_provider: Arc<dyn Provider>,
 ) -> GatewayState {
     seed_test_browser_capsules(cache_dir);
+    // The mock private store here cannot export a CAR, so a mint's public
+    // metadata step is stood in; the `public_` creator-tail tests clear it.
+    crate::public_metadata_publisher::test_seams::stand_in(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
     registry
         .register_sub_provider("wallet", wallet_provider)
@@ -1175,6 +1370,7 @@ async fn wallet_chain_test_state_with_shared_wallet_provider(
         carrier_endpoint: None,
         collaboration_discovery_service: None,
         browser_internet: granted_browser_internet(cache_dir),
+        walletconnect: Default::default(),
         identity_manager: Arc::new(std::sync::OnceLock::new()),
         cache_dir: cache_dir.to_path_buf(),
         data_dir: cache_dir.to_path_buf(),
@@ -1183,6 +1379,9 @@ async fn wallet_chain_test_state_with_shared_wallet_provider(
 
 include!("support_providers.rs");
 include!("support_runtime.rs");
+
+#[cfg(all(unix, feature = "prototype-agents"))]
+mod agent_host_wait;
 
 /// A consumed passkey step-up leaves a file under the auth root. Absent means unspent.
 fn step_up_was_spent(data_dir: &std::path::Path) -> bool {
@@ -1195,18 +1394,25 @@ fn step_up_was_spent(data_dir: &std::path::Path) -> bool {
     root.is_dir() && std::fs::read_dir(root).unwrap().any(|entry| entry.is_ok())
 }
 
-#[cfg(feature = "prototype-agents")]
+#[cfg(all(unix, feature = "prototype-agents"))]
 mod agent_launch;
 mod agent_plan;
+#[cfg(all(unix, feature = "prototype-agents"))]
+mod agent_plane;
 mod agent_routes;
 #[cfg(all(unix, feature = "prototype-agents"))]
 mod agent_same_id;
 mod assistant_workspace_v2;
 mod browser_profile;
 mod browser_reconciliation;
+mod buy_offer;
 mod cli_mint;
 mod collaboration_presence;
 mod content_sandbox;
+mod creator_channels;
+pub(in crate::api) mod cs_child_saves;
+#[cfg(unix)]
+mod custody;
 mod documents;
 mod esp;
 mod frontdoor;
@@ -1222,10 +1428,16 @@ mod inspect;
 mod launch_open;
 mod launch_reads;
 mod library;
+mod listing_object;
+mod market_directory;
 mod marketplace;
 mod model;
 #[cfg(target_os = "macos")]
 mod model_installed_fixture;
+#[cfg(unix)]
+pub(crate) mod provider_install;
+#[cfg(unix)]
+mod public_ipfs;
 mod r3_stored_roots;
 mod r8c_child_rows;
 pub(in crate::api) mod r8d_passkey_rows;
@@ -1235,8 +1447,18 @@ mod remote_engine;
 mod remote_model;
 mod room;
 mod s5_fences;
+#[cfg(test)]
+pub(crate) mod seams;
 mod site_publication;
+// AUDIT-REPRO J2 (red tests, no fix).
+mod audit_j2_catalog;
+mod stab_s2_member_share_link_import;
+mod stab_s2_share_link_import;
+mod stab_s3_listing_access;
+mod stab_s4_cover_reads;
+mod stab_s5_buy_offer_no_wallet_account;
 mod wallet;
+mod wallet_signin;
 
 #[path = "../gateway_home_update/tests.rs"]
 mod home_update;
@@ -1288,3 +1510,12 @@ async fn inbox_kept_elsewhere_refusal_answers_403() {
         "protected record is kept only on the Runtime this person signed in on"
     );
 }
+
+/// The mint counter starts at zero for a new Home, in every test build.
+#[test]
+fn a_new_home_has_minted_no_agent_launch_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(agent_launch_grants_minted_for_test(dir.path()), 0);
+}
+
+mod publisher_trust;

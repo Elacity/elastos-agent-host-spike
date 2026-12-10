@@ -411,6 +411,29 @@ pub struct RunningChild<'a> {
     stopped: bool,
 }
 
+/// `/bin/kill` arguments for one process this harness started, or the process
+/// group created for it. `process_group(0)` makes that process the group leader,
+/// so the group id is its process id.
+///
+/// Linux procps 4.0.4 (Ubuntu 24.04 and current WSL) parses a negative id with
+/// `getopt`. `optopt` keeps only the first digit, and `pid = '0' - digit` turns
+/// an id such as 12345 into -1. `kill(-1, sig)` signals every process the user
+/// may signal, past this process group and session. `--` ends option parsing, so
+/// procps and BSD `kill` pass the id to `kill(2)` unchanged. Ids 0 and 1 are
+/// refused: `kill(0)` is the caller's own group and `kill(-1)` is every process
+/// the caller may signal.
+pub fn kill_arguments(signal: &str, id: u32, group: bool) -> Result<[String; 3]> {
+    if id <= 1 {
+        return Err("refusing to signal process id 0 or 1");
+    }
+    let target = if group {
+        format!("-{id}")
+    } else {
+        id.to_string()
+    };
+    Ok([signal.to_owned(), "--".to_owned(), target])
+}
+
 impl RunningChild<'_> {
     pub fn pgid(&self) -> u32 {
         self.spawned.child.id()
@@ -448,16 +471,11 @@ impl RunningChild<'_> {
     }
 
     fn signal(&self, signal: &str, group: bool) -> Result<()> {
-        let target = if group {
-            format!("-{}", self.pgid())
-        } else {
-            self.pgid().to_string()
-        };
-        let output = self.home.launch(
-            Path::new("/bin/kill"),
-            &[signal, &target],
-            Duration::from_secs(1),
-        )?;
+        let owned = kill_arguments(signal, self.pgid(), group)?;
+        let args = [owned[0].as_str(), owned[1].as_str(), owned[2].as_str()];
+        let output = self
+            .home
+            .launch(Path::new("/bin/kill"), &args, Duration::from_secs(1))?;
         if !output.status.success() {
             return Err("could not signal managed child or its group");
         }

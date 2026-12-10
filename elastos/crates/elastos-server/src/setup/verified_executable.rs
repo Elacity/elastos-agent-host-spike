@@ -28,17 +28,32 @@ pub struct VerifiedExecutable {
 
 impl VerifiedExecutable {
     pub fn prepare(path: &Path, checksum: &str) -> Result<Self> {
-        Self::hold(path, Some(checksum))
+        Self::hold(path, Some(checksum), true)
+    }
+
+    /// Checked bytes for one version probe.
+    ///
+    /// A durable start reaps old private copies and syncs its copy before exec.
+    /// The probe skips both. They would run before binary activation, and a
+    /// busy temp directory or a second fsync can finish after the online
+    /// host's activation window. The probe still hashes the open file, copies
+    /// those bytes, hashes the copy, and execs the copy.
+    pub(crate) fn prepare_for_probe(path: &Path, checksum: &str) -> Result<Self> {
+        Self::hold(path, Some(checksum), false)
     }
 
     /// A source Home's `dev_mode = true` start: the same held bytes, no digest.
     pub(crate) fn unchecked(path: &Path) -> Result<Self> {
-        Self::hold(path, None)
+        Self::hold(path, None, true)
     }
 
-    fn hold(path: &Path, checksum: Option<&str>) -> Result<Self> {
+    fn hold(path: &Path, checksum: Option<&str>, durable_copy: bool) -> Result<Self> {
         #[cfg(target_os = "macos")]
-        reap_dead_exec_copies();
+        if durable_copy {
+            reap_dead_exec_copies();
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = durable_copy;
         let mut file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -102,8 +117,11 @@ impl VerifiedExecutable {
                 .open(&exec_path)?;
             file.seek(SeekFrom::Start(0))?;
             std::io::copy(&mut file, &mut copy)?;
-            copy.sync_all()?;
-            copy.set_permissions(fs::Permissions::from_mode(0o500))?;
+            // A version probe drops this copy when the check returns. Syncing
+            // it here is a second fsync in front of binary activation.
+            if durable_copy {
+                copy.sync_all()?;
+            }
             drop(copy);
             let mut copy = OpenOptions::new()
                 .read(true)
@@ -113,6 +131,7 @@ impl VerifiedExecutable {
                 sha256_hex(&mut copy)? == content_sha256,
                 "private executable copy differs from the held executable"
             );
+            copy.set_permissions(fs::Permissions::from_mode(0o500))?;
             // Age starts when the copy is ready, so a slow copy is not reaped.
             copy_lock.set_modified(std::time::SystemTime::now())?;
             Ok(Self {
@@ -276,6 +295,28 @@ mod tests {
         dir.keep()
     }
 
+    /// Reaping is best-effort and concurrent: every `hold` and every test
+    /// sweep walks the shared temp directory, so another reaper may hold the
+    /// copy's lock and sit between acquiring it and removing the directory
+    /// when this test's own sweep finds the lock contended. A sibling test's
+    /// forked child can also inherit that lock until it execs, so a sweep may
+    /// skip a copy whose lock is already free in this process. Wait bounded
+    /// for the removal to land instead of assuming this process did the
+    /// reaping, re-running the sweep each poll so the copy is reaped once the
+    /// inherited lock is gone.
+    fn wait_until_reaped(path: &Path, message: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while path.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{message}: {} still present after 10s",
+                path.display()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            reap_dead_exec_copies();
+        }
+    }
+
     #[test]
     fn a_dropped_exec_copy_is_reaped_and_a_held_lock_is_kept() {
         let path = private_dir();
@@ -293,7 +334,7 @@ mod tests {
         assert!(path.exists(), "a held private copy was reaped");
         drop(lock);
         reap_dead_exec_copies();
-        assert!(!path.exists(), "an old unlocked copy was left behind");
+        wait_until_reaped(&path, "an old unlocked copy was left behind");
     }
 
     #[test]
@@ -308,7 +349,7 @@ mod tests {
         );
         age(&path.join(EXEC_COPY_LOCK));
         reap_dead_exec_copies();
-        assert!(!path.exists(), "an old unlocked copy was left behind");
+        wait_until_reaped(&path, "an old unlocked copy was left behind");
     }
 
     #[test]
@@ -331,7 +372,7 @@ mod tests {
         fs::set_permissions(&wrong_name, mode).unwrap();
         age(&wrong_name);
         reap_dead_exec_copies();
-        assert!(!old.exists(), "an old lockless copy was left behind");
+        wait_until_reaped(&old, "an old lockless copy was left behind");
         assert!(young.exists(), "a new lockless copy was reaped");
         assert!(
             wrong_mode.exists(),

@@ -202,10 +202,8 @@ deadline. Start-up that never ends, with a budget that lasts about 0.1 s, is end
    check that they match. A grant id alone is enough, and leaves nothing to mismatch.
 6. **Drop `body` from a read.** `body: option<stream<u8>>` is unused for `read` and must be refused if present.
    Per-operation requests (point 4) would remove it.
-7. **Make the UI document a WIT type.** Today `ui.present` takes opaque bytes and a media-type string. The host
-   must parse the bytes and scan them for keys such as `script`, `on*`, `html`, `src` and `uri`, and a
-   blocklist is the weak form of "no script". A type such as `variant node { text(string), image(grant-id) }`
-   makes script, URIs and bytes impossible to express.
+7. **The UI document is a WIT type.** `ui.present` takes `list<block>`. The media type and the byte
+   document are gone. A string is text. Script, a URI, and raw bytes are not values of that type.
 8. **Make `credential.signer` a key id among the pinned keys, or drop it.** It carries no trust: the guest
    verifies with the key pinned in its manifest, never with a key the credential names. A key id lets a
    manifest pin the current key and the next one, so a publisher can rotate keys without a guest trusting

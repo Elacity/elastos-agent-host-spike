@@ -19,7 +19,13 @@ mod checked_executable;
 #[cfg(windows)]
 #[path = "checked_executable_windows.rs"]
 mod checked_executable;
+#[cfg(unix)]
+pub mod child;
 pub mod dispatch;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod engine_owner;
+#[cfg(unix)]
+pub mod engine_plan;
 #[cfg(all(
     not(elastos_unsupported_os_check),
     any(
@@ -31,12 +37,12 @@ pub mod dispatch;
     )
 ))]
 mod landlock_plan;
-#[cfg(target_os = "linux")]
-mod linux_model_seccomp;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod local_model_broker;
 #[cfg(unix)]
 mod macos_profile;
+#[cfg(unix)]
+mod model_plan;
 #[cfg(unix)]
 mod os_entry;
 #[cfg(all(
@@ -72,16 +78,24 @@ mod seccomp_list;
 mod seccomp_program;
 
 pub use bridge::{
-    CapsuleProvider, Confined, ProviderBridge, ProviderConfig as BridgeProviderConfig,
+    is_bridge_transport_failure, CapsuleProvider, Confined, ProviderBridge,
+    ProviderConfig as BridgeProviderConfig,
 };
-#[cfg(any(windows, target_os = "macos"))]
+pub use bridge_protocol::{provider_scheme_interned, reserve_provider_scheme};
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 pub use checked_executable::recover_verified_copies;
-pub use checked_executable::CheckedExecutable;
+pub use checked_executable::{CheckedExecutable, PreparedExecutable};
+pub use registry::STAGED_CONTENT_PUBLISH_OP;
 /// Inactive custody state, relative to the Home data directory.
+/// Provisioning passes this path as `--base-path`.
 pub const CUSTODY_STATE_ROOT_RELATIVE: &str = "protected-content/custody-provider/inactive";
+/// Path-allow root for the custody provider. It covers the inactive state
+/// directory and the pool roots under the same parent.
+pub const CUSTODY_FENCE_ROOT_RELATIVE: &str = "protected-content/custody-provider";
 
-/// The base path Init receives. Custody's root is its state directory.
-/// Every other path-allow provider receives the data directory.
+/// The base path Init receives when the caller did not set one. Custody's
+/// default is its inactive state directory. Every other path-allow provider
+/// receives the data directory.
 #[cfg(unix)]
 fn init_base_path(
     provider: rights_table::RuntimeProviderId,
@@ -94,11 +108,12 @@ fn init_base_path(
 }
 
 pub use registry::{
-    decode_provider_stream_payload, EntryType, LocalIpfsCapacityObservation, Provider,
-    ProviderByteRange, ProviderCarrierInvoker, ProviderCarrierRoute, ProviderError,
-    ProviderInvocation, ProviderInvocationTransport, ProviderProgress, ProviderRegistration,
-    ProviderRegistry, ProviderStreamOptions, ProviderStreamRead, ProviderStreamSession,
-    ProviderTransfer, ResourceAction, ResourceResponse,
+    decode_provider_stream_payload, scheme_is_reserved, EntryType, LocalIpfsCapacityObservation,
+    ModelRefreshError, Provider, ProviderByteRange, ProviderCarrierInvoker, ProviderCarrierRoute,
+    ProviderError, ProviderInvocation, ProviderInvocationTransport, ProviderProgress,
+    ProviderRegistration, ProviderRegistry, ProviderStreamOptions, ProviderStreamRead,
+    ProviderStreamSession, ProviderTransfer, PublicIpfsOp, ResourceAction, ResourceResponse,
+    PUBLIC_IPFS_TARGET, RESERVED_RUNTIME_PROVIDER_TARGETS, RESERVED_SCHEMES, RESERVED_SUB_NAMES,
 };
 
 // Re-export for use by external provider implementations

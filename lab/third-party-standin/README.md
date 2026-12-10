@@ -10,6 +10,7 @@ What this lab holds:
 - The fingerprint in each `identity.json` is the content sha256 that the Runtime signature covers. This crate does not compute a UnixFS CID.
 - The signer is the public test key of 32 bytes of value 7, already used by tests in this repo. The signer DID is recorded beside each manifest.
 - One today-row for each hook. Each row asserts the behaviour this tree has now, so the lab is green. A later slice reviews and flips its row when it builds the hook.
+- One H1b refusal row keeps the first provider in place when a second owner claims its scheme. The policy module tests compile the production policy file directly, so they exercise the same owner and reserved-name checks as the server.
 - One sites row for H1. It lists production registration calls under `elastos/crates` and `.provides` field accesses on any receiver. This includes accesses on other types with the same field name.
 - One ignored test, `p2_10_matrix_wanted`, that names the wanted behaviour. Where no API can express it yet, the row says so and is red. It does not pass on a weaker stand-in.
 - One no-name tripwire. A search of `elastos/crates/` for the stand-in name returns nothing.
@@ -28,6 +29,7 @@ The inventory rows watch the named files and call shapes below. A hook built in 
 | Row | Watched production files and shapes |
 | --- | --- |
 | H1 | Production Rust under `elastos/crates/`: registration calls, `.provides` field accesses on any receiver; `elastos-runtime/src/provider/registry.rs`: the current registry signature and route result. |
+| H1b | `elastos-runtime/src/provider/registry.rs`: held-scheme refusal and the first provider's answer. |
 | H2 | `elastos-server/src/api/gateway_browser_wallet.rs` and `api/gateway_provider_proxy.rs`: uses of `BROWSER_CAPSULE_ID`. |
 | H3 | `elastos-server/src/api/gateway_browser_wallet_reads.rs`: internet gate call argument and `.asks` or `.input_schema` field access. |
 | H4 | `elastos-server/src/carrier.rs`: wire maximum expression and uses, plus `topic_pattern` references. |

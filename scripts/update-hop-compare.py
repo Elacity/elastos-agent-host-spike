@@ -145,6 +145,7 @@ import ctypes
 import fcntl
 import gzip
 import hashlib
+import http.client
 import http.server
 import io
 import json
@@ -164,10 +165,19 @@ import tarfile
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 import urllib.parse
 import zlib
 from types import SimpleNamespace
+
+
+def fixture_records_module():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("release_fixture_records", Path(__file__).with_name("release-fixture-records.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def digest(path):
@@ -193,6 +203,19 @@ def write(path, value):
 def need(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def run_exit(result, passed):
+    if passed:
+        return 0
+    reasons = [result.get("failure") or result.get("prerequisite_failure")]
+    reasons.extend(result.get("cleanup", {}).get("errors", []))
+    for role, entry in result.get("paths", {}).items():
+        if entry.get("status") != "passed":
+            reasons.append(role + ": " + str(entry.get("reason", "checks failed")))
+    reason = next((reason for reason in reasons if reason), "update hop checks failed")
+    print("update hop failed: " + " ".join(str(reason).split()), file=sys.stderr)
+    return 1
 
 
 def inside(root, relative):
@@ -533,7 +556,7 @@ def run(config, output):
                                **update_evidence(config, before, after, host_text, command_text)}
                 write(output / (role + "-observation.json"), observation)
                 checks = compare(observation)
-                stages = ["Installing ", "Downloading binary", "Binary verified", "Downloading components",
+                stages = ["Installing ", "Downloading binary", "Downloading ElastOS for", "Binary verified", "Downloading components", "Downloading the update file list",
                           "Components verified", "Installed binary:", "Installed binary verified",
                           "Installed components:", "support assets", "Capsule cache", "Principal-root readiness:",
                           "installed successfully!"]
@@ -582,7 +605,7 @@ def run(config, output):
             result["paths"].setdefault(role, unavailable_path("prerequisite failed before this path"))
         write(output / "result.json", result)
     print(str(output / "result.json"))
-    return 0 if not cleanup_errors and all(p["status"] == "passed" for p in result["paths"].values()) else 1
+    return run_exit(result, not cleanup_errors and all(p["status"] == "passed" for p in result["paths"].values()))
 
 
 CLI_MODE = "cli-install-update"
@@ -1669,6 +1692,7 @@ def cli_verify_setup_support(root, manifest, home_path):
 # its maintainer-signed release by CID and SHA-256; pin-previous-release moves it.
 CLI_PREVIOUS_PIN = Path(__file__).with_name("update-hop-previous-release.json")
 CLI_PREVIOUS_ORIGIN = "https://elastos.elacitylabs.com"
+CLI_PREVIOUS_ASSETS_ORIGIN = "https://github.com/elastos/elastos-runtime/releases/download"
 # The Home profile the journey installs, plus custody, which a release lists outside it (#238).
 CLI_PREVIOUS_COMPONENTS = (*CLI_SETUP_COMPONENTS, "custody-provider")
 
@@ -1753,11 +1777,58 @@ def cli_previous_release(path, pin):
     return payload
 
 
+def cli_url_bytes(url, limit, item=None):
+    """Read bounded bytes through at most five redirects, preserving HTTPS."""
+    label = item or url
+    bound = f"previous release download {label} exceeds its {limit}-byte bound"
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+
+    previous_scheme = None
+    for hop in range(6):
+        parsed = urllib.parse.urlsplit(url)
+        loopback = parsed.hostname in ("127.0.0.1", "localhost", "::1")
+        need(parsed.hostname and parsed.username is None and parsed.password is None
+             and (parsed.scheme == "https" or (parsed.scheme == "http" and loopback))
+             and not (previous_scheme == "https" and parsed.scheme != "https"),
+             "previous release download requires HTTPS or loopback HTTP without a downgrade")
+        handlers = [NoRedirect()]
+        if loopback:
+            handlers.append(urllib.request.ProxyHandler({}))
+        opener = urllib.request.build_opener(*handlers)
+        request = urllib.request.Request(url, headers={"Accept-Encoding": "identity"})
+        try:
+            try:
+                response = opener.open(request, timeout=300)
+            except urllib.error.HTTPError as error:
+                error.close()
+                if error.code not in (301, 302, 303, 307, 308):
+                    raise
+                need(hop < 5, "previous release download exceeds five redirects")
+                location = error.headers.get("Location")
+                need(location, "previous release redirect lacks a target")
+                previous_scheme = parsed.scheme
+                url = urllib.parse.urljoin(url, location)
+                continue
+            with response:
+                need(response.status == 200 and response.headers.get("Content-Encoding", "identity") == "identity",
+                     "previous release download requires unencoded HTTP 200")
+                length = response.headers.get("Content-Length")
+                if length is not None:
+                    need(re.fullmatch(r"[0-9]+", length), "previous release download has invalid Content-Length")
+                    need(int(length) <= limit, bound)
+                raw = response.read(limit + 1)
+                need(len(raw) <= limit, bound)
+                need(length is None or len(raw) == int(length), "previous release download " + label + " is truncated")
+            return raw
+        except http.client.HTTPException as error:
+            raise ValueError("previous release download " + label + " failed: " + str(error)) from error
+
+
 def cli_origin_bytes(path, limit):
-    with urllib.request.urlopen(CLI_PREVIOUS_ORIGIN + path, timeout=300) as response:
-        raw = response.read(limit + 1)
-    need(len(raw) <= limit, "previous release download exceeds its bound")
-    return raw
+    return cli_url_bytes(CLI_PREVIOUS_ORIGIN + path, limit, item=path)
 
 
 def cli_pin_previous_release(path=None):
@@ -1999,17 +2070,35 @@ def cli_fetch_previous_release(cache, output, pin_path=None):
     release_platform = cli_host_platform()
     receipt = {"schema": "elastos.update-hop.previous-release-fetch/v1", "pin": pin, "downloaded": [], "cached": []}
 
-    def fetch(cid, sha256, size, name):
+    def fetch(cid, sha256, size, name, asset_name=None, fallback_path=None):
         # The release metadata is bound by its pinned hash; signed artifacts also by size.
         cached = cache / sha256
         if cached.is_file() and not cached.is_symlink() and digest(cached) == sha256:
             receipt["cached"].append(name)
         else:
-            raw = cli_origin_bytes("/ipfs/" + cid, size or 1024 * 1024)
+            try:
+                raw = cli_origin_bytes("/ipfs/" + cid, size or 1024 * 1024)
+            except urllib.error.HTTPError as error:
+                error.close()
+                # The seed's IPFS gateway caps files at 100 MiB. GitHub binds the URL to the pinned version.
+                if error.code != 404 or not asset_name:
+                    raise
+                try:
+                    raw = cli_url_bytes(f"{CLI_PREVIOUS_ASSETS_ORIGIN}/v{release['version']}/{asset_name}",
+                                        size or 1024 * 1024, item=asset_name)
+                except urllib.error.HTTPError as asset_error:
+                    asset_error.close()
+                    # Canary releases can lack a GitHub tag. The seed bytes still need the signed size and hash.
+                    if asset_error.code != 404 or not fallback_path:
+                        raise
+                    raw = cli_origin_bytes(fallback_path, size or 1024 * 1024)
             need(size in (None, len(raw)) and hashlib.sha256(raw).hexdigest() == sha256, name + " differs from its signed hash")
             partial = cache / (sha256 + ".partial")
-            partial.write_bytes(raw)
-            os.replace(partial, cached)
+            try:
+                partial.write_bytes(raw)
+                os.replace(partial, cached)
+            finally:
+                partial.unlink(missing_ok=True)
             receipt["downloaded"].append(name)
         target = cli_path(output, name)
         target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -2027,8 +2116,10 @@ def cli_fetch_previous_release(cache, output, pin_path=None):
     release = cli_previous_release(fetch(pin["release_cid"], pin["release_sha256"], None, "release.json"), pin)
     need(release_platform in release["platforms"], "previous release has no build for this host")
     artifacts = release["platforms"][release_platform]
-    for key, name in (("binary", "elastos"), ("components", "components.json")):
-        fetch(artifacts[key]["cid"], artifacts[key]["sha256"], artifacts[key]["size"], name)
+    fetch(artifacts["binary"]["cid"], artifacts["binary"]["sha256"], artifacts["binary"]["size"],
+          "elastos", asset_name="elastos-" + release_platform, fallback_path="/artifacts/elastos-" + release_platform)
+    fetch(artifacts["components"]["cid"], artifacts["components"]["sha256"], artifacts["components"]["size"],
+          "components.json")
     return cli_previous_layout(output, release, cli_component_platform(release_platform), artifact, executable, receipt,
                                pin["signer_did"])
 
@@ -2323,9 +2414,15 @@ def cli_generate_hop(root, runtime, next_runtime, system_runtime, build_receipt,
         # As releases publish (release-platform-input.py): an empty capsules map; web capsules
         # are external archives. A capsules entry makes `update` evict capsules/<name> after
         # refreshing it, which no released Home does.
-        components = add(prefix + "components.json", {"schema": "elastos.components/v1", "capsules": {}, "external": external,
+        component_manifest = {"schema": "elastos.components/v1", "capsules": {}, "external": external,
                          "profiles": {"home": {"description": "Qualified fixture Home", "components": list(current["setup_components"])}},
-                         "model_catalog": {"head_cid": manifest["files"][catalogue]["cid"], "publisher_dids": [manifest["signer_did"]]}})
+                         "model_catalog": {"head_cid": manifest["files"][catalogue]["cid"], "publisher_dids": [manifest["signer_did"]]}}
+        if not prefix:
+            artifact_paths = {**setup["artifacts"], "custody-provider": custody}
+            component_manifest = fixture_records.bind(component_manifest,
+                lambda path: Path(artifact_paths[path]).read_bytes() if Path(artifact_paths[path]).is_absolute()
+                else (root / artifact_paths[path]).read_bytes(), helper)
+        components = add(prefix + "components.json", component_manifest)
         content(components)
         if not prefix:
             value = cli_json(root / components)
@@ -2374,6 +2471,8 @@ def cli_generate_hop(root, runtime, next_runtime, system_runtime, build_receipt,
         content(catalogue, raw=True)
         opener = add("home-opener", Path("/usr/bin/true"), 0o700)
         content(opener)
+        fixture_records = fixture_records_module()
+        helper = fixture_records.bundle_helper()
         new = package_support("", sets["new"], catalogue)
         old = package_support("previous/", sets["old"], catalogue)
         manifest["setup"], manifest["qualified_capsules"] = new["setup"], new["qualified_capsules"]
@@ -2436,6 +2535,9 @@ def cli_generate_hop(root, runtime, next_runtime, system_runtime, build_receipt,
             release_payload = {"schema": "elastos.release/v1", "channel": "canary", "version": version,
                                "source": manifest["old" if phase == "old" else "new"]["source"], "changes": ["Fixture " + phase],
                                "platforms": {phase_platform: {"binary": binary_binding, "components": binding(components)}}}
+            if phase != "old":
+                release_payload.update(fixture_records.release_fields(cli_json(root / components), version,
+                    lambda payload, domain: sign(payload, domain, keys[phase == "wrong-signer-release"])))
             release = add(phase + "/release.json", sign(release_payload, "elastos.release.v1", keys[phase == "wrong-signer-release"]))
             content(release)
             head_payload = {"schema": "elastos.release.head/v1", "channel": "canary", "version": version,
@@ -2486,10 +2588,28 @@ def cli_census():
     return rows
 
 
+def cli_descendant_pids(rows, roots):
+    """Find the host's process tree across provider-owned process groups."""
+    children = {}
+    for row in rows:
+        children.setdefault(row["parent"], []).append(row["pid"])
+    seen = set(roots)
+    pending = list(seen)
+    descendants = set()
+    while pending:
+        for pid in children.get(pending.pop(), ()):
+            if pid not in seen:
+                seen.add(pid)
+                descendants.add(pid)
+                pending.append(pid)
+    return descendants
+
+
 class CliProcesses:
     def __init__(self, output):
         self.output, self.processes, self.streams, self.roots = output, [], [], {}
-
+        self.providers = {}
+        self.ended = []
     def spawn(self, argv, env, cwd, label, umask=-1):
         """umask applies only in the child (Popen sets it after fork); the observer keeps its own."""
         stdout, stderr = ((self.output / (label + suffix)).open("wb") for suffix in (".stdout", ".stderr"))
@@ -2497,7 +2617,41 @@ class CliProcesses:
         proc = subprocess.Popen(argv, env=env, cwd=cwd, stdin=subprocess.DEVNULL,
                                 stdout=stdout, stderr=stderr, start_new_session=True, umask=umask)
         self.processes.append(proc)
+        identity = self.process_identity(proc.pid)
+        if identity is not None:
+            self.providers[proc.pid] = identity["start"]
         return proc
+
+    def process_identity(self, pid):
+        """Ended, zombie and inaccessible processes have no usable fixture identity."""
+        try:
+            identity = cli_process_identity(pid)
+        except (ValueError, ProcessLookupError, PermissionError):
+            identity = None
+        if identity is None:
+            self.ended.append({"pid": pid, "reason": "gone, zombie or not owned"})
+        return identity
+
+    def signal_process(self, pid, sig, start=None, group=False):
+        """Recheck the kernel birth signature immediately before each signal."""
+        expected = self.providers.get(pid) if start is None else start
+        identity = self.process_identity(pid)
+        if identity is None:
+            return
+        if expected is None or identity["start"] != expected:
+            self.ended.append({"pid": pid, "reason": "process identity changed"})
+            return
+        need(pid > 1 and pid != os.getpid() and (not group or identity["group"] != os.getpgrp()),
+             "cleanup reached observer process")
+        if group and identity["group"] != pid:
+            return
+        try:
+            if group:
+                os.killpg(pid, sig)
+            else:
+                os.kill(pid, sig)
+        except ProcessLookupError:
+            pass
 
     def command(self, argv, env, cwd, label, timeout=90, umask=-1):
         started = time.monotonic()
@@ -2507,7 +2661,7 @@ class CliProcesses:
             code = proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             timed_out = True
-            os.killpg(proc.pid, signal.SIGKILL)
+            self.signal_process(proc.pid, signal.SIGKILL, group=True)
             proc.wait(timeout=5)
             code = 124
         return {"exit": code, "timed_out": timed_out, "pid": proc.pid, "elapsed_ms": round((time.monotonic() - started) * 1000),
@@ -2517,17 +2671,43 @@ class CliProcesses:
     def text(self, label, stream="stdout"):
         return (self.output / (label + "." + stream)).read_text(errors="replace")
 
+    def observe_providers(self, host_pid):
+        """Record the kernel identities of a live host's descendant processes so a later
+        cleanup still owns them after the host itself has already exited."""
+        if self.process_identity(host_pid) is None:
+            return
+        rows = cli_census()
+        descendants = cli_descendant_pids(rows, {host_pid})
+        for row in rows:
+            if row["pid"] in descendants and row["pid"] not in self.providers:
+                identity = self.process_identity(row["pid"])
+                if identity is not None:
+                    self.providers[row["pid"]] = identity["start"]
+
     def cleanup(self):
         errors, owned = [], []
+        retained = {}
+        def signature(row):
+            # Parent changes when a host exits; the admitted process stays owned.
+            return (row["pid"], row["group"], row["command"])
         def census():
             live_groups = {proc.pid for proc in self.processes if proc.poll() is None}
             historical = {proc.pid for proc in self.processes}
             rows = cli_census()
+            descendants = cli_descendant_pids(rows, live_groups)
             verified_groups = set(live_groups)
             verified_pids = set()
+            identities = {}
             for row in rows:
+                identity = self.process_identity(row["pid"])
+                expected = self.providers.get(row["pid"], retained.get(row["pid"], (None, None))[1])
+                if identity is None or (expected is not None and identity["start"] != expected):
+                    if identity is not None:
+                        self.ended.append({"pid": row["pid"], "reason": "process identity changed"})
+                    continue
+                identities[row["pid"]] = identity
                 root = next((path for path in self.roots if row["command"] == path or row["command"].startswith(path + " ")), None)
-                if root is None and row["group"] in historical:
+                if root is None and (row["pid"] in descendants or retained.get(row["pid"], (None, None))[0] == signature(row)):
                     # Native providers exec the checked descriptor through
                     # /proc/self/fd/N, so argv[0] does not name the installed file.
                     try:
@@ -2542,11 +2722,25 @@ class CliProcesses:
                     need(digest(root) in self.roots[root], "cleanup executable hash differs")
                     verified_groups.add(row["group"])
                     verified_pids.add(row["pid"])
+                elif row["pid"] in self.providers:
+                    # The host exited before cleanup started, so ancestry can no longer
+                    # verify this pid; the recorded start-time identity still separates
+                    # the registered provider from an unrelated process on a reused pid.
+                    identity = identities[row["pid"]]
+                    if identity["start"] == self.providers[row["pid"]]:
+                        verified_groups.add(row["group"])
+                        verified_pids.add(row["pid"])
+            owned_descendants = cli_descendant_pids(rows, live_groups | verified_pids)
             matches = []
             for row in rows:
-                if row["group"] in verified_groups or row["pid"] in verified_pids:
+                if row["pid"] not in identities:
+                    continue
+                if (row["group"] in verified_groups or row["pid"] in verified_pids
+                        or row["pid"] in owned_descendants
+                        or retained.get(row["pid"], (None, None))[0] == signature(row)):
                     need(row["pid"] != os.getpid() and row["group"] != os.getpgrp(), "cleanup reached observer process")
                     matches.append(row)
+                    retained[row["pid"]] = (signature(row), identities[row["pid"]]["start"])
                 elif row["group"] in historical:
                     raise ValueError("historical process group has unverifiable ownership")
             return matches
@@ -2560,24 +2754,21 @@ class CliProcesses:
                 if proc.poll() is not None:
                     continue
                 try:
-                    os.killpg(proc.pid, sig)
+                    self.signal_process(proc.pid, sig, group=True)
                 except ProcessLookupError:
                     pass
                 except OSError as error:
                     errors.append(cli_safe_error(error))
-            try:
-                for row in observed:
-                    current = next((item for item in cli_census() if item["pid"] == row["pid"]), None)
-                    if current != row:
-                        continue
-                    try:
-                        os.kill(row["pid"], sig)
-                    except ProcessLookupError:
-                        pass
-                if sig == signal.SIGTERM:
-                    time.sleep(0.2)
-            except (OSError, ValueError, subprocess.SubprocessError) as error:
-                errors.append(cli_safe_error(error))
+            for row in observed:
+                try:
+                    start = retained[row["pid"]][1]
+                    if row["pid"] == row["group"]:
+                        self.signal_process(row["pid"], sig, start, group=True)
+                    self.signal_process(row["pid"], sig, start)
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    errors.append(cli_safe_error(error))
+            if sig == signal.SIGTERM:
+                time.sleep(0.2)
         for proc in self.processes:
             try:
                 proc.wait(timeout=5)
@@ -2593,7 +2784,7 @@ class CliProcesses:
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             remaining = None
             errors.append(cli_safe_error(error))
-        return {"owned_processes": owned, "remaining_pids": None if remaining is None else [row["pid"] for row in remaining], "errors": errors}
+        return {"ended": self.ended, "owned_processes": owned, "remaining_pids": None if remaining is None else [row["pid"] for row in remaining], "errors": errors}
 
 
 def cli_clean_output(processes, label):
@@ -2713,9 +2904,9 @@ def cli_failure_diagnostics(processes, manifest, homes, stage):
             errors.append(name + ": " + cli_safe_error(error))
 
     try:
-        # Controller, Home start, System browser, Undo and apply output of this run.
+        # Controller, Home start, System browser, Undo, apply and repeat output of this run.
         for path in sorted(processes.output.glob("*.std*")):
-            if re.search(r"home-start|home-system|^undo-|^m2-apply", path.name) and path.stat().st_size:
+            if re.search(r"home-start|home-system|^undo-|^m2-apply|^m2-repeat", path.name) and path.stat().st_size:
                 keep("output/" + path.name, lambda path=path: cli_tail(path, secrets))
         for home in homes:
             directory = home / CLI_DATA
@@ -3029,6 +3220,70 @@ def cli_state(manifest, home_path, coordination=True):
                           for key, paths in manifest["preserve"].items()}}
 
 
+
+def cli_repeat_custody(root, manifest, home_path):
+    """Exact custody files for installed capsule folders, derived from the new release.
+    Native executables keep their existing receipts; capsule archives, bundle-CID
+    receipts and the ledger are completed by the first candidate repeat.
+    """
+    publication = manifest["publications"]["new"]
+    release = cli_json(root / publication["release"])["payload"]
+    records = release.get("capsule_records_v2")
+    # Small observer self-tests also exercise the pre-records fixture format.
+    need(records is not None or "previous" not in manifest, "hop release has no v2 capsule records")
+    if records is None:
+        return {}
+    components = cli_json(root / publication["components"])
+    platform_name = cli_component_platform(manifest["platform"])
+    directory = home_path / CLI_DATA
+    expected, ledger = {}, {}
+    for name, component in components["external"].items():
+        for descriptor in (component, component.get("capsule_metadata")):
+            if descriptor is None:
+                continue
+            keys = (platform_name, *CLI_PLATFORM_ALIASES.get(platform_name, ()), "*")
+            info = next((descriptor["platforms"][key] for key in keys if key in descriptor.get("platforms", {})), None)
+            if info is None:
+                continue
+            relative = info.get("install_path", descriptor.get("install_path", ""))
+            if not relative.startswith("capsules/") or not (directory / relative).is_dir():
+                continue
+            need(relative == "capsules/" + name, "repeat custody folder differs from its release name")
+            matches = [row["payload"] for row in records if row["payload"]["name"] == name
+                       and row["payload"]["release_path"] == info.get("release_path")]
+            need(len(matches) == 1, "repeat custody record is absent or ambiguous")
+            record = matches[0]
+            sha = info.get("checksum", "").removeprefix("sha256:")
+            need(re.fullmatch(r"[0-9a-f]{64}", sha) and record["sha256"] == sha
+                 and record["cid"] == info["cid"] and record["bundle_cid"] == info["bundle_cid"],
+                 "repeat custody record differs from components")
+            expected["capsules/.archives/" + sha] = sha
+            receipt = (record["bundle_cid"] + "\n").encode()
+            expected["capsules/." + name + ".elastos-install-cid"] = hashlib.sha256(receipt).hexdigest()
+            ledger[str((directory / relative).resolve())] = record["bundle_cid"]
+    if ledger:
+        expected["capsules/.install-cids.lock"] = hashlib.sha256(b"").hexdigest()
+        raw = json.dumps(ledger, indent=2, sort_keys=True, ensure_ascii=False).encode()
+        expected["capsules/install-cids.json"] = hashlib.sha256(raw).hexdigest()
+    return expected
+
+
+def cli_verify_repeat_custody(before, after, custody):
+    additions = {path: sha for path, sha in custody.items() if path not in before}
+    need(all(before[path] == sha for path, sha in custody.items() if path in before),
+         "installed custody differs before first repeat")
+    need(after == before | additions,
+         "first repeat changed files beyond the release custody additions or changed user data")
+    return sorted(additions)
+
+
+def cli_repeat_did_not_fetch(text):
+    # Signed head/release discovery still runs. Support fetches announce their
+    # capsule before entering the Carrier transport, including a failed fetch.
+    need(not re.search(r"Resolving .* from elastos://|Trying elastos://|Downloading |Repaired installed support", text),
+         "second repeat fetched or repaired installed support")
+
+
 def cli_refusal_state(manifest, case, home_path):
     """The unknown-kind refusal must also leave the installed release support (providers, capsule files) untouched."""
     state = cli_state(manifest, home_path)
@@ -3058,13 +3313,15 @@ def cli_install_gateway(home_path, present):
 def cli_refusal(case, command, stdout, stderr, unchanged):
     boundary = {"tampered-binary": "SHA-256", "wrong-platform": "platform", "wrong-version": "version",
                 CLI_INSTALLER_CASE: "installer"}.get(case, "sign")
+    binary_started = any(label in stdout for label in ("Downloading binary", "Downloading ElastOS for"))
+    components_started = any(label in stdout for label in ("Downloading components", "Downloading the update file list"))
     # An unavailable holder, invalid CID or an unrelated failure is not a refusal proof.
     if case == "tampered-binary":
-        evidence = "SHA-256 mismatch" in stderr and "Downloading binary" in stdout and "Downloading components" not in stdout and "Binary verified" not in stdout
+        evidence = "SHA-256 mismatch" in stderr and binary_started and not components_started and "Binary verified" not in stdout
     elif case == "wrong-platform":
-        evidence = ("No release available for platform:" in stderr or "No binary CID for platform" in stderr) and "Downloading binary" not in stdout
+        evidence = ("No release available for platform:" in stderr or "No binary CID for platform" in stderr) and not binary_started
     elif case == "wrong-version":
-        evidence = ("Downloaded binary version mismatch" in stderr or "Installed binary version mismatch" in stderr) and "Downloading binary" in stdout
+        evidence = ("Downloaded binary version mismatch" in stderr or "Installed binary version mismatch" in stderr) and binary_started
     elif case == CLI_INSTALLER_CASE:
         evidence = (CLI_INSTALL_COMMAND in stderr
                     and "does not know: " + CLI_FUTURE_COMPONENT in stderr
@@ -3072,7 +3329,7 @@ def cli_refusal(case, command, stdout, stderr, unchanged):
     else:
         evidence = ("Signer DID mismatch" in stderr or "Envelope signer differs from the pinned maintainer DID" in stderr)
         release_reached = "Fetching release:" in stdout or "Verifying release signature" in stdout
-        evidence = evidence and release_reached == (case == "wrong-signer-release") and "Downloading binary" not in stdout
+        evidence = evidence and release_reached == (case == "wrong-signer-release") and not binary_started
     return {"status": "passed" if command["exit"] not in (0, 124) and evidence and unchanged else "failed",
             "boundary": boundary, "preserved": unchanged, **command}
 
@@ -3206,7 +3463,7 @@ def cli_home_snapshot(manifest, home_path):
                           for key, paths in manifest["preserve"].items()}}
 
 
-def cli_observe_initial_home(processes, manifest, home_path, process, status, release="old"):
+def cli_observe_initial_home(processes, manifest, home_path, process, status, release="old", *, no_open=False):
     directory = home_path / CLI_DATA
     expected = manifest["files"][manifest["publications"][release]["binary"]]["sha256"]
     controller = directory / "update-controller/runtime"
@@ -3223,7 +3480,8 @@ def cli_observe_initial_home(processes, manifest, home_path, process, status, re
     need(hashlib.sha256(signed).hexdigest() == manifest["files"][manifest["publications"][release]["release"]]["sha256"]
          and receipt["trusted_source"] == source_for_home(home_path), "controller signed release or trust differs")
     launch = receipt["launch"]
-    need([base64.b64decode(value, validate=True) for value in launch["args"]] == [b"home", b"--browser"]
+    expected_args = [b"home", b"--browser"] + ([b"--no-open"] if no_open else [])
+    need([base64.b64decode(value, validate=True) for value in launch["args"]] == expected_args
          and base64.b64decode(launch["cwd"], validate=True) == os.fsencode(home_path)
          and hashlib.sha256(json.dumps({key: launch[key] for key in ("args", "environment", "cwd")}, separators=(",", ":")).encode()).hexdigest() == receipt["launch_sha256"],
          "controller launch receipt differs")
@@ -3264,6 +3522,7 @@ def cli_observe_initial_home(processes, manifest, home_path, process, status, re
     need(cli_process_identity(process.pid) == controller_identity and cli_process_identity(host_identity["pid"]) == host_identity
          and cli_private_json(coords_path) == coords and process.poll() is None, "Home generation changed during readiness proof")
     processes.roots[str(controller)] = {expected}
+    processes.observe_providers(host_identity["pid"])
     return {"status": "passed", "proof_scope": "installed-initial-home", "support_scope": "frozen-source-home",
             "controller": controller_identity, "host": host_identity, "generation": generation,
             "controller_receipt_sha256": digest(receipt_path), "controller_sha256": expected,
@@ -3349,7 +3608,7 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
 
     def stop():
         if process.poll() is None:
-            os.killpg(process.pid, signal.SIGTERM)
+            processes.signal_process(process.pid, signal.SIGTERM, group=True)
         return process.wait(timeout=35)
 
     def released():
@@ -3506,6 +3765,7 @@ def cli_home_system_journey(processes, manifest, home_path, publish, root):
          and installed("new") and published_host is not None
          and cli_process_executable(published_host["pid"]) == str(binary),
          "the published release's System did not restart Home on the new release")
+    processes.observe_providers(published_host["pid"])
     cli_verify_setup_support(root, cli_support_view(manifest, "new"), home_path)
     # alpha.6: the updated Runtime refused the installed protected-content providers
     # while System said "up to date". check-result requires `new` to be empty.
@@ -3558,6 +3818,7 @@ def cli_home_system_journey(processes, manifest, home_path, publish, root):
     need(status["phase"] == "updated" and status["current_version"] == manifest[CLI_SYSTEM_PHASE]["version"]
          and installed(CLI_SYSTEM_PHASE) and host is not None
          and cli_process_executable(host["pid"]) == str(binary), "controller did not restart Home on the next release")
+    processes.observe_providers(host["pid"])
     stages = ("up-to-date", "new-offer", "updated", "tampered-offer", "refused", "installer-offer", "installer-required",
               "next-offer", "next-updated", "post-update-item")
     return {"stages": {name: cli_json(output / (name + ".json")) for name in stages}, "host": host,
@@ -3609,22 +3870,22 @@ def cli_ubuntu_layout(processes, manifest, home_path, evidence, steps):
     opener = cli_path(home_path / CLI_DATA, CLI_OPENER)
     env["PATH"] = str(opener.parent) + ":" + env["PATH"]
     processes.roots[str(opener)] = {manifest["files"][manifest["consumer"]["files"][CLI_OPENER]]["sha256"]}
-    process = processes.spawn([str(home_path / ".local/bin/elastos"), "home", "--browser"], env, home_path, "ubuntu-home",
+    process = processes.spawn([str(home_path / ".local/bin/elastos"), "home", "--browser", "--no-open"], env, home_path, "ubuntu-home",
                               umask=CLI_UBUNTU_UMASK)
     try:
         status_path, deadline, ready = home_path / CLI_DATA / "update-controller/status.json", time.monotonic() + 150, None
         while ready is None and process.poll() is None and time.monotonic() < deadline:
             status = cli_private_json(status_path) if status_path.exists() else {}
             if status.get("phase") == "ready" and status.get("controller_pid") == process.pid:
-                ready = cli_observe_initial_home(processes, manifest, home_path, process, status, "new")
+                ready = cli_observe_initial_home(processes, manifest, home_path, process, status, "new", no_open=True)
             else:
                 time.sleep(.2)
         need(ready is not None and ready["authenticated_health"], "Home did not start on the default Ubuntu account layout"
              + cli_ci_stderr_detail(processes, manifest, "ubuntu-home", "Home"))
-        evidence["home"] = {"generation": ready["generation"], "authenticated_health": True}
+        evidence["home"] = {"generation": ready["generation"], "authenticated_health": True, "no_open": True}
     finally:
         if process.poll() is None:
-            os.killpg(process.pid, signal.SIGTERM)
+            processes.signal_process(process.pid, signal.SIGTERM, group=True)
         evidence["home_exit"] = process.wait(timeout=35)
     need(evidence["home_exit"] == 0, "Home did not stop cleanly on the default Ubuntu account layout")
     # This Home's own state after prepare and Home close; the update must keep it. The lock
@@ -3696,7 +3957,7 @@ def cli_run(config, output, local_rehearsal=None):
         need(digest(root / "manifest.json") == config["immutable"]["sha256"], "manifest changed during run")
         if host is not None:
             need(host.poll() is None, "holder exited before phase switch")
-            os.killpg(host.pid, signal.SIGTERM)
+            processes.signal_process(host.pid, signal.SIGTERM, group=True)
             host.wait(timeout=10)
             need(lock_state(holder_data / "host-process.lock") != "held", "holder lock survives phase stop")
         publication = manifest["publications"][name]
@@ -3720,6 +3981,7 @@ def cli_run(config, output, local_rehearsal=None):
                 break
             time.sleep(0.2)
         need(host.poll() is None and health(port), "holder failed phase readiness")
+        processes.observe_providers(host.pid)
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         with opener.open(f"http://127.0.0.1:{port}/.well-known/elastos/carrier-bootstrap.json?role=publisher", timeout=5) as response:
             current = json.load(response)
@@ -3885,10 +4147,22 @@ def cli_run(config, output, local_rehearsal=None):
             expected_sources["sources"][0].update(installed_version=manifest["new"]["version"], head_cid=manifest["files"][manifest["publications"]["new"]["head"]]["cid"])
             need(after["sources"] == expected_sources and after["preserved"] == before["preserved"] and after["data"] == before["data"], "config/data/support preservation differs")
             apply["status"] = "passed"
+            custody_before = files(consumer / CLI_DATA)
+            custody = cli_repeat_custody(root, manifest, consumer)
             reply = command(consumer, ["update"], "m2-repeat")
-            need(cli_success(processes, "m2-repeat", reply) and "Installed release is up to date." in processes.text("m2-repeat")
-                 and cli_state(manifest, consumer) == after, "repeat update changed the installed fixture")
-            result["paths"]["m2-discovery"]["checks"]["repeat"] = {"status": "passed", **reply}
+            need(cli_success(processes, "m2-repeat", reply) and "Installed release is up to date." in processes.text("m2-repeat"),
+                 "first repeat update failed")
+            additions = cli_verify_repeat_custody(custody_before, files(consumer / CLI_DATA), custody)
+            repeated = cli_state(manifest, consumer)
+            need(repeated["binary"] == after["binary"], "first repeat changed the installed Runtime")
+            result["paths"]["m2-discovery"]["checks"]["repeat"] = {"status": "passed", "custody_additions": additions, **reply}
+            reply = command(consumer, ["update"], "m2-repeat-noop")
+            need(cli_success(processes, "m2-repeat-noop", reply) and "Installed release is up to date." in processes.text("m2-repeat-noop")
+                 and cli_state(manifest, consumer) == repeated, "second repeat update changed the installed fixture")
+            cli_repeat_did_not_fetch(processes.text("m2-repeat-noop") + processes.text("m2-repeat-noop", "stderr"))
+            need(files(consumer / CLI_DATA) == custody_before | {path: custody[path] for path in additions},
+                 "second repeat changed installed support or user data")
+            result["paths"]["m2-discovery"]["checks"]["repeat-noop"] = {"status": "passed", **reply}
             if manifest["platform"].endswith("-linux") and "initial_home" in manifest and CLI_SYSTEM_PHASE in manifest["publications"]:
                 ubuntu_layout()
         refusals = manifest["selectors"]["m1-install"]["refusals"]
@@ -3962,7 +4236,7 @@ def cli_run(config, output, local_rehearsal=None):
         result["status"] = "passed" if "failure" not in result and result["cleanup"]["passed"] and len(result["paths"]) == 2 and all(entry["status"] == "passed" for entry in result["paths"].values()) else "failed"
         write(output / "result.json", result)
     print(str(output / "result.json"))
-    return 0 if result["status"] == "passed" else 1
+    return run_exit(result, result["status"] == "passed")
 
 
 def cli_check_result(result, platform):

@@ -5,7 +5,7 @@
 //! key before reconstruction. Reconstructed CEK bytes leave this crate only
 //! inside a PQ-hybrid decrypt-session wrap.
 
-use hpke::rand_core::{CryptoRng, RngCore};
+use rand09::rand_core::{CryptoRng, RngCore};
 use rand09::{rngs::StdRng as HpkeStdRng, SeedableRng as _};
 use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;

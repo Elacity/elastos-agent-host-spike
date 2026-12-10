@@ -33,6 +33,37 @@ def fixture_environment(cwd):
     return environment
 
 
+def wait_for_pid(path):
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            value = path.read_text().strip()
+        except FileNotFoundError:
+            value = ""
+        if value:
+            return int(value)
+        if time.monotonic() >= deadline:
+            raise AssertionError("Cargo descendant fixture did not publish its PID")
+        time.sleep(0.02)
+
+
+class FixturePidTests(unittest.TestCase):
+    def test_waits_for_contents_after_file_creation(self):
+        path = mock.Mock()
+        path.read_text.side_effect = [FileNotFoundError(), "", "123\n"]
+        with mock.patch.object(time, "monotonic", return_value=0), \
+                mock.patch.object(time, "sleep") as sleep:
+            self.assertEqual(wait_for_pid(path), 123)
+        self.assertEqual(sleep.call_count, 2)
+
+    def test_empty_file_wait_has_original_deadline(self):
+        path = mock.Mock()
+        path.read_text.return_value = ""
+        with mock.patch.object(time, "monotonic", side_effect=[0, 5]):
+            with self.assertRaisesRegex(AssertionError, "did not publish its PID"):
+                wait_for_pid(path)
+
+
 class PrepushTests(unittest.TestCase):
     def setUp(self):
         self.scratch = tempfile.TemporaryDirectory()
@@ -197,9 +228,18 @@ class PrepushTests(unittest.TestCase):
                 binary.write_text("fixture")
                 binary.chmod(0o755)
             elif args[0] == "test":
+                if "--bin" in args:
+                    target = args[args.index("--bin") + 1]
+                    declared = next((t for t in json.loads(os.environ.get("PREPUSH_LOCAL_TARGETS", "[]"))
+                                     if t["name"] == target), {})
+                    required = set(declared.get("required-features", []))
+                    enabled = set(args[args.index("--features") + 1].split(",")) if "--features" in args else set()
+                    if not required.issubset(enabled):
+                        sys.exit("target requires features: " + ",".join(sorted(required)))
                 if "--list" in args:
                     empty = (os.environ.get("PREPUSH_NO_TESTS") or
                              os.environ.get("PREPUSH_EMPTY_PACKAGE") == args[args.index("-p") + 1] or
+                             ("--bin" in args and os.environ.get("PREPUSH_EMPTY_TARGET") == args[args.index("--bin") + 1]) or
                              (os.environ.get("PREPUSH_EMPTY_BIN") and "--bin" in args))
                     listed = os.environ.get("PREPUSH_TESTS", "release_cmd::tests::updates: test")
                     if "--lib" in args:
@@ -374,6 +414,37 @@ class PrepushTests(unittest.TestCase):
         self.assert_stopped(result, "zero unit tests on this host: --bin server")
         self.assertTrue(any(c["args"][:4] == ["test", "-p", "server", "--lib"] and
                             "--nocapture" in c["args"] for c in self.commands()))
+
+    def test_feature_gated_binary_lists_and_runs_with_its_required_features(self):
+        self.write("elastos/crates/server/src/feature_bin.rs", "// feature target fixture\n")
+        self.commit()
+        target = {"name": "feature-bin", "kind": ["bin"], "test": True,
+                  "src_path": str(self.root / "elastos/crates/server/src/feature_bin.rs"),
+                  "required-features": ["server", "tls-ring"]}
+        result = self.invoke(extra={"PREPUSH_LOCAL_TARGETS": json.dumps([target])})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = [c["args"] for c in self.commands()
+                 if c["args"][:5] == ["test", "-p", "server", "--bin", "feature-bin"]]
+        self.assertEqual(len(calls), 2, calls)
+        self.assertTrue(any("--list" in call for call in calls))
+        self.assertTrue(any("--nocapture" in call for call in calls))
+        for call in calls:
+            self.assertEqual(call[call.index("--features") + 1], "server,tls-ring")
+
+    def test_empty_feature_gated_binary_cannot_use_other_targets_as_proof(self):
+        self.write("elastos/crates/server/src/feature_bin.rs", "// feature target fixture\n")
+        self.commit()
+        target = {"name": "feature-bin", "kind": ["bin"], "test": True,
+                  "src_path": str(self.root / "elastos/crates/server/src/feature_bin.rs"),
+                  "required-features": ["server", "tls-ring"]}
+        result = self.invoke(extra={"PREPUSH_LOCAL_TARGETS": json.dumps([target]), "PREPUSH_EMPTY_TARGET": "feature-bin"})
+        self.assert_stopped(result, "zero unit tests on this host: --bin feature-bin")
+        calls = [c["args"] for c in self.commands()
+                 if c["args"][:5] == ["test", "-p", "server", "--bin", "feature-bin"]]
+        self.assertEqual(len(calls), 1, calls)
+        self.assertIn("--list", calls[0])
+        self.assertEqual(calls[0][calls[0].index("--features") + 1], "server,tls-ring")
+        self.assertFalse(any("--nocapture" in call for call in calls))
 
     def test_large_file_in_history_stops_before_any_check(self):
         large = self.root / "output/model.gguf"
@@ -844,6 +915,15 @@ class PrepushTests(unittest.TestCase):
         self.assertEqual(self.invoke().returncode, 0)
         self.assertEqual(lock.stat().st_ino, inode)
 
+    def test_vendored_workspace_keeps_its_independent_lock_graph_out_of_shared_intermediates(self):
+        workspace = self.root / "elastos/vendor/dependency"
+        workspace.mkdir(parents=True)
+        shared = str(self.tmp / "shared")
+        with mock.patch.dict(os.environ, {**self.env, "CARGO_BUILD_BUILD_DIR": shared}, clear=True):
+            GATE.run(["cargo", "fmt"], workspace, capture=True)
+        self.assertEqual(self.commands()[-1]["build_dir"], str(workspace / "target"))
+        self.assertEqual(self.commands()[-1]["args"], ["fmt"])
+
     def test_explicit_shared_build_dir_is_preserved(self):
         cache = str(self.tmp / "shared")
         self.assertEqual(self.invoke(extra={"CARGO_BUILD_BUILD_DIR": cache}).returncode, 0)
@@ -1154,11 +1234,8 @@ class PrepushTests(unittest.TestCase):
                                    env={**self.env, "PREPUSH_SLEEP": "1", "PREPUSH_CHILD": str(child_file)},
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
-            deadline = time.monotonic() + 5
-            while not child_file.exists() and time.monotonic() < deadline:
-                time.sleep(0.02)
-            self.assertTrue(child_file.exists(), "Cargo descendant fixture did not start")
-            child = int(child_file.read_text())
+            # File creation precedes write_text's write; contents signal readiness.
+            child = wait_for_pid(child_file)
             process.send_signal(signal.SIGTERM)
             _, error = process.communicate(timeout=7)
             self.assertNotEqual(process.returncode, 0)

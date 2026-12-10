@@ -17,6 +17,8 @@ ROOT = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT.parent / "capsule-kit" / "falsify"))
 import falsify_kit as kit  # noqa: E402
 
+# The photo guest's bounded read is the capsule kit's, built into the guest.
+KIT_V2 = "../capsule-kit/guest/src/v2.rs"
 GUESTS = ["-p", "bus2-photo-guest", "-p", "bus2-resident-guest", "-p", "bus2-busy-guest", "-p", "bus2-start-loop-guest"]
 
 # (name, file, [(old, new)], [(test target, test name)])
@@ -116,10 +118,28 @@ CASES = [
         [("lifecycle", "a_guest_that_returns_before_the_close_is_recorded_as_returned")],
     ),
     (
+        "a trapped guest is recorded as a clean stop",
+        "host/src/run.rs",
+        [("    Ending::Trapped(format!(\"{error:#}\"))\n", "    Ending::Stopped\n")],
+        [("lifecycle", "an_abort_style_guest_panic_is_a_named_internal_failure_and_releases_its_session")],
+    ),
+    (
+        "a trapped guest keeps its session",
+        "host/src/run.rs",
+        [("        release_session(&mut state);\n", "")],
+        [("lifecycle", "an_abort_style_guest_panic_is_a_named_internal_failure_and_releases_its_session")],
+    ),
+    (
         "the guest stops on stop-requested",
         "guests/resident/src/lib.rs",
-        [("                Event::StopRequested | Event::GrantRevoked(_) => {}", "                Event::StopRequested => return Ok(()),\n                Event::GrantRevoked(_) => {}")],
+        [("            Event::Pressed(_)\n            | Event::StopRequested\n            | Event::GrantRevoked(_)\n            | Event::Opened\n            | Event::Closed => {}", "            Event::StopRequested => return Ok(Flow::Return),\n            Event::Pressed(_) | Event::GrantRevoked(_) | Event::Opened | Event::Closed => {}")],
         [("lifecycle", "stop_requested_adds_nothing_the_close_cannot_do")],
+    ),
+    (
+        "the kit loop never runs the cleanup",
+        "../capsule-kit/guest/src/v2/resident.rs",
+        [("        self.0.cleanup();\n", "")],
+        [("lifecycle", "closing_the_stream_runs_the_resident_cleanup_once_within_the_grace_period")],
     ),
     (
         "a trap during instantiation is returned as a bare error",
@@ -204,58 +224,60 @@ CASES = [
     ),
     (
         "the guest uses the bytes without waiting for the trailing future",
-        "guests/photo/src/lib.rs",
+        KIT_V2,
         [("    trailer.await?;\n", "    let _ = trailer;\n")],
         [("streaming", "an_object_that_grows_past_the_cap_is_refused_and_nothing_partial_is_used")],
     ),
     (
         "the guest does not count what arrives",
-        "guests/photo/src/lib.rs",
-        [("        if bytes.len() + chunk.len() > MAX_PHOTO_BYTES {", "        if false && bytes.len() + chunk.len() > MAX_PHOTO_BYTES {")],
+        KIT_V2,
+        [("        if part.len() > cap - bytes.len() {", "        if false && part.len() > cap - bytes.len() {")],
         [("streaming", "a_guest_refuses_more_bytes_than_it_asked_for_even_if_they_arrive")],
     ),
-    # Proof 3: ui.present.
-    (
-        "a document may carry unknown keys",
-        "host/src/ui.rs",
-        [("#[serde(deny_unknown_fields)]\nstruct Document {", "struct Document {")],
-        [("ui", "a_document_that_is_not_the_one_format_is_refused")],
-    ),
-    (
-        "an image may be named by a URI",
-        "host/src/ui.rs",
-        [('["html", "src", "url", "uri", "href", "bytes", "data"]', '["html", "src", "url", "href", "bytes", "data"]')],
-        [("ui", "an_image_by_uri_or_bytes_is_refused")],
-    ),
-    (
-        "scripts and handlers are not named as such",
-        "host/src/ui.rs",
-        [('    if lower == "script" || lower.starts_with("on") {', '    if false {')],
-        [("ui", "a_document_with_script_or_handlers_is_refused")],
-    ),
+    # Proof 3: ui.present, one typed document.
     (
         "an image may use any grant",
-        "host/src/ui.rs",
-        [("                    .find(|grant| grant.id == id)", "                    .find(|_| true)")],
+        "host/src/ui/document.rs",
+        [("    let found = state.grants.iter().find(|grant| grant.id == id);", "    let found = state.grants.iter().find(|_| true);")],
         [("ui", "an_image_needs_a_held_unrevoked_read_grant_on_an_image")],
     ),
     (
         "a revoked grant still draws",
-        "host/src/ui.rs",
-        [("                if state.revoked.contains(&id) {", "                if false && state.revoked.contains(&id) {")],
+        "host/src/ui/document.rs",
+        [("elastos_frame_rules::image_refusal(id, &state.revoked, &state.dropped, held, state.now_ms)",
+          "elastos_frame_rules::image_refusal(id, &[], &state.dropped, held, state.now_ms)")],
         [("ui", "an_image_needs_a_held_unrevoked_read_grant_on_an_image")],
     ),
     (
         "an image grant may point at any object",
-        "host/src/ui.rs",
-        [("                if !is_image(&object.bytes) {", "                if false && !is_image(&object.bytes) {")],
+        "host/src/ui/document.rs",
+        [("        image: state.seen_image.get(id).copied().unwrap_or(false),", "        image: true,")],
         [("ui", "an_image_needs_a_held_unrevoked_read_grant_on_an_image")],
     ),
     (
-        "any media type is taken",
+        "image-ness is not marked when the read completes",
         "host/src/ui.rs",
-        [("    if media_type != UI_MEDIA_TYPE {", "    if false && media_type != UI_MEDIA_TYPE {")],
-        [("ui", "a_document_that_is_not_the_one_format_is_refused")],
+        [("    state.seen_image.insert(id.to_string(), is_image(bytes));", "    let _ = (state, id, bytes);")],
+        [("lib", "objects::tests::image_ness_is_marked_when_the_read_completes")],
+    ),
+    (
+        "an empty document draws",
+        "host/src/ui/document.rs",
+        [("    if document.is_empty() || document.len() > MAX_BLOCKS {", "    if document.len() > MAX_BLOCKS {")],
+        [("ui", "bounds_refuse_an_empty_document_and_a_long_string")],
+    ),
+    (
+        "a long string is taken",
+        "host/src/ui/document.rs",
+        [("    if text.len() > MAX_TEXT_BYTES {", "    if false && text.len() > MAX_TEXT_BYTES {")],
+        [("ui", "bounds_refuse_an_empty_document_and_a_long_string")],
+    ),
+    (
+        "a revoked, dropped, or expired grant is streamed",
+        "host/src/objects.rs",
+        [("    ) {\n        return Err(BusError::Denied(why));\n    }\n    let grant = state",
+          "    ) {\n        let _ = why;\n    }\n    let grant = state")],
+        [("lib", "objects::tests::a_closed_grant_is_not_streamed")],
     ),
     # Proof 4: credentials.
     (
@@ -320,7 +342,8 @@ CASES = [
 
 def build(relative):
     # kit.build stops the run unless Cargo compiled the crate of the mutant in place.
-    if relative.startswith("guests/"):
+    # The capsule kit's guest crate is built into the resident guest.
+    if relative.startswith(("guests/", "../capsule-kit/")):
         kit.build(["cargo", "build", "--locked", "--release", "--target", "wasm32-unknown-unknown", *GUESTS], ROOT)
     else:
         kit.build(["cargo", "test", "--locked", "-p", "bus2-host", "--no-run"], ROOT)
@@ -329,7 +352,11 @@ def build(relative):
 def tests_fail(tests):
     # Every named test is run, and each must fail by its own result line
     # (kit.cargo_test_fails reads that line, not Cargo's exit code).
-    results = [kit.cargo_test_fails(ROOT, ["-p", "bus2-host", "--test", target], name) for target, name in tests]
+    # The target "lib" is the host library's own unit tests.
+    results = [
+        kit.cargo_test_fails(ROOT, ["-p", "bus2-host", "--lib"] if target == "lib" else ["-p", "bus2-host", "--test", target], name)
+        for target, name in tests
+    ]
     return all(results)
 
 

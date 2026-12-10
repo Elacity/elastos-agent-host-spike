@@ -40,7 +40,7 @@ pub fn verify(
 }
 
 pub fn generate() -> SigningKey {
-    SigningKey::generate(&mut rand::rngs::OsRng)
+    SigningKey::generate(&mut rand10::rand_core::UnwrapErr(rand10::rngs::SysRng))
 }
 
 pub fn did(key: &SigningKey) -> String {

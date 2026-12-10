@@ -50,9 +50,12 @@ fn unfenced(sources: &BTreeMap<String, String>) -> Vec<String> {
             || file.ends_with("/tests.rs")
             || file.contains("_tests/")
             || file.ends_with("_tests.rs");
-        // Every function in the two fixture files is in scope, including a
-        // renamed wrapper with a generic `binary` argument.
-        let fixture = file.contains("custody")
+        // Capsule tests and the runtime custody fixtures are in scope, including
+        // a renamed wrapper with a generic `binary` argument. The production
+        // module protected_content_runtime/custody.rs also registers protect
+        // and decrypt, so a path that merely contains "custody" is not a fixture.
+        let fixture = file.contains("capsules/custody-provider/")
+            || file.contains("/tests/custody.rs")
             || text.contains("CARGO_BIN_EXE_custody-provider")
             || file.ends_with("protected_content_runtime/tests.rs");
         for (start, _) in code.match_indices("fn ") {

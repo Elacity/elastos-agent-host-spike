@@ -192,6 +192,36 @@ scripts/prepare-release-platform.sh --version VERSION --output /path/to/new-plat
 python3 scripts/release-platform-input.py verify /path/to/new-platform-input
 ```
 
+Before CID attachment, build the folder identity helper with locked offline
+inputs under the local heavy-build lease:
+
+```sh
+(cd elastos && cargo build --offline --locked -p elastos-bundle-identity --bin bundle-cid)
+```
+
+The coordinator uses `ELASTOS_BUNDLE_CID_BIN` to select its reviewed helper
+when installed outside the source tree. `scripts/release-publish.sh prepare`
+checks the source helper and copies its bytes into the version's private
+`tools/bundle-cid` path with one link and owner-only access. Cargo's hard-linked
+build output is accepted as the source. The copy's path and SHA-256 are pinned
+in `run.json`, and the copy is passed into the clean source worktree.
+`scripts/release-publish.sh policy VERSION SIGNER KEY OPENSSL BUNDLE_CID`
+uses the copy's path printed by prepare and pins the same helper in
+`policy.json` as `bundle_cid: {path, sha256}`, outside candidate inputs. The
+signer refuses a policy without that pin. Each v2
+capsule record uses schema `elastos.capsule.record/v2` and binds both the archive
+CID and the installed folder CID. Folder naming includes the CID and SHA-256
+receipts that setup writes. The custodian derives these folder CIDs again from
+the approved archive bytes before signing. A capsule tree over the runtime's
+64 MiB walk budget, or whose file exceeds the 174-leaf UnixFS limit, binds the
+archive CID instead. Launch applies the same limits and verifies the archive.
+Executable and metadata rows that share an upstream archive use the metadata
+folder's bundle CID. The [paired record lists](../docs/VERSIONING.md#capsule-record-compatibility)
+keep updates compatible with older supported Homes. Two empty lists describe a
+release with zero capsule rows. Runtime requires the v2 list. Installation and launch require the records
+the release lists. Operators first cut and install a release with these records,
+then ship the Runtime that requires them.
+
 The worker builds native Runtime/provider files with locked dependencies, copies
 tracked app sources and rebuilt entrypoints, and writes unsigned local inputs.
 Home CLI is a platform-specific capsule archive that includes its native renderer
@@ -326,9 +356,6 @@ Common branch gates include:
 - `wallet-product-safety-smoke.sh` for product Wallet release safety
 - `wallet-connector-transaction-smoke.mjs` for fake-DOM, fake-provider
   connector handoff source proof, not hosted Browser acceptance
-- `protected-content-provider-contract-smoke.sh` as the fail-closed retirement
-  guard for the provisional rights, key, decrypt, and DRM providers; it does not
-  verify the canonical v1 custody path
 - `protected-content-installed-e2e-proof.sh` drives the installed two-Runtime
   protected-content journey phase by phase (provision, preflight,
   chain-config-real, wallet-setup, mint, availability, buy, open,
@@ -339,6 +366,20 @@ Common branch gates include:
   `protected-content-installed-e2e-proof-smoke.sh` is its no-docker,
   no-live-gateway smoke: driver syntax, usage/phase coverage, and argument
   handling only, not the journey itself
+- `elacity-player-smoke.mjs` (`node --test`) drives the Elacity Player module
+  over a fake media source and a fake protected session: open, ordered part
+  reads, reassembly, which presentation a rendition gets, and close, for a
+  `video/mp4` rendition and for an `audio/mp4` one. No recipe runs it; run it
+  directly when the player, the media renditions, or the viewer session
+  contract change
+- `elacity-reader-smoke.mjs` runs Elacity Reader in a real engine, in the
+  child frame Home actually gives it, so the engine's own parser is exercised
+  rather than a stand-in: the whole chunked object session, a picture, text
+  spanning several parts, a document, a comic pager, a book whose chapters
+  carry the markup the rebuild must survive, the honest "no renderer" state
+  for a file it cannot show, and the refusal of a background thread at that
+  origin. It needs the pinned engine binary. `just product-ui-browser` runs
+  it, so `just verify-release` covers it; plain `just verify` does not
 - `people-conversations-local-smoke.sh` for profile, discovery, contacts, and
   Chat handoff
 - `capsule-inspector-act-check.sh` for Inspector scope and Inbox approval
@@ -525,5 +566,45 @@ and commits the original signed head again, so cached HTTP reads can admit the
 restored set. A restoration, cleanup or final-head failure reports incomplete
 recovery and retains the attempt directory for operator inspection. A committed
 set can be retried to finish its ledger. The HTTP
-gateway serves each release file when the saved public pin and complete signed
-set agree; `install.sh` stays byte-identical across gateway hosts.
+gateway admits the complete signed set against the saved public pin;
+`install.sh` stays byte-identical across gateway hosts.
+
+Cached HTTP requests compare the SHA-256 of the receipt bytes and check the
+admitted file identities before and after response preparation. Each metadata
+response rechecks its held file against the recorded digest and serves the
+verified bytes retained at admission. Each artifact response checks the signed
+digest while reading into a size-limited buffer, before sending the HTTP body.
+Thus a same-size, same-mtime edit to the requested file is refused even when
+ctime also stays the same. A failed check keeps that cache entry refused until
+the receipt content or the receipt/final-head identity changes.
+
+The first request after a 60-second interval reserves one full-set content
+check. Admission and interval scans run outside the request gate and cache
+lock. A separate budget gate keeps one artifact buffer active during reads;
+metadata requests and full-set scans run outside that gate. Each request
+performs at most one full-set verification; other cached requests check
+identities and their requested bytes. An edit to an unrelated
+file that preserves all checked metadata is detected on its next request or
+the next interval scan. Requests for other files can serve their verified bytes
+before that scan detects the edit.
+
+### Isolated Carrier network journey
+
+`CI_TWO_HOME_NETWORK_MATRIX=true scripts/ci-installed-journeys.sh two-home-messages`
+on Linux x86-64 builds real Runtime and provider binaries,
+installs throwaway Homes, and runs the shared two-Home message assertions through
+separate Linux NAT namespaces. `forced-relay` blocks UDP. `relay-to-direct`
+starts with UDP blocked, then opens owned NAT mappings for pre-seeded local
+operator candidates; the receipt requires observed relay and direct DM paths.
+It also blocks all Carrier paths while both Homes stay healthy, checks the
+visible failure and Retry, and recovers the same signed message before the
+separate stopped-recipient recovery check.
+
+The Linux workflow needs namespace/mount/packet-filter support, the tools
+in `scripts/ci-tools.txt`, the shared behaviour browser inputs, enough build and
+fixture disk space, a finite job timeout, and acceptance of the exact candidate's
+journey receipt with cleanup and route observations. It should invoke the same
+installed message entry point for all four arrangements and retain its receipt
+and screenshots. macOS and Linux ARM64 use the same message assertions in the
+same-host arrangement.
+Production Home and seed state remain outside this fixture.

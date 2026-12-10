@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use elastos_runtime::provider::{CheckedExecutable, ProviderBridge, CUSTODY_STATE_ROOT_RELATIVE};
-use sha2::{Digest, Sha256};
+use k256::sha2::{Digest, Sha256};
 
 /// Prepare exactly the state directory that the product fence admits.
 pub fn state_root(data_dir: &Path) -> PathBuf {

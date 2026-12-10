@@ -19,16 +19,71 @@ struct PublicationReceipt {
     last_version: String,
 }
 
-// A receipt and final head admit one verified snapshot. Later reads check identities
-// and hash only the requested artifact. Concurrent requests wait their turn.
+// Admission verifies the signed set once, outside the cache lock, while other
+// requests wait asynchronously for its result. Every request checks receipt
+// content and file identities; response bytes are digest-verified before
+// delivery. Full-set content checks recur at most once per 60 seconds.
+// The permit protects cache selection only. Blocking disk work is capped by an
+// async semaphore, and artifact buffering has its own async budget gate held
+// through the blocking read and post-read checks; metadata responses and full
+// scans run outside the artifact buffer gate.
+#[cfg(unix)]
+pub(super) const MAX_CONCURRENT_RELEASE_BLOCKING_READS: usize = 4;
+
+#[cfg(all(test, unix))]
+struct ActiveCounterGuard {
+    active: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(all(test, unix))]
+impl ActiveCounterGuard {
+    fn enter(
+        active: &Arc<std::sync::atomic::AtomicUsize>,
+        peak: Option<&Arc<std::sync::atomic::AtomicUsize>>,
+    ) -> Self {
+        use std::sync::atomic::Ordering;
+        let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Some(peak) = peak {
+            peak.fetch_max(current, Ordering::SeqCst);
+        }
+        Self {
+            active: active.clone(),
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+impl Drop for ActiveCounterGuard {
+    fn drop(&mut self) {
+        self.active
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct ReleaseReadGate {
     pub(super) permit: Arc<tokio::sync::Semaphore>,
     #[cfg(unix)]
-    cache: Arc<std::sync::Mutex<Option<CachedPublication>>>,
+    pub(super) blocking_reads: Arc<tokio::sync::Semaphore>,
+    #[cfg(unix)]
+    cache: Arc<std::sync::Mutex<Option<Arc<CachedPublication>>>>,
+    #[cfg(unix)]
+    pub(super) artifact_buffer: Arc<tokio::sync::Semaphore>,
     pub(super) max_http_artifact_bytes: u64,
     #[cfg(test)]
     pub(super) admissions: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(all(test, unix))]
+    pub(super) blocking_read_delay: std::time::Duration,
+    #[cfg(all(test, unix))]
+    active_blocking_tasks: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(all(test, unix))]
+    peak_blocking_tasks: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(all(test, unix))]
+    active_artifact_reads: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(all(test, unix))]
+    peak_artifact_reads: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(all(test, unix))]
+    artifact_waiters: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl ReleaseReadGate {
@@ -36,10 +91,28 @@ impl ReleaseReadGate {
         Self {
             permit: Arc::new(tokio::sync::Semaphore::new(1)),
             #[cfg(unix)]
+            blocking_reads: Arc::new(tokio::sync::Semaphore::new(
+                MAX_CONCURRENT_RELEASE_BLOCKING_READS,
+            )),
+            #[cfg(unix)]
             cache: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(unix)]
+            artifact_buffer: Arc::new(tokio::sync::Semaphore::new(1)),
             max_http_artifact_bytes: 200 * 1024 * 1024,
             #[cfg(test)]
             admissions: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(all(test, unix))]
+            blocking_read_delay: std::time::Duration::ZERO,
+            #[cfg(all(test, unix))]
+            active_blocking_tasks: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(all(test, unix))]
+            peak_blocking_tasks: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(all(test, unix))]
+            active_artifact_reads: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(all(test, unix))]
+            peak_artifact_reads: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(all(test, unix))]
+            artifact_waiters: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 }
@@ -67,6 +140,7 @@ fn receipt_stamp(metadata: &std::fs::Metadata) -> ReceiptStamp {
 struct PublicationKey {
     root_path: std::path::PathBuf,
     receipt_stamp: ReceiptStamp,
+    receipt_sha256: [u8; 32],
     head_stamp: ReceiptStamp,
 }
 
@@ -84,8 +158,105 @@ struct CachedPublication {
     // Retaining the receipt descriptor prevents inode reuse for this cache key.
     _receipt_file: File,
     _head_file: File,
-    // A changed snapshot stays refused until the receipt or final head changes.
-    publication: Option<Publication>,
+    // OnceCell shares cold admission asynchronously without parking blocking threads.
+    publication: tokio::sync::OnceCell<Option<Publication>>,
+    refused: std::sync::atomic::AtomicBool,
+    last_scan: std::sync::Mutex<Option<std::time::Instant>>,
+}
+
+#[cfg(unix)]
+const PUBLICATION_SCAN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[cfg(unix)]
+impl CachedPublication {
+    fn scan_due(&self) -> Result<bool, StatusCode> {
+        let mut last = self
+            .last_scan
+            .lock()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        if last.is_some_and(|instant| instant.elapsed() < PUBLICATION_SCAN_INTERVAL) {
+            return Ok(false);
+        }
+        // Reserve this interval before releasing the short scheduling lock.
+        // Other responses still verify their own bytes while this scan runs.
+        *last = Some(std::time::Instant::now());
+        Ok(true)
+    }
+}
+
+#[cfg(all(test, unix))]
+impl ReleaseReadGate {
+    pub(super) fn model_coarse_ctime(&self, name: &str) {
+        let mut cache = self.cache.lock().unwrap();
+        let saved = Arc::get_mut(cache.as_mut().unwrap()).unwrap();
+        if name == "publish-state.json" {
+            let actual = receipt_stamp(&saved._receipt_file.metadata().unwrap());
+            saved.key.receipt_stamp.5 = actual.5;
+            saved.key.receipt_stamp.6 = actual.6;
+            assert_eq!(saved.key.receipt_stamp, actual);
+        } else {
+            if name == "release-head.json" {
+                let actual = receipt_stamp(&saved._head_file.metadata().unwrap());
+                saved.key.head_stamp.5 = actual.5;
+                saved.key.head_stamp.6 = actual.6;
+                assert_eq!(saved.key.head_stamp, actual);
+            }
+            saved
+                .publication
+                .get_mut()
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .model_coarse_ctime(name);
+        }
+    }
+
+    pub(super) fn full_check_count(&self) -> usize {
+        let cache = self.cache.lock().unwrap();
+        cache
+            .as_ref()
+            .unwrap()
+            .publication
+            .get()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .full_check_count()
+    }
+
+    pub(super) fn hold_artifact_buffer(&self) -> tokio::sync::OwnedSemaphorePermit {
+        self.artifact_buffer.clone().try_acquire_owned().unwrap()
+    }
+
+    pub(super) fn expire_content_check(&self) {
+        let cache = self.cache.lock().unwrap();
+        *cache.as_ref().unwrap().last_scan.lock().unwrap() = None;
+    }
+
+    pub(super) fn active_blocking_tasks(&self) -> usize {
+        self.active_blocking_tasks
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(super) fn peak_blocking_tasks(&self) -> usize {
+        self.peak_blocking_tasks
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(super) fn active_artifact_reads(&self) -> usize {
+        self.active_artifact_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(super) fn peak_artifact_reads(&self) -> usize {
+        self.peak_artifact_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(super) fn artifact_waiters(&self) -> usize {
+        self.artifact_waiters
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 #[cfg(unix)]
@@ -126,7 +297,7 @@ fn publication_directory(path: &std::path::Path) -> std::io::Result<File> {
 #[cfg(unix)]
 fn read_publication_receipt(
     root: &File,
-) -> anyhow::Result<(PublicationReceipt, File, ReceiptStamp)> {
+) -> anyhow::Result<(PublicationReceipt, File, ReceiptStamp, [u8; 32])> {
     let file = publication_open_at(root, "publish-state.json", false)?;
     let before = file.metadata()?;
     anyhow::ensure!(
@@ -145,7 +316,8 @@ fn read_publication_receipt(
         stamp == receipt_stamp(&file.metadata()?),
         "publisher receipt changed"
     );
-    Ok((serde_json::from_slice(&bytes)?, file, stamp))
+    let sha256 = Sha256::digest(&bytes).into();
+    Ok((serde_json::from_slice(&bytes)?, file, stamp, sha256))
 }
 
 #[cfg(unix)]
@@ -173,7 +345,7 @@ fn publication_context(data_dir: &std::path::Path) -> Result<PublicationContext,
             metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o022 == 0,
             "unsafe publisher root"
         );
-        let (receipt, receipt_file, stamp) = read_publication_receipt(&root)?;
+        let (receipt, receipt_file, stamp, sha256) = read_publication_receipt(&root)?;
         // Receipt promotion precedes the head. Its final identity activates the
         // new set even when a request refused the intermediate mixed snapshot.
         let head_file = publication_open_at(&root, "release-head.json", false)?;
@@ -186,6 +358,7 @@ fn publication_context(data_dir: &std::path::Path) -> Result<PublicationContext,
             key: PublicationKey {
                 root_path,
                 receipt_stamp: stamp,
+                receipt_sha256: sha256,
                 head_stamp: receipt_stamp(&head),
             },
             receipt,
@@ -218,103 +391,269 @@ enum ReleaseFile {
 }
 
 #[cfg(unix)]
+fn release_error_response(status: StatusCode) -> Response {
+    match status {
+        StatusCode::NOT_FOUND => (StatusCode::NOT_FOUND, "Release file not found").into_response(),
+        StatusCode::PAYLOAD_TOO_LARGE => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Release artifact requires bounded Carrier delivery",
+        )
+            .into_response(),
+        _ => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Release publication unavailable",
+        )
+            .into_response(),
+    }
+}
+
+#[cfg(unix)]
 async fn signed_release_response(
     state: GatewayState,
     gate: ReleaseReadGate,
     file: ReleaseFile,
     media_type: &'static str,
 ) -> Response {
-    let Ok(permit) = gate.permit.clone().acquire_owned().await else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Release publication unavailable",
-        )
-            .into_response();
-    };
     let data_dir = state.data_dir;
-    let result = tokio::task::spawn_blocking(move || {
-        // Cancellation keeps the worker's permit until it finishes its checks.
-        let _permit = permit;
-        let context = publication_context(&data_dir)?;
-        let mut cache = gate
-            .cache
-            .lock()
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        if cache.as_ref().is_none_or(|saved| saved.key != context.key) {
-            #[cfg(test)]
-            gate.admissions
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let publication = load_release_publication(&context).ok();
-            *cache = Some(CachedPublication {
-                key: context.key,
-                _receipt_file: context.receipt_file,
-                _head_file: context.head_file,
-                publication,
-            });
-        }
-        let saved = cache.as_mut().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        let checked = (|| {
-            let publication = saved
-                .publication
-                .as_ref()
-                .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-            publication
-                .unchanged_published()
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-            let response = match file {
-                ReleaseFile::Head => Ok(publication.head_bytes().to_vec()),
-                ReleaseFile::Release => Ok(publication.release_bytes().to_vec()),
-                ReleaseFile::Installer => Ok(publication.installer_bytes().to_vec()),
-                ReleaseFile::Artifact(name) => {
-                    match publication
-                        .artifacts()
-                        .iter()
-                        .find(|record| record.name == name)
-                    {
-                        Some(record) if record.size > gate.max_http_artifact_bytes => {
-                            Err(StatusCode::PAYLOAD_TOO_LARGE)
-                        }
-                        Some(_) => publication
-                            // Keep HTTP bootstrap allocation bounded. Size-policy
-                            // refusal retains the admitted publication cache.
-                            .read_verified_artifact_bounded(&name, gate.max_http_artifact_bytes)
-                            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE),
-                        None => Err(StatusCode::NOT_FOUND),
-                    }
+    let saved = {
+        let Ok(permit) = gate.permit.clone().acquire_owned().await else {
+            return release_error_response(StatusCode::SERVICE_UNAVAILABLE);
+        };
+        let Ok(blocking) = gate.blocking_reads.clone().acquire_owned().await else {
+            return release_error_response(StatusCode::SERVICE_UNAVAILABLE);
+        };
+        let cache = gate.cache.clone();
+        let data_dir = data_dir.clone();
+        #[cfg(test)]
+        let active_blocking = gate.active_blocking_tasks.clone();
+        #[cfg(test)]
+        let peak_blocking = gate.peak_blocking_tasks.clone();
+        let selected = tokio::task::spawn_blocking(move || {
+            let selected = {
+                #[cfg(test)]
+                let _blocking_guard =
+                    ActiveCounterGuard::enter(&active_blocking, Some(&peak_blocking));
+                let context = publication_context(&data_dir)?;
+                let mut cache = cache.lock().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+                if cache.as_ref().is_none_or(|saved| saved.key != context.key) {
+                    *cache = Some(Arc::new(CachedPublication {
+                        key: context.key,
+                        _receipt_file: context.receipt_file,
+                        _head_file: context.head_file,
+                        publication: tokio::sync::OnceCell::new(),
+                        refused: std::sync::atomic::AtomicBool::new(false),
+                        last_scan: std::sync::Mutex::new(Some(std::time::Instant::now())),
+                    }));
                 }
+                cache
+                    .as_ref()
+                    .cloned()
+                    .ok_or(StatusCode::SERVICE_UNAVAILABLE)
             };
-            publication
-                .unchanged_published()
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-            let after =
-                publication_context(&data_dir).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-            if after.key != saved.key {
-                return Err(StatusCode::SERVICE_UNAVAILABLE);
-            }
-            response
-        })();
-        if matches!(checked, Err(StatusCode::SERVICE_UNAVAILABLE)) {
-            saved.publication = None;
+            drop(blocking);
+            drop(permit);
+            selected
+        })
+        .await
+        .unwrap_or(Err(StatusCode::SERVICE_UNAVAILABLE));
+        match selected {
+            Ok(saved) => saved,
+            Err(status) => return release_error_response(status),
         }
+    };
+
+    let mut admitted = false;
+    let needs_artifact_buffer = {
+        let admitted_ref = &mut admitted;
+        let saved_ref = &saved;
+        let gate_ref = &gate;
+        let data_dir_ref = &data_dir;
+        let publication = saved
+            .publication
+            .get_or_init(move || async move {
+                let Ok(blocking) = gate_ref.blocking_reads.clone().acquire_owned().await else {
+                    return None;
+                };
+                *admitted_ref = true;
+                let saved = saved_ref.clone();
+                let data_dir = data_dir_ref.clone();
+                #[cfg(test)]
+                let admissions = gate_ref.admissions.clone();
+                #[cfg(test)]
+                let active_blocking = gate_ref.active_blocking_tasks.clone();
+                #[cfg(test)]
+                let peak_blocking = gate_ref.peak_blocking_tasks.clone();
+                #[cfg(test)]
+                let delay = gate_ref.blocking_read_delay;
+                tokio::task::spawn_blocking(move || {
+                    let result = {
+                        #[cfg(test)]
+                        let _blocking_guard =
+                            ActiveCounterGuard::enter(&active_blocking, Some(&peak_blocking));
+                        #[cfg(test)]
+                        admissions.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        #[cfg(test)]
+                        if !delay.is_zero() {
+                            std::thread::sleep(delay);
+                        }
+                        (|| {
+                            // open_published already hashes every admitted artifact and verifies
+                            // the exact metadata bytes retained for responses: one admission.
+                            let context = publication_context(&data_dir).ok()?;
+                            if context.key != saved.key {
+                                return None;
+                            }
+                            let publication = load_release_publication(&context).ok()?;
+                            *saved.last_scan.lock().ok()? = Some(std::time::Instant::now());
+                            Some(publication)
+                        })()
+                    };
+                    drop(blocking);
+                    result
+                })
+                .await
+                .ok()
+                .flatten()
+            })
+            .await;
+        if saved.refused.load(std::sync::atomic::Ordering::Acquire) {
+            return release_error_response(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let Some(publication) = publication.as_ref() else {
+            saved
+                .refused
+                .store(true, std::sync::atomic::Ordering::Release);
+            return release_error_response(StatusCode::SERVICE_UNAVAILABLE);
+        };
+        match &file {
+            ReleaseFile::Artifact(name) => publication
+                .artifacts()
+                .iter()
+                .find(|record| record.name == *name)
+                .is_some_and(|record| record.size <= gate.max_http_artifact_bytes),
+            _ => false,
+        }
+    };
+
+    // Keep one active HTTP artifact buffer, acquired asynchronously before
+    // entering the blocking pool and held through all post-read checks.
+    let artifact_permit = if needs_artifact_buffer {
+        #[cfg(test)]
+        let _waiter = ActiveCounterGuard::enter(&gate.artifact_waiters, None);
+        let Ok(buffer) = gate.artifact_buffer.clone().acquire_owned().await else {
+            return release_error_response(StatusCode::SERVICE_UNAVAILABLE);
+        };
+        Some(buffer)
+    } else {
+        None
+    };
+
+    let Ok(blocking) = gate.blocking_reads.clone().acquire_owned().await else {
+        return release_error_response(StatusCode::SERVICE_UNAVAILABLE);
+    };
+    let max_http_artifact_bytes = gate.max_http_artifact_bytes;
+    #[cfg(test)]
+    let active_blocking = gate.active_blocking_tasks.clone();
+    #[cfg(test)]
+    let peak_blocking = gate.peak_blocking_tasks.clone();
+    #[cfg(test)]
+    let active_artifacts = gate.active_artifact_reads.clone();
+    #[cfg(test)]
+    let peak_artifacts = gate.peak_artifact_reads.clone();
+    #[cfg(test)]
+    let delay = gate.blocking_read_delay;
+    let result = tokio::task::spawn_blocking(move || {
+        let checked = {
+            #[cfg(test)]
+            let _blocking_guard = ActiveCounterGuard::enter(&active_blocking, Some(&peak_blocking));
+            #[cfg(test)]
+            let _artifact_guard = artifact_permit
+                .as_ref()
+                .map(|_| ActiveCounterGuard::enter(&active_artifacts, Some(&peak_artifacts)));
+            let checked = (|| {
+                use std::sync::atomic::Ordering;
+                if saved.refused.load(Ordering::Acquire) {
+                    return Err(StatusCode::SERVICE_UNAVAILABLE);
+                }
+                let publication = saved
+                    .publication
+                    .get()
+                    .and_then(Option::as_ref)
+                    .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+                if !admitted && saved.scan_due()? {
+                    publication
+                        .unchanged_published()
+                        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+                }
+                publication
+                    .check_published_identity()
+                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+                let metadata_name = match &file {
+                    ReleaseFile::Head => Some("release-head.json"),
+                    ReleaseFile::Release => Some("release.json"),
+                    ReleaseFile::Installer => Some("install.sh"),
+                    ReleaseFile::Artifact(_) => None,
+                };
+                if let Some(name) = metadata_name {
+                    publication
+                        .verify_published_metadata(name)
+                        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+                }
+                let response = match file {
+                    ReleaseFile::Head => Ok(publication.head_bytes().to_vec()),
+                    ReleaseFile::Release => Ok(publication.release_bytes().to_vec()),
+                    ReleaseFile::Installer => Ok(publication.installer_bytes().to_vec()),
+                    ReleaseFile::Artifact(name) => {
+                        match publication
+                            .artifacts()
+                            .iter()
+                            .find(|record| record.name == name)
+                        {
+                            Some(record) if record.size > max_http_artifact_bytes => {
+                                Err(StatusCode::PAYLOAD_TOO_LARGE)
+                            }
+                            Some(_) => {
+                                if artifact_permit.is_none() {
+                                    return Err(StatusCode::SERVICE_UNAVAILABLE);
+                                }
+                                publication
+                                    .read_verified_artifact_bounded(&name, max_http_artifact_bytes)
+                                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+                            }
+                            None => Err(StatusCode::NOT_FOUND),
+                        }
+                    }
+                };
+                #[cfg(test)]
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+                publication
+                    .check_published_identity()
+                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+                let after =
+                    publication_context(&data_dir).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+                if after.key != saved.key || saved.refused.load(Ordering::Acquire) {
+                    return Err(StatusCode::SERVICE_UNAVAILABLE);
+                }
+                response
+            })();
+            if matches!(checked, Err(StatusCode::SERVICE_UNAVAILABLE)) {
+                saved
+                    .refused
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            checked
+        };
+        drop(blocking);
+        drop(artifact_permit);
         checked
     })
     .await
     .unwrap_or(Err(StatusCode::SERVICE_UNAVAILABLE));
     match result {
         Ok(bytes) => (StatusCode::OK, [("content-type", media_type)], bytes).into_response(),
-        Err(StatusCode::NOT_FOUND) => {
-            (StatusCode::NOT_FOUND, "Release file not found").into_response()
-        }
-        Err(StatusCode::PAYLOAD_TOO_LARGE) => (
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "Release artifact requires bounded Carrier delivery",
-        )
-            .into_response(),
-        Err(_) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Release publication unavailable",
-        )
-            .into_response(),
+        Err(status) => release_error_response(status),
     }
 }
 
@@ -369,12 +708,27 @@ pub(super) async fn refuse_content_api_resources(
         || headers
             .get("sec-fetch-mode")
             .is_some_and(|value| value == "navigate");
+    // This connection redeems a single-use ticket after upgrade. WebKit marks
+    // opaque WebSockets as a cross-site websocket destination, rather than empty.
+    let walletconnect_websocket = request.uri().path() == "/api/apps/wallet-walletconnect/relay"
+        && request.method() == axum::http::Method::GET
+        && headers.get("origin").is_some_and(|value| value == "null")
+        && headers
+            .get("upgrade")
+            .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"websocket"))
+        && headers
+            .get("sec-fetch-mode")
+            .is_none_or(|value| value == "websocket")
+        && headers
+            .get("sec-fetch-dest")
+            .is_some_and(|value| value == "websocket" || value == "empty");
     // Content can use forms and links, but API documents and resource loads
     // cross the opaque boundary. App fetches and ticketed streams retain their
     // own capability checks; untrusted content's CSP blocks those connections.
     if request.uri().path().starts_with("/api/apps/")
         && opaque_or_cross_site
         && resource_or_navigation
+        && !walletconnect_websocket
     {
         return (
             StatusCode::FORBIDDEN,
@@ -572,11 +926,89 @@ pub(super) async fn serve_cid_root(
     if !is_valid_cid(&cid) {
         return (StatusCode::BAD_REQUEST, "Invalid CID").into_response();
     }
-    if !cid_route_admitted(&state, &headers) {
+    let Some(reader) = cid_route_admitted(&state, &headers) else {
         return cid_route_refused();
-    }
+    };
 
-    serve_directory_root(&state, &cid).await
+    serve_directory_root(&state, &cid, reader).await
+}
+
+/// Published CID content is embeddable by a capsule page.
+///
+/// A capsule runs under `Cross-Origin-Embedder-Policy: require-corp` in an
+/// opaque origin, so every subresource it loads must say it may be embedded.
+/// Without this the fetch succeeds and the browser throws the bytes away:
+/// `ERR_BLOCKED_BY_RESPONSE.NotSameOriginAfterDefaultedToSameOriginByCoep`,
+/// a 200 that renders nothing. Capsule assets already answer `cross-origin`
+/// for the same reason, and this content is public by construction.
+const CID_CONTENT_CORP: &str = "cross-origin";
+
+/// Published CID content is also readable by a capsule's own `fetch`.
+///
+/// `Cross-Origin-Resource-Policy` lets a capsule EMBED this content -- an
+/// `<img>`, which is a no-cors request. Reading it with `fetch`, as the shelf
+/// does for an item's metadata document, is a CORS request from an opaque
+/// origin, and without this it fails before any status is seen: not a 404 a
+/// caller can act on, but a network error it cannot tell from a missing file.
+///
+/// `null` is the capsule origin, the same value the capsule's own assets are
+/// served with.
+const CID_CONTENT_ORIGIN: &str = "null";
+
+/// What a bare CID's bytes actually are.
+///
+/// A CID carries no name, so this route answered `application/octet-stream`
+/// for everything -- which a browser treats as a file to save rather than a
+/// picture to show, and which made every channel cover arrive in the
+/// downloads tray instead of on the card.
+///
+/// Decided from the bytes' own magic number, never from anything a caller
+/// said. Only a short list, and deliberately no `text/html` or `image/svg+xml`
+/// from an unnamed blob: both are documents that can carry script, and this
+/// origin is the one the Home's own pages are served from. A named path inside
+/// a CID bundle is a different case, handled by `content_type` and by the
+/// publishing flow that put a name there.
+pub(super) fn sniffed_cid_content_type(bytes: &[u8]) -> &'static str {
+    const UNKNOWN: &str = "application/octet-stream";
+    if bytes.len() < 12 {
+        return UNKNOWN;
+    }
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
+        return "image/png";
+    }
+    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        return "image/jpeg";
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return "image/gif";
+    }
+    if bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        return "image/webp";
+    }
+    if bytes.starts_with(&[0x00, 0x00, 0x01, 0x00]) {
+        return "image/x-icon";
+    }
+    if bytes.starts_with(b"%PDF-") {
+        return "application/pdf";
+    }
+    // ISO base media: `ftyp` at offset 4, with the brand deciding which.
+    if &bytes[4..8] == b"ftyp" {
+        return match &bytes[8..11] {
+            b"M4A" => "audio/mp4",
+            b"qt " => "video/quicktime",
+            _ => "video/mp4",
+        };
+    }
+    if bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+        return "video/webm";
+    }
+    if bytes.starts_with(b"OggS") {
+        return "audio/ogg";
+    }
+    if bytes.starts_with(b"ID3") || bytes.starts_with(&[0xff, 0xfb]) {
+        return "audio/mpeg";
+    }
+    UNKNOWN
 }
 
 pub(super) async fn serve_ipfs_cid_root(
@@ -587,38 +1019,56 @@ pub(super) async fn serve_ipfs_cid_root(
     if !is_valid_cid(&cid) {
         return (StatusCode::BAD_REQUEST, "Invalid CID").into_response();
     }
-    if !cid_route_admitted(&state, &headers) {
+    let Some(reader) = cid_route_admitted(&state, &headers) else {
         return cid_route_refused();
-    }
+    };
 
-    match fetch_file_inline(&state, &cid, "").await {
+    match fetch_file_inline(&state, &cid, "", reader).await {
         Ok(bytes) => (
             StatusCode::OK,
-            [("content-type", "application/octet-stream")],
+            [
+                ("content-type", sniffed_cid_content_type(&bytes)),
+                ("cross-origin-resource-policy", CID_CONTENT_CORP),
+                ("access-control-allow-origin", CID_CONTENT_ORIGIN),
+            ],
             bytes,
         )
             .into_response(),
-        Err(_) => serve_directory_root(&state, &cid).await,
+        Err(_) => serve_directory_root(&state, &cid, reader).await,
     }
 }
 
-/// Whether the raw CID routes serve this request. An ordinary Home reads its
-/// local store over HTTP only for its own signed-in sessions and apps: it
-/// shares files with others over Carrier, with its contacts, never over open
-/// HTTP, so a file that stops being shared is never served here either. A
-/// node that serves publisher content (a seed) keeps its public CID gateway.
-/// A published site is served through its own route.
-fn cid_route_admitted(state: &GatewayState, headers: &HeaderMap) -> bool {
-    crate::carrier::is_trusted_source_runtime(&state.data_dir)
-        || super::gateway_home_token::require_gateway_launch(&state.data_dir, headers).is_ok()
+/// Who a raw CID read is for, which decides how far it reaches.
+#[derive(Clone, Copy)]
+enum CidReader {
+    /// This Home's own signed-in session or app: a file this Home does not
+    /// hold is read from the holders Carrier knows, as the `/listing` route
+    /// reads an item's folder (D4, STAB-20).
+    App,
+    /// The public CID gateway of a node that serves publisher content: its
+    /// own store only, as before.
+    Public,
+}
+
+/// Whether the raw CID routes serve this request, and for whom. An ordinary
+/// Home reads its local store over HTTP only for its own signed-in sessions
+/// and apps: it shares files with others over Carrier, with its contacts,
+/// never over open HTTP, so a file that stops being shared is never served
+/// here either. A node that serves publisher content (a seed) keeps its
+/// public CID gateway. A published site is served through its own route.
+fn cid_route_admitted(state: &GatewayState, headers: &HeaderMap) -> Option<CidReader> {
+    if super::gateway_home_token::require_gateway_launch(&state.data_dir, headers).is_ok() {
+        return Some(CidReader::App);
+    }
+    crate::carrier::is_trusted_source_runtime(&state.data_dir).then_some(CidReader::Public)
 }
 
 fn cid_route_refused() -> Response {
     (StatusCode::NOT_FOUND, "File not found").into_response()
 }
 
-async fn serve_directory_root(state: &GatewayState, cid: &str) -> Response {
-    match serve_cid_path_result(state, cid, "index.html").await {
+async fn serve_directory_root(state: &GatewayState, cid: &str, reader: CidReader) -> Response {
+    match serve_cid_path_result(state, cid, "index.html", reader).await {
         Ok(response) => response,
         Err(_) => (StatusCode::NOT_FOUND, "index.html not found in CID bundle").into_response(),
     }
@@ -628,14 +1078,24 @@ async fn serve_cid_path_result(
     state: &GatewayState,
     cid: &str,
     file_path: &str,
+    reader: CidReader,
 ) -> Result<Response, StatusCode> {
     validate_file_path(file_path).map_err(|_| StatusCode::BAD_REQUEST)?;
 
     // Every read goes to the local content store; the gateway keeps no copy.
-    match fetch_file_inline(state, cid, file_path).await {
+    match fetch_file_inline(state, cid, file_path, reader).await {
         Ok(bytes) => {
             let ct = content_type(file_path);
-            Ok((StatusCode::OK, [("content-type", ct)], bytes).into_response())
+            Ok((
+                StatusCode::OK,
+                [
+                    ("content-type", ct),
+                    ("cross-origin-resource-policy", CID_CONTENT_CORP),
+                    ("access-control-allow-origin", CID_CONTENT_ORIGIN),
+                ],
+                bytes,
+            )
+                .into_response())
         }
         Err(_) => Err(StatusCode::NOT_FOUND),
     }
@@ -706,8 +1166,9 @@ async fn serve_site_file(
                 vec![requested.to_string(), format!("{}/index.html", requested)]
             };
             for bundle_path in bundle_candidates {
+                // A published site is served from this Home's own store.
                 if let Ok(mut response) =
-                    serve_cid_path_result(state, bundle_cid, &bundle_path).await
+                    serve_cid_path_result(state, bundle_cid, &bundle_path, CidReader::Public).await
                 {
                     stamp_site_headers(&mut response, site_root_uri, Some(site_head))?;
                     return Ok(response);
@@ -772,39 +1233,49 @@ pub(super) async fn serve_cid_file(
     if !is_valid_cid(&cid) {
         return (StatusCode::BAD_REQUEST, "Invalid CID").into_response();
     }
-    if !cid_route_admitted(&state, &headers) {
+    let Some(reader) = cid_route_admitted(&state, &headers) else {
         return cid_route_refused();
-    }
-    match serve_cid_path_result(&state, &cid, &file_path).await {
+    };
+    match serve_cid_path_result(&state, &cid, &file_path, reader).await {
         Ok(response) => response,
-        Err(StatusCode::BAD_REQUEST) => {
-            (StatusCode::BAD_REQUEST, "Invalid file path").into_response()
-        }
-        Err(_) => (StatusCode::NOT_FOUND, "File not found").into_response(),
+        Err(StatusCode::BAD_REQUEST) => (
+            StatusCode::BAD_REQUEST,
+            [("access-control-allow-origin", CID_CONTENT_ORIGIN)],
+            "Invalid file path",
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::NOT_FOUND,
+            [("access-control-allow-origin", CID_CONTENT_ORIGIN)],
+            "File not found",
+        )
+            .into_response(),
     }
 }
 
-/// Fetch a single file from this node's IPFS repo only: no network search, pin
-/// or gateway fallback, and content held only by availability replicas is not
-/// served.
-/// The gateway keeps no copy: earlier releases' cache entries are never read.
-/// The local backend refuses a file past `MAX_GATEWAY_FILE_SIZE` while reading.
-async fn fetch_file_inline(state: &GatewayState, cid: &str, path: &str) -> anyhow::Result<Vec<u8>> {
+/// Apply the admitted reader's scope to the Content read.
+async fn fetch_file_inline(
+    state: &GatewayState,
+    cid: &str,
+    path: &str,
+    reader: CidReader,
+) -> anyhow::Result<Vec<u8>> {
     let registry = state
         .provider_registry
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("gateway provider registry unavailable"))?;
-    let bytes = crate::content::fetch_verified_local_bytes_via_provider(
+    let scope = match reader {
+        CidReader::App => crate::content::CidReadScope::LocalThenKnownHolders,
+        CidReader::Public => crate::content::CidReadScope::LocalOnly,
+    };
+    crate::content::fetch_bounded_cid_bytes(
         registry,
         cid,
         (!path.is_empty()).then_some(path),
         MAX_GATEWAY_FILE_SIZE,
+        scope,
     )
-    .await?;
-    if bytes.len() > MAX_GATEWAY_FILE_SIZE {
-        anyhow::bail!("file exceeds size limit");
-    }
-    Ok(bytes)
+    .await
 }
 
 // ---------------------------------------------------------------------------

@@ -1,0 +1,8 @@
+id: S1-held-owner-only
+file: elastos/crates/elastos-runtime/src/provider/registry.rs
+test: provider_claims::tests::own_reclaim_foreign_claim_and_withdrawal
+--- old
+if !replace_own || held != owner {
+--- new
+if !replace_own {
+--- end

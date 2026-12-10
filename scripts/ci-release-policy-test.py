@@ -2,6 +2,7 @@
 """Check CI release/cache decisions without builds, Docker, or publication."""
 import base64
 import errno
+from datetime import date
 import os
 import hashlib
 import importlib.util
@@ -30,6 +31,22 @@ WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml"
 SOURCE = WORKFLOW.read_text()
 # CI source-gate steps run sections of this script; it owns the command list.
 SOURCE_GATE = (WORKFLOW.parents[2] / "scripts/test-source-gate.sh").read_text()
+HOSTED_REDTEAM_STEP = (
+    'name: hosted red-team suite\n'
+    '        working-directory: lab/redteam\n'
+    '        run: |\n'
+    '          set -euo pipefail\n'
+    '          python3 -I ../../scripts/redteam-gate.py hosted\n'
+    '          if ! dirty="$(git -C ../.. status --porcelain --untracked-files=all -- lab/redteam)"; then\n'
+    '            echo "redteam: git status failed" >&2\n'
+    '            exit 1\n'
+    '          fi\n'
+    '          if [[ -n "$dirty" ]]; then\n'
+    '            printf \'redteam: dirty tree under lab/redteam:\\n%s\\n\' "$dirty" >&2\n'
+    '            exit 1\n'
+    '          fi\n'
+)
+
 CACHE_ACTION = WORKFLOW.parents[1] / "actions/rust-compile-cache/action.yml"
 LOCAL_CACHE_ACTION = "./.github/actions/rust-compile-cache"
 UNIT_CACHE_JOBS = {"lint", "test-elastos", "test-capsules"}
@@ -69,6 +86,16 @@ def jobs(source):
 
 
 JOBS = jobs(SOURCE)
+# The Studio runner's job-started hook (ops/studio-runner/README.md; the live host copy must match it).
+STUDIO_HOOK = WORKFLOW.parents[2] / "ops/studio-runner/mq-only.sh"
+STUDIO_QUEUE_PREFIX = "refs/heads/gh-readonly-queue/spike/agent-host/pr-"
+# Merge-group refs that are not this fork's spike/agent-host queue: another base, a base that
+# shares the prefix, a base nested under spike/agent-host/, and the branch itself.
+STUDIO_REFUSED_QUEUE_REFS = ("refs/heads/gh-readonly-queue/main/pr-1-abc",
+                             "refs/heads/gh-readonly-queue/spike/agent-host-other/pr-1-abc",
+                             "refs/heads/gh-readonly-queue/spike/agent-host/other/pr-1-abc",
+                             "refs/heads/spike/agent-host")
+TEST_ELASTOS_RUNS_ON = '(github.event_name == \'merge_group\' && github.repository == \'Elacity/elastos-agent-host-spike\' && startsWith(github.ref, \'refs/heads/gh-readonly-queue/spike/agent-host/pr-\')) && fromJSON(\'["self-hosted","linux","arm64","elastos-mq"]\') || \'ubuntu-24.04\''
 CACHE_RE = re.compile(
     r"uses: (?:Swatinem/rust-cache|actions/cache(?:/restore|/save)?)@"
     r"|uses: \./\.github/actions/rust-compile-cache\b"
@@ -107,7 +134,7 @@ def evaluate(expression, context):
     expression = re.sub(r"(?:github|inputs|env|steps|matrix|needs)\.[\w.-]+",
                         lambda match: repr(context[match[0]]), expression)
     return eval(expression, {"__builtins__": {}},
-                {"startsWith": str.startswith, "true": True, "false": False})
+                {"startsWith": str.startswith, "fromJSON": json.loads, "true": True, "false": False})
 
 
 def event_context(event, ref, ref_type="", override="", head_ref=None, **extra):
@@ -409,10 +436,31 @@ RULE = "scripts/ci-installed-app-paths.py"
 TEST_TARGET = re.compile(r"""(?:cargo|CARGO_BIN\}?)["',]*\s+["']?(?:test|clippy|bench)\b|--(?:tests|all-targets|benches|examples)\b""")
 
 
+# A script named with one of these modes runs only that mode's block, which ends in `exit 0`:
+# `test-behaviour.sh inputs` installs the pinned Browser inputs and never reaches the suite.
+SCRIPT_MODES = {("scripts/test-behaviour.sh", "inputs"): 'if [ "${1:-}" = inputs ]; then\n'}
+
+
+def script_mode_text(script, line, text):
+    """The part of a reached script's text that a line runs: the lines above the mode test plus
+    that mode's block when the line names the script with that mode and the block ends in
+    `exit 0`, else the whole text."""
+    for (path, mode), opening in SCRIPT_MODES.items():
+        named = rf"(?:^|[\s/\"']){re.escape(os.path.basename(path))}[\"']?\s+{mode}(?:[\s;&|)]|$)"
+        if path == script and re.search(named, line) and opening in text:
+            # Lines above the mode test run on every call, so they stay in the part read.
+            prefix, rest = text.split(opening, 1)
+            block = rest.split("\nfi\n", 1)[0]
+            if block.rstrip().endswith("\n  exit 0"):
+                return mode, prefix + block
+    return None, text
+
+
 def installed_app_lines(source, texts=None):
     """(file, line) for each line outside a comment that the installed-app jobs run or reach:
     their steps, then every tracked script under scripts/ that such a line names by repository
-    path or, from its own folder, by file name. texts replaces the text of a script."""
+    path or, from its own folder, by file name. texts replaces the text of a script. A script
+    named with a mode in SCRIPT_MODES is read as that mode's block; named any other way, whole."""
     scripts = {name for name in TRACKED if name.startswith("scripts/") and name.endswith((".sh", ".py", ".mjs", ".js"))}
     queue = [("", step) for job in sorted(INSTALLED_APP_JOBS) for step in steps(job, jobs(source))]
     reached, lines = set(), []
@@ -425,9 +473,14 @@ def installed_app_lines(source, texts=None):
             for token in re.findall(r"[\w./-]+", line):
                 parts = token.strip("/").split("/")
                 for tail in ("/".join(parts[start:]) for start in range(len(parts))):
-                    for script in {tail, os.path.dirname(name) + "/" + tail} & scripts - reached:
-                        reached.add(script)
-                        queue.append((script, (texts or {}).get(script) or (REPO / script).read_text(errors="replace")))
+                    for script in {tail, os.path.dirname(name) + "/" + tail} & scripts:
+                        if (script, None) in reached:
+                            continue
+                        mode, part = script_mode_text(
+                            script, line, (texts or {}).get(script) or (REPO / script).read_text(errors="replace"))
+                        if (script, mode) not in reached:
+                            reached.add((script, mode))
+                            queue.append((script, part))
     return lines
 
 
@@ -756,6 +809,19 @@ def validate_jetson_package_lifecycle(source):
                 raise AssertionError(f"Jetson verification lacks its package on {event} {runner}")
 
 
+def validate_audit_review_dates(source, today):
+    for raw in re.findall(r"\bre-review by\s+(\S+)", source, re.I):
+        deadline = raw.rstrip(".;,")
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", deadline):
+            raise AssertionError(f"invalid audit re-review date: {raw}")
+        try:
+            due = date.fromisoformat(deadline)
+        except ValueError as error:
+            raise AssertionError(f"invalid audit re-review date: {raw}") from error
+        if due < today:
+            raise AssertionError(f"audit exception re-review by {deadline} has passed ({today})")
+
+
 def validate_dependency_audit(source):
     """Every tracked lockfile meets the current RustSec database on every event."""
     workflow_jobs = jobs(source)
@@ -795,11 +861,21 @@ def validate_dependency_audit(source):
             '#!/bin/sh\nprintf \'%s|%s\\n\' "$(pwd -P)" "$*" >> "$AUDIT_LOG"\n'
             'case " $* " in *" ../$AUDIT_FAIL "*) exit 1 ;; esac\n')
         (tools / "cargo-audit").chmod(0o755)
-        for failing in (None, *locks):
+        (tools / "python3").write_text(
+            '#!/bin/sh\n'
+            '[ "$#" = 4 ] && [ "$1" = ../scripts/check-carrier-vendor.py ] && '
+            '[ "$2" = --audit ] && [ "$3" = --db ] || exit 97\n'
+            'printf \'%s|%s\\n\' "$(pwd -P)" "$*" >> "$VENDOR_AUDIT_LOG"\n'
+            '[ "$AUDIT_FAIL" != vendored ]\n')
+        (tools / "python3").chmod(0o755)
+        for failing in (None, *locks, "vendored"):
             log = Path(directory) / "audit.log"
             log.write_text("")
+            vendor_log = Path(directory) / "vendor-audit.log"
+            vendor_log.write_text("")
             env = {**os.environ, "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}",
-                   "RUNNER_TEMP": directory, "AUDIT_LOG": str(log), "AUDIT_FAIL": failing or "none"}
+                   "RUNNER_TEMP": directory, "AUDIT_LOG": str(log),
+                   "VENDOR_AUDIT_LOG": str(vendor_log), "AUDIT_FAIL": failing or "none"}
             result = subprocess.run(["/bin/bash", "-c", script], cwd=root / "elastos", env=env,
                                     capture_output=True, text=True, timeout=30)
             calls = [line.split("|", 1) for line in log.read_text().splitlines()]
@@ -809,6 +885,9 @@ def validate_dependency_audit(source):
                 raise AssertionError("cargo-audit runs where elastos/.cargo/audit.toml applies")
             if any("--no-fetch" in args for _, args in calls):
                 raise AssertionError("cargo-audit retains online yanked checks for every lockfile")
+            if vendor_log.read_text().splitlines() != [
+                    f"{(root / 'elastos').resolve()}|../scripts/check-carrier-vendor.py --audit --db {directory}/advisory-db"]:
+                raise AssertionError("cargo-audit checks vendored forks under the same exception policy")
             if (result.returncode != 0) != (failing is not None):
                 raise AssertionError(f"cargo-audit result ignores {failing or 'a clean run'}")
         # A lockfile listing that prints part of the list and then fails must fail the job.
@@ -907,7 +986,324 @@ def validate_release_builds_are_hermetic(source):
                 raise AssertionError(f"release builds retain fresh outputs and support parity: {job}")
 
 
+class PlaywrightDependenciesTests(unittest.TestCase):
+    def test_hosted_install_and_rootless_parity(self):
+        for job in ("test-behaviour", "test-elastos", "test-capsules"):
+            job_steps = steps(job)
+            install, = [s for s in job_steps if s.startswith("name: install Playwright system libraries\n")]
+            parity, = [s for s in job_steps if s.startswith("name: verify Playwright system library parity\n")]
+            self.assertEqual(field(install, "if"), "runner.environment == 'github-hosted'")
+            self.assertIn("bash scripts/ci-apt-prerequisites.sh", install)
+            self.assertIn("${{ env.CI_PLAYWRIGHT_APT_PACKAGES }}", install)
+            self.assertEqual(field(parity, "if"), "runner.environment == 'github-hosted'")
+            self.assertIn("python3 -I scripts/ci-playwright-deps-check.py", parity)
+            self.assertNotIn("sudo", parity)
+            self.assertLess(job_steps.index(install), job_steps.index(parity))
+            for step in job_steps:
+                self.assertNotRegex(step, r"uses: actions/cache(?:/restore|/save)?@")
+            if job != "test-behaviour":
+                fixture, = [s for s in job_steps if s.startswith("name: install content boundary browser fixture\n" if job == "test-elastos" else "name: install browser layout smoke tools\n")]
+                self.assertIn('RUNNER_ENVIRONMENT: ${{ runner.environment }}', fixture)
+                self.assertIn('if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then', fixture)
+                hosted, other = fixture.split('if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then', 1)[1].split('else', 1)
+                self.assertNotIn('--with-deps', hosted)
+                self.assertIn('--with-deps', other)
+                self.assertIn('chromium webkit', parity)
+                self.assertLess(job_steps.index(install), job_steps.index(fixture))
+                self.assertLess(job_steps.index(fixture), job_steps.index(parity))
+                self.assertLess(job_steps.index(parity), next(i for i, s in enumerate(job_steps) if s.startswith('name: Rust compile cache statistics\n')))
+            else:
+                self.assertIn("PLAYWRIGHT_SYSTEM_DEPS: ${{ runner.environment == 'github-hosted' && 'installed' || '' }}", JOBS[job])
+                self.assertIn('browser/node_modules/.bin/playwright" chromium', parity)
+                self.assertIn('--node "${inputs}/core/node_modules/node/bin/node"', parity)
+                self.assertIn('core/node_modules/playwright-core/cli.js" chromium', parity)
+
+    def test_installed_home_hosted_dependencies(self):
+        for job in ('source-home-linux', 'source-home-linux-arm64', 'update-hop-linux'):
+            with self.subTest(job=job):
+                job_steps = steps(job)
+                guard = "runner.environment == 'github-hosted'"
+                install, = [s for s in job_steps if s.startswith('name: install Playwright system libraries\n')]
+                parity, = [s for s in job_steps if s.startswith('name: verify Playwright system library parity\n')]
+                browser, = [s for s in job_steps if s.startswith('name: prepare installed Home browser\n')]
+                self.assertEqual(field(install, 'if'), guard)
+                self.assertEqual(field(parity, 'if'), guard)
+                self.assertIn('bash scripts/ci-apt-prerequisites.sh', install)
+                if job == 'update-hop-linux':
+                    self.assertIn('CI_APT_PACKAGES: ${{ env.CI_PLAYWRIGHT_APT_PACKAGES }}', install)
+                else:
+                    self.assertEqual(field(install, 'timeout-minutes'), '13')
+                    self.assertIn('MATRIX_OS: ${{ matrix.os }}', install)
+                    self.assertIn('${CI_PLAYWRIGHT_APT_PACKAGES:?}', install)
+                    self.assertIn('${CI_PLAYWRIGHT_APT_PACKAGES_UBUNTU_22_04:?}', install)
+                self.assertIn('RUNNER_ENVIRONMENT: ${{ runner.environment }}', browser)
+                condition = 'if [ "$RUNNER_ENVIRONMENT" = github-hosted ]'
+                self.assertNotIn('MATRIX_OS', browser)
+                hosted, other = browser.split(condition + '; then', 1)[1].split('else', 1)
+                self.assertIn('playwright install chromium --only-shell', hosted)
+                self.assertNotIn('--with-deps', hosted)
+                self.assertIn('playwright install chromium --with-deps --only-shell', other)
+                self.assertIn('python3 -I scripts/ci-playwright-deps-check.py elastos/tools/browser-playwright-engine/node_modules/.bin/playwright chromium', parity)
+                self.assertNotIn('sudo', parity)
+                self.assertLess(job_steps.index(install), job_steps.index(browser) - 1)
+                self.assertGreater(job_steps.index(parity), job_steps.index(browser) + 1)
+        self.assertIn('steps: *source_home_linux_steps', JOBS['source-home-linux-arm64'])
+        self.assertIn('ubuntu-22.04-arm', JOBS['source-home-linux-arm64'])
+        two_home, = [s for s in steps('source-home-linux') if s.startswith('name: installed two-Home Community and direct messages\n')]
+        self.assertIn("PLAYWRIGHT_SYSTEM_DEPS: ${{ runner.environment == 'github-hosted' && 'installed' || '' }}", two_home)
+        journey = (WORKFLOW.parents[2] / 'scripts/ci-installed-journeys.sh').read_text()
+        parity = journey.split('scripts/test-behaviour.sh inputs', 1)[1].split('export NODE_PATH', 1)[0]
+        self.assertIn('if [[ "${PLAYWRIGHT_SYSTEM_DEPS:-}" == installed ]]; then', parity)
+        self.assertIn('python3 -I scripts/ci-playwright-deps-check.py "$inputs/browser/node_modules/.bin/playwright" chromium', parity)
+        self.assertIn('python3 -I scripts/ci-playwright-deps-check.py --node "$inputs/core/node_modules/node/bin/node" "$inputs/core/node_modules/playwright-core/cli.js" chromium', parity)
+
+    def test_installed_home_hosted_os_dispatch(self):
+        def package_list(name):
+            match = re.search(rf"(?m)^  {name}: >-\n((?:    [^\n]+\n)+)", SOURCE)
+            self.assertIsNotNone(match, name)
+            tokens = match[1].split()
+            self.assertEqual(len(tokens), len(set(tokens)))
+            for token in tokens:
+                self.assertRegex(token, r"^[a-z0-9][a-z0-9+.-]*$")
+            return tokens
+
+        current = package_list('CI_PLAYWRIGHT_APT_PACKAGES')
+        jammy = package_list('CI_PLAYWRIGHT_APT_PACKAGES_UBUNTU_22_04')
+        # Playwright 1.59.1 ubuntu22.04-arm64 tools + chromium, extracted offline.
+        expected = """
+            fonts-freefont-ttf fonts-ipafont-gothic fonts-liberation fonts-noto-color-emoji
+            fonts-tlwg-loma-otf fonts-unifont fonts-wqy-zenhei libasound2
+            libatk-bridge2.0-0 libatk1.0-0 libatspi2.0-0 libcairo2 libcups2 libdbus-1-3
+            libdrm2 libfontconfig1 libfreetype6 libgbm1 libglib2.0-0 libnspr4 libnss3
+            libpango-1.0-0 libwayland-client0 libx11-6 libxcb1 libxcomposite1 libxdamage1
+            libxext6 libxfixes3 libxkbcommon0 libxrandr2 xfonts-cyrillic xfonts-scalable xvfb
+        """.split()
+        self.assertEqual(set(jammy), set(expected))
+        self.assertFalse(any('t64' in package for package in jammy))
+        for job in ('source-home-linux', 'source-home-linux-arm64'):
+            install, = [s for s in steps(job) if s.startswith('name: install Playwright system libraries\n')]
+            shell = textwrap.dedent(install.split('        run: |\n', 1)[1])
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'scripts').mkdir()
+                receipt = root / 'packages'
+                (root / 'scripts/ci-apt-prerequisites.sh').write_text(
+                    '#!/bin/bash\nset -euo pipefail\nprintf "%s\\n" "${CI_APT_PACKAGES:?}" > packages\n')
+                env = {**os.environ,
+                       'CI_PLAYWRIGHT_APT_PACKAGES': ' '.join(current),
+                       'CI_PLAYWRIGHT_APT_PACKAGES_UBUNTU_22_04': ' '.join(jammy),
+                       'CI_APT_PACKAGES': 'inherited-job-packages'}
+                for matrix_os, packages in (('ubuntu-24.04', current),
+                                             ('ubuntu-22.04-arm', jammy),
+                                             ('ubuntu-future', None)):
+                    with self.subTest(job=job, matrix_os=matrix_os):
+                        receipt.unlink(missing_ok=True)
+                        result = subprocess.run(['bash', '-euo', 'pipefail', '-c', shell],
+                                                cwd=root, env={**env, 'MATRIX_OS': matrix_os},
+                                                capture_output=True, text=True, timeout=10)
+                        if packages is None:
+                            self.assertNotEqual(result.returncode, 0)
+                            self.assertIn('::error::', result.stdout + result.stderr)
+                            self.assertFalse(receipt.exists())
+                        else:
+                            self.assertEqual(result.returncode, 0, result.stderr)
+                            self.assertEqual(receipt.read_text().split(), packages)
+
+    def test_report_parity(self):
+        checker = WORKFLOW.parents[2] / 'scripts/ci-playwright-deps-check.py'
+        passed = 'All system dependencies are installed.'
+        missing = 'Missing system dependencies:\n  liba\n  libb'
+        cases = [
+            (passed, '', 0, True),
+            (missing, '', 1, False),
+            ('', missing, 1, False),
+            (passed, '', 1, False),
+            (passed + '\nextra junk', '', 0, False),
+            ('prefix ' + passed, '', 0, False),
+            ('', '', 0, False),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            cli = Path(tmp) / 'playwright'
+            cli.write_text("#!/usr/bin/env python3\nimport os, sys\nassert sys.argv[1:] == ['install-deps', '--dry-run', 'chromium']\nprint(os.environ['DRY_RUN'])\nprint(os.environ['DRY_ERR'], file=sys.stderr)\nsys.exit(int(os.environ['DRY_STATUS']))\n")
+            cli.chmod(0o755)
+            dpkg = Path(tmp) / 'dpkg-query'
+            dpkg.write_text('#!/bin/sh\necho unexpected-dpkg >&2\nexit 1\n')
+            dpkg.chmod(0o755)
+            for stdout, stderr, status, success in cases:
+                with self.subTest(stdout=stdout, stderr=stderr, status=status):
+                    env = dict(os.environ, PATH=tmp + os.pathsep + os.environ['PATH'], DRY_RUN=stdout, DRY_ERR=stderr, DRY_STATUS=str(status))
+                    result = subprocess.run([sys.executable, '-I', str(checker), str(cli), 'chromium'], env=env, capture_output=True, text=True, timeout=10)
+                    self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
+                    if missing in (stdout, stderr):
+                        self.assertIn('liba', result.stderr)
+                        self.assertIn('libb', result.stderr)
+                    if success:
+                        self.assertIn('all system dependencies installed', result.stdout)
+
+    def test_parity_subprocess_bounds(self):
+        checker = runpy.run_path(str(WORKFLOW.parents[2] / 'scripts/ci-playwright-deps-check.py'))
+        for phase in ('dry-run', 'dpkg'):
+            with self.subTest(phase=phase):
+                calls = []
+                def run(command, **kwargs):
+                    calls.append((command, kwargs))
+                    if phase == 'dpkg' and len(calls) == 1:
+                        return subprocess.CompletedProcess(command, 0, 'apt-get install liba', '')
+                    raise subprocess.TimeoutExpired(command, kwargs['timeout'])
+                with mock.patch.object(sys, 'argv', ['checker', 'playwright', 'chromium']), mock.patch.object(subprocess, 'run', side_effect=run), mock.patch('sys.stderr', new_callable=io.StringIO) as stderr:
+                    self.assertEqual(checker['main'](), 1)
+                self.assertEqual(calls[0][1]['timeout'], 60)
+                self.assertFalse(calls[0][1]['check'])
+                if phase == 'dpkg':
+                    self.assertEqual(calls[1][1]['timeout'], 30)
+                self.assertIn('timed out', stderr.getvalue())
+
+    def test_each_engine_apt_restore_keeps_its_verifier(self):
+        # Keep this job-specific check alongside the existing first-call mutation.
+        for job in ('engine-llama-amd64', 'engine-llama-arm64'):
+            with self.subTest(job=job):
+                changed_job = JOBS[job].replace('run: bash scripts/ci-apt-prerequisites.sh', 'run: true', 1)
+                self.assertNotEqual(changed_job, JOBS[job])
+                with self.assertRaises(AssertionError):
+                    validate_restores_are_verified(SOURCE.replace(JOBS[job], changed_job, 1))
+
+    def test_dry_run_package_parity(self):
+        checker = WORKFLOW.parents[2] / "scripts/ci-playwright-deps-check.py"
+        cases = [
+            ("apt-get update && apt-get install -y liba libb", 0, {}, True),
+            ("sudo -- sh -c 'apt-get update && apt-get install -y libb liba'", 0, {}, True),
+            ('bash -c "apt-get -o A=B install --no-install-recommends -t noble liba; apt-get install libb"', 0, {}, True),
+            ("apt-get install -y liba \\\n libb", 0, {}, True),
+            ("apt-get install liba \\\r\n libb", 0, {}, True),
+            ("apt-get install liba || apt-get install libb", 0, {}, True),
+            ("apt-get install -o A=B liba -t noble libb", 0, {}, True),
+            ("sudo -- sh -c 'bash -c \"apt-get install liba libb\"'", 0, {}, True),
+            ("apt-get install liba; apt-get install", 0, {}, False),
+            ("apt-get install liba\napt-get install libb", 0, {}, True),
+            ("apt-get install liba liba libb", 0, {}, True),
+            ("apt-get install liba libb", 0, {"liba": "install ok installed\ninstall ok installed\n"}, True),
+            ("apt-get install liba libb", 0, {"liba": "deinstall ok config-files\n"}, False),
+            ("apt-get install liba libb", 0, {"liba": "missing"}, False),
+            ("apt-get install liba libb", 0, {"liba": "prefix install ok installed suffix\n"}, False),
+            ("apt-get install liba libb", 0, {"liba": "error-installed"}, False),
+            ("", 0, {}, False),
+            ("apt-get update", 0, {}, False),
+            ("apt-get install -y", 0, {}, False),
+            ("apt-get install liba BAD", 0, {}, False),
+            ("apt-get install liba $(whoami)", 0, {}, False),
+            ("sudo -- sh -c 'unterminated", 0, {}, False),
+            ("apt-get install -o", 0, {}, False),
+            ("apt-get install liba libb", 1, {}, False),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cli = root / "playwright"
+            cli.write_text("#!/usr/bin/env python3\nimport os, sys\nassert sys.argv[1:] == ['install-deps', '--dry-run', 'chromium', 'webkit']\nprint(os.environ['DRY_RUN'])\nsys.exit(int(os.environ['DRY_STATUS']))\n")
+            dpkg = root / "dpkg-query"
+            dpkg.write_text("#!/usr/bin/env python3\nimport json, os, sys\nassert sys.argv[1:4] == ['-W', '-f=${Status}\\n', '--']\ns = json.loads(os.environ['PKG_STATUS']).get(sys.argv[4], 'install ok installed\\n')\nif s == 'missing': sys.exit(1)\nif s == 'error-installed': print('install ok installed'); sys.exit(1)\nprint(s, end='')\n")
+            node = root / "node"
+            node.write_text('#!/bin/sh\nexec "$@"\n')
+            for f in (cli, dpkg, node):
+                f.chmod(0o755)
+            for output, status, packages, success in cases:
+                for with_node in (False, True):
+                    with self.subTest(output=output, packages=packages, status=status, node=with_node):
+                        env = dict(os.environ, PATH=tmp + os.pathsep + os.environ['PATH'], DRY_RUN=output, DRY_STATUS=str(status), PKG_STATUS=json.dumps(packages))
+                        result = subprocess.run([sys.executable, '-I', str(checker), *(['--node', str(node)] if with_node else []), str(cli), 'chromium', 'webkit'], env=env, capture_output=True, text=True)
+                        self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
+                        if packages and not success:
+                            self.assertIn('liba', result.stderr)
+                        if success:
+                            self.assertIn('2 packages', result.stdout)
+            result = subprocess.run([sys.executable, '-I', str(checker), str(cli)], capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+
+    def test_behaviour_inputs_system_deps_matrix(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inputs = root / 'inputs'
+            shims = root / 'bin'
+            shims.mkdir()
+            node = shims / 'node'
+            node.write_text("#!/usr/bin/env python3\nimport sys\ns = sys.argv[-1]\nprint('1.60.0' if '/playwright/package.json' in s else '1.59.1' if '/playwright-core/package.json' in s else '24.21.0' if '/node/package.json' in s else '2.23.9')\n")
+            node.chmod(0o755)
+            for relative in ('browser/node_modules/.bin/playwright', 'core/node_modules/node/bin/node'):
+                shim = inputs / relative
+                shim.parent.mkdir(parents=True)
+                shim.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$CALLS"\n')
+                shim.chmod(0o755)
+            wallet = inputs / 'walletconnect'
+            wallet.mkdir()
+            shutil.copyfile(WORKFLOW.parents[2] / 'scripts/walletconnect/package-lock.json', wallet / 'package-lock.json')
+            for ci, deps in itertools.product((None, '', 'true'), (None, '', 'installed', 'other')):
+                with self.subTest(ci=ci, deps=deps):
+                    calls = root / 'calls'
+                    calls.write_text('')
+                    env = dict(os.environ, PATH=str(shims) + os.pathsep + os.environ['PATH'], BEHAVIOUR_INPUTS=str(inputs), CALLS=str(calls))
+                    for key, value in (('CI', ci), ('PLAYWRIGHT_SYSTEM_DEPS', deps)):
+                        env.pop(key, None)
+                        if value is not None:
+                            env[key] = value
+                    result = subprocess.run(['bash', 'scripts/test-behaviour.sh', 'inputs'], cwd=WORKFLOW.parents[2], env=env, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    commands = calls.read_text().splitlines()
+                    self.assertEqual(len(commands), 2)
+                    self.assertEqual(commands[0], 'install chromium --only-shell' + (' --with-deps' if ci and deps != 'installed' else ''))
+                    self.assertEqual(commands[1], str(inputs / 'core/node_modules/playwright-core/cli.js') + ' install chromium')
+
+
 class ReleasePolicyTests(unittest.TestCase):
+    def test_seed_build_and_receipt_share_the_explicit_release_pair(self):
+        release = (WORKFLOW.parent / "release-package.yml").read_text()
+        seed_steps = steps("seed", jobs(release))
+        build, = [step for step in seed_steps if step.startswith("name: build Runtime N and the IPFS provider")]
+        shell = textwrap.dedent(build.split("        run: |\n", 1)[1])
+        seal, = [step for step in seed_steps if step.startswith("name: check and seal the seed package")]
+        receipt_code = textwrap.dedent(seal.split("<<'PYTHON'\n", 1)[1].split("          PYTHON", 1)[0])
+        for paired in (False, True):
+            with self.subTest(paired=paired), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                seed, tools, package = root / "seed", root / "tools", root / "package"
+                for path in (seed, tools, package):
+                    path.mkdir()
+                (seed / "scripts").mkdir()
+                source_files = ["scripts/" + name for name in ("release-platform-input.py", "components-release-integrity-check.py", "release-platforms.json", "release-signer.py", "browser-host-release.py")]
+                for name in source_files:
+                    (seed / name).write_bytes((WORKFLOW.parents[2] / name).read_bytes())
+                common = seed / "elastos/crates/elastos-common/src/lib.rs"
+                common.parent.mkdir(parents=True)
+                common.write_bytes((WORKFLOW.parents[2] / "elastos/crates/elastos-common/src/lib.rs").read_bytes())
+                (seed / "carrier-relay-spki-sha256.txt").write_text("ab" * 32 + "\n")
+                git_env = fixture_git.fixture_git_env(root)
+                subprocess.run(["git", "init", "-q", str(seed)], check=True, env=git_env)
+                subprocess.run(["git", "-C", str(seed), "add", *source_files, "carrier-relay-spki-sha256.txt", "elastos/crates/elastos-common/src/lib.rs"], check=True, env=git_env)
+                subprocess.run(["git", "-C", str(seed), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture"], check=True, env=git_env)
+                (tools / "cargo").write_text(
+                    '#!/bin/sh\nprintf \'%s|%s\\n\' "${ELASTOS_RELEASE_RELAY_URL-unset}" '
+                    '"${ELASTOS_RELEASE_RELAY_SPKI_SHA256-unset}" >> "$PAIR_LOG"\n')
+                (tools / "cargo").chmod(0o755)
+                # The release shell runs git in SEED_SOURCE_ROOT; an inherited GIT_* would redirect it.
+                environment = {**git_env, "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}",
+                               "SEED_SOURCE_ROOT": str(seed), "PAIR_LOG": str(root / "pair.log"),
+                               "PYTHONDONTWRITEBYTECODE": "1",
+                               "ELASTOS_RELEASE_RELAY_URL": "https://unapproved.fixture/",
+                               "ELASTOS_RELEASE_RELAY_SPKI_SHA256": "cd" * 32}
+                for name in ("RELEASE_CARRIER_RELAY_URL", "RELEASE_CARRIER_RELAY_CERT_SHA256"):
+                    environment.pop(name, None)
+                if paired:
+                    environment.update(RELEASE_CARRIER_RELAY_URL="https://meeting.fixture:4433/")
+                result = subprocess.run(["/bin/bash", "-c", shell], env=environment, capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                pair = "https://meeting.fixture:4433/|unset" if paired else "unset|unset"
+                self.assertEqual((root / "pair.log").read_text().splitlines(), [pair, pair])
+                for name in ("elastos", "ipfs-provider", "source.tar.gz"):
+                    (package / name).write_bytes(b"checksum fixture only")
+                result = subprocess.run([sys.executable, "-", str(package), "a" * 40, "b" * 40, "2.0.2"],
+                                        input=receipt_code, env=environment, capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                expected = {"origin": "https://meeting.fixture:4433/", "spki_sha256": ["ab" * 32]} if paired else None
+                self.assertEqual(json.loads((package / "seed-input.json").read_text())["carrier_relay"], expected)
+
     def test_musl_gate_covers_both_native_linux_release_sets(self):
         root = WORKFLOW.parents[2]
         for job, target in (("musl-check-linux", "x86_64-unknown-linux-musl"),
@@ -961,6 +1357,44 @@ class ReleasePolicyTests(unittest.TestCase):
                         self.assertEqual(len(builds), len(expected) + 1)
                         for command in builds[1:]:
                             self.assertEqual(command[2], [mode, "--locked", "--release", "--target", target])
+
+    def test_musl_check_linux_compiles_inside_the_test_elastos_memory_cap(self):
+        # Run 47819202349 lost the 16 GB hosted runner in this job's elastos-server lib-test
+        # compile, the rustc test-elastos caps. Its fence is test-elastos's, step for step,
+        # less the move of a compile cache daemon this job does not run.
+        def named(job, name):
+            found = [step for step in steps(job) if step.startswith(f"name: {name}\n")]
+            self.assertEqual(len(found), 1, (job, name))
+            # Comments between steps belong to neither step.
+            return re.sub(r"(?m)^      #[^\n]*\n", "", found[0]).rstrip("\n") + "\n"
+
+        cap = "cap Rust compile memory below the runner's"
+        report = "report Rust compile memory after every compile"
+        remove = "remove the lib-test swap"
+        join = ('          if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee '
+                '"$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi\n')
+        daemon = re.compile(r"(?ms)^          # The sccache daemon .*?^          fi\n")
+        elastos_cap = named("test-elastos", cap)
+        self.assertEqual(len(daemon.findall(elastos_cap)), 1)
+        self.assertEqual(named("musl-check-linux", cap), daemon.sub("", elastos_cap))
+        for name in (report, remove):
+            self.assertEqual(named("musl-check-linux", name), named("test-elastos", name), name)
+        self.assertEqual(named("musl-check-linux", "check native musl release crates"),
+                         "name: check native musl release crates\n        timeout-minutes: 30\n        run: |\n"
+                         + join + "          bash scripts/check-release-musl.sh x86_64-unknown-linux-musl\n")
+        self.assertEqual(named("musl-check-linux", "start musl helpers under the fence"),
+                         "name: start musl helpers under the fence\n"
+                         "        # 40, not 30: the arm64 twin takes 24 minutes uncapped, and swapping slows the\n"
+                         "        # capped lib-test compile.\n"
+                         "        timeout-minutes: 40\n        run: |\n"
+                         + join + "          bash scripts/musl-helper-fence.sh x86_64-unknown-linux-musl\n")
+        # The cap goes on after the toolchain install and before the first compile; the job
+        # ends with the report and then the swap removal.
+        order = [re.match(r"name: ([^\n]+)\n", step)[1] for step in steps("musl-check-linux")
+                 if step.startswith("name: ")]
+        self.assertEqual(order[order.index("install the musl toolchain"):],
+                         ["install the musl toolchain", cap, "check native musl release crates",
+                          "start musl helpers under the fence", report, remove])
 
     def test_source_home_missing_linux_engine_bundle_refuses_before_tools_or_writes(self):
         for arch, platform, variable in (("x86_64", "linux-amd64", "ELASTOS_LLAMA_AMD64_BUNDLE"),
@@ -1195,12 +1629,85 @@ class ReleasePolicyTests(unittest.TestCase):
         for job in UNIT_CACHE_JOBS:
             setup, = [step for step in steps(job) if f"uses: {LOCAL_CACHE_ACTION}" in step]
             self.assertEqual(field(setup, "if"), "env.CI_USE_CACHE == 'true'")
-            self.assertLess(JOBS[job].index(setup), JOBS[job].index("run: cargo")
+            # The first Cargo command, on a run: line or inside a run block.
+            self.assertLess(JOBS[job].index(setup), re.search(r"(?m)^ +(?:run: )?cargo ", JOBS[job]).start()
                             if job != "test-capsules" else JOBS[job].index("name: lint and test"))
             self.assertIn("run: sccache --show-stats", JOBS[job])
         uncached = SOURCE.split("\njobs:\n", 1)[0] + "\n".join(
             JOBS[job] for job in JOBS if job not in expected)
         self.assertNotRegex(uncached, r"(?i)sccache|RUSTC_WRAPPER|rust-compile-cache")
+
+    def assert_redteam_gates(self, source=SOURCE, source_gate=SOURCE_GATE, runner=None):
+        workflow_jobs = jobs(source)
+        for job in ("lab-gates", "source-gate"):
+            self.assertNotRegex(workflow_jobs[job], r"(?m)^    (?:if|continue-on-error):")
+        lab = steps("lab-gates", workflow_jobs)
+        redteam = [step for step in lab if step.startswith('name: hosted red-team suite\n')]
+        self.assertEqual(len(redteam), 1)
+        self.assertEqual(field(workflow_jobs["lab-gates"], "runs-on"), "macos-15")
+        checkout, = [step for step in lab if step.startswith('uses: actions/checkout@')]
+        self.assertEqual(field(checkout, "fetch-depth"), "0")
+        step_lines = redteam[0].splitlines()
+        while step_lines and (not step_lines[-1].strip() or step_lines[-1].lstrip().startswith("#")):
+            step_lines.pop()
+        self.assertEqual("\n".join(step_lines) + "\n", HOSTED_REDTEAM_STEP)
+        source_steps = steps("source-gate", workflow_jobs)
+        redteam_source = [step for step in source_steps if step.startswith('name: lab red-team plant anchors\n')]
+        self.assertEqual(redteam_source, ['name: lab red-team plant anchors\n'
+                                          '        run: ./scripts/test-source-gate.sh redteam\n'])
+        start = source_gate.index("redteam() {\n")
+        end = source_gate.index("\n}\n", start)
+        lines = source_gate[start:end].splitlines()
+        for command in ("  python3 -I scripts/redteam-gate.py source",
+                        "  python3 -I scripts/redteam-gate-test.py"):
+            self.assertEqual(lines.count(command), 1)
+        self.assertIn("test_every_plant_anchor_appears_exactly_once", source_gate[start:end])
+        if runner is None:
+            runner = (WORKFLOW.parents[2] / "scripts/redteam-gate.py").read_text()
+        self.assertIn("if result.testsRun == 0 or result.skipped:", runner)
+        self.assertIn("return result.wasSuccessful()", runner)
+        self.assertIn('loader.discover(str(PY), pattern="test_*.py")', runner)
+
+    def test_redteam_gates_run_and_fail_closed(self):
+        self.assert_redteam_gates()
+
+    def test_redteam_gate_removals_are_rejected(self):
+        runner = (WORKFLOW.parents[2] / "scripts/redteam-gate.py").read_text()
+        mutations = [
+            (SOURCE.replace('      - ' + HOSTED_REDTEAM_STEP, '', 1), SOURCE_GATE, runner),
+            (SOURCE.replace('        run: ./scripts/test-source-gate.sh redteam\n', '', 1), SOURCE_GATE, runner),
+            (SOURCE, SOURCE_GATE, runner.replace('if result.testsRun == 0 or result.skipped:', 'if False:')),
+            (SOURCE.replace('python3 -I ../../scripts/redteam-gate.py hosted', 'python3 ../../scripts/redteam-gate.py hosted', 1), SOURCE_GATE, runner),
+            (SOURCE.replace(HOSTED_REDTEAM_STEP, HOSTED_REDTEAM_STEP.split('          if ! dirty=', 1)[0] +
+                            '          test -z "$(git -C ../.. status --porcelain -- lab/redteam)"\n'), SOURCE_GATE, runner),
+            (SOURCE.replace(JOBS['lab-gates'], JOBS['lab-gates'].replace('          fetch-depth: 0\n', '', 1), 1), SOURCE_GATE, runner),
+        ]
+        for job in ("lab-gates", "source-gate"):
+            for field_line in ("if: false", "continue-on-error: true"):
+                mutations.append((SOURCE.replace(f"  {job}:\n", f"  {job}:\n    {field_line}\n", 1), SOURCE_GATE, runner))
+                mutations.append((SOURCE.replace(JOBS[job], JOBS[job] + f"    {field_line}\n", 1), SOURCE_GATE, runner))
+        for name in ("hosted red-team suite", "lab red-team plant anchors"):
+            for field_line in ("if: false", "continue-on-error: true"):
+                mutations.append((SOURCE.replace(f"      - name: {name}\n",
+                                                 f"      - name: {name}\n        {field_line}\n", 1), SOURCE_GATE, runner))
+        for field_line in ("if: false", "continue-on-error: true"):
+            for comment in ("\n  # comment\n", "  # comment\n"):
+                mutations.append((SOURCE.replace(
+                    HOSTED_REDTEAM_STEP,
+                    HOSTED_REDTEAM_STEP + comment + f"        {field_line}\n", 1),
+                    SOURCE_GATE, runner))
+        for command in ("  python3 -I scripts/redteam-gate.py source",
+                        "  python3 -I scripts/redteam-gate-test.py"):
+            for replacement in ("", "#" + command, command + " || true", command + "\n" + command):
+                mutations.append((SOURCE, SOURCE_GATE.replace(command + "\n", replacement + "\n", 1), runner))
+        for command in ("          python3 -I ../../scripts/redteam-gate.py hosted",
+                        "        run: ./scripts/test-source-gate.sh redteam"):
+            for replacement in ("#" + command, command + " || true"):
+                mutations.append((SOURCE.replace(command + "\n", replacement + "\n", 1), SOURCE_GATE, runner))
+        for index, (workflow, gate, candidate) in enumerate(mutations):
+            self.assertNotEqual((workflow, gate, candidate), (SOURCE, SOURCE_GATE, runner))
+            with self.subTest(mutation=index), self.assertRaises((AssertionError, ValueError)):
+                self.assert_redteam_gates(workflow, gate, candidate)
 
     def test_compile_free_source_gate_keeps_one_nested_installer_suite(self):
         source_gate = JOBS["source-gate"]
@@ -1231,6 +1738,18 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertIn("45f1447fbe231e3037bde351ef70677dd212216c8d62ae7ca409fecc4d6acc89", setup_source)
         self.assertLess(setup_source.index('"${checksum[@]}" -c'), setup_source.index("tar -xzf"))
         self.assertLess(setup_source.index("tar -xzf"), setup_source.index('echo "RUSTC_WRAPPER=sccache"'))
+
+    def test_walletconnect_project_is_scoped_to_capsule_build_jobs(self):
+        source = (WORKFLOW.parent / "release-package.yml").read_text()
+        release_jobs = jobs(source)
+        for job, block in release_jobs.items():
+            if job in {"mac", "linux"}:
+                self.assertEqual(block.count("secrets.REOWN_PROJECT_ID"), 1)
+            else:
+                self.assertNotIn("secrets.REOWN_PROJECT_ID", block, job)
+        seal = next(step for job in release_jobs for step in steps(job, release_jobs)
+                    if step.startswith("name: hash native payloads and seal original-input receipts"))
+        self.assertRegex(seal, r"\n        env:\n(?:          [^\n]+\n)+        run:")
 
     def test_release_builds_are_hermetic_with_fresh_outputs(self):
         source = (WORKFLOW.parent / "release-package.yml").read_text()
@@ -1669,6 +2188,13 @@ class ReleasePolicyTests(unittest.TestCase):
                     self.assertEqual(refused.returncode, 19)
                     self.assertEqual(refused.stdout, "")
 
+    def test_lab_standin_runs_componentize_unit_tests_and_formatting(self):
+        step, = [step for step in steps("lab-standin")
+                 if step.startswith("name: componentize unit tests and formatting\n")]
+        self.assertIn("cargo test --locked --manifest-path elastos/tools/componentize/Cargo.toml\n", step)
+        self.assertIn("cargo fmt --manifest-path elastos/tools/componentize/Cargo.toml -- --check", step)
+        self.assertNotIn("working-directory:", step)
+
     def test_component_build_and_componentizer_share_the_job_target(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1771,6 +2297,10 @@ class ReleasePolicyTests(unittest.TestCase):
         # A filter error fails the required job; the decision step has the default success guard.
         self.assertNotIn("continue-on-error", filter_step)
         self.assertNotIn("if:", decision)
+        self.assertIn(
+            "elastos/crates/elastos-server/src/identity_cmd.rs",
+            custody_filter(SOURCE),
+        )
 
     def test_path_filters_cover_every_input_their_jobs_call(self):
         validate_filter_inputs(WORKFLOW, SOURCE, "custody-harness-smoke", custody_filter(SOURCE))
@@ -1858,6 +2388,21 @@ class ReleasePolicyTests(unittest.TestCase):
                                   "cargo build --manifest-path elastos/Cargo.toml --workspace", 1)
         with self.assertRaisesRegex(AssertionError, "require --locked"):
             validate_jetson_package_lifecycle(unlocked)
+
+    def test_audit_exception_review_dates_are_current(self):
+        policy = (WORKFLOW.parents[2] / "elastos/.cargo/audit.toml").read_text()
+        validate_audit_review_dates(policy, date.today())
+
+    def test_audit_review_dates_check_every_deadline_and_allow_the_due_day(self):
+        today = date(2026, 11, 23)
+        validate_audit_review_dates("# re-review by 2026-11-23 at the latest.", today)
+        validate_audit_review_dates("# Re-review by 2026-12-23.", today)
+        with self.assertRaisesRegex(AssertionError, "2026-11-22 has passed"):
+            validate_audit_review_dates(
+                "# re-review by 2026-12-23\n# re-review by 2026-11-22", today)
+        for invalid in ("2026-02-30", "2026-11", "20261123"):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(AssertionError, "invalid audit"):
+                validate_audit_review_dates(f"# re-review by {invalid}", today)
 
     def test_every_tracked_lockfile_is_audited_on_every_event(self):
         validate_dependency_audit(SOURCE)
@@ -2147,6 +2692,179 @@ class ReleasePolicyTests(unittest.TestCase):
             with self.subTest(mutation=name), self.assertRaises(AssertionError):
                 validate_restores_are_verified(changed)
 
+    def test_only_the_fork_merge_queue_uses_the_studio_runner(self):
+        """Evaluate test-elastos runs-on: only this fork's spike/agent-host merge queue gets the Studio runner."""
+        runs_on = field(JOBS["test-elastos"], "runs-on")
+        self.assertEqual(runs_on, "${{ " + TEST_ELASTOS_RUNS_ON + " }}")
+        studio = ["self-hosted", "linux", "arm64", "elastos-mq"]
+        fork, upstream = "Elacity/elastos-agent-host-spike", "elastos/elastos-runtime"
+        queue = "refs/heads/gh-readonly-queue/spike/agent-host/pr-1-abc"
+
+        def pick(event, repo, ref):
+            return evaluate(runs_on, event_context(event, ref, **{"github.repository": repo}))
+
+        self.assertIn("startsWith(github.ref, '" + STUDIO_QUEUE_PREFIX + "')", runs_on)
+        self.assertEqual(pick("merge_group", fork, queue), studio)
+        for event in ("pull_request", "pull_request_target", "push", "schedule", "workflow_dispatch", "workflow_run"):
+            for ref in (queue, "refs/heads/spike/agent-host", "refs/pull/1/merge"):
+                self.assertEqual(pick(event, fork, ref), "ubuntu-24.04", (event, ref))
+        self.assertEqual(pick("merge_group", upstream, queue), "ubuntu-24.04")
+        for ref in STUDIO_REFUSED_QUEUE_REFS:
+            self.assertEqual(pick("merge_group", fork, ref), "ubuntu-24.04", ref)
+        # The workflow's triggers are exactly these; a new one needs this test changed on purpose.
+        triggers = SOURCE.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
+        self.assertEqual(re.findall(r"(?m)^  ([\w-]+):", triggers),
+                         ["workflow_dispatch", "push", "schedule", "pull_request", "merge_group"])
+        # No other job in any workflow may ask for a self-hosted runner.
+        for path in WORKFLOWS:
+            for job, text in jobs(path.read_text()).items():
+                if path == WORKFLOW and job == "test-elastos":
+                    continue
+                self.assertNotIn("elastos-mq", text, (path.name, job))
+                self.assertNotIn("self-hosted", text, (path.name, job))
+
+    def test_studio_hook_accepts_only_the_fork_merge_queue(self):
+        """Run the committed job-started hook: it admits only this fork's spike/agent-host queue ref."""
+        fork, queue = "Elacity/elastos-agent-host-spike", STUDIO_QUEUE_PREFIX + "1-abc"
+
+        def hook(event, repo, ref):
+            env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                   "GITHUB_EVENT_NAME": event, "GITHUB_REPOSITORY": repo, "GITHUB_REF": ref}
+            return subprocess.run(["bash", str(STUDIO_HOOK)], env=env, capture_output=True, text=True, timeout=30)
+
+        accepted = hook("merge_group", fork, queue)
+        self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
+        self.assertEqual(accepted.stdout, "")
+        refused = [(event, fork, ref)
+                   for event in ("pull_request", "pull_request_target", "push", "schedule",
+                                 "workflow_dispatch", "workflow_run", "")
+                   for ref in (queue, "refs/heads/spike/agent-host", "refs/pull/1/merge")]
+        refused += [("merge_group", repo, queue)
+                    for repo in ("elastos/elastos-runtime", "Elacity/elastos-agent-host-spike-other",
+                                 "other/Elacity/elastos-agent-host-spike", "")]
+        refused += [("merge_group", fork, ref) for ref in STUDIO_REFUSED_QUEUE_REFS + ("", "x" + queue)]
+        for event, repo, ref in refused:
+            with self.subTest(event=event, repo=repo, ref=ref):
+                result = hook(event, repo, ref)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("::error::This runner takes only spike/agent-host merge-queue jobs", result.stdout)
+
+    @unittest.skipIf(os.geteuid() == 0, "the shim hands root callers to the real sudo; check it as a normal user")
+    def test_studio_sudo_shim_runs_nothing(self):
+        """The runner's /usr/local/bin/sudo answers only Playwright's dependency request, and only when every
+        package is already installed; it never runs anything it is handed."""
+        shim = STUDIO_HOOK.parent / "sudo-shim.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp) / "dpkg-query"
+            fake.write_text('#!/bin/bash\ncase "${@: -1}" in libnss3|libgtk-3-0) printf "install ok installed";; '
+                            '*) exit 1;; esac\n')
+            fake.chmod(0o755)
+            marker = Path(tmp) / "ran"
+            env = {"PATH": tmp + ":" + os.environ.get("PATH", "/usr/bin:/bin")}
+
+            def sudo(*args):
+                return subprocess.run(["bash", str(shim), *args], env=env, capture_output=True, text=True, timeout=30)
+
+            apt = "apt-get update && apt-get install -y --no-install-recommends "
+            ok = sudo("--", "sh", "-c", apt + "libnss3 libgtk-3-0")
+            self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+            refused = [("--", "sh", "-c", apt + "libnss3 missing-package"),
+                       ("--", "sh", "-c", apt + f"libnss3; touch {marker}"),
+                       ("--", "sh", "-c", f"touch {marker}"),
+                       ("sh", "-c", apt + "libnss3"),
+                       ("--", "sh", "-c", apt + "libnss3", "extra"),
+                       ("touch", str(marker)), ("-n", "true"), ("iptables", "-F"), ()]
+            for args in refused:
+                with self.subTest(args=args):
+                    self.assertEqual(sudo(*args).returncode, 1)
+            self.assertFalse(marker.exists(), "the sudo shim ran a command it was handed")
+
+    def test_studio_recipe_loop_and_files_agree(self):
+        """ci-runner.yaml embeds fence.sh and sudo-shim.sh verbatim, forwards no VM port to the Studio, and
+        slot-loop.sh pins the committed hook and shim by SHA-256."""
+        here = STUDIO_HOOK.parent
+        recipe = (here / "ci-runner.yaml").read_text()
+
+        def indent(text):
+            return "".join("    " + line if line.strip() else line for line in text.splitlines(True))
+
+        fence = indent((here / "fence.sh").read_text())
+        self.assertIn("  script: |\n" + fence, recipe)
+        self.assertTrue(recipe.endswith(fence), "the fence must be the last provision step")
+        self.assertIn("<<'SHIM'\n" + indent((here / "sudo-shim.sh").read_text()) + "    SHIM\n", recipe)
+        # Exactly these rules, nothing before or after them: no VM port reaches the Studio, no host folder is shared.
+        forwards = recipe[recipe.index("\nportForwards:\n") + 1:recipe.index("\nprovision:\n") + 1]
+        rule = '- guestIP: "{}"\n  guestPortRange: [1, 65535]\n  proto: any\n  ignore: true\n'
+        self.assertEqual(forwards, "portForwards:\n" + rule.format("0.0.0.0") + rule.format("127.0.0.1"))
+        self.assertEqual(re.findall(r"(?m)^mounts:.*$", recipe), ["mounts: []"])
+        loop = (here / "slot-loop.sh").read_text()
+        for name, path in (("HOOK_SHA", STUDIO_HOOK), ("SHIM_SHA", here / "sudo-shim.sh")):
+            with self.subTest(pin=name):
+                self.assertIn(f"\n{name}={hashlib.sha256(path.read_bytes()).hexdigest()}\n", loop)
+        self.assertIn('< "$M/lockcheck.sh"', loop)
+        self.assertIn('want="$HOOK_SHA $SHIM_SHA $FENCE_SHA hooks=1/1 left=0 denied=1 groups=kvm,runner"', loop)
+        self.assertIn('[ "$found" = 0 ] && bad=', loop)
+
+    def test_studio_lockcheck_reports_each_lock(self):
+        """Run the committed lockcheck.sh against a fake clone: a good clone gives the pinned line, and each broken
+        lock changes it."""
+        lockcheck = STUDIO_HOOK.parent / "lockcheck.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            root, bin_dir = Path(tmp) / "root", Path(tmp) / "bin"
+            slot = root / "home/runner/slot1"
+            slot.mkdir(parents=True)
+            (root / "usr/local/bin").mkdir(parents=True)
+            bin_dir.mkdir()
+            (root / "home/runner/mq-only.sh").write_bytes(STUDIO_HOOK.read_bytes())
+            (root / "usr/local/bin/sudo").write_text("shim\n")
+
+            def tool(name, body):
+                (bin_dir / name).write_text("#!/bin/bash\n" + body + "\n")
+                (bin_dir / name).chmod(0o755)
+
+            # Stock macOS has no sha256sum; this stand-in reads stdin like the real one.
+            tool("sha256sum", 'python3 -c "import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest(), \'-\')"')
+            tool("iptables", '[ -n "${IPT_FAIL:-}" ] && exit 1; echo "-P OUTPUT ACCEPT"; echo "-A OUTPUT -j REJECT"')
+            tool("ip6tables", 'echo "-P OUTPUT ACCEPT"; echo "-A OUTPUT -j REJECT6"')
+            tool("id", 'echo "${ID_GROUPS:-runner kvm}"')
+            tool("fake-sudo", 'echo "${SUDO_SAYS:-User runner is not allowed to run sudo on vm.}"')
+
+            def check(env_extra=None, env_file="ACTIONS_RUNNER_HOOK_JOB_STARTED=/home/runner/mq-only.sh\n"):
+                (slot / ".env").write_text(env_file)
+                env = {"PATH": f"{bin_dir}:" + os.environ.get("PATH", "/usr/bin:/bin"), "LOCKCHECK_ROOT": str(root),
+                       "LOCKCHECK_SUDO": str(bin_dir / "fake-sudo"), **(env_extra or {})}
+                done = subprocess.run(["bash", str(lockcheck)], env=env, capture_output=True, text=True, timeout=30)
+                return done.returncode, done.stdout.split() if done.returncode == 0 else done.stderr
+
+            digest = lambda data: hashlib.sha256(data).hexdigest()
+            rules = b"-P OUTPUT ACCEPT\n-A OUTPUT -j REJECT\n-P OUTPUT ACCEPT\n-A OUTPUT -j REJECT6\n"
+            good = [digest(STUDIO_HOOK.read_bytes()), digest(b"shim\n"), digest(rules),
+                    "hooks=1/1", "left=0", "denied=1", "groups=kvm,runner"]
+            self.assertEqual(check(), (0, good))
+            cases = {
+                "second hook line": ({}, "ACTIONS_RUNNER_HOOK_JOB_STARTED=/home/runner/mq-only.sh\n"
+                                         "ACTIONS_RUNNER_HOOK_JOB_STARTED=/tmp/x\n", "hooks=2/1"),
+                "other hook": ({}, "ACTIONS_RUNNER_HOOK_JOB_STARTED=/tmp/x\n", "hooks=1/0"),
+                "sudo rule": ({"SUDO_SAYS": "User runner may run the following commands on vm:"}, None, "denied=0"),
+                "sudo error": ({"SUDO_SAYS": "sudo: unable to read sudoers"}, None, "denied=0"),
+                "extra group": ({"ID_GROUPS": "runner kvm sudo"}, None, "groups=kvm,runner,sudo"),
+            }
+            for name, (extra, env_file, expect) in cases.items():
+                with self.subTest(case=name):
+                    rc, out = check(extra, env_file) if env_file else check(extra)
+                    self.assertEqual(rc, 0, out)
+                    self.assertIn(expect, out)
+                    self.assertNotEqual(out, good)
+            (slot / ".credentials").write_text("x")
+            self.assertIn("left=1", check()[1])
+            (slot / ".credentials").unlink()
+            (root / "home/runner/mq-only.sh").write_text("exit 0\n")
+            self.assertNotEqual(check()[1][0], good[0], "an altered hook must change the hook digest")
+            (root / "home/runner/mq-only.sh").write_bytes(STUDIO_HOOK.read_bytes())
+            self.assertNotEqual(check({"IPT_FAIL": "1"})[0], 0, "a failed rule read must stop the check")
+            (root / "usr/local/bin/sudo").unlink()
+            self.assertNotEqual(check()[0], 0, "a missing shim must stop the check, not print a line")
+
     def test_github_runners_and_check_names_stay_fixed(self):
         expected = {
             "source-gate": ("source-gate", "ubuntu-24.04"),
@@ -2156,7 +2874,8 @@ class ReleasePolicyTests(unittest.TestCase):
             "engine-llama-arm64": ("engine-llama-arm64", "ubuntu-24.04-arm"),
             "engine-llama-amd64": ("engine-llama-amd64", "ubuntu-24.04"),
             "lint": ("lint", "ubuntu-24.04"),
-            "test-elastos": ("test-elastos", "ubuntu-24.04"),
+            # Only this fork's spike/agent-host merge queue uses the Studio runner (Sash, 7 Dec 2026).
+            "test-elastos": ("test-elastos", "${{ " + TEST_ELASTOS_RUNS_ON + " }}"),
             "test-behaviour": ("test-behaviour", "ubuntu-24.04"),
             "test-capsules": ("test-capsules", "ubuntu-24.04"),
             "custody-harness-smoke": ("custody-harness-smoke", "ubuntu-24.04"),
@@ -2165,7 +2884,7 @@ class ReleasePolicyTests(unittest.TestCase):
             "installed-app-paths": ("installed-app-paths", "ubuntu-24.04"),
             "archive-viewer-paths": ("archive-viewer-paths", "ubuntu-24.04"),
             "archive-viewer-parser": ("archive-viewer-parser", "ubuntu-24.04"),
-            "source-home-linux": ("source-home-linux (${{ matrix.os }})", "${{ matrix.os }}"),
+            "source-home-linux": ("source-home-linux (${{ matrix.os }}, ${{ matrix.shard }})", "${{ matrix.os }}"),
             "source-home-linux-arm64": ("source-home-linux (${{ matrix.check_name || matrix.os }})", "${{ matrix.os }}"),
             "source-home-macos": ("source-home-macos", "macos-15"),
             "cancel-on-failure": ("cancel-on-failure", "ubuntu-24.04"),
@@ -2635,6 +3354,16 @@ class ReleasePolicyTests(unittest.TestCase):
             return notes_named(lines, rule), {(name, line) for name, line in lines if TEST_TARGET.search(line)}
 
         self.assertEqual(seen(), (messages, test_targets))
+        # `test-behaviour.sh inputs` reaches only the inputs block; the bare call reaches the suite.
+        journeys = "scripts/ci-installed-journeys.sh"
+        whole = (REPO / journeys).read_text().replace("scripts/test-behaviour.sh inputs", "scripts/test-behaviour.sh")
+        self.assertIn(("scripts/home-fixture-contracts-smoke.mjs", "docs"), seen(texts={journeys: whole})[0])
+        # Lines above the mode test run on every call, so a plant there is still seen.
+        behaviour = "scripts/test-behaviour.sh"
+        opening = SCRIPT_MODES[(behaviour, "inputs")]
+        for planted, found in (("cat docs/INSTALL.md", 0), ("cargo test --locked", 1)):
+            text = (REPO / behaviour).read_text().replace(opening, planted + "\n" + opening, 1)
+            self.assertIn((behaviour, "docs/INSTALL.md" if found == 0 else planted), seen(texts={behaviour: text})[found])
         reached = {name for name, _ in installed_app_lines(SOURCE)}
         self.assertLessEqual({"ci.yml", "scripts/setup-source-home.sh", "scripts/update-hop-compare.py", "scripts/check-release-musl.sh",
                               "scripts/ci-installed-journeys.py", "scripts/install-source-home-runtime.py"}, reached)
@@ -3824,12 +4553,15 @@ class ModelRepairJourneyTests(unittest.TestCase):
         self.assertEqual(field(before_browser, "node-version"), "'24'")
         self.assertEqual(field(after_browser, "node-version"), "'26'")
         self.assertEqual(field(prepare, "CI_MODEL_REPAIR_JOURNEY"), "${{ matrix.os == 'ubuntu-24.04' }}")
-        self.assertEqual(field(repair, "if"), "matrix.os == 'ubuntu-24.04'")
+        # The x86 job is sharded; model repair runs in, and is required by, the core shard.
+        self.assertEqual(field(repair, "if"), "matrix.os == 'ubuntu-24.04' && matrix.shard == 'core'")
+        self.assertEqual(field(prepare, "if"), "matrix.shard == 'all' || matrix.shard == 'core'")
         self.assertEqual(field(repair, "CI_MODEL_REPAIR_JOURNEY"), "'true'")
         self.assertEqual(field(repair, "CI_SOURCE_HOME"), field(prepare, "CI_SOURCE_HOME"))
         self.assertEqual(field(summary, "CI_SOURCE_HOME"), field(repair, "CI_SOURCE_HOME"))
-        self.assertEqual(field(summary, "CI_MODEL_REPAIR_JOURNEY"), field(prepare, "CI_MODEL_REPAIR_JOURNEY"))
-        self.assertEqual(field(summary, "if"), "always()")
+        self.assertEqual(field(summary, "CI_MODEL_REPAIR_JOURNEY"),
+                         "${{ matrix.os == 'ubuntu-24.04' && matrix.shard == 'core' }}")
+        self.assertEqual(field(summary, "if"), "always() && matrix.shard != 'mixed-version'")
         for step in (prepare, repair, summary):
             self.assertNotIn("continue-on-error:", step)
         self.assertLess(workflow.index(browser), workflow.index(prepare))
@@ -3903,16 +4635,75 @@ class ModelRepairJourneyTests(unittest.TestCase):
                     self.assertEqual(receipt["results"][name], expected)
                 self.assertIn("interrupted Get survives Home restart", (root / "summary.md").read_text())
 
+    def test_repair_binds_only_the_runtime_owned_engine_pidfd(self):
+        journey = runpy.run_path(str(WORKFLOW.parents[2] / "scripts/ci-installed-journeys.py"))
+        for fault, message in (
+            (None, None), ("guard", "retired guard"), ("provider_engine", "owns a child"),
+            ("provider_child", "owns a child"), ("parent", "engine parent"),
+            ("provider_parent", "model-provider parent"), ("digest", "artifact binding"),
+            ("provider_digest", "artifact binding"), ("path", "artifact binding"), ("uid", "process ownership"), ("second", "second local engine"),
+        ):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temp:
+                _, data, _, _ = InstalledJourneyTests().fixture(Path(temp), "linux")
+                owner = journey["RepairRuntime"].__new__(journey["RepairRuntime"])
+                owner.data, owner.child, owner.stop = data, mock.Mock(pid=100), journey["threading"].Event()
+                owner.engine_fds, owner.record = {}, {}
+                engine, expected = journey["installed_engine_artifact"](data)
+                paths = {103: engine, 101: data / "bin/model-provider"}
+                owner.provider_sha = journey["digest"](paths[101])
+                if fault == "provider_digest":
+                    paths[101].write_bytes(b"changed after verification")
+                rows = {103: {"role": "llama_server", "ppid": 100},
+                        101: {"role": "model_provider", "ppid": 100}}
+                identities = {pid: dict(pid=pid, parent=100, uid=os.getuid(), start_ticks=pid + 700,
+                                        executable=str(path), device=1, inode=pid) for pid, path in paths.items()}
+                if fault == "guard":
+                    rows[102] = {"role": "guard", "ppid": 101}
+                    rows[103]["ppid"] = 102
+                elif fault == "provider_engine":
+                    rows[103]["ppid"] = 101
+                elif fault == "provider_child":
+                    rows[104] = {"role": "other", "ppid": 101}
+                elif fault == "parent":
+                    rows[103]["ppid"] = 99
+                elif fault == "provider_parent":
+                    rows[101]["ppid"] = 99
+                elif fault == "uid":
+                    identities[103]["uid"] += 1
+                elif fault == "path":
+                    identities[103]["executable"] = "/foreign/llama-server"
+                elif fault == "second":
+                    rows[104] = dict(rows[103])
+                with mock.patch.dict(owner.engine_running.__globals__, {
+                        "process_rows": lambda: {}, "owned_processes": lambda *_: rows,
+                        "linux_process_identity": identities.__getitem__, "pidfd_exited": lambda _: False,
+                        "installed_engine_artifact": lambda _: (engine, "0" * 64 if fault == "digest" else expected),
+                }), mock.patch.object(os, "pidfd_open", return_value=77, create=True) as opened, \
+                        mock.patch.object(os, "close") as closed:
+                    if message:
+                        with self.assertRaisesRegex(RuntimeError, message):
+                            owner.engine_running()
+                        self.assertEqual(owner.engine_fds, {})
+                        if opened.called:
+                            closed.assert_called_once_with(77)
+                    else:
+                        self.assertEqual(owner.engine_running(), {"engine_pid": 103, "engine_start_ticks": 803,
+                                                                 "runtime_owned_engine": True})
+                        opened.assert_called_once_with(103, 0)
+                        self.assertEqual(owner.engine_fds, {103: 77})
+                        self.assertEqual([row["role"] for row in owner.record["native_processes"]],
+                                         ["llama_server", "model_provider"])
+                        closed.assert_not_called()
+
     def test_engine_pidfd_binding_rejects_process_reuse_and_closes_descriptor(self):
         journey = runpy.run_path(str(WORKFLOW.parents[2] / "scripts/ci-installed-journeys.py"))
         owner = journey["RepairRuntime"].__new__(journey["RepairRuntime"])
         owner.data, owner.child, owner.stop = Path("/fixture/data"), mock.Mock(pid=100), mock.Mock()
         owner.stop.is_set.return_value = False
         owner.engine_fds, owner.record = {}, {}
-        identities = [dict(pid=103, uid=os.getuid(), start_ticks=ticks, executable="/fixture/engine", device=1, inode=1)
+        identities = [dict(pid=103, uid=os.getuid(), parent=100, start_ticks=ticks, executable="/fixture/engine", device=1, inode=1)
                       for ticks in (71, 72)]
-        rows = {103: {"role": "llama_server", "ppid": 102},
-                102: {"role": "guard", "ppid": 101}, 101: {"role": "model_provider", "ppid": 100}}
+        rows = {103: {"role": "llama_server", "ppid": 100}, 101: {"role": "model_provider", "ppid": 100}}
         with mock.patch.dict(owner.engine_running.__globals__, {"process_rows": lambda: [],
                 "owned_processes": lambda *_: rows, "linux_process_identity": mock.Mock(side_effect=identities),
                 "pidfd_exited": lambda _, timeout=0: False}), \
@@ -4028,23 +4819,193 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
     def process_rows(self, owner):
         _, _, info, bundle = self.journey["engine_paths"](owner.data)
         paths = {99: str(Path(sys.executable).resolve()), 100: str(owner.data / "bin/elastos"),
-                 101: str(owner.data / "bin/model-provider"), 102: str(owner.data / "bin/model-provider"),
+                 101: str(owner.data / "bin/model-provider"), 102: str(owner.data / "bin/elastos"),
                  103: str((bundle / info["binary_path"]).resolve())}
         return {pid: {"pid": pid, "uid": 1001, "start_ticks": pid + 700, "parent": parent,
                       "group": 103 if pid == 103 else pid, "state": "S", "executable": paths[pid],
                       "device": Path(paths[pid]).stat().st_dev, "inode": Path(paths[pid]).stat().st_ino,
                       "exe_sha256": self.journey["digest"](Path(paths[pid])),
-                      "role": {99: "helper", 100: "runtime", 101: "model_provider", 102: "guard", 103: "llama_server"}[pid]}
-                for pid, parent in ((99, 900), (100, 99), (101, 100), (102, 101), (103, 102))}
+                      "role": {99: "helper", 100: "runtime", 101: "model_provider", 102: "other", 103: "llama_server"}[pid]}
+                for pid, parent in ((99, 900), (100, 99), (101, 100), (102, 100), (103, 100))}
 
     def observations(self, owner, rows):
         return mock.patch.dict(self.globals, {
-            "bounded_text": lambda path, *_: ("--internal-local-llama-guard\0" if Path(path).parent.name == "102" else "fixture\0")
+            "bounded_text": lambda path, *_: ("--internal-local-llama-guard\0" if rows.get(int(Path(path).parent.name), {}).get("role") == "guard" else "fixture\0")
                             if Path(path).name == "cmdline" else " ".join(map(str, rows)),
             "linux_process_identity": lambda pid, **_: dict(rows[pid]),
             "cgroup_membership": lambda pid, *_: "/outside" if pid in owner.outside else owner.binding["ControlGroup"],
             "pidfd_exited": lambda _, timeout=0: False,
         })
+
+    def test_finite_engine_ownership_and_artifact_binding(self):
+        for fault, message in (
+            (None, None), ("old_chain", "retired guard process"),
+            ("guard", "retired guard process"), ("provider_engine", "model-provider owns a child process"),
+            ("provider_child", "model-provider owns a child process"), ("parent", "engine parent differs"),
+            ("digest", "engine artifact binding differs"), ("uid", "engine artifact binding differs"),
+            ("path", "engine artifact binding differs"), ("second", "second local engine"),
+        ):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temp:
+                owner, _ = self.finite_owner(Path(temp))
+                rows = self.process_rows(owner)
+                if fault in ("old_chain", "guard"):
+                    rows[102] = dict(rows[101], pid=102, parent=101 if fault == "old_chain" else 100, role="guard")
+                    if fault == "old_chain":
+                        rows[103]["parent"] = 102
+                elif fault == "provider_engine":
+                    rows[103]["parent"] = 101
+                elif fault == "provider_child":
+                    rows[104] = dict(rows[100], pid=104, parent=101, role="other")
+                elif fault == "parent":
+                    rows[103]["parent"] = 99
+                elif fault == "digest":
+                    rows[103]["exe_sha256"] = "0" * 64
+                elif fault == "uid":
+                    rows[103]["uid"] += 1
+                elif fault == "path":
+                    rows[103]["executable"] = "/foreign/llama-server"
+                elif fault == "second":
+                    rows[104] = dict(rows[103], pid=104)
+                if message:
+                    with self.assertRaisesRegex(RuntimeError, message):
+                        owner.engines(rows)
+                else:
+                    self.assertEqual(owner.engines(rows), [103])
+
+    def test_background_census_checks_live_ancestry_and_caches_engine_receipt(self):
+        for fault, message in (("guard", "retired guard process"),
+                               ("provider", "model-provider owns a child process"),
+                               ("parent", "engine parent differs")):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temp:
+                owner, _ = self.finite_owner(Path(temp))
+                rows = self.process_rows(owner)
+                with self.observations(owner, rows), mock.patch.object(os, "getuid", return_value=1001), \
+                        mock.patch.object(os, "pidfd_open", side_effect=lambda pid, flags: pid + 1000, create=True), \
+                        mock.patch.dict(self.globals, {"engine_receipt": mock.Mock(wraps=self.journey["engine_receipt"])}):
+                    self.assertEqual(owner.engines(owner.observe_once()), [103])
+                    owner.observe_once()
+                    self.globals["engine_receipt"].assert_called_once_with(owner.data)
+                    if fault == "guard":
+                        rows[102].update(role="guard", parent=101)
+                        rows[103]["parent"] = 102
+                    else:
+                        rows[103]["parent"] = 101 if fault == "provider" else 99
+                    with self.assertRaisesRegex(RuntimeError, message):
+                        owner.observe_once()
+
+    def test_finite_control_read_reopens_after_atomic_replacement(self):
+        private_json = self.journey["private_json"]
+        real_fstat = os.fstat
+        for replacements in (1, 2):
+            with self.subTest(replacements=replacements), tempfile.TemporaryDirectory() as temp:
+                path = Path(temp) / "control.json"
+                private_json(path, {"id": 0})
+                links, descriptors = [], []
+
+                def replace_before_fstat(fd):
+                    descriptors.append(fd)
+                    if len(links) < replacements:
+                        private_json(path, {"id": len(links) + 1})
+                    metadata = real_fstat(fd)
+                    links.append(metadata.st_nlink)
+                    return metadata
+
+                with mock.patch.object(os, "fstat", side_effect=replace_before_fstat) as checked:
+                    self.assertEqual(private_json(path), {"id": replacements})
+                self.assertEqual(links, [0] * replacements + [1])
+                self.assertEqual(checked.call_count, replacements + 1)
+                for fd in descriptors:
+                    with self.assertRaises(OSError) as closed:
+                        real_fstat(fd)
+                    self.assertEqual(closed.exception.errno, errno.EBADF)
+
+    def test_finite_control_read_bounds_atomic_replacement_retries(self):
+        private_json = self.journey["private_json"]
+        real_fstat = os.fstat
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "control.json"
+            private_json(path, {"id": 0})
+            descriptors = []
+
+            def replace_before_fstat(fd):
+                descriptors.append(fd)
+                private_json(path, {"id": len(descriptors)})
+                metadata = real_fstat(fd)
+                self.assertEqual(metadata.st_nlink, 0)
+                return metadata
+
+            with mock.patch.object(os, "fstat", side_effect=replace_before_fstat) as checked, \
+                    self.assertRaisesRegex(RuntimeError, "^finite journey control ownership differs$"):
+                private_json(path)
+            self.assertEqual(checked.call_count, 4)
+            self.assertEqual(private_json(path), {"id": 4})
+            for fd in descriptors:
+                with self.assertRaises(OSError) as closed:
+                    real_fstat(fd)
+                self.assertEqual(closed.exception.errno, errno.EBADF)
+
+    def test_finite_control_read_unlink_without_replacement(self):
+        private_json = self.journey["private_json"]
+        real_fstat = os.fstat
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "control.json"
+            private_json(path, {"id": 0})
+
+            def unlink_before_fstat(fd):
+                path.unlink()
+                metadata = real_fstat(fd)
+                self.assertEqual(metadata.st_nlink, 0)
+                return metadata
+
+            with mock.patch.object(os, "fstat", side_effect=unlink_before_fstat) as checked, \
+                    self.assertRaises(FileNotFoundError):
+                private_json(path)
+            self.assertEqual(checked.call_count, 1)
+
+    def test_finite_control_read_refuses_unsafe_files_without_retry(self):
+        private_json = self.journey["private_json"]
+        real_fstat = os.fstat
+        for kind in ("hardlink", "mode", "owner", "unlinked_mode", "unlinked_owner", "fifo", "unlinked_fifo", "directory", "symlink"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                path = root / "control.json"
+                private_json(path, {"id": 0})
+                if kind == "hardlink":
+                    os.link(path, root / "hardlink.json")
+                elif kind in ("mode", "unlinked_mode"):
+                    path.chmod(0o644)
+                elif kind in ("fifo", "unlinked_fifo", "directory", "symlink"):
+                    path.unlink()
+                    if kind in ("fifo", "unlinked_fifo"):
+                        os.mkfifo(path, 0o600)
+                    elif kind == "directory":
+                        path.mkdir(mode=0o600)
+                    else:
+                        target = root / "target.json"
+                        private_json(target, {"id": 0})
+                        path.symlink_to(target)
+
+                def unsafe_fstat(fd):
+                    if kind.startswith("unlinked_"):
+                        private_json(path, {"id": 1})
+                    metadata = real_fstat(fd)
+                    if kind.startswith("unlinked_"):
+                        self.assertEqual(metadata.st_nlink, 0)
+                    if kind in ("owner", "unlinked_owner"):
+                        foreign = list(metadata)
+                        foreign[4] = os.getuid() + 1
+                        metadata = os.stat_result(foreign)
+                    return metadata
+
+                expected = OSError if kind in ("directory", "symlink") else RuntimeError
+                with mock.patch.object(os, "fstat", side_effect=unsafe_fstat) as checked, \
+                        self.assertRaises(expected) as refused:
+                    private_json(path)
+                self.assertEqual(checked.call_count, 0 if expected is OSError else 1)
+                if expected is RuntimeError:
+                    self.assertEqual(str(refused.exception), "finite journey control ownership differs")
+                if kind == "symlink":
+                    self.assertTrue(path.is_symlink())
 
     def test_finite_readers_bound_control_data_and_preserve_unsafe_paths(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -4235,7 +5196,7 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                 for row in rows.values():
                     row["uid"] = os.getuid()
                 proc = Path(temp) / "proc"
-                child = self.proc_process(proc, pid=103, ticks=ticks, state=state, parent=102)
+                child = self.proc_process(proc, pid=103, ticks=ticks, state=state, parent=100)
                 (child / "cmdline").write_text("" if state == "Z" else "llama-server\0")
                 (child / "cgroup").write_text("0::" + (owner.binding["ControlGroup"] if state == "Z" else "/outside") + "\n")
                 read = self.journey["bounded_text"]
@@ -4256,7 +5217,7 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                                 # A later read sees a reused PID. State and birth
                                 # must come from the same bounded stat sample.
                                 if len(stat_reads) > 1:
-                                    self.proc_process(proc, pid=103, ticks=804, state="Z", parent=102)
+                                    self.proc_process(proc, pid=103, ticks=804, state="Z", parent=100)
                             return read(child / path.name, limit)
                         return observe(path, limit)
 
@@ -4299,7 +5260,7 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                 for row in rows.values():
                     row["uid"] = os.getuid()
                 proc = Path(temp) / "proc"
-                child = self.proc_process(proc, pid=103, ticks=803, state="R", parent=102)
+                child = self.proc_process(proc, pid=103, ticks=803, state="R", parent=100)
                 (child / "cmdline").write_text("")
                 (child / "cgroup").write_text("0::" + owner.binding["ControlGroup"] + "\n")
                 read = self.journey["bounded_text"]
@@ -4335,7 +5296,7 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
             owner, _ = self.finite_owner(Path(temp))
             rows = self.process_rows(owner)
             engine = dict(rows[103])
-            rows[103].update({key: rows[102][key] for key in ("executable", "device", "inode")})
+            rows[103].update({key: rows[100][key] for key in ("executable", "device", "inode")})
             with self.observations(owner, rows), mock.patch.object(os, "getuid", return_value=1001), \
                     mock.patch.object(os, "pidfd_open", side_effect=lambda pid, flags: pid + 1000, create=True) as opened:
                 owner.observe_once()
@@ -4399,7 +5360,7 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                         if observation in ("gone", "denied"):
                             raise (FileNotFoundError if observation == "gone" else PermissionError)("private detail")
                         if Path(path).name == "stat":
-                            fields = ["Z" if observation == "reused" else "S", "102", "103"] + ["0"] * 17
+                            fields = ["Z" if observation == "reused" else "S", "100", "103"] + ["0"] * 17
                             fields[19] = "999" if observation == "reused" else "803"
                             return "103 (private name) " + " ".join(fields)
                         if Path(path).name == "cmdline":
@@ -4410,14 +5371,14 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                         owner.observe_once()
                     detail = owner.census_gap
                     self.assertEqual(detail["retained"]["pid"], 103)
-                    self.assertEqual(detail["retained"]["ppid"], 102)
+                    self.assertEqual(detail["retained"]["ppid"], 100)
                     self.assertEqual(detail["retained"]["start_ticks"], 803)
                     self.assertEqual(detail["retained"]["role"], "llama_server")
                     self.assertEqual(detail["retained"]["cgroup"], owner.binding["ControlGroup"])
                     self.assertFalse(detail["pidfd_exited"])
                     self.assertEqual(detail["expected_cgroup"], owner.binding["ControlGroup"])
                     if observation in ("present", "reused"):
-                        self.assertEqual(detail["observed"]["ppid"], 102)
+                        self.assertEqual(detail["observed"]["ppid"], 100)
                         self.assertEqual(detail["observed"]["state"], "Z" if observation == "reused" else "S")
                         self.assertEqual(detail["same_start_ticks"], observation == "present")
                         self.assertEqual(detail["observed"]["cmdline"],
@@ -4503,7 +5464,7 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                     owner.observe_once()
                     rows.pop(103)
                     membership = self.globals["cgroup_membership"]
-                    self.globals["cgroup_membership"] = lambda pid: path if pid in (102, 103) else membership(pid)
+                    self.globals["cgroup_membership"] = lambda pid: path if pid in (100, 103) else membership(pid)
                     owner.record_census_gap(103, 1103)
                     # Use the same JSON serialization as the uploaded receipt.
                     detail = json.loads(json.dumps(owner.census_gap))
@@ -4534,26 +5495,26 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                                 raise FileNotFoundError("private unit detail")
                             return "99 100 101 102" if len(reads) == 1 else "99 100 101 102 103"
                         if Path(path) == Path("/proc/103/stat"):
-                            fields = ["S", "102", "103"] + ["0"] * 17
+                            fields = ["S", "100", "103"] + ["0"] * 17
                             fields[19] = "803"
                             return "103 (private child) " + " ".join(fields)
                         return reader(path, limit)
                     def membership(pid):
-                        if pid == 102 and len(reads) == 2 and fault in ("parent_gone", "parent_denied"):
+                        if pid == 100 and len(reads) == 2 and fault in ("parent_gone", "parent_denied"):
                             raise (FileNotFoundError if fault == "parent_gone" else PermissionError)("private parent")
                         return "/outside" if pid == 900 else owner.binding["ControlGroup"]
                     def exited(fd, timeout=0):
                         if len(reads) != 2:
                             return False
-                        if fd == 1102 and fault in ("parent_gone", "parent_denied"):
+                        if fd == 1100 and fault in ("parent_gone", "parent_denied"):
                             raise (ProcessLookupError if fault == "parent_gone" else PermissionError)("private parent")
-                        return fd == 1102 and fault == "parent_exited"
+                        return fd == 1100 and fault == "parent_exited"
                     self.globals.update(bounded_text=read, cgroup_membership=membership, pidfd_exited=exited)
                     with self.assertRaisesRegex(RuntimeError, "live child left its unit census"):
                         owner.observe_once()
                     detail = owner.census_gap
                     self.assertEqual(len(reads), 2)
-                    self.assertEqual(detail["parent"]["pid"], 102)
+                    self.assertEqual(detail["parent"]["pid"], 100)
                     if fault in ("parent_gone", "parent_denied"):
                         self.assertIn("pidfd_error", detail["parent"])
                         self.assertIn("cgroup_error", detail["parent"])
@@ -4739,7 +5700,7 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                 self.assertEqual(owner.actions[-1]["action"], action)
                 self.assertEqual(self.journey["private_json"](owner.control / "response.json")["status"], "passed")
 
-    def test_finite_idle_checks_engine_exit_before_waiting_for_its_guard(self):
+    def test_finite_idle_checks_engine_exit_before_waiting_for_its_group(self):
         for engine_exited_early in (True, False):
             with self.subTest(engine_exited_early=engine_exited_early), tempfile.TemporaryDirectory() as temp:
                 owner, _ = self.finite_owner(Path(temp))
@@ -4754,15 +5715,14 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                 def observe():
                     samples.append(len(samples) + 1)
                     now[0] = 49 if len(samples) == 1 else 51
-                    # Early engine exit leaves the guard; parent-chain absence
-                    # leaves a live engine after the guard itself has exited.
-                    removed = 103 if engine_exited_early else 102
-                    return {pid: row for pid, row in rows.items() if pid != removed}
+                    # The engine can be absent from the census while its
+                    # retained pidfd or another group member is still live.
+                    return {pid: row for pid, row in rows.items() if pid != 103}
 
                 def exited(fd, timeout=0):
                     if len(samples) >= 2:
                         return True
-                    return fd == owner.fds[103 if engine_exited_early else 102]
+                    return engine_exited_early and fd == owner.fds[103]
 
                 owner.observe_once.side_effect = observe
                 with mock.patch.dict(self.globals, {"time": clock, "pidfd_exited": exited}):
@@ -5273,6 +6233,15 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                     self.assertNotEqual(receipt["actual_runtime_pid"], receipt["helper_main_pid"])
 
     def test_finite_cleanup_reads_kernel_counters_before_helper_exit_prunes_the_unit(self):
+        self.check_finite_cleanup_after_runtime_reap(101)
+
+    def test_finite_cleanup_binds_and_signals_reparented_engine(self):
+        self.check_finite_cleanup_after_runtime_reap(103)
+
+    def test_finite_cleanup_rejects_engine_with_wrong_digest(self):
+        self.check_finite_cleanup_after_runtime_reap(103, wrong_digest=True)
+
+    def check_finite_cleanup_after_runtime_reap(self, native_pid, wrong_digest=False):
         with tempfile.TemporaryDirectory() as temp:
             owner, values = self.finite_owner(Path(temp))
             owner.known = self.process_rows(owner)
@@ -5280,7 +6249,13 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                 row["uid"] = os.getuid()
             owner.fds = {pid: pid + 1000 for pid in owner.known}
             owner.metric_fds = {name: index + 2000 for index, name in enumerate(values)}
-            live = {99, 101}
+            native = owner.known.pop(native_pid)
+            owner.fds.pop(native_pid)
+            native["parent"] = 1
+            live = {99, native_pid}
+            if wrong_digest:
+                owner.engine_artifact = self.journey["installed_engine_artifact"](owner.data)
+                Path(native["executable"]).write_bytes(b"changed engine")
             self.journey["private_json"](owner.control / "runtime-stopped.json", {"reaped": True})
             captured = []
             write_control = self.journey["private_json"]
@@ -5307,21 +6282,28 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
             owner.metric.side_effect = metric
             owner.show.side_effect = lambda: dict(owner.binding, ControlGroup=owner.binding["ControlGroup"] if live else "")
             owner.command.side_effect = command
-            rows = {pid: row for pid, row in owner.known.items() if pid in live}
+            rows = {99: owner.known[99], native_pid: native}
             with self.observations(owner, rows), mock.patch.dict(self.globals, {
                     "private_json": control,
                     "bounded_text": lambda path, *_: "fixture\0" if Path(path).name == "cmdline" else " ".join(map(str, live)),
                     "pidfd_exited": lambda fd, timeout=0: fd - 1000 not in live,
-                    "linux_process_identity": lambda pid, **_: dict(owner.known[pid])}), \
+                    "linux_process_identity": lambda pid, **_: dict(rows[pid])}), \
                     mock.patch.object(os, "close"), \
+                    mock.patch.object(os, "pidfd_open", return_value=native_pid + 1000, create=True) as opened, \
                     mock.patch.object(signal, "pidfd_send_signal", side_effect=lambda fd, _: live.discard(fd - 1000), create=True) as kill:
                 receipt = owner.finish()
+            opened.assert_called_once_with(native_pid, 0)
+            owner.command.assert_called_once_with("systemctl", "stop", owner.unit)
+            if wrong_digest:
+                self.assertEqual(receipt["status"], "failed", receipt)
+                self.assertEqual(receipt["failure_phase"], "native_cleanup")
+                kill.assert_not_called()
+                return
             self.assertEqual(receipt["status"], "passed", receipt)
             self.assertTrue(receipt["cgroup_empty"])
             self.assertTrue(receipt["whole_process_exit"])
             self.assertEqual(live, set())
-            self.assertEqual(kill.call_args_list, [mock.call(owner.fds[101], signal.SIGTERM)])
-            owner.command.assert_called_once_with("systemctl", "stop", owner.unit)
+            self.assertEqual(kill.call_args_list, [mock.call(owner.fds[native_pid], signal.SIGTERM)])
 
     def test_finite_cleanup_escalates_only_bound_native_pidfds_before_releasing_helper(self):
         for exit_during_signal in (False, True):
@@ -5431,9 +6413,8 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
         processes = [{"pid": pid, "uid": os.getuid(), "start_ticks": pid + 700, "exe_sha256": "e" * 64, "role": role}
                      for pid, role in ((99, "helper"), (100, "runtime"), (101, "model_provider"))]
         if gib == 4:
-            processes += [{"pid": pid, "uid": os.getuid(), "start_ticks": pid + 700,
-                           "exe_sha256": ("e" if role == "guard" else "f") * 64, "role": role}
-                          for pid, role in ((102, "guard"), (103, "llama_server"))]
+            processes.append({"pid": 103, "uid": os.getuid(), "start_ticks": 803,
+                              "exe_sha256": "f" * 64, "role": "llama_server"})
         return {"installed_runtime_sha256": "e" * 64, "installed_model_provider_sha256": "e" * 64,
                 "installed_engine": {"executable_sha256": "f" * 64}, "results": {name: "passed" for name in flags},
                 "finite_memory": {"status": "passed", "limit_bytes": gib * 1024 ** 3, "swap_limit_bytes": 0,
@@ -5447,6 +6428,14 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                                   "actual_runtime_pid": 100, "helper_main_pid": 99, "processes": processes,
                                   "actions": [{"action": action, "elapsed_seconds": 60 if action == "idle_stopped" else 1,
                                                "engine_pid": 103, "engine_start_ticks": 803} for action in actions]}}
+
+    def test_finite_receipt_rejects_retired_guard_in_both_budgets(self):
+        for gib in (1, 4):
+            with self.subTest(gib=gib):
+                row = self.finite_receipt(gib)
+                processes = row["finite_memory"]["processes"]
+                processes.append(dict(processes[-1], pid=102, role="guard", exe_sha256="e" * 64))
+                self.assertFalse(self.journey["finite_receipt_valid"](row, gib))
 
     def test_finite_summary_refuses_missing_false_malformed_or_wrong_process_evidence(self):
         for gib in (1, 4):
@@ -5724,8 +6713,10 @@ class InstalledModelTimingTests(unittest.TestCase):
             for name in ("installed Marketplace Get and Assistant reply", "summarize installed model journey"):
                 step, = [step for step in steps(job) if step.startswith(f"name: {name}\n")]
                 if job == "source-home-linux":
-                    self.assertEqual(field(step, "CI_CARRIER_GET"), "${{ matrix.os == 'ubuntu-24.04' }}")
-                    self.assertEqual(field(step, "CI_FINITE_MEMORY"), "${{ matrix.os == 'ubuntu-24.04' }}")
+                    # The summary of the sharded x86 job requires them in the core shard that runs them.
+                    shard = " && matrix.shard == 'core'" if name.startswith("summarize") else ""
+                    self.assertEqual(field(step, "CI_CARRIER_GET"), "${{ matrix.os == 'ubuntu-24.04'" + shard + " }}")
+                    self.assertEqual(field(step, "CI_FINITE_MEMORY"), "${{ matrix.os == 'ubuntu-24.04'" + shard + " }}")
                 else:
                     self.assertNotIn("CI_CARRIER_GET", step)
                     self.assertNotIn("CI_FINITE_MEMORY", step)
@@ -5743,22 +6734,35 @@ class InstalledModelTimingTests(unittest.TestCase):
                 connect.return_value.__enter__.return_value.recv.side_effect = [wire, b""]
                 self.assertEqual(self.timing["matching_alias"]("/owned.engine.sock", alias), expected)
 
-    def test_observer_refuses_unrelated_processes_and_foreign_engine_paths(self):
-        data = Path("/isolated/data/elastos")
-        engine = (f"{data}/libexec/llama-server -m /model --host /owned.engine.sock "
-                  f"--ctx-size 4096 --alias {'a' * 32}")
-        rows = {2: (1, str(data / "bin/model-provider")),
-                3: (2, str(data / "bin/model-provider") + " --internal-local-llama-guard"),
-                4: (3, engine)}
+    def test_observer_binds_the_macos_watcher_copy_and_socket(self):
         observe = self.timing["owned_engine"]
-        self.assertEqual(list(observe(rows, 1, data)), [(4, "/owned.engine.sock", "a" * 32)])
-        self.assertEqual(list(observe(rows, 9, data)), [])
-        self.assertEqual(list(observe({**rows, 4: (3, engine.replace(str(data), "/foreign"))}, 1, data)), [])
-        self.assertEqual(list(observe({**rows, 4: (2, engine)}, 1, data)), [])
-        for guard in ("/foreign/guard --internal-local-llama-guard",
-                      str(data / "bin/model-provider") + " --internal-local-llama-guard extra"):
-            with self.subTest(guard=guard):
-                self.assertEqual(list(observe({**rows, 3: (2, guard)}, 1, data)), [])
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            real, data = root / "real", root / "linked"
+            real.mkdir()
+            data.symlink_to(real)
+            alias = "engine-12345678-1234-4abc-8def-123456789abc"
+            for base in (real.resolve(), data):
+                watcher = str(base / "provider-copies/elastos-provider-A1b2C3/provider")
+                copy = str(base / "provider-copies/elastos-provider-Z9y8X7/provider")
+                engine = f"{copy} -m /model --host /owned/engine.sock --ctx-size 4096 --alias {alias}"
+                rows = {2: (1, watcher), 4: (2, engine)}
+                self.assertEqual(list(observe(rows, 1, data)), [(4, "/owned/engine.sock", alias)])
+                for wrong in (
+                    {2: (9, watcher), 4: (2, engine)},
+                    {2: (1, watcher + " extra"), 4: (2, engine)},
+                    {2: (1, watcher), 4: (2, engine.replace("Z9y8X7", "Z9y8X"))},
+                    {2: (1, str(base / "bin/model-provider")), 4: (2, engine)},
+                    {2: (1, watcher), 4: (2, engine.replace(str(base), "/foreign"))},
+                    {2: (1, watcher), 4: (2, engine.replace("/owned/engine.sock", "/owned.engine.sock"))},
+                    {2: (1, watcher), 4: (2, engine.replace(alias, "a" * 32))},
+                    {2: (1, str(base / "bin/model-provider")),
+                     3: (2, str(base / "bin/model-provider") + " --internal-local-llama-guard"),
+                     4: (3, f"{base}/libexec/llama-server -m /model --host /owned.engine.sock "
+                            f"--ctx-size 4096 --alias {'a' * 32}")},
+                ):
+                    with self.subTest(rows=wrong):
+                        self.assertEqual(list(observe(wrong, 1, data)), [])
 
 
 class PinnedModelProofLicenseTests(unittest.TestCase):
@@ -5803,6 +6807,214 @@ class PinnedModelProofLicenseTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 1, result.stdout)
                 self.assertRegex(result.stdout, r"vendored license (sha256|size) .* differs from pinned")
                 self.assertFalse(copied.exists() or copied.is_symlink())
+
+
+# Every journey step of the unsharded x86 source-home-linux job (main at 6773ef49c),
+# with the shard of the sharded job that now runs it. The shared setup steps repeat in
+# every shard; each of these runs in exactly one.
+SOURCE_HOME_JOURNEY_SHARDS = {
+    "local-carrier setup smoke": "core",
+    "prepare signed SmolLM2 fixture": "core",
+    "installed Marketplace Get and Assistant reply": "core",
+    "installed model Stop, switch and interrupted Get recovery": "core",
+    "installed two-Home Community and direct messages": "two-home",
+    "check out the released tag beside the candidate": "mixed-version",
+    "install the released Runtime beside the candidate": "mixed-version",
+    "mixed-version Community and direct messages": "mixed-version",
+}
+SOURCE_HOME_SUMMARY = "summarize installed model journey"
+# The released-tag step's event guard from before sharding: the events that pair the
+# candidate with the released Runtime. The mixed-version steps ran only on these.
+MIXED_VERSION_EVENTS = ("github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || "
+                        "(github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref_type == 'tag'))")
+# The ARM job shares the steps and ran all but the x86-only model repair and mixed-version ones.
+ARM_JOURNEY_STEPS = {"local-carrier setup smoke", "prepare signed SmolLM2 fixture",
+                     "installed Marketplace Get and Assistant reply", "installed two-Home Community and direct messages"}
+SHARD_SUFFIX = "${{ matrix.shard != 'all' && format('-{0}', matrix.shard) || '' }}"
+QUEUE = ("merge_group", "refs/heads/gh-readonly-queue/spike/agent-host/pr-2-abc", "branch", "")
+SHARD_EVENTS = [case[:4] for case in [*CASES, *NON_WRITER_CASES]]
+
+
+def step_name(step):
+    return step.split("\n", 1)[0].removeprefix("name: ")
+
+
+def step_guard(step):
+    return field(step, "if") if re.search(r"(?m)^        if:", step) else ""
+
+
+def source_home_runs(source, job, event, ref, ref_type="", override=""):
+    """{shard: journey and summary steps that run} for one event, as Actions expands the
+    matrix and evaluates each step guard on a run where every earlier step passed."""
+    block = jobs(source)[job]
+    runner = "ubuntu-24.04" if job == "source-home-linux" else "ubuntu-22.04-arm"
+    if job == "source-home-linux":
+        shards = evaluate(field(block, "shard"), event_context(event, ref, ref_type, override))
+    else:
+        shards = re.findall(r"(?m)^            shard: (\S+)$", block)
+    runs = {}
+    for shard in shards:
+        context = event_context(event, ref, ref_type, override, **{
+            "matrix.os": runner, "matrix.shard": shard, "steps.released-tag.outcome": "skipped"})
+        ran = []
+        for step in steps(job, jobs(source)):
+            name = step_name(step)
+            if name not in SOURCE_HOME_JOURNEY_SHARDS and name != SOURCE_HOME_SUMMARY:
+                continue
+            if evaluate((step_guard(step) or "true").replace("always()", "true"), context):
+                ran.append(name)
+                if "id: released-tag" in step:
+                    context["steps.released-tag.outcome"] = "success"
+        runs[shard] = ran
+    return runs
+
+
+def validate_source_home_shards(source):
+    """Each x86 journey step runs exactly once across the shards, in its own shard, on every
+    event where it ran before sharding; no shard repeats the setup without a journey."""
+    for event, ref, ref_type, override in SHARD_EVENTS:
+        mixed = evaluate(MIXED_VERSION_EVENTS, event_context(event, ref, ref_type, override))
+        runs = source_home_runs(source, "source-home-linux", event, ref, ref_type, override)
+        expected_shards = {"core", "two-home", *(["mixed-version"] if mixed else [])}
+        if set(runs) != expected_shards or len(runs) != len(expected_shards):
+            raise AssertionError(f"source-home-linux shards on {event} {ref}: {sorted(runs)}")
+        for name, shard in SOURCE_HOME_JOURNEY_SHARDS.items():
+            expected = 0 if shard == "mixed-version" and not mixed else 1
+            count = sum(name in ran for ran in runs.values())
+            if count != expected or (expected and name not in runs[shard]):
+                raise AssertionError(f"{name} runs {count} times on {event} {ref}, expected {expected} in {shard}")
+        for shard, ran in runs.items():
+            if not set(ran) & set(SOURCE_HOME_JOURNEY_SHARDS):
+                raise AssertionError(f"shard {shard} runs no journey on {event} {ref}")
+
+
+def run_installed_summary(environment):
+    """Run the summary over an empty evidence root; return (status, required result names, stderr)."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        env = {name: value for name, value in os.environ.items() if not name.startswith("CI_")}
+        env.update(environment, RUNNER_TEMP=str(root), CI_SOURCE_HOME=str(root / "home"),
+                   GITHUB_STEP_SUMMARY=str(root / "summary.md"))
+        result = subprocess.run(["bash", "scripts/ci-installed-journeys.sh", "summary"], cwd=WORKFLOW.parents[2],
+                                env=env, capture_output=True, text=True, timeout=60)
+        written = root / "source-home-journeys/core-summary.json"
+        names = set(json.loads(written.read_text())["results"]) if written.exists() else None
+        return result.returncode, names, result.stderr
+
+
+class SourceHomeShardTests(unittest.TestCase):
+    """The x86 source-home journeys run as parallel shards; their union is the unsharded job."""
+
+    def test_each_x86_journey_step_runs_in_exactly_one_shard(self):
+        validate_source_home_shards(SOURCE)
+        runs = source_home_runs(SOURCE, "source-home-linux", *QUEUE)
+        self.assertEqual(sorted(name for ran in runs.values() for name in ran if name != SOURCE_HOME_SUMMARY),
+                         sorted(SOURCE_HOME_JOURNEY_SHARDS))
+        # The mixed-version step fails on its own receipt; the other shards summarize.
+        self.assertEqual({shard for shard, ran in runs.items() if SOURCE_HOME_SUMMARY in ran}, {"core", "two-home"})
+        for old, new in (("if: matrix.shard == 'all' || matrix.shard == 'two-home'",
+                          "if: matrix.shard == 'all' || matrix.shard == 'core'"),
+                         ("matrix.os == 'ubuntu-24.04' && matrix.shard == 'core'",
+                          "matrix.os == 'ubuntu-24.04' && matrix.shard == 'two-home'"),
+                         ("name: local-carrier setup smoke\n        if: matrix.shard == 'all' || matrix.shard == 'core'\n",
+                          "name: local-carrier setup smoke\n"),
+                         ("&& matrix.shard == 'mixed-version' &&", "&& matrix.shard == 'released' &&"),
+                         ("&& '[\"core\", \"two-home\", \"mixed-version\"]' ||", "&& '[\"core\", \"two-home\"]' ||"),
+                         ("|| '[\"core\", \"two-home\"]') }}", "|| '[\"core\", \"two-home\", \"mixed-version\"]') }}")):
+            with self.subTest(new=new):
+                self.assertIn(old, SOURCE)
+                with self.assertRaises(AssertionError):
+                    validate_source_home_shards(SOURCE.replace(old, new, 1))
+
+    def test_arm_row_runs_every_journey_group_unsharded(self):
+        block = JOBS["source-home-linux-arm64"]
+        self.assertEqual(field(block, "name"), "source-home-linux (${{ matrix.check_name || matrix.os }})")
+        self.assertIn("- os: ubuntu-22.04-arm\n            check_name: ubuntu-24.04-arm\n            shard: all\n", block)
+        for event, ref, ref_type, override in SHARD_EVENTS:
+            runs = source_home_runs(SOURCE, "source-home-linux-arm64", event, ref, ref_type, override)
+            with self.subTest(event=event, ref=ref, override=override):
+                self.assertEqual(list(runs), ["all"])
+                self.assertEqual(set(runs["all"]), ARM_JOURNEY_STEPS | {SOURCE_HOME_SUMMARY})
+
+    def test_no_step_gains_a_skip_or_continue_on_error(self):
+        workflow = steps("source-home-linux")
+        named = [step_name(step) for step in workflow if step.startswith("name: ")]
+        self.assertEqual(len(named), len(set(named)))
+        self.assertLessEqual(set(SOURCE_HOME_JOURNEY_SHARDS) | {SOURCE_HOME_SUMMARY}, set(named))
+        for step in workflow:
+            self.assertNotIn("continue-on-error", step, step_name(step))
+            # Only journey steps and the summary choose a shard; every setup step runs in each.
+            if "matrix.shard" in step_guard(step):
+                self.assertIn(step_name(step), {*SOURCE_HOME_JOURNEY_SHARDS, SOURCE_HOME_SUMMARY})
+        self.assertNotRegex(JOBS["source-home-linux"], r"(?m)^    continue-on-error:")
+        # Shard artifacts get distinct names; the ARM row (all) keeps its established names.
+        for name in ("source-home-journeys-${{ matrix.os }}" + SHARD_SUFFIX,
+                     "source-home-linux-${{ matrix.os }}" + SHARD_SUFFIX + "-logs"):
+            self.assertIn("name: " + name + "\n", JOBS["source-home-linux"])
+        self.assertEqual(field(JOBS["source-home-linux"], "fail-fast"), "false")
+
+    def test_shard_summaries_require_exactly_the_unsharded_results(self):
+        summary, = [step for step in steps("source-home-linux") if step_name(step) == SOURCE_HOME_SUMMARY]
+        flags = ("CI_CORE_JOURNEYS", "CI_TWO_HOME_MESSAGES", "CI_CARRIER_GET", "CI_FINITE_MEMORY", "CI_MODEL_REPAIR_JOURNEY")
+
+        def shard_environment(job, runner, shard):
+            context = event_context(*QUEUE, **{"matrix.os": runner, "matrix.shard": shard})
+            env = {name: str(evaluate(field(summary, name), context)).lower() for name in flags}
+            env["CI_TWO_HOME_NETWORK_MATRIX"] = field(JOBS[job], "CI_TWO_HOME_NETWORK_MATRIX").strip("'")
+            return env
+
+        # The summaries before sharding: the x86 job required every group, the ARM job the same
+        # without the x86-only carrier Get, finite memory and model repair.
+        unsharded_x86 = {"CI_TWO_HOME_MESSAGES": "true", "CI_CARRIER_GET": "true", "CI_FINITE_MEMORY": "true",
+                         "CI_MODEL_REPAIR_JOURNEY": "true", "CI_TWO_HOME_NETWORK_MATRIX": "true"}
+        unsharded_arm = {"CI_TWO_HOME_MESSAGES": "true", "CI_CARRIER_GET": "false", "CI_FINITE_MEMORY": "false",
+                         "CI_MODEL_REPAIR_JOURNEY": "false", "CI_TWO_HOME_NETWORK_MATRIX": "false"}
+        status, before, _ = run_installed_summary(unsharded_x86)
+        self.assertEqual(status, 1)
+        self.assertLessEqual({"two_home_community_post", "model_stop_get_different", "carrier_get",
+                              "finite_1gib_refusal", "engine_absent_home"}, before)
+        shards = {}
+        for shard in ("core", "two-home"):
+            status, names, stderr = run_installed_summary(shard_environment("source-home-linux", "ubuntu-24.04", shard))
+            # Empty evidence: every shard fails rather than passing vacuously.
+            self.assertEqual(status, 1, stderr)
+            self.assertIn("installed journey acceptance is incomplete", stderr)
+            shards[shard] = names
+        self.assertEqual(shards["core"] | shards["two-home"], before)
+        self.assertFalse(shards["core"] & shards["two-home"])
+        self.assertEqual(shards["two-home"], {name for name in before if name.startswith("two_home_")})
+        status, arm, _ = run_installed_summary(shard_environment("source-home-linux-arm64", "ubuntu-22.04-arm", "all"))
+        self.assertEqual(status, 1)
+        self.assertEqual(arm, run_installed_summary(unsharded_arm)[1])
+
+    def test_summary_refuses_a_shard_that_requires_nothing_or_misplaces_core_results(self):
+        for environment, message in (
+                ({"CI_CORE_JOURNEYS": "false", "CI_TWO_HOME_MESSAGES": "false"}, "no journey to require"),
+                ({"CI_CORE_JOURNEYS": "false", "CI_TWO_HOME_MESSAGES": "true", "CI_CARRIER_GET": "true"}, "belong to the core"),
+                ({"CI_CORE_JOURNEYS": "false", "CI_TWO_HOME_MESSAGES": "true", "CI_FINITE_MEMORY": "true"}, "belong to the core"),
+                ({"CI_CORE_JOURNEYS": "false", "CI_TWO_HOME_MESSAGES": "true", "CI_MODEL_REPAIR_JOURNEY": "true"}, "belong to the core")):
+            with self.subTest(environment=environment):
+                status, names, stderr = run_installed_summary(environment)
+                self.assertEqual(status, 1)
+                self.assertIn(message, stderr)
+                self.assertIsNone(names)
+        # Any value but the exact word false keeps the core journeys required.
+        for value in ("", "False", "0", "no"):
+            with self.subTest(value=value):
+                status, names, _ = run_installed_summary({"CI_CORE_JOURNEYS": value})
+                self.assertEqual(status, 1)
+                self.assertIn("engine_absent_home", names)
+
+    def test_required_fails_when_any_shard_fails_or_the_job_is_skipped(self):
+        # needs.<job>.result of a matrix job is failure when any row fails, cancelled when one
+        # is cancelled, and success only when every row succeeded.
+        self.assertIn("source-home-linux", field(JOBS["required"], "needs").strip("[]").split(", "))
+        checker = ReleasePolicyTests("test_every_job_is_in_required")
+        queue = event_context(*QUEUE)
+        self.assertEqual(checker.run_required(queue, {}), 0)
+        for result in ("failure", "cancelled", "skipped"):
+            with self.subTest(result=result):
+                self.assertEqual(checker.run_required(queue, {"source-home-linux": result}), 1)
 
 
 if __name__ == "__main__":

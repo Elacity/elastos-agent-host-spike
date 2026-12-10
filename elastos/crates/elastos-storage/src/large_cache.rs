@@ -45,8 +45,11 @@ struct CacheEntry {
     path: String,
     /// Size in bytes
     size: u64,
-    /// Last access timestamp (Unix epoch seconds)
-    last_accessed: u64,
+    /// Position in the access sequence, used for LRU order: higher is more recent.
+    /// Older builds stored Unix epoch seconds under the same name; those values load
+    /// unchanged and rank below every new access (see `CacheIndex::seed_access_seq`).
+    #[serde(rename = "last_accessed")]
+    access_seq: u64,
 }
 
 /// Persistent cache index
@@ -56,6 +59,26 @@ struct CacheIndex {
     entries: HashMap<String, CacheEntry>,
     /// Total size of all cached files
     total_size: u64,
+    /// Next access sequence value; derived from the entries on load, never stored
+    #[serde(skip)]
+    next_access_seq: u64,
+}
+
+impl CacheIndex {
+    /// Start the sequence above every loaded value, so entries read from disk keep
+    /// their order among themselves and rank below any access made from now on.
+    fn seed_access_seq(&mut self) {
+        let max = self.entries.values().map(|e| e.access_seq).max();
+        self.next_access_seq = max.unwrap_or(0).saturating_add(1);
+    }
+
+    /// Take the next sequence value. Callers hold the index write lock, so the order
+    /// of values is the order of accesses, whatever the wall clock does.
+    fn next_access_seq(&mut self) -> u64 {
+        let seq = self.next_access_seq;
+        self.next_access_seq = seq.saturating_add(1);
+        seq
+    }
 }
 
 /// Large file cache with LRU eviction
@@ -90,16 +113,18 @@ impl LargeFileCache {
     async fn load_index(cache_dir: &Path) -> Result<CacheIndex> {
         let index_path = cache_dir.join("index.json");
 
-        if index_path.exists() {
+        let mut index = if index_path.exists() {
             let data = tokio::fs::read_to_string(&index_path)
                 .await
                 .map_err(|e| ElastosError::Storage(format!("Failed to read cache index: {}", e)))?;
 
             serde_json::from_str(&data)
-                .map_err(|e| ElastosError::Storage(format!("Failed to parse cache index: {}", e)))
+                .map_err(|e| ElastosError::Storage(format!("Failed to parse cache index: {}", e)))?
         } else {
-            Ok(CacheIndex::default())
-        }
+            CacheIndex::default()
+        };
+        index.seed_access_seq();
+        Ok(index)
     }
 
     /// Save index to disk
@@ -136,15 +161,15 @@ impl LargeFileCache {
         }
     }
 
-    /// Get the path to a cached file, updating access time
+    /// Get the path to a cached file, marking it as the most recently used
     pub async fn get(&self, cid: &str) -> Option<PathBuf> {
         let mut index = self.index.write().await;
+        let seq = index.next_access_seq();
 
         if let Some(entry) = index.entries.get_mut(cid) {
             let path = self.config.cache_dir.join(&entry.path);
             if path.exists() {
-                // Update access time
-                entry.last_accessed = current_timestamp();
+                entry.access_seq = seq;
                 drop(index);
                 let _ = self.save_index().await;
                 return Some(path);
@@ -198,7 +223,7 @@ impl LargeFileCache {
             cid: cid.to_string(),
             path: cid.to_string(),
             size,
-            last_accessed: current_timestamp(),
+            access_seq: index.next_access_seq(),
         };
 
         index.total_size += size;
@@ -221,9 +246,10 @@ impl LargeFileCache {
             return Ok(());
         }
 
-        // Collect entries sorted by last_accessed (oldest first)
+        // Least recently used first; equal values (only possible from an index other
+        // writers shared) fall back to CID order rather than HashMap order
         let mut entries: Vec<_> = index.entries.values().cloned().collect();
-        entries.sort_by_key(|e| e.last_accessed);
+        entries.sort_by(|a, b| (a.access_seq, &a.cid).cmp(&(b.access_seq, &b.cid)));
 
         let target_size = self.config.max_size_bytes.saturating_sub(new_size);
         let mut to_remove = Vec::new();
@@ -299,14 +325,6 @@ pub struct CacheStats {
     pub max_size: u64,
 }
 
-/// Get current Unix timestamp in seconds
-fn current_timestamp() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -376,9 +394,6 @@ mod tests {
         cache.register(cid1, 100).await.unwrap();
         assert!(cache.contains(cid1).await);
 
-        // Wait to ensure different timestamps (timestamps are in seconds)
-        tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
-
         // Add second file (100 bytes)
         let cid2 = "QmSecond100";
         tokio::fs::write(cache.temp_path(cid2), vec![0u8; 100])
@@ -387,11 +402,11 @@ mod tests {
         cache.register(cid2, 100).await.unwrap();
         assert!(cache.contains(cid2).await);
 
-        // Wait and access first to update its timestamp (making it newer than second)
-        tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
+        // Access first, making it more recently used than second (no sleep needed:
+        // order comes from the access sequence, not the wall clock)
         cache.get(cid1).await;
 
-        // Add third file (200 bytes) - should evict second (oldest access time)
+        // Add third file (200 bytes) - should evict second (least recently used)
         let cid3 = "QmThird200";
         tokio::fs::write(cache.temp_path(cid3), vec![0u8; 200])
             .await
@@ -402,8 +417,142 @@ mod tests {
         assert!(cache.contains(cid3).await);
         // First should still exist (accessed more recently than second)
         assert!(cache.contains(cid1).await);
-        // Second should be evicted (oldest access time)
+        // Second should be evicted (least recently used)
         assert!(!cache.contains(cid2).await);
+    }
+
+    /// Write `size` bytes to the temp path of `cid` and register it.
+    async fn put(cache: &LargeFileCache, cid: &str, size: usize) {
+        tokio::fs::write(cache.temp_path(cid), vec![0u8; size])
+            .await
+            .unwrap();
+        cache.register(cid, size as u64).await.unwrap();
+    }
+
+    /// A 300-byte cache over `dir`, loading any index already there.
+    async fn small_cache(dir: &Path) -> LargeFileCache {
+        let config = LargeCacheConfig {
+            cache_dir: dir.to_path_buf(),
+            max_size_bytes: 300,
+        };
+        LargeFileCache::new(config).await.unwrap()
+    }
+
+    /// The index exactly as the earlier wall-clock build wrote it (serde_json pretty
+    /// print, `last_accessed` in Unix epoch seconds), with both files present on disk.
+    async fn write_old_index(dir: &Path, first: (&str, u64), second: (&str, u64)) {
+        for cid in [first.0, second.0] {
+            tokio::fs::write(dir.join(cid), vec![0u8; 100])
+                .await
+                .unwrap();
+        }
+        let index = format!(
+            r#"{{
+  "entries": {{
+    "{a}": {{
+      "cid": "{a}",
+      "path": "{a}",
+      "size": 100,
+      "last_accessed": {ta}
+    }},
+    "{b}": {{
+      "cid": "{b}",
+      "path": "{b}",
+      "size": 100,
+      "last_accessed": {tb}
+    }}
+  }},
+  "total_size": 200
+}}"#,
+            a = first.0,
+            ta = first.1,
+            b = second.0,
+            tb = second.1,
+        );
+        tokio::fs::write(dir.join("index.json"), index)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_large_cache_order_survives_restart() {
+        let temp = tempdir().unwrap();
+        {
+            let cache = small_cache(temp.path()).await;
+            put(&cache, "QmFirst100", 100).await;
+            put(&cache, "QmSecond100", 100).await;
+            assert!(cache.get("QmFirst100").await.is_some());
+        }
+
+        // A fresh cache over the same directory reloads the index from disk.
+        let cache = small_cache(temp.path()).await;
+        put(&cache, "QmThird200", 200).await;
+
+        assert!(cache.contains("QmThird200").await);
+        assert!(cache.contains("QmFirst100").await);
+        assert!(!cache.contains("QmSecond100").await);
+    }
+
+    /// An entry was last used while the wall clock ran ahead; the clock then stepped
+    /// back (the WSL2 time-sync shape). A later access must still rank as newer.
+    #[tokio::test]
+    async fn test_large_cache_clock_step_back_keeps_order() {
+        let temp = tempdir().unwrap();
+        let ahead = 4_000_000_000; // year 2096: a stamp from a clock far ahead of now
+        write_old_index(temp.path(), ("QmFirst100", 1), ("QmSecond100", ahead)).await;
+
+        let cache = small_cache(temp.path()).await;
+        assert!(cache.get("QmFirst100").await.is_some());
+        put(&cache, "QmThird200", 200).await;
+
+        assert!(cache.contains("QmThird200").await);
+        assert!(cache.contains("QmFirst100").await);
+        assert!(!cache.contains("QmSecond100").await);
+    }
+
+    /// Accesses that land in the same wall-clock second keep their order: every round
+    /// runs with no sleep, so a one-second stamp would tie and leave the pick to
+    /// HashMap order (about one round in two). Thirty-two rounds make a pass by luck
+    /// about one in four billion.
+    #[tokio::test]
+    async fn test_large_cache_same_second_accesses_keep_order() {
+        for _ in 0..32 {
+            let temp = tempdir().unwrap();
+            let cache = small_cache(temp.path()).await;
+            put(&cache, "QmFirst100", 100).await;
+            put(&cache, "QmSecond100", 100).await;
+            assert!(cache.get("QmFirst100").await.is_some());
+            put(&cache, "QmThird200", 200).await;
+
+            assert!(cache.contains("QmFirst100").await);
+            assert!(!cache.contains("QmSecond100").await);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_large_cache_loads_old_index() {
+        let temp = tempdir().unwrap();
+        write_old_index(
+            temp.path(),
+            ("QmOlder100", 1_764_000_000),
+            ("QmNewer100", 1_764_000_060),
+        )
+        .await;
+
+        let cache = small_cache(temp.path()).await;
+        let stats = cache.stats().await;
+        assert_eq!(stats.entry_count, 2);
+        assert_eq!(stats.total_size, 200);
+        assert!(cache.contains("QmOlder100").await);
+        assert!(cache.contains("QmNewer100").await);
+
+        // The old stamps still order the old entries: the older one goes first.
+        put(&cache, "QmThird100", 100).await;
+        put(&cache, "QmFourth100", 100).await;
+        assert!(!cache.contains("QmOlder100").await);
+        assert!(cache.contains("QmNewer100").await);
+        assert!(cache.contains("QmThird100").await);
+        assert!(cache.contains("QmFourth100").await);
     }
 
     #[tokio::test]

@@ -2,6 +2,7 @@
 
 use elastos_server::binaries::checked_native_provider;
 
+mod build_cmd;
 mod capsule_cmd;
 mod capsule_publish_cmd;
 mod chat_cmd;
@@ -31,7 +32,7 @@ mod test_support;
 mod trust_cmd;
 mod webspace_cmd;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use security_cmd::{EmergencyCommand, TlsCommand};
 #[cfg(unix)]
 use std::io::IsTerminal;
@@ -98,6 +99,13 @@ fn should_isolate_process_group(argv: &[String]) -> bool {
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
+}
+
+/// `elastos setup --host-trust` (#388 A1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum HostTrustArg {
+    Everyday,
+    WciOperated,
 }
 
 #[derive(Subcommand)]
@@ -339,9 +347,13 @@ enum Commands {
 
     /// Launch Home
     Home {
-        /// Open local Home in the default web browser
+        /// Start local Home and open it in the default web browser
         #[arg(long, conflicts_with_all = &["status", "json", "cli_launch_token"])]
         browser: bool,
+
+        /// Run Home in this terminal without opening a web browser
+        #[arg(long, requires = "browser")]
+        no_open: bool,
 
         /// Print a local Home-state probe without opening the home-cli surface
         #[arg(long)]
@@ -387,9 +399,16 @@ enum Commands {
         /// Name of the capsule to create
         name: String,
 
-        /// Capsule type: wasm (default) or content/data object
+        /// Capsule type: wasm (default), bus2 (draft), or content/data object
         #[arg(long, default_value = "wasm")]
         r#type: String,
+    },
+
+    /// Build a Bus v2 capsule in a directory
+    #[command(name = "build-capsule")]
+    BuildCapsule {
+        /// Capsule directory
+        dir: PathBuf,
     },
 
     /// Open a shared capsule by URI through content availability
@@ -469,6 +488,16 @@ enum Commands {
         key: Option<std::path::PathBuf>,
     },
 
+    /// Sign a bundle's CID with this Home's publisher key
+    #[command(name = "sign-bundle", hide = true)]
+    SignBundle {
+        /// The bundle's folder
+        folder: PathBuf,
+        /// Signature file to write. It must sit outside the folder.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+
     /// Put a signed bundle into this Home's store of bundles named by CID
     #[command(name = "stage-bundle", hide = true)]
     StageBundle {
@@ -531,6 +560,18 @@ enum Commands {
         /// before the Home first starts; a Home keeps a network it joined.
         #[arg(long)]
         isolated: bool,
+
+        /// Operator: whether this host is WCI-operated (#388). Only a
+        /// WCI-operated host serves custody, pool sessions or seals for
+        /// others. Takes effect at the next clean start.
+        #[arg(long, hide = true, value_enum, conflicts_with = "browser")]
+        host_trust: Option<HostTrustArg>,
+
+        /// Operator: the most bytes of other parties' custody data this
+        /// WCI-operated host keeps, across all its pools. Required with
+        /// `--host-trust wci-operated`.
+        #[arg(long, hide = true, requires = "host_trust")]
+        max_storage_bytes: Option<u64>,
     },
 
     /// Manage trusted release sources
@@ -724,6 +765,15 @@ pub(crate) enum NodePeerCommand {
         /// Allow this DID to request a safe operator action on this runtime
         #[arg(long = "allow")]
         allow: Vec<String>,
+        /// Provider targets this peer hosts (comma-separated, repeatable), e.g. custody,chain
+        #[arg(long = "provides", value_delimiter = ',')]
+        provides: Vec<String>,
+        /// kubo libp2p PeerID of this peer's IPFS node
+        #[arg(long = "ipfs-peer-id")]
+        ipfs_peer_id: Option<String>,
+        /// Dialable kubo swarm multiaddr for this peer (repeatable)
+        #[arg(long = "ipfs-addr")]
+        ipfs_addr: Vec<String>,
         /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -1271,23 +1321,28 @@ impl std::io::Write for ConditionalStderrWriter {
 // ---------------------------------------------------------------------------
 
 #[cfg(unix)]
-static NOFILE_RAISE: std::sync::OnceLock<Result<(u64, u64), String>> = std::sync::OnceLock::new();
+static NOFILE_RAISE: std::sync::OnceLock<Result<(libc::rlim_t, libc::rlim_t), String>> =
+    std::sync::OnceLock::new();
 
 /// macOS refuses a soft RLIMIT_NOFILE above OPEN_MAX (10240) even when the
 /// hard limit reads as unlimited; Linux gets the same sane ceiling.
 #[cfg(unix)]
-const NOFILE_SOFT_CAP: u64 = 10240;
+const NOFILE_SOFT_CAP: libc::rlim_t = 10240;
 
 /// New soft limit, or None when the current one is already high enough.
 #[cfg(unix)]
-fn nofile_soft_target(soft: u64, hard: u64, cap: u64) -> Option<u64> {
+fn nofile_soft_target(
+    soft: libc::rlim_t,
+    hard: libc::rlim_t,
+    cap: libc::rlim_t,
+) -> Option<libc::rlim_t> {
     let target = hard.min(cap);
     (target > soft).then_some(target)
 }
 
 /// Returns (before, after) soft limits.
 #[cfg(unix)]
-fn raise_nofile_soft_limit() -> Result<(u64, u64), String> {
+fn raise_nofile_soft_limit() -> Result<(libc::rlim_t, libc::rlim_t), String> {
     let mut limit = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
@@ -1308,6 +1363,10 @@ fn raise_nofile_soft_limit() -> Result<(u64, u64), String> {
 }
 
 fn main() -> anyhow::Result<()> {
+    #[cfg(unix)]
+    if provider::child::watch_reexec().map_err(anyhow::Error::msg)? {
+        return Ok(());
+    }
     // Ubuntu's default umask 0002 made files a later update refuses as
     // group-writable (#279). Drop group/world write before any thread starts and
     // keep any stricter bits the caller set (for example 077).
@@ -1376,9 +1435,6 @@ async fn run() -> anyhow::Result<()> {
 
     elastos_server::update_controller::watch_parent()?;
 
-    // Install rustls crypto provider (ring)
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     // Initialize logging — uses ConditionalStderr so interactive VMs can suppress output.
     tracing_subscriber::fmt()
         .with_writer(ConditionalStderr)
@@ -1387,6 +1443,9 @@ async fn run() -> anyhow::Result<()> {
                 .add_directive("elastos=info".parse().expect("valid tracing directive")),
         )
         .init();
+
+    // aws-lc-rs for this process. ELASTOS_TLS_PQ=off keeps classical groups.
+    elastos_server::tls_provider::install_process_provider()?;
 
     // Logged once, by the Runtime-starting commands only, to keep CLI output clean.
     #[cfg(unix)]
@@ -1406,6 +1465,7 @@ async fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let command = cli.command.unwrap_or(Commands::Home {
         browser: false,
+        no_open: false,
         status: false,
         json: false,
         cli_launch_token: false,
@@ -1494,12 +1554,13 @@ async fn run() -> anyhow::Result<()> {
 
         Commands::Home {
             browser,
+            no_open,
             status,
             json,
             cli_launch_token,
         } => {
             if browser {
-                return gateway_entry::run_browser_home().await;
+                return gateway_entry::run_browser_home(no_open).await;
             }
             return home_cmd::run(status, json, cli_launch_token).await;
         }
@@ -1535,6 +1596,10 @@ async fn run() -> anyhow::Result<()> {
 
         Commands::Init { name, r#type } => {
             init_cmd::run_init(name, r#type)?;
+        }
+
+        Commands::BuildCapsule { dir } => {
+            build_cmd::run(dir)?;
         }
 
         Commands::Open { uri, browser, port } => {
@@ -1575,6 +1640,10 @@ async fn run() -> anyhow::Result<()> {
 
         Commands::SignPayload { domain, key } => {
             trust_cmd::run_sign_payload(domain, key)?;
+        }
+
+        Commands::SignBundle { folder, out } => {
+            trust_cmd::run_sign_bundle(folder, out)?;
         }
 
         Commands::StageBundle {
@@ -1690,10 +1759,21 @@ async fn run() -> anyhow::Result<()> {
             prerequisites_only,
             media_tools_dir,
             isolated,
+            host_trust,
+            max_storage_bytes,
         } => {
             if browser {
                 setup::enable_browser().await?;
                 return Ok(());
+            }
+            if let Some(host_trust) = host_trust {
+                setup::choose_host_trust(
+                    match host_trust {
+                        HostTrustArg::Everyday => setup::HostTrustChoice::Everyday,
+                        HostTrustArg::WciOperated => setup::HostTrustChoice::WciOperated,
+                    },
+                    max_storage_bytes,
+                )?;
             }
             if isolated {
                 setup::choose_isolated_collaboration()?;
@@ -1820,8 +1900,10 @@ fn print_first_run_welcome(data_dir: &std::path::Path) {
     println!();
 }
 
-async fn setup_server_infrastructure() -> anyhow::Result<server_infra::ServerInfrastructure> {
-    server_infra::setup_server_infrastructure().await
+async fn setup_server_infrastructure(
+    runtime: &Runtime,
+) -> anyhow::Result<server_infra::ServerInfrastructure> {
+    server_infra::setup_server_infrastructure(runtime).await
 }
 
 // z32_encode removed — now using iroh::PublicKey::to_string() directly for node IDs.
@@ -1908,7 +1990,8 @@ async fn get_content_registry_with_local_ipfs_backend(
         sources::default_data_dir(),
         Arc::downgrade(&registry),
     ));
-    registry.register(content.clone()).await;
+    elastos_server::provider_claims::register_builtin(&registry, "content", content.clone())
+        .await?;
     registry.register_sub_provider("content", content).await?;
     Ok((registry, ipfs_bridge))
 }
@@ -1960,178 +2043,190 @@ async fn serve_web_capsule(
         None
     };
 
-    let infra = setup_server_infrastructure().await?;
-    let mut collaboration_service = infra.collaboration_service;
-    let mut carrier_service = infra.carrier_service;
+    let infra = setup_server_infrastructure(&runtime).await?;
+    let shutdown_registry = infra.provider_registry.clone();
     let runtime = Arc::new(runtime);
-    let docs_dir = std::env::current_dir().ok().and_then(|d| {
-        let docs = d.join("..");
-        if docs.join("ROADMAP.md").exists() {
-            Some(docs)
-        } else {
-            None
-        }
-    });
-
-    // Resolve viewer: if manifest has a viewer field, serve viewer as web root
-    // and data capsule files at /capsule-data/
-    let (serve_dir, data_dir) = match manifest.as_ref().and_then(|m| m.viewer.as_ref()) {
-        Some(viewer_path) => {
-            // Try relative path first (e.g. "../gba-emulator"), then search standard locations
-            let relative_dir = capsule_dir.join(viewer_path);
-            let viewer_dir = if relative_dir.exists() {
-                relative_dir.canonicalize().unwrap_or(relative_dir)
+    let session_runtime = Arc::clone(&runtime);
+    let result = async move {
+        let mut collaboration_service = infra.collaboration_service;
+        let mut carrier_service = infra.carrier_service;
+        let runtime = session_runtime;
+        let docs_dir = std::env::current_dir().ok().and_then(|d| {
+            let docs = d.join("..");
+            if docs.join("ROADMAP.md").exists() {
+                Some(docs)
             } else {
-                elastos_server::ipfs::find_viewer_dir(viewer_path)?
-            };
-            tracing::info!("Viewer capsule: {}", viewer_dir.display());
-            tracing::info!("Data capsule: {}", capsule_dir.display());
-            (viewer_dir, Some(capsule_dir.clone()))
-        }
-        None => (capsule_dir.clone(), None),
-    };
-
-    // Create sessions
-    let shell_session = infra
-        .session_registry
-        .create_session(session::SessionType::Shell, None)
-        .await;
-    let app_session = infra
-        .session_registry
-        .create_session(session::SessionType::Capsule, None)
-        .await;
-
-    // Set a stable owner so storage paths persist across server restarts.
-    // Without this, session_user_id() hashes the random session ID, creating
-    // a new storage directory each time the server starts.
-    let stable_owner = manifest
-        .as_ref()
-        .map(|m| m.name.clone())
-        .unwrap_or_else(|| "local".to_string());
-    infra
-        .session_registry
-        .get_session_mut(&app_session.token, |s| {
-            s.owner = Some(stable_owner);
-        })
-        .await;
-
-    // Spawn shell capsule (decision engine for capability requests)
-    let _shell_child = if let Some(shell_path) = find_installed_provider_binary("shell") {
-        let prepared = elastos_server::setup::verify_installed_component_start(
-            &elastos_server::sources::default_data_dir(),
-            "shell",
-            &shell_path,
-        )?;
-        let api_url = format!("http://{}", addr);
-        let (mut command, shell_mode) = serve_cmd::shell_capsule_command(
-            prepared.exec_path(),
-            &api_url,
-            &shell_session.token,
-            std::env::var("ELASTOS_SHELL_MODE").ok(),
-        );
-        prepared.attach_tokio(&mut command, false)?;
-        match command.spawn() {
-            Ok(child) => {
-                tracing::info!(
-                    "Spawned shell capsule (PID {}, mode={})",
-                    child.id().unwrap_or(0),
-                    shell_mode
-                );
-                Some(child)
-            }
-            Err(e) => {
-                tracing::warn!("Failed to spawn shell capsule: {}", e);
                 None
             }
-        }
-    } else {
-        tracing::info!("Shell capsule not found, skipping spawn");
-        None
-    };
+        });
 
-    let capsule_name = manifest
-        .as_ref()
-        .map(|m| m.name.as_str())
-        .unwrap_or("web-capsule");
-    let local_url = format!("http://{}", addr);
-    let mut public_tunnel = None;
-    let public_url = match public_preview_timeout_secs {
-        Some(timeout_secs) => match start_public_preview_tunnel(&local_url, timeout_secs).await {
-            Ok((tunnel, public_url)) => {
-                public_tunnel = Some(tunnel);
-                Some(public_url)
+        // Resolve viewer: if manifest has a viewer field, serve viewer as web root
+        // and data capsule files at /capsule-data/
+        let (serve_dir, data_dir) = match manifest.as_ref().and_then(|m| m.viewer.as_ref()) {
+            Some(viewer_path) => {
+                // Try relative path first (e.g. "../gba-emulator"), then search standard locations
+                let relative_dir = capsule_dir.join(viewer_path);
+                let viewer_dir = if relative_dir.exists() {
+                    relative_dir.canonicalize().unwrap_or(relative_dir)
+                } else {
+                    elastos_server::ipfs::find_viewer_dir(viewer_path)?
+                };
+                tracing::info!("Viewer capsule: {}", viewer_dir.display());
+                tracing::info!("Data capsule: {}", capsule_dir.display());
+                (viewer_dir, Some(capsule_dir.clone()))
             }
-            Err(err) => {
-                eprintln!(
+            None => (capsule_dir.clone(), None),
+        };
+
+        // Create sessions
+        let shell_session = infra
+            .session_registry
+            .create_session(session::SessionType::Shell, None)
+            .await;
+        let app_session = infra
+            .session_registry
+            .create_session(session::SessionType::Capsule, None)
+            .await;
+
+        // Set a stable owner so storage paths persist across server restarts.
+        // Without this, session_user_id() hashes the random session ID, creating
+        // a new storage directory each time the server starts.
+        let stable_owner = manifest
+            .as_ref()
+            .map(|m| m.name.clone())
+            .unwrap_or_else(|| "local".to_string());
+        infra
+            .session_registry
+            .get_session_mut(&app_session.token, |s| {
+                s.owner = Some(stable_owner);
+            })
+            .await;
+
+        // Spawn shell capsule (decision engine for capability requests)
+        let _shell_child = if let Some(shell_path) = find_installed_provider_binary("shell") {
+            let prepared = elastos_server::setup::verify_installed_component_start(
+                &elastos_server::sources::default_data_dir(),
+                "shell",
+                &shell_path,
+            )?;
+            let api_url = format!("http://{}", addr);
+            let (mut command, shell_mode) = serve_cmd::shell_capsule_command(
+                prepared.exec_path(),
+                &api_url,
+                &shell_session.token,
+                std::env::var("ELASTOS_SHELL_MODE").ok(),
+            );
+            prepared.attach_tokio(&mut command, false)?;
+            match command.spawn() {
+                Ok(child) => {
+                    tracing::info!(
+                        "Spawned shell capsule (PID {}, mode={})",
+                        child.id().unwrap_or(0),
+                        shell_mode
+                    );
+                    Some(child)
+                }
+                Err(e) => {
+                    tracing::warn!("Failed to spawn shell capsule: {}", e);
+                    None
+                }
+            }
+        } else {
+            tracing::info!("Shell capsule not found, skipping spawn");
+            None
+        };
+
+        let capsule_name = manifest
+            .as_ref()
+            .map(|m| m.name.as_str())
+            .unwrap_or("web-capsule");
+        let local_url = format!("http://{}", addr);
+        let mut public_tunnel = None;
+        let public_url = match public_preview_timeout_secs {
+            Some(timeout_secs) => match start_public_preview_tunnel(&local_url, timeout_secs).await
+            {
+                Ok((tunnel, public_url)) => {
+                    public_tunnel = Some(tunnel);
+                    Some(public_url)
+                }
+                Err(err) => {
+                    eprintln!(
                     "Note: public preview unavailable ({}). Continuing with local preview only.",
                     err
                 );
-                None
+                    None
+                }
+            },
+            None => None,
+        };
+
+        println!();
+        println!("Serving: {}", capsule_name);
+        println!("  Local preview: {}", local_url);
+        if let Some(public_url) = public_url.as_ref() {
+            println!("  Public preview: {}", public_url);
+        }
+        if public_url.is_some()
+            && (std::env::var("SSH_CLIENT").is_ok() || std::env::var("SSH_TTY").is_ok())
+        {
+            println!("  (remote session — public preview avoids port forwarding)");
+        } else if std::env::var("SSH_CLIENT").is_ok() || std::env::var("SSH_TTY").is_ok() {
+            println!("  (remote session — use port forwarding or open on the device itself)");
+        }
+        // Bind first; apply() prints the health or refusal line when the file check finishes.
+        println!();
+
+        if auto_open_browser {
+            open_browser(public_url.as_deref().unwrap_or(&local_url));
+        }
+
+        let server_result = api::server::start_server_with_sessions(api::server::ServerConfig {
+            runtime,
+            session_registry: infra.session_registry,
+            capability_manager: infra.capability_manager,
+            capability_store: infra.capability_store,
+            pending_store: infra.pending_store,
+            namespace_store: Some(infra.namespace_store),
+            provider_registry: Some(infra.provider_registry),
+            audit_log: Some(infra.audit_log),
+            identity_state: infra.identity_state,
+            docs_dir,
+            addr: addr.to_string(),
+            capsule_dir: Some(serve_dir),
+            data_dir,
+            local_apps_dir: Some(elastos_server::sources::default_data_dir()),
+            tls_config: None,
+            supervisor: None,
+            ready_tx: None,
+            attach_secret: None,
+            host_helpers: infra.host_helpers,
+            agents_only: false,
+            listener: None,
+        })
+        .await;
+
+        if let Some(tunnel) = public_tunnel {
+            let _ = tunnel.shutdown().await;
+        }
+        let collaboration_shutdown = async {
+            if let Some(service) = collaboration_service.as_mut() {
+                service.shutdown().await?;
             }
-        },
-        None => None,
-    };
-
-    println!();
-    println!("Serving: {}", capsule_name);
-    println!("  Local preview: {}", local_url);
-    if let Some(public_url) = public_url.as_ref() {
-        println!("  Public preview: {}", public_url);
-    }
-    if public_url.is_some()
-        && (std::env::var("SSH_CLIENT").is_ok() || std::env::var("SSH_TTY").is_ok())
-    {
-        println!("  (remote session — public preview avoids port forwarding)");
-    } else if std::env::var("SSH_CLIENT").is_ok() || std::env::var("SSH_TTY").is_ok() {
-        println!("  (remote session — use port forwarding or open on the device itself)");
-    }
-    // Bind first; apply() prints the health or refusal line when the file check finishes.
-    println!();
-
-    if auto_open_browser {
-        open_browser(public_url.as_deref().unwrap_or(&local_url));
-    }
-
-    let server_result = api::server::start_server_with_sessions(api::server::ServerConfig {
-        runtime,
-        session_registry: infra.session_registry,
-        capability_manager: infra.capability_manager,
-        capability_store: infra.capability_store,
-        pending_store: infra.pending_store,
-        namespace_store: Some(infra.namespace_store),
-        provider_registry: Some(infra.provider_registry),
-        audit_log: Some(infra.audit_log),
-        identity_state: infra.identity_state,
-        docs_dir,
-        addr: addr.to_string(),
-        capsule_dir: Some(serve_dir),
-        data_dir,
-        local_apps_dir: Some(elastos_server::sources::default_data_dir()),
-        tls_config: None,
-        supervisor: None,
-        ready_tx: None,
-        attach_secret: None,
-        host_helpers: infra.host_helpers,
-    })
-    .await;
-
-    if let Some(tunnel) = public_tunnel {
-        let _ = tunnel.shutdown().await;
-    }
-    let collaboration_shutdown = async {
-        if let Some(service) = collaboration_service.as_mut() {
-            service.shutdown().await?;
+            if let Some(service) = carrier_service.as_mut() {
+                service.shutdown().await?;
+            }
+            Ok::<(), anyhow::Error>(())
         }
-        if let Some(service) = carrier_service.as_mut() {
-            service.shutdown().await?;
-        }
-        Ok::<(), anyhow::Error>(())
+        .await;
+        server_result?;
+        collaboration_shutdown?;
+
+        Ok(())
     }
     .await;
-    server_result?;
-    collaboration_shutdown?;
-
-    Ok(())
+    elastos_server::provider_install::shutdown_approved_providers(&runtime, &shutdown_registry)
+        .await;
+    result
 }
 
 fn parse_tunnel_status_response(resp: serde_json::Value, op: &str) -> anyhow::Result<TunnelStatus> {
@@ -2590,10 +2685,13 @@ mod tests {
     #[test]
     fn nofile_soft_target_raises_to_capped_hard_limit() {
         use super::nofile_soft_target;
-        assert_eq!(nofile_soft_target(256, u64::MAX, 10240), Some(10240));
+        assert_eq!(
+            nofile_soft_target(256, libc::RLIM_INFINITY, 10240),
+            Some(10240)
+        );
         assert_eq!(nofile_soft_target(256, 4096, 10240), Some(4096));
         assert_eq!(nofile_soft_target(1024, 524288, 10240), Some(10240));
-        assert_eq!(nofile_soft_target(10240, u64::MAX, 10240), None);
+        assert_eq!(nofile_soft_target(10240, libc::RLIM_INFINITY, 10240), None);
         assert_eq!(nofile_soft_target(65536, 65536, 10240), None);
     }
     use clap::Parser;
@@ -2872,6 +2970,7 @@ mod tests {
             terminal.command,
             Some(super::Commands::Home {
                 browser: false,
+                no_open: false,
                 status: false,
                 json: false,
                 cli_launch_token: false
@@ -2898,13 +2997,104 @@ mod tests {
         }
     }
 
+    #[test]
+    fn home_browser_no_open_cli_contract() {
+        for args in [
+            vec!["elastos", "home", "--browser", "--no-open"],
+            vec!["elastos", "home", "--no-open", "--browser"],
+        ] {
+            let result = super::Cli::try_parse_from(&args);
+            assert!(
+                result.is_ok(),
+                "{args:?}: {:?}",
+                result.err().map(|error| error.to_string())
+            );
+        }
+        for args in [
+            vec!["elastos", "home", "--no-open"],
+            vec!["elastos", "home", "--browser", "--no-opne"],
+            vec!["elastos", "home", "--browser", "--no-open=true"],
+            vec!["elastos", "home", "--browser", "--no-open", "--status"],
+            vec!["elastos", "home", "--browser", "--no-open", "--json"],
+            vec!["elastos", "setup", "--browser", "--no-open"],
+            vec!["elastos", "gateway", "--no-open"],
+            vec!["elastos", "serve", "--no-open"],
+        ] {
+            assert!(super::Cli::try_parse_from(&args).is_err(), "{args:?}");
+        }
+        let help = super::Cli::try_parse_from(["elastos", "home", "--help"])
+            .err()
+            .expect("help exits through Clap")
+            .to_string();
+        assert!(help.contains("--no-open"), "{help}");
+    }
+
+    #[test]
+    fn home_browser_no_open_capability_probe_exits_with_help() {
+        let result =
+            super::Cli::try_parse_from(["elastos", "home", "--browser", "--no-open", "--help"])
+                .err()
+                .expect("capability probe must exit through Clap before startup");
+        assert_eq!(result.kind(), clap::error::ErrorKind::DisplayHelp);
+        assert_eq!(result.exit_code(), 0);
+        let unsupported =
+            super::Cli::try_parse_from(["elastos", "home", "--browser", "--no-opne", "--help"])
+                .err()
+                .expect("unknown option must fail before help");
+        assert_eq!(unsupported.kind(), clap::error::ErrorKind::UnknownArgument);
+        assert_eq!(unsupported.exit_code(), 2);
+    }
+
+    #[test]
+    fn home_browser_restart_marker_has_one_production_reader() {
+        // Structural guard: production may name this marker only at its setter
+        // and ready-callback reader. It catches another reader before startup,
+        // including one that would incorrectly bypass the port check.
+        fn visit(path: &std::path::Path, marker: &str, sites: &mut Vec<String>) {
+            for entry in std::fs::read_dir(path).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    if path.file_name().unwrap() != "tests" {
+                        visit(&path, marker, sites);
+                    }
+                } else if path.extension().is_some_and(|ext| ext == "rs")
+                    && path.file_name().unwrap() != "tests.rs"
+                {
+                    let source = std::fs::read_to_string(&path).unwrap();
+                    let production = source.split("\n#[cfg(test)]\nmod tests {").next().unwrap();
+                    for _ in production.match_indices(marker) {
+                        sites.push(path.file_name().unwrap().to_string_lossy().into_owned());
+                    }
+                }
+            }
+        }
+        let marker = format!("\"{}{}\"", "ELASTOS_UPDATE_", "RESTART");
+        let mut sites = Vec::new();
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap();
+        for entry in std::fs::read_dir(crates).unwrap() {
+            let source = entry.unwrap().path().join("src");
+            if source.is_dir() {
+                visit(&source, &marker, &mut sites);
+            }
+        }
+        sites.sort();
+        assert_eq!(sites, ["gateway_entry.rs", "update_controller.rs"]);
+    }
+
     #[cfg(unix)]
     #[test]
     fn home_browser_process_group_keeps_the_terminal_frontdoor_policy() {
         use std::io::IsTerminal;
 
         let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-        for args in [Vec::new(), vec!["home"], vec!["home", "--browser"]] {
+        for args in [
+            Vec::new(),
+            vec!["home"],
+            vec!["home", "--browser"],
+            vec!["home", "--browser", "--no-open"],
+        ] {
             let args = args.into_iter().map(str::to_string).collect::<Vec<_>>();
             assert_eq!(super::should_isolate_process_group(&args), !interactive);
         }

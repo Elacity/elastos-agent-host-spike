@@ -29,6 +29,7 @@ impl CustodyTestProcess {
             capabilities: Vec::new(),
             audit_events: Vec::new(),
             rights: Vec::new(),
+            engine_rights: Vec::new(),
         };
         let (child_in, stdin) = std::io::pipe().unwrap();
         let (stdout, child_out) = std::io::pipe().unwrap();
@@ -44,8 +45,8 @@ impl CustodyTestProcess {
             "custody protocol pipes must be above stdio"
         );
         let stdio = ChildStdio {
-            stdin: child_in.as_raw_fd(),
-            stdout: child_out.as_raw_fd(),
+            stdin: child_in.into(),
+            stdout: child_out.into(),
             to_child: stdin.try_clone().unwrap().into(),
             from_child: stdout.try_clone().unwrap().into(),
         };
@@ -57,7 +58,6 @@ impl CustodyTestProcess {
             stdio,
         )
         .unwrap_or_else(|error| panic!("fenced custody start: {error}"));
-        drop((child_in, child_out));
         Self {
             stdin,
             stdout,

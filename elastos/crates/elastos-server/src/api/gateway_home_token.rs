@@ -119,7 +119,7 @@ impl HomeLaunchContext {
             || self.selected_resource.trim().is_empty()
             || self.executable_actor.trim().is_empty()
             || self.authority_actor.trim().is_empty()
-            || self.selected_resource.len() > 256
+            || self.selected_resource.len() > crate::documents::DOCUMENT_URI_MAX_BYTES
             || self.executable_actor.len() > 256
             || self.authority_actor.len() > 256
             || (self.authority_actor != self.executable_actor
@@ -136,6 +136,8 @@ impl HomeLaunchContext {
 struct HomeLaunchTokenPayload {
     schema: String,
     launch_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    renewal_nonce: Option<String>,
     launch_context: HomeLaunchContext,
     iat: u64,
     exp: u64,
@@ -265,6 +267,61 @@ pub(crate) fn home_session_cookie_header_for_token(
         "/",
         secure,
     )
+}
+
+/// Session cookie for the published release. That release reads
+/// `{payload, signature, signer_did}` and refuses any other field. The
+/// response body stays the v1 launch token. Undo restarts that release with
+/// this cookie still in the browser; a v1 cookie never verifies, Home stays
+/// on the passkey gate, and the update rehearsal reloads until its wait ends.
+pub(in crate::api) fn home_session_cookie_header(
+    data_dir: &std::path::Path,
+    headers: &HeaderMap,
+    home_token: &str,
+    secure: bool,
+) -> anyhow::Result<HeaderValue> {
+    let token = legacy_session_cookie_token(data_dir, home_token)?;
+    home_session_cookie_header_for_token(headers, &token, secure)
+}
+
+pub(in crate::api) fn legacy_session_cookie_token(
+    data_dir: &std::path::Path,
+    token: &str,
+) -> anyhow::Result<String> {
+    let token = token.trim();
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(token)
+        .map_err(|_| anyhow::anyhow!("invalid home launch token encoding"))?;
+    let outer: serde_json::Value = serde_json::from_slice(&bytes)?;
+    if outer.get("v").is_none() {
+        serde_json::from_value::<HomeLaunchTokenEnvelope>(outer)
+            .map_err(|_| anyhow::anyhow!("invalid home launch token payload"))?;
+        return Ok(token.to_string());
+    }
+    let did = load_existing_gateway_runtime_did(data_dir)
+        .ok_or_else(|| anyhow::anyhow!("gateway identity is unavailable"))?;
+    let (_, verified) =
+        crate::auth::VerifiedLaunchTokenSigner::verify_with_payload(&bytes, &[did])?;
+    let payload: HomeLaunchTokenPayload = serde_json::from_value(
+        verified
+            .get("payload")
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("invalid home launch token payload"))?,
+    )
+    .map_err(|_| anyhow::anyhow!("invalid home launch token payload"))?;
+    let (signing_key, _) = elastos_identity::load_or_create_did(data_dir)?;
+    let canonical = serde_json::to_string(&serde_json::to_value(&payload)?)?;
+    let (signature, signer_did) = crate::crypto::domain_separated_sign(
+        &signing_key,
+        HOME_LAUNCH_TOKEN_DOMAIN,
+        canonical.as_bytes(),
+    );
+    let envelope = HomeLaunchTokenEnvelope {
+        payload,
+        signature,
+        signer_did,
+    };
+    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&envelope)?))
 }
 
 pub(crate) fn home_session_clear_cookie_header(
@@ -463,6 +520,23 @@ pub(in crate::api) fn local_home_launch_token_context(
     ))
 }
 
+/// Launch context for a signed agent stop that has no live request token: a
+/// failed-stop retry at start, or another admin signing a demoted owner's stop.
+/// One site holds both callers so the launch-context census stays tree-wide.
+pub(in crate::api) fn agent_stop_signer_context(
+    root: crate::auth::ResolvedPrincipalRoot,
+    principal_id: &str,
+    proof_binding_id: Option<String>,
+    kind: &str,
+) -> HomeLaunchTokenContext {
+    HomeLaunchTokenContext::resolved(
+        root,
+        format!("session:{kind}:{principal_id}"),
+        proof_binding_id,
+        format!("grant:{kind}:{principal_id}"),
+    )
+}
+
 pub(crate) fn uuid_like_token() -> String {
     let mut bytes = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut bytes);
@@ -536,7 +610,24 @@ pub(crate) fn issue_home_launch_token_for_auth_grant(
         &home_launch_auth_data_dir(data_dir),
         &grant.principal_id,
     )?;
+    require_grant_proof_binding_owner(&home_launch_auth_data_dir(data_dir), grant)?;
     issue_home_launch_token_for_verified_grant(data_dir, app, grant, root)
+}
+
+/// The stored grant names one principal, so its proof binding must be the
+/// record stored on that same principal. Runtime sign-in writes grants today,
+/// but a stored grant that names person B while carrying person A's proof
+/// binding must not mint B a token from A's record.
+fn require_grant_proof_binding_owner(
+    auth_data_dir: &std::path::Path,
+    grant: &elastos_runtime::auth::AuthSessionGrantV1,
+) -> anyhow::Result<()> {
+    let binding_owner =
+        crate::auth::load_principal_for_proof_binding(auth_data_dir, &grant.proof_binding_id)?;
+    if binding_owner.principal_id != grant.principal_id {
+        anyhow::bail!("auth session grant proof binding belongs to another principal");
+    }
+    Ok(())
 }
 
 /// The same issuer for a grant whose root verified recovery material proves,
@@ -611,7 +702,8 @@ pub(in crate::api) fn issue_home_agent_launch_token_with_context(
     context: &HomeLaunchTokenContext,
 ) -> anyhow::Result<String> {
     let issued_at = now_ts();
-    let expiry = grant_bound_token_expiry(data_dir, context, HOME_CAPSULE_ID, issued_at, 60)?;
+    let expiry = grant_bound_token_expiry(data_dir, context, HOME_CAPSULE_ID, issued_at, 60)
+        .map_err(GrantLookup::into_error)?;
     let token = issue_home_launch_token_at(
         data_dir,
         &HomeLaunchContext::projection(&format!("elastos://agent/{agent_id}"), executable_actor),
@@ -641,7 +733,6 @@ fn note_agent_launch_grant_minted(data_dir: &std::path::Path) {
 }
 
 #[cfg(test)]
-#[allow(dead_code)]
 pub(in crate::api) fn agent_launch_grants_minted_for_test(data_dir: &std::path::Path) -> u64 {
     AGENT_LAUNCH_GRANTS_MINTED
         .lock()
@@ -730,6 +821,24 @@ pub(in crate::api) fn issue_home_launch_token_at(
     issued_at: u64,
     grant_expires_at: LaunchExpiry,
 ) -> anyhow::Result<String> {
+    issue_home_launch_token_at_with_identity(
+        data_dir,
+        launch_context,
+        context,
+        issued_at,
+        grant_expires_at,
+        None,
+    )
+}
+
+fn issue_home_launch_token_at_with_identity(
+    data_dir: &std::path::Path,
+    launch_context: &HomeLaunchContext,
+    context: &HomeLaunchTokenContext,
+    issued_at: u64,
+    grant_expires_at: LaunchExpiry,
+    previous_launch_id: Option<&str>,
+) -> anyhow::Result<String> {
     #[cfg(test)]
     note_home_launch_signature_for_test(data_dir);
     launch_context.validate()?;
@@ -752,40 +861,32 @@ pub(in crate::api) fn issue_home_launch_token_at(
         LaunchExpiry::Prepared(expiry) => match bound {
             Ok(grant_exp) => grant_exp.min(expiry),
             Err(GrantLookup::NotActive) => issued_at.saturating_add(ttl).min(expiry),
-            Err(err) => return Err(err.into()),
+            Err(err) => return Err(err.into_error()),
         },
-        LaunchExpiry::Cap(expiry) => bound?.min(expiry),
-        LaunchExpiry::Grant => bound?,
+        LaunchExpiry::Cap(expiry) => bound.map_err(GrantLookup::into_error)?.min(expiry),
+        LaunchExpiry::Grant => bound.map_err(GrantLookup::into_error)?,
     };
+    crate::auth::prepare_principal_root_lifecycle(data_dir)?;
     let (signing_key, _did) = elastos_identity::load_or_create_did(data_dir)?;
-    let envelope = HomeLaunchTokenEnvelope {
-        payload: HomeLaunchTokenPayload {
-            schema: HOME_LAUNCH_TOKEN_SCHEMA.to_string(),
-            launch_id: format!("launch:{}", uuid_like_token()),
-            launch_context: launch_context.clone(),
-            iat: issued_at,
-            exp: expires_at,
-            principal_id: context.principal_id().to_string(),
-            session_id: context.session_id().to_string(),
-            proof_binding_id: context.proof_binding_id().map(ToString::to_string),
-            grant_id: context.grant_id().to_string(),
-            non_delegatable: true,
-        },
-        signature: String::new(),
-        signer_did: String::new(),
+    let payload = HomeLaunchTokenPayload {
+        schema: HOME_LAUNCH_TOKEN_SCHEMA.to_string(),
+        launch_id: previous_launch_id
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("launch:{}", uuid_like_token())),
+        renewal_nonce: previous_launch_id.map(|_| uuid_like_token()),
+        launch_context: launch_context.clone(),
+        iat: issued_at,
+        exp: expires_at,
+        principal_id: context.principal_id().to_string(),
+        session_id: context.session_id().to_string(),
+        proof_binding_id: context.proof_binding_id().map(ToString::to_string),
+        grant_id: context.grant_id().to_string(),
+        non_delegatable: true,
     };
-    let canonical = serde_json::to_string(&serde_json::to_value(&envelope.payload)?)?;
-    let (signature, signer_did) = crate::crypto::domain_separated_sign(
-        &signing_key,
-        HOME_LAUNCH_TOKEN_DOMAIN,
-        canonical.as_bytes(),
-    );
-    let envelope = HomeLaunchTokenEnvelope {
-        signature,
-        signer_did,
-        ..envelope
-    };
-    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&envelope)?))
+    let payload = serde_json::to_vec(&payload)?;
+    let bytes =
+        crate::signature_envelope::sign_envelope(&signing_key, &payload, HOME_LAUNCH_TOKEN_DOMAIN)?;
+    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
 }
 
 pub(super) fn grant_bound_token_expiry(
@@ -826,6 +927,22 @@ impl std::fmt::Display for GrantLookup {
 }
 
 impl std::error::Error for GrantLookup {}
+
+impl GrantLookup {
+    /// A session that is no longer active answers as a lapsed launch
+    /// (`HomeLaunchTokenError::SessionInactive`), so Home asks to reopen
+    /// (401) instead of answering an internal error. Other lookups keep
+    /// their own refusal.
+    pub(super) fn into_error(self) -> anyhow::Error {
+        match self {
+            GrantLookup::NotActive => {
+                tracing::warn!("home launch token auth session is not active");
+                anyhow::Error::from(HomeLaunchTokenError::SessionInactive)
+            }
+            other => anyhow::Error::from(other),
+        }
+    }
+}
 
 pub(super) fn grant_bound_expiry(
     data_dir: &std::path::Path,
@@ -991,13 +1108,14 @@ pub(crate) fn require_internal_shell_content_open_context(
 }
 
 /// The same signed grant check as its sibling, but it hands back the typed
-/// principal a bridge may run as. Agent launches use the same constructor
+/// principal a bridge may run as and the owner-checked document selection.
+/// Agent launches use the same constructor
 /// after their narrower grant check.
 pub(crate) fn require_internal_shell_launch_grant_principal(
     data_dir: &std::path::Path,
     headers: &HeaderMap,
     allowed_apps: &[&str],
-) -> anyhow::Result<crate::resource_bridge::BridgePrincipal> {
+) -> anyhow::Result<(crate::resource_bridge::BridgePrincipal, Option<String>)> {
     let required = require_home_launch_token_for_any_from_with_origin(
         data_dir,
         headers,
@@ -1005,8 +1123,24 @@ pub(crate) fn require_internal_shell_launch_grant_principal(
         None,
         HomeLaunchOriginPolicy::InternalShell,
     )?;
-    Ok(crate::resource_bridge::BridgePrincipal::from_grant(
-        &required.grant,
+    let selected = required.launch_context.selected_resource;
+    let document = if selected.contains("://") {
+        if required.launch_context.executable_actor != "documents" {
+            anyhow::bail!("document_launch_actor_mismatch");
+        }
+        // Admission checks current object eligibility after the single grant verification.
+        crate::documents::authorize_launch_uri(
+            &home_launch_auth_data_dir(data_dir),
+            required.context.principal_id(),
+            &selected,
+        )?;
+        Some(selected)
+    } else {
+        None
+    };
+    Ok((
+        crate::resource_bridge::BridgePrincipal::from_grant(&required.grant),
+        document,
     ))
 }
 
@@ -1076,6 +1210,7 @@ pub(crate) fn require_launch_bound_token(
         expected_did,
         &auth_data_dir,
         LaunchBound::Required,
+        false,
     )?;
     match internal_shell {
         true => require_internal_shell_origin(headers)?,
@@ -1304,7 +1439,11 @@ pub(super) fn require_gateway_launch(
         anyhow::bail!("invalid launch token");
     }
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&token)?;
-    let envelope: HomeLaunchTokenEnvelope = serde_json::from_slice(&bytes)?;
+    let did = load_existing_gateway_runtime_did(data_dir)
+        .ok_or_else(|| anyhow::anyhow!("gateway identity is unavailable"))?;
+    let (_, verified) =
+        crate::auth::VerifiedLaunchTokenSigner::verify_with_payload(&bytes, &[did])?;
+    let envelope: HomeLaunchTokenEnvelope = serde_json::from_value(verified)?;
     let launch = &envelope.payload.launch_context;
     let actor = &launch.executable_actor;
     if (actor == "home-cli" && launch.selected_resource == "home-launch") || actor == "home-shell" {
@@ -1439,6 +1578,23 @@ pub(in crate::api) fn launch_principal_root(
     )
 }
 
+/// The Wallet authority carried by an app capsule's own launch token.
+///
+/// Same rule as every other authority here: it comes from a verified launch
+/// token for one of the named capsules, never from the shape of a route. It
+/// exists because a creator capsule already mints this authority to publish --
+/// this only lets a read-only surface ask the same question without widening
+/// what the capsule may do.
+pub(in crate::api) fn require_app_runtime_wallet_authority(
+    data_dir: &std::path::Path,
+    headers: &HeaderMap,
+    allowed_apps: &[&str],
+) -> anyhow::Result<RuntimeWalletAuthority> {
+    let required = require_home_launch_token_for_any_from(data_dir, headers, allowed_apps, None)?;
+    refuse_agent_principal(&required.context)?;
+    runtime_wallet_authority(data_dir, &required)
+}
+
 pub(in crate::api) fn runtime_wallet_authority(
     _data_dir: &std::path::Path,
     required: &RequiredHomeLaunchToken,
@@ -1461,7 +1617,11 @@ pub(in crate::api) fn require_home_launch_token_binding(
     headers: &HeaderMap,
     allowed_apps: &[&str],
 ) -> anyhow::Result<RequiredHomeLaunchToken> {
-    require_home_launch_token_for_any_from(data_dir, headers, allowed_apps, None)
+    let required = require_home_launch_token_for_any_from(data_dir, headers, allowed_apps, None)?;
+    // Routes the front door exempts from `require_gateway_launch_for` (the
+    // wallet sign-in and WalletConnect transports) still reach this binding.
+    refuse_agent_principal(&required.context)?;
+    Ok(required)
 }
 
 fn require_home_launch_token_for_any_from(
@@ -1633,7 +1793,8 @@ pub(in crate::api) fn issue_launch_page_token(
 ) -> anyhow::Result<String> {
     let issued_at = now_ts();
     let ttl = LAUNCH_PAGE_TOKEN_TTL_SECS;
-    let expires_at = grant_bound_token_expiry(data_dir, context, HOME_CAPSULE_ID, issued_at, ttl)?;
+    let expires_at = grant_bound_token_expiry(data_dir, context, HOME_CAPSULE_ID, issued_at, ttl)
+        .map_err(GrantLookup::into_error)?;
     let bound = format!("{LAUNCH_BOUND}{id}/{content_name}/{binding}");
     let launch_context = HomeLaunchContext::projection(&bound, page);
     issue_home_launch_token_at(
@@ -1669,6 +1830,7 @@ fn require_home_launch_token_value_from_expected_did(
         expected_did,
         auth_data_dir,
         refused,
+        false,
     )
 }
 
@@ -1679,6 +1841,7 @@ fn verify_home_launch_token_value(
     expected_did: String,
     auth_data_dir: &std::path::Path,
     launch_bound: LaunchBound,
+    allow_expired: bool,
 ) -> anyhow::Result<RequiredHomeLaunchToken> {
     let token = token.trim();
     if token.is_empty() || token.len() > 16 * 1024 {
@@ -1687,12 +1850,13 @@ fn verify_home_launch_token_value(
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(token)
         .map_err(|_| anyhow::anyhow!("invalid home launch token encoding"))?;
-    require_launch_token_schema(&bytes)?;
-    let envelope: HomeLaunchTokenEnvelope = serde_json::from_slice(&bytes)
-        .map_err(|_| anyhow::anyhow!("invalid home launch token payload"))?;
     let expected_dids = vec![expected_did];
-    let signer = crate::auth::VerifiedLaunchTokenSigner::verify(&bytes, &expected_dids)
-        .map_err(|err| anyhow::anyhow!("invalid home launch token: {}", err))?;
+    let (signer, verified) =
+        crate::auth::VerifiedLaunchTokenSigner::verify_with_payload(&bytes, &expected_dids)
+            .map_err(|err| anyhow::anyhow!("invalid home launch token: {}", err))?;
+    require_launch_token_schema(&verified)?;
+    let envelope: HomeLaunchTokenEnvelope = serde_json::from_value(verified)
+        .map_err(|_| anyhow::anyhow!("invalid home launch token payload"))?;
     envelope.payload.launch_context.validate()?;
     let bound = envelope
         .payload
@@ -1711,6 +1875,14 @@ fn verify_home_launch_token_value(
     if !valid_home_launch_id(&envelope.payload.launch_id) {
         anyhow::bail!("home launch token has an invalid launch id");
     }
+    if envelope
+        .payload
+        .renewal_nonce
+        .as_ref()
+        .is_some_and(|nonce| nonce.len() != 32 || !nonce.chars().all(|ch| ch.is_ascii_hexdigit()))
+    {
+        anyhow::bail!("home launch token has an invalid renewal nonce");
+    }
     if !allowed_apps
         .iter()
         .any(|app| envelope.payload.launch_context.executable_actor == *app)
@@ -1718,7 +1890,7 @@ fn verify_home_launch_token_value(
         anyhow::bail!("home launch token is not authorized for this provider");
     }
     let now = now_ts();
-    if envelope.payload.exp <= now {
+    if envelope.payload.exp <= now && !allow_expired {
         return Err(anyhow::Error::from(HomeLaunchTokenError::Expired));
     }
     if envelope.payload.iat > now.saturating_add(60)
@@ -1788,7 +1960,8 @@ fn verify_home_launch_token_value(
                 None,
                 &envelope.payload.grant_id,
                 app,
-            )?;
+            )
+            .map_err(GrantLookup::into_error)?;
             if envelope.payload.exp > grant_exp {
                 anyhow::bail!("home launch token lifetime is invalid");
             }
@@ -1825,9 +1998,52 @@ fn verify_home_launch_token_value(
     })
 }
 
-fn require_launch_token_schema(bytes: &[u8]) -> anyhow::Result<()> {
-    let value: serde_json::Value = serde_json::from_slice(bytes)
-        .map_err(|_| anyhow::anyhow!("invalid home launch token payload"))?;
+/// Home renews the credential for its existing Browser window. The page,
+/// Internet-use scope and cleanup continue to share their original launch ID.
+pub(in crate::api) fn renew_browser_launch_for_home(
+    data_dir: &std::path::Path,
+    headers: &HeaderMap,
+    target: &str,
+    context: &HomeLaunchTokenContext,
+) -> anyhow::Result<Option<String>> {
+    let Some(previous) = single_browser_header(headers, "x-elastos-browser-renew-token")? else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        target == BROWSER_CAPSULE_ID,
+        "Browser renewal requires the Browser target"
+    );
+    let expected_did = load_existing_gateway_runtime_did(data_dir)
+        .ok_or_else(|| anyhow::anyhow!("gateway identity is unavailable"))?;
+    // Only this Home-authorized path accepts an expired credential. Its signed
+    // scope still needs the same active grant as the current Home authority.
+    let old = verify_home_launch_token_value(
+        data_dir,
+        previous,
+        &[BROWSER_CAPSULE_ID],
+        expected_did,
+        &home_launch_auth_data_dir(data_dir),
+        LaunchBound::Refused,
+        true,
+    )?;
+    anyhow::ensure!(
+        old.context == *context
+            && old.launch_context
+                == HomeLaunchContext::projection(BROWSER_CAPSULE_ID, BROWSER_CAPSULE_ID),
+        "Browser renewal authority changed"
+    );
+    issue_home_launch_token_at_with_identity(
+        data_dir,
+        &old.launch_context,
+        context,
+        now_ts(),
+        LaunchExpiry::Grant,
+        Some(&old.launch_id),
+    )
+    .map(Some)
+}
+
+fn require_launch_token_schema(value: &serde_json::Value) -> anyhow::Result<()> {
     if value
         .get("payload")
         .and_then(|payload| payload.get("schema"))
@@ -2043,6 +2259,24 @@ pub(crate) fn set_test_home_launch_auth_data_dir(
     TestHomeLaunchAuthDataDir { previous }
 }
 
+#[cfg(test)]
+pub(in crate::api) fn decode_home_launch_token_payload_for_test(token: &str) -> serde_json::Value {
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(token)
+        .unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    if value.get("v").is_some() {
+        let envelope: crate::signature_envelope::EnvelopeV1 =
+            serde_json::from_slice(&bytes).unwrap();
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(envelope.payload_b64)
+            .unwrap();
+        serde_json::from_slice(&payload).unwrap()
+    } else {
+        value["payload"].clone()
+    }
+}
+
 #[cfg(all(test, unix))]
 pub(crate) use tests::sign_direct_launch_for_test;
 
@@ -2155,11 +2389,146 @@ mod tests {
         headers
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn agility_v1_cookie_and_carried_legacy_journey() {
+        let dir = tempfile::tempdir().unwrap();
+        let token = issue_local_runtime_home_launch_token(dir.path(), HOME_CAPSULE_ID).unwrap();
+        let cookie =
+            format!("elastos_home_launch={token}; Path=/; HttpOnly; SameSite=Strict; Secure");
+        assert!(cookie.len() < 3500, "v1 cookie is {} bytes", cookie.len());
+        require_carried_home_launch_token(dir.path(), &token, &[HOME_CAPSULE_ID]).unwrap();
+        let legacy = sign_launch_token_for_test(
+            dir.path(),
+            decode_launch_token(&token),
+            HOME_LAUNCH_TOKEN_DOMAIN,
+        );
+        require_carried_home_launch_token(dir.path(), &legacy, &[HOME_CAPSULE_ID]).unwrap();
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(&token)
+            .unwrap();
+        let original: crate::signature_envelope::EnvelopeV1 =
+            serde_json::from_slice(&bytes).unwrap();
+        for tamper_payload in [false, true] {
+            let mut envelope = original.clone();
+            if tamper_payload {
+                envelope.payload_b64 =
+                    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b"{}");
+            } else {
+                envelope.signatures[0].alg = "future".into();
+            }
+            let token = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(serde_json::to_vec(&envelope).unwrap());
+            assert!(
+                require_carried_home_launch_token(dir.path(), &token, &[HOME_CAPSULE_ID]).is_err()
+            );
+        }
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(legacy)
+            .unwrap();
+        let mut legacy: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        for version in [
+            serde_json::json!(1),
+            serde_json::json!(2),
+            serde_json::Value::Null,
+        ] {
+            legacy["v"] = version;
+            let claimed = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(serde_json::to_vec(&legacy).unwrap());
+            assert!(
+                require_carried_home_launch_token(dir.path(), &claimed, &[HOME_CAPSULE_ID])
+                    .is_err()
+            );
+        }
+    }
+
+    /// Tag v2.0.1 parses the session cookie as `{payload, signature, signer_did}`
+    /// and refuses every other field before it checks the signature.
+    #[cfg(unix)]
+    fn published_release_accepts_session_cookie(
+        data_dir: &std::path::Path,
+        token: &str,
+    ) -> anyhow::Result<()> {
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(token.trim())
+            .map_err(|_| anyhow::anyhow!("invalid home launch token encoding"))?;
+        let value: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|_| anyhow::anyhow!("invalid home launch token payload"))?;
+        let schema = value
+            .get("payload")
+            .and_then(|payload| payload.get("schema"))
+            .and_then(|schema| schema.as_str());
+        anyhow::ensure!(
+            schema == Some(HOME_LAUNCH_TOKEN_SCHEMA),
+            "unsupported home launch token schema"
+        );
+        let envelope: HomeLaunchTokenEnvelope = serde_json::from_slice(&bytes)
+            .map_err(|_| anyhow::anyhow!("invalid home launch token payload"))?;
+        let did = load_existing_gateway_runtime_did(data_dir)
+            .ok_or_else(|| anyhow::anyhow!("gateway identity is unavailable"))?;
+        crate::crypto::verify_signed_json_envelope_against_dids(
+            &bytes,
+            HOME_LAUNCH_TOKEN_DOMAIN,
+            &[did],
+        )?;
+        envelope.payload.launch_context.validate()?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_cookie_stays_readable_by_the_published_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let token = issue_local_runtime_home_launch_token(dir.path(), HOME_CAPSULE_ID).unwrap();
+        let cookie_token = legacy_session_cookie_token(dir.path(), &token).unwrap();
+        assert_ne!(cookie_token, token);
+        let v1_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(&token)
+            .unwrap();
+        assert!(serde_json::from_slice::<HomeLaunchTokenEnvelope>(&v1_bytes).is_err());
+        published_release_accepts_session_cookie(dir.path(), &cookie_token).unwrap();
+        let from_body =
+            require_carried_home_launch_token(dir.path(), &token, &[HOME_CAPSULE_ID]).unwrap();
+        let from_cookie =
+            require_carried_home_launch_token(dir.path(), &cookie_token, &[HOME_CAPSULE_ID])
+                .unwrap();
+        assert_eq!(from_body.context, from_cookie.context);
+
+        let mut headers = HeaderMap::new();
+        headers.insert("host", "localhost:61180".parse().unwrap());
+        headers.insert("origin", "http://localhost:61180".parse().unwrap());
+        headers.insert("x-elastos-home-token", token.parse().unwrap());
+        let name = home_session_cookie_name(&headers).unwrap();
+        headers.insert(
+            axum::http::header::COOKIE,
+            format!("{name}={cookie_token}").parse().unwrap(),
+        );
+        require_home_token_context(dir.path(), &headers).unwrap();
+
+        let legacy = sign_launch_token_for_test(
+            dir.path(),
+            decode_launch_token(&token),
+            HOME_LAUNCH_TOKEN_DOMAIN,
+        );
+        assert_eq!(
+            legacy_session_cookie_token(dir.path(), &legacy).unwrap(),
+            legacy
+        );
+        published_release_accepts_session_cookie(dir.path(), &legacy).unwrap();
+    }
+
     fn decode_launch_token(token: &str) -> HomeLaunchTokenEnvelope {
         let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .decode(token)
             .unwrap();
-        serde_json::from_slice(&bytes).unwrap()
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let payload =
+            serde_json::from_value(decode_home_launch_token_payload_for_test(token)).unwrap();
+        HomeLaunchTokenEnvelope {
+            payload,
+            signature: value["signature"].as_str().unwrap_or_default().to_string(),
+            signer_did: value["signer_did"].as_str().unwrap().to_string(),
+        }
     }
 
     #[cfg(unix)]
@@ -2370,6 +2739,116 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn browser_renewal_preserves_identity_and_validates_stored_authority() {
+        let dir = tempfile::tempdir().unwrap();
+        // A device context's stored grant names Home and the Home CLI only,
+        // and a proofless token is limited to them, so it cannot open Browser
+        // (`device_context_refuses_an_app_outside_the_grant`). A stored person
+        // with a session grant for Home stands in (S12): the Browser
+        // projection is bound to that grant's `home` authority.
+        let record =
+            crate::auth::store_test_human_principal(dir.path(), "person:local:browser-renewal");
+        let now = now_ts();
+        let grant = elastos_runtime::auth::AuthSessionGrantV1 {
+            schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.to_string(),
+            grant_id: "grant:browser-renewal".to_string(),
+            session_id: "session:browser-renewal".to_string(),
+            principal_id: record.principal_id.clone(),
+            proof_binding_id: record.proof_binding_id.clone(),
+            issued_at: now,
+            expires_at: now + HOME_LAUNCH_TOKEN_TTL_SECS,
+            apps: vec![HOME_CAPSULE_ID.to_string()],
+        };
+        crate::auth::plant_session_grant(dir.path(), grant.clone());
+        let root = crate::auth::ResolvedPrincipalRoot::resolve(
+            dir.path(),
+            dir.path(),
+            &record.principal_id,
+        )
+        .unwrap();
+        let context = HomeLaunchTokenContext::resolved(
+            root,
+            grant.session_id.clone(),
+            Some(grant.proof_binding_id.clone()),
+            grant.grant_id.clone(),
+        );
+        let old = issue_home_projection_launch_token_with_context(
+            dir.path(),
+            BROWSER_CAPSULE_ID,
+            BROWSER_CAPSULE_ID,
+            &context,
+        )
+        .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-elastos-browser-renew-token", old.parse().unwrap());
+        let fresh =
+            renew_browser_launch_for_home(dir.path(), &headers, BROWSER_CAPSULE_ID, &context)
+                .unwrap()
+                .unwrap();
+        assert_ne!(old, fresh);
+        assert_eq!(
+            decode_launch_token(&old).payload.launch_id,
+            decode_launch_token(&fresh).payload.launch_id
+        );
+        require_carried_home_launch_token(dir.path(), &fresh, &[BROWSER_CAPSULE_ID]).unwrap();
+        assert!(
+            renew_browser_launch_for_home(dir.path(), &headers, INBOX_CAPSULE_ID, &context)
+                .is_err()
+        );
+        let other = HomeLaunchTokenContext {
+            root: crate::auth::ResolvedPrincipalRoot::for_test_principal(
+                "person:other",
+                crate::auth::PrincipalKind::Human,
+            ),
+            ..context.clone()
+        };
+        assert!(
+            renew_browser_launch_for_home(dir.path(), &headers, BROWSER_CAPSULE_ID, &other)
+                .is_err()
+        );
+        let mut expired = decode_launch_token(&old);
+        expired.payload.iat = now_ts() - HOME_LAUNCH_TOKEN_TTL_SECS - 1;
+        expired.payload.exp = now_ts() - 1;
+        let (key, _) = elastos_identity::load_or_create_did(dir.path()).unwrap();
+        let expired_v1 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            crate::signature_envelope::sign_envelope(
+                &key,
+                &serde_json::to_vec(&expired.payload).unwrap(),
+                HOME_LAUNCH_TOKEN_DOMAIN,
+            )
+            .unwrap(),
+        );
+        let expired_legacy =
+            sign_launch_token_for_test(dir.path(), expired, HOME_LAUNCH_TOKEN_DOMAIN);
+        for expired in [expired_v1, expired_legacy] {
+            assert!(
+                require_carried_home_launch_token(dir.path(), &expired, &[BROWSER_CAPSULE_ID])
+                    .is_err()
+            );
+            headers.insert("x-elastos-browser-renew-token", expired.parse().unwrap());
+            let fresh =
+                renew_browser_launch_for_home(dir.path(), &headers, BROWSER_CAPSULE_ID, &context)
+                    .unwrap()
+                    .unwrap();
+            assert_ne!(expired, fresh);
+            assert_eq!(
+                decode_launch_token(&old).payload.launch_id,
+                decode_launch_token(&fresh).payload.launch_id
+            );
+            require_carried_home_launch_token(dir.path(), &fresh, &[BROWSER_CAPSULE_ID]).unwrap();
+        }
+        let mut tampered = decode_launch_token(&old);
+        tampered.payload.launch_id = format!("launch:{}", "f".repeat(32));
+        let tampered = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&tampered).unwrap());
+        headers.insert("x-elastos-browser-renew-token", tampered.parse().unwrap());
+        assert!(
+            renew_browser_launch_for_home(dir.path(), &headers, BROWSER_CAPSULE_ID, &context)
+                .is_err()
+        );
+    }
+
     #[test]
     fn home_sessions_are_isolated_between_localhost_ports() {
         let first = tempfile::tempdir().unwrap();
@@ -2741,12 +3220,15 @@ mod tests {
     fn proof_bound_tokens_end_with_the_grant() {
         let data = tempfile::tempdir().unwrap();
         let now = now_ts();
+        // The grant issuer resolves the principal's stored root and binding;
+        // give the fixture both from one stored record.
+        let record = crate::auth::store_test_human_principal(data.path(), "person:local:expiry");
         let grant = elastos_runtime::auth::AuthSessionGrantV1 {
             schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.to_string(),
             grant_id: "grant:expiry".into(),
             session_id: "auth:expiry".into(),
-            principal_id: "person:local:expiry".into(),
-            proof_binding_id: "proof:expiry".into(),
+            principal_id: record.principal_id.clone(),
+            proof_binding_id: record.proof_binding_id.clone(),
             issued_at: now,
             expires_at: now + 300,
             apps: vec![HOME_CAPSULE_ID.into()],
@@ -2758,8 +3240,6 @@ mod tests {
             grant.grant_id.clone(),
             crate::auth::PrincipalKind::Human,
         );
-        // The grant issuer reads the principal's stored root; give the fixture one.
-        crate::auth::store_test_human_principal(data.path(), &grant.principal_id);
         let direct =
             issue_home_launch_token_for_auth_grant(data.path(), HOME_CAPSULE_ID, &grant).unwrap();
         crate::auth::store_session_grant(data.path(), grant.clone()).unwrap();
@@ -2792,17 +3272,24 @@ mod tests {
 
         let valid =
             issue_home_launch_token_with_context(data_dir.path(), "browser", &context).unwrap();
-        let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(&valid)
-            .unwrap();
+        let raw = serde_json::to_vec(&decode_launch_token(&valid)).unwrap();
+        let sign_value = |mut value: serde_json::Value| {
+            let (key, did) = elastos_identity::load_or_create_did(data_dir.path()).unwrap();
+            let payload = serde_json::to_vec(&value["payload"]).unwrap();
+            let (sig, _) =
+                crate::crypto::domain_separated_sign(&key, HOME_LAUNCH_TOKEN_DOMAIN, &payload);
+            value["signature"] = serde_json::json!(sig);
+            value["signer_did"] = serde_json::json!(did);
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(serde_json::to_vec(&value).unwrap())
+        };
         for stale_schema in [
             "elastos.home.launch-token/v2",
             "elastos.home.launch-token/v3",
         ] {
             let mut stale: serde_json::Value = serde_json::from_slice(&raw).unwrap();
             stale["payload"]["schema"] = serde_json::json!(stale_schema);
-            let stale = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .encode(serde_json::to_vec(&stale).unwrap());
+            let stale = sign_value(stale);
             assert!(require_home_launch_token(
                 data_dir.path(),
                 &capsule_headers(&stale),
@@ -2829,8 +3316,7 @@ mod tests {
 
         let mut mixed: serde_json::Value = serde_json::from_slice(&raw).unwrap();
         mixed["payload"]["app"] = serde_json::json!("browser");
-        let mixed = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(serde_json::to_vec(&mixed).unwrap());
+        let mixed = sign_value(mixed);
         assert!(
             require_home_launch_token(data_dir.path(), &capsule_headers(&mixed), "browser")
                 .unwrap_err()
@@ -2843,8 +3329,7 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("authority_actor");
-        let missing_authority = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(serde_json::to_vec(&missing_authority).unwrap());
+        let missing_authority = sign_value(missing_authority);
         assert!(require_home_launch_token(
             data_dir.path(),
             &capsule_headers(&missing_authority),
@@ -3370,13 +3855,15 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let now = now_ts();
-        let build = |principal_id: String| -> anyhow::Result<RuntimeWalletAuthority> {
+        let build = |principal_id: String,
+                     proof_binding_id: String|
+         -> anyhow::Result<RuntimeWalletAuthority> {
             let grant = AuthSessionGrantV1 {
                 schema: AuthSessionGrantV1::SCHEMA.to_string(),
                 grant_id: format!("grant:{}", uuid_like_token()),
                 session_id: format!("auth:{}", uuid_like_token()),
                 principal_id,
-                proof_binding_id: "proof:p2a-ii-0b".to_string(),
+                proof_binding_id,
                 issued_at: now,
                 expires_at: now + 600,
                 apps: vec!["wallet".to_string()],
@@ -3386,7 +3873,11 @@ mod tests {
             require_runtime_wallet_authority(dir.path(), &capsule_headers(&token), &["wallet"])
         };
 
-        let err = build("person:local:no-stored-record".to_string()).unwrap_err();
+        let err = build(
+            "person:local:no-stored-record".to_string(),
+            "proof:p2a-ii-0b".to_string(),
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("principal root unresolved"));
         // Control: the production upsert stores that principal; the flow then builds.
         let stored = crate::auth::upsert_principal_for_binding(
@@ -3395,7 +3886,7 @@ mod tests {
             now,
         )
         .unwrap();
-        let control = build(stored.principal_id.clone()).unwrap();
+        let control = build(stored.principal_id.clone(), stored.proof_binding_id.clone()).unwrap();
         let launched = control.home_launch_context();
         assert_eq!(launched.principal_id(), stored.principal_id);
         // R1: the wallet authority's context carries the root the token
@@ -3512,6 +4003,73 @@ mod tests {
         let err = issue_home_launch_token_for_auth_grant(dir.path(), HOME_CAPSULE_ID, &grant)
             .unwrap_err();
         assert_eq!(err.to_string(), "Home launch principal root unresolved");
+    }
+
+    /// Defence in depth: a stored grant naming person B while carrying
+    /// person A's proof binding refuses instead of minting B a token from
+    /// A's record.
+    #[cfg(unix)]
+    #[test]
+    fn auth_grant_issue_refuses_a_proof_binding_owned_by_another_principal() {
+        use elastos_runtime::auth::{AuthSessionGrantV1, ProofBinding};
+
+        let dir = tempfile::tempdir().unwrap();
+        elastos_identity::load_or_create_did(dir.path()).unwrap();
+        let now = now_ts();
+        let owner = crate::auth::upsert_principal_for_binding(
+            dir.path(),
+            ProofBinding::evm_account(20, "0x3333333333333333333333333333333333333333", now),
+            now,
+        )
+        .unwrap();
+        let other =
+            crate::auth::store_test_human_principal(dir.path(), "person:local:grant-binding-other");
+        assert_ne!(owner.principal_id, other.principal_id);
+        let grant = AuthSessionGrantV1 {
+            schema: AuthSessionGrantV1::SCHEMA.to_string(),
+            grant_id: format!("grant:{}", uuid_like_token()),
+            session_id: format!("auth:{}", uuid_like_token()),
+            principal_id: other.principal_id.clone(),
+            proof_binding_id: owner.proof_binding_id.clone(),
+            issued_at: now,
+            expires_at: now + HOME_LAUNCH_TOKEN_TTL_SECS,
+            apps: vec![HOME_CAPSULE_ID.to_string()],
+        };
+        crate::auth::store_session_grant(dir.path(), grant.clone()).unwrap();
+        let err = issue_home_launch_token_for_auth_grant(dir.path(), HOME_CAPSULE_ID, &grant)
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "auth session grant proof binding belongs to another principal"
+        );
+    }
+
+    /// Defence in depth: a grant whose proof binding has no stored owner
+    /// refuses instead of minting a token.
+    #[cfg(unix)]
+    #[test]
+    fn auth_grant_issue_refuses_a_proof_binding_with_no_stored_owner() {
+        use elastos_runtime::auth::AuthSessionGrantV1;
+
+        let dir = tempfile::tempdir().unwrap();
+        elastos_identity::load_or_create_did(dir.path()).unwrap();
+        let now = now_ts();
+        let record =
+            crate::auth::store_test_human_principal(dir.path(), "person:local:r1-orphan-binding");
+        let grant = AuthSessionGrantV1 {
+            schema: AuthSessionGrantV1::SCHEMA.to_string(),
+            grant_id: format!("grant:{}", uuid_like_token()),
+            session_id: format!("auth:{}", uuid_like_token()),
+            principal_id: record.principal_id.clone(),
+            proof_binding_id: "proof:vanished-binding".to_string(),
+            issued_at: now,
+            expires_at: now + HOME_LAUNCH_TOKEN_TTL_SECS,
+            apps: vec![HOME_CAPSULE_ID.to_string()],
+        };
+        crate::auth::store_session_grant(dir.path(), grant.clone()).unwrap();
+        let err = issue_home_launch_token_for_auth_grant(dir.path(), HOME_CAPSULE_ID, &grant)
+            .unwrap_err();
+        assert_eq!(err.to_string(), "proof binding not found");
     }
 
     /// R1: a token whose principal has no stored record refuses when verified,
@@ -3642,6 +4200,32 @@ mod tests {
         };
         crate::auth::plant_session_grant(home, grant.clone());
         issue_home_launch_token_for_auth_grant(home, HOME_CAPSULE_ID, &grant).unwrap()
+    }
+
+    /// The launch-token binding refuses an agent principal itself, so the
+    /// routes the front door exempts from `require_gateway_launch_for` (wallet
+    /// sign-in and the WalletConnect transports) still never act for an agent.
+    /// The same binding admits a person token.
+    #[cfg(unix)]
+    #[test]
+    fn launch_token_binding_refuses_an_agent_principal() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent_token = fence_agent_token(dir.path());
+        let person_token = fence_person_token(dir.path());
+        let refused = require_home_launch_token_binding(
+            dir.path(),
+            &fence_home_headers(&agent_token, false),
+            &[HOME_CAPSULE_ID],
+        )
+        .expect_err("an agent token never passes the binding");
+        assert_eq!(refused.to_string(), FENCE_AGENT_REFUSAL);
+        let admitted = require_home_launch_token_binding(
+            dir.path(),
+            &fence_home_headers(&person_token, false),
+            &[HOME_CAPSULE_ID],
+        )
+        .expect("a person token passes the binding");
+        assert_eq!(admitted.context.principal_id(), "person:local:fence-person");
     }
 
     /// A valid Home launch token of the `:1710-1742` shape whose resolved
@@ -4466,14 +5050,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         elastos_identity::load_or_create_did(dir.path()).unwrap();
         let now = now_ts();
+        let record =
+            crate::auth::store_test_human_principal(dir.path(), "person:local:passkey-home");
         let context = HomeLaunchTokenContext::for_test(
             "person:local:passkey-home",
             "auth:passkey-home",
-            Some("proof:passkey:home".to_string()),
+            Some(record.proof_binding_id.clone()),
             "grant:passkey-home",
             crate::auth::PrincipalKind::Human,
         );
-        crate::auth::store_test_human_principal(dir.path(), context.principal_id());
         let grant = elastos_runtime::auth::AuthSessionGrantV1 {
             schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.to_string(),
             grant_id: context.grant_id.clone(),

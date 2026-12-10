@@ -36,7 +36,7 @@ fn migrate_legacy_services_peer_contacts_for_launch(
 }
 
 fn home_projection_token_error(err: anyhow::Error) -> (StatusCode, Json<serde_json::Value>) {
-    if err.to_string() == "home launch token auth session is not active" {
+    if gateway_home_token::home_launch_token_needs_reopen(&err) {
         (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({ "error": "invalid or expired session" })),
@@ -69,8 +69,58 @@ pub(super) async fn home_launch(
             Json(serde_json::json!({ "error": "invalid Home target" })),
         ));
     }
+    let renewed_browser_token = gateway_home_token::renew_browser_launch_for_home(
+        &state.data_dir,
+        &headers,
+        target,
+        &context,
+    )
+    .map_err(|_| {
+        (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error":"Home could not renew Browser authority"})),
+        )
+    })?;
 
-    let mut target_summary = home_launch_target_for_platform(&state.data_dir, target, platform);
+    // Configuration owns connector availability. Refuse a hidden connector
+    // before package repair.
+    ensure_wallet_connector_configured_async(&state.data_dir, target)
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "Home target not found" })),
+            )
+        })?;
+
+    let document = if target == "documents" {
+        req.query
+            .get("uri")
+            // Published content stays on the web route; resident grants carry local documents.
+            .filter(|uri| !uri.trim().is_empty() && !uri.starts_with("elastos://"))
+            .map(|uri| {
+                crate::documents::authorize_launch_uri(&state.data_dir, context.principal_id(), uri)
+            })
+            .transpose()
+            .map_err(|err| {
+                (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({"error": err.to_string()})),
+                )
+            })?
+    } else {
+        None
+    };
+
+    let mut target_summary = {
+        let data = state.data_dir.clone();
+        let target = target.to_string();
+        let platform = platform.to_string();
+        blocking_capsule_inventory(move || {
+            home_launch_target_for_platform(&data, &target, &platform)
+        })
+        .await
+    };
     if target_summary.is_none() || state.data_dir.join("capsules").join(target).exists() {
         ensure_home_target_package(&state.data_dir, target, target_summary.is_none())
             .await
@@ -80,7 +130,15 @@ pub(super) async fn home_launch(
                     Json(serde_json::json!({ "error": err })),
                 )
             })?;
-        target_summary = home_launch_target_for_platform(&state.data_dir, target, platform);
+        target_summary = {
+            let data = state.data_dir.clone();
+            let target = target.to_string();
+            let platform = platform.to_string();
+            blocking_capsule_inventory(move || {
+                home_launch_target_for_platform(&data, &target, &platform)
+            })
+            .await
+        };
     }
 
     let Some(target_summary) = target_summary else {
@@ -89,6 +147,19 @@ pub(super) async fn home_launch(
             Json(serde_json::json!({ "error": "Home target not found" })),
         ));
     };
+    // Check a signed viewer before minting the launch token for it.
+    if let Some(viewer) = target_summary.viewer.clone() {
+        let required =
+            crate::setup::capsule_component_has_release_identity(&state.data_dir, &viewer);
+        ensure_home_target_package(&state.data_dir, &viewer, required)
+            .await
+            .map_err(|err| {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    Json(serde_json::json!({ "error": err })),
+                )
+            })?;
+    }
 
     // Launch is the authenticated mutation boundary for state that used to
     // be changed by the target's first summary GET. Existing-only Profile
@@ -146,19 +217,23 @@ pub(super) async fn home_launch(
         &state.data_dir,
         target_summary.target.as_str(),
         &context,
+        document.as_ref(),
     )
     .await;
     let executable_actor = target_summary
         .viewer
         .as_deref()
         .unwrap_or(target_summary.target.as_str());
-    let token = issue_home_projection_launch_token_with_context(
-        &state.data_dir,
-        &target_summary.target,
-        executable_actor,
-        &context,
-    )
-    .map_err(home_projection_token_error)?;
+    let token = match renewed_browser_token {
+        Some(token) => token,
+        None => issue_home_projection_launch_token_with_context(
+            &state.data_dir,
+            &target_summary.target,
+            executable_actor,
+            &context,
+        )
+        .map_err(home_projection_token_error)?,
+    };
     let expires_at = gateway_home_token::require_carried_home_launch_token(
         &state.data_dir,
         &token,
@@ -500,6 +575,7 @@ pub(super) async fn launch_runtime_backed_home_target(
     data_dir: &FsPath,
     target: &str,
     context: &HomeLaunchTokenContext,
+    document_uri: Option<&crate::documents::AuthorizedDocumentLaunch>,
 ) -> Option<GatewayRuntimeLaunchOutcome> {
     if let Err(err) = ensure_home_target_package(data_dir, target, false).await {
         return Some(GatewayRuntimeLaunchOutcome {
@@ -564,7 +640,15 @@ pub(super) async fn launch_runtime_backed_home_target(
     }
 
     Some(
-        match launch_runtime_capsule(data_dir, &runtime_capsule_dir, &manifest.name, context).await
+        match launch_runtime_capsule(
+            data_dir,
+            &runtime_capsule_dir,
+            &manifest.name,
+            context,
+            document_uri.filter(|_| target == "documents"),
+            |request| send_runtime_capsule_launch(data_dir, request),
+        )
+        .await
         {
             Ok(outcome) => outcome,
             Err(err) => GatewayRuntimeLaunchOutcome {
@@ -598,16 +682,46 @@ fn materialize_source_wasm_capsule_for_runtime(
     );
 }
 
-async fn launch_runtime_capsule(
+/// Check and sign the Gateway launch request, then deliver it through the
+/// caller's transport. The HTTP caller and the in-process journey use this entry.
+pub(super) async fn launch_runtime_capsule<F, Fut>(
     data_dir: &FsPath,
     capsule_dir: &FsPath,
     capsule_name: &str,
     context: &HomeLaunchTokenContext,
+    document_uri: Option<&crate::documents::AuthorizedDocumentLaunch>,
+    send: F,
+) -> anyhow::Result<GatewayRuntimeLaunchOutcome>
+where
+    F: FnOnce(serde_json::Value) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<GatewayRuntimeLaunchOutcome>>,
+{
+    if document_uri.is_some() && capsule_name != "documents" {
+        anyhow::bail!("document_launch_actor_mismatch");
+    }
+    let document_uri = document_uri
+        .map(|document| document.selection(data_dir, context.principal_id()))
+        .transpose()?;
+    let request = serde_json::json!({
+        "path": capsule_dir.display().to_string(),
+        "launch_grant": issue_home_projection_launch_token_with_context(
+            data_dir,
+            document_uri.unwrap_or(capsule_name),
+            capsule_name,
+            context,
+        )?,
+    });
+    send(request).await
+}
+
+async fn send_runtime_capsule_launch(
+    data_dir: &FsPath,
+    request: serde_json::Value,
 ) -> anyhow::Result<GatewayRuntimeLaunchOutcome> {
     let coords = load_live_runtime_coords(data_dir)
         .await
         .ok_or_else(|| anyhow::anyhow!("local runtime is not running"))?;
-    let client = reqwest::Client::builder()
+    let client = crate::tls_provider::reqwest_client_builder()
         .timeout(Duration::from_secs(5))
         .build()?;
     let home_token =
@@ -616,15 +730,7 @@ async fn launch_runtime_capsule(
     let response = client
         .post(format!("{}/api/capsules", coords.api_url))
         .header(AUTHORIZATION, format!("Bearer {home_token}"))
-        .json(&serde_json::json!({
-            "path": capsule_dir.display().to_string(),
-            "launch_grant": issue_home_projection_launch_token_with_context(
-                data_dir,
-                capsule_name,
-                capsule_name,
-                context,
-            )?,
-        }))
+        .json(&request)
         .send()
         .await?;
     let status = response.status();
@@ -655,7 +761,44 @@ struct RuntimeAgentLaunchResponse {
     status: String,
 }
 
-/// Ask the live Home Runtime to start one agent. `capsule_dir` is the
+/// The runtime that runs the agent. That is the agent plane in this process.
+/// When the plane is down, Start is refused by name and no plan is created.
+/// A plane task that has ended is named. A listener that has ended while this
+/// process still runs the guest is not an ended guest.
+async fn live_agent_coords(
+    data_dir: &FsPath,
+) -> anyhow::Result<crate::runtime_control::RuntimeCoords> {
+    if let Some(name) = crate::api::agent_plane::task_fault(data_dir) {
+        anyhow::bail!(name);
+    }
+    if let Some(coords) = crate::api::agent_plane::live_coords(data_dir).await {
+        return Ok(coords);
+    }
+    anyhow::bail!("agent runtime is not running")
+}
+
+/// The short cause a failed launch carries in the signed row and the
+/// answer. The runtime's own detail can name host paths, so it stays in
+/// the log and never travels into the signed chain or the response.
+const RUNTIME_LAUNCH_FAILURE_CAUSE: &str = "the runtime did not start the agent host";
+
+/// A 409 body is returned only when it is one of the Runtime's own refusal
+/// sentences. Any other body, including one that names a path, becomes the
+/// short cause.
+fn launch_conflict_sentence(body: &str) -> &'static str {
+    if body == crate::runtime::Runtime::AGENT_STOPPING {
+        return crate::runtime::Runtime::AGENT_STOPPING;
+    }
+    if body == crate::runtime::Runtime::AGENT_ALREADY_RUNNING {
+        return crate::runtime::Runtime::AGENT_ALREADY_RUNNING;
+    }
+    if body == crate::resource_bridge::PLAN_WAIT_FULL {
+        return crate::resource_bridge::PLAN_WAIT_FULL;
+    }
+    RUNTIME_LAUNCH_FAILURE_CAUSE
+}
+
+/// Ask the live agent plane to start one agent. `capsule_dir` is the
 /// directory `verify_agent_host` already checked. The grant was minted by the
 /// caller after the passkey step-up was consumed.
 pub(super) async fn launch_runtime_agent(
@@ -664,10 +807,18 @@ pub(super) async fn launch_runtime_agent(
     agent_id: &str,
     launch_grant: &str,
 ) -> anyhow::Result<StartedRuntimeAgent> {
-    let coords = load_live_runtime_coords(data_dir)
-        .await
-        .ok_or_else(|| anyhow::anyhow!("local runtime is not running"))?;
-    let client = reqwest::Client::builder()
+    let coords = match live_agent_coords(data_dir).await {
+        Ok(coords) => coords,
+        Err(error) => {
+            let text = error.to_string();
+            if text == "agent runtime is not running" || text == crate::api::agent_plane::TASK_ENDED
+            {
+                return Err(crate::agents::Refused(text).into());
+            }
+            return Err(error);
+        }
+    };
+    let client = crate::tls_provider::reqwest_client_builder()
         .timeout(Duration::from_secs(60))
         .build()?;
     let shell =
@@ -687,25 +838,32 @@ pub(super) async fn launch_runtime_agent(
     if status == StatusCode::CONFLICT {
         let text = response.text().await.unwrap_or_default();
         let trimmed = text.trim();
-        if trimmed == crate::runtime::Runtime::AGENT_STOPPING {
+        let sentence = launch_conflict_sentence(trimmed);
+        if sentence == crate::runtime::Runtime::AGENT_STOPPING {
             return Err(crate::agents::CodedRefusal {
                 code: "agent_stopping",
                 reason: "this agent is stopping",
             }
             .into());
         }
-        if trimmed == crate::runtime::Runtime::AGENT_ALREADY_RUNNING {
+        if sentence == crate::runtime::Runtime::AGENT_ALREADY_RUNNING {
             return Err(crate::agents::CodedRefusal {
                 code: "agent_already_running",
                 reason: "this agent is already running",
             }
             .into());
         }
-        return Err(crate::agents::Refused(trimmed.to_string()).into());
+        if sentence != RUNTIME_LAUNCH_FAILURE_CAUSE {
+            return Err(crate::agents::Refused(sentence.to_string()).into());
+        }
+        tracing::warn!("runtime launch refused ({status}): {trimmed}");
+        return Err(crate::agents::Refused(RUNTIME_LAUNCH_FAILURE_CAUSE.to_string()).into());
     }
     if !status.is_success() {
-        let text = response.text().await.unwrap_or_default();
-        anyhow::bail!("runtime launch failed ({}): {}", status, text.trim());
+        let detail = response.text().await.unwrap_or_default();
+        // The body can name a bundle root. It stays in this log.
+        tracing::warn!("runtime launch failed ({status}): {detail}");
+        anyhow::bail!("runtime launch failed ({status}): {RUNTIME_LAUNCH_FAILURE_CAUSE}");
     }
     let payload = response.json::<RuntimeAgentLaunchResponse>().await?;
     Ok(StartedRuntimeAgent {
@@ -716,10 +874,12 @@ pub(super) async fn launch_runtime_agent(
 }
 
 /// One session the Runtime stopped. The hop sends the agent id and nothing
-/// else: the Runtime chooses the row by that principal.
+/// else: the Runtime chooses the row by that principal. `ended` is that
+/// row's `ended_at`: the signed stop says `ok` only when this is set.
 pub(super) struct StoppedRuntimeAgent {
     pub(super) session_id: String,
     pub(super) status: String,
+    pub(super) ended: bool,
 }
 
 /// What the Runtime's stop route answered. `already` is set when the route
@@ -730,6 +890,7 @@ pub(super) struct UnknownRuntimeStep {
     pub(super) outcome: String,
 }
 
+#[derive(Default)]
 pub(super) struct RuntimeAgentStop {
     pub(super) stopped: Vec<StoppedRuntimeAgent>,
     pub(super) stopping: Vec<StoppedRuntimeAgent>,
@@ -753,6 +914,21 @@ struct RuntimeAgentStopResponse {
 struct RuntimeStoppedSession {
     session_id: String,
     status: String,
+    /// `ended_at` was set. Absent means this answer did not say.
+    #[serde(default)]
+    ended: bool,
+}
+
+/// The body the gateway sends the Runtime's stop route. The owner's Stop
+/// names the agent only; the settle path of a Start also names the one
+/// session its own Start made.
+#[derive(Serialize)]
+struct RuntimeAgentStopRequest<'a> {
+    agent_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cause: Option<&'a str>,
 }
 
 #[derive(Deserialize)]
@@ -767,10 +943,41 @@ fn unknown_step_outcome() -> String {
     "unknown".to_string()
 }
 
+fn runtime_stop_from_guests(
+    agent_id: &str,
+    session_id: Option<&str>,
+    guests: Vec<crate::api::agent_plane::EndedGuest>,
+) -> RuntimeAgentStop {
+    let mut outcome = RuntimeAgentStop::default();
+    for guest in guests {
+        if guest.agent_id != agent_id {
+            continue;
+        }
+        if session_id.is_some_and(|id| id != guest.session_id) {
+            continue;
+        }
+        let row = StoppedRuntimeAgent {
+            session_id: guest.session_id,
+            status: guest.status,
+            ended: guest.ended,
+        };
+        if guest.ended && !guest.effect_inflight {
+            outcome.stopped.push(row);
+        } else {
+            outcome.stopping.push(row);
+        }
+    }
+    if outcome.stopped.is_empty() && outcome.stopping.is_empty() {
+        outcome.already = Some("ended".to_string());
+    }
+    outcome
+}
+
 fn stopped_agent(session: RuntimeStoppedSession) -> StoppedRuntimeAgent {
     StoppedRuntimeAgent {
         session_id: session.session_id,
         status: session.status,
+        ended: session.ended,
     }
 }
 
@@ -780,10 +987,102 @@ pub(super) async fn stop_runtime_agent(
     data_dir: &FsPath,
     agent_id: &str,
 ) -> anyhow::Result<RuntimeAgentStop> {
-    let coords = load_live_runtime_coords(data_dir)
-        .await
-        .ok_or_else(|| anyhow::anyhow!("local runtime is not running"))?;
-    let client = reqwest::Client::builder()
+    #[cfg(all(test, unix))]
+    super::gateway_agents::pause_route(data_dir, "runtime-stop").await;
+    stop_runtime_agent_rows(data_dir, agent_id, None, None).await
+}
+
+/// Stop, and deny this agent's waiting asks as `cause` in that same step.
+pub(super) async fn stop_runtime_agent_for_cause(
+    data_dir: &FsPath,
+    agent_id: &str,
+    cause: &str,
+) -> anyhow::Result<RuntimeAgentStop> {
+    stop_runtime_agent_rows(data_dir, agent_id, None, Some(cause)).await
+}
+
+/// Ask the agent Runtime to stop one session of this agent, named by
+/// session id: the Runtime stops only the row whose session this is, so an
+/// earlier session of the same agent, which already has its own completion
+/// row, stays up. The settle path of a Start ends only the guest its own
+/// Start made. The coordinates are the agent plane's, the same hop Stop uses.
+pub(super) async fn stop_runtime_agent_session(
+    data_dir: &FsPath,
+    agent_id: &str,
+    session_id: &str,
+) -> anyhow::Result<RuntimeAgentStop> {
+    stop_runtime_agent_rows(data_dir, agent_id, Some(session_id), None).await
+}
+
+/// The listener is gone. Stop this agent through `stop_and_settle`. Sessions
+/// the panic path already ended stay in the result when that stop finds none.
+async fn stop_held_plane(
+    data_dir: &FsPath,
+    agent_id: &str,
+    session_id: Option<&str>,
+    cause: Option<&str>,
+    gone: anyhow::Error,
+) -> anyhow::Result<RuntimeAgentStop> {
+    let body = serde_json::to_vec(&RuntimeAgentStopRequest {
+        agent_id,
+        session_id,
+        cause,
+    })?;
+    let task_ended = gone.to_string() == crate::api::agent_plane::TASK_ENDED;
+    let answer = crate::api::agent_plane::stop_on_retiring(data_dir, body).await;
+    let missed = answer
+        .as_ref()
+        .is_none_or(|response| response.status() == StatusCode::NOT_FOUND);
+    if task_ended && missed {
+        let remembered = panic_ended_for(data_dir, agent_id, session_id).await;
+        if !remembered.stopped.is_empty() || !remembered.stopping.is_empty() {
+            return Ok(remembered);
+        }
+        return Ok(RuntimeAgentStop {
+            already: Some("ended".to_string()),
+            ..RuntimeAgentStop::default()
+        });
+    }
+    stop_answer(answer.ok_or(gone)?).await
+}
+
+async fn panic_ended_for(
+    data_dir: &FsPath,
+    agent_id: &str,
+    session_id: Option<&str>,
+) -> RuntimeAgentStop {
+    let runtime = crate::api::agent_plane::plane_runtime(data_dir);
+    let mut guests = crate::api::agent_plane::ended_guests(data_dir);
+    if let Some(runtime) = runtime.as_ref() {
+        for guest in &mut guests {
+            guest.effect_inflight = runtime.plan_effect_inflight(&guest.session_id);
+            let seen = runtime.get_capsule(&guest.session_id).await;
+            (guest.status, guest.ended) = match seen {
+                Some(info) => (info.status, info.ended_at.is_some()),
+                None => (crate::runtime::CAPSULE_STOPPED.to_string(), true),
+            };
+        }
+    }
+    runtime_stop_from_guests(agent_id, session_id, guests)
+}
+
+async fn stop_runtime_agent_rows(
+    data_dir: &FsPath,
+    agent_id: &str,
+    session_id: Option<&str>,
+    cause: Option<&str>,
+) -> anyhow::Result<RuntimeAgentStop> {
+    let coords = match live_agent_coords(data_dir).await {
+        Ok(coords) => coords,
+        Err(error)
+            if error.to_string() == crate::api::agent_plane::TASK_ENDED
+                || error.to_string() == "agent runtime is not running" =>
+        {
+            return stop_held_plane(data_dir, agent_id, session_id, cause, error).await;
+        }
+        Err(error) => return Err(error),
+    };
+    let client = crate::tls_provider::reqwest_client_builder()
         .timeout(Duration::from_secs(60))
         .build()?;
     let shell =
@@ -792,9 +1091,17 @@ pub(super) async fn stop_runtime_agent(
     let response = client
         .post(format!("{}/api/capsules/stop-agent", coords.api_url))
         .header(AUTHORIZATION, format!("Bearer {shell}"))
-        .json(&serde_json::json!({ "agent_id": agent_id }))
+        .json(&RuntimeAgentStopRequest {
+            agent_id,
+            session_id,
+            cause,
+        })
         .send()
         .await?;
+    stop_answer(response).await
+}
+
+async fn stop_answer(response: reqwest::Response) -> anyhow::Result<RuntimeAgentStop> {
     let status = response.status();
     if !status.is_success() {
         let text = response.text().await.unwrap_or_default();
@@ -859,7 +1166,7 @@ pub(super) async fn system_runtime_log(data_dir: &FsPath) -> SystemRuntimeLogSum
         };
     };
 
-    let client = match reqwest::Client::builder()
+    let client = match crate::tls_provider::reqwest_client_builder()
         .timeout(Duration::from_secs(3))
         .build()
     {
@@ -1134,7 +1441,7 @@ pub(super) fn wallet_connector_evm_chains() -> serde_json::Value {
     ])
 }
 
-fn app_shell_title(name: &str) -> String {
+pub(super) fn app_shell_title(name: &str) -> String {
     match name {
         HOME_CAPSULE_ID => "Home".to_string(),
         HOME_GUI_SHELL_ID => "Home GUI".to_string(),
@@ -1974,6 +2281,7 @@ pub(super) fn home_notifications_summary(
             .entries
             .into_iter()
             .map(|entry| HomeNotificationEntrySummary {
+                requesting_origin: None,
                 id: entry.id,
                 source_app: entry.source_app,
                 kind: entry.kind,
@@ -1988,6 +2296,8 @@ pub(super) fn home_notifications_summary(
                 severity: home_notification_severity(entry.severity).to_string(),
                 read: entry.read,
                 created_at: entry.created_at,
+                passkey_approval: entry.passkey_approval,
+                step_up_request: entry.step_up_request,
                 ..Default::default()
             })
             .collect(),
@@ -2029,7 +2339,7 @@ pub(super) async fn home_runtime_summary(data_dir: &std::path::Path) -> HomeRunt
         };
     };
 
-    let client = match reqwest::Client::builder()
+    let client = match crate::tls_provider::reqwest_client_builder()
         .timeout(Duration::from_secs(3))
         .build()
     {
@@ -2149,6 +2459,26 @@ async fn home_list_runtime_capsules(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_launch_conflict_passes_only_the_known_sentences() {
+        assert_eq!(
+            launch_conflict_sentence("this agent is already running"),
+            "this agent is already running"
+        );
+        assert_eq!(
+            launch_conflict_sentence("this agent is stopping"),
+            "this agent is stopping"
+        );
+        assert_eq!(
+            launch_conflict_sentence(crate::resource_bridge::PLAN_WAIT_FULL),
+            crate::resource_bridge::PLAN_WAIT_FULL
+        );
+        assert_eq!(
+            launch_conflict_sentence("refused /tmp/home/agent"),
+            RUNTIME_LAUNCH_FAILURE_CAUSE
+        );
+    }
 
     #[cfg(unix)]
     #[test]
@@ -2376,12 +2706,27 @@ mod tests {
             crate::api::capsule_inventory::load_capsule_manifest(&installed, "pinned-fixture")
                 .is_none()
         );
-        let outcome = launch_runtime_backed_home_target(data_dir, "pinned-fixture", &context).await;
+        let outcome =
+            launch_runtime_backed_home_target(data_dir, "pinned-fixture", &context, None).await;
         let outcome = outcome.expect("a named launch refusal");
         assert_eq!(outcome.status, "failed");
         assert_eq!(outcome.detail.as_deref(), Some("launch_name_not_walked"));
         assert!(!crate::runtime_control::home_runtime_coord_path(data_dir).exists());
         assert!(!data_dir.join("managed-runtimes").exists());
+    }
+
+    #[test]
+    fn home_token_projection_error_mapping_is_type_based() {
+        // The mapping must key off the marker type, not the message string.
+        let (status, Json(body)) = home_projection_token_error(
+            anyhow::Error::new(gateway_home_token::HomeLaunchTokenError::SessionInactive)
+                .context("some different wording"),
+        );
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(body["error"], "invalid or expired session");
+
+        let (status, _) = home_projection_token_error(anyhow::anyhow!("unrelated failure"));
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     #[tokio::test]
@@ -2411,7 +2756,7 @@ mod tests {
             "fixture",
             crate::auth::PrincipalKind::Human,
         );
-        let outcome = launch_runtime_backed_home_target(data_dir, "shell", &context)
+        let outcome = launch_runtime_backed_home_target(data_dir, "shell", &context, None)
             .await
             .unwrap();
         assert_eq!(outcome.status, "failed");

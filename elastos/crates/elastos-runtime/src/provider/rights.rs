@@ -60,6 +60,7 @@ fn rules_match(declared: &[impl AsRef<str>], template: &[&str]) -> bool {
 fn provider_label(provider: RuntimeProviderId) -> &'static str {
     match provider {
         RuntimeProviderId::Did => "did-provider",
+        RuntimeProviderId::BundleProvider => "bundle-provider",
         RuntimeProviderId::Wallet => "wallet-provider",
         RuntimeProviderId::Model => "model-provider",
         RuntimeProviderId::Localhost => "localhost-provider",
@@ -129,6 +130,7 @@ pub(super) fn git_show(spec: &str) -> std::process::Output {
 #[cfg(test)]
 pub(super) fn admit_committed(provider: RuntimeProviderId) -> Result<AdmittedRights, String> {
     let name = match provider {
+        RuntimeProviderId::BundleProvider => "bundle-provider",
         RuntimeProviderId::Did => "did-provider",
         RuntimeProviderId::Wallet => "wallet-provider",
         RuntimeProviderId::Model => "model-provider",
@@ -171,6 +173,14 @@ pub(super) fn check_rights_against_runtime_templates(
     authority: &ProviderAuthority,
     dictionary: &[rights_table::RightRow],
 ) -> Result<AdmittedRights, String> {
+    if matches!(provider, RuntimeProviderId::BundleProvider)
+        && !authority
+            .rights
+            .iter()
+            .any(|right| right.id == "bound-executable")
+    {
+        return Err("bundle provider requires explicit bound-executable authority".into());
+    }
     if authority.rights.is_empty() {
         return Ok(AdmittedRights::from_table(rights_table::resolve(
             provider,
@@ -234,10 +244,201 @@ pub(super) fn check_rights_against_runtime_templates(
     Ok(AdmittedRights::from_table(admitted))
 }
 
+/// The signed engine row is independent of the provider's grant. Absence refuses
+/// the engine before a plan or child exists; provider admission stays unchanged.
+pub(super) fn admit_engine(authority: &ProviderAuthority) -> Result<AdmittedRights, String> {
+    admit_engine_from_table(authority, rights_table::ENGINE_RIGHTS)
+}
+
+fn admit_engine_from_table(
+    authority: &ProviderAuthority,
+    dictionary: &[rights_table::RightRow],
+) -> Result<AdmittedRights, String> {
+    if authority.engine_rights.is_empty() {
+        return Err("engine start refused: signed engine right is missing".into());
+    }
+    for right in &authority.engine_rights {
+        if right.id != "engine" {
+            return Err(format!(
+                "engine start refused: engine_rights id \"{}\" is not approved for the engine",
+                right.id
+            ));
+        }
+    }
+    if authority.engine_rights.len() != 1 {
+        return Err("engine start refused: signed engine right is declared more than once".into());
+    }
+    let template = rights_table::ENGINE_RIGHTS
+        .iter()
+        .find(|row| row.id == "engine")
+        .ok_or("engine start refused: Runtime engine template is missing")?;
+    let row = dictionary
+        .iter()
+        .find(|row| row.id == "engine")
+        .ok_or("engine start refused: Runtime engine row is missing")?;
+    if !rules_match(&authority.engine_rights[0].rules, template.rules)
+        || !rules_match(row.rules, template.rules)
+        || authority.engine_rights[0].rules != template.rules
+        || row.rules != template.rules
+    {
+        return Err(
+            "engine start refused: engine rule text differs from the Runtime template".into(),
+        );
+    }
+    if row.linux_syscalls != template.linux_syscalls {
+        return Err(
+            "engine start refused: engine linux_syscalls differ from the Runtime template".into(),
+        );
+    }
+    Ok(AdmittedRights::from_table(vec![template]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use elastos_common::CapsuleManifest;
+
+    #[test]
+    fn engine_row_is_explicit_and_provider_grants_stay_separate() {
+        assert!(approved_right_template("engine").is_none());
+        let mut authority = committed_authority("model");
+        let admitted = admit_engine(&authority).unwrap();
+        assert_eq!(admitted.rows().len(), 1);
+        assert!(std::ptr::eq(
+            admitted.rows()[0],
+            rights_table::ENGINE_RIGHTS
+                .iter()
+                .find(|row| row.id == "engine")
+                .unwrap()
+        ));
+        assert_eq!(authority.rights.len(), 3);
+        authority.engine_rights.clear();
+        assert_eq!(
+            admit_engine(&authority).err().unwrap(),
+            "engine start refused: signed engine right is missing"
+        );
+        assert_eq!(
+            row_ids(RuntimeProviderId::Model, &authority, rights_table::RIGHTS).unwrap(),
+            ["storage", "bound-executable", "model-gpu"]
+        );
+    }
+
+    #[test]
+    fn engine_changed_rule_byte_unknown_id_and_duplicate_are_named_refusals() {
+        let authority = committed_authority("model");
+        let mut changed = authority.clone();
+        changed.engine_rights[0].rules[0] =
+            changed.engine_rights[0].rules[0].replace("process-exec", "process-exeX");
+        assert!(admit_engine(&changed)
+            .err()
+            .unwrap()
+            .contains("engine rule text"));
+        let mut whitespace = authority.clone();
+        whitespace.engine_rights[0].rules[0].push(' ');
+        assert!(admit_engine(&whitespace)
+            .err()
+            .unwrap()
+            .contains("engine rule text"));
+        let mut unknown = authority.clone();
+        unknown.engine_rights[0].id = "foreign-engine".into();
+        let error = admit_engine(&unknown).err().unwrap();
+        assert!(
+            error.contains("engine") && error.contains("foreign-engine"),
+            "{error}"
+        );
+        let mut duplicate = authority.clone();
+        duplicate
+            .engine_rights
+            .push(authority.engine_rights[0].clone());
+        assert!(admit_engine(&duplicate)
+            .err()
+            .unwrap()
+            .contains("engine right is declared more than once"));
+        let mut misplaced = authority;
+        misplaced.rights.push(misplaced.engine_rights[0].clone());
+        assert!(
+            row_ids(RuntimeProviderId::Model, &misplaced, rights_table::RIGHTS)
+                .unwrap_err()
+                .contains("engine\" is not an approved right id")
+        );
+    }
+
+    #[test]
+    fn engine_dictionary_missing_rule_byte_and_syscall_byte_are_refused() {
+        let authority = committed_authority("model");
+        let mut missing = rights_table::ENGINE_RIGHTS.to_vec();
+        missing.retain(|row| row.id != "engine");
+        assert!(admit_engine_from_table(&authority, &missing)
+            .err()
+            .unwrap()
+            .contains("Runtime engine row is missing"));
+        let mut rule = rights_table::ENGINE_RIGHTS.to_vec();
+        rule.iter_mut()
+            .find(|row| row.id == "engine")
+            .unwrap()
+            .rules = &["(allow process-exeX)"];
+        assert!(admit_engine_from_table(&authority, &rule)
+            .err()
+            .unwrap()
+            .contains("engine rule text"));
+        let mut syscalls = rights_table::ENGINE_RIGHTS.to_vec();
+        syscalls.iter_mut().find(|row| row.id == "engine").unwrap().linux_syscalls = "execvX execveat openat2 openat read pread64 fstat newfstatat getdents64 bind listen accept4";
+        assert!(admit_engine_from_table(&authority, &syscalls)
+            .err()
+            .unwrap()
+            .contains("engine linux_syscalls"));
+    }
+
+    fn bundle_gate(authority: &ProviderAuthority) -> Result<AdmittedRights, String> {
+        check_rights_against_runtime_templates(
+            RuntimeProviderId::BundleProvider,
+            authority,
+            rights_table::RIGHTS,
+        )
+    }
+    #[test]
+    fn bundle_provider_key_is_runtime_owned() {
+        assert!(matches!(
+            RuntimeProviderId::from_component_key("bundle-provider"),
+            Some(RuntimeProviderId::BundleProvider)
+        ));
+    }
+    #[test]
+    fn bundle_provider_requires_exec_and_grants_only_explicit_storage() {
+        let mut authority = did_authority();
+        authority.rights.clear();
+        assert!(bundle_gate(&authority)
+            .err()
+            .unwrap()
+            .contains("explicit bound-executable"));
+        authority = did_authority();
+        authority.rights.retain(|right| right.id == "storage");
+        assert!(bundle_gate(&authority).is_err());
+        authority = did_authority();
+        authority
+            .rights
+            .retain(|right| right.id == "bound-executable");
+        assert_eq!(
+            bundle_gate(&authority)
+                .unwrap()
+                .rows()
+                .iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>(),
+            ["bound-executable"]
+        );
+    }
+    #[test]
+    fn bundle_provider_has_did_floor_and_refuses_gpu() {
+        assert_eq!(
+            RuntimeProviderId::BundleProvider.measured_syscalls(),
+            RuntimeProviderId::Did.measured_syscalls()
+        );
+        let mut model = committed_authority("model");
+        assert!(bundle_gate(&model).is_err());
+        model.rights.retain(|right| right.id != "model-gpu");
+        assert!(bundle_gate(&model).is_ok());
+    }
 
     fn gate(authority: &ProviderAuthority) -> Result<(), String> {
         check_rights_against_runtime_templates(

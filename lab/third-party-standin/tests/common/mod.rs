@@ -172,7 +172,7 @@ mod scan;
 pub use scan::{
     action_variant_counts, call_inventory, call_with_last_arg, calls_in_functions,
     const_expression, field_reads, ident_inventory, manifest_struct_fields, provides_readers,
-    register_signature_returns_nothing, registration_sites, repo_call_inventory, sites_json,
+    registration_sites, repo_call_inventory, scheme_mutation_sites, sites_json,
     validate_fns_mention,
 };
 

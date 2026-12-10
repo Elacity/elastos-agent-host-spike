@@ -8,9 +8,12 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+#[cfg(test)]
+use std::sync::Condvar;
 use std::sync::RwLock as StdRwLock;
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::local_http::LoopbackHttpBaseUrl;
 use crate::model_budget::{AgentKey, ModelBudget, Refusal as BudgetRefusal, RunKey};
@@ -243,6 +246,13 @@ fn launch_response(
                 "a launch's output may hold 64 KiB in all, names included, and 16 names",
             ),
         };
+    }
+    if request
+        .get("ranged")
+        .is_some_and(|v| !v.is_null() && v.as_bool() != Some(false))
+        || request.get("if_revision").is_some_and(|v| !v.is_null())
+    {
+        return resource_error_response("invalid", "launch reads use max_bytes");
     }
     let Some(bytes) = launch.read(name) else {
         return resource_error_response("not_found", NO_LAUNCH);
@@ -495,9 +505,919 @@ pub(crate) fn retained_plan_instance_is_open(
     )
 }
 
-pub(crate) fn forget_agent_plan_dispatch_authority(capsule_id: &str) {
+pub(crate) fn forget_agent_plan_dispatch_authority(data_dir: Option<&Path>, capsule_id: &str) {
     if let Ok(mut authorities) = plan_authorities().lock() {
-        authorities.retain(|_, held| held.context.capsule_id != capsule_id);
+        authorities.retain(|_, held| {
+            if held.context.capsule_id != capsule_id {
+                return true;
+            }
+            match (data_dir, held.context.data_dir.as_deref()) {
+                (Some(dir), Some(held_dir)) => held_dir != dir,
+                _ => true,
+            }
+        });
+    }
+}
+
+pub(crate) fn forget_one_agent_plan_authority(request_id: &str) {
+    if let Ok(mut authorities) = plan_authorities().lock() {
+        authorities.remove(request_id);
+    }
+}
+
+/// Drop authorities for plans that are no longer open on this Home.
+pub(crate) fn drop_closed_plan_authorities(data_dir: &Path, open_ids: &[&str]) {
+    if let Ok(mut authorities) = plan_authorities().lock() {
+        authorities.retain(|id, held| {
+            let Some(held_dir) = held.context.data_dir.as_deref() else {
+                return true;
+            };
+            held_dir != data_dir || open_ids.contains(&id.as_str())
+        });
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn agent_plan_authority_is_held(request_id: &str) -> bool {
+    plan_authorities()
+        .lock()
+        .map(|authorities| authorities.contains_key(request_id))
+        .unwrap_or(false)
+}
+
+/// How many guests on one Home may sit in the host waiting for a plan
+/// decision at once. A third Start on that Home is refused while two waits
+/// are held. Another Home counts its own waits.
+pub(crate) const MAX_CONCURRENT_PLAN_WAITS: usize = 2;
+/// One park of the status read. The guest repeats it until the plan's own
+/// 300s life, measured from `created_at`, runs out.
+pub(crate) const PLAN_PARK_SECS: u64 = 30;
+pub(crate) const PLAN_WAIT_FULL: &str = "too many agents are waiting for a plan decision";
+
+/// One Home's parked plan waits: how many waits are held and how many
+/// notifies this Home has seen. The state and its notification are
+/// per Home, so a notify for another Home cannot wake this one.
+struct HomePlanWaitState {
+    held: usize,
+    generation: u64,
+}
+
+struct HomePlanWait {
+    state: Mutex<HomePlanWaitState>,
+    notify: tokio::sync::Notify,
+}
+
+/// Live plan waits per Home. Entries hold `Weak` refs, so a Home with no
+/// parked wait leaves no entry behind. A notify that outlives the last
+/// permit can still leave a dead entry; every acquire prunes dead entries,
+/// so a long Runtime that served many Homes keeps none. The map lock is
+/// never held while a `HomePlanWait` state lock is taken.
+static PLAN_WAITS: std::sync::LazyLock<Mutex<HashMap<PathBuf, Weak<HomePlanWait>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct PlanUseKey {
+    data_dir: PathBuf,
+    capsule_id: String,
+}
+
+static PLAN_ONE_USE: OnceLock<
+    Mutex<HashMap<PlanUseKey, Vec<elastos_runtime::capability::token::TokenId>>>,
+> = OnceLock::new();
+
+fn plan_one_use(
+) -> &'static Mutex<HashMap<PlanUseKey, Vec<elastos_runtime::capability::token::TokenId>>> {
+    PLAN_ONE_USE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn plan_waits() -> std::sync::MutexGuard<'static, HashMap<PathBuf, Weak<HomePlanWait>>> {
+    PLAN_WAITS.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+pub(crate) fn plan_waits_block_another_start(home: &Path) -> bool {
+    let key = crate::auth_state_files::home_key(home);
+    let wait = {
+        let map = plan_waits();
+        map.get(&key).and_then(|weak| weak.upgrade())
+    };
+    let Some(wait) = wait else {
+        return false;
+    };
+    let state = wait.state.lock().unwrap_or_else(|err| err.into_inner());
+    state.held >= MAX_CONCURRENT_PLAN_WAITS
+}
+
+/// Wake the parked plan waits of one Home. `None` wakes every Home's waits,
+/// for a caller that cannot name its Home.
+pub(crate) fn notify_plan_waiters(home: Option<&Path>) {
+    match home {
+        Some(home) => {
+            let key = crate::auth_state_files::home_key(home);
+            let wait = {
+                let map = plan_waits();
+                map.get(&key).and_then(|weak| weak.upgrade())
+            };
+            if let Some(wait) = wait {
+                wake_plan_wait(&wait);
+            }
+        }
+        None => {
+            let waits: Vec<Arc<HomePlanWait>> = {
+                let map = plan_waits();
+                map.values().filter_map(|weak| weak.upgrade()).collect()
+            };
+            for wait in &waits {
+                wake_plan_wait(wait);
+            }
+        }
+    }
+}
+
+fn wake_plan_wait(wait: &Arc<HomePlanWait>) {
+    {
+        let mut state = wait.state.lock().unwrap_or_else(|err| err.into_inner());
+        state.generation = state.generation.wrapping_add(1);
+    }
+    wait.notify.notify_waiters();
+}
+
+struct PlanWaitPermit {
+    key: PathBuf,
+    wait: Arc<HomePlanWait>,
+}
+
+impl Drop for PlanWaitPermit {
+    fn drop(&mut self) {
+        {
+            let mut state = self
+                .wait
+                .state
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            state.held = state.held.saturating_sub(1);
+        }
+        let mut map = plan_waits();
+        // Holding the table lock keeps a concurrent try_acquire_plan_wait
+        // from upgrading the entry while this drop decides. The wait Arc is
+        // still alive here, so its strong count is at least one: a count of
+        // one means this permit holds the last strong reference and the entry
+        // dies with this drop.
+        if map.contains_key(&self.key) && Arc::strong_count(&self.wait) == 1 {
+            map.remove(&self.key);
+        }
+    }
+}
+
+fn try_acquire_plan_wait(home: &Path) -> Option<PlanWaitPermit> {
+    let key = crate::auth_state_files::home_key(home);
+    let wait = {
+        let mut map = plan_waits();
+        // A notify that outlives the last permit defers that entry's
+        // removal, so the table can hold dead entries. Prune them here,
+        // under the table lock, or a long Runtime that served many Homes
+        // keeps one dead entry per Home until that same Home re-acquires.
+        map.retain(|_, weak| weak.strong_count() > 0);
+        match map.get(&key).and_then(|weak| weak.upgrade()) {
+            Some(wait) => wait,
+            None => {
+                let wait = Arc::new(HomePlanWait {
+                    state: Mutex::new(HomePlanWaitState {
+                        held: 0,
+                        generation: 0,
+                    }),
+                    notify: tokio::sync::Notify::new(),
+                });
+                map.insert(key.clone(), Arc::downgrade(&wait));
+                wait
+            }
+        }
+    };
+    {
+        let mut state = wait.state.lock().unwrap_or_else(|err| err.into_inner());
+        if state.held >= MAX_CONCURRENT_PLAN_WAITS {
+            return None;
+        }
+        state.held += 1;
+    }
+    Some(PlanWaitPermit { key, wait })
+}
+
+#[cfg(test)]
+pub(crate) struct PlanWaitHold {
+    _permit: PlanWaitPermit,
+}
+
+#[cfg(test)]
+pub(crate) fn hold_plan_wait_for_test(home: &Path) -> Option<PlanWaitHold> {
+    try_acquire_plan_wait(home).map(|permit| PlanWaitHold { _permit: permit })
+}
+
+#[cfg(test)]
+fn plan_park_waiting_homes() -> &'static Mutex<HashMap<PathBuf, usize>> {
+    static WAITING: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+    WAITING.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(test)]
+static PLAN_PARK_WAITING_CV: Condvar = Condvar::new();
+
+/// Wait until the park loop is inside its condition wait for this Home. The
+/// limit only bounds a hang; the wait ends on the park itself.
+#[cfg(all(test, unix))]
+pub(crate) fn wait_for_plan_park(home: &Path, limit: Duration) -> bool {
+    let key = crate::auth_state_files::home_key(home);
+    let deadline = Instant::now() + limit;
+    let mut homes = plan_park_waiting_homes()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    while homes.get(&key).copied().unwrap_or(0) == 0 {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
+        homes = PLAN_PARK_WAITING_CV
+            .wait_timeout(homes, remaining)
+            .unwrap_or_else(|err| err.into_inner())
+            .0;
+    }
+    true
+}
+
+#[cfg(test)]
+fn set_plan_park_waiting(home: &Path, waiting: bool) {
+    let key = crate::auth_state_files::home_key(home);
+    let mut homes = plan_park_waiting_homes()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    if waiting {
+        *homes.entry(key).or_insert(0) += 1;
+        PLAN_PARK_WAITING_CV.notify_all();
+        return;
+    }
+    let left = homes.get(&key).copied().unwrap_or(0).saturating_sub(1);
+    if left == 0 {
+        homes.remove(&key);
+    } else {
+        homes.insert(key, left);
+    }
+}
+
+fn plan_park_limit(data_dir: &Path) -> Duration {
+    #[cfg(not(test))]
+    let _ = data_dir;
+    #[cfg(test)]
+    if let Some(ms) = crate::api::gateway::seams::plan_park_ms(data_dir) {
+        return Duration::from_millis(ms);
+    }
+    Duration::from_secs(PLAN_PARK_SECS)
+}
+
+#[cfg(test)]
+pub(crate) fn plan_one_use_count(data_dir: &Path, capsule_id: &str) -> usize {
+    let key = PlanUseKey {
+        data_dir: data_dir.to_path_buf(),
+        capsule_id: capsule_id.to_string(),
+    };
+    plan_one_use()
+        .lock()
+        .ok()
+        .and_then(|tokens| tokens.get(&key).map(|ids| ids.len()))
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+fn note_plan_one_use(data_dir: &Path, capsule_id: &str, token: &CapabilityToken) {
+    let key = PlanUseKey {
+        data_dir: data_dir.to_path_buf(),
+        capsule_id: capsule_id.to_string(),
+    };
+    if let Ok(mut tokens) = plan_one_use().lock() {
+        tokens.entry(key).or_default().push(*token.id());
+    }
+}
+
+/// The instance end revokes the one-use token minted for a plan step on this
+/// Home. A token whose effect has already run stays recorded; this only
+/// stops a later use. Another Home's token for the same capsule id stays.
+pub(crate) async fn revoke_plan_one_use_tokens(
+    manager: &CapabilityManager,
+    data_dir: &Path,
+    capsule_id: &str,
+) {
+    let key = PlanUseKey {
+        data_dir: data_dir.to_path_buf(),
+        capsule_id: capsule_id.to_string(),
+    };
+    let ids = plan_one_use()
+        .lock()
+        .ok()
+        .and_then(|mut tokens| tokens.remove(&key))
+        .unwrap_or_default();
+    for id in ids {
+        let _ = manager.revoke(id, "instance ended").await;
+    }
+}
+
+fn instance_has_ended(ctx: &BridgeContext) -> bool {
+    ctx.stop
+        .as_ref()
+        .is_some_and(|flag| flag.requested.load(Ordering::Acquire))
+}
+
+fn stopped_before_send() -> serde_json::Value {
+    resource_error_response("stopped", "the agent was stopped before this step was sent")
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn an_ended_instance_revokes_its_one_use_plan_token() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let manager = std::sync::Arc::new(elastos_runtime::capability::CapabilityManager::new(
+        std::sync::Arc::new(elastos_runtime::capability::CapabilityStore::new()),
+        std::sync::Arc::new(elastos_runtime::primitives::audit::AuditLog::new()),
+        std::sync::Arc::new(elastos_runtime::primitives::metrics::MetricsManager::new()),
+    ));
+    let capsule = "capsule:one-use";
+    let token = manager.grant(
+        capsule,
+        ResourceId::new("localhost://UsersAI/notes/journal"),
+        elastos_runtime::capability::Action::Write,
+        elastos_runtime::capability::TokenConstraints::new(0, false, None, Some(1)),
+        None,
+    );
+    note_plan_one_use(dir.path(), capsule, &token);
+    assert_eq!(plan_one_use_count(dir.path(), capsule), 1);
+    revoke_plan_one_use_tokens(&manager, dir.path(), capsule).await;
+    assert_eq!(plan_one_use_count(dir.path(), capsule), 0);
+    assert!(!manager.can_still_validate(&token).await);
+}
+
+/// Two waits on one Home fill the cap. A third wait on that Home is refused.
+/// Another Home still takes a wait. Dropping the first two frees the cap.
+#[cfg(test)]
+#[test]
+fn two_plan_waits_refuse_a_third_start() {
+    let home = std::path::Path::new("/two-plan-waits");
+    let other = std::path::Path::new("/another-home");
+    let first = hold_plan_wait_for_test(home).expect("first wait");
+    let second = hold_plan_wait_for_test(home).expect("second wait");
+    assert!(plan_waits_block_another_start(home));
+    assert!(hold_plan_wait_for_test(home).is_none());
+    assert!(
+        hold_plan_wait_for_test(other).is_some(),
+        "another Home's Start is not this Home's wait"
+    );
+    drop(first);
+    drop(second);
+    assert!(!plan_waits_block_another_start(home));
+}
+
+/// The notify generation this Home's parked waits sit behind. The helper
+/// follows the `PLAN_WAITS` invariant above: the map lock is never held
+/// while a `HomePlanWait` state lock is taken, so it releases the table
+/// lock before it touches the wait state.
+#[cfg(test)]
+fn plan_wait_generation_for_test(home: &Path) -> u64 {
+    let key = crate::auth_state_files::home_key(home);
+    let wait = {
+        let map = plan_waits();
+        map.get(&key).and_then(|weak| weak.upgrade())
+    };
+    wait.map(|wait| {
+        wait.state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .generation
+    })
+    .unwrap_or(0)
+}
+
+/// Whether the plan-wait table still holds an entry for this Home, live or
+/// not. A concurrent Home-less notify can transiently hold a strong
+/// reference while the last permit drops, which defers the entry's removal;
+/// apart from that window the table must be empty once the last permit is
+/// gone.
+#[cfg(test)]
+fn plan_wait_entry_present_for_test(home: &Path) -> bool {
+    let key = crate::auth_state_files::home_key(home);
+    plan_waits().contains_key(&key)
+}
+
+/// Homes that acquired and dropped their waits leave no dead entries in the
+/// table. A Home-less notify holds a strong reference while the last permit
+/// drops, which defers that entry's removal; the next acquire prunes the
+/// dead entry instead of keeping it until the same Home re-acquires. A
+/// parallel acquire may prune earlier, so only the state after this test's
+/// own acquire is asserted. The test serializes against the notify tests
+/// with the plan-wait serial lock, and a foreign Home-less notify that
+/// lands in a trial is detected by the burst watch and retried; only a
+/// clean trial decides.
+#[cfg(test)]
+#[test]
+fn dropped_plan_waits_leave_no_dead_entries() {
+    let _serial = plan_wait_notify_all_test_lock();
+    const HOMES: [&str; 3] = [
+        "/plan-wait-dead-entry-prune-a",
+        "/plan-wait-dead-entry-prune-b",
+        "/plan-wait-dead-entry-prune-c",
+    ];
+    let watch_home = std::path::Path::new("/plan-wait-dead-entry-prune-watch");
+    let mut clean_trial = false;
+    for _ in 0..PLAN_WAIT_NOTIFY_TRIES {
+        let watch = PlanWaitBurstWatch::hold(watch_home);
+        for home in HOMES {
+            let home = std::path::Path::new(home);
+            let permit = hold_plan_wait_for_test(home).expect("wait acquired");
+            // Hold the strong reference a Home-less notify would hold across
+            // the last permit's drop.
+            let transient = {
+                let map = plan_waits();
+                map.get(&crate::auth_state_files::home_key(home))
+                    .and_then(|weak| weak.upgrade())
+                    .expect("live entry")
+            };
+            drop(permit);
+            drop(transient);
+        }
+        // These Homes never re-acquire; any later acquire prunes their dead
+        // entries.
+        let trigger = std::path::Path::new("/plan-wait-dead-entry-prune-trigger");
+        let _trigger = hold_plan_wait_for_test(trigger).expect("trigger acquire");
+        if watch.burst_fired() {
+            drop(watch);
+            continue; // a foreign burst may have deferred a prune
+        }
+        for home in HOMES {
+            assert!(
+                !plan_wait_entry_present_for_test(std::path::Path::new(home)),
+                "a dead entry stayed in the table for {home}"
+            );
+        }
+        drop(watch);
+        clean_trial = true;
+        break;
+    }
+    assert!(clean_trial, "every dead-entry trial was burst-tainted");
+}
+
+/// The generation helper releases the table lock before it waits for the
+/// wait state, per the `PLAN_WAITS` invariant that the map lock is never
+/// held while a `HomePlanWait` state lock is taken. This test holds the
+/// state lock and checks the table stays reachable while the helper waits
+/// on it.
+#[cfg(test)]
+#[test]
+fn plan_wait_generation_helper_releases_the_map_lock() {
+    // This test holds a live entry's wait state lock, so it serializes
+    // against the notify tests with the lock they take: a concurrent trial
+    // would block on this state lock for the whole probe window.
+    let _serial = plan_wait_notify_all_test_lock();
+    const MAP_PROBE_WINDOW: Duration = Duration::from_secs(2);
+    const MAP_STUCK_LIMIT: Duration = Duration::from_millis(500);
+    const READER_PROBE_WINDOW: Duration = Duration::from_millis(750);
+    const CHANNEL_LIMIT: Duration = Duration::from_secs(30);
+    let home = std::path::Path::new("/plan-wait-generation-lock-order");
+    let _permit = hold_plan_wait_for_test(home).expect("permit holds the entry");
+    let key = crate::auth_state_files::home_key(home);
+    let (state_held_tx, state_held_rx) = std::sync::mpsc::channel();
+    let (probe_tx, probe_rx) = std::sync::mpsc::channel();
+    let (generation_tx, generation_rx) = std::sync::mpsc::channel();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    // Hold the wait state lock while the reader waits on it: if the helper
+    // held the table lock across that wait, the table would stay locked
+    // for the whole wait.
+    let holder = std::thread::spawn(move || {
+        let wait = {
+            let map = plan_waits();
+            map.get(&key)
+                .and_then(|weak| weak.upgrade())
+                .expect("live entry")
+        };
+        let _state = wait.state.lock().unwrap_or_else(|err| err.into_inner());
+        state_held_tx.send(()).expect("state held");
+        let mut stuck_since: Option<Instant> = None;
+        let mut deadline = Instant::now() + MAP_PROBE_WINDOW;
+        let held = loop {
+            match PLAN_WAITS.try_lock() {
+                Ok(_) => stuck_since = None,
+                Err(_) => {
+                    let since = stuck_since.get_or_insert(Instant::now());
+                    if since.elapsed() >= MAP_STUCK_LIMIT {
+                        break true;
+                    }
+                }
+            }
+            // Once the reader is on its way into the helper the probe only
+            // needs the stuck limit to decide, so the state hold ends
+            // earlier and a foreign Home-less notify stalls for less.
+            if entered_rx.try_recv().is_ok() {
+                deadline = deadline.min(Instant::now() + READER_PROBE_WINDOW);
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        // The probe decision is made, so release the state lock before
+        // reporting: the reader only needs the state lock free.
+        drop(_state);
+        probe_tx.send(held).expect("probe result");
+    });
+    state_held_rx
+        .recv_timeout(CHANNEL_LIMIT)
+        .expect("the state lock was held");
+    let reader = std::thread::spawn(move || {
+        entered_tx.send(()).expect("reader entered");
+        generation_tx
+            .send(plan_wait_generation_for_test(home))
+            .expect("generation read");
+    });
+    let held = probe_rx
+        .recv_timeout(CHANNEL_LIMIT)
+        .expect("the table probe decided");
+    // The helper can only finish once the state lock is free again, which
+    // also proves it really waited for the state lock.
+    generation_rx
+        .recv_timeout(CHANNEL_LIMIT)
+        .expect("the helper read the generation");
+    reader.join().expect("the helper thread");
+    holder.join().expect("the state holder thread");
+    assert!(
+        !held,
+        "the helper held the table lock while it waited for the wait state"
+    );
+    drop(_permit);
+}
+
+/// A control Home that detects the wake-everyone bursts of foreign tests.
+/// Runtime tests in this binary stop guests whose Runtime has no instance
+/// authority, and each such stop fires a Home-less notify that wakes every
+/// Home's wait in the process. While the control holds a permit its entry
+/// sits in the table, so such a burst moves its generation too, and a moved
+/// generation marks the trial it landed in.
+#[cfg(test)]
+struct PlanWaitBurstWatch {
+    home: &'static Path,
+    _permit: PlanWaitHold,
+    before: u64,
+}
+
+#[cfg(test)]
+impl PlanWaitBurstWatch {
+    fn hold(home: &'static Path) -> Self {
+        let _permit = hold_plan_wait_for_test(home).expect("control Home permit");
+        let before = plan_wait_generation_for_test(home);
+        Self {
+            home,
+            _permit,
+            before,
+        }
+    }
+
+    /// Whether a wake-everyone burst has fired since `baseline`. A burst's
+    /// table walk takes a moment to reach this control, so the check lets
+    /// one that just fired finish before trusting a clean reading.
+    fn burst_fired_since(&self, baseline: u64) -> bool {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        plan_wait_generation_for_test(self.home) != baseline
+    }
+
+    fn burst_fired(&self) -> bool {
+        self.burst_fired_since(self.before)
+    }
+}
+
+/// How many times a notify trial restarts when a wake-everyone burst lands
+/// in it. The bursts come from foreign tests and are rare and short, so a
+/// handful of restarts always finds a clean window.
+#[cfg(test)]
+const PLAN_WAIT_NOTIFY_TRIES: usize = 8;
+
+/// What a test waiter's park ended with.
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+enum TestParkOutcome {
+    WokenByNotify,
+    TimedOut,
+}
+
+/// A notify for another Home leaves this Home's wait alone; a notify for
+/// this Home wakes a parked waiter, and the last dropped permit leaves no
+/// plan-wait entry for the Home.
+#[cfg(test)]
+#[test]
+fn a_notify_for_another_home_leaves_this_homes_wait_alone() {
+    // The wake-everyone test below is itself a Home-less notify producer,
+    // and the two tests therefore serialize. Foreign Runtime tests in this
+    // binary stop guests without an instance authority and each such stop
+    // fires a Home-less notify that would wake this Home's parked waiter,
+    // so a trial one lands in is detected by the burst watch and retried;
+    // only a clean trial decides.
+    let _serial = plan_wait_notify_all_test_lock();
+    let home = std::path::Path::new("/plan-notify-home");
+    let other = std::path::Path::new("/plan-notify-other");
+    let watch_home = std::path::Path::new("/plan-notify-watch");
+    let mut clean_trial = false;
+    for _ in 0..PLAN_WAIT_NOTIFY_TRIES {
+        let watch = PlanWaitBurstWatch::hold(watch_home);
+        let permit = hold_plan_wait_for_test(home).expect("held wait");
+
+        // The negative half needs no parked waiter: wake_plan_wait bumps
+        // this Home's generation under the same state lock a parked waiter
+        // holds, so a foreign notify that would wake one moves the
+        // generation first, and an unchanged generation proves no wake was
+        // targeted at this Home.
+        let before = plan_wait_generation_for_test(home);
+        notify_plan_waiters(Some(other));
+        if plan_wait_generation_for_test(home) != before {
+            if watch.burst_fired() {
+                continue; // a wake-everyone burst stole this trial
+            }
+            panic!("another Home's notify must not wake this Home's wait");
+        }
+
+        // Enable the notification before signalling that the waiter is ready.
+        // A notify between that signal and the await remains registered.
+        let (parked_tx, parked_rx) = std::sync::mpsc::channel();
+        let waiter = {
+            let wait = Arc::clone(&permit._permit.wait);
+            std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(async {
+                        let notified = wait.notify.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        parked_tx.send(()).expect("parked signal");
+                        match tokio::time::timeout(Duration::from_secs(5), notified).await {
+                            Ok(()) => TestParkOutcome::WokenByNotify,
+                            Err(_) => TestParkOutcome::TimedOut,
+                        }
+                    })
+            })
+        };
+        parked_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the waiter reached its park");
+        notify_plan_waiters(Some(home));
+        if waiter.join().expect("the waiter thread") == TestParkOutcome::TimedOut {
+            panic!("this Home's notify must wake its own wait");
+        }
+        if watch.burst_fired() {
+            drop(permit);
+            continue; // a burst may have caused the wake
+        }
+
+        // The last permit's drop must leave no plan-wait entry. A
+        // wake-everyone burst holding a transient clone while this permit
+        // drops defers the prune past this point, so a burst around the
+        // drop taints the trial; anything else means the prune is broken.
+        let watch_before_drop = plan_wait_generation_for_test(watch_home);
+        drop(permit);
+        if plan_wait_entry_present_for_test(home) {
+            if watch.burst_fired_since(watch_before_drop) {
+                continue; // the burst's transient clone deferred the prune
+            }
+            panic!("the last dropped permit must leave no plan-wait entry");
+        }
+        drop(watch);
+        clean_trial = true;
+        break;
+    }
+    assert!(clean_trial, "every notify trial was burst-tainted");
+}
+
+/// A notify that cannot name a Home wakes every Home's wait, and the last
+/// dropped permit leaves no plan-wait entry for either Home.
+#[cfg(test)]
+#[test]
+fn a_notify_without_a_home_wakes_every_homes_wait() {
+    // This test is itself the Home-less notify producer the test above
+    // serializes against; it takes the same lock so its wake-everyone burst
+    // cannot land inside the other test's trial. A burst from a foreign
+    // Runtime test that lands in one of this test's own trials is detected
+    // by the burst watch and the trial is retried.
+    let _serial = plan_wait_notify_all_test_lock();
+    let home = std::path::Path::new("/plan-notify-all-home");
+    let other = std::path::Path::new("/plan-notify-all-other");
+    let watch_home = std::path::Path::new("/plan-notify-all-watch");
+    let mut clean_trial = false;
+    for _ in 0..PLAN_WAIT_NOTIFY_TRIES {
+        let watch = PlanWaitBurstWatch::hold(watch_home);
+        let first = hold_plan_wait_for_test(home).expect("first held wait");
+        let second = hold_plan_wait_for_test(other).expect("second held wait");
+        let before = (
+            plan_wait_generation_for_test(home),
+            plan_wait_generation_for_test(other),
+        );
+        notify_plan_waiters(None);
+        // This test's own notify moved the control too; the prune check
+        // below only cares about bursts that fire after it.
+        let watch_after_own_notify = plan_wait_generation_for_test(watch_home);
+        // A concurrent foreign Home-less notify can add wakes, never take
+        // them, so this one must have advanced each generation by at least
+        // one.
+        assert!(
+            plan_wait_generation_for_test(home) >= before.0.wrapping_add(1),
+            "a Home-less notify wakes this Home's wait"
+        );
+        assert!(
+            plan_wait_generation_for_test(other) >= before.1.wrapping_add(1),
+            "a Home-less notify wakes the other Home's wait too"
+        );
+        drop(first);
+        drop(second);
+        if plan_wait_entry_present_for_test(home) || plan_wait_entry_present_for_test(other) {
+            if watch.burst_fired_since(watch_after_own_notify) {
+                continue; // a burst's transient clone deferred a prune
+            }
+            panic!("the last dropped permits must leave no plan-wait entries");
+        }
+        drop(watch);
+        clean_trial = true;
+        break;
+    }
+    assert!(clean_trial, "every notify trial was burst-tainted");
+}
+
+/// Serializes the two notify tests: the wake-everyone test is itself a
+/// Home-less notify producer, and the other test's trial would catch it.
+#[cfg(test)]
+fn plan_wait_notify_all_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+fn plan_result_value(
+    data_dir: &Path,
+    request_id: &str,
+    owner_id: &str,
+    requester_id: &str,
+    capsule_id: &str,
+    session_id: &str,
+) -> serde_json::Value {
+    match crate::api::gateway::agent_plan_result_for_requester(
+        data_dir,
+        request_id,
+        owner_id,
+        requester_id,
+        capsule_id,
+        session_id,
+    ) {
+        Ok(receipt) => serde_json::json!({
+            "type": "resource_result",
+            "result": {"status": "ok", "data": receipt},
+        }),
+        Err(err) if err.to_string() == "agent plan has no settled result" => serde_json::json!({
+            "type": "resource_result",
+            "result": {"status": "pending", "message": "agent plan has no settled result"},
+        }),
+        Err(err) => resource_error_response("agent_plan_result_refused", &err.to_string()),
+    }
+}
+
+fn plan_result_is_unsettled(value: &serde_json::Value) -> bool {
+    value["result"]["status"] == "pending"
+        && value["result"]["message"] == "agent plan has no settled result"
+}
+
+/// Read and expire plan files on a file worker. Cancellation owns no wait permit.
+async fn read_agent_plan_result(
+    bridge_ctx: &BridgeContext,
+    data_dir: &Path,
+    request_id: &str,
+    owner_id: &str,
+    requester_id: &str,
+    expire: bool,
+) -> serde_json::Value {
+    let data_dir = data_dir.to_path_buf();
+    let request_id = request_id.to_string();
+    let owner_id = owner_id.to_string();
+    let requester_id = requester_id.to_string();
+    let capsule_id = bridge_ctx.capsule_id.clone();
+    let session_id = bridge_ctx.session_id.clone();
+    tokio::task::spawn_blocking(move || {
+        if expire {
+            let _ = crate::api::gateway::expire_pending_agent_plans(&data_dir);
+        }
+        plan_result_value(
+            &data_dir,
+            &request_id,
+            &owner_id,
+            &requester_id,
+            &capsule_id,
+            &session_id,
+        )
+    })
+    .await
+    .unwrap_or_else(|_| {
+        resource_error_response(
+            "agent_plan_result_refused",
+            "agent plan result worker failed",
+        )
+    })
+}
+
+#[cfg(test)]
+struct PlanParkWaiting<'a>(&'a Path);
+
+#[cfg(test)]
+impl<'a> PlanParkWaiting<'a> {
+    fn new(home: &'a Path) -> Self {
+        set_plan_park_waiting(home, true);
+        Self(home)
+    }
+}
+
+#[cfg(test)]
+impl Drop for PlanParkWaiting<'_> {
+    fn drop(&mut self) {
+        set_plan_park_waiting(self.0, false);
+    }
+}
+
+/// Park a status read until the row changes, the guest stops, or the bound
+/// passes. The async wait lets the guest's Bus timeout cancel this call.
+async fn park_for_agent_plan_result(
+    bridge_ctx: &BridgeContext,
+    data_dir: &Path,
+    request_id: &str,
+    owner_id: &str,
+    requester_id: &str,
+) -> serde_json::Value {
+    let read = |expire| {
+        read_agent_plan_result(
+            bridge_ctx,
+            data_dir,
+            request_id,
+            owner_id,
+            requester_id,
+            expire,
+        )
+    };
+    let first = read(true).await;
+    if !plan_result_is_unsettled(&first) {
+        return first;
+    }
+    if instance_has_ended(bridge_ctx) {
+        let settled = read(false).await;
+        if !plan_result_is_unsettled(&settled) {
+            return settled;
+        }
+        return resource_error_response("stopped", "the agent was stopped");
+    }
+    let Some(permit) = try_acquire_plan_wait(data_dir) else {
+        return resource_error_response("plan_wait_full", PLAN_WAIT_FULL);
+    };
+    let wait = &permit.wait;
+    let deadline = Instant::now() + plan_park_limit(data_dir);
+    loop {
+        let notified = wait.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let generation = wait
+            .state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .generation;
+        let current = read(false).await;
+        if !plan_result_is_unsettled(&current) {
+            return current;
+        }
+        if instance_has_ended(bridge_ctx) {
+            let settled = read(false).await;
+            if !plan_result_is_unsettled(&settled) {
+                return settled;
+            }
+            return resource_error_response("stopped", "the agent was stopped");
+        }
+        let after_expiry = read(true).await;
+        if !plan_result_is_unsettled(&after_expiry) {
+            return after_expiry;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return current;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        if wait
+            .state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .generation
+            != generation
+        {
+            continue;
+        }
+        let timed_out = {
+            #[cfg(test)]
+            let _waiting = PlanParkWaiting::new(data_dir);
+            tokio::time::timeout(remaining, notified).await.is_err()
+        };
+        if timed_out {
+            return read(false).await;
+        }
     }
 }
 
@@ -1262,6 +2182,21 @@ pub(crate) async fn dispatch_agent_plan_step(
     if let Some(book) = ctx.plan_book.as_ref() {
         crate::runtime::wire_home_runtime(data_dir, book);
     }
+    // The book is read before the stop flag. Once the instance is marked
+    // ending, the refusal is `instance ended`. The flag is the earlier
+    // window, while the instance is still open: the step was stopped before
+    // it was sent, and this check still runs before a mint. An effect that
+    // has already entered the provider is still tracked to its outcome. The
+    // same flag is read again under the one-use lock, immediately before
+    // the mint.
+    if ctx.plan_book.as_ref().is_some_and(|book| {
+        !crate::runtime::Runtime::plan_instance_is_open(book, capsule_id, requester_id)
+    }) {
+        return instance_ended_response();
+    }
+    if instance_has_ended(&ctx) {
+        return stopped_before_send();
+    }
     if held.owner_id != owner_id
         || ctx.principal_id.as_deref() != Some(requester_id)
         || ctx.capsule_id != capsule_id
@@ -1321,6 +2256,14 @@ pub(crate) async fn dispatch_agent_plan_step(
     let token = if own_root {
         // The retained record binds this one-use grant to its exact approved
         // scheme, operation and body hash; the bridge consumes it on send.
+        // The stop flag is read while this lock is held, and the token id is
+        // noted before the lock is released. end_instance raises that flag
+        // before it takes the same lock to revoke, so an ended instance
+        // cannot mint a token this revoke misses.
+        let mut one_use = plan_one_use().lock().unwrap_or_else(|err| err.into_inner());
+        if instance_has_ended(&ctx) {
+            return stopped_before_send();
+        }
         let token = ctx.capability_manager.grant(
             &ctx.capsule_id,
             ResourceId::new(&dispatch.resource),
@@ -1328,6 +2271,14 @@ pub(crate) async fn dispatch_agent_plan_step(
             elastos_runtime::capability::TokenConstraints::new(0, false, None, Some(1)),
             None,
         );
+        if let Some(dir) = ctx.data_dir.as_deref() {
+            let key = PlanUseKey {
+                data_dir: dir.to_path_buf(),
+                capsule_id: ctx.capsule_id.clone(),
+            };
+            one_use.entry(key).or_default().push(*token.id());
+        }
+        drop(one_use);
         #[cfg(test)]
         AGENT_PLAN_ONE_USE_TOKENS
             .get_or_init(|| Mutex::new(HashMap::new()))
@@ -1337,6 +2288,9 @@ pub(crate) async fn dispatch_agent_plan_step(
                 request_id.to_string(),
                 (ctx.capability_manager.clone(), token.clone()),
             );
+        if instance_has_ended(&ctx) {
+            return stopped_before_send();
+        }
         token
     } else {
         let mut granted = None;
@@ -1597,6 +2551,7 @@ fn parse_action(s: &str) -> Option<elastos_runtime::capability::Action> {
         "message" => Action::Message,
         "delete" => Action::Delete,
         "admin" => Action::Admin,
+        "buy" => Action::Buy,
         _ => return None,
     })
 }
@@ -1627,6 +2582,10 @@ struct ResourceInvokeDispatch {
     use_spent: bool,
 }
 
+/// Why the bridge cannot turn a `resource_invoke` into a provider request.
+///
+/// `code` is the caller-visible error code; `message` keeps the free-form
+/// detail the bridge has always reported.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ResourceInvokeError {
     code: &'static str,
@@ -1662,6 +2621,7 @@ impl std::fmt::Display for ResourceInvokeError {
 
 impl std::ops::Deref for ResourceInvokeError {
     type Target = str;
+
     fn deref(&self) -> &str {
         &self.message
     }
@@ -2101,7 +3061,7 @@ async fn dispatch_admitted_effect(
     // and token checks every invoke passes: the Runtime writes one pending
     // record from its own context and runs nothing.
     if dispatch.scheme == "inspect" && dispatch.operation == SUBMIT_AGENT_PLAN_OPERATION {
-        let response = submit_agent_plan_response(bridge_ctx, &request["body"]);
+        let response = submit_agent_plan_response(bridge_ctx, &request["body"]).await;
         let outcome = match response.get("type").and_then(|value| value.as_str()) {
             Some("resource_result") => invoke_outcome(&response["result"]),
             _ => "denied",
@@ -2148,7 +3108,7 @@ async fn dispatch_admitted_effect(
                 );
             }
             if let Some(ref budget) = bridge_ctx.model_budget {
-                match reserve_model_create(budget, bridge_ctx, &dispatch.request, token) {
+                match reserve_model_create(budget, bridge_ctx, &dispatch.request, token).await {
                     Ok(request) => dispatch.request = request,
                     Err(refusal) => {
                         return finish_component_invoke(
@@ -2182,11 +3142,15 @@ async fn dispatch_admitted_effect(
         }
     }
 
-    match bridge_ctx
-        .provider_registry
-        .send_raw(&dispatch.scheme, &dispatch.request)
-        .await
-    {
+    let result = if dispatch.scheme == "model" && dispatch.operation == "runs_get" {
+        await_bus_model_run(&bridge_ctx.provider_registry, &dispatch.request).await
+    } else {
+        bridge_ctx
+            .provider_registry
+            .send_raw(&dispatch.scheme, &dispatch.request)
+            .await
+    };
+    match result {
         Ok(mut result) => {
             if dispatch.scheme == "object" {
                 if let Some(data_dir) = bridge_ctx.data_dir.as_deref() {
@@ -2261,7 +3225,7 @@ fn acting_agent_owner(data_dir: &Path, requester_id: &str) -> anyhow::Result<Str
 /// The Runtime's answer to an agent plan submission: one pending record built
 /// from the caller's Runtime context, returned whole. The record's principal
 /// is the owner on the requesting agent's stored record; the step is not run.
-fn submit_agent_plan_response(
+async fn submit_agent_plan_response(
     bridge_ctx: &BridgeContext,
     plan: &serde_json::Value,
 ) -> serde_json::Value {
@@ -2282,19 +3246,14 @@ fn submit_agent_plan_response(
         Err(err) => return resource_error_response("submit_agent_plan_refused", &err.to_string()),
     };
     if let Some(request_id) = plan.get("request_id").and_then(serde_json::Value::as_str) {
-        return match crate::api::gateway::agent_plan_result_for_requester(
+        return park_for_agent_plan_result(
+            bridge_ctx,
             data_dir,
             request_id,
             &owner_id,
             requester_id,
-            &bridge_ctx.capsule_id,
-            &bridge_ctx.session_id,
-        ) {
-            Ok(receipt) => serde_json::json!({
-                "type": "resource_result", "result": {"status": "ok", "data": receipt},
-            }),
-            Err(err) => resource_error_response("agent_plan_result_refused", &err.to_string()),
-        };
+        )
+        .await;
     }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2452,15 +3411,69 @@ fn protected_principal_root_resource_response(
         "read" => {
             let offset = request.get("offset").and_then(|value| value.as_u64());
             let length = request.get("length").and_then(|value| value.as_u64());
+            let ranged = match request.get("ranged") {
+                None | Some(serde_json::Value::Null) => false,
+                Some(serde_json::Value::Bool(value)) => *value,
+                _ => return Some(provider_error_result("invalid", "ranged must be a boolean")),
+            };
+            let if_revision = match request.get("if_revision") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(serde_json::Value::String(value)) if !value.is_empty() => Some(value.as_str()),
+                _ => {
+                    return Some(provider_error_result(
+                        "invalid",
+                        "if_revision must be a non-empty string",
+                    ))
+                }
+            };
             let check_revision = request
                 .get("check_revision")
                 .and_then(|value| value.as_bool())
                 == Some(true);
-            // v2 sets `check_revision`. The cap is `length`, one past the
-            // guest's cap. A v1 window is `length` too, and a larger object
-            // is still read and sliced. The bound comes from the object's
-            // head and tail. Over that cap, the body stays unread.
-            if check_revision {
+            if ranged {
+                let Some(len) =
+                    length.filter(|len| (1..=WHOLE_OBJECT_RANGED_MAX_BYTES).contains(len))
+                else {
+                    return Some(provider_error_result(
+                        "invalid",
+                        "length is outside 1..=16 MiB",
+                    ));
+                };
+                if request
+                    .get("offset")
+                    .is_some_and(|value| !value.is_null() && value.as_u64().is_none())
+                {
+                    return Some(provider_error_result("invalid", "offset is not a u64"));
+                }
+                if offset.unwrap_or(0).checked_add(len).is_none() {
+                    return Some(provider_error_result("invalid", "offset + length overflow"));
+                }
+            }
+            let check_whole_object_bound = || {
+                let bound = crate::auth::principal_root_object_content_bound(
+                    data_dir,
+                    principal_id,
+                    &localhost_root,
+                    &rooted,
+                    &path,
+                    Some(protection.data_key_id.as_str()),
+                )
+                .map_err(|err| provider_error_result("read_failed", &err.to_string()))?;
+                if bound > WHOLE_OBJECT_RANGED_MAX_BYTES {
+                    return Err(provider_error_result(
+                        "invalid",
+                        WHOLE_OBJECT_RANGED_LIMIT_MSG,
+                    ));
+                }
+                Ok(())
+            };
+            if ranged {
+                if let Err(response) = check_whole_object_bound() {
+                    return Some(response);
+                }
+            }
+            // Legacy checked reads retain their whole-response cap.
+            if check_revision && !ranged {
                 if let Some(length) = length {
                     let bound = match crate::auth::principal_root_object_content_bound(
                         data_dir,
@@ -2483,19 +3496,76 @@ fn protected_principal_root_resource_response(
                     }
                 }
             }
-            let bytes = match crate::auth::read_principal_root_object(
-                data_dir,
-                principal_id,
-                &localhost_root,
-                &rooted,
-                &path,
-            ) {
-                Ok(bytes) => bytes,
-                Err(err) => return Some(provider_error_result("read_failed", &err.to_string())),
+            let max_envelope = if ranged || (check_revision && length.is_some()) {
+                let max_plain = if ranged {
+                    WHOLE_OBJECT_RANGED_MAX_BYTES
+                } else {
+                    offset
+                        .unwrap_or(0)
+                        .saturating_add(length.expect("checked read length"))
+                };
+                Some(
+                    max_plain
+                        .saturating_add(16)
+                        .div_ceil(3)
+                        .saturating_mul(4)
+                        .saturating_add(
+                            (principal_id.len() + localhost_root.len() + rooted.len() + 4096)
+                                as u64,
+                        ),
+                )
+            } else {
+                None
             };
+            let read_object = || {
+                #[cfg(test)]
+                after_read_preflight();
+                let result = if let Some(max_envelope) = max_envelope {
+                    crate::object_store::read_protected_principal_root_object_bounded(
+                        data_dir,
+                        principal_id,
+                        &localhost_root,
+                        &rooted,
+                        &path,
+                        max_envelope,
+                    )
+                } else {
+                    crate::auth::read_principal_root_object(
+                        data_dir,
+                        principal_id,
+                        &localhost_root,
+                        &rooted,
+                        &path,
+                    )
+                };
+                result.map_err(|err| {
+                    if err.is::<crate::object_store::ProtectedObjectTooLarge>() {
+                        provider_error_result(
+                            "invalid",
+                            if ranged {
+                                WHOLE_OBJECT_RANGED_LIMIT_MSG
+                            } else {
+                                "object is over the read cap"
+                            },
+                        )
+                    } else {
+                        provider_error_result("read_failed", &err.to_string())
+                    }
+                })
+            };
+            let bytes = match read_object() {
+                Ok(bytes) => bytes,
+                Err(response) => return Some(response),
+            };
+            if ranged && bytes.len() as u64 > WHOLE_OBJECT_RANGED_MAX_BYTES {
+                return Some(provider_error_result(
+                    "invalid",
+                    WHOLE_OBJECT_RANGED_LIMIT_MSG,
+                ));
+            }
             // `length` is one past the guest's cap. The pre-check let the tag
             // and a byte of padding through. The plaintext stops at the cap.
-            if let Some(asked) = length.filter(|_| check_revision) {
+            if let Some(asked) = length.filter(|_| check_revision && !ranged) {
                 let cap = offset.unwrap_or(0).saturating_add(asked.saturating_sub(1));
                 if (bytes.len() as u64) > cap {
                     return Some(provider_error_result(
@@ -2508,29 +3578,39 @@ fn protected_principal_root_resource_response(
                 crate::auth::principal_root_object_revision(principal_id, &rooted, &bytes);
             // A v2 read sets this. The object is read again. A change between
             // the two reads is a conflict, so the call ends as an error.
-            if check_revision {
+            let bytes = if check_revision {
+                drop(bytes);
                 #[cfg(test)]
                 run_read_revision_gap(data_dir);
-                let again = match crate::auth::read_principal_root_object(
-                    data_dir,
-                    principal_id,
-                    &localhost_root,
-                    &rooted,
-                    &path,
-                ) {
-                    Ok(again) => again,
-                    Err(err) => {
-                        return Some(provider_error_result("read_failed", &err.to_string()))
+                if ranged {
+                    if let Err(response) = check_whole_object_bound() {
+                        return Some(response);
                     }
+                }
+                let bytes = match read_object() {
+                    Ok(bytes) => bytes,
+                    Err(response) => return Some(response),
                 };
-                let again_revision =
-                    crate::auth::principal_root_object_revision(principal_id, &rooted, &again);
-                if again != bytes || again_revision != revision {
+                if ranged && bytes.len() as u64 > WHOLE_OBJECT_RANGED_MAX_BYTES {
+                    return Some(provider_error_result(
+                        "invalid",
+                        WHOLE_OBJECT_RANGED_LIMIT_MSG,
+                    ));
+                }
+                if crate::auth::principal_root_object_revision(principal_id, &rooted, &bytes)
+                    != revision
+                {
                     return Some(provider_error_result(
                         "revision_conflict",
                         "the object changed during the read",
                     ));
                 }
+                bytes
+            } else {
+                bytes
+            };
+            if if_revision.is_some_and(|expected| expected != revision) {
+                return Some(provider_error_result("stale_revision", "stale_revision"));
             }
             let bytes = apply_read_window(bytes, offset, length);
             Some(provider_ok_result(serde_json::json!({
@@ -2657,6 +3737,36 @@ fn agents_area_capability_refusal(resource: &str, action: &str) -> Option<serde_
     agent_path_refusal(&rooted_localhost_uri(resource)?, action)
 }
 
+/// Park pending Bus reads so guests can wait without spending component fuel.
+/// The deadline also bounds a provider that stops answering. A timeout leaves
+/// the run active; the caller can read it again with the same run authority.
+async fn await_bus_model_run(
+    registry: &elastos_runtime::provider::ProviderRegistry,
+    request: &serde_json::Value,
+) -> Result<serde_json::Value, elastos_runtime::provider::ProviderError> {
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let result = registry.send_raw("model", request).await?;
+            if result["status"] != "ok"
+                || !matches!(
+                    result["data"]["status"].as_str(),
+                    Some("prepared" | "running" | "reconciling")
+                )
+            {
+                return Ok(result);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Ok(serde_json::json!({
+            "status": "error", "code": "model_run_wait_timeout",
+            "message": "The model run wait timed out. Read the run again."
+        }))
+    })
+}
+
 /// What a completed invoke is audited as: a result whose status is not ok is
 /// an error, and a revision conflict is a conflict.
 fn invoke_outcome(result: &serde_json::Value) -> &'static str {
@@ -2735,6 +3845,20 @@ fn request_content_bytes(request: &serde_json::Value) -> Result<Vec<u8>, String>
 }
 
 #[cfg(test)]
+thread_local! {
+    static READ_PREFLIGHT_GAP: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn after_read_preflight() {
+    READ_PREFLIGHT_GAP.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook();
+        }
+    });
+}
+
+#[cfg(test)]
 type ReadGap = (std::path::PathBuf, Box<dyn FnMut() + Send>);
 #[cfg(test)]
 static READ_REVISION_GAP: std::sync::Mutex<Option<ReadGap>> = std::sync::Mutex::new(None);
@@ -2765,16 +3889,27 @@ fn read_content_value(bytes: &[u8], binary: bool) -> serde_json::Value {
     }
 }
 
-fn apply_read_window(bytes: Vec<u8>, offset: Option<u64>, length: Option<u64>) -> Vec<u8> {
-    let start = offset.unwrap_or(0) as usize;
+const WHOLE_OBJECT_RANGED_MAX_BYTES: u64 = 16 * 1024 * 1024;
+const WHOLE_OBJECT_RANGED_LIMIT_MSG: &str =
+    "ranged read of a whole-object store is limited to 16 MiB until a chunked format exists";
+
+fn apply_read_window(mut bytes: Vec<u8>, offset: Option<u64>, length: Option<u64>) -> Vec<u8> {
+    let start = usize::try_from(offset.unwrap_or(0)).unwrap_or(usize::MAX);
     if start >= bytes.len() {
         return Vec::new();
     }
     let end = match length {
-        Some(length) => start.saturating_add(length as usize).min(bytes.len()),
+        Some(length) => start
+            .saturating_add(usize::try_from(length).unwrap_or(usize::MAX))
+            .min(bytes.len()),
         None => bytes.len(),
     };
-    bytes[start..end].to_vec()
+    if start == 0 && end == bytes.len() {
+        return bytes;
+    }
+    bytes.truncate(end);
+    bytes.drain(..start);
+    bytes
 }
 
 fn provider_ok_result(data: serde_json::Value) -> serde_json::Value {
@@ -2898,7 +4033,7 @@ fn cache_model_offers(budget: &ModelDispatchBudget, result: &serde_json::Value) 
     }
 }
 
-fn reserve_model_create(
+async fn reserve_model_create(
     budget: &ModelDispatchBudget,
     ctx: &BridgeContext,
     request: &serde_json::Value,
@@ -2937,15 +4072,16 @@ fn reserve_model_create(
     binding
         .validate(offer_id, operation, input)
         .map_err(|_| invalid("invalid model run binding"))?;
-    budget
-        .account
-        .reserve_for_offer(
-            &budget.agent,
-            &RunKey::of(&binding, &bound.revision),
-            bound.tokens,
-            Some(offer_id),
-        )
-        .map_err(budget_refusal_response)?;
+    let account = budget.account.clone();
+    let agent = budget.agent.clone();
+    let run = RunKey::of(&binding, &bound.revision);
+    let offer = offer_id.to_string();
+    tokio::task::spawn_blocking(move || {
+        account.reserve_for_offer(&agent, &run, bound.tokens, Some(&offer))
+    })
+    .await
+    .map_err(|_| resource_error_response("denied", "model budget worker failed"))?
+    .map_err(budget_refusal_response)?;
     Ok(serde_json::json!({
         "op": "runs_create", "offer_id": offer_id, "operation": operation,
         "input": input, "runtime_binding": binding,
@@ -3037,7 +4173,10 @@ fn serialize_bridge_response(response: serde_json::Value) -> Vec<u8> {
 }
 
 /// Refuse bare user areas at the bridge and unscoped user paths at session HTTP.
-/// Empty and current-directory segments do not change the provider's target.
+/// Empty, white-space-only, and current-directory segments, including a single dot
+/// with surrounding white space, do not count as children and do not change the
+/// provider's target; parent segments are refused before any capability or
+/// provider lookup.
 pub(crate) fn reject_localhost_user_area_root(path_or_uri: &str) -> Result<(), String> {
     reject_localhost_user_area(path_or_uri, false)
 }
@@ -3064,25 +4203,16 @@ fn reject_localhost_user_area(path_or_uri: &str, include_children: bool) -> Resu
     };
     let mut segments = rooted.trim_start_matches("localhost://").split('/');
     let root = segments.next().unwrap_or_default();
-    let mut child_depth = 0;
-    let mut has_parent = false;
+    let mut has_child = false;
     for segment in segments {
         match segment {
             "" | "." => {}
-            ".." => {
-                has_parent = true;
-                if child_depth == 0 {
-                    return Err("localhost paths cannot contain ..".to_string());
-                }
-                child_depth -= 1;
-            }
-            _ => child_depth += 1,
+            _ if matches!(segment.trim(), "" | ".") => {}
+            ".." => return Err("localhost paths cannot contain ..".to_string()),
+            _ => has_child = true,
         }
     }
-    if has_parent && (include_children || child_depth == 0) {
-        return Err("localhost paths cannot contain ..".to_string());
-    }
-    if (include_children || child_depth == 0) && matches!(root, "Users" | "UsersAI") {
+    if (include_children || !has_child) && matches!(root, "Users" | "UsersAI") {
         return Err("Capsules cannot access a localhost user area root".to_string());
     }
     Ok(())
@@ -3322,6 +4452,21 @@ async fn handle_request(line: &str, ctx: &Option<BridgeContext>) -> Result<serde
                         false => resource_error_response("not_found", NO_LAUNCH),
                     };
                     return Ok(serde_json::json!({"id": id, "response": response}));
+                }
+
+                if let (Some(dir), Some(principal)) =
+                    (ctx.data_dir.as_deref(), ctx.principal_id.as_deref())
+                {
+                    if let Err(error) = crate::agents::refuse_inactive_agent(dir, principal) {
+                        return Ok(serde_json::json!({
+                            "id": id,
+                            "response": {
+                                "type": "error",
+                                "code": "agent_inactive",
+                                "message": error.to_string(),
+                            },
+                        }));
+                    }
                 }
 
                 // Create a pending request — the shell decides whether to grant.
@@ -3581,14 +4726,15 @@ pub async fn handle_remote_request_with_audit_dir(
     } else {
         Ok(api_base?)
     };
-    let client = reqwest::Client::new();
+    let client = crate::tls_provider::reqwest_client();
 
     let response = match request_type {
         "resource_invoke" => {
             if request["uri"]
                 .as_str()
-                .and_then(|uri| uri.strip_prefix("elastos://"))
-                .is_some_and(|rest| rest.split('/').next() == Some("object"))
+                // The provider scheme as dispatch reads it, so `object?x` and
+                // `object#x` are the object provider too (upstream 2.0.2).
+                .is_some_and(|uri| provider_scheme_for_resource_uri(uri).as_deref() == Ok("object"))
             {
                 return Ok(serde_json::json!({
                     "id": id,
@@ -3841,6 +4987,19 @@ pub async fn handle_remote_request_with_audit_dir(
                     "id": id,
                     "response": resource_error_response("principal_context_required", &message),
                 }));
+            }
+
+            if let (Some(dir), Some(principal)) = (data_dir, principal_id) {
+                if let Err(error) = crate::agents::refuse_inactive_agent(dir, principal) {
+                    return Ok(serde_json::json!({
+                        "id": id,
+                        "response": {
+                            "type": "error",
+                            "code": "agent_inactive",
+                            "message": error.to_string(),
+                        },
+                    }));
+                }
             }
 
             let resp = client
@@ -4274,6 +5433,113 @@ pub(crate) mod tests {
         }
     }
 
+    /// The bridge a parked plan wait uses. Fields the wait reads are the caller's.
+    #[cfg(unix)]
+    fn plan_wait_bridge(
+        data_dir: &Path,
+        requester_id: &str,
+        capsule_id: &str,
+        session_id: &str,
+    ) -> BridgeContext {
+        let mut ctx = bridge_context();
+        ctx.capsule_id = capsule_id.to_string();
+        ctx.session_id = session_id.to_string();
+        ctx.principal_id = Some(requester_id.to_string());
+        ctx.manifest_capabilities.clear();
+        ctx.data_dir = Some(data_dir.to_path_buf());
+        ctx
+    }
+
+    /// Park the same way a guest status read does. The caller is the waiting agent.
+    #[cfg(unix)]
+    pub(crate) fn park_agent_plan_result_for_test(
+        data_dir: &Path,
+        request_id: &str,
+        owner_id: &str,
+        requester_id: &str,
+        capsule_id: &str,
+        session_id: &str,
+    ) -> serde_json::Value {
+        let bridge_ctx = plan_wait_bridge(data_dir, requester_id, capsule_id, session_id);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(super::park_for_agent_plan_result(
+                &bridge_ctx,
+                data_dir,
+                request_id,
+                owner_id,
+                requester_id,
+            ))
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn plan_wait_bridge_for_test(
+        data_dir: &Path,
+        requester_id: &str,
+        capsule_id: &str,
+        session_id: &str,
+    ) -> BridgeContext {
+        plan_wait_bridge(data_dir, requester_id, capsule_id, session_id)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn bus_timeout_cancels_a_parked_plan_and_releases_its_permit() {
+        let home = tempfile::tempdir().unwrap();
+        let owner = "person:owner";
+        let requester = "agent:requester";
+        let ctx = plan_wait_bridge(home.path(), requester, "capsule:agent", "session:agent");
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let created = crate::api::gateway::submit_pending_agent_plan(
+            home.path(), owner, requester, &ctx.capsule_id, &ctx.session_id,
+            &serde_json::json!({"steps": [{"scheme": "availability", "operation": "status", "request": {}}]}), now,
+        ).unwrap();
+        let request_id = created["request_id"].as_str().unwrap();
+        retain_agent_plan_dispatch_authority(request_id, owner, &ctx, &created["request"]).unwrap();
+        crate::api::gateway::seams::set_plan_park_ms(home.path(), 10_000);
+        let sentinel = hold_plan_wait_for_test(home.path()).unwrap();
+        let home_key = crate::auth_state_files::home_key(home.path());
+        let (result, observed) = tokio::join!(
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                super::park_for_agent_plan_result(&ctx, home.path(), request_id, owner, requester)
+            ),
+            tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    let waiting = plan_park_waiting_homes()
+                        .lock()
+                        .unwrap()
+                        .contains_key(&home_key);
+                    if waiting {
+                        assert!(plan_waits_block_another_start(home.path()));
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }),
+        );
+        assert!(observed.is_ok(), "the call held its permit while parked");
+        assert!(
+            result.is_err(),
+            "the Bus timeout fires before the park limit"
+        );
+        assert!(
+            !plan_waits_block_another_start(home.path()),
+            "cancelled wait releases its permit"
+        );
+        assert!(!plan_park_waiting_homes()
+            .lock()
+            .unwrap()
+            .contains_key(&home_key));
+        drop(sentinel);
+        forget_one_agent_plan_authority(request_id);
+    }
+
     fn bridge_context() -> BridgeContext {
         let audit_log = Arc::new(elastos_runtime::primitives::audit::AuditLog::new());
         let store = Arc::new(elastos_runtime::capability::CapabilityStore::new());
@@ -4316,11 +5582,15 @@ pub(crate) mod tests {
             Some(crate::local_apps::LOCAL_APPS_CHECKING.to_string()),
         );
         let registry = Arc::new(elastos_runtime::provider::ProviderRegistry::new());
-        registry
-            .register(Arc::new(crate::local_apps::RefusingLocalhostProvider::new(
+        crate::provider_claims::replace_builtin(
+            &registry,
+            "test",
+            Arc::new(crate::local_apps::RefusingLocalhostProvider::new(
                 crate::local_apps::LOCAL_APPS_CHECKING.to_string(),
-            )))
-            .await;
+            )),
+        )
+        .await
+        .expect("test provider claim");
         let provider = Arc::new(CapturingProvider::default());
         let mut ctx = bridge_context();
         ctx.provider_registry = registry.clone();
@@ -4332,7 +5602,9 @@ pub(crate) mod tests {
         let ready = provider.clone();
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-            registry.register(ready).await;
+            crate::provider_claims::replace_builtin(&registry, "test", ready)
+                .await
+                .expect("test provider claim");
             crate::local_apps::set_local_apps_refusal(&data, None);
         });
         let read = authorize_and_dispatch_resource_invoke(
@@ -4361,11 +5633,15 @@ pub(crate) mod tests {
         let sentence = "Users/secret.bin is not readable. Make it readable, then restart.";
         crate::local_apps::set_local_apps_refusal(home.path(), Some(sentence.to_string()));
         let registry = Arc::new(elastos_runtime::provider::ProviderRegistry::new());
-        registry
-            .register(Arc::new(crate::local_apps::RefusingLocalhostProvider::new(
+        crate::provider_claims::replace_builtin(
+            &registry,
+            "test",
+            Arc::new(crate::local_apps::RefusingLocalhostProvider::new(
                 sentence.to_string(),
-            )))
-            .await;
+            )),
+        )
+        .await
+        .expect("test provider claim");
         let source: Arc<dyn crate::inspect_provider::InspectSource> =
             Arc::new(crate::inspect_provider::RegistryInspectSource::new(
                 Arc::downgrade(&registry),
@@ -4376,7 +5652,9 @@ pub(crate) mod tests {
                 source,
                 Arc::downgrade(&registry),
             ));
-        registry.register(inspect.clone()).await;
+        crate::provider_claims::replace_builtin(&registry, "test", inspect.clone())
+            .await
+            .expect("test provider claim");
         registry
             .register_sub_provider("inspect", inspect)
             .await
@@ -6345,7 +7623,8 @@ pub(crate) mod tests {
     /// pinned by `(file, count)` with the same walker as the r3 row above: the
     /// field, the request literal, the HTTP entrance's refusal read, the
     /// gateway's in-process literal, the supervisor's destructure and moves,
-    /// and the one serialisation read. The
+    /// the register_started_vm_route parameter and its whole-value move into
+    /// VmCapsuleProvider, and the one serialisation read. The
     /// serialisation is also pinned once as an exact literal, so the read
     /// cannot move or grow an inspection. A new use, a new file or a second
     /// read turns this row red and forces a ruling. These are review triggers,
@@ -6360,7 +7639,7 @@ pub(crate) mod tests {
             expected_counts(&[
                 ("elastos-server/src/api/handlers/supervisor_api.rs", 7),
                 ("elastos-server/src/gateway_cmd.rs", 1),
-                ("elastos-server/src/supervisor.rs", 6),
+                ("elastos-server/src/supervisor.rs", 8),
                 ("elastos-server/src/supervisor_protocol.rs", 1),
             ]),
             "guest_payload uses"
@@ -6802,6 +8081,7 @@ pub(crate) mod tests {
         assert!(parse_action("message").is_some());
         assert!(parse_action("delete").is_some());
         assert!(parse_action("admin").is_some());
+        assert!(parse_action("buy").is_some());
     }
 
     #[test]
@@ -7360,6 +8640,39 @@ pub(crate) mod tests {
         assert_eq!(token.action(), decoded.action());
     }
 
+    #[test]
+    fn a_token_unix_expiry_is_on_the_grant_line() {
+        let signing_key = SigningKey::from_bytes(&[7u8; 32]);
+        let verifying_key = signing_key.verifying_key();
+        let mut dated = CapabilityToken::new(
+            "test-capsule".to_string(),
+            verifying_key.to_bytes(),
+            ResourceId::new("localhost://Users/self/Pictures/a.png"),
+            Action::Read,
+            TokenConstraints::default(),
+            SecureTimestamp::at(1),
+            Some(SecureTimestamp::at(10)),
+        );
+        dated.sign(&signing_key);
+        let encoded = encode_bridge_capability_token(&dated);
+        assert_eq!(capability_token_response(&encoded)["expires_at_ms"], 10_000);
+        let mut open = CapabilityToken::new(
+            "test-capsule".to_string(),
+            verifying_key.to_bytes(),
+            ResourceId::new("localhost://Users/self/Pictures/a.png"),
+            Action::Read,
+            TokenConstraints::default(),
+            SecureTimestamp::at(1),
+            None,
+        );
+        open.sign(&signing_key);
+        assert!(
+            capability_token_response(&encode_bridge_capability_token(&open))
+                .get("expires_at_ms")
+                .is_none()
+        );
+    }
+
     #[tokio::test]
     async fn handle_remote_request_rejects_non_loopback_api_url() {
         let err = handle_remote_request(
@@ -7454,23 +8767,36 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn attached_bridge_refuses_object_before_http_dispatch() {
-        let response = handle_remote_request(
-            r#"{"id":46,"request":{"type":"resource_invoke","uri":"elastos://object/read","operation":"read","token":"tok","body":{"principal_id":"person:local:object-owner","uri":"localhost://Users/Users/owner/Documents/a.md"}}}"#,
-            "http://127.0.0.1:12345",
-            "client-token",
-            "test-capsule",
-            &["elastos://object/*".to_string().into()],
-            Some("person:local:object-owner"),
-        )
-        .await
-        .expect("attached bridge should refuse object before HTTP dispatch");
+        for uri in [
+            "elastos://object/read",
+            "elastos://object?x",
+            "elastos://object#x",
+        ] {
+            let line = serde_json::json!({
+                "id": 46,
+                "request": {
+                    "type": "resource_invoke", "uri": uri, "operation": "read", "token": "tok",
+                    "body": {"principal_id": "person:local:object-owner", "uri": "localhost://Users/Users/owner/Documents/a.md"},
+                },
+            }).to_string();
+            let response = handle_remote_request(
+                &line,
+                "http://127.0.0.1:12345",
+                "client-token",
+                "test-capsule",
+                &["elastos://object/*".to_string().into()],
+                Some("person:local:object-owner"),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{uri}: {error}"));
 
-        assert_eq!(response["id"], 46);
-        assert_eq!(response["response"]["code"], "principal_context_required");
-        assert_eq!(
-            response["response"]["message"],
-            "principal-root storage requires an in-runtime protected storage bridge"
-        );
+            assert_eq!(response["id"], 46);
+            assert_eq!(response["response"]["code"], "principal_context_required");
+            assert_eq!(
+                response["response"]["message"],
+                "principal-root storage requires an in-runtime protected storage bridge"
+            );
+        }
     }
 
     #[tokio::test]
@@ -8776,7 +10102,9 @@ pub(crate) mod tests {
         crate::auth::store_test_human_principal(temp.path(), principal_id);
         ctx.manifest_capabilities = any_action(vec![format!("{root}/*")]);
         let provider = Arc::new(CapturingProvider::default());
-        ctx.provider_registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&ctx.provider_registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
         let object_uri = format!("{root}/.AppData/Agents/demo-agent/tasks/task-1/journal");
         for precondition in [
             serde_json::json!({ "create_only": true }),
@@ -8886,7 +10214,9 @@ pub(crate) mod tests {
         crate::auth::store_test_human_principal(temp.path(), principal_id);
         ctx.manifest_capabilities = any_action(vec![format!("{root}/*")]);
         let provider = Arc::new(CapturingProvider::default());
-        ctx.provider_registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&ctx.provider_registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
         let object_uri = format!("{root}/.AppData/Agents/demo-agent/tasks/task-1/journal");
         for uri in ODD_JOURNAL_URIS {
             let response =
@@ -8922,7 +10252,9 @@ pub(crate) mod tests {
         crate::auth::store_test_human_principal(temp.path(), principal_id);
         ctx.manifest_capabilities = any_action(vec![format!("{root}/*")]);
         let provider = Arc::new(CapturingProvider::default());
-        ctx.provider_registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&ctx.provider_registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
         let other = format!("{root}/Documents/note.txt");
         for precondition in [
             serde_json::json!({ "create_only": true }),
@@ -9123,7 +10455,9 @@ pub(crate) mod tests {
         let root = crate::auth::principal_localhost_root("person:local:journal-owner");
         ctx.manifest_capabilities = any_action(vec![format!("{root}/*")]);
         let provider = Arc::new(CapturingProvider::default());
-        ctx.provider_registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&ctx.provider_registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
         journal_write(
             &ctx,
             &object_uri,
@@ -9614,9 +10948,13 @@ pub(crate) mod tests {
         ctx.manifest_capabilities = any_action(vec![
             "localhost://Local/SharedByLocalUsersAndBots/Home/*".to_string(),
         ]);
-        ctx.provider_registry
-            .register(Arc::new(FailingProvider))
-            .await;
+        crate::provider_claims::replace_builtin(
+            &ctx.provider_registry,
+            "test",
+            Arc::new(FailingProvider),
+        )
+        .await
+        .expect("test provider claim");
         let resource = "localhost://Local/SharedByLocalUsersAndBots/Home/a.md";
         let token = bridge_token(&ctx, resource, Action::Read);
         let line = serde_json::json!({
@@ -9679,6 +11017,26 @@ pub(crate) mod tests {
                     resource: "localhost://UsersAI/self/Documents/*".to_string(),
                     actions: Some(vec![elastos_common::AskAction::Write]),
                 },
+                elastos_common::AuthorityBound {
+                    resource: "localhost://UsersAI/self/Documents/task.txt".to_string(),
+                    actions: Some(vec![elastos_common::AskAction::Read]),
+                },
+                elastos_common::AuthorityBound {
+                    resource: "elastos://model/offers".to_string(),
+                    actions: Some(vec![elastos_common::AskAction::Read]),
+                },
+                elastos_common::AuthorityBound {
+                    resource: "elastos://model/offers/sha256/0db455119f82138f99471b78afe6cc4c924b75787f803bbc2bc2c3920eb44d56/runs".to_string(),
+                    actions: Some(vec![elastos_common::AskAction::Execute]),
+                },
+                elastos_common::AuthorityBound {
+                    resource: "elastos://model/runs/sha256/*".to_string(),
+                    actions: Some(vec![elastos_common::AskAction::Read]),
+                },
+                elastos_common::AuthorityBound {
+                    resource: "elastos://model/offers/sha256/be60d7427fae2c71a9d5ccaddf389cb74d9819df01e10a1dd3f36ca1e151b3a5/runs".to_string(),
+                    actions: Some(vec![elastos_common::AskAction::Execute]),
+                },
             ]
         );
         let temp = tempfile::tempdir().unwrap();
@@ -9687,7 +11045,9 @@ pub(crate) mod tests {
         let agent = crate::agents::tests::plant_for_dispatch(temp.path(), owner, owner);
         let (ctx, _) = submit_plan_bridge(temp.path(), &agent).await;
         let provider = Arc::new(CapturingProvider::default());
-        ctx.provider_registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&ctx.provider_registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
         let root = crate::auth::principal_stored_localhost_root(Some(temp.path()), &agent).unwrap();
         let journal = format!("{root}/.AppData/Agents/agent-host/tasks/demo/journal");
         let journal_self = "localhost://UsersAI/self/.AppData/Agents/agent-host/tasks/demo/journal";
@@ -9927,6 +11287,248 @@ pub(crate) mod tests {
         assert_eq!(next["response"]["result"]["status"], "ok");
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ranged_window_revision_acceptance() {
+        let (_temp, ctx, uri) = journal_context("person:local:journal-owner");
+        let written = journal_write(
+            &ctx,
+            &uri,
+            JOURNAL_SELF_URI,
+            b"0123456789abcdef",
+            serde_json::json!({"create_only":true}),
+        )
+        .await;
+        let revision = written["response"]["result"]["data"]["revision"].clone();
+        for (offset, expected) in [(4, &b"456"[..]), (14, b"ef"), (16, b"")] {
+            let token = bridge_token(&ctx, &uri, Action::Read);
+            let mut line: serde_json::Value =
+                serde_json::from_str(&journal_read_line(90, JOURNAL_SELF_URI, token)).unwrap();
+            line["request"]["body"] = serde_json::json!({"offset":offset,"length":3,"ranged":true,"check_revision":true,"if_revision":revision});
+            let read = handle_request(&line.to_string(), &Some(ctx.clone()))
+                .await
+                .unwrap();
+            let data = &read["response"]["result"]["data"];
+            assert_eq!(data["revision"], revision, "{read}");
+            assert_eq!(data["content"], super::read_content_value(expected, true));
+            line["request"]["body"]["if_revision"] = serde_json::json!("old");
+            let stale = handle_request(&line.to_string(), &Some(ctx.clone()))
+                .await
+                .unwrap();
+            assert_eq!(stale["response"]["result"]["code"], "stale_revision");
+            assert!(stale["response"]["result"].get("data").is_none());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ranged_whole_object_limit_before_open() {
+        let (temp, ctx, uri) = journal_context("person:local:journal-owner");
+        let path = journal_path(&temp, &uri);
+        crate::auth::write_principal_root_object(
+            temp.path(),
+            "person:local:journal-owner",
+            &crate::auth::principal_localhost_root("person:local:journal-owner"),
+            &uri,
+            &path,
+            &vec![b'x'; 16 * 1024 * 1024 + 17],
+        )
+        .unwrap();
+        for checked in [false, true] {
+            let token = bridge_token(&ctx, &uri, Action::Read);
+            let mut line: serde_json::Value =
+                serde_json::from_str(&journal_read_line(91, JOURNAL_SELF_URI, token)).unwrap();
+            line["request"]["body"] =
+                serde_json::json!({"ranged":true,"check_revision":checked,"offset":4,"length":3});
+            let read = handle_request(&line.to_string(), &Some(ctx.clone()))
+                .await
+                .unwrap();
+            assert_eq!(read["response"]["result"]["code"], "invalid", "{read}");
+            assert_eq!(read["response"]["result"]["message"],
+                "ranged read of a whole-object store is limited to 16 MiB until a chunked format exists");
+            assert!(crate::auth::principal_root_object_opens(temp.path()).is_empty());
+            assert!(crate::auth::principal_object_io::reads(temp.path()).is_empty());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ranged_invalid_bounds_before_open() {
+        let (temp, ctx, uri) = journal_context("person:local:journal-owner");
+        for (body, message) in [
+            (
+                serde_json::json!({"ranged":true,"length":0}),
+                "length is outside 1..=16 MiB",
+            ),
+            (
+                serde_json::json!({"ranged":true,"length":16777217}),
+                "length is outside 1..=16 MiB",
+            ),
+            (
+                serde_json::json!({"ranged":true}),
+                "length is outside 1..=16 MiB",
+            ),
+            (
+                serde_json::json!({"ranged":true,"offset":u64::MAX,"length":1}),
+                "offset + length overflow",
+            ),
+            (
+                serde_json::json!({"ranged":true,"offset":"bad","length":1}),
+                "offset is not a u64",
+            ),
+        ] {
+            let token = bridge_token(&ctx, &uri, Action::Read);
+            let mut line: serde_json::Value =
+                serde_json::from_str(&journal_read_line(92, JOURNAL_SELF_URI, token)).unwrap();
+            line["request"]["body"] = body;
+            let read = handle_request(&line.to_string(), &Some(ctx.clone()))
+                .await
+                .unwrap();
+            assert_eq!(read["response"]["result"]["code"], "invalid", "{read}");
+            assert_eq!(read["response"]["result"]["message"], message);
+            assert!(crate::auth::principal_root_object_opens(temp.path()).is_empty());
+            assert!(crate::auth::principal_object_io::reads(temp.path()).is_empty());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn protected_growth_after_preflight_is_bounded() {
+        struct Clear;
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                super::READ_PREFLIGHT_GAP.with(|slot| *slot.borrow_mut() = None);
+            }
+        }
+        let _clear = Clear;
+        for ranged in [false, true] {
+            for grow_on in [1, 2] {
+                let (temp, ctx, uri) = journal_context("person:local:journal-owner");
+                journal_write(
+                    &ctx,
+                    &uri,
+                    JOURNAL_SELF_URI,
+                    b"small",
+                    serde_json::json!({"create_only":true}),
+                )
+                .await;
+                let path = journal_path(&temp, &uri);
+                let root = crate::auth::principal_localhost_root("person:local:journal-owner");
+                let max_plain = if ranged {
+                    super::WHOLE_OBJECT_RANGED_MAX_BYTES
+                } else {
+                    64
+                };
+                let max_envelope = (max_plain + 16).div_ceil(3) * 4
+                    + ("person:local:journal-owner".len() + root.len() + uri.len() + 4096) as u64;
+                let data_dir = temp.path().to_path_buf();
+                let gap_uri = uri.clone();
+                let mut calls = 0;
+                super::READ_PREFLIGHT_GAP.with(|slot| {
+                    *slot.borrow_mut() = Some(Box::new(move || {
+                        calls += 1;
+                        if calls == grow_on {
+                            crate::auth::write_principal_root_object(
+                                &data_dir,
+                                "person:local:journal-owner",
+                                &root,
+                                &gap_uri,
+                                &path,
+                                &vec![b'x'; max_plain as usize + 8192],
+                            )
+                            .unwrap();
+                            crate::object_store::take_protected_read_bytes();
+                        }
+                    }))
+                });
+                let token = bridge_token(&ctx, &uri, Action::Read);
+                let mut line: serde_json::Value =
+                    serde_json::from_str(&journal_read_line(95, JOURNAL_SELF_URI, token)).unwrap();
+                line["request"]["body"] =
+                    serde_json::json!({"ranged":ranged,"check_revision":true,"length":64});
+                crate::object_store::take_protected_read_bytes();
+                let read = handle_request(&line.to_string(), &Some(ctx)).await.unwrap();
+                let bytes = crate::object_store::take_protected_read_bytes();
+                assert!(
+                    bytes <= max_envelope + 1,
+                    "read {bytes} bytes with cap {max_envelope}; ranged={ranged}, read={grow_on}"
+                );
+                assert_eq!(read["response"]["result"]["code"], "invalid", "{read}");
+                assert_eq!(
+                    read["response"]["result"]["message"],
+                    if ranged {
+                        super::WHOLE_OBJECT_RANGED_LIMIT_MSG
+                    } else {
+                        "object is over the read cap"
+                    }
+                );
+                super::READ_PREFLIGHT_GAP.with(|slot| *slot.borrow_mut() = None);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_parameter_types_are_refused_before_open() {
+        let (temp, ctx, uri) = journal_context("person:local:journal-owner");
+        for (key, values, message) in [
+            (
+                "ranged",
+                vec![
+                    serde_json::json!("yes"),
+                    serde_json::json!(1),
+                    serde_json::json!([]),
+                ],
+                "ranged must be a boolean",
+            ),
+            (
+                "if_revision",
+                vec![
+                    serde_json::json!(""),
+                    serde_json::json!(123),
+                    serde_json::json!(true),
+                    serde_json::json!({}),
+                ],
+                "if_revision must be a non-empty string",
+            ),
+        ] {
+            for value in values {
+                let token = bridge_token(&ctx, &uri, Action::Read);
+                let mut line: serde_json::Value =
+                    serde_json::from_str(&journal_read_line(96, JOURNAL_SELF_URI, token)).unwrap();
+                line["request"]["body"] = serde_json::json!({key:value});
+                let read = handle_request(&line.to_string(), &Some(ctx.clone()))
+                    .await
+                    .unwrap();
+                assert_eq!(read["response"]["result"]["code"], "invalid", "{read}");
+                assert_eq!(read["response"]["result"]["message"], message);
+                assert!(crate::auth::principal_root_object_opens(temp.path()).is_empty());
+                assert!(crate::auth::principal_object_io::reads(temp.path()).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn launch_reads_refuse_range_and_revision_parameters() {
+        let base = bridge_context();
+        let one = launched(&base, "core-one", &[("notes/abc.txt", b"abc")]);
+        for body in [
+            serde_json::json!({"ranged":true}),
+            serde_json::json!({"ranged":"yes"}),
+            serde_json::json!({"ranged":1}),
+            serde_json::json!({"ranged":[]}),
+            serde_json::json!({"if_revision":""}),
+            serde_json::json!({"if_revision":"old"}),
+            serde_json::json!({"if_revision":123}),
+        ] {
+            let mut request = body;
+            request["path"] = serde_json::json!("elastos://launch/content/notes/abc.txt");
+            let response = super::launch_response(one.launch.as_deref(), "read", &request);
+            assert_eq!(response["code"], "invalid", "{response}");
+            assert_eq!(response["message"], "launch reads use max_bytes");
+        }
+    }
+
     /// A read that asks for the check reads the object twice. A change
     /// between those reads ends as `revision_conflict`.
     #[cfg(unix)]
@@ -9983,35 +11585,45 @@ pub(crate) mod tests {
             2,
             "the check reads the object and reads it again"
         );
-        let data_dir = temp.path().to_path_buf();
-        let gap_uri = object_uri.clone();
-        let gap_path = path.clone();
-        super::set_read_revision_gap(Some((
-            temp.path().to_path_buf(),
-            Box::new(move || {
-                crate::auth::write_principal_root_object(
-                    &data_dir,
-                    "person:local:journal-owner",
-                    &crate::auth::principal_localhost_root("person:local:journal-owner"),
-                    &gap_uri,
-                    &gap_path,
-                    b"journal v2",
-                )
-                .expect("the object changes between the two reads");
-            }),
-        )));
-        let changed = handle_request(
-            &journal_checked_read_line(72, JOURNAL_SELF_URI, token),
-            &Some(ctx),
-        )
-        .await
-        .unwrap();
-        assert_eq!(changed["response"]["result"]["status"], "error");
-        assert_eq!(changed["response"]["result"]["code"], "revision_conflict");
-        assert_eq!(
-            changed["response"]["result"]["message"],
-            "the object changed during the read"
-        );
+        for ranged in [false, true] {
+            let data_dir = temp.path().to_path_buf();
+            let gap_uri = object_uri.clone();
+            let gap_path = path.clone();
+            super::set_read_revision_gap(Some((
+                temp.path().to_path_buf(),
+                Box::new(move || {
+                    crate::auth::write_principal_root_object(
+                        &data_dir,
+                        "person:local:journal-owner",
+                        &crate::auth::principal_localhost_root("person:local:journal-owner"),
+                        &gap_uri,
+                        &gap_path,
+                        if ranged { b"journal v3" } else { b"journal v2" },
+                    )
+                    .expect("the object changes between the two reads");
+                }),
+            )));
+            let mut line: serde_json::Value = serde_json::from_str(&journal_checked_read_line(
+                72,
+                JOURNAL_SELF_URI,
+                token.clone(),
+            ))
+            .unwrap();
+            if ranged {
+                line["request"]["body"]["ranged"] = serde_json::json!(true);
+                line["request"]["body"]["offset"] = serde_json::json!(4);
+                line["request"]["body"]["length"] = serde_json::json!(3);
+            }
+            let changed = handle_request(&line.to_string(), &Some(ctx.clone()))
+                .await
+                .unwrap();
+            assert_eq!(changed["response"]["result"]["status"], "error");
+            assert_eq!(changed["response"]["result"]["code"], "revision_conflict");
+            assert_eq!(
+                changed["response"]["result"]["message"],
+                "the object changed during the read"
+            );
+        }
     }
 
     /// Bytes cross the bridge as a JSON number array: up to four characters per
@@ -10064,7 +11676,9 @@ pub(crate) mod tests {
     async fn resource_invoke_localhost_uses_envelope_token_and_redacts_body_token() {
         let ctx = bridge_context();
         let provider = Arc::new(CapturingProvider::default());
-        ctx.provider_registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&ctx.provider_registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
         let uri = "localhost://Local/SharedByLocalUsersAndBots/Home/a.md";
         let preview = resource_invoke_dispatch(
             &serde_json::json!({
@@ -10126,7 +11740,9 @@ pub(crate) mod tests {
             "localhost://Users/self".to_string(),
         ]);
         let provider = Arc::new(CapturingProvider::default());
-        ctx.provider_registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&ctx.provider_registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
 
         for area in ["Users", "UsersAI"] {
             let root = format!("localhost://{area}");
@@ -10139,6 +11755,10 @@ pub(crate) mod tests {
                 format!("{root}/./."),
                 format!("{root}/x/.."),
                 format!("{root}/self/.."),
+                format!("{root}/ /"),
+                format!("{root}/\t/"),
+                format!("{root}// /"),
+                format!("{root}/./ /"),
             ];
             for (operation, action) in [("list", Action::Read), ("delete", Action::Delete)] {
                 let token = bridge_token(&ctx, &root, action);
@@ -10159,11 +11779,14 @@ pub(crate) mod tests {
                             ),
                         ]
                     })
-                    .chain([(
-                        "localhost://Local/SharedByLocalUsersAndBots/Home/harmless".to_string(),
-                        serde_json::json!({"path": format!("{area}/."), "recursive": true}),
-                        format!("{area}/."),
-                    )])
+                    .chain(["/.", "/ /", "/\t/", "// /", "/./ /"].map(|suffix| {
+                        let spelling = format!("{area}{suffix}");
+                        (
+                            "localhost://Local/SharedByLocalUsersAndBots/Home/harmless".to_string(),
+                            serde_json::json!({"path": spelling, "recursive": true}),
+                            spelling,
+                        )
+                    }))
                 {
                     let line = serde_json::json!({
                         "id": 41,
@@ -10281,10 +11904,137 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn resource_invoke_refuses_user_area_roots_with_a_grant() {
+        let mut ctx = bridge_context();
+        let grant = "localhost://UsersAI/*";
+        // The fork turns a bare area spelling into `localhost://UsersAI`
+        // before the manifest ceiling is read (A5), so the ceiling also names
+        // the bare area: the request then passes the ceiling and is refused by
+        // the area guard, the refusal this row is about.
+        ctx.manifest_capabilities =
+            any_action(vec![grant.to_string(), "localhost://UsersAI".to_string()]);
+        let provider = Arc::new(CapturingProvider::default());
+        crate::provider_claims::replace_builtin(&ctx.provider_registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
+        let root = "localhost://UsersAI/ /";
+
+        for (operation, action) in [("list", Action::Read), ("delete", Action::Delete)] {
+            let token = bridge_token(&ctx, grant, action);
+            assert!(manifest_allows_resource(
+                &ctx.manifest_capabilities,
+                root,
+                &action.to_string(),
+                ctx.principal_id.as_deref(),
+                ctx.data_dir.as_deref(),
+            ));
+            ctx.capability_manager
+                .validate(
+                    &CapabilityToken::from_base64(&token).unwrap(),
+                    &ctx.capsule_id,
+                    action,
+                    &ResourceId::new(root),
+                    None,
+                )
+                .await
+                .expect("fixture token is valid");
+            for (uri, body) in [
+                (root, serde_json::json!({"recursive": true})),
+                // A target outside the user areas, so only the body path names
+                // the area root (a `UsersAI/...` target needs a launch principal).
+                (
+                    "localhost://Local/SharedByLocalUsersAndBots/Home/harmless",
+                    serde_json::json!({"path": root, "recursive": true}),
+                ),
+            ] {
+                let line = serde_json::json!({
+                    "id": 47,
+                    "request": {
+                        "type": "resource_invoke", "uri": uri, "operation": operation,
+                        "token": token, "body": body,
+                    },
+                })
+                .to_string();
+                let response = handle_request(&line, &Some(ctx.clone()))
+                    .await
+                    .expect("area refusal should produce a bridge response");
+                assert_eq!(response["response"]["type"], "error");
+                assert_eq!(response["response"]["code"], "invalid_resource_invoke");
+                assert_eq!(
+                    response["response"]["message"],
+                    "Capsules cannot access a localhost user area root",
+                    "{operation} {uri} with body {body}"
+                );
+                assert!(provider.requests().await.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn user_area_guard_refuses_whitespace_roots_after_each_parse() {
+        for area in ["Users", "UsersAI"] {
+            for suffix in [
+                "/ /",
+                "/\t/",
+                "/\u{a0}/",
+                "// /",
+                "/. /",
+                "/.\t/",
+                "/.\u{a0}/",
+                "//.\u{a0}/",
+                "/.\u{3000}/",
+                "/.\u{2028}/",
+                "//. /",
+                "/. //",
+            ] {
+                let raw = format!("localhost://{area}{suffix}");
+                let once = rooted_localhost_uri(&raw).unwrap();
+                let twice = rooted_localhost_uri(&once).unwrap();
+                for (parses, resource) in [raw, once, twice].iter().enumerate() {
+                    assert_eq!(
+                        reject_localhost_user_area_root(resource).err().as_deref(),
+                        Some("Capsules cannot access a localhost user area root"),
+                        "{parses} parses: {resource:?}"
+                    );
+                }
+            }
+        }
+        for area in ["Users", "UsersAI"] {
+            for suffix in [
+                "/agent-1/notes.md",
+                "/ /x",
+                "/. /x",
+                "/my notes/a.md",
+                "/ lead",
+                "/trail /",
+                "/ lead /",
+                "/nested/. /x",
+                "/person:local:abc",
+                "/self",
+                "/self/Documents",
+                "/\u{200b}/",
+            ] {
+                let raw = format!("localhost://{area}{suffix}");
+                let once = rooted_localhost_uri(&raw).unwrap();
+                let twice = rooted_localhost_uri(&once).unwrap();
+                for (parses, resource) in [raw, once, twice].iter().enumerate() {
+                    assert_eq!(
+                        reject_localhost_user_area_root(resource),
+                        Ok(()),
+                        "{parses} parses: {resource:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn resource_invoke_validates_canonical_operation_action_not_token_action() {
         let ctx = bridge_context();
         let provider = Arc::new(CapturingProvider::default());
-        ctx.provider_registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&ctx.provider_registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
         let uri = "localhost://Local/SharedByLocalUsersAndBots/Home/a.md";
         let write_token = bridge_token(&ctx, uri, Action::Write);
         let line = serde_json::json!({
@@ -10333,7 +12083,9 @@ pub(crate) mod tests {
             "localhost://Local/SharedByLocalUsersAndBots/Home/allowed/*".to_string(),
         ]);
         let provider = Arc::new(CapturingProvider::default());
-        ctx.provider_registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&ctx.provider_registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
         let uri = "localhost://Local/SharedByLocalUsersAndBots/Home/denied/a.md";
         let read_token = bridge_token(&ctx, uri, Action::Read);
         let line = serde_json::json!({
@@ -10372,7 +12124,9 @@ pub(crate) mod tests {
         let mut ctx = bridge_context();
         ctx.manifest_capabilities = any_action(vec![WALLET_STATUS_RESOURCE.to_string()]);
         let provider = Arc::new(CapturingWalletProvider::default());
-        ctx.provider_registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&ctx.provider_registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
         let token = bridge_token(&ctx, WALLET_STATUS_RESOURCE, Action::Read);
         let line = serde_json::json!({
             "id": 37,
@@ -10406,7 +12160,9 @@ pub(crate) mod tests {
         let mut ctx = bridge_context();
         ctx.manifest_capabilities = any_action(vec!["elastos://wallet/*".to_string()]);
         let provider = Arc::new(CapturingWalletProvider::default());
-        ctx.provider_registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&ctx.provider_registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
         let response = handle_component_resource_request(
             r#"{"id":35,"request":{"type":"resource_invoke","uri":"elastos://wallet/meta/status","operation":"wallet_contract","token":"caller-token","body":{"principal_id":"caller-selected-principal","request":{"operation":{"kind":"list_accounts"}}}}}"#,
             ctx,
@@ -10443,7 +12199,9 @@ pub(crate) mod tests {
         let mut ctx = bridge_context();
         ctx.manifest_capabilities = any_action(vec!["elastos://wallet/*".to_string()]);
         let provider = Arc::new(CapturingWalletProvider::default());
-        ctx.provider_registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&ctx.provider_registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
 
         for (id, uri, operation) in [
             (38, "elastos://wallet/account/list", "accounts"),
@@ -10576,7 +12334,9 @@ pub(crate) mod tests {
         let capsule = ctx.capsule_id.clone();
         crate::runtime::Runtime::bind_detached_plan_for_test(&mut ctx, &capsule, principal);
         let provider = Arc::new(CapturingProvider::default());
-        ctx.provider_registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&ctx.provider_registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
         (ctx, provider)
     }
 
@@ -10599,9 +12359,17 @@ pub(crate) mod tests {
         Some((home, ctx, provider, requester, owner))
     }
 
+    /// The guest bridge, without the test provider in the type.
+    #[cfg(unix)]
+    pub(crate) async fn open_submit_agent_plan(
+    ) -> Option<(crate::agents::tests::Home, BridgeContext, String, String)> {
+        let (home, ctx, _provider, requester, owner) = submit_agent_plan_context().await?;
+        Some((home, ctx, requester, owner))
+    }
+
     /// A granted submission of `plan` by the bridge's principal.
     #[cfg(unix)]
-    async fn submit_with_write(
+    pub(crate) async fn submit_with_write(
         ctx: &BridgeContext,
         id: u64,
         plan: &serde_json::Value,
@@ -10761,8 +12529,18 @@ pub(crate) mod tests {
             "a submission asks for no grant"
         );
         let query = serde_json::json!({"request_id": request_id});
+        let park_home = ctx
+            .data_dir
+            .clone()
+            .unwrap_or_else(|| home.path().to_path_buf());
+        crate::api::gateway::seams::set_plan_park_ms(&park_home, 5);
         let pending = submit_with_write(&ctx, 78, &query).await;
-        assert_eq!(pending["response"]["code"], "agent_plan_result_refused");
+        crate::api::gateway::seams::set_plan_park_ms(&park_home, 0);
+        assert_eq!(pending["response"]["result"]["status"], "pending");
+        assert_eq!(
+            pending["response"]["result"]["message"],
+            "agent plan has no settled result"
+        );
         let mut settled = stored.clone();
         settled["status"] = serde_json::json!("completed");
         settled["result"] = serde_json::json!({"status": "ok", "data": {"done": true}});
@@ -11066,7 +12844,9 @@ pub(crate) mod tests {
     async fn resource_invoke_localhost_rejects_missing_envelope_token_even_with_body_token() {
         let ctx = bridge_context();
         let provider = Arc::new(CapturingProvider::default());
-        ctx.provider_registry.register(provider.clone()).await;
+        crate::provider_claims::replace_builtin(&ctx.provider_registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
         let uri = "localhost://Local/SharedByLocalUsersAndBots/Home/a.md";
         let line = serde_json::json!({
             "id": 32,
@@ -11131,6 +12911,177 @@ pub(crate) mod tests {
             .contains("local runtime data directory"));
     }
 
+    /// Raw object requests go to the object-provider process unchanged, exactly
+    /// as `capsules/object-provider` forwards them to
+    /// `library::handle_object_provider_raw_request`.
+    #[cfg(unix)]
+    struct ObjectRawProvider {
+        data_dir: std::path::PathBuf,
+        requests: Mutex<Vec<serde_json::Value>>,
+    }
+
+    #[cfg(unix)]
+    impl ObjectRawProvider {
+        async fn requests(&self) -> Vec<serde_json::Value> {
+            self.requests.lock().await.clone()
+        }
+    }
+
+    #[cfg(unix)]
+    #[async_trait::async_trait]
+    impl Provider for ObjectRawProvider {
+        async fn handle(
+            &self,
+            _request: ResourceRequest,
+        ) -> Result<ResourceResponse, ProviderError> {
+            Err(ProviderError::Provider(
+                "object fixture does not implement ResourceRequest".to_string(),
+            ))
+        }
+
+        fn schemes(&self) -> Vec<&'static str> {
+            vec!["object"]
+        }
+
+        fn name(&self) -> &'static str {
+            "object-provider-raw"
+        }
+
+        async fn send_raw(
+            &self,
+            request: &serde_json::Value,
+        ) -> Result<serde_json::Value, ProviderError> {
+            self.requests.lock().await.push(request.clone());
+            Ok(crate::library::handle_object_provider_raw_request(
+                &self.data_dir,
+                request,
+            ))
+        }
+    }
+
+    /// Object dispatch requires the launch principal. Runtime applies that
+    /// binding before provider access and preserves other principals' data.
+    /// Unix only: the principal-root object store refuses on other systems.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn object_requests_require_the_launch_principal() {
+        use base64::Engine as _;
+        let temp = tempfile::tempdir().unwrap();
+        let owner = "person:local:object-owner";
+        let other = "person:local:object-other";
+        crate::auth::store_test_principal_root_protection(temp.path(), owner);
+        crate::auth::store_test_principal_root_protection(temp.path(), other);
+        let other_root = crate::auth::principal_localhost_root(other);
+        let secret = b"fixture bytes";
+        let secret_uri = format!("{other_root}/Documents/a.txt");
+        let secret_path = rooted_localhost_fs_path(temp.path(), &secret_uri).unwrap();
+        std::fs::create_dir_all(secret_path.parent().unwrap()).unwrap();
+        crate::auth::write_principal_root_object(
+            temp.path(),
+            other,
+            &other_root,
+            &secret_uri,
+            &secret_path,
+            secret,
+        )
+        .unwrap();
+
+        let mut ctx = bridge_context();
+        ctx.principal_id = Some(owner.to_string());
+        ctx.data_dir = Some(temp.path().to_path_buf());
+        ctx.manifest_capabilities = any_action(vec!["elastos://object/*".to_string()]);
+        let provider = Arc::new(ObjectRawProvider {
+            data_dir: temp.path().to_path_buf(),
+            requests: Mutex::new(Vec::new()),
+        });
+        crate::provider_claims::replace_builtin(&ctx.provider_registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
+        let token = bridge_token(&ctx, "elastos://object/read", Action::Read);
+        let line = serde_json::json!({
+            "id": 90,
+            "request": {
+                "type": "resource_invoke",
+                "uri": "elastos://object/read",
+                "operation": "read",
+                "token": token,
+                "body": {
+                    "principal_id": other,
+                    "uri": secret_uri
+                }
+            }
+        })
+        .to_string();
+
+        let response = handle_request(&line, &Some(ctx))
+            .await
+            .expect("object resource invoke should produce a bridge response");
+
+        assert_eq!(response["response"]["type"], "error", "{response}");
+        assert_eq!(
+            response["response"]["code"], "object_principal_mismatch",
+            "{response}"
+        );
+        assert!(provider.requests().await.is_empty(), "{response}");
+        let secret_b64 = base64::engine::general_purpose::STANDARD.encode(secret);
+        assert!(!response.to_string().contains(&secret_b64), "{response}");
+    }
+
+    /// Every object operation goes through the same dispatch, so the binding
+    /// holds for read, write and list alike: another principal is refused, the
+    /// launch principal is kept, and a body that names no principal is filled
+    /// in with the launch principal.
+    #[test]
+    fn object_requests_are_bound_to_the_launch_principal() {
+        let launch = "person:local:object-launch";
+        let other = "person:local:object-other";
+        let invoke = |op: &str, body: serde_json::Value, principal: Option<&str>| {
+            resource_invoke_dispatch(
+                &serde_json::json!({
+                    "type": "resource_invoke",
+                    "uri": format!("elastos://object/{op}"),
+                    "operation": op,
+                    "body": body,
+                }),
+                principal,
+                None,
+            )
+        };
+
+        for op in ["read", "write", "list"] {
+            let err = invoke(op, serde_json::json!({"principal_id": other}), Some(launch))
+                .err()
+                .unwrap_or_else(|| panic!("{op} naming another principal must be refused"));
+            assert_eq!(err.code, "object_principal_mismatch", "{op}: {err}");
+        }
+
+        for op in ["read", "write", "list"] {
+            let dispatch = invoke(
+                op,
+                serde_json::json!({"principal_id": launch}),
+                Some(launch),
+            )
+            .unwrap_or_else(|err| panic!("{op} naming the launch principal must dispatch: {err}"));
+            assert_eq!(
+                dispatch.request["principal_id"], launch,
+                "{op} must keep the launch principal"
+            );
+        }
+
+        for op in ["read", "write", "list"] {
+            let dispatch = invoke(op, serde_json::json!({}), Some(launch))
+                .unwrap_or_else(|err| panic!("{op} without a principal must be filled: {err}"));
+            assert_eq!(
+                dispatch.request["principal_id"], launch,
+                "{op} must be filled with the launch principal"
+            );
+        }
+
+        let err = invoke("read", serde_json::json!({"principal_id": launch}), None)
+            .err()
+            .expect("an object request without a launch principal must be refused");
+        assert_eq!(err.code, "principal_context_required");
+    }
     /// Stands in for the model-provider capsule, which this crate cannot link
     /// (its own workspace; its library exports only `run_main`). A run is
     /// created from the contract's create binding under the contract's run
@@ -11241,6 +13192,59 @@ pub(crate) mod tests {
         handle_request(&line.to_string(), &Some(ctx.clone()))
             .await
             .unwrap()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn model_reservation_leaves_the_executor_free() {
+        use std::sync::Barrier;
+        let account = Arc::new(ModelBudget::new());
+        let agent = AgentKey::for_test("agent:test");
+        account.open(&agent, 100).unwrap();
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        *account.before_charge.lock().unwrap() =
+            Some((agent.principal().into(), entered.clone(), release.clone()));
+        let budget = ModelDispatchBudget {
+            agent,
+            account,
+            offers: Arc::new(StdRwLock::new(HashMap::from([(
+                "offer:test".into(),
+                ModelOfferBound {
+                    tokens: 1,
+                    revision: "sha256:00".into(),
+                },
+            )]))),
+        };
+        let ctx = bridge_context();
+        let token = ctx.capability_manager.grant(
+            &ctx.capsule_id,
+            ResourceId::new("elastos://model/*"),
+            Action::Execute,
+            TokenConstraints::default(),
+            None,
+        );
+        let request = serde_json::json!({"offer_id": "offer:test", "operation": "text.generate", "input": {"prompt": "hello"}, "runtime_binding": {"request_id": "test:1"}});
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (progress_tx, progress_rx) = std::sync::mpsc::channel();
+        let watcher = std::thread::spawn(move || {
+            entered.wait();
+            entered_tx.send(()).unwrap();
+            let progressed = progress_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+            release.wait();
+            progressed
+        });
+        let (result, ()) = tokio::join!(
+            async { reserve_model_create(&budget, &ctx, &request, &token).await },
+            async {
+                entered_rx.await.unwrap();
+                let _ = progress_tx.send(());
+            }
+        );
+        assert!(result.is_ok(), "{result:?}");
+        assert!(
+            watcher.join().unwrap(),
+            "sibling runs while reserve waits on file work"
+        );
     }
 
     #[cfg(unix)]
@@ -11433,21 +13437,23 @@ pub(crate) mod tests {
     /// The next module is the row a build without agents lists, with the reason.
     mod hosted_agent_rows;
     mod hosted_agent_rows_feature_off;
+    mod model_wait;
 
-    /// The seven macOS rows stay declared from this module. Linux CI runs this
-    /// count in job `test-elastos`, in the step that tests the agents build.
-    /// A Studio receipt of that library test on a Mac runs the seven rows.
-    /// The default Studio receipt is featureless, so it lists the ignored row
-    /// and does not run the seven. Job `source-home-macos`, step "hosted agent
-    /// rows", runs the seven after merge and requires 7 passed. The rows file
-    /// names the cargo line.
+    /// The eight macOS rows stay declared from this module. Linux CI runs
+    /// this count in job `test-elastos`, in the step that tests the agents
+    /// build. A Studio receipt of that library test on a Mac runs the eight
+    /// rows. The default Studio receipt is featureless, so it lists the
+    /// ignored row and does not run the eight. Job `source-home-macos`, step
+    /// "hosted agent rows", runs the eight after merge and requires 8 passed.
+    /// The rows file names the cargo line.
     #[test]
     fn hosted_agent_rows_stay_in_the_agents_build() {
-        const HOSTED_AGENT_ROWS: usize = 7;
+        const HOSTED_AGENT_ROWS: usize = 8;
         const NAMES: [&str; HOSTED_AGENT_ROWS] = [
             "fn agent_hosted_run_reaches_the_egress_broker_once",
             "fn agent_hosted_run_without_admin_owner_is_refused",
             "fn agent_hosted_run_over_its_ceiling_is_refused_before_dispatch",
+            "fn agent_hosted_two_run_ceiling_admits_two_creates_and_refuses_a_third",
             "fn spent_total_survives_a_new_runtime_and_blocks_the_next_create",
             "fn unreadable_agent_record_refuses_the_create_by_name",
             "fn two_runtimes_refuse_from_the_stored_total_before_dispatch",
@@ -11606,7 +13612,12 @@ fn after() {
     fn gateway_launch_token_issuers_and_context_sites_hold_tree_wide() {
         assert_eq!(
             production_counts_ignoring_cfg_test("issue_home_launch_token_for_auth_grant("),
-            expected_counts(&[("elastos-server/src/api/auth_gateway.rs", 4)]),
+            expected_counts(&[
+                ("elastos-server/src/api/auth_gateway.rs", 4),
+                // v2.0.2 WalletConnect sign-in completion: the Home and System
+                // tokens go through the same stored-root person issuer.
+                ("elastos-server/src/api/gateway_wallet_signin.rs", 2),
+            ]),
             "person Home launch issuer callers"
         );
         assert_eq!(
@@ -11661,7 +13672,8 @@ fn after() {
                 // The claim rebuilds the approved binding, then the existing signer uses it.
                 ("elastos-server/src/api/gateway_home_cli_mint.rs", 1),
                 ("elastos-server/src/api/gateway_home_system.rs", 2),
-                ("elastos-server/src/api/gateway_home_token.rs", 4),
+                // Includes agent_stop_signer_context for retry and demote stops.
+                ("elastos-server/src/api/gateway_home_token.rs", 5),
                 ("elastos-server/src/api/gateway_model_service.rs", 1),
                 // The Bus request resolves its principal root from Runtime state.
                 ("elastos-server/src/api/gateway_provider_proxy.rs", 1),
@@ -11699,16 +13711,23 @@ fn after() {
         );
         // Gateway admission had two refusal calls. Home page/CLI launch,
         // internal shell content open, and launch-bound reads now fence the
-        // same resolved agent principal before they use its context.
+        // same resolved agent principal before they use its context. The
+        // v2.0.2 sync adds two: the app Wallet authority
+        // (`require_app_runtime_wallet_authority`) and the launch-token binding
+        // that the wallet sign-in and WalletConnect routes reach past the
+        // front door (`require_home_launch_token_binding`).
         assert_eq!(
             production_counts_ignoring_cfg_test("refuse_agent_principal("),
-            expected_counts(&[("elastos-server/src/api/gateway_home_token.rs", 5)]),
+            expected_counts(&[("elastos-server/src/api/gateway_home_token.rs", 7)]),
             "agent-principal refusal callers"
         );
         // Blast radius of the one helper: the direct callers and the front
         // door's path through `require_gateway_launch_for`, which runs only
-        // when the request is not public, not sign-in, not a terminal ticket,
-        // not a runtime session, and not a bound CLI mint request.
+        // when the request is not public, not sign-in, not a wallet attempt,
+        // not a terminal ticket, not the WalletConnect transport, not a
+        // runtime session, and not a bound CLI mint request. The two wallet
+        // exclusions are v2.0.2's; the launch-token binding those routes reach
+        // refuses an agent principal (counted above).
         assert_eq!(
             production_counts_ignoring_cfg_test("require_gateway_launch("),
             expected_counts(&[
@@ -11722,11 +13741,13 @@ fn after() {
             Path::new(env!("CARGO_MANIFEST_DIR")).join("src/api/gateway_frontdoor.rs"),
         )
         .unwrap();
+        let one_line = source.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
-            source.contains(
-                "if !public && !sign_in && !ticket && !runtime_session && !cli_mint_request {"
+            one_line.contains(
+                "if !public && !sign_in && !wallet_attempt && !ticket \
+                 && !walletconnect_transport && !runtime_session && !cli_mint_request {"
             ),
-            "the front-door match keeps its five exclusions"
+            "the front-door match keeps its seven exclusions"
         );
         let start = source
             .find("match gateway_home_token::require_gateway_launch_for(")
@@ -11903,5 +13924,16 @@ fn after() {
             index += 1;
         }
         panic!("unclosed {name}");
+    }
+
+    #[test]
+    fn an_unheld_plan_authority_is_not_held() {
+        assert!(!super::agent_plan_authority_is_held("missing-plan"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_submit_bridge_is_named() {
+        let _ = open_submit_agent_plan;
     }
 }

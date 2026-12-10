@@ -69,14 +69,27 @@ export function browserJourneyProfileStorage(config, run, receipt, page, afterSe
 const sha256 = value => createHash("sha256").update(value).digest("hex");
 const lifecycleHash = value => `sha256:${sha256(value).slice(0, 16)}`;
 
+function homeLaunchPayload(launch) {
+  if (!Object.hasOwn(launch, "v")) return launch.payload;
+  // Version presence selects the v1 payload. Any other claim is not legacy.
+  if (launch.v !== 1 || typeof launch.payload_b64 !== "string") return null;
+  try {
+    const bytes = Buffer.from(launch.payload_b64, "base64url");
+    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+  } catch {
+    return null;
+  }
+}
+
 // The API has already accepted this launch token. Record identity fingerprints,
 // not the token, and bind them to Runtime's current page/profile projection.
 export function browserJourneyProfileBinding(config, summary, pageId, runtimeOrigin, token) {
   const launch = JSON.parse(Buffer.from(token, "base64url").toString("utf8"));
+  const payload = homeLaunchPayload(launch);
   const principal = summary?.principal_id, owner = summary?.sessions?.recoverable_page;
   assert(summary?.schema === "elastos.browser.runtime/v1" && typeof principal === "string" && principal.length > 0 &&
-    launch.payload?.schema === "elastos.home.launch-token/v4" && launch.payload.principal_id === principal &&
-    launch.payload.launch_context?.executable_actor === "browser" &&
+    payload?.schema === "elastos.home.launch-token/v4" && payload.principal_id === principal &&
+    payload.launch_context?.executable_actor === "browser" &&
     typeof launch.signer_did === "string" && launch.signer_did.startsWith("did:"),
   "Browser profile Runtime/principal authority mismatch");
   const rows = summary.sessions?.lifecycle?.sessions?.filter(row => row.page_id === lifecycleHash(pageId)) || [];

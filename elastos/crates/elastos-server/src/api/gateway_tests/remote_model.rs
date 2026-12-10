@@ -3039,8 +3039,12 @@ async fn a_hosted_grant_serves_only_while_its_provider_is_an_admin() {
         crate::auth::RuntimePrincipalRole::Admin,
         "gateway-test-other-admin-passkey",
     );
-    crate::auth::demote_passkey_to_guest(fx.owner.path(), &fx.authority.proof_binding_id, now_ts())
-        .unwrap();
+    crate::agents::demote_passkey_and_stop_owner(
+        fx.owner.path(),
+        &fx.authority.proof_binding_id,
+        now_ts(),
+    )
+    .unwrap();
     for (id, code) in [(named, "denied"), (custom, "offer_unavailable")] {
         fx.write_request_record_with_expiry_and_offers("approved", now_ts() + 3600, &[id]);
         let listed = fx.call("offers_list", list()).await;
