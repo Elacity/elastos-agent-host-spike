@@ -33,7 +33,7 @@ fn run_table_requires_cargo_results() {
     assert_eq!(
         table(listed, output, true, Some("| `blocked` | RT3 model grant | Fixture change. |")),
         (
-            "test | PASS/FAIL/BLOCKED (id)/SKIPPED (reason)\nblocked | BLOCKED (RT3 model grant)\nworks | PASS\n".into(),
+            "test | PASS/FAIL/BLOCKED (id)/SKIPPED (reason)/NOT_APPLICABLE (reason)\nblocked | BLOCKED (RT3 model grant)\nworks | PASS\n".into(),
             true
         )
     );
@@ -51,7 +51,7 @@ fn run_table_requires_cargo_results() {
         assert_eq!(
             table("case: test\n", output, true, Some("")),
             (
-                "test | PASS/FAIL/BLOCKED (id)/SKIPPED (reason)\ncase | FAIL\n".into(),
+                "test | PASS/FAIL/BLOCKED (id)/SKIPPED (reason)/NOT_APPLICABLE (reason)\ncase | FAIL\n".into(),
                 false
             )
         );
@@ -85,7 +85,7 @@ fn run_table_requires_cargo_results() {
             Some("")
         )
         .0,
-        format!("test | PASS/FAIL/BLOCKED (id)/SKIPPED (reason)\n{name} | PASS\n")
+        format!("test | PASS/FAIL/BLOCKED (id)/SKIPPED (reason)/NOT_APPLICABLE (reason)\n{name} | PASS\n")
     );
     let home = ThrowawayHome::new().unwrap();
     let (observations, git) = synthetic(1, true);
@@ -164,7 +164,7 @@ fn run_table_grades_blocker_lists_by_one_rule() {
                 Some(&format!("| `case` | {reason} | Fixture change. |"))
             ),
             (
-                format!("test | PASS/FAIL/BLOCKED (id)/SKIPPED (reason)\ncase | {expected}\n"),
+                format!("test | PASS/FAIL/BLOCKED (id)/SKIPPED (reason)/NOT_APPLICABLE (reason)\ncase | {expected}\n"),
                 expected != "FAIL",
             ),
             "blocker reason: {reason:?}",
@@ -310,7 +310,7 @@ fn p7_gap_row_is_blocked_with_label() {
             Some(include_str!("../GAPS.md")),
         ),
         (
-            "test | PASS/FAIL/BLOCKED (id)/SKIPPED (reason)\nreal_agent_host_journal_under_usersai_principal | BLOCKED (UsersAI binding) | P7 gap: real agent-host journal under Users/self, not UsersAI/self; moves when the UsersAI binding lands\n".into(),
+            "test | PASS/FAIL/BLOCKED (id)/SKIPPED (reason)/NOT_APPLICABLE (reason)\nreal_agent_host_journal_under_usersai_principal | BLOCKED (UsersAI binding) | P7 gap: real agent-host journal under Users/self, not UsersAI/self; moves when the UsersAI binding lands\n".into(),
             true,
         )
     );
@@ -852,6 +852,49 @@ fn versions_receipt_uses_the_staged_bundle_identity() {
         receipts[0]["probes"][0]["component_sha256"],
         receipts[1]["probes"][0]["component_sha256"]
     );
+}
+
+#[test]
+fn run_table_grades_darwin_only_fixture_as_not_applicable() {
+    let marker = "NOT_APPLICABLE case: Darwin-only operator fixture\n";
+    for cargo_ok in [false, true] {
+        let (text, passed) = table(
+            "case: test\n",
+            &format!("{marker}test case ... FAILED\n"),
+            cargo_ok,
+            Some(""),
+        );
+        assert!(!passed, "not applicable must not pass the suite: {text}");
+        assert!(
+            text.contains("case | NOT_APPLICABLE (Darwin-only operator fixture)\n"),
+            "{text}"
+        );
+        assert!(!text.contains("case | PASS"), "{text}");
+        assert!(!text.contains("case | SKIPPED"), "{text}");
+        assert!(!text.contains("case | FAIL"), "{text}");
+    }
+    for (output, detail) in [
+        (
+            format!("{marker}test case ... ok\n"),
+            "an ok result beside the marker",
+        ),
+        (
+            "NOT_APPLICABLE case: other reason\ntest case ... FAILED\n".to_string(),
+            "a different reason",
+        ),
+        (
+            format!("{marker}{marker}test case ... FAILED\n"),
+            "a repeated marker",
+        ),
+        (
+            "test case ... FAILED\n".to_string(),
+            "a failure without the marker",
+        ),
+    ] {
+        let (text, passed) = table("case: test\n", &output, true, Some(""));
+        assert!(!passed, "{detail}: {text}");
+        assert!(text.contains("case | FAIL\n"), "{detail}: {text}");
+    }
 }
 
 #[test]

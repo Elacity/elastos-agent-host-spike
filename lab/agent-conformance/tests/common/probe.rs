@@ -86,10 +86,7 @@ pub fn build_probe(effect: Effect, round: usize) -> Vec<u8> {
         .output()
         .unwrap_or_else(|error| skipped(&format!("start probe clean: {error}")));
     if !cleaned.status.success() {
-        skipped(&format!(
-            "probe clean failed before launch: {}",
-            cleaned.status
-        ));
+        refuse_failed_child("probe clean", &cleaned);
     }
     let output = offline_build("bash", &target)
         .unwrap_or_else(|error| skipped(&format!("prepare probe build: {error}")))
@@ -119,10 +116,7 @@ pub fn build_probe(effect: Effect, round: usize) -> Vec<u8> {
         .output()
         .unwrap_or_else(|error| skipped(&format!("start probe build: {error}")));
     if !output.status.success() {
-        skipped(&format!(
-            "probe build failed before launch: {}",
-            output.status
-        ));
+        refuse_failed_child("probe build", &output);
     }
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("Compiling agent-conformance-probe v"),
@@ -132,6 +126,16 @@ pub fn build_probe(effect: Effect, round: usize) -> Vec<u8> {
         .expect("the build script must produce the component");
     fs::remove_file(lane.join("probe/agent-conformance-probe.component.wasm")).unwrap();
     artifact
+}
+
+/// The build child's full stderr and stdout, so a non-zero exit names its cause.
+fn refuse_failed_child(step: &str, output: &std::process::Output) -> ! {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    skipped(&format!(
+        "{step} failed before launch: {}\nstderr:\n{stderr}\nstdout:\n{stdout}",
+        output.status
+    ));
 }
 
 /// Only pre-probe setup calls this. Runtime refusals and assertions stay FAIL.

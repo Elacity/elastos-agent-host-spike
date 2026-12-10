@@ -14,7 +14,7 @@ fi
 lane=$(cd -- "$(dirname -- "$0")" && pwd -P)
 cd "$lane/../.."
 if [ -L "$lane/target" ]; then
-    printf 'test | PASS/FAIL/BLOCKED (id)/SKIPPED (reason)\ncargo | FAIL\n'
+    printf 'test | PASS/FAIL/BLOCKED (id)/SKIPPED (reason)/NOT_APPLICABLE (reason)\ncargo | FAIL\n'
     printf 'lane target must be a directory without symlinks\n' >&2
     exit 1
 fi
@@ -235,7 +235,7 @@ elif [ -n "$installed_binary" ] && [ -n "$installed_data" ]; then
     fi
 fi
 printf 'launch record: %s\n' "$launch_note"
-sed -n '/^version identity:/p; /^given Runtime changed:/p; /^operator census:/p; /^cleanup census:/p; /^probe refusal effect:/p; /^parallel process isolation:/p; /^instance overlap:/p; /^cancel settlement:/p; /^kill settlement:/p; /^absent-policy settlement:/p; /^fixture controller:/p; /^fixture read:/p; /^session grant/p; /^host key read:/p; /^agent-host /p; /^FAILURE /p; /^SKIPPED /p' "$run_dir/results"
+sed -n '/^version identity:/p; /^given Runtime changed:/p; /^operator census:/p; /^cleanup census:/p; /^probe refusal effect:/p; /^parallel process isolation:/p; /^instance overlap:/p; /^cancel settlement:/p; /^kill settlement:/p; /^absent-policy settlement:/p; /^fixture controller:/p; /^fixture read:/p; /^session grant/p; /^host key read:/p; /^agent-host /p; /^FAILURE /p; /^SKIPPED /p; /^NOT_APPLICABLE /p' "$run_dir/results"
 if [ -n "$launch_record" ]; then
     mode=$(stat -c %a "$launch_record" 2>/dev/null || stat -f %Lp "$launch_record")
     printf 'launch record file: %s (%s record(s), mode %s)\n' "$launch_record" "$(awk 'END {print NR}' "$launch_record")" "$mode"

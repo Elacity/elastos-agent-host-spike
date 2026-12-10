@@ -106,6 +106,31 @@ fn run_by_cid_without_content_provider_is_refused() {
 }
 
 #[test]
+fn operator_platform_admits_the_linux_fixture_labels() {
+    use common::operator_platform_for;
+    assert_eq!(operator_platform_for("linux", "x86_64"), Ok("linux-amd64"));
+    assert_eq!(operator_platform_for("linux", "aarch64"), Ok("linux-arm64"));
+    assert_eq!(
+        operator_platform_for("macos", "aarch64"),
+        Ok("darwin-arm64")
+    );
+    assert_eq!(operator_platform_for("macos", "x86_64"), Ok("darwin-amd64"));
+    assert_eq!(
+        operator_platform_for("linux", "riscv64"),
+        Err("Darwin-only operator fixture")
+    );
+    assert_eq!(
+        operator_platform_for("windows", "x86_64"),
+        Err("Darwin-only operator fixture")
+    );
+    let host = operator_platform_for(std::env::consts::OS, std::env::consts::ARCH);
+    assert_eq!(common::operator_platform(), host);
+    if let Ok(label) = host {
+        assert_eq!(common::admit_operator_platform(), label);
+    }
+}
+
+#[test]
 fn run_by_cid_refuses_content_provider_whose_bytes_differ_from_its_hash() {
     let home = ThrowawayHome::new().unwrap();
     let script = b"#!/bin/sh\n: > \"$HOME/../cid-provider-started\"\nexit 1\n";
@@ -176,6 +201,7 @@ fn runtime_data_dir_is_under_throwaway_home() {
 
 #[test]
 fn serve_refuses_provider_whose_bytes_differ_from_its_hash() {
+    common::admit_operator_platform();
     let runtime = runtime_under_test().expect("build the checkout Runtime offline");
     let home = ThrowawayHome::new().unwrap();
     let installed =
@@ -201,8 +227,8 @@ fn serve_refuses_provider_whose_bytes_differ_from_its_hash() {
     assert_eq!(manifest.as_object().unwrap().len(), 2);
     assert_eq!(manifest["external"].as_object().unwrap().len(), 1);
     assert_eq!(manifest["profiles"], serde_json::json!({}));
-    let info = &manifest["external"]["localhost-provider"]["platforms"]
-        [common::operator_platform().unwrap()];
+    let info =
+        &manifest["external"]["localhost-provider"]["platforms"][common::admit_operator_platform()];
     assert_eq!(info["checksum"], format!("sha256:{}", provider.sha256));
     assert_eq!(info["size"], bytes.len());
     assert_eq!(info["install_path"], "bin/localhost-provider");
