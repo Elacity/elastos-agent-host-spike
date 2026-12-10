@@ -9,14 +9,13 @@ use serde::{Deserialize, Serialize};
 use sha2::Digest as Sha2Digest;
 use sha3::Keccak256;
 
+pub mod bitcoin;
+pub mod wallet_signin;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrincipalId(pub String);
 
 impl PrincipalId {
-    pub fn local_person(id: &str) -> Self {
-        Self(format!("person:local:{id}"))
-    }
-
     pub fn device_did(did: &str) -> Self {
         Self(format!("device:{did}"))
     }
@@ -161,6 +160,8 @@ pub struct AuthChallengeInput {
     pub resources: Vec<String>,
 }
 
+pub const WALLET_LINK_STATEMENT: &str = "Connect this wallet to Wallet on this Home.";
+
 impl AuthChallengeV1 {
     pub const SCHEMA: &'static str = "elastos.auth.challenge/v1";
 
@@ -172,7 +173,7 @@ impl AuthChallengeV1 {
             challenge_id: input.challenge_id,
             domain: input.domain,
             uri: input.uri,
-            statement: "Sign in to ElastOS Runtime.".to_string(),
+            statement: WALLET_LINK_STATEMENT.to_string(),
             address,
             chain_id: input.chain_id,
             nonce: input.nonce,
@@ -260,13 +261,15 @@ pub const PRINCIPAL_ROOT_PROTECTION_SCHEMA: &str = "elastos.principal.root-prote
 pub const PRINCIPAL_ROOT_RECOVERY_STATUS_SCHEMA: &str = "elastos.principal.root-recovery.status/v1";
 pub const RECOVERY_KIT_SCHEMA: &str = "elastos.recovery-kit/v1";
 pub const DEFAULT_PRINCIPAL_ROOT_CIPHER: &str = "aes-256-gcm";
-pub const DEFAULT_PRINCIPAL_ROOT_SIGNATURES: &[&str] = &["ed25519", "ml-dsa-65"];
+pub const DEFAULT_PRINCIPAL_ROOT_SIGNATURES: &[&str] = &["ed25519"];
 pub const DEFAULT_PRINCIPAL_ROOT_KEMS: &[&str] = &["x25519", "ml-kem-768"];
 pub const DEFAULT_PRINCIPAL_ROOT_RECOVERY_KDF: &str = "argon2id";
 pub const ALLOWED_PRINCIPAL_ROOT_CIPHERS: &[&str] = &["aes-256-gcm", "chacha20-poly1305"];
+/// Signature labels declare intent only; PQ signatures are not implemented yet,
+/// so the default is classical Ed25519 and no record may rely on a PQ signature
+/// label for security.
 pub const ALLOWED_PRINCIPAL_ROOT_SIGNATURES: &[&str] =
     &["ed25519", "ml-dsa-65", "slh-dsa-sha2-256s"];
-pub const REQUIRED_PRINCIPAL_ROOT_PQ_SIGNATURES: &[&str] = &["ml-dsa-65", "slh-dsa-sha2-256s"];
 pub const ALLOWED_PRINCIPAL_ROOT_KEMS: &[&str] = &["x25519", "ml-kem-768", "hqc"];
 pub const REQUIRED_PRINCIPAL_ROOT_HYBRID_KEMS: &[&str] = &["x25519", "ml-kem-768"];
 pub const ALLOWED_PRINCIPAL_ROOT_RECOVERY_KDFS: &[&str] =
@@ -486,11 +489,6 @@ pub fn validate_principal_root_crypto_profile(
     require_all_allowed_auth_algorithms(
         &crypto.signatures,
         ALLOWED_PRINCIPAL_ROOT_SIGNATURES,
-        "principal_root.crypto.signatures",
-    )?;
-    require_any_auth_algorithm(
-        &crypto.signatures,
-        REQUIRED_PRINCIPAL_ROOT_PQ_SIGNATURES,
         "principal_root.crypto.signatures",
     )?;
     require_all_allowed_auth_algorithms(
@@ -801,21 +799,6 @@ fn require_all_allowed_auth_algorithms(
     Ok(())
 }
 
-fn require_any_auth_algorithm(
-    values: &[String],
-    required: &[&str],
-    field: &str,
-) -> Result<(), String> {
-    if values
-        .iter()
-        .any(|value| required.contains(&value.as_str()))
-    {
-        Ok(())
-    } else {
-        Err(format!("{field} must include a post-quantum algorithm"))
-    }
-}
-
 fn require_all_required_auth_algorithms(
     values: &[String],
     required: &[&str],
@@ -857,6 +840,9 @@ pub fn verify_siwe_challenge(
 ) -> Result<VerifiedSiweProof, String> {
     if challenge.schema != AuthChallengeV1::SCHEMA {
         return Err("unsupported auth challenge schema".to_string());
+    }
+    if challenge.statement != WALLET_LINK_STATEMENT {
+        return Err("SIWE statement does not match wallet link action".to_string());
     }
     if challenge.expires_at <= now {
         return Err("auth challenge expired".to_string());
@@ -1400,11 +1386,34 @@ mod tests {
     }
 
     #[test]
+    fn wallet_link_refuses_other_actions_and_old_saved_statements() {
+        let (key, current) = challenge();
+        assert_eq!(
+            current.statement,
+            "Connect this wallet to Wallet on this Home."
+        );
+        for statement in [
+            "Sign in to ElastOS.",
+            "Sign in to this Home.",
+            "Add this wallet as a way to sign in to this Home.",
+            "Remove this wallet from the ways to sign in to this Home.",
+            "Connect this wallet to Wallet on another Home.",
+        ] {
+            let mut old = current.clone();
+            old.statement = statement.into();
+            let message = old.siwe_message();
+            let signature = sign_message(&key, &message);
+            assert!(verify_siwe_challenge(&current, &message, &signature, 1_800_000_010).is_err());
+            assert!(verify_siwe_challenge(&old, &message, &signature, 1_800_000_010).is_err());
+        }
+    }
+
+    #[test]
     fn rejects_modified_statement() {
         let (signing_key, challenge) = challenge();
         let mut message = challenge.siwe_message();
         message = message.replace(
-            "Sign in to ElastOS Runtime.",
+            "Connect this wallet to Wallet on this Home.",
             "Sign this harmless demo message.",
         );
         let signature = sign_message(&signing_key, &message);
@@ -1466,20 +1475,37 @@ mod tests {
     #[test]
     fn principal_root_protection_requires_pq_hybrid_metadata() {
         let protection = principal_root_protection();
+        assert_eq!(protection.crypto.signatures, vec!["ed25519".to_string()]);
         validate_principal_root_protection(&protection)
             .expect("default protection contract should be valid");
 
         let mut classical_only = protection.clone();
         classical_only.crypto.signatures = vec!["ed25519".to_string()];
-        let err = validate_principal_root_protection(&classical_only)
-            .expect_err("classical-only signatures must fail");
-        assert!(err.contains("post-quantum"));
+        validate_principal_root_protection(&classical_only)
+            .expect("classical-only signatures should be accepted");
 
         let mut missing_ml_kem = protection;
         missing_ml_kem.crypto.kems = vec!["x25519".to_string()];
         let err = validate_principal_root_protection(&missing_ml_kem)
             .expect_err("hybrid KEM metadata must include ML-KEM");
         assert!(err.contains("ml-kem-768"));
+    }
+
+    #[test]
+    fn principal_root_protection_accepts_legacy_ml_dsa_65_signature_label() {
+        let mut protection = principal_root_protection();
+        protection.crypto.signatures = vec!["ed25519".to_string(), "ml-dsa-65".to_string()];
+        validate_principal_root_protection(&protection)
+            .expect("existing records listing ml-dsa-65 should still validate");
+    }
+
+    #[test]
+    fn principal_root_protection_rejects_unknown_signature_label() {
+        let mut protection = principal_root_protection();
+        protection.crypto.signatures = vec!["ed25519".to_string(), "unknown-sig".to_string()];
+        let err = validate_principal_root_protection(&protection)
+            .expect_err("unknown signature label must fail");
+        assert!(err.contains("unsupported algorithm"));
     }
 
     #[test]

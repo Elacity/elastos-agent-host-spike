@@ -127,7 +127,7 @@ fn home_terminal_policy_refusal() -> Response {
 fn home_terminal_guest_refusal() -> Response {
     (
         StatusCode::FORBIDDEN,
-        "Only the Home owner can use the web terminal.",
+        "Only an admin can use the web terminal.",
     )
         .into_response()
 }
@@ -3798,6 +3798,7 @@ int fstat64(int fd, struct stat64 *st) {
         .unwrap();
         let state = super::super::GatewayState {
             browser_internet: std::sync::Arc::new(super::super::BrowserInternetService::default()),
+            walletconnect: Default::default(),
             carrier_endpoint: None,
             provider_registry: None,
             collaboration_chat_product_port: None,

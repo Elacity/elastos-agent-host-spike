@@ -16,6 +16,11 @@ const MAX_PENDING: usize = 64;
 #[cfg(unix)]
 const MAX_GRANTS: usize = 128;
 const MAX_OPERATIONS: usize = 16_384;
+const MAX_UPDATE_CARD_RIGHTS: usize = 8;
+const MAX_UPDATE_CARD_RULES_PER_RIGHT: usize = 4;
+const MAX_UPDATE_CARD_RULE_CHARS: usize = 160;
+const MAX_UPDATE_CARD_RIGHT_ID_CHARS: usize = 64;
+const WATCHER_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 #[cfg(unix)]
 const APPROVAL_FIELD_RESERVE_BYTES: usize = 512;
 pub(crate) const MAX_REQUEST_BYTES: usize = 64 * 1024;
@@ -28,7 +33,7 @@ pub(crate) struct InstallRequest {
     pub bundle_cid: String, pub publisher_did: String, pub scheme: String,
     pub operations: Vec<String>, pub asks: Vec<String>, pub rights: Vec<String>,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[rustfmt::skip]
 pub(crate) struct Grant {
@@ -42,10 +47,14 @@ pub(crate) struct Grant {
 #[rustfmt::skip]
 pub(crate) struct Store {
     schema: String, pub pending: BTreeMap<String, InstallRequest>, pub grants: BTreeMap<String, Grant>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub replacements: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub update_cards: BTreeMap<String, InstallRequest>,
 }
 #[cfg(unix)]
 #[rustfmt::skip]
-fn empty() -> Store { Store { schema: SCHEMA.into(), pending: BTreeMap::new(), grants: BTreeMap::new() } }
+fn empty() -> Store { Store { schema: SCHEMA.into(), pending: BTreeMap::new(), grants: BTreeMap::new(), replacements: BTreeMap::new(), update_cards: BTreeMap::new() } }
 
 // Keep the process lock and the file lock across the caller's step-up, audit and commit.
 #[cfg(unix)]
@@ -71,7 +80,7 @@ pub(crate) fn with_store<T>(data: &Path, create: bool, effect: impl FnOnce(&mut 
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => empty(),
         Err(e) => return Err(e.into()),
     };
-    anyhow::ensure!(store.schema == SCHEMA && store.pending.len() <= MAX_PENDING && store.grants.len() <= MAX_GRANTS, "invalid provider install store");
+    anyhow::ensure!(store.schema == SCHEMA && store.pending.len() <= MAX_PENDING && store.update_cards.len() <= MAX_PENDING && grant_count(&store) <= MAX_GRANTS, "invalid provider install store");
     let (result, changed) = effect(&mut store)?;
     if changed {
         validate_store(&store)?;
@@ -79,11 +88,26 @@ pub(crate) fn with_store<T>(data: &Path, create: bool, effect: impl FnOnce(&mut 
     }
     Ok(result)
 }
+// A retained predecessor and its approved successor occupy one provider slot.
+// The byte limit still reserves both signed grants until settlement.
+#[cfg(unix)]
+fn grant_count(store: &Store) -> usize {
+    let predecessors: std::collections::BTreeSet<_> = store
+        .replacements
+        .iter()
+        .filter(|(new, old)| {
+            new != old && store.grants.contains_key(*new) && store.grants.contains_key(*old)
+        })
+        .map(|(_, old)| old)
+        .collect();
+    store.grants.len() - predecessors.len()
+}
 #[cfg(unix)]
 pub(crate) fn validate_store(store: &Store) -> anyhow::Result<()> {
     anyhow::ensure!(
         store.pending.len() <= MAX_PENDING
-            && store.grants.len() <= MAX_GRANTS
+            && store.update_cards.len() <= MAX_PENDING
+            && grant_count(store) <= MAX_GRANTS
             && serde_json::to_vec_pretty(store)?.len() <= MAX_BYTES,
         "provider install store is full"
     );
@@ -161,13 +185,185 @@ fn install_request_from_surface(cid: &str, publisher: &str, surface: &BundleAuth
     anyhow::ensure!(serde_json::to_vec(&serde_json::to_value(&request)?)?.len() <= MAX_REQUEST_BYTES, "install approval request exceeds the passkey request limit");
     Ok(request)
 }
+fn stored_provider(data: &Path, cid: &str) -> Option<crate::bundle_admission::AdmittedBundle> {
+    use crate::bundle_admission::{bundle_slot, BUNDLE_WALK_BUDGET};
+    use elastos_bundle_identity::checked_bundle_within;
+    let cid = cid.parse().ok()?;
+    let bundle = checked_bundle_within(&bundle_slot(data, &cid), BUNDLE_WALK_BUDGET).ok()?;
+    if bundle.cid() != cid {
+        return None;
+    }
+    crate::bundle_admission::admit_bundle_manifest(&bundle).ok()
+}
+fn bound_text(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let kept: String = chars.by_ref().take(max_chars).collect();
+    let remaining = chars.count();
+    if remaining == 0 {
+        kept
+    } else {
+        format!("{kept}... (and {remaining} more chars)")
+    }
+}
+
+fn added_rights(new: &BundleAuthoritySurface, old: &BundleAuthoritySurface) -> Vec<String> {
+    let old = old
+        .authority
+        .as_ref()
+        .map(|a| a.rights.as_slice())
+        .unwrap_or_default();
+    let mut entries = Vec::new();
+    let mut extra_rights = 0usize;
+    for right in new.authority.iter().flat_map(|a| &a.rights) {
+        let prior = old.iter().find(|r| r.id == right.id);
+        let added: Vec<_> = right
+            .rules
+            .iter()
+            .filter(|r| !prior.is_some_and(|p| p.rules.contains(r)))
+            .collect();
+        if prior.is_none() || !added.is_empty() {
+            if entries.len() < MAX_UPDATE_CARD_RIGHTS {
+                let mut shown: Vec<String> = added
+                    .iter()
+                    .take(MAX_UPDATE_CARD_RULES_PER_RIGHT)
+                    .map(|rule| bound_text(rule, MAX_UPDATE_CARD_RULE_CHARS))
+                    .collect();
+                let extra_rules = added.len().saturating_sub(MAX_UPDATE_CARD_RULES_PER_RIGHT);
+                if extra_rules > 0 {
+                    shown.push(format!("and {extra_rules} more"));
+                }
+                entries.push(format!(
+                    "{}: {}",
+                    bound_text(&right.id, MAX_UPDATE_CARD_RIGHT_ID_CHARS),
+                    shown.join("; ")
+                ));
+            } else {
+                extra_rights += 1;
+            }
+        }
+    }
+    if extra_rights > 0 {
+        entries.push(format!("and {extra_rights} more"));
+    }
+    entries
+}
+
+fn added_asks(new: &InstallRequest, old: &InstallRequest) -> InstallRequest {
+    let mut delta = new.clone();
+    if new.scheme == old.scheme {
+        delta.scheme.clear();
+    }
+    delta.operations.retain(|v| !old.operations.contains(v));
+    delta.asks = new
+        .asks
+        .iter()
+        .filter_map(|ask| {
+            let (resource, actions) = ask.strip_suffix(')')?.rsplit_once(" (")?;
+            let prior = old.asks.iter().find_map(|ask| {
+                let (r, a) = ask.strip_suffix(')')?.rsplit_once(" (")?;
+                (r == resource).then_some(a)
+            });
+            let added: Vec<_> = actions
+                .split(", ")
+                .filter(|a| !prior.is_some_and(|p| p.split(", ").any(|v| v == *a)))
+                .collect();
+            (!added.is_empty()).then(|| format!("{resource} ({})", added.join(", ")))
+        })
+        .collect();
+    delta.rights.retain(|v| !old.rights.contains(v));
+    delta
+}
+
+fn compute_update_card(
+    data: &Path,
+    request: &InstallRequest,
+    old_request: &InstallRequest,
+) -> anyhow::Result<InstallRequest> {
+    let mut delta = added_asks(request, old_request);
+    let Some(new) = stored_provider(data, &request.bundle_cid) else {
+        anyhow::bail!("updated provider bundle missing");
+    };
+    let Some(old) = stored_provider(data, &old_request.bundle_cid) else {
+        anyhow::bail!("previous provider bundle missing");
+    };
+    delta.rights = added_rights(&new.surface, &old.surface);
+    Ok(delta)
+}
+
+pub(crate) struct PendingCard {
+    pub request: InstallRequest,
+    pub update: Option<anyhow::Result<InstallRequest>>,
+}
+
+pub(crate) fn pending_cards(data: &Path) -> anyhow::Result<Vec<PendingCard>> {
+    enum PendingUpdate {
+        Cached(InstallRequest),
+        Fallback(InstallRequest),
+    }
+
+    let entries = with_store(data, false, |s| {
+        let entries = s
+            .pending
+            .values()
+            .cloned()
+            .map(|request| {
+                let update = s
+                    .replacements
+                    .get(&request.bundle_cid)
+                    .and_then(|old| s.grants.get(old))
+                    .map(|old| match s.update_cards.get(&request.bundle_cid) {
+                        Some(card) => PendingUpdate::Cached(card.clone()),
+                        None => PendingUpdate::Fallback(old.request.clone()),
+                    });
+                (request, update)
+            })
+            .collect::<Vec<_>>();
+        Ok((entries, false))
+    })?;
+    Ok(entries
+        .into_iter()
+        .map(|(request, update)| PendingCard {
+            update: update.map(|state| match state {
+                PendingUpdate::Cached(card) => Ok(card),
+                PendingUpdate::Fallback(old) => compute_update_card(data, &request, &old),
+            }),
+            request,
+        })
+        .collect())
+}
+
 #[rustfmt::skip]
-pub(crate) fn stage_provider<T>(data: &Path, cid: &str, publisher: &str, surface: &BundleAuthoritySurface, persist: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+pub(crate) fn stage_provider<T>(data: &Path, cid: &str, publisher: &str, surface: &BundleAuthoritySurface, name: Option<&str>, persist: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
     let request = install_request_from_surface(cid, publisher, surface)?;
     let scheme = request.scheme.clone();
     with_store(data, true, |store| {
         if let Some(prior) = store.pending.get(cid).or_else(|| store.grants.get(cid).map(|g| &g.request)) {
             anyhow::ensure!(prior.publisher_did == publisher, "provider publisher changed"); return Ok((persist()?, false));
+        }
+        let prior = name.and_then(|name| {
+            store.grants.iter().find_map(|(old_cid, grant)| {
+                if grant.request.publisher_did != publisher { return None; }
+                let bundle = stored_provider(data, &grant.request.bundle_cid)?;
+                (bundle.manifest.name == name).then(|| (old_cid.clone(), grant.clone(), bundle.surface))
+            })
+        });
+        if let Some((old, mut grant, previous_surface)) = prior {
+            verify_saved_approval(data, &grant.request, &grant)?;
+            anyhow::ensure!(!store.replacements.contains_key(&old) && !store.replacements.values().any(|cid| cid == &old), "provider update already pending");
+            store.replacements.insert(cid.into(), old.clone());
+            let mut delta = added_asks(&request, &grant.request);
+            delta.rights = added_rights(surface, &previous_surface);
+            if delta.scheme.is_empty() && delta.operations.is_empty() && delta.asks.is_empty() && delta.rights.is_empty() {
+                grant.request = request.clone();
+                let mut event = grant.signed_approval.take().context("missing approval")?;
+                event.challenge_id = Some(cid.into()); event.reason = serde_json::to_string(&request)?;
+                grant.signed_approval = Some(sign_decision(data, event)?);
+                store.grants.insert(cid.into(), grant);
+                validate_store(store)?;
+                validate_approval_capacity(store)?;
+                return Ok((persist()?, true));
+            }
+            store.update_cards.insert(cid.into(), delta);
         }
         store.pending.insert(cid.into(), request);
         validate_store(store)?;
@@ -201,8 +397,9 @@ pub(crate) fn record_staged_provider(
     publisher: &str,
     surface: &BundleAuthoritySurface,
 ) -> anyhow::Result<()> {
-    stage_provider(data, cid, publisher, surface, || Ok(()))
+    stage_provider(data, cid, publisher, surface, None, || Ok(()))
 }
+#[cfg(test)]
 #[rustfmt::skip]
 pub(crate) fn pending(data: &Path) -> anyhow::Result<Vec<InstallRequest>> { with_store(data, false, |s| Ok((s.pending.values().cloned().collect(), false))) }
 #[rustfmt::skip]
@@ -247,6 +444,84 @@ mod tests {
         }
     }
     #[test]
+    fn provider_update_pending_restart_selects_old_until_approval_or_denial() {
+        let mut store = empty();
+        let grant = Grant {
+            request: request(),
+            granted_by_principal_id: "owner".into(),
+            proof_binding_id: "proof".into(),
+            granted_at: 1,
+            signed_approval: None,
+        };
+        store.grants.insert("old".into(), grant.clone());
+        store.pending.insert("new".into(), request());
+        store.replacements.insert("new".into(), "old".into());
+        assert_eq!(
+            approved_start_candidates(&store, false),
+            ["old"],
+            "Home restart must select the approved predecessor while Inbox waits"
+        );
+        assert!(approved_start_candidates(&store, true).is_empty());
+        store.pending.remove("new");
+        store.grants.insert("new".into(), grant);
+        assert_eq!(approved_start_candidates(&store, false), ["new"]);
+        assert_eq!(approved_start_candidates(&store, true), ["new"]);
+        store.grants.remove("new");
+        store.replacements.remove("new");
+        assert_eq!(approved_start_candidates(&store, false), ["old"]);
+        assert!(approved_start_candidates(&store, true).is_empty());
+    }
+
+    #[test]
+    fn provider_update_only_added_actions_and_rules_need_approval() {
+        let mut old = request();
+        old.asks = vec!["elastos://photos/* (read, write)".into()];
+        let mut new = old.clone();
+        new.asks = vec!["elastos://photos/* (read)".into()];
+        assert!(added_asks(&new, &old).asks.is_empty());
+        new.asks = vec!["elastos://photos/* (delete, read)".into()];
+        assert_eq!(added_asks(&new, &old).asks, ["elastos://photos/* (delete)"]);
+        let mut old = surface();
+        old.authority.as_mut().unwrap().rights =
+            serde_json::from_value(serde_json::json!([{"id":"storage", "rules":["read"]}]))
+                .unwrap();
+        let mut new = old.clone();
+        new.authority.as_mut().unwrap().rights[0]
+            .rules
+            .push("write".into());
+        assert_eq!(added_rights(&new, &old), ["storage: write"]);
+        assert!(added_rights(&old, &new).is_empty());
+    }
+
+    #[test]
+    fn added_rights_bounds_rights_rules_and_multibyte_rule_length() {
+        let old = surface();
+        let mut new = surface();
+        let long_rule = "é".repeat(MAX_UPDATE_CARD_RULE_CHARS + 40);
+        let mut rights = vec![serde_json::json!({
+            "id": "storage",
+            "rules": [long_rule, "rule-2", "rule-3", "rule-4", "rule-5", "rule-6"]
+        })];
+        for n in 0..(MAX_UPDATE_CARD_RIGHTS + 1) {
+            rights.push(serde_json::json!({
+                "id": format!("extra-{n}"),
+                "rules": [format!("r-{n}")]
+            }));
+        }
+        new.authority.as_mut().unwrap().rights =
+            serde_json::from_value(serde_json::json!(rights)).unwrap();
+        let bounded = added_rights(&new, &old);
+        assert_eq!(bounded.len(), MAX_UPDATE_CARD_RIGHTS + 1);
+        assert!(
+            bounded[0].contains("... (and 40 more chars)"),
+            "{}",
+            bounded[0]
+        );
+        assert!(bounded[0].ends_with("; and 2 more"), "{}", bounded[0]);
+        assert!(!bounded[0].contains("rule-5"), "{}", bounded[0]);
+        assert_eq!(bounded.last().map(String::as_str), Some("and 2 more"));
+    }
+    #[test]
     fn provider_install_stage_reserves_existing_grants_and_all_pending_approvals() {
         let dir = tempfile::tempdir().unwrap();
         let mut large = request();
@@ -273,6 +548,7 @@ mod tests {
             "second",
             "did:key:publisher",
             &surface(),
+            None,
             || -> anyhow::Result<()> {
                 panic!("an unapprovable provider reached bundle persistence")
             },
@@ -299,6 +575,32 @@ mod tests {
         }
         let before = serde_json::to_vec_pretty(&store).unwrap();
         assert!(validate_approval_capacity(&mut store).is_err());
+        assert_eq!(serde_json::to_vec_pretty(&store).unwrap(), before);
+    }
+    #[test]
+    fn provider_update_capacity_reserves_retained_predecessor_at_grant_limit() {
+        let mut store = empty();
+        for n in 0..MAX_GRANTS {
+            let mut request = request();
+            request.bundle_cid = n.to_string();
+            store.grants.insert(
+                n.to_string(),
+                Grant {
+                    request,
+                    granted_by_principal_id: "owner".into(),
+                    proof_binding_id: "proof".into(),
+                    granted_at: 1,
+                    signed_approval: None,
+                },
+            );
+        }
+        store.pending.insert("next".into(), request());
+        let before = serde_json::to_vec_pretty(&store).unwrap();
+        assert!(validate_approval_capacity(&mut store).is_err());
+        assert_eq!(serde_json::to_vec_pretty(&store).unwrap(), before);
+        store.replacements.insert("next".into(), "0".into());
+        let before = serde_json::to_vec_pretty(&store).unwrap();
+        validate_approval_capacity(&mut store).unwrap();
         assert_eq!(serde_json::to_vec_pretty(&store).unwrap(), before);
     }
     #[test]
@@ -555,8 +857,180 @@ use std::sync::{
 use tokio::sync::Mutex;
 
 pub(crate) type RunningBundleProviders = Arc<Mutex<BTreeMap<String, RunningBundleProvider>>>;
+type ProviderHost = (
+    Weak<Mutex<BTreeMap<String, RunningBundleProvider>>>,
+    Weak<ProviderRegistry>,
+);
+// A Home serializes starts and removals. Weak handles also cover a dedicated
+// provider Runtime without keeping that Runtime or its processes alive.
+fn lifecycle(data: &Path) -> Arc<Mutex<Vec<ProviderHost>>> {
+    type Homes = std::sync::Mutex<BTreeMap<std::path::PathBuf, Arc<Mutex<Vec<ProviderHost>>>>>;
+    static HOMES: std::sync::OnceLock<Homes> = std::sync::OnceLock::new();
+    HOMES
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(crate::auth_state_files::home_key(data))
+        .or_default()
+        .clone()
+}
+
+type ProviderLifecycle = (
+    // Tuple fields drop in order: release the file before waking a mutex waiter.
+    Option<crate::host_lock::FileLock>,
+    tokio::sync::OwnedMutexGuard<Vec<ProviderHost>>,
+);
+pub(crate) async fn lock_lifecycle(data: &Path) -> anyhow::Result<ProviderLifecycle> {
+    let hosts = lifecycle(data).lock_owned().await;
+    // CLI staging and the serving Home share this lock. A busy caller retries
+    // before it changes any admission, approval, slot or process state.
+    #[cfg(unix)]
+    let file = {
+        std::fs::create_dir_all(data)?;
+        Some(crate::host_lock::FileLock::try_exclusive(
+            custody::open_regular_lock_file(
+                &data.join(".provider-bundle.lock"),
+                "provider lifecycle",
+            )?,
+        )?)
+    };
+    #[cfg(not(unix))]
+    let file = None;
+    Ok((file, hosts))
+}
+
+async fn stop_hosts(hosts: &[ProviderHost], cids: &[String]) -> anyhow::Result<()> {
+    let mut failure = None;
+    for (running, registry) in hosts {
+        if let (Some(running), Some(registry)) = (running.upgrade(), registry.upgrade()) {
+            for cid in cids {
+                if let Err(error) = stop_running_provider(&running, &registry, cid).await {
+                    failure = Some(error);
+                }
+            }
+        }
+    }
+    failure.map_or(Ok(()), Err)
+}
+
+fn remove_cids_from_store(store: &mut Store, cids: &[String]) -> bool {
+    let mut changed = false;
+    for cid in cids {
+        changed |= store.grants.remove(cid).is_some();
+        changed |= store.pending.remove(cid).is_some();
+        changed |= store.update_cards.remove(cid).is_some();
+    }
+    let update_cards = &mut store.update_cards;
+    store.replacements.retain(|new, old| {
+        let keep = !cids.contains(new) && !cids.contains(old);
+        if !keep {
+            update_cards.remove(new);
+            changed = true;
+        }
+        keep
+    });
+    changed
+}
+
+/// Remove an installed provider, including its approval and signed slot.
+pub async fn uninstall_provider_bundle(data: &Path, cid: &str) -> anyhow::Result<()> {
+    let parsed: elastos_bundle_identity::LabCid = cid.parse()?;
+    let cid = parsed.to_string();
+    let held = lock_lifecycle(data).await?;
+    let hosts = &held.1;
+    let cids = std::slice::from_ref(&cid);
+    with_store(data, false, |store| {
+        Ok(((), remove_cids_from_store(store, cids)))
+    })?;
+    stop_hosts(hosts, cids).await?;
+    remove_bundle_slot(data, &parsed)
+}
+
+fn remove_bundle_slot(data: &Path, cid: &elastos_bundle_identity::LabCid) -> anyhow::Result<()> {
+    let results = [
+        std::fs::remove_dir_all(crate::bundle_admission::bundle_slot(data, cid)),
+        std::fs::remove_file(crate::bundle_admission::bundle_signature_path(data, cid)),
+    ];
+    for result in results {
+        if let Err(error) = result {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return Err(error.into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Delete this publisher's approvals before changing trust, then settle every
+/// matching live provider even if saving the trust change fails.
+pub(crate) async fn revoke_publisher(
+    data: &Path,
+    did: &str,
+    persist: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let held = lock_lifecycle(data).await?;
+    let hosts = &held.1;
+    let mut cids = with_store(data, false, |store| {
+        let cids = store
+            .grants
+            .iter()
+            .filter(|(_, g)| g.request.publisher_did == did)
+            .map(|(cid, _)| cid.clone())
+            .chain(
+                store
+                    .pending
+                    .iter()
+                    .filter(|(_, r)| r.publisher_did == did)
+                    .map(|(cid, _)| cid.clone()),
+            )
+            .chain(
+                store
+                    .update_cards
+                    .iter()
+                    .filter(|(_, r)| r.publisher_did == did)
+                    .map(|(cid, _)| cid.clone()),
+            )
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let changed = remove_cids_from_store(store, &cids);
+        Ok((cids, changed))
+    })?;
+    // Retain retry ownership after the saved grants have been removed.
+    for (running, _) in hosts.iter() {
+        if let Some(running) = running.upgrade() {
+            for entry in running
+                .lock()
+                .await
+                .values()
+                .filter(|entry| entry.publisher_did == did)
+            {
+                if !cids.contains(&entry.cid) {
+                    cids.push(entry.cid.clone());
+                }
+            }
+        }
+    }
+    let saved = persist();
+    let stopped = stop_hosts(hosts, &cids).await;
+    let mut removed = Ok(());
+    if stopped.is_ok() {
+        for cid in &cids {
+            if let Err(error) = cid
+                .parse()
+                .map_err(anyhow::Error::from)
+                .and_then(|cid| remove_bundle_slot(data, &cid))
+            {
+                removed = Err(error);
+            }
+        }
+    }
+    saved.and(stopped).and(removed)
+}
+
 pub(crate) struct RunningBundleProvider {
     cid: String,
+    publisher_did: String,
     launch_id: u64,
     owner: ClaimOwner,
     bridge: Arc<ProviderBridge>,
@@ -604,19 +1078,39 @@ fn verify_approval(data: &Path, expected: &InstallRequest) -> anyhow::Result<()>
     with_store(data, false, |store| {
         let grant = store.grants.get(&expected.bundle_cid).context("provider_install_grant_missing")?;
         anyhow::ensure!(grant.request == *expected, "provider_install_grant_mismatch");
-        let verify = || -> anyhow::Result<()> {
-            let event = grant.signed_approval.as_ref().context("missing approval")?;
-            let (_, did) = elastos_identity::load_existing_did(data)?;
-            anyhow::ensure!(event.schema == elastos_runtime::auth::RuntimeAuditEventV1::SCHEMA && event.signer_did.as_deref() == Some(&did)
-                && event.event_type == "provider.install.approved" && event.result == "approved"
-                && event.challenge_id.as_deref() == Some(&expected.bundle_cid) && event.reason == serde_json::to_string(expected)?, "approval binding");
-            let signature = event.signature.as_deref().context("missing signature")?;
-            let mut unsigned = event.clone(); unsigned.signature = None;
-            crate::crypto::verify_domain_separated_signature(&did, "elastos.audit.event.v1", &serde_json::to_vec(&unsigned)?, signature)
-        };
-        verify().context("provider_install_approval_invalid")?;
+        verify_saved_approval(data, expected, grant)?;
         Ok(((), false))
     })
+}
+fn verify_saved_approval(
+    data: &Path,
+    expected: &InstallRequest,
+    grant: &Grant,
+) -> anyhow::Result<()> {
+    let verify = || -> anyhow::Result<()> {
+        let event = grant.signed_approval.as_ref().context("missing approval")?;
+        let (_, did) = elastos_identity::load_existing_did(data)?;
+        anyhow::ensure!(
+            event.schema == elastos_runtime::auth::RuntimeAuditEventV1::SCHEMA
+                && event.signer_did.as_deref() == Some(&did)
+                && event.event_type == "provider.install.approved"
+                && event.result == "approved"
+                && event.challenge_id.as_deref() == Some(&expected.bundle_cid)
+                && event.reason == serde_json::to_string(expected)?,
+            "approval binding"
+        );
+        let signature = event.signature.as_deref().context("missing signature")?;
+        let mut unsigned = event.clone();
+        unsigned.signature = None;
+        crate::crypto::verify_domain_separated_signature(
+            &did,
+            "elastos.audit.event.v1",
+            &serde_json::to_vec(&unsigned)?,
+            signature,
+        )
+    };
+    verify().context("provider_install_approval_invalid")?;
+    Ok(())
 }
 #[rustfmt::skip]
 async fn withdraw(running: &RunningBundleProviders, registry: &ProviderRegistry, scheme: &str, launch_id: u64) {
@@ -695,6 +1189,17 @@ pub async fn start_approved_provider_bundle(
     use elastos_bundle_identity::{checked_bundle_within, LabCid};
     use sha2::{Digest, Sha256};
     static LAUNCH_ID: AtomicU64 = AtomicU64::new(1);
+    let mut held = lock_lifecycle(data_dir).await?;
+    let hosts = &mut held.1;
+    let config: elastos_runtime::bootstrap::ConfigFile =
+        toml::Value::Table(crate::config_file::read(data_dir)?).try_into()?;
+    runtime
+        .configure_capsule_admission(
+            data_dir,
+            &config.trusted_keys.unwrap_or_default(),
+            config.dev_mode.unwrap_or(false),
+        )
+        .await?;
     let cid: LabCid = cid.parse()?;
     let slot = bundle_admission::bundle_slot(data_dir, &cid);
     let walked = checked_bundle_within(&slot, BUNDLE_WALK_BUDGET)?;
@@ -729,10 +1234,16 @@ pub async fn start_approved_provider_bundle(
     #[cfg(unix)]
     let checked = checked.require_private_copy();
     let mut running = runtime.running_bundle_providers.lock().await;
+    let replacement = with_store(data_dir, false, |s| {
+        Ok((s.replacements.get(&cid).cloned(), false))
+    })?;
+    let predecessor = running
+        .get(&scheme)
+        .filter(|entry| Some(&entry.cid) == replacement.as_ref());
     anyhow::ensure!(
-        !running.contains_key(&scheme)
+        (!running.contains_key(&scheme) || predecessor.is_some())
             && !running.values().any(|entry| entry.cid == cid)
-            && !registry.has_provider(&scheme).await,
+            && (!registry.has_provider(&scheme).await || predecessor.is_some()),
         "provider_scheme_already_running"
     );
     // Re-read approval under the start lock, immediately before the confined entry.
@@ -742,10 +1253,14 @@ pub async fn start_approved_provider_bundle(
     let launch_id = LAUNCH_ID
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
         .map_err(|_| anyhow::anyhow!("provider launch ids exhausted"))?;
-    let owner = ClaimOwner::Capsule {
-        name: cid.clone(),
-        instance: launch_id.to_string(),
-    };
+    // The registry transfers this slot atomically under its existing owner.
+    // The launch id fences the predecessor's exit watcher from the successor.
+    let owner = predecessor
+        .map(|entry| entry.owner.clone())
+        .unwrap_or_else(|| ClaimOwner::Capsule {
+            name: cid.clone(),
+            instance: launch_id.to_string(),
+        });
     let storage_root = data_dir.join(format!("provider-{cid}"));
     let config = ProviderConfig {
         base_path: storage_root.to_string_lossy().into_owned(),
@@ -787,10 +1302,11 @@ pub async fn start_approved_provider_bundle(
             launch_id,
         ))
     });
-    running.insert(
+    let predecessor = running.insert(
         scheme,
         RunningBundleProvider {
             cid,
+            publisher_did: accepted.signer_did,
             launch_id,
             owner,
             bridge,
@@ -798,6 +1314,24 @@ pub async fn start_approved_provider_bundle(
             stop: BundleStop::new(),
         },
     );
+    drop(running);
+    hosts.retain(|(running, registry)| running.strong_count() > 0 && registry.strong_count() > 0);
+    let host = (
+        Arc::downgrade(&runtime.running_bundle_providers),
+        Arc::downgrade(registry),
+    );
+    if !hosts
+        .iter()
+        .any(|(running, registry)| running.ptr_eq(&host.0) && registry.ptr_eq(&host.1))
+    {
+        hosts.push(host);
+    }
+    if let Some(predecessor) = predecessor {
+        let _ = predecessor.bridge.shutdown().await;
+        if let Some(watcher) = predecessor.watcher {
+            let _ = watcher.await;
+        }
+    }
     Ok(ApprovedProviderStart {
         exit_watch: retained_exit,
     })
@@ -808,8 +1342,16 @@ pub async fn stop_approved_provider_bundle(
     registry: &ProviderRegistry,
     cid: &str,
 ) -> anyhow::Result<()> {
+    stop_running_provider(&runtime.running_bundle_providers, registry, cid).await
+}
+
+async fn stop_running_provider(
+    providers: &RunningBundleProviders,
+    registry: &ProviderRegistry,
+    cid: &str,
+) -> anyhow::Result<()> {
     let claimed = {
-        let running = runtime.running_bundle_providers.lock().await;
+        let running = providers.lock().await;
         running.iter().find_map(|(scheme, entry)| {
             (entry.cid == cid).then(|| {
                 (
@@ -828,7 +1370,7 @@ pub async fn stop_approved_provider_bundle(
     // next caller takes the gate and finishes the provider.
     let _guard = stop.gate.lock().await;
     let current = {
-        let running = runtime.running_bundle_providers.lock().await;
+        let running = providers.lock().await;
         running
             .get(&scheme)
             .is_some_and(|entry| entry.launch_id == launch_id)
@@ -845,9 +1387,9 @@ pub async fn stop_approved_provider_bundle(
     }
     let exit_watch = bridge.clone_exit_watch().await;
     let result = bridge.shutdown().await;
-    let _status = watch_exit_status(exit_watch).await;
+    let status = watch_exit_status(exit_watch).await;
     let watcher = {
-        let mut running = runtime.running_bundle_providers.lock().await;
+        let mut running = providers.lock().await;
         match running.get_mut(&scheme) {
             Some(entry) if entry.launch_id == launch_id => entry.watcher.take(),
             _ => None,
@@ -856,14 +1398,14 @@ pub async fn stop_approved_provider_bundle(
     if let Some(watcher) = watcher {
         let _ = watcher.await;
     }
-    withdraw(
-        &runtime.running_bundle_providers,
-        registry,
-        &scheme,
-        launch_id,
-    )
-    .await;
-    result.map_err(Into::into)
+    withdraw(providers, registry, &scheme, launch_id).await;
+    if status.is_none() {
+        return result.map_err(Into::into);
+    }
+    if let Err(error) = result {
+        tracing::warn!(%cid, ?status, %error, "Provider stopped and reaped after an unclean shutdown; removal can continue");
+    }
+    Ok(())
 }
 
 /// Stop every approved bundle provider this Runtime started, then let the
@@ -993,21 +1535,223 @@ pub async fn begin_stored_bundle(
         _lock: lock,
     }))
 }
+// A pending Inbox card leaves the predecessor eligible at Home startup.
+// Only an approved successor takes its place in the launch queue.
+fn approved_start_candidates(store: &Store, updates_only: bool) -> Vec<String> {
+    store
+        .grants
+        .keys()
+        .filter(|cid| {
+            (!updates_only || store.replacements.contains_key(*cid))
+                && !store
+                    .replacements
+                    .iter()
+                    .any(|(new, old)| old == *cid && store.grants.contains_key(new))
+        })
+        .cloned()
+        .collect()
+}
 /// Start every approved provider while this process holds the Home host lock.
 /// A subordinate runtime cannot take that lock, so it starts none.
 #[rustfmt::skip]
 pub async fn start_all_approved_providers(runtime: &Runtime, registry: &Arc<ProviderRegistry>, data_dir: &Path) {
+    reconcile_providers(runtime, registry, data_dir, false, None).await;
+}
+async fn reconcile_providers(
+    runtime: &Runtime,
+    registry: &Arc<ProviderRegistry>,
+    data_dir: &Path,
+    updates_only: bool,
+    stop: Option<&tokio::sync::watch::Receiver<bool>>,
+) -> bool {
+    if stop.is_some_and(|stop| *stop.borrow()) {
+        return true;
+    }
     if !crate::host_lock::process_holds_host_lock(data_dir) {
         if approved_providers_present(data_dir) {
             tracing::warn!(
                 "Approved provider start refused: this process does not hold the host lock"
             );
         }
-        return;
+        return false;
     }
-    match with_store(data_dir, false, |store| Ok((store.grants.keys().cloned().collect::<Vec<_>>(), false))) {
-        Ok(cids) => for cid in cids { if let Err(error) = start_approved_provider_bundle(runtime, registry, data_dir, &cid).await { tracing::warn!(%cid, %error, "Approved provider start refused"); } },
-        Err(error) => tracing::warn!(%error, "Approved provider store refused"),
+    let mut healthy = true;
+    match with_store(data_dir, false, |store| {
+        Ok((approved_start_candidates(store, updates_only), false))
+    }) {
+        Ok(candidates) => {
+            for cid in candidates {
+                if stop.is_some_and(|stop| *stop.borrow()) {
+                    break;
+                }
+                let old = match with_store(data_dir, false, |s| {
+                    Ok((s.replacements.get(&cid).cloned(), false))
+                }) {
+                    Ok(old) => old,
+                    Err(error) => {
+                        healthy = false;
+                        tracing::warn!(%error, "Provider update store refused");
+                        continue;
+                    }
+                };
+                let started = runtime
+                    .running_bundle_providers
+                    .lock()
+                    .await
+                    .values()
+                    .any(|entry| entry.cid == cid);
+                if !started {
+                    if let Err(error) =
+                        start_approved_provider_bundle(runtime, registry, data_dir, &cid).await
+                    {
+                        healthy = false;
+                        tracing::warn!(%cid, %error, "Approved provider start refused");
+                        // A concurrent start may have won after the initial snapshot.
+                        // Hold its launch lock through rollback so its grant stays live.
+                        let running = runtime.running_bundle_providers.lock().await;
+                        if running.values().any(|entry| entry.cid == cid) {
+                            continue;
+                        }
+                        // A refused successor is terminal. Retain the original grant
+                        // unchanged and release the slot for a later fixed bundle.
+                        if let Some(old) = &old {
+                            match with_store(data_dir, false, |s| {
+                                s.grants.remove(&cid);
+                                s.replacements.remove(&cid);
+                                s.update_cards.remove(&cid);
+                                Ok(((), true))
+                            }) {
+                                Err(error) => {
+                                    tracing::warn!(%error, "Provider update rollback could not be saved")
+                                }
+                                Ok(()) => {
+                                    drop(running);
+                                    let running = runtime
+                                        .running_bundle_providers
+                                        .lock()
+                                        .await
+                                        .values()
+                                        .any(|entry| &entry.cid == old);
+                                    // On Home restart the predecessor may still need its first start.
+                                    if !running {
+                                        if let Err(error) = start_approved_provider_bundle(
+                                            runtime, registry, data_dir, old,
+                                        )
+                                        .await
+                                        {
+                                            tracing::warn!(%error, "Previous provider restart refused");
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
+                if let Some(old) = old {
+                    if let Err(error) = stop_approved_provider_bundle(runtime, registry, &old).await
+                    {
+                        healthy = false;
+                        tracing::warn!(%error, "Provider update stop refused");
+                        continue;
+                    }
+                    if let Err(error) = with_store(data_dir, false, |s| {
+                        s.grants.remove(&old);
+                        s.replacements.remove(&cid);
+                        s.update_cards.remove(&cid);
+                        Ok(((), true))
+                    }) {
+                        healthy = false;
+                        tracing::warn!(%error, "Provider update record could not be settled");
+                    }
+                }
+            }
+        }
+        Err(error) => {
+            healthy = false;
+            tracing::warn!(%error, "Approved provider store refused");
+        }
+    }
+    healthy
+}
+
+pub struct ProviderUpdates {
+    stop: tokio::sync::watch::Sender<bool>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl ProviderUpdates {
+    /// Signal the watcher and await its bounded teardown before provider
+    /// shutdown and host-lock release.
+    pub async fn shutdown(mut self) {
+        self.shutdown_within(WATCHER_SHUTDOWN_TIMEOUT).await;
+    }
+
+    async fn shutdown_within(&mut self, timeout: std::time::Duration) {
+        let _ = self.stop.send(true);
+        let Some(task) = self.task.as_mut() else {
+            return;
+        };
+        if tokio::time::timeout(timeout, &mut *task).await.is_err() {
+            tracing::warn!("Provider update watcher timed out during shutdown; aborting");
+            task.abort();
+            let _ = (&mut *task).await;
+        }
+        self.task = None;
+    }
+}
+
+impl Drop for ProviderUpdates {
+    fn drop(&mut self) {
+        let _ = self.stop.send(true);
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+/// The Home owns this worker and shuts it down before provider shutdown.
+pub fn watch_updates(
+    runtime: &Arc<Runtime>,
+    registry: &Arc<ProviderRegistry>,
+    data: &Path,
+) -> ProviderUpdates {
+    let runtime = Arc::downgrade(runtime);
+    let registry = Arc::downgrade(registry);
+    let data = data.to_path_buf();
+    let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(async move {
+        let mut delay = std::time::Duration::from_millis(250);
+        loop {
+            if *stop_rx.borrow() {
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = stop_rx.changed() => break,
+                _ = tokio::time::sleep(delay) => {}
+            }
+            if *stop_rx.borrow() {
+                break;
+            }
+            let (Some(runtime), Some(registry)) = (runtime.upgrade(), registry.upgrade()) else {
+                break;
+            };
+            let healthy =
+                reconcile_providers(&runtime, &registry, &data, true, Some(&stop_rx)).await;
+            delay = if healthy {
+                std::time::Duration::from_millis(250)
+            } else {
+                (delay * 2).clamp(
+                    std::time::Duration::from_secs(2),
+                    std::time::Duration::from_secs(60),
+                )
+            };
+        }
+    });
+    ProviderUpdates {
+        stop: stop_tx,
+        task: Some(task),
     }
 }
 
@@ -1020,6 +1764,81 @@ pub fn approved_providers_present(data: &Path) -> bool {
 mod lifecycle_tests {
     use super::*;
     use elastos_runtime::provider::{Provider, ProviderError};
+    #[tokio::test]
+    async fn lifecycle_file_lock_excludes_a_separate_staging_process() {
+        const CHILD: &str = "ELASTOS_TEST_PROVIDER_LIFECYCLE_HOME";
+        if let Some(path) = std::env::var_os(CHILD) {
+            let error = match lock_lifecycle(Path::new(&path)).await {
+                Ok(_) => panic!("competing process took the lifecycle lock"),
+                Err(error) => error,
+            };
+            assert_eq!(
+                error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let held = lock_lifecycle(dir.path()).await.unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "provider_install::lifecycle_tests::lifecycle_file_lock_excludes_a_separate_staging_process", "--nocapture"])
+            .env(CHILD, dir.path()).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        drop(held);
+        assert!(lock_lifecycle(dir.path()).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn lifecycle_releases_file_before_waking_mutex_waiter() {
+        use std::future::Future;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::{Context, Wake, Waker};
+
+        struct ProbeWake {
+            path: std::path::PathBuf,
+            woke: AtomicBool,
+            file_was_free: AtomicBool,
+        }
+        impl Wake for ProbeWake {
+            fn wake(self: Arc<Self>) {
+                // Runs synchronously inside the mutex guard's drop, before the
+                // enclosing tuple can drop its next field. No scheduling race.
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&self.path)
+                    .unwrap();
+                self.file_was_free
+                    .store(file.try_lock().is_ok(), Ordering::SeqCst);
+                self.woke.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let held = lock_lifecycle(dir.path()).await.unwrap();
+        let probe = Arc::new(ProbeWake {
+            path: dir.path().join(".provider-bundle.lock"),
+            woke: AtomicBool::new(false),
+            file_was_free: AtomicBool::new(false),
+        });
+        let waker = Waker::from(Arc::clone(&probe));
+        let mut context = Context::from_waker(&waker);
+        let mut next = Box::pin(lock_lifecycle(dir.path()));
+        assert!(next.as_mut().poll(&mut context).is_pending());
+        drop(held);
+        assert!(probe.woke.load(Ordering::SeqCst));
+        assert!(
+            probe.file_was_free.load(Ordering::SeqCst),
+            "mutex waiter woke while the lifecycle file was still locked"
+        );
+        assert!(next.await.is_ok());
+    }
+
     struct Probe;
     #[async_trait::async_trait]
     impl Provider for Probe {
@@ -1051,6 +1870,7 @@ mod lifecycle_tests {
             "example".into(),
             RunningBundleProvider {
                 cid: "fixture".into(),
+                publisher_did: "fixture".into(),
                 launch_id: 2,
                 owner,
                 bridge: Arc::new(ProviderBridge::from_io(
@@ -1097,11 +1917,119 @@ mod lifecycle_tests {
         sender.send(Some(0)).unwrap();
         task.await.unwrap();
     }
+
+    #[tokio::test]
+    async fn provider_updates_shutdown_awaits_watcher_before_provider_shutdown() {
+        let (runtime, home) = crate::runtime::tests::test_runtime().await;
+        let runtime = Arc::new(runtime);
+        let registry = Arc::new(ProviderRegistry::new());
+        let data = home.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let _host = crate::host_lock::acquire_host_process_lock(&data, "serve", "watcher-shutdown")
+            .unwrap();
+        let plant_update = || {
+            let make_grant = |cid: &str| Grant {
+                request: InstallRequest {
+                    bundle_cid: cid.into(),
+                    publisher_did: "did:key:test".into(),
+                    scheme: "example".into(),
+                    operations: vec!["get".into()],
+                    asks: vec![],
+                    rights: vec![],
+                },
+                granted_by_principal_id: "owner".into(),
+                proof_binding_id: "proof".into(),
+                granted_at: 1,
+                signed_approval: None,
+            };
+            with_store(&data, true, |s| {
+                s.grants.insert("old".into(), make_grant("old"));
+                s.grants.insert("new".into(), make_grant("new"));
+                s.replacements.insert("new".into(), "old".into());
+                Ok(((), true))
+            })
+            .unwrap();
+        };
+
+        plant_update();
+        let held = runtime.running_bundle_providers.lock().await;
+        let worker = watch_updates(&runtime, &registry, &data);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while Arc::strong_count(&runtime) < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("watcher entered reconcile_providers");
+        let shutdown = tokio::spawn(async move {
+            worker.shutdown().await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            !shutdown.is_finished(),
+            "shutdown returned before the in-flight watcher finished"
+        );
+        drop(held);
+        tokio::time::timeout(std::time::Duration::from_secs(5), shutdown)
+            .await
+            .expect("watcher shutdown completed after in-flight reconcile unblocked")
+            .unwrap();
+        assert_eq!(Arc::strong_count(&runtime), 1);
+        assert_eq!(Arc::strong_count(&registry), 1);
+
+        plant_update();
+        let _held = runtime.running_bundle_providers.lock().await;
+        let mut wedged = watch_updates(&runtime, &registry, &data);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while Arc::strong_count(&runtime) < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("wedged watcher entered reconcile_providers");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            wedged.shutdown_within(std::time::Duration::from_millis(50)),
+        )
+        .await
+        .expect("bounded watcher shutdown finished even while reconcile was wedged");
+        assert_eq!(Arc::strong_count(&runtime), 1);
+        assert_eq!(Arc::strong_count(&registry), 1);
+    }
 }
 
 #[cfg(test)]
 mod stop_gate_tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn alternate_home_paths_share_live_hosts_and_serialize_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(dir.path(), &alias).unwrap();
+        let spelling = alias.join("data/.");
+        let before_creation = lifecycle(&spelling);
+        let running: RunningBundleProviders = Arc::default();
+        let registry = Arc::new(ProviderRegistry::new());
+        let mut held = lock_lifecycle(&data).await.unwrap();
+        let hosts = &mut held.1;
+        hosts.push((Arc::downgrade(&running), Arc::downgrade(&registry)));
+        assert!(Arc::ptr_eq(&before_creation, &lifecycle(&data)));
+        assert!(Arc::ptr_eq(&before_creation, &lifecycle(&spelling)));
+        assert!(tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            lock_lifecycle(&spelling)
+        )
+        .await
+        .is_err());
+        drop(held);
+        let held = lock_lifecycle(&spelling).await.unwrap();
+        let hosts = &held.1;
+        assert_eq!(hosts.len(), 1);
+        assert!(Arc::ptr_eq(&hosts[0].0.upgrade().unwrap(), &running));
+    }
 
     #[tokio::test]
     async fn cancelled_owner_stop_lets_the_next_caller_finish() {
@@ -1115,6 +2043,7 @@ mod stop_gate_tests {
             "example".into(),
             RunningBundleProvider {
                 cid: cid.clone(),
+                publisher_did: "fixture".into(),
                 launch_id: 7,
                 owner: ClaimOwner::Capsule {
                     name: cid.clone(),
@@ -1408,6 +2337,52 @@ mod startup_wiring_tests {
             !web[setup..shutdown].contains("return "),
             "web capsule serve returns before it shuts approved providers down"
         );
+    }
+
+    #[test]
+    fn provider_updates_shuts_down_before_providers_in_serve_and_gateway() {
+        let serve = source_fn(include_str!("serve_cmd.rs"), "pub async fn run_serve");
+        assert!(
+            !serve.contains("drop(provider_updates)"),
+            "serve_cmd drops provider_updates without awaiting shutdown"
+        );
+        let micro_at = serve.find("CapsuleType::MicroVM").expect("microvm branch");
+        let wasm_at = serve.find("CapsuleType::Wasm").expect("wasm branch");
+        let micro = &serve[micro_at..wasm_at];
+        let micro_watcher = micro
+            .find("provider_updates.shutdown().await")
+            .expect("microvm shuts update watcher down");
+        let micro_providers = micro
+            .find("shutdown_approved_providers")
+            .expect("microvm shuts providers down");
+        assert!(micro_watcher < micro_providers);
+        let tail = &serve[wasm_at..];
+        let serve_watcher = tail
+            .find("provider_updates.shutdown().await")
+            .expect("serve shuts update watcher down");
+        let serve_providers = tail
+            .rfind("shutdown_approved_providers")
+            .expect("serve shuts providers down");
+        assert!(serve_watcher < serve_providers);
+
+        let gateway = include_str!("gateway_cmd.rs");
+        for function in [
+            "pub async fn run_gateway_direct_with_ready",
+            "async fn run_gateway_public",
+        ] {
+            let body = source_fn(gateway, function);
+            assert!(
+                !body.contains("drop(provider_updates)"),
+                "{function} drops provider_updates without awaiting shutdown"
+            );
+            let watcher = body
+                .find("provider_updates.shutdown().await")
+                .unwrap_or_else(|| panic!("{function} shuts update watcher down"));
+            let providers = body
+                .find("shutdown_approved_providers")
+                .unwrap_or_else(|| panic!("{function} shuts providers down"));
+            assert!(watcher < providers, "{function}");
+        }
     }
 }
 

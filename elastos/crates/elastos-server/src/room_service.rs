@@ -379,6 +379,9 @@ pub struct RoomTransportView {
     pub available: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub community_joined: Option<bool>,
+    /// Runtime state is independent of designer-controlled display text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub community_state: Option<String>,
     #[serde(default)]
     pub status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -826,7 +829,10 @@ impl RoomSessionAuthorization {
                 &self.session_id,
                 now,
             )
-            .map_err(|_| anyhow::anyhow!("invalid or expired session authority"))?;
+            .map_err(|err| {
+                tracing::warn!(error = %err, "invalid or expired session authority");
+                anyhow::anyhow!("invalid or expired session authority")
+            })?;
             if grant.principal_id != self.principal_id
                 || grant.proof_binding_id != proof
                 || grant.grant_id != self.grant_id
@@ -2283,26 +2289,6 @@ pub(crate) fn leave_configured_collaboration_principal_session(
         });
         Ok(removed)
     })
-}
-
-pub fn start_local_principal_runtime_session_with_transport(
-    data_dir: &Path,
-    member_did: &str,
-    principal_id: &str,
-    display_name: &str,
-    device_label: &str,
-    authorization: &RoomSessionAuthorization,
-) -> anyhow::Result<LocalRuntimeSessionWithTransportOutput> {
-    let actor_id = local_principal_room_actor_id(principal_id)?;
-    authorization.validate(data_dir, &actor_id)?;
-    start_local_runtime_session_for_actor(
-        data_dir,
-        member_did,
-        Some(actor_id),
-        display_name,
-        device_label,
-        Some(authorization),
-    )
 }
 
 fn start_local_runtime_session_for_actor(

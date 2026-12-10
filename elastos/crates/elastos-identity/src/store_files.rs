@@ -32,24 +32,38 @@ pub(super) use portable::IdentityFiles;
 #[cfg(unix)]
 impl IdentityFiles {
     pub(super) fn open(data_dir: &Path) -> anyhow::Result<Self> {
-        Self::open_mode(data_dir, true)
+        Self::open_mode(data_dir, true)?.context("identity directory is missing")
     }
 
     pub(super) fn open_existing(data_dir: &Path) -> anyhow::Result<Self> {
+        Self::open_existing_optional(data_dir)?.context("identity directory is missing")
+    }
+
+    /// Only the first directory opens may report an absent identity. Once the
+    /// directory is open, lock and attachment failures belong to an existing
+    /// identity and propagate to the caller.
+    pub(super) fn open_existing_optional(data_dir: &Path) -> anyhow::Result<Option<Self>> {
         Self::open_mode(data_dir, false)
     }
 
-    fn open_mode(data_dir: &Path, create: bool) -> anyhow::Result<Self> {
+    fn open_mode(data_dir: &Path, create: bool) -> anyhow::Result<Option<Self>> {
         if super::object_helper_process() {
             anyhow::bail!("the object helper does not open identity/");
         }
         if create {
             std::fs::create_dir_all(data_dir)?;
         }
-        let root = File::options()
+        let root = match File::options()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(data_dir)?;
+            .open(data_dir)
+        {
+            Ok(root) => root,
+            Err(error) if !create && error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
+        };
         validate_data_root(&root.metadata()?)?;
         if create {
             if unsafe { libc::mkdirat(root.as_raw_fd(), c"identity".as_ptr(), 0o700) } != 0 {
@@ -61,7 +75,13 @@ impl IdentityFiles {
                 root.sync_all()?;
             }
         }
-        let directory = open_at(&root, c"identity", libc::O_RDONLY | libc::O_DIRECTORY)?;
+        let directory = match open_at(&root, c"identity", libc::O_RDONLY | libc::O_DIRECTORY) {
+            Ok(directory) => directory,
+            Err(error) if !create && error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
+        };
         validate_owner(&directory.metadata()?)?;
         let lock = match open_at(
             &directory,
@@ -87,13 +107,18 @@ impl IdentityFiles {
             directory,
             _lock: lock,
         };
-        files.ensure_attached()?;
+        files.ensure_lock_attached()?;
+        Ok(Some(files))
+    }
+
+    fn ensure_lock_attached(&self) -> anyhow::Result<()> {
+        self.ensure_attached()?;
         // A replaced lock must not create two independent writer groups.
-        let current = open_at(&files.directory, c"identity.lock", libc::O_RDWR)?;
-        if !same_file(&current, &files._lock)? {
+        let current = open_at(&self.directory, c"identity.lock", libc::O_RDWR)?;
+        if !same_file(&current, &self._lock)? {
             anyhow::bail!("identity lock changed while being acquired");
         }
-        Ok(files)
+        Ok(())
     }
 
     fn ensure_attached(&self) -> anyhow::Result<()> {
@@ -208,13 +233,12 @@ mod portable {
     use super::SaveFault;
     #[cfg(unix)]
     use std::io::{Read, Write};
-    use std::{
-        ffi::CStr,
-        fs::File,
-        path::{Path, PathBuf},
-    };
+    #[cfg(unix)]
+    use std::path::PathBuf;
+    use std::{ffi::CStr, fs::File, path::Path};
 
     pub(crate) struct IdentityFiles {
+        #[cfg(unix)]
         directory: PathBuf,
         _lock: File,
     }
@@ -226,6 +250,11 @@ mod portable {
 
         pub(crate) fn open_existing(data_dir: &Path) -> anyhow::Result<Self> {
             Self::open_mode(data_dir, false)
+        }
+
+        #[cfg(not(unix))]
+        pub(crate) fn open_existing_optional(_data_dir: &Path) -> anyhow::Result<Option<Self>> {
+            Err(unsupported_identity_files())
         }
 
         #[cfg(unix)]
@@ -415,8 +444,17 @@ mod portable {
         assert!(opened.to_string().contains("unsupported on this platform"));
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
 
+        let Err(optional) = IdentityFiles::open_existing_optional(root.path()) else {
+            panic!("optional identity files opened on a platform without owner checks");
+        };
+        assert_eq!(
+            optional
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::Unsupported)
+        );
+
         let files = IdentityFiles {
-            directory: root.path().to_path_buf(),
             _lock: File::create(root.path().join("lock")).unwrap(),
         };
         for err in [
@@ -491,6 +529,26 @@ fn same_file(left: &File, right: &File) -> std::io::Result<bool> {
 mod tests {
     use super::*;
     use std::os::unix::fs::{symlink, PermissionsExt};
+
+    #[test]
+    fn existing_did_rechecks_fail_closed_after_directory_or_lock_removal() {
+        for remove_directory in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            drop(IdentityFiles::open(root.path()).unwrap());
+            let files = IdentityFiles::open_existing_optional(root.path())
+                .unwrap()
+                .unwrap();
+            std::fs::remove_file(root.path().join("identity/identity.lock")).unwrap();
+            if remove_directory {
+                std::fs::remove_dir(root.path().join("identity")).unwrap();
+            }
+            let error = files.ensure_lock_attached().unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                std::io::ErrorKind::NotFound
+            );
+        }
+    }
 
     #[test]
     fn fresh_identity_lock_creation_is_safe_with_concurrent_openers() {

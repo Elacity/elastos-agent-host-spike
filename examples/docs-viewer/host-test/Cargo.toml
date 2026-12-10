@@ -17,3 +17,9 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 
 # Keep this harness outside the main ElastOS Cargo workspace.
 [workspace]
+
+# The Runtime's vendored and patched Carrier crates (elastos/Cargo.toml [patch.crates-io]):
+# this harness links elastos-server, so it must build the same iroh-relay and iroh-gossip.
+[patch.crates-io]
+iroh-relay = { path = "../../../elastos/vendor/iroh-relay" }
+iroh-gossip = { path = "../../../elastos/vendor/iroh-gossip" }

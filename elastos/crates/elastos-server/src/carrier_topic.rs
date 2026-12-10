@@ -11,6 +11,7 @@ pub(super) struct TopicStore<'a> {
     pub(super) cursors: &'a Mutex<HashMap<(String, String), GossipConsumerCursor>>,
     pub(super) peers: &'a Mutex<Vec<String>>,
     pub(super) topic_peers: &'a Mutex<HashMap<String, HashSet<String>>>,
+    pub(super) receiver_tasks: &'a HashMap<String, tokio::task::JoinHandle<()>>,
 }
 
 pub(super) async fn read_topic(
@@ -373,6 +374,7 @@ pub(super) async fn read_topic(
                 "topic": topic_name,
                 "peer_count": peer_count,
                 "received_frames": received_frames,
+                "receiver_alive": state.receiver_tasks.get(topic_name).is_some_and(|task| !task.is_finished()),
             }}))
         }
 

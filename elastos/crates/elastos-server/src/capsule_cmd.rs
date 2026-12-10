@@ -201,7 +201,7 @@ pub async fn run_capsule(
     let coords = runtime_for_capsule(interactive_surface).await?;
     let tokens = crate::runtime_control::attach_to_runtime(&coords).await?;
 
-    let client = reqwest::Client::new();
+    let client = elastos_server::tls_provider::reqwest_client();
     let resolve = supervisor_post(
         &client,
         &coords.api_url,
