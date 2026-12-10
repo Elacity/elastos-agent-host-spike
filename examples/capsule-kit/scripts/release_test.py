@@ -212,7 +212,7 @@ class ReleaseTests(unittest.TestCase):
 
     def test_invalid_output(self):
         for out in ('', '.', '/', self.base / 'a/../out', self.base / 'missing/out'):
-            with self.subTest(out=out), self.assertRaisesRegex(release.Refusal, 'invalid_output'):
+            with self.subTest(out=out), self.assertRaisesRegex(release.Refusal, '^output_failed: invalid_output$'):
                 release.run(self.spec, self.base, self.work, 'target', self.source, key=self.key, out=out)
         self.builder.assert_not_called()
 
