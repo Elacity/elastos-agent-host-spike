@@ -45,6 +45,7 @@ pub(crate) fn signed_closure_with_seed(
 struct ClosureExtras<'a> {
     component_install: &'a [&'a str],
     archive_tool: Option<&'a [u8]>,
+    archive_cids: &'a [(&'a str, &'a str)],
     bin_only_provider: bool,
     home_profile: bool,
 }
@@ -75,16 +76,24 @@ fn signed_closure_with_paths(
             .find(|(path_name, _)| *path_name == name.as_str())
             .map_or_else(|| format!("capsules/{name}"), |(_, path)| path.to_string());
         let inherited = extras.component_install.contains(&name.as_str());
+        let archive_cid = extras
+            .archive_cids
+            .iter()
+            .find(|(candidate, _)| *candidate == name)
+            .map_or_else(
+                || catalog_head_cid(archive).unwrap(),
+                |(_, cid)| (*cid).into(),
+            );
         let mut row = serde_json::json!({
             "release_path":format!("{name}-capsule.tar.gz"),
             "extract_path":"pkg",
             "checksum":format!("sha256:{:x}",sha2::Sha256::digest(archive)),
-            "size":archive.len(), "cid":catalog_head_cid(archive).unwrap()
+            "size":archive.len(), "cid":archive_cid
         });
         if !inherited {
             row["install_path"] = serde_json::json!(install_path.clone());
         }
-        served.insert(catalog_head_cid(archive).unwrap(), archive.clone());
+        served.insert(archive_cid, archive.clone());
         let mut component = if provider_names.contains(&name.as_str()) {
             let binary = format!("fixture native provider {name}").into_bytes();
             let cid = catalog_head_cid(&binary).unwrap();
@@ -219,9 +228,9 @@ fn signed_closure_with_paths(
 
 /// Match the folder and deterministic receipts setup installs. A folder past
 /// the walk's total-byte budget is named by its archive CID for release-closure
-/// checks. Component folder launch still requires a successful walk. Deliberately
-/// invalid archives get a syntactically valid pin so the acquisition refusal, rather than fixture
-/// signing, remains the check under test.
+/// checks and verified component launches. Deliberately invalid archives get
+/// a syntactically valid pin so acquisition, rather than fixture signing,
+/// remains the check under test.
 fn fixture_bundle_cid_value(
     name: &str,
     info: &serde_json::Value,
@@ -4255,14 +4264,27 @@ async fn a_native_only_provider_still_refuses_a_capsule_requirement() {
 }
 
 #[tokio::test]
-async fn over_budget_signed_components_install_by_archive_but_refuse_launch() {
+async fn archive_launch_verifies_identity_and_charges_the_shared_budget() {
     let _heavy = crate::test_support::enter_heavy_test().await;
-    for (sizes, code) in [
+    for (sizes, code, unixfs, exhaust_budget) in [
         (
             vec![33 * 1024 * 1024, 33 * 1024 * 1024],
             "bundle_walk_over_budget",
+            false,
+            false,
         ),
-        (vec![174 * 262_144 + 1], "bundle_walk_file_over_leaf_limit"),
+        (
+            vec![174 * 262_144 + 1],
+            "bundle_walk_file_over_leaf_limit",
+            true,
+            false,
+        ),
+        (
+            vec![33 * 1024 * 1024, 33 * 1024 * 1024],
+            "bundle_walk_over_budget",
+            false,
+            true,
+        ),
     ] {
         let mut manifest: elastos_common::CapsuleManifest = serde_json::from_str(
             &crate::runtime::tests::component_manifest_json("large-component"),
@@ -4270,29 +4292,58 @@ async fn over_budget_signed_components_install_by_archive_but_refuse_launch() {
         .unwrap();
         let wasm = crate::runtime::tests::quiet_component();
         let key = elastos_runtime::signature::SigningKey::from_bytes(&[93; 32]);
-        elastos_runtime::signature::sign_capsule(
-            &key,
-            &mut manifest,
-            &elastos_runtime::signature::hash_content(&wasm),
-        )
-        .unwrap();
+        if unixfs || exhaust_budget {
+            manifest.requires.push(elastos_common::CapsuleRequirement {
+                name: "dep".into(),
+                kind: elastos_common::RequirementKind::Capsule,
+            });
+        } else {
+            elastos_runtime::signature::sign_capsule(
+                &key,
+                &mut manifest,
+                &elastos_runtime::signature::hash_content(&wasm),
+            )
+            .unwrap();
+        }
         let payloads: Vec<Vec<u8>> = sizes.iter().map(|size| vec![b'x'; *size]).collect();
         let mut files = vec![(manifest.entrypoint.as_str(), wasm.as_slice())];
         files.push(("large-a", &payloads[0]));
         if payloads.len() > 1 {
             files.push(("large-b", &payloads[1]));
         }
+        let mut padding = vec![0; 300_000];
+        if unixfs {
+            use rand::SeedableRng as _;
+            rand::rngs::StdRng::seed_from_u64(1).fill_bytes(&mut padding);
+            files.push(("padding.bin", &padding));
+        }
         let archive = pack_manifest(&serde_json::to_value(&manifest).unwrap(), &files);
-        let archive_cid = catalog_head_cid(&archive).unwrap();
+        let archive_cid = if unixfs {
+            assert!(archive.len() > 262_144);
+            crate::content::file_cid(&archive, cid::Version::V0, false).to_string()
+        } else {
+            catalog_head_cid(&archive).unwrap()
+        };
+        let dep = pack_manifest(
+            &closure_manifest("dep", &[]),
+            &[("payload.bin", b"dependency")],
+        );
         let (home, admission, _) = signed_closure_with_paths(
-            &[("large-component".into(), archive.clone())],
+            &[
+                ("large-component".into(), archive.clone()),
+                ("dep".into(), dep.clone()),
+            ],
             &[],
             &[],
             Some([93; 32]),
             &[],
             &[("large-component", &archive_cid)],
-            ClosureExtras::default(),
+            ClosureExtras {
+                archive_cids: &[("large-component", &archive_cid)],
+                ..ClosureExtras::default()
+            },
         );
+        install_row(&home, &admission, "dep", &dep, true).await;
         let row = install_row(&home, &admission, "large-component", &archive, true).await;
         assert_eq!(
             admission
@@ -4306,7 +4357,7 @@ async fn over_budget_signed_components_install_by_archive_but_refuse_launch() {
         );
         let dest = home.data.join("capsules/large-component");
         verify_installed_release_capsule(&home.data, "large-component", &dest).unwrap();
-        let runtime = crate::runtime::Runtime::with_providers_and_component(
+        let runtime = std::sync::Arc::new(crate::runtime::Runtime::with_providers_and_component(
             std::sync::Arc::new(
                 elastos_storage::providers::LocalFSProvider::new(home.data.clone())
                     .await
@@ -4316,7 +4367,7 @@ async fn over_budget_signed_components_install_by_archive_but_refuse_launch() {
             Some(std::sync::Arc::new(
                 elastos_compute::providers::ComponentProvider::new(),
             )),
-        );
+        ));
         runtime
             .configure_capsule_admission(
                 &home.data,
@@ -4325,13 +4376,258 @@ async fn over_budget_signed_components_install_by_archive_but_refuse_launch() {
             )
             .await
             .unwrap();
-        let error = runtime.run_local(&dest, Vec::new()).await.unwrap_err();
+        if exhaust_budget {
+            // The same dependency passed installation and fits the fresh budget.
+            let error = runtime.run_local(&dest, Vec::new()).await.unwrap_err();
+            let detail = error.to_string();
+            assert!(
+                detail.contains("bundle_release_bytes: dep:")
+                    && detail.contains("bundle_walk_over_budget"),
+                "{detail}"
+            );
+            assert!(runtime.list_capsules().await.is_empty());
+            continue;
+        }
+        runtime
+            .run_local(&dest, Vec::new())
+            .await
+            .unwrap_or_else(|error| panic!("{code}: {error}"));
+
+        use axum::{
+            body::Body,
+            http::{Request, StatusCode},
+            routing::post,
+            Extension, Router,
+        };
+        use tower::ServiceExt;
+        let api = Router::new()
+            .route("/api/capsules", post(crate::api::routes::launch_capsule))
+            .layer(Extension(runtime.clone()))
+            .layer(Extension(Some(home.data.clone())))
+            .layer(Extension(std::sync::Arc::new(
+                elastos_runtime::primitives::audit::AuditLog::new(),
+            )));
+        let request = || {
+            Request::post("/api/capsules")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::json!({"path": dest}).to_string()))
+                .unwrap()
+        };
+        let response = api.clone().oneshot(request()).await.unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let id = body["id"].as_str().unwrap();
+        let completion = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(activation) = runtime
+                    .list_capsules()
+                    .await
+                    .into_iter()
+                    .find(|capsule| capsule.id == id && capsule.ended_at.is_some())
+                {
+                    break activation;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        runtime.stop_capsule_by_id(id).await.unwrap();
+        assert_eq!(
+            completion
+                .expect("API activation completed")
+                .cause
+                .as_deref(),
+            Some("completed")
+        );
+        let ended = runtime.list_capsules().await;
+        assert!(!ended.is_empty() && ended.iter().all(|capsule| capsule.ended_at.is_some()));
+
+        if unixfs {
+            let mut other_archive = archive.clone();
+            other_archive[0] ^= 1;
+            let wrong_cid =
+                crate::content::file_cid(&other_archive, cid::Version::V0, false).to_string();
+            let mut record = admission
+                .pins
+                .as_ref()
+                .unwrap()
+                .record(&row)
+                .unwrap()
+                .clone();
+            record.cid.clone_from(&wrong_cid);
+            record.bundle_cid.clone_from(&wrong_cid);
+            let mut info = row.info().clone();
+            let marker = dest.join(".elastos-cid");
+            fs::write(&marker, format!("{wrong_cid}\n")).unwrap();
+            info.cid = Some(wrong_cid);
+            let wrong_row = crate::capsule_record::AdmittedRow::for_test(row.name(), &info);
+            let error = crate::release_closure::verify_installed_archive_component(
+                &home.data, &dest, &wrong_row, &record,
+            );
+            fs::write(marker, format!("{archive_cid}\n")).unwrap();
+            let error = error.err().expect("UnixFS archive CID must name the bytes");
+            assert!(
+                error
+                    .to_string()
+                    .contains("archive_launch_unixfs_cid_mismatch"),
+                "{error}"
+            );
+
+            fs::write(home.data.join("capsules/dep/payload.bin"), b"dependency!").unwrap();
+            let error = runtime.run_local(&dest, Vec::new()).await.unwrap_err();
+            assert!(
+                error.to_string().contains("bundle_release_bytes")
+                    && error.to_string().contains("dep"),
+                "{error}"
+            );
+            assert_eq!(runtime.list_capsules().await.len(), ended.len());
+            continue;
+        }
+
+        let mut record = admission
+            .pins
+            .as_ref()
+            .unwrap()
+            .record(&row)
+            .unwrap()
+            .clone();
+        let wrong_cid = catalog_head_cid(b"other signed bytes").unwrap();
+        for (bundle_cid, expected) in [
+            (String::new(), "archive_launch_bundle_cid_missing"),
+            (wrong_cid.clone(), "archive_launch_bundle_cid_mismatch"),
+        ] {
+            record.bundle_cid = bundle_cid;
+            let error = crate::release_closure::verify_installed_archive_component(
+                &home.data, &dest, &row, &record,
+            )
+            .err()
+            .expect("unbound archive identity is refused");
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+        let mut info = row.info().clone();
+        info.cid = Some(wrong_cid.clone());
+        record.cid = wrong_cid;
+        let wrong_raw = crate::capsule_record::AdmittedRow::for_test(row.name(), &info);
+        let error = crate::release_closure::verify_installed_archive_component(
+            &home.data, &dest, &wrong_raw, &record,
+        )
+        .err()
+        .expect("raw archive CID must name the bytes");
         assert!(
-            matches!(error, elastos_common::ElastosError::InvalidManifest(_)),
+            error
+                .to_string()
+                .contains("archive_launch_raw_cid_mismatch"),
             "{error}"
         );
-        assert!(error.to_string().contains(code), "{error}");
-        assert!(runtime.list_capsules().await.is_empty());
+
+        let unsupported = cid::Cid::new_v1(
+            0x71,
+            cid::multihash::Multihash::wrap(0x12, &sha2::Sha256::digest(&archive)).unwrap(),
+        )
+        .to_string();
+        let mut info = row.info().clone();
+        info.cid = Some(unsupported.clone());
+        record.cid.clone_from(&unsupported);
+        record.bundle_cid = unsupported;
+        let unsupported_row = crate::capsule_record::AdmittedRow::for_test(row.name(), &info);
+        let error = crate::release_closure::verify_installed_archive_component(
+            &home.data,
+            &dest,
+            &unsupported_row,
+            &record,
+        )
+        .err()
+        .expect("unsupported archive codec must be refused");
+        assert!(
+            error
+                .to_string()
+                .contains("archive_launch_unsupported_cid_codec: 0x71"),
+            "{error}"
+        );
+
+        let foreign = dest.with_file_name("foreign-large-component");
+        fs::rename(&dest, &foreign).unwrap();
+        let error = runtime.run_local(&foreign, Vec::new()).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("archive_launch_not_release_member"),
+            "{error}"
+        );
+        fs::rename(&foreign, &dest).unwrap();
+
+        let archive_file = crate::release_closure::archive_path(&home.data, &row).unwrap();
+        let large_file = dest.join("large-a");
+        let marker = dest.join(".elastos-cid");
+        let saved_archive = archive_file.with_extension("fixture-original");
+        fs::rename(&archive_file, &saved_archive).unwrap();
+        for (change, expected) in [
+            ("missing", "archive_launch_archive_unavailable"),
+            ("symlink", "archive_launch_archive_unavailable"),
+            ("truncated", "archive_launch_size_invalid"),
+            ("archive", "archive_launch_digest_mismatch"),
+            ("installed", "archive_launch_installed_tree_mismatch"),
+            ("receipt", "archive_launch_installed_tree_invalid"),
+            ("extra", "archive_launch_installed_tree_mismatch"),
+        ] {
+            if fs::symlink_metadata(&archive_file).is_ok() {
+                fs::remove_file(&archive_file).unwrap();
+            }
+            if matches!(change, "installed" | "receipt" | "extra") {
+                fs::copy(&saved_archive, &archive_file).unwrap();
+            }
+            match change {
+                "missing" => {}
+                "symlink" => std::os::unix::fs::symlink(&saved_archive, &archive_file).unwrap(),
+                "truncated" => fs::write(&archive_file, &archive[..archive.len() - 1]).unwrap(),
+                "archive" => {
+                    let mut changed = archive.clone();
+                    changed[4] ^= 1; // A gzip timestamp byte leaves tar content unchanged.
+                    fs::write(&archive_file, changed).unwrap();
+                }
+                "installed" => fs::OpenOptions::new()
+                    .write(true)
+                    .open(&large_file)
+                    .unwrap()
+                    .write_all(b"y")
+                    .unwrap(),
+                "receipt" => fs::write(&marker, b"bad receipt\n").unwrap(),
+                "extra" => fs::write(dest.join("extra"), b"unexpected").unwrap(),
+                _ => unreachable!(),
+            }
+            let error = runtime.run_local(&dest, Vec::new()).await.unwrap_err();
+            assert!(error.to_string().contains(expected), "{change}: {error}");
+            let listed = runtime.list_capsules().await;
+            assert_eq!(
+                listed.len(),
+                ended.len(),
+                "{change}: refusal added an activation"
+            );
+            assert!(listed.iter().all(|capsule| capsule.ended_at.is_some()));
+            match change {
+                "installed" => fs::OpenOptions::new()
+                    .write(true)
+                    .open(&large_file)
+                    .unwrap()
+                    .write_all(b"x")
+                    .unwrap(),
+                "receipt" => fs::write(&marker, format!("{archive_cid}\n")).unwrap(),
+                "extra" => {
+                    let response = api.clone().oneshot(request()).await.unwrap();
+                    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                    let body = axum::body::to_bytes(response.into_body(), 4096)
+                        .await
+                        .unwrap();
+                    assert!(String::from_utf8_lossy(&body).contains(expected));
+                    fs::remove_file(dest.join("extra")).unwrap();
+                }
+                _ => {}
+            }
+        }
     }
 }
 
