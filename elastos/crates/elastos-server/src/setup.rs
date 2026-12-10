@@ -5271,7 +5271,8 @@ async fn verify_kept_release_closures(
 /// would write is fetched into a private stage, and the kept roots are judged
 /// on the installed capsules overlaid by it, as a staged update judges them.
 /// The stage is removed on return, so a refusal leaves the data directory
-/// unchanged. A release without v2 records requires an update.
+/// unchanged. Explicit Undo to an older release uses its signed archive
+/// checks instead of the current Runtime's v2 kept-root checks.
 #[cfg(unix)]
 async fn verify_kept_closures_before_refresh(
     data_dir: &Path,
@@ -5281,6 +5282,9 @@ async fn verify_kept_closures_before_refresh(
     records: &crate::capsule_record::UpdateRecords,
     context: FirstPartyCarrierContext,
 ) -> anyhow::Result<()> {
+    if records.next.is_pre_records_rollback() {
+        return Ok(());
+    }
     if records.next.pins.is_none() {
         return Err(crate::capsule_record::UpdateRequired.into());
     }
@@ -6437,8 +6441,8 @@ fn judge_host_destination(
     row: &crate::capsule_record::AdmittedRow,
     pins: &crate::capsule_record::ReleasePins,
 ) -> anyhow::Result<()> {
-    pins.record(row)?;
-    let signed = pins.resolve(row.name(), true)?;
+    let record = pins.record(row)?;
+    let signed = pins.resolve_for_platform(row.name(), true, &record.platform)?;
     let path = signed
         .info()
         .install_path
@@ -6686,7 +6690,7 @@ fn publish_checked_dir(
         folder,
         dest,
         budget,
-        (pins.as_deref(), trust),
+        (pins.as_deref(), trust, false),
         None,
     ))
 }
@@ -6727,11 +6731,12 @@ async fn publish_release_dir(
     authority: (
         Option<&crate::capsule_record::ReleasePins>,
         elastos_runtime::signature::SignatureVerifier,
+        bool,
     ),
     fetch: Option<&crate::update::FetchFn>,
 ) -> anyhow::Result<()> {
-    let (pins, trust) = authority;
-    let records_absent = unsigned_source_home_records_absent(store, pins)?;
+    let (pins, trust, pre_records_rollback) = authority;
+    let records_absent = pre_records_rollback || unsigned_source_home_records_absent(store, pins)?;
     let pins = pins.filter(|pins| pins.member(data_dir, dest));
     match fs::symlink_metadata(folder.join("capsule.json")) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -6819,29 +6824,31 @@ async fn extract_release_tarball(
                 .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
         }
         if legacy && extracted.join("capsule.json").try_exists()? {
-            let (legacy_pins, records_absent) = if row.pins.is_none() && fetch.is_none() {
-                match installed_release_pins(data_dir) {
-                    Ok(pins) => {
-                        let records_absent =
-                            unsigned_source_home_records_absent(store, pins.as_deref())?;
-                        (pins, records_absent)
+            let (legacy_pins, records_absent) =
+                if row.pins.is_none() && fetch.is_none() && !row.is_pre_records_rollback() {
+                    match installed_release_pins(data_dir) {
+                        Ok(pins) => {
+                            let records_absent =
+                                unsigned_source_home_records_absent(store, pins.as_deref())?;
+                            (pins, records_absent)
+                        }
+                        Err(error) if error.is::<crate::capsule_record::UpdateRequired>() => {
+                            // Same refusal as publish_checked_dir: budget stays a
+                            // budget error, and nothing is copied.
+                            return refuse_pre_records_publication(
+                                data_dir,
+                                &extracted,
+                                crate::bundle_admission::BUNDLE_WALK_BUDGET,
+                            );
+                        }
+                        Err(error) => return Err(error),
                     }
-                    Err(error) if error.is::<crate::capsule_record::UpdateRequired>() => {
-                        // Same refusal as publish_checked_dir: budget stays a
-                        // budget error, and nothing is copied.
-                        return refuse_pre_records_publication(
-                            data_dir,
-                            &extracted,
-                            crate::bundle_admission::BUNDLE_WALK_BUDGET,
-                        );
-                    }
-                    Err(error) => return Err(error),
-                }
-            } else {
-                let pins = row.pins.clone();
-                let records_absent = unsigned_source_home_records_absent(store, pins.as_deref())?;
-                (pins, records_absent)
-            };
+                } else {
+                    let pins = row.pins.clone();
+                    let records_absent = row.is_pre_records_rollback()
+                        || unsigned_source_home_records_absent(store, pins.as_deref())?;
+                    (pins, records_absent)
+                };
             let pins = legacy_pins
                 .as_deref()
                 .filter(|pins| pins.member(data_dir, dest));
@@ -6866,7 +6873,7 @@ async fn extract_release_tarball(
             .await
             .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
             atomic_copy_dir(&extracted, dest)?;
-        } else if row.pins.is_none() && fetch.is_none() {
+        } else if row.pins.is_none() && fetch.is_none() && !row.is_pre_records_rollback() {
             publish_checked_dir(
                 data_dir,
                 &extracted,
@@ -6884,7 +6891,7 @@ async fn extract_release_tarball(
                 &extracted,
                 dest,
                 crate::bundle_admission::BUNDLE_WALK_BUDGET,
-                (row.pins.as_deref(), trust),
+                (row.pins.as_deref(), trust, row.is_pre_records_rollback()),
                 fetch,
             )
             .await?;
