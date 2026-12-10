@@ -114,6 +114,9 @@ fn columns() -> Vec<TrustColumn> {
             evidence: ["prepared.configure_", "command(&mut command)"].concat(),
             os_path: "",
         },
+        // The retired direct-command rows keep their launch classes and zero
+        // inventory counts. Their evidence binds each wrapper to the checked
+        // delegate; macOS reaches the OS tool through the child watcher.
         TrustColumn {
             file: "elastos-runtime/src/provider/bridge.rs",
             function: "spawn_confined_model_linux",
@@ -121,17 +124,21 @@ fn columns() -> Vec<TrustColumn> {
             class: "other",
             trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["Command::new", "(prepared.exec_path())"].concat(),
+            evidence: ["Self::spawn_model_", "checked(binary, config).await?"].concat(),
             os_path: "",
         },
         TrustColumn {
             file: "elastos-runtime/src/provider/bridge.rs",
-            function: "spawn_confined_model_with_engine_bundle",
+            function: "spawn_confined_model",
             call: "command",
             class: "os-tool",
             trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["Command::new(\"/usr", "/bin/sandbox-exec\")"].concat(),
+            evidence: [
+                "Self::spawn_model_",
+                "checked(binary, config).await?; child::start -> macos_start -> watch -> /usr/bin/sandbox-exec",
+            ]
+            .concat(),
             os_path: "/usr/bin/sandbox-exec",
         },
         TrustColumn {
@@ -268,6 +275,26 @@ fn columns() -> Vec<TrustColumn> {
             trust_root: "none",
             verified_when: "never",
             evidence: ["Command::new", "(\"hostname\")"].concat(),
+            os_path: "",
+        },
+        TrustColumn {
+            file: "elastos-server/src/build_cmd.rs",
+            function: "cargo",
+            call: "command",
+            class: "other",
+            trust_root: "none",
+            verified_when: "never",
+            evidence: ["Command::new", "(\"cargo\")"].concat(),
+            os_path: "",
+        },
+        TrustColumn {
+            file: "elastos-server/src/build_cmd.rs",
+            function: "rustc_sysroot",
+            call: "command",
+            class: "other",
+            trust_root: "none",
+            verified_when: "never",
+            evidence: ["Command::new", "(\"rustc\")"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -1717,12 +1744,21 @@ fn trust_columns_cover_each_loader_and_bind_to_source() {
             assert!(column.os_path.is_empty(), "unexpected OS path");
         }
         if column.class == "own-binary" {
-            let origin = ["current", "_exe("].concat();
+            // The caller takes its executable from the shared admission door.
+            // The door, not the caller, owns the running image lookup.
+            let key = (column.file, column.function, column.call);
+            let position = |expression: &str| {
+                code.match_indices(expression)
+                    .find(|(at, _)| source::enclosing_fn(&code, *at) == column.function)
+                    .map(|(at, _)| at)
+                    .unwrap_or_else(|| panic!("own binary lost {expression}: {key:?}"))
+            };
+            let admission = position("::checked_running_runtime(");
+            let preparation = position("prepared = admitted.prepare()?");
+            let command = position(&column.evidence);
             assert!(
-                text.match_indices(origin.as_str())
-                    .any(|(at, _)| source::enclosing_fn(&code, at) == column.function),
-                "own binary path is no longer current_exe: {key:?}",
-                key = (column.file, column.function, column.call)
+                admission < preparation && preparation < command,
+                "own binary must admit and prepare the running Runtime before command creation: {key:?}"
             );
         }
     }
@@ -1996,12 +2032,15 @@ fn trust_column_counts_and_chokepoint_queue() {
     // Windows keeps those five roots at none and in to_gate, but records
     // unsupported custody instead of never: none 63, release-signature 36,
     // at-every-start 47, never 53, and to_gate 35.
-    assert_eq!(columns.len(), 131);
+    // `elastos build-capsule` adds one unchecked PATH row invoking cargo and
+    // one invoking rustc for the sysroot used in path remapping.
+    // Total: 131 + 2 = 133; none, never, other, and to_gate each gain two on both OSes.
+    assert_eq!(columns.len(), 133);
     assert_eq!(roots.get("fixed-os-tool"), Some(&5));
     assert_eq!(times.get("fixed-absolute-path"), Some(&5));
     assert_eq!(classes.get("n/a"), Some(&64));
     assert_eq!(classes.get("os-tool"), Some(&7));
-    assert_eq!(classes.get("other"), Some(&47));
+    assert_eq!(classes.get("other"), Some(&49));
     assert_eq!(classes.get("own-binary"), Some(&5));
     assert_eq!(classes.get("release-component"), Some(&8));
     assert_eq!(roots.get("components-json-in-data-dir"), Some(&12));
@@ -2013,12 +2052,12 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     #[cfg(not(windows))]
     {
-        assert_eq!(roots.get("none"), Some(&53));
+        assert_eq!(roots.get("none"), Some(&55));
         assert_eq!(roots.get("release-signature"), Some(&46));
     }
     #[cfg(windows)]
     {
-        assert_eq!(roots.get("none"), Some(&63));
+        assert_eq!(roots.get("none"), Some(&65));
         assert_eq!(roots.get("release-signature"), Some(&36));
     }
     assert_eq!(
@@ -2038,11 +2077,11 @@ fn trust_column_counts_and_chokepoint_queue() {
     }
     assert_eq!(times.get("at-install-only"), Some(&7));
     assert_eq!(times.get("at-stage-and-start"), Some(&9));
-    assert_eq!(times.get("never"), Some(&53));
+    assert_eq!(times.get("never"), Some(&55));
     #[cfg(not(windows))]
-    assert_eq!(to_gate, 30);
+    assert_eq!(to_gate, 32);
     #[cfg(windows)]
-    assert_eq!(to_gate, 35);
+    assert_eq!(to_gate, 37);
 }
 
 #[test]
@@ -2205,6 +2244,19 @@ fn dev_opt_in_start_is_one_honest_row_behind_the_installed_release() {
 #[test]
 fn own_runtime_starts_admit_the_running_binary_before_exec() {
     let sources = source::production_sources();
+    let admission_source = source::code_only(&sources["elastos-server/src/binaries.rs"]);
+    for expression in [
+        "RunningExecutable::current()?.sha256",
+        "std::env::current_exe()?",
+    ] {
+        assert!(
+            admission_source
+                .match_indices(expression)
+                .any(|(at, _)| source::enclosing_fn(&admission_source, at)
+                    == "checked_running_runtime"),
+            "shared running Runtime admission lost {expression}"
+        );
+    }
     let door = "checked_running_runtime(";
     let exec = ["Command::new(prepared", ".exec_path())"].concat();
     for (file, function) in [

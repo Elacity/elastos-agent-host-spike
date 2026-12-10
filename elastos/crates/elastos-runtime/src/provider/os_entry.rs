@@ -158,29 +158,11 @@ pub(super) fn start_generic_child(
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     {
-        let (pid, prepared) = failure_record::start_generic(
-            spec.provider,
-            &spec.admitted,
-            spec.root,
-            spec.executable,
-            spec.args,
-            spec.stdio.stdin,
-            spec.stdio.stdout,
-        )
-        .map_err(|error| match error {
+        failure_record::start_generic(spec).map_err(|error| match error {
             failure_record::LaunchError::BeforeFork(reason) => reason,
             failure_record::LaunchError::ChildFailed { pid, reason } => {
                 format!("{reason} (child pid {pid})")
             }
-        })?;
-        Ok(super::child::Started {
-            launched: Launched {
-                pid,
-                prepared,
-                to_child: spec.stdio.to_child,
-                from_child: spec.stdio.from_child,
-                omitted_libraries: super::landlock_plan::take_omitted_libraries(),
-            },
         })
     }
     #[cfg(all(not(elastos_unsupported_os_check), target_os = "macos"))]
@@ -198,6 +180,10 @@ pub(super) fn start_generic_child(
         ))
     ))]
     {
+        let _ = &spec.args;
+        if let Some((_, _, staged)) = spec.engine {
+            let _ = (&staged.files, &staged.entries);
+        }
         refuse_unsupported_os(
             spec.provider,
             &spec.admitted,
@@ -205,7 +191,10 @@ pub(super) fn start_generic_child(
             spec.root,
             spec.stdio,
         )
-        .map(|launched| super::child::Started { launched })
+        .map(|launched| super::child::Started {
+            launched,
+            network: Default::default(),
+        })
     }
 }
 

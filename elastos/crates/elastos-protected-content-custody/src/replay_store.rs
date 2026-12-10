@@ -274,6 +274,16 @@ pub struct PoolContributionInputsV1<'a> {
     pub now: u64,
 }
 
+/// What this node brings to a V2 pool release claim whose contribution
+/// window the store chooses from the signed rights decision: its stored
+/// share and both node keys.
+#[derive(Clone, Copy)]
+pub struct PoolContributionKeysV1<'a> {
+    pub node_share: &'a NodeLocalStoredShareV1,
+    pub node_signing_key: &'a SigningKey,
+    pub node_custody_secret: &'a NodeCustodySecretKeyV1,
+}
+
 #[derive(Debug, Clone)]
 pub struct DurableReplayClaimStoreV1 {
     node_public_key: NodePublicKey,
@@ -537,6 +547,30 @@ impl DurableReplayClaimStoreV1 {
         record.set_contribution_bytes(contribution_bytes);
         self.write_state(&records)?;
         Ok(contribution)
+    }
+
+    /// Pool release at the node's current clock reading. The rights decision
+    /// may start up to the allowed skew after that reading (a clock step back,
+    /// or a buyer Home whose clock is ahead). Start the contributions at the
+    /// decision in that case and end them with it; all validation still uses
+    /// the actual reading, including the existing skew limit.
+    pub fn claim_or_replay_pool_contributions_at(
+        &mut self,
+        operation: AuthenticatedRuntimeReleaseOperationV2,
+        signed_rights_decision: &SignedNodeRightsDecisionV1,
+        keys: PoolContributionKeysV1<'_>,
+        now: u64,
+    ) -> Result<Vec<SignedNodeContributionV1>, CustodyError> {
+        let decision = signed_rights_decision.statement();
+        let inputs = PoolContributionInputsV1 {
+            node_share: keys.node_share,
+            node_signing_key: keys.node_signing_key,
+            node_custody_secret: keys.node_custody_secret,
+            issued_at: now.max(decision.issued_at()),
+            expires_at: decision.expires_at(),
+            now,
+        };
+        self.claim_or_replay_pool_contributions(operation, signed_rights_decision, inputs)
     }
 
     /// One durable claim for a V2 pool release, keyed by its rights request
@@ -2973,6 +3007,244 @@ mod tests {
             "{refused:?}"
         );
         claim_pool(&mut store, &test, &mut StdRng::from_seed([0x66; 32])).unwrap();
+    }
+
+    /// Every contribution of one pool release verifies for its own recipient
+    /// at `now`, starting at the decision and ending with it.
+    fn assert_pool_contributions_follow_the_decision(
+        test: &crate::test_support::PoolReleaseTestV1,
+        decision: &SignedNodeRightsDecisionV1,
+        contributions: &[SignedNodeContributionV1],
+        now: u64,
+    ) {
+        let operation = test.fixture.authenticated();
+        let recipients = operation
+            .statement()
+            .rights_request()
+            .request()
+            .recipients()
+            .to_vec();
+        assert_eq!(contributions.len(), recipients.len());
+        for (contribution, recipient) in contributions.iter().zip(&recipients) {
+            assert_eq!(
+                contribution.statement().issued_at(),
+                decision.statement().issued_at()
+            );
+            assert_eq!(
+                contribution.statement().expires_at(),
+                decision.statement().expires_at()
+            );
+            operation
+                .verify_node_contribution(contribution, &test.fixture.node_set(), recipient, now)
+                .unwrap();
+        }
+    }
+
+    fn pool_contribution_bytes(contributions: &[SignedNodeContributionV1]) -> Vec<Vec<u8>> {
+        contributions
+            .iter()
+            .map(|contribution| contribution.canonical_bytes().unwrap())
+            .collect()
+    }
+
+    /// The pool twin of
+    /// `node_release_after_a_backward_clock_step_keeps_the_operation_skew`.
+    #[test]
+    fn pool_release_after_a_backward_clock_step_keeps_the_operation_skew() {
+        let test = pool_release_test(vec![(9, 1), (10, 2)], 2, 0x43);
+        let operation = || test.fixture.authenticated();
+        // The operation starts at NOW + 2 and the decision at NOW + 3.
+        // Step backward five seconds after that decision, to NOW - 2.
+        let decision = signed_node_rights_decision(&operation(), 1, RightsDecisionV1::Allowed, NOW);
+        let share = node_share_for(&test.envelope, 1);
+        let key = node_signing_key(1);
+        let secret = pool_node_custody_secret(1);
+        let temp = owner_only_tempdir();
+        let mut store = durable_store(1, &temp);
+        let mut release_at = |now| {
+            store.claim_or_replay_pool_contributions_at(
+                operation(),
+                &decision,
+                PoolContributionKeysV1 {
+                    node_share: &share,
+                    node_signing_key: &key,
+                    node_custody_secret: &secret,
+                },
+                now,
+            )
+        };
+        let response_now = decision.statement().issued_at() - 5;
+        let operation_start = operation().statement().issued_at();
+        share
+            .validate_pool_release_claim_context(
+                &operation(),
+                node_public_key(1),
+                operation_start - 5,
+            )
+            .unwrap();
+        assert!(matches!(
+            share.validate_pool_release_claim_context(
+                &operation(),
+                node_public_key(1),
+                operation_start - 6
+            ),
+            Err(CustodyError::RuntimeReleaseOperation(
+                elastos_protected_content_contracts::RuntimeReleaseOperationError::NotYetValid
+            ))
+        ));
+        assert!(matches!(
+            share.validate_pool_release_claim_context(
+                &operation(),
+                node_public_key(1),
+                operation().statement().expires_at()
+            ),
+            Err(CustodyError::RuntimeReleaseOperation(
+                elastos_protected_content_contracts::RuntimeReleaseOperationError::Expired
+            ))
+        ));
+        operation()
+            .verify_node_rights_decision(&decision, &test.fixture.node_set(), response_now)
+            .unwrap();
+        let contributions = release_at(response_now).unwrap();
+        assert_pool_contributions_follow_the_decision(
+            &test,
+            &decision,
+            &contributions,
+            response_now,
+        );
+        assert_eq!(
+            pool_contribution_bytes(&release_at(response_now).unwrap()),
+            pool_contribution_bytes(&contributions)
+        );
+        assert!(release_at(decision.statement().issued_at() - 6).is_err());
+        assert!(release_at(operation().statement().expires_at()).is_err());
+    }
+
+    /// The pool twin of
+    /// `node_release_after_a_backward_clock_step_keeps_the_decision_window`:
+    /// the node signed its decision at NOW + 3 and the release arrives one
+    /// second earlier on its clock, within the contract's allowed skew (a
+    /// step back, or a buyer Home whose clock runs ahead).
+    #[test]
+    fn pool_release_after_a_backward_clock_step_keeps_the_decision_window() {
+        let temp = owner_only_tempdir();
+        let test = pool_release_test(vec![(9, 1), (10, 2)], 2, 0x43);
+        let operation = || test.fixture.authenticated();
+        let decision = signed_node_rights_decision(&operation(), 1, RightsDecisionV1::Allowed, NOW);
+        let share = node_share_for(&test.envelope, 1);
+        let key = node_signing_key(1);
+        let secret = pool_node_custody_secret(1);
+        let keys = PoolContributionKeysV1 {
+            node_share: &share,
+            node_signing_key: &key,
+            node_custody_secret: &secret,
+        };
+        let behind = decision.statement().issued_at() - 1;
+        let mut store = durable_store(1, &temp);
+        operation()
+            .verify_node_rights_decision(&decision, &test.fixture.node_set(), behind)
+            .unwrap();
+        // Issuing at the actual reading refuses the accepted decision before
+        // claiming anything. An exact resume at the same reading also fails.
+        for _ in 0..2 {
+            assert!(matches!(
+                store.claim_or_replay_pool_contributions(
+                    operation(),
+                    &decision,
+                    PoolContributionInputsV1 {
+                        node_share: &share,
+                        node_signing_key: &key,
+                        node_custody_secret: &secret,
+                        issued_at: behind,
+                        expires_at: decision.statement().expires_at(),
+                        now: behind,
+                    },
+                ),
+                Err(CustodyError::Release(
+                    elastos_protected_content_contracts::KeyReleaseError::BindingMismatch(
+                        "node_decision_window"
+                    )
+                ))
+            ));
+        }
+        let first = store
+            .claim_or_replay_pool_contributions_at(operation(), &decision, keys, behind)
+            .unwrap();
+        assert_pool_contributions_follow_the_decision(&test, &decision, &first, behind);
+        let mut reopened = durable_store(1, &temp);
+        let replay = reopened
+            .claim_or_replay_pool_contributions_at(
+                operation(),
+                &decision,
+                keys,
+                decision.statement().issued_at() + 2,
+            )
+            .unwrap();
+        assert_eq!(
+            pool_contribution_bytes(&first),
+            pool_contribution_bytes(&replay)
+        );
+    }
+
+    /// The pool twin of
+    /// `node_release_clock_step_keeps_the_existing_skew_and_expiry_limits`.
+    #[test]
+    fn pool_release_clock_step_keeps_the_existing_skew_and_expiry_limits() {
+        use elastos_protected_content_contracts::{
+            KeyReleaseError, RightsError, RIGHTS_CLOCK_SKEW_SECS,
+        };
+        let temp = owner_only_tempdir();
+        let test = pool_release_test(vec![(9, 1), (10, 2)], 2, 0x43);
+        let operation = || test.fixture.authenticated();
+        // The decision starts at NOW + 10 and ends at NOW + 37.
+        let decision =
+            signed_node_rights_decision(&operation(), 1, RightsDecisionV1::Allowed, NOW + 7);
+        let issued_at = decision.statement().issued_at();
+        let expires_at = decision.statement().expires_at();
+        assert_eq!((issued_at, expires_at), (NOW + 10, NOW + 37));
+        let share = node_share_for(&test.envelope, 1);
+        let key = node_signing_key(1);
+        let secret = pool_node_custody_secret(1);
+        let mut store = durable_store(1, &temp);
+        let mut release_at = |now| {
+            store.claim_or_replay_pool_contributions_at(
+                operation(),
+                &decision,
+                PoolContributionKeysV1 {
+                    node_share: &share,
+                    node_signing_key: &key,
+                    node_custody_secret: &secret,
+                },
+                now,
+            )
+        };
+        let early = release_at(issued_at - RIGHTS_CLOCK_SKEW_SECS - 1);
+        assert!(
+            matches!(
+                early,
+                Err(CustodyError::Release(KeyReleaseError::Rights(
+                    RightsError::NotYetValid
+                )))
+            ),
+            "{early:?}"
+        );
+        let contributions = release_at(issued_at - RIGHTS_CLOCK_SKEW_SECS).unwrap();
+        assert_pool_contributions_follow_the_decision(
+            &test,
+            &decision,
+            &contributions,
+            issued_at - RIGHTS_CLOCK_SKEW_SECS,
+        );
+        let late = release_at(expires_at);
+        assert!(
+            matches!(
+                late,
+                Err(CustodyError::Release(KeyReleaseError::Rights(
+                    RightsError::Expired
+                )))
+            ),
+            "{late:?}"
+        );
     }
 
     #[test]

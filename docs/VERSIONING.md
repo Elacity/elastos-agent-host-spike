@@ -355,8 +355,15 @@ The signer derives both lists from verified components. Records name the
 capsule's declared version and stay byte-identical while its bytes and identity
 stay unchanged. A folder beyond the 64 MiB walk budget or the 174-leaf per-file
 UnixFS limit installs and passes release-closure checks using the archive CID as
-its bundle CID. Component launch (`walk_folder_start`) refuses such a folder
-until archive verification at launch is added in a follow-up. Two empty lists
+its bundle CID. At launch, Runtime checks the cached archive against the signed
+size and SHA-256. For a raw CID, Runtime compares its digest with that SHA-256.
+For a dag-pb CID, Runtime rebuilds the CID with Kubo's balanced UnixFS layout.
+It uses 256 KiB chunks, up to 174 links per node, and dag-pb leaves for the
+release import's CIDv0. For CIDv1, it checks the raw-leaf and dag-pb leaf profiles.
+Runtime compares the result with the signed bundle CID and refuses other codecs. It compares the installed tree and its receipts with
+the archive, loads the component from the verified archive bytes, and checks
+its release dependencies with the walk budget left after counting the tree. Folders
+within the walk limits still launch through the folder walk. Two empty lists
 describe a release with zero capsule rows. A Home whose release lacks v2 records
 requires an update before capsule admission.
 
@@ -379,8 +386,8 @@ copy installed from this source.
 The seed only answers requests. It serves three Carrier ops: `release_head`
 (the signed head), `content_fetch` (any object by CID, from its Kubo pins) and
 `file` (a file by name, for older Homes and for parts without a CID). It keeps
-every published release pinned, so Undo and older Homes keep working. It does
-not push or notify anything. How Homes check and install is in
+every published release pinned, so supported Undo targets and upgrades from
+older Homes stay available. For the update procedure, see
 [INSTALL.md](INSTALL.md#how-updates-reach-your-home).
 
 Upgrading the seed Runtime itself is rare. Use the same independent approval and run the workflow with
@@ -479,7 +486,12 @@ newer good one.
    return to the last good release before N+2 is out with
    `elastos update --rollback-to <last good head CID>` (see
    [Undo an update](INSTALL.md#undo-an-update)). It then updates to N+2 normally.
-   Explicit rollback accepts an older signed release that predates capsule records and verifies each capsule record list the release carries.
+   Undo can restore a release that predates v2 capsule records. The current
+   Runtime verifies the signed head and release, the target platform and
+   version, and the artifact digests before it commits the rollback. When you
+   start the restored Runtime, it applies its own capsule admission rules.
+   The current Runtime still requires v2 pins for a capsule launch or a
+   restart claimed by update or recovery.
    Add a comment on #93 when N+2 is published.
 
 The seed keeps N pinned, like every published release; nothing is unpinned.
