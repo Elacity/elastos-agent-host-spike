@@ -453,6 +453,90 @@ async fn admit_capsule_refuses_unsigned_changed_unpinned_and_wrong_publisher_slo
     }
 }
 
+#[tokio::test]
+async fn admit_capsule_folder_shares_one_budget_with_both_pinned_hops() {
+    use crate::bundle_admission::{
+        admit_capsule, bundle_signature_path, CapsuleSource, BUNDLE_WALK_BUDGET,
+    };
+
+    let payload: &[(&str, &[u8])] = &[("payload.bin", b"fixture")];
+    let leaf = pack_manifest(&closure_manifest("leaf", &[]), payload);
+    let leaf_cid = bundle_cid_of(&leaf);
+    let middle = pack_manifest(&explicit_requirement("middle", "leaf", &leaf_cid), payload);
+    let middle_cid = bundle_cid_of(&middle);
+    let root = pack_manifest(
+        &explicit_requirement("root", "middle", &middle_cid),
+        payload,
+    );
+    let root_cid = bundle_cid_of(&root);
+    let archives = [
+        ("leaf".into(), leaf),
+        ("middle".into(), middle),
+        ("root".into(), root),
+    ];
+    // Sign the two-file folders without the install receipts that the full
+    // setup fixture normally adds to the signed folder identity.
+    let (home, admission, _) = signed_closure_with_paths(
+        &archives,
+        &[],
+        &[],
+        None,
+        &[],
+        &[
+            ("leaf", &leaf_cid),
+            ("middle", &middle_cid),
+            ("root", &root_cid),
+        ],
+        ClosureExtras::default(),
+    );
+    let pins = admission.pins.as_deref().unwrap();
+    for (name, bytes) in &archives[..2] {
+        let row = pins.resolve(name, false).unwrap();
+        let (_temp, folder) = crate::release_closure::unpack(bytes, &row).unwrap();
+        copy_dir_recursive(
+            &folder,
+            &home.data.join(row.info().install_path.as_ref().unwrap()),
+        )
+        .unwrap();
+        atomic_write_file(
+            &crate::release_closure::archive_path(&home.data, &row).unwrap(),
+            bytes,
+        )
+        .unwrap();
+    }
+    let row = pins.resolve("root", false).unwrap();
+    let (_temp, folder) = crate::release_closure::unpack(&archives[2].1, &row).unwrap();
+    let cid = root_cid.parse().unwrap();
+    let signature = bundle_signature_path(&home.data, &cid);
+    fs::create_dir_all(signature.parent().unwrap()).unwrap();
+    fs::write(
+        signature,
+        crate::bundle_admission::tests::signed(&root_cid, &fixture_key(&home.data)),
+    )
+    .unwrap();
+
+    // Each capsule has two files. The root and middle leave only one slot
+    // for the leaf at the lower limit, even though all three fit separately.
+    let admit = |max_entries| {
+        admit_capsule(
+            CapsuleSource::Folder(&folder),
+            pins,
+            &row,
+            elastos_bundle_identity::Budget {
+                max_entries,
+                ..BUNDLE_WALK_BUDGET
+            },
+            &home.data,
+        )
+    };
+    admit(6).await.unwrap();
+    let error = admit(5).await.unwrap_err().to_string();
+    assert!(
+        error.contains("leaf:") && error.contains("entries"),
+        "{error}"
+    );
+}
+
 fn fixture_key(data: &Path) -> ed25519_dalek::SigningKey {
     let bytes = fs::read(data.join("fixture-key.bin")).unwrap();
     let seed: [u8; 32] = bytes.try_into().unwrap();
