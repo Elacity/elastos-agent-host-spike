@@ -3164,6 +3164,8 @@ async fn browser_admission_reuses_a_snapshot_until_dependency_or_archive_changes
     );
     let row = install_row(&home, &admission, "dep", &dep, true).await;
     install_row(&home, &admission, "browser", &root, true).await;
+    // Cache reuse starts once stamps leave the current coarse tick.
+    wait_until_browser_stamps_are_stable(&home.data);
 
     let (first, next) = tokio::join!(
         admit_browser_capsule_folder(&home.data, "browser"),
@@ -3193,42 +3195,68 @@ async fn browser_admission_reuses_a_snapshot_until_dependency_or_archive_changes
         .is_err());
 }
 
-/// A same-size edit that keeps file metadata must still be admitted again.
-/// Restoring mtime and copying the new timestamps onto the cache leaves the
-/// signed CID as the only thing that can see the byte change.
+fn freshen_mtime(path: &Path) {
+    let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.set_times(std::fs::FileTimes::new().set_modified(std::time::SystemTime::now()))
+        .unwrap();
+    file.sync_all().unwrap();
+}
+
+/// Admit `app` while `stamped` is still in the coarse tick, and do not reuse
+/// that snapshot. A rollover retries. Reuse while the stamp is current fails.
+async fn admit_racy_without_reuse(data: &Path, app: &str, stamped: &Path) -> String {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "coarse tick rolled over before a racy admission of {app}"
+        );
+        freshen_mtime(stamped);
+        let first = admit_browser_capsule_folder(data, app).await.unwrap();
+        let cid = first.snapshot.bundle_cid.clone().expect("signed admission");
+        assert!(!cid.is_empty());
+        let first_arc = std::sync::Arc::clone(&first.snapshot);
+        drop(first);
+        let probe = admit_browser_capsule_folder(data, app).await.unwrap();
+        let reused = std::sync::Arc::ptr_eq(&first_arc, &probe.snapshot);
+        drop(probe);
+        drop(first_arc);
+        if !browser_stamp_in_current_coarse_tick(stamped) {
+            continue;
+        }
+        assert!(!reused, "same-tick browser admission was reused");
+        return cid;
+    }
+}
+
+fn flip_first_byte(path: &Path) {
+    use std::os::unix::fs::FileExt;
+    let original = fs::read(path).unwrap();
+    let before = fs::metadata(path).unwrap();
+    let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.write_at(&[original[0] ^ 1], 0).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    assert_eq!(fs::metadata(path).unwrap().len(), before.len());
+}
+
+/// A same-size edit inside the current coarse tick is admitted again.
+/// One second covers a 1s filesystem and a coarse Linux ctime tick.
+/// A snapshot from that tick is not stored, so the signed bundle id still
+/// refuses the edited page. Restoring the bytes admits that same id.
 #[tokio::test]
 async fn browser_admission_rereads_when_admitted_bytes_change() {
-    use std::os::unix::fs::FileExt;
     let root = browser_archive(serde_json::json!([]));
     let (home, admission, _) =
         signed_closure_fixture(&[("browser".into(), root.clone())], &[], &[]);
     install_row(&home, &admission, "browser", &root, true).await;
-    let admitted = admit_browser_capsule_folder(&home.data, "browser")
-        .await
-        .unwrap();
-    let cid = admitted
-        .snapshot
-        .identity
-        .as_ref()
-        .expect("signed admission")
-        .bundle_cid
-        .clone();
-    assert!(!cid.is_empty());
-    drop(admitted);
-
     let page = home.data.join("capsules/browser/payload.bin");
     let original = fs::read(&page).unwrap();
-    let before = fs::metadata(&page).unwrap();
-    let file = fs::OpenOptions::new().write(true).open(&page).unwrap();
-    file.write_at(&[original[0] ^ 1], 0).unwrap();
-    file.set_times(std::fs::FileTimes::new().set_modified(before.modified().unwrap()))
-        .unwrap();
-    file.sync_all().unwrap();
-    drop(file);
-    assert_eq!(fs::metadata(&page).unwrap().len(), before.len());
-    assert!(align_browser_admission_metadata_for_test(
-        &home.data, "browser"
-    ));
+    let cid = admit_racy_without_reuse(&home.data, "browser", &page).await;
+    flip_first_byte(&page);
+    // A stored racy snapshot would now claim the new stat and the old bytes.
+    let _ = model_unchanged_coarse_stamp_for_test(&home.data, "browser");
+    wait_until_browser_stamps_are_stable(&home.data);
     let error = match admit_browser_capsule_folder(&home.data, "browser").await {
         Ok(_) => panic!("changed bytes were admitted"),
         Err(error) => error,
@@ -3243,10 +3271,43 @@ async fn browser_admission_rereads_when_admitted_bytes_change() {
     let repaired = admit_browser_capsule_folder(&home.data, "browser")
         .await
         .unwrap();
-    assert_eq!(repaired.snapshot.identity.as_ref().unwrap().bundle_cid, cid);
+    assert_eq!(repaired.snapshot.bundle_cid.as_deref(), Some(cid.as_str()));
 }
 
-/// Metadata that matches the seal is not enough to serve changed bytes.
+/// A same-tick edit of a dependency is not a cache hit on the browser page.
+/// The asset read hashes only the requested file, so the closure must be
+/// admitted again.
+#[tokio::test]
+async fn browser_admission_refuses_a_same_tick_dependency_edit() {
+    let root = browser_archive(serde_json::json!([{"name":"dep","kind":"capsule"}]));
+    let dep = pack_manifest(&closure_manifest("dep", &[]), &[("payload.bin", b"dep")]);
+    let (home, admission, _) = signed_closure_fixture(
+        &[
+            ("browser".into(), root.clone()),
+            ("dep".into(), dep.clone()),
+        ],
+        &[],
+        &[],
+    );
+    install_row(&home, &admission, "dep", &dep, true).await;
+    install_row(&home, &admission, "browser", &root, true).await;
+    let dependency = home.data.join("capsules/dep/payload.bin");
+    let _ = admit_racy_without_reuse(&home.data, "browser", &dependency).await;
+    flip_first_byte(&dependency);
+    let _ = model_unchanged_coarse_stamp_for_test(&home.data, "browser");
+    wait_until_browser_stamps_are_stable(&home.data);
+    let error = match admit_browser_capsule_folder(&home.data, "browser").await {
+        Ok(_) => panic!("changed dependency bytes were admitted"),
+        Err(error) => error,
+    };
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("bundle_cid_mismatch") || text.contains("bundle_release_bytes"),
+        "{text}"
+    );
+}
+
+/// Metadata that matches the cached stamp is not enough to serve changed bytes.
 /// The closure is not hashed again; the asset read checks that file.
 #[tokio::test]
 async fn browser_admission_refuses_changed_asset_bytes_when_the_seal_matches() {
@@ -3255,6 +3316,7 @@ async fn browser_admission_refuses_changed_asset_bytes_when_the_seal_matches() {
     let (home, admission, _) =
         signed_closure_fixture(&[("browser".into(), root.clone())], &[], &[]);
     install_row(&home, &admission, "browser", &root, true).await;
+    wait_until_browser_stamps_are_stable(&home.data);
     let admitted = admit_browser_capsule_folder(&home.data, "browser")
         .await
         .unwrap();
@@ -3269,7 +3331,7 @@ async fn browser_admission_refuses_changed_asset_bytes_when_the_seal_matches() {
         .unwrap();
     file.sync_all().unwrap();
     drop(file);
-    assert!(align_browser_admission_seal_for_test(&home.data, "browser"));
+    assert!(model_unchanged_coarse_stamp_for_test(&home.data, "browser"));
     let admitted = admit_browser_capsule_folder(&home.data, "browser")
         .await
         .expect("sealed metadata still names this admission");

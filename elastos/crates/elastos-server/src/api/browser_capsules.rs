@@ -1361,10 +1361,12 @@ mod tests {
     }
 
     /// N asset reads of an unchanged signed app hash the closure once.
+    /// The snapshot is cached once stamps leave the current coarse tick.
     #[cfg(unix)]
     #[tokio::test]
     async fn browser_asset_hits_hash_the_closure_once() {
         let (home, _) = signed_browser_fixture(serde_json::json!([]));
+        crate::setup::wait_until_browser_stamps_are_stable(&home.data);
         let serve = |asset| {
             let data = home.data.clone();
             async move {

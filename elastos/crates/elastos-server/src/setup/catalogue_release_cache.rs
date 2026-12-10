@@ -45,6 +45,28 @@ impl From<fs::Metadata> for FileState {
     }
 }
 
+impl FileState {
+    /// The stamp still falls in the current one-second tick.
+    ///
+    /// A same-size write on a one-second filesystem, or during a coarse Linux
+    /// ctime tick, can keep both `mtime` and `ctime`. One second is the coarser
+    /// of those two clocks. A stamp from this second, or from the future, is
+    /// not safe to cache.
+    pub(super) fn in_current_coarse_tick(&self) -> bool {
+        coarse_unix_second_is_current(self.mtime) || coarse_unix_second_is_current(self.ctime)
+    }
+}
+
+fn coarse_unix_second_is_current(seconds: i64) -> bool {
+    let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+        return true;
+    };
+    let Ok(now_seconds) = i64::try_from(now.as_secs()) else {
+        return true;
+    };
+    seconds >= now_seconds
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct ReleaseKey {
     data: PathBuf,

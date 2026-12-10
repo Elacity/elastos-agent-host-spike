@@ -6654,36 +6654,6 @@ impl BrowserCapsuleAdmission {
     }
 }
 
-/// The signed record this admission verified, bound to the bytes it read.
-#[cfg(unix)]
-struct VerifiedContentIdentity {
-    bundle_cid: String,
-    record_digest: [u8; 32],
-    binding: [u8; 32],
-}
-
-#[cfg(unix)]
-fn content_binding(
-    bundle_cid: &str,
-    record_digest: &[u8; 32],
-    digests: &HashMap<PathBuf, [u8; 32]>,
-) -> [u8; 32] {
-    let mut hasher = sha2::Sha256::new();
-    hasher.update(bundle_cid.as_bytes());
-    hasher.update([0]);
-    hasher.update(record_digest);
-    let mut paths: Vec<&PathBuf> = digests.keys().collect();
-    paths.sort();
-    for path in paths {
-        hasher.update(path.as_os_str().as_encoded_bytes());
-        hasher.update([0]);
-        if let Some(digest) = digests.get(path) {
-            hasher.update(digest);
-        }
-    }
-    hasher.finalize().into()
-}
-
 #[cfg(all(unix, test))]
 static BROWSER_CLOSURE_READS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
@@ -6761,11 +6731,9 @@ fn captured_digest(path: &Path) -> anyhow::Result<Option<[u8; 32]>> {
 #[derive(Default)]
 struct BrowserAdmissionSnapshot {
     release: Option<(PathBuf, Option<catalogue_release_cache::ReleaseKey>)>,
-    identity: Option<VerifiedContentIdentity>,
+    /// Signed bundle id for this admission. An empty id is a refusal.
+    bundle_cid: Option<String>,
     paths: HashMap<PathBuf, Option<catalogue_release_cache::FileState>>,
-    /// Metadata the content digests were sealed against. A later copy of live
-    /// timestamps onto `paths` does not retarget this seal.
-    sealed: HashMap<PathBuf, Option<catalogue_release_cache::FileState>>,
     /// Content of each captured file, and the names in each captured directory.
     digests: HashMap<PathBuf, [u8; 32]>,
     /// A symlink or unreadable release input cannot be cached. Admission still runs.
@@ -6802,19 +6770,6 @@ impl BrowserAdmissionSnapshot {
         Ok(())
     }
 
-    fn seal(&mut self, bundle_cid: String, record_digest: [u8; 32]) {
-        let binding = content_binding(&bundle_cid, &record_digest, &self.digests);
-        self.identity = Some(VerifiedContentIdentity {
-            bundle_cid,
-            record_digest,
-            binding,
-        });
-    }
-
-    fn commit_seal(&mut self) {
-        self.sealed = self.paths.clone();
-    }
-
     fn metadata_current(&self) -> bool {
         self.paths
             .iter()
@@ -6828,31 +6783,24 @@ impl BrowserAdmissionSnapshot {
         })
     }
 
-    fn binding_current(&self) -> bool {
-        match (&self.release, &self.identity) {
-            (None, None) => true,
-            (Some(_), Some(identity)) => {
-                !identity.bundle_cid.is_empty()
-                    && identity.binding
-                        == content_binding(
-                            &identity.bundle_cid,
-                            &identity.record_digest,
-                            &self.digests,
-                        )
-            }
-            _ => false,
-        }
+    /// Captured metadata still matches the files on disk.
+    /// This does not hash the closure. The asset read checks that file's digest.
+    fn is_current(&self) -> bool {
+        self.metadata_current() && self.release_key_current()
     }
 
-    /// A hit matches the sealed file metadata and the signed content binding.
-    /// It does not hash the closure. Rewritten cache metadata is not the seal,
-    /// so a same-size edit is admitted again. The asset read checks that file's
-    /// own digest.
-    fn is_current(&self) -> bool {
-        self.paths == self.sealed
-            && self.metadata_current()
-            && self.release_key_current()
-            && self.binding_current()
+    /// A stamp in the current one-second tick can hide a same-size write.
+    /// Store no snapshot that still has one. The request just verified is served.
+    fn admits_cache_reuse(&self) -> bool {
+        self.release.is_some() && !self.uncacheable && !self.stamps_in_current_coarse_tick()
+    }
+
+    fn stamps_in_current_coarse_tick(&self) -> bool {
+        self.paths.values().any(|state| {
+            state
+                .as_ref()
+                .is_some_and(catalogue_release_cache::FileState::in_current_coarse_tick)
+        })
     }
 
     fn tree(&mut self, root: PathBuf, budget: &mut usize) -> anyhow::Result<()> {
@@ -6961,23 +6909,11 @@ fn browser_admission_shard(key: &BrowserAdmissionKey) -> usize {
     hash.finish() as usize % BROWSER_ADMISSION_SHARDS
 }
 
-/// Copy live metadata onto a cached admission and leave its content digests
-/// and the seal those digests were bound to.
-/// Tests use this to show a same-size edit is refused when timestamps match.
+/// Copy live metadata onto a cached admission and leave its content digests.
+/// A test uses this where a coarse clock did not tick: the stat matches, the
+/// bytes do not. Production writes this cache only at admission time.
 #[cfg(all(test, unix))]
-pub(crate) fn align_browser_admission_metadata_for_test(data_dir: &Path, app: &str) -> bool {
-    align_browser_admission_metadata(data_dir, app, false)
-}
-
-/// As `align_browser_admission_metadata_for_test`, and retarget the seal at the
-/// new metadata. The stored digests stay. The asset read must still refuse.
-#[cfg(all(test, unix))]
-pub(crate) fn align_browser_admission_seal_for_test(data_dir: &Path, app: &str) -> bool {
-    align_browser_admission_metadata(data_dir, app, true)
-}
-
-#[cfg(all(test, unix))]
-fn align_browser_admission_metadata(data_dir: &Path, app: &str, reseal: bool) -> bool {
+pub(crate) fn model_unchanged_coarse_stamp_for_test(data_dir: &Path, app: &str) -> bool {
     let Ok(data) = fs::canonicalize(data_dir) else {
         return false;
     };
@@ -6996,18 +6932,67 @@ fn align_browser_admission_metadata(data_dir: &Path, app: &str, reseal: bool) ->
             *state = live;
         }
     }
-    if reseal {
-        snapshot.sealed = snapshot.paths.clone();
-    }
     true
+}
+
+/// True when `path`'s mtime or ctime still falls in the current coarse tick.
+#[cfg(all(test, unix))]
+pub(crate) fn browser_stamp_in_current_coarse_tick(path: &Path) -> bool {
+    matches!(
+        catalogue_release_cache::file_state(path),
+        Some(Some(state)) if state.in_current_coarse_tick()
+    )
+}
+
+/// Block until every stamp under `root` is outside the current coarse tick.
+#[cfg(all(test, unix))]
+pub(crate) fn wait_until_browser_stamps_are_stable(root: &Path) {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if !tree_has_coarse_browser_stamp(root) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "browser admission stamps stayed inside the coarse tick at {}",
+            root.display()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(all(test, unix))]
+fn tree_has_coarse_browser_stamp(root: &Path) -> bool {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        if browser_stamp_in_current_coarse_tick(&current) {
+            return true;
+        }
+        let Ok(meta) = fs::symlink_metadata(&current) else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            stack.push(entry.path());
+        }
+    }
+    false
 }
 
 /// Admit the folder shared by the page, scripts and declared asset routes.
 /// Cache only stable, successful admissions. A shard lock coalesces concurrent
 /// requests for one app without putting filesystem work on the async executor.
-/// A hit matches sealed file metadata. It does not hash the closure again.
+/// A hit matches file metadata and does not hash the closure again.
 /// The asset read checks that file's digest. A symlink release input is admitted
-/// and not cached.
+/// and not cached. A stamp in the current one-second coarse tick is not cached:
+/// a same-size write in that tick can keep mtime and ctime. The request just
+/// verified is still served.
 pub(crate) async fn admit_browser_capsule_folder(
     data_dir: &Path,
     app: &str,
@@ -7053,8 +7038,6 @@ pub(crate) async fn admit_browser_capsule_folder(
                 let row = pins.resolve(&app, false)?;
                 let record = pins.record(&row)?;
                 let bundle_cid = record.bundle_cid.clone();
-                let record_digest: [u8; 32] =
-                    sha2::Sha256::digest(serde_json::to_vec(record)?.as_slice()).into();
                 let folder = data.join(
                     row.info()
                         .install_path
@@ -7064,14 +7047,16 @@ pub(crate) async fn admit_browser_capsule_folder(
                 snapshot.release = Some((folder, release_key));
                 snapshot.closure(&data, &app, &pins)?;
                 runtime.block_on(judge_installed_closure(&data, &row, &pins))?;
-                snapshot.seal(bundle_cid, record_digest);
+                snapshot.bundle_cid = Some(bundle_cid);
             } else if !source_home_dev_mode(&data) {
                 return Err(missing_trusted_source_error());
             }
-            snapshot.commit_seal();
+            if let Some(cid) = snapshot.bundle_cid.as_deref() {
+                anyhow::ensure!(!cid.is_empty(), "signed browser capsule has no bundle cid");
+            }
             anyhow::ensure!(snapshot.is_current(), "browser admission inputs changed");
             let snapshot = Arc::new(snapshot);
-            if snapshot.release.is_some() && !snapshot.uncacheable {
+            if snapshot.admits_cache_reuse() {
                 if cache.len() >= BROWSER_ADMISSION_PER_SHARD {
                     cache.clear();
                 }
