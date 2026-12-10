@@ -15076,35 +15076,71 @@ mod route_17_two_person_purchases {
         );
     }
 
-    /// The wall clock steps 70 s backward after the open's reading, for the
-    /// availability check and the release window. Both clamp at the open's
-    /// reading: availability verifies the receipt (stamped at the open's
-    /// reading) at that reading, where the raw stepped value would see it
-    /// 70 s in the future and refuse, and the release window and the session
-    /// expiry start at the open's reading, not 70 s earlier. The later
-    /// decisions read the real clock here (see [`route_17_readings`]), so this
-    /// row does not prove their clamps; those are proven where every party
-    /// reads one scripted clock:
-    /// `response_clock_behind_the_operation_is_clamped_at_its_reading`
-    /// (coordinator), `terminal_receipt_reading_behind_the_open_is_clamped_at_its_reading`
-    /// and `viewer_session_open_reading_is_clamped_at_the_release_reading`.
-    #[cfg(unix)]
+    /// The availability clock steps backward, then the Wallet preamble moves
+    /// the clock at least 55 s forward before the release starts.
+    async fn route_17_backward_step_open(
+        response_clock: crate::test_clock::Reading,
+    ) -> (serde_json::Value, u64, u64, u64) {
+        use crate::test_clock::Reading::{At, Live};
+        let fixture = purchase_two_people(Route17OpenClock::Wall, false).await;
+        let first = crate::auth::now_ts().saturating_sub(55);
+        // The raw availability reading sees this receipt 70 s in the future.
+        // The check must clamp the reading to the open's time.
+        set_mock_published_protected_content_receipt_checked_at(first);
+        let _clock = crate::test_clock::arm_steps(&[
+            At(first),
+            At(first.saturating_sub(70)),
+            Live,
+            response_clock,
+        ]);
+        let open = player_open(
+            &fixture.app,
+            &fixture.p_player_token,
+            &fixture.mint_a_hex,
+            &fixture.p.principal_id,
+        )
+        .await;
+        let release = crate::test_clock::observed(2)
+            .unwrap_or_else(|| panic!("open did not reach the release clock: {open}"));
+        (open, crate::test_clock::reads(), first, release)
+    }
+
     #[tokio::test]
     async fn route_17_open_never_uses_a_reading_behind_its_own() {
         let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
-        let fixture = two_person_purchase_fixture(Some((0, -70))).await;
-        let (first, _) = fixture.p_open_clock.expect("armed open clock");
+        let (open, reads, first, release) =
+            route_17_backward_step_open(crate::test_clock::Reading::Live).await;
 
-        assert_eq!(fixture.p_open["status"], "ok", "{}", fixture.p_open);
+        assert_eq!(open["status"], "ok", "{open}");
+        assert!(release >= first.saturating_add(55));
         assert_eq!(
-            fixture.p_open["data"]["expires_at"].as_u64(),
-            Some(first.saturating_add(50)),
-            "a backward step must not move the release window earlier than the open"
+            open["data"]["expires_at"].as_u64(),
+            Some(release.saturating_add(50)),
+            "the Wallet preamble must not spend the release window"
         );
+        assert_eq!(reads, 11, "each open decision must read once");
+    }
+
+    #[tokio::test]
+    async fn route_17_backward_step_open_rejects_expired_responses() {
+        let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
+        // The first three reads reach release. Five response checks use the
+        // live clock. Advance past expiry for the sixth check (reconcile).
+        let (open, reads, first, release) =
+            route_17_backward_step_open(crate::test_clock::Reading::LiveUntil {
+                reads: 8,
+                offset: 51,
+            })
+            .await;
+
+        assert!(release >= first.saturating_add(55));
+        assert_eq!(open["status"], "error", "{open}");
         assert_eq!(
-            fixture.p_open_reads, 11,
-            "every decision must read once even when the step is backward"
+            open["message"],
+            crate::protected_content_runtime::RUNTIME_CUSTODY_RELEASE_APPROVAL_UNAVAILABLE_MESSAGE,
+            "{open}"
         );
+        assert_eq!(reads, 9, "the release must fail during reconcile: {open}");
     }
 
     /// The release reading is 12 s behind the readings that check provider

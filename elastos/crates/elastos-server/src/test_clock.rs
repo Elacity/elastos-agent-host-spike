@@ -24,13 +24,22 @@ pub(crate) enum Reading {
     At(u64),
     /// The real wall clock when the read happens.
     Live,
+    #[cfg(unix)]
+    /// The third reading plus an offset, after the specified number of reads.
+    LiveUntil { reads: u64, offset: u64 },
 }
 
 impl Reading {
-    fn value(self) -> u64 {
+    fn value(self, _script: &Script) -> u64 {
         match self {
             Self::At(value) => value,
             Self::Live => crate::auth::now_ts(),
+            #[cfg(unix)]
+            Self::LiveUntil { reads, offset } if _script.reads >= reads => {
+                _script.observed[2].saturating_add(offset)
+            }
+            #[cfg(unix)]
+            Self::LiveUntil { .. } => crate::auth::now_ts(),
         }
     }
 }
@@ -91,7 +100,7 @@ fn step_index(script: &Script) -> usize {
 pub(crate) fn next() -> Option<u64> {
     SCRIPT.with(|slot| {
         let mut script = slot.get()?;
-        let value = script.steps[step_index(&script)].value();
+        let value = script.steps[step_index(&script)].value(&script);
         if let Some(observed) = usize::try_from(script.reads)
             .ok()
             .and_then(|index| script.observed.get_mut(index))
