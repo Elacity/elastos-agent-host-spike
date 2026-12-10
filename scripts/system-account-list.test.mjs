@@ -1,0 +1,117 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import { runInNewContext } from "node:vm";
+
+const source = readFileSync(new URL("../capsules/system/browser/system.js", import.meta.url), "utf8");
+function functions(first, next) {
+  const start = source.indexOf(first);
+  const end = source.indexOf(next, start + first.length);
+  assert.ok(start >= 0 && end > start);
+  return source.slice(start, end);
+}
+
+test("a superseded wallet change cannot settle a newer account refresh", async () => {
+  const reads = [];
+  const { promise: firstRead, resolve: readStarted } = Promise.withResolvers();
+  const events = [];
+  const button = {
+    busy: false,
+    setAttribute() { this.busy = true; },
+    removeAttribute() { this.busy = false; },
+  };
+  const system = runInNewContext(
+    functions("async function changeWalletSignin(", "function walletSigninNoticeNode(") +
+    functions("async function refreshAccountList(", "function renderAccounts(") +
+    "\n({ changeWalletSignin, refreshAccountList })",
+    {
+      walletSigninListVersion: 0,
+      walletSigninEntries: () => [],
+      setWalletSigninNotice() {},
+      apiHomeToken: "", homeParentOrigin: "",
+      requestWalletSigninChange: async () => ({ status: "cancelled" }),
+      accountListNode: {},
+      hasShellAccess: () => true,
+      shellHeaders: () => ({}),
+      fetchJson: () => new Promise(resolve => { reads.push(resolve); readStarted(); }),
+      readText: () => "",
+      readWalletInventory: async () => ({ principal_id: "" }),
+      walletSigninMethods: { principal_id: "" },
+      waitForAccountListRelease: async () => {},
+      renderAccounts: () => events.push("render"),
+      document: { querySelector: () => button, dispatchEvent: event => events.push(event.type) },
+      CustomEvent: class { constructor(type) { this.type = type; } },
+    },
+  );
+  const change = system.changeWalletSignin("add");
+  await firstRead;
+  assert.equal(reads.length, 1);
+  assert.equal(button.busy, true);
+  const latest = system.refreshAccountList();
+  assert.equal(reads.length, 2);
+  reads[0]({ passkeys: [] });
+  await change;
+  assert.equal(button.busy, false);
+  assert.deepEqual(events, [], "the newer refresh is still waiting for its data");
+  reads[1]({ passkeys: [] });
+  await latest;
+  assert.deepEqual(events, ["render", "elastos-system-accounts-settled"]);
+});
+
+for (const recovery of ["capture loss", "detachment after capture failure", "release after capture failure"]) {
+  test(`the account list resumes after ${recovery}`, async () => {
+    const accountControls = new EventTarget();
+    const document = new EventTarget();
+    const window = new EventTarget();
+    const control = new EventTarget();
+    const tasks = [];
+    const observers = new Set();
+    const root = {};
+    Object.assign(control, {
+      isConnected: true,
+      closest: selector => selector === "#account-list" ? root : control,
+      setPointerCapture() {
+        if (recovery !== "capture loss") throw new Error("Pointer is no longer active");
+      },
+    });
+    const press = new Event("pointerdown");
+    Object.defineProperties(press, { target: { value: control }, pointerId: { value: 7 } });
+    let captured = true;
+    control.hasPointerCapture = () => captured;
+    const wait = runInNewContext(
+      functions("function configureAccountListPresses(", "function configureRecoveryAccess(") +
+      "\nconfigureAccountListPresses(); waitForAccountListRelease",
+      {
+        accountListNode: { parentElement: accountControls },
+        waitForAccountListRelease: null,
+        document, window,
+        setTimeout: fn => tasks.push(fn),
+        MutationObserver: class {
+          constructor(callback) { this.callback = callback; }
+          observe() { observers.add(this.callback); }
+          disconnect() { observers.delete(this.callback); }
+        },
+      },
+    );
+    accountControls.dispatchEvent(press);
+    let released = false;
+    wait().then(() => { released = true; });
+    await Promise.resolve();
+    assert.equal(released, false, "the active press holds the redraw");
+
+    if (recovery === "detachment after capture failure") {
+      control.isConnected = false;
+      for (const callback of observers) callback();
+    } else {
+      captured = false;
+      const event = new Event(recovery === "capture loss" ? "lostpointercapture" : "pointercancel");
+      Object.defineProperty(event, "pointerId", { value: 7 });
+      // A release delivered to the control need not reach document listeners.
+      control.dispatchEvent(event);
+    }
+    while (tasks.length) tasks.shift()();
+    await Promise.resolve();
+    assert.equal(released, true, "the pending redraw resumes");
+    assert.equal(observers.size, 0);
+  });
+}

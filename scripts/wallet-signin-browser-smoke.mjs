@@ -13,10 +13,10 @@ await mkdir(output,{recursive:true});
 const playwright=requireProductSmokePlaywright(),pictures=[],checks=[],browserVersions={};let passed=false;
 const widths=process.env.SIGNIN_WIDTH?[Number(process.env.SIGNIN_WIDTH)]:[1280,390];
 const themes=process.env.SIGNIN_THEME?[process.env.SIGNIN_THEME]:['light','dark'];
-// System marks Add busy until the account list is redrawn, then publishes
-// elastos-system-accounts-settled. renderAccounts moves the button into the
-// wallets list. Add is used only after that signal says it is in the list and idle.
-const ADD_READY='#account-list .system-signin-wallets #wallet-signin-add:not([aria-busy])';
+// List readiness and chooser activity are separate signals.
+const ADD_IN_LIST='#account-list .system-signin-wallets #wallet-signin-add';
+const ADD_READY=ADD_IN_LIST+':not([aria-busy])';
+const ADD_BUSY=ADD_IN_LIST+'[aria-busy="true"]';
 const ACCOUNTS_SETTLED='elastos-system-accounts-settled';
 async function exercise(engine,width,theme) {
   const fixture=await signinFixture(),browser=await playwright[engine].launch({headless:true});fixture.state.theme=theme;
@@ -83,9 +83,9 @@ async function exercise(engine,width,theme) {
     await system.locator('#account-list').waitFor({state:'attached',timeout:5000});
     await waitForBrowserSignal(system,ACCOUNTS_SETTLED,ADD_READY);
   }
-  const showSystem=()=>afterBrowserSignal(system,ACCOUNTS_SETTLED,ADD_READY,()=>
+  const showSystem=(selector=ADD_IN_LIST)=>afterBrowserSignal(system,ACCOUNTS_SETTLED,selector,()=>
     page.locator('#show-system').evaluate(el=>el.click()));
-  const refreshSystem=()=>afterBrowserSignal(system,ACCOUNTS_SETTLED,ADD_READY,()=>
+  const refreshSystem=()=>afterBrowserSignal(system,ACCOUNTS_SETTLED,ADD_IN_LIST,()=>
     systemFrame.evaluate(f=>f.contentWindow.postMessage({type:'home:wallet-signin-changed'},'*')));
   try {
     await home();await capture('01-sign-in');
@@ -154,12 +154,14 @@ async function exercise(engine,width,theme) {
     const signAdd=()=>chooser.getByRole('button',{name:'Sign message',exact:true}).click();
     const approveAdd=()=>chooser.getByRole('button',{name:'Approve with passkey',exact:true}).click();
     const addDone=()=>wallet.locator('.signin-dialog[data-state]').waitFor({state:'detached'});
-    const startAdd=async()=>{await showSystem();await system.getByRole('button',{name:'Add wallet',exact:true}).click();await addState('options');};
+    const startAdd=async()=>{await showSystem();await system.locator(ADD_READY).click({timeout:5000});await addState('options');};
     const cancelAdd=async()=>{await wallet.getByRole('button',{name:'Cancel',exact:true}).click();await addDone();await page.locator('iframe[title=system]').waitFor({state:'visible'});};
     await startAdd();await capture('08-wallet-chooser');
     assert.equal(await chooser.locator('.connection-option').count(),3);assert.equal(await dialog().count(),1);
     assert.doesNotMatch(await chooser.innerText(),/New wallet|Connect another|Built-in/);
-    await showSystem();await system.getByRole('button',{name:'Add wallet',exact:true}).evaluate(el=>el.click());await chooser.waitFor();await cancelAdd();
+    await showSystem(ADD_BUSY);
+    assert.equal(await chooser.count(),1,'the open chooser keeps Add busy');
+    await cancelAdd();
     await startAdd();await page.evaluate(()=>{window.walletFixture.signaturePending=true;window.walletFixture.passkeyMode='pending';});
     const callsBefore=await page.evaluate(()=>window.walletFixture.calls.length);
     await choose('MetaMask').click();await signAdd();await addState('signing');assert.equal(await page.locator('iframe[title=wallet-metamask]').count(),0);assert.equal(await dialog().count(),1);await capture('09-add-signature');
@@ -173,7 +175,7 @@ async function exercise(engine,width,theme) {
     await system.locator('[data-wallet-method]').getByRole('button',{name:'Remove from sign-in',exact:true}).click();await state('passkey');await capture('12-remove-wallet');
     await release();await dialog().waitFor({state:'detached'});await system.locator('[data-wallet-method]').waitFor({state:'detached'});assert.equal(fixture.state.methods.length,0);await capture('25-wallet-removed');
     await page.evaluate(()=>window.walletFixture.passkeyMode='normal');
-    checks.push(`${engine}/${width}/${theme}: Home chooser over Accounts, cancel, second Add, one signature and one passkey, used wallet disabled, Remove`);
+    checks.push(`${engine}/${width}/${theme}: Home chooser over Accounts, cancel, busy Add while the chooser is open, one signature and one passkey, used wallet disabled, Remove`);
 
     for(const frame of await page.locator('iframe[title=wallet-metamask]').all())await frame.evaluate(f=>f.remove());
     fixture.state.methods=[];fixture.state.connected=[];await refreshSystem();await startAdd();await capture('13-connect-wallet');

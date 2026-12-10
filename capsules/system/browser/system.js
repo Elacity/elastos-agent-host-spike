@@ -2698,7 +2698,6 @@ async function changeWalletSignin(action, methodId = "") {
   } catch (error) { showSigninListFailure("Home could not change this wallet.",()=>changeWalletSignin(action,methodId)); }
   finally {
     if (button) button.removeAttribute("aria-busy");
-    publishAccountListSettled();
   }
 }
 
@@ -2726,6 +2725,13 @@ function showSigninListFailure(message, retryAction = () => refreshAccountList()
 async function refreshAccountList() {
   if (!accountListNode || !hasShellAccess()) return;
   const version = ++walletSigninListVersion;
+  await loadAccountList(version);
+  if (version === walletSigninListVersion) {
+    document.dispatchEvent(new CustomEvent("elastos-system-accounts-settled"));
+  }
+}
+
+async function loadAccountList(version) {
   let data;
   try { data = await fetchJson("/api/auth/passkeys", {headers:shellHeaders()}); }
   catch {
@@ -2797,10 +2803,6 @@ async function refreshAccountList() {
   }
 }
 
-function publishAccountListSettled() {
-  document.dispatchEvent(new CustomEvent("elastos-system-accounts-settled"));
-}
-
 function renderAccounts(accounts) {
   if (!accountListNode) {
     return;
@@ -2814,7 +2816,6 @@ function renderAccounts(accounts) {
     empty.className = "account-empty";
     empty.textContent = "No accounts yet";
     accountListNode.append(empty);
-    publishAccountListSettled();
     return;
   }
   // Roles belong to accounts; one account may have several passkeys.
@@ -2878,7 +2879,6 @@ function renderAccounts(accounts) {
   }
   if (focusedPasskey) [...accountListNode.querySelectorAll('[data-passkey-revoke]')]
     .find(control => control.dataset.passkeyRevoke === focusedPasskey)?.focus({preventScroll:true});
-  publishAccountListSettled();
 }
 
 function accountRow(passkey, listState = {}) {
@@ -4124,7 +4124,6 @@ function setAccessPolicy(access) {
   if (passkeyAddButton) {
     passkeyAddButton.hidden = !hasShellAccess() || currentAccess.role !== "admin";
   }
-  publishAccountListSettled();
 }
 
 function setGuestRegistrationControlState() {
