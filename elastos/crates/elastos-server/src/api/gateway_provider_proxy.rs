@@ -375,7 +375,7 @@ async fn third_party_provider_proxy(
             return provider_proxy_json_error(
                 StatusCode::FORBIDDEN,
                 "provider_not_granted",
-                err.to_string(),
+                gateway_error_text("provider", &err),
             );
         }
     };
@@ -436,7 +436,16 @@ async fn third_party_provider_proxy(
             format!("provider {scheme} is not running"),
         ),
         Err(err) => {
-            provider_proxy_json_error(StatusCode::BAD_GATEWAY, "provider_error", err.to_string())
+            // Keep a typed I/O fault visible to the gateway's error filter.
+            let err = match err {
+                elastos_runtime::provider::ProviderError::Io(err) => anyhow::Error::from(err),
+                err => anyhow::Error::from(err),
+            };
+            provider_proxy_json_error(
+                StatusCode::BAD_GATEWAY,
+                "provider_error",
+                gateway_error_text(&scheme, &err),
+            )
         }
     }
 }

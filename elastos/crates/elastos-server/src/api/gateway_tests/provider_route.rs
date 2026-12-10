@@ -252,6 +252,45 @@ async fn third_party_declared_operation_reaches_provider() {
 }
 
 #[tokio::test]
+async fn gateway_provider_proxy_keeps_symlinked_grant_path_private() {
+    let home = RouteHome::new();
+    let token = home.install_declaring_app();
+    home.approve_scheme(TEST_CIDV1, THIRD_PARTY_SCHEME, &["quote"])
+        .await;
+    let calls = home
+        .register_recording_provider(TEST_CIDV1, THIRD_PARTY_SCHEME)
+        .await;
+    let grant = home
+        .dir
+        .path()
+        .join("ElastOS/System/Auth/provider-install-grants.json");
+    // The grant produces a raw OS fault. Its lock adds the host path to the error.
+    for file in [grant.with_extension("json.lock"), grant] {
+        let target = home.dir.path().join("grant-fixture-target");
+        std::fs::rename(&file, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &file).unwrap();
+
+        let (status, bytes) = home
+            .post_provider(THIRD_PARTY_SCHEME, "quote", &token, "null", "{}")
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let text = std::str::from_utf8(&bytes).unwrap();
+        let body: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(body["status"], "error");
+        assert_eq!(body["code"], "provider_not_granted");
+        assert!(!text.contains(home.dir.path().to_str().unwrap()));
+        assert_eq!(
+            body["message"],
+            "provider request failed on this Runtime; the Runtime log has the cause"
+        );
+
+        std::fs::remove_file(&file).unwrap();
+        std::fs::rename(target, file).unwrap();
+    }
+    assert!(calls.lock().await.is_empty());
+}
+
+#[tokio::test]
 async fn undeclared_operation_refused() {
     let home = RouteHome::new();
     // The app asks for admin_wipe. The provider grant does not. The refusal

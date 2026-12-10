@@ -91,8 +91,8 @@ const SCHEME_MUTATION_METHODS: &[&str] = &["register", "unregister", "transfer"]
 ///
 /// `unregister` and `transfer` calls through `provider_claims` or `claims` are
 /// the owner guard, so they are not raw sites. `transfer` counts a registry
-/// receiver or the three-argument handoff. A seal-staging transfer takes the
-/// registry and one value, and is not a scheme-owner change.
+/// receiver or a handoff with three arguments (four in UFCS form). A seal-staging
+/// transfer takes the registry and one value, and is not a scheme-owner change.
 pub fn scheme_mutation_sites() -> Vec<Site> {
     let mut counts = BTreeMap::new();
     for (file, source) in production_sources()
@@ -140,7 +140,10 @@ fn scheme_transfer_call(blank: &str, name_at: usize) -> bool {
     if registry_method(blank, name_at, "transfer") {
         return true;
     }
-    call_arg_count(blank, name_at + "transfer".len()) == Some(3)
+    matches!(
+        call_arg_count(blank, name_at + "transfer".len()),
+        Some(3 | 4)
+    )
 }
 
 /// Public `ProviderRegistry` methods whose body changes a scheme owner.
@@ -1480,6 +1483,10 @@ mod scanner_rules {
             fn explicit(registry: &ProviderRegistry) {
                 ProviderRegistry::transfer(registry, from, to, provider);
             }
+            fn explicit_alias(reg: &ProviderRegistry) {
+                type R = ProviderRegistry;
+                R::transfer(reg, from, to, provider);
+            }
             fn through_the_guard(registry: &ProviderRegistry) {
                 provider_claims::transfer(from, to, provider);
                 claims::transfer(from, to, provider);
@@ -1503,6 +1510,7 @@ mod scanner_rules {
             [
                 ("alias", "transfer", 1),
                 ("explicit", "transfer", 1),
+                ("explicit_alias", "transfer", 1),
                 ("guarded", "transfer", 1),
             ]
         );
