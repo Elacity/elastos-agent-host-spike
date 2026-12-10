@@ -1831,8 +1831,9 @@ impl Controller {
 
     fn previous_start_limit_message(&self) -> String {
         format!(
-            "PreviousStartLimitExceeded: The previous Home did not start after {PREVIOUS_START_ATTEMPTS} attempts. Recovery files are kept. Check {} for the start failure.",
-            self.directory.join(RUNTIME_LOG).display()
+            "PreviousStartLimitExceeded: The previous Home did not start after {PREVIOUS_START_ATTEMPTS} attempts. Recovery files are kept. Check {} for the start failure. After you fix the failure, remove only the file at \"{}\". Then run `elastos home --browser`.",
+            self.directory.join(RUNTIME_LOG).display(),
+            self.directory.join(RECOVERY_ATTEMPTS).display()
         )
     }
 

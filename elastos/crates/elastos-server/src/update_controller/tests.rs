@@ -4910,6 +4910,16 @@ fn home_starts_when_record_started_replaces_its_open_journal() {
     result.unwrap();
 }
 
+fn recovery_reset_path(error: &str) -> &Path {
+    let (_, instruction) = error
+        .split_once("After you fix the failure, remove only the file at \"")
+        .expect("the limit message must name the file to remove");
+    let (path, _) = instruction
+        .split_once("\". Then run `elastos home --browser`.")
+        .expect("the limit message must say how to reopen Home");
+    Path::new(path)
+}
+
 #[test]
 fn recovery_attempt_budget_persists_and_is_scoped_to_a_request() {
     let fixture = PrivateFixture::new();
@@ -4921,14 +4931,20 @@ fn recovery_attempt_budget_persists_and_is_scoped_to_a_request() {
     drop(controller);
     let mut controller = fixture_controller_from_receipt(&fixture);
     let error = controller.reserve_previous_start(&id).unwrap_err();
-    assert!(error.to_string().contains("PreviousStartLimitExceeded"));
+    let message = error.to_string();
+    assert!(message.contains("PreviousStartLimitExceeded"));
+    let path = recovery_reset_path(&message);
+    assert_eq!(path, fixture.directory.join(RECOVERY_ATTEMPTS));
     assert_eq!(controller.previous_start_count(&"b".repeat(32)).unwrap(), 0);
+    fs::remove_file(path).unwrap();
+    controller.reserve_previous_start(&id).unwrap();
+    assert_eq!(controller.previous_start_count(&id).unwrap(), 1);
     controller.finish_request().unwrap();
     assert!(!fixture.directory.join(RECOVERY_ATTEMPTS).exists());
 }
 
 #[tokio::test]
-async fn repeated_previous_start_failure_keeps_recovery_files_and_says_so() {
+async fn repeated_previous_start_failure_requires_the_owner_to_reset_attempts() {
     let _heavy = crate::test_support::enter_heavy_test().await;
     let (fixture, old) = dead_previous_start(&_heavy).await;
     let mut controller = retained_controller(&fixture);
@@ -4963,6 +4979,19 @@ async fn repeated_previous_start_failure_keeps_recovery_files_and_says_so() {
     for (path, bytes) in &old {
         assert_eq!(&fs::read(path).unwrap(), bytes, "{}", path.display());
     }
+
+    let path = recovery_reset_path(&error);
+    assert_eq!(path, fixture.directory.join(RECOVERY_ATTEMPTS));
+    fs::remove_file(path).unwrap();
+    let controller = retained_controller(&fixture);
+    assert_recovered(
+        &_heavy,
+        &fixture,
+        controller,
+        &old,
+        PREVIOUS_START_ATTEMPTS + 1,
+    )
+    .await;
 }
 
 /// Image `restart_home_fixture` admits. The shell wrapper exports `$0` after the
@@ -5214,7 +5243,7 @@ async fn restart_home_fixture() {
     )
     .unwrap();
     host_lock.sync_all().unwrap();
-    if restarting {
+    if restarting && journal.exists() {
         OpenOptions::new()
             .append(true)
             .create(true)
