@@ -28,7 +28,7 @@ use elastos_protected_content_contracts::{
 };
 use elastos_protected_content_custody::{
     CustodyError, DurableReplayClaimStoreV1, NodeContributionInputsV1, NodeLocalShareStoreV1,
-    PoolContributionInputsV1, RecipientPublicKeyV1,
+    PoolContributionKeysV1, RecipientPublicKeyV1,
 };
 use elastos_protected_content_provider_contracts::{
     AuthorizeRemoteSealShareReplyV1, AuthorizeRemoteSealShareRequestV1, CustodyProviderRequestOpV1,
@@ -782,21 +782,15 @@ impl ConfiguredCustodyProvider {
                         ))
                     }
                 };
-                let decision_expires_at = release
-                    .signed_node_rights_decision()
-                    .statement()
-                    .expires_at();
-                match self.replay_store.claim_or_replay_pool_contributions(
+                match self.replay_store.claim_or_replay_pool_contributions_at(
                     operation.clone(),
                     release.signed_node_rights_decision(),
-                    PoolContributionInputsV1 {
+                    PoolContributionKeysV1 {
                         node_share: node_share.node_share(),
                         node_signing_key: &self.loaded.node_signing_key,
                         node_custody_secret: &self.loaded.node_custody_secret,
-                        issued_at: now,
-                        expires_at: decision_expires_at,
-                        now,
                     },
+                    now,
                 ) {
                     Ok(contributions) => {
                         if self

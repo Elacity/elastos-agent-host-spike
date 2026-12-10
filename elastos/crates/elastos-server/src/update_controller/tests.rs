@@ -4989,7 +4989,10 @@ fn restart_fixture_image(binary: &Path) -> RestartFixtureImage {
 async fn restart_home_fixture_exits_on_sigterm_before_readiness_release() {
     let _heavy = crate::test_support::enter_heavy_test().await;
     let fixture = PrivateFixture::new();
-    fixture.publish_installed_release();
+    fixture.publish_installed_release_listing(
+        br#"{"schema":"elastos.components/v1","external":{},"capsules":{},"profiles":{}}"#,
+        json!({"capsule_records": [], "capsule_records_v2": []}),
+    );
     let generation = "11223344556677889900aabbccddeeff";
     let log_path = fixture.directory.join(RUNTIME_LOG);
     let log = fs::File::create(&log_path).unwrap();
@@ -5972,7 +5975,10 @@ async fn staged_support_skips_linux_only_home_component_on_darwin() {
         &fs::read(fixture.data.join("components.json")).unwrap(),
         &components,
         "darwin-arm64",
-        &crate::capsule_record::UpdateRecords::default(),
+        &crate::capsule_record::UpdateRecords {
+            installed: None,
+            next: crate::capsule_record::test_release_admission(&components, 71),
+        },
         &fetch,
         &mut owner,
     )
@@ -6020,11 +6026,6 @@ async fn staged_support_replaces_a_component_left_by_an_interrupted_undo() {
         assert_eq!(key, cid);
         Box::pin(async move { Ok(signed.to_vec()) })
     });
-    let did = crate::crypto::encode_signing_key_did(&test_key());
-    let listed = crate::capsule_record::records_matching_components(&components, &test_key());
-    let records = crate::capsule_record::CapsuleRecords::from_release(&listed, &[did])
-        .unwrap()
-        .unwrap();
     let (_stage, paths) = crate::setup::stage_update_support(
         &fixture.data,
         &components,
@@ -6032,7 +6033,7 @@ async fn staged_support_replaces_a_component_left_by_an_interrupted_undo() {
         &crate::setup::detect_platform(),
         &crate::capsule_record::UpdateRecords {
             installed: None,
-            next: crate::capsule_record::Admission::listing(Some(records)),
+            next: crate::capsule_record::test_release_admission(&components, 71),
         },
         &fetch,
         &mut owner,

@@ -451,6 +451,12 @@ impl AdmittedRow {
 }
 
 impl Admission {
+    /// Only an explicit Undo can restore support under the older release's rules.
+    #[cfg(unix)]
+    pub(crate) fn is_pre_records_rollback(&self) -> bool {
+        self.pre_records_rollback
+    }
+
     /// A Home without an installed signed release (a source or CI Home): its
     /// local manifest carries no records to check. Refused on a Home that has
     /// a signed release, which must admit that release's records instead.
@@ -727,6 +733,31 @@ fn admit_components(
     })
 }
 
+#[cfg(all(test, unix))]
+pub(crate) fn test_admit_components(
+    records: Option<CapsuleRecords>,
+    manifest: &crate::setup::ComponentsManifest,
+    publisher: &str,
+) -> Result<Admission> {
+    admit_components(records, manifest, publisher)
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn test_release_admission(components: &[u8], release_seed: u8) -> Admission {
+    let key = elastos_runtime::signature::SigningKey::from_bytes(&[71; 32]);
+    let release_key = elastos_runtime::signature::SigningKey::from_bytes(&[release_seed; 32]);
+    let did = crate::crypto::encode_signing_key_did(&key);
+    let release_did = crate::crypto::encode_signing_key_did(&release_key);
+    let fields = records_matching_components(components, &key);
+    let records = CapsuleRecords::from_release(&fields, &[did, release_did.clone()]).unwrap();
+    admit_components(
+        records,
+        &serde_json::from_slice(components).unwrap(),
+        &release_did,
+    )
+    .unwrap()
+}
+
 /// Names and destinations from an admitted release, never from a capsule's own name.
 #[cfg(unix)]
 pub(crate) struct ReleasePins {
@@ -744,20 +775,28 @@ impl ReleasePins {
     }
 
     pub(crate) fn resolve(&self, name: &str, external: bool) -> Result<AdmittedRow> {
+        self.resolve_for_platform(name, external, &crate::setup::detect_platform())
+    }
+
+    pub(crate) fn resolve_for_platform(
+        &self,
+        name: &str,
+        external: bool,
+        platform: &str,
+    ) -> Result<AdmittedRow> {
         let component = self
             .manifest
             .external
             .get(name)
             .with_context(|| format!("{name} is not in the signed release"))?;
-        let platform = crate::setup::detect_platform();
         let info =
             if let Some(metadata) = component.capsule_metadata.as_ref().filter(|_| !external) {
                 metadata
                     .platforms
-                    .get(&platform)
+                    .get(platform)
                     .or_else(|| metadata.platforms.get("*"))
             } else {
-                crate::setup::resolve_platform_info(component, &platform)
+                crate::setup::resolve_platform_info(component, platform)
             }
             .with_context(|| format!("{name} is not in the signed release"))?;
         self.records.admit(name, info)?;
@@ -834,18 +873,23 @@ impl ReleasePins {
             .context("dependency CID is not in the signed release")
     }
 
-    pub(crate) fn member(&self, data: &std::path::Path, dest: &std::path::Path) -> bool {
-        let Ok(dest) = canonical_install_path(dest) else {
-            return false;
-        };
-        self.manifest.external.keys().any(|name| {
-            self.resolve(name, false).is_ok_and(|row| {
-                let Some(path) = row.info.install_path.as_deref() else {
-                    return false;
-                };
-                canonical_install_path(&data.join(path)).is_ok_and(|signed| signed == dest)
-            })
+    pub(crate) fn resolve_installed_path(
+        &self,
+        data: &std::path::Path,
+        dest: &std::path::Path,
+    ) -> Option<AdmittedRow> {
+        let dest = canonical_install_path(dest).ok()?;
+        self.manifest.external.keys().find_map(|name| {
+            let row = self.resolve(name, false).ok()?;
+            let path = row.info.install_path.as_deref()?;
+            canonical_install_path(&data.join(path))
+                .is_ok_and(|signed| signed == dest)
+                .then_some(row)
         })
+    }
+
+    pub(crate) fn member(&self, data: &std::path::Path, dest: &std::path::Path) -> bool {
+        self.resolve_installed_path(data, dest).is_some()
     }
 }
 
@@ -906,6 +950,10 @@ pub(crate) enum ReleasePins {}
 
 #[cfg(not(unix))]
 impl ReleasePins {
+    pub(crate) fn component(&self, _: &str) -> Option<&crate::setup::Component> {
+        match *self {}
+    }
+
     pub(crate) fn resolve(&self, _: &str, _: bool) -> Result<AdmittedRow> {
         match *self {}
     }

@@ -53,6 +53,8 @@ const GROUP_TAG: u32 = 10;
 const WORKER_TAG: u32 = 11;
 const WORKER_PARENT_TAG: u32 = 12;
 const OWNER_DEATH_TAG: u32 = 13;
+const NETNS_TAG: u32 = 14;
+const ID_MAP_TAG: u32 = 15;
 
 #[cfg(test)]
 #[derive(Clone, Copy)]
@@ -218,6 +220,7 @@ struct Job {
     verified: PreparedExecutable,
     executable: CheckedExecutable,
     args: Vec<CString>,
+    env: Option<CString>,
     stdin: OwnedFd,
     stdout: OwnedFd,
     reply: std::sync::mpsc::SyncSender<Result<(libc::pid_t, PreparedExecutable), LaunchError>>,
@@ -228,16 +231,70 @@ static LAUNCHER: std::sync::OnceLock<Result<std::sync::mpsc::Sender<Job>, String
     std::sync::OnceLock::new();
 
 pub(super) fn start_generic(
-    provider: RuntimeProviderId,
-    admitted: &AdmittedRights,
-    checked: super::CheckedDirectory<'_>,
-    executable: CheckedExecutable,
-    args: Vec<CString>,
-    stdin: OwnedFd,
-    stdout: OwnedFd,
-) -> Result<(libc::pid_t, PreparedExecutable), LaunchError> {
-    let executable = executable.require_private_copy();
-    let (prepared, verified) = prepare(provider, admitted, checked, &executable, None)?;
+    spec: super::super::child::ChildSpec<'_>,
+) -> Result<super::super::child::Started, LaunchError> {
+    let super::super::child::ChildSpec {
+        provider,
+        admitted,
+        engine,
+        model,
+        root: checked,
+        executable,
+        args,
+        stdio,
+    } = spec;
+    let mut env = None;
+    let (prepared, verified) = match engine {
+        Some((authority, inputs, staged)) => {
+            let mut verified = executable
+                .verify_at_spawn()
+                .map_err(LaunchError::BeforeFork)?;
+            let binary = std::fs::canonicalize(verified.exec_path())
+                .map_err(|error| LaunchError::BeforeFork(error.to_string()))?;
+            let lib_dir = verified
+                .attach_private_staging_dir(
+                    executable
+                        .home_data_dir()
+                        .map_err(LaunchError::BeforeFork)?,
+                )
+                .map_err(LaunchError::BeforeFork)?;
+            let inputs = super::super::engine_plan::with_copy(inputs, &binary, &lib_dir, staged)
+                .map_err(LaunchError::BeforeFork)?;
+            if !staged.entries.is_empty() {
+                let path = inputs.lib_dir.as_os_str().as_bytes();
+                if path.contains(&b':') || path.contains(&0) {
+                    return Err(LaunchError::BeforeFork(
+                        "engine start refused: invalid library path".into(),
+                    ));
+                }
+                let mut entry = b"LD_LIBRARY_PATH=".to_vec();
+                entry.extend_from_slice(path);
+                env = Some(
+                    CString::new(entry)
+                        .map_err(|error| LaunchError::BeforeFork(error.to_string()))?,
+                );
+            }
+            let prepared = landlock_plan::with_interpreter_fd(verified.fd(), || {
+                preexec_installer::prepare_engine(authority, &inputs)
+            })
+            .map_err(LaunchError::BeforeFork)?;
+            (prepared, verified)
+        }
+        None => match model {
+            Some(inputs) => {
+                inputs.check().map_err(LaunchError::BeforeFork)?;
+                let verified = executable
+                    .verify_at_spawn()
+                    .map_err(LaunchError::BeforeFork)?;
+                let prepared = landlock_plan::with_interpreter_fd(verified.fd(), || {
+                    preexec_installer::prepare_model(&admitted, inputs, verified.exec_path())
+                })
+                .map_err(LaunchError::BeforeFork)?;
+                (prepared, verified)
+            }
+            None => prepare(provider, &admitted, checked, &executable, None)?,
+        },
+    };
     let launcher = LAUNCHER
         .get_or_init(|| {
             let (sender, jobs) = std::sync::mpsc::channel();
@@ -249,6 +306,7 @@ pub(super) fn start_generic(
         })
         .as_ref()
         .map_err(|error| LaunchError::BeforeFork(error.clone()))?;
+    let isolate_netns = prepared.isolate_netns();
     let (reply, result) = std::sync::mpsc::sync_channel(1);
     launcher
         .send(Job {
@@ -256,15 +314,42 @@ pub(super) fn start_generic(
             verified,
             executable,
             args,
-            stdin,
-            stdout,
+            env,
+            stdin: stdio.stdin,
+            stdout: stdio.stdout,
             reply,
             probe: LaunchProbe::default(),
         })
         .map_err(|_| LaunchError::BeforeFork("child launcher refused: launcher stopped".into()))?;
-    result
+    let (pid, prepared) = result
         .recv()
-        .map_err(|_| LaunchError::BeforeFork("child launcher refused: reply closed".into()))?
+        .map_err(|_| LaunchError::BeforeFork("child launcher refused: reply closed".into()))??;
+    let network = match isolate_netns {
+        None => Default::default(),
+        Some(_) => match engine_network(pid) {
+            Some(network) => network,
+            None => {
+                // Unreadable or shared: fail closed.
+                reap_unconfined(pid);
+                return Err(LaunchError::ChildFailed {
+                    pid,
+                    reason: "engine start refused: the private network namespace is unconfirmed"
+                        .into(),
+                });
+            }
+        },
+    };
+    Ok(super::super::child::Started {
+        launched: super::Launched {
+            pid,
+            prepared,
+            to_child: stdio.to_child,
+            from_child: stdio.from_child,
+            omitted_libraries: landlock_plan::take_omitted_libraries(),
+            stderr: None,
+        },
+        network,
+    })
 }
 
 fn launcher_loop(jobs: std::sync::mpsc::Receiver<Job>) {
@@ -283,7 +368,7 @@ fn launcher_loop(jobs: std::sync::mpsc::Receiver<Job>) {
                     stdout: Some(job.stdout.as_raw_fd()),
                     stderr: None,
                 },
-                None,
+                job.env.as_deref(),
             );
             OWNER_DEATH.with(|armed| armed.set(false));
             result
@@ -352,6 +437,24 @@ pub(super) fn with_launch_fd<T>(fd: i32, body: impl FnOnce() -> T) -> T {
         slot.set(previous);
         result
     })
+}
+
+/// One `id id 1` map line and its length. Rendered before fork.
+type IdMapLine = ([u8; 32], usize);
+
+fn id_map_line(id: u32) -> IdMapLine {
+    let text = format!("{id} {id} 1\n");
+    let mut line = [0u8; 32];
+    line[..text.len()].copy_from_slice(text.as_bytes());
+    (line, text.len())
+}
+
+/// Whether the started engine left this process's network namespace. The
+/// parent reads the kernel's answer; it does not take the child's word.
+fn engine_network(pid: libc::pid_t) -> Option<super::super::engine_plan::NetworkIsolation> {
+    let own = std::fs::read_link("/proc/self/ns/net").ok()?;
+    let child = std::fs::read_link(format!("/proc/{pid}/ns/net")).ok()?;
+    (own != child).then_some(super::super::engine_plan::NetworkIsolation::Private)
 }
 
 fn open_dev_null() -> Result<OwnedFd, String> {
@@ -452,7 +555,7 @@ fn launch(
     args: &[&CStr],
     test_hook: TestHook,
     stdio: LaunchStdio,
-    data_dir: Option<&CStr>,
+    environment_entry: Option<&CStr>,
 ) -> Result<libc::pid_t, LaunchError> {
     prepared
         .confirm_storage_roots()
@@ -475,7 +578,7 @@ fn launch(
     argv.extend(args.iter().map(|arg| arg.as_ptr()));
     argv.push(std::ptr::null());
     let mut env_words = [std::ptr::null(), std::ptr::null()];
-    let envp: &[*const libc::c_char] = if let Some(value) = data_dir {
+    let envp: &[*const libc::c_char] = if let Some(value) = environment_entry {
         env_words[0] = value.as_ptr();
         &env_words
     } else {
@@ -527,6 +630,10 @@ fn launch(
         }
     };
     let stderr_fd = stdio.stderr.unwrap_or_else(|| stderr_null.as_raw_fd());
+    // The id map lines are rendered here: the child only copies their bytes.
+    let netns = prepared.isolate_netns();
+    let uid_map = id_map_line(unsafe { libc::geteuid() });
+    let gid_map = id_map_line(unsafe { libc::getegid() });
     let armed_grandchild = armed_grandchild_bytes();
     let expected_parent = launch_parent(test_hook);
     let owner_death = OWNER_DEATH.with(std::cell::Cell::get);
@@ -604,6 +711,18 @@ fn launch(
                 pipe[1],
                 &error_record(DUP2_TAG, unsafe { *libc::__errno_location() }),
             );
+        }
+        // The namespaces come before PR_SET_PDEATHSIG: a credential change may
+        // clear that signal, and nothing after this step changes credentials.
+        if let Some(policy) = netns {
+            match enter_private_netns(
+                policy.denied_for_test(),
+                &uid_map.0[..uid_map.1],
+                &gid_map.0[..gid_map.1],
+            ) {
+                Ok(()) => {}
+                Err((tag, errno)) => write_record_and_exit(pipe[1], &error_record(tag, errno)),
+            }
         }
         if owner_death {
             if unsafe {
@@ -942,7 +1061,55 @@ fn write_record_and_exit(fd: i32, record: &[u8; RECORD_LEN]) -> ! {
     unsafe { libc::_exit(127) }
 }
 
+/// Give the engine a user and network namespace of its own. Only
+/// async-signal-safe calls and bytes rendered before fork run here.
+/// Every failure refuses the start, including a half-entered namespace.
+fn enter_private_netns(
+    denied_for_test: bool,
+    uid_map: &[u8],
+    gid_map: &[u8],
+) -> Result<(), (u32, i32)> {
+    if denied_for_test {
+        return Err((NETNS_TAG, libc::EPERM));
+    }
+    if unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET) } != 0 {
+        let errno = unsafe { *libc::__errno_location() };
+        return Err((NETNS_TAG, errno));
+    }
+    // The same uid and gid stay mapped, never 0: exec leaves the engine no
+    // capability in its namespaces. setgroups is denied before the gid map.
+    for (path, line) in [
+        (c"/proc/self/setgroups", &b"deny"[..]),
+        (c"/proc/self/uid_map", uid_map),
+        (c"/proc/self/gid_map", gid_map),
+    ] {
+        let fd = unsafe { libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return Err((ID_MAP_TAG, unsafe { *libc::__errno_location() }));
+        }
+        let wrote = unsafe { libc::write(fd, line.as_ptr().cast(), line.len()) };
+        let errno = unsafe { *libc::__errno_location() };
+        unsafe { libc::close(fd) };
+        if wrote != line.len() as isize {
+            return Err((ID_MAP_TAG, if wrote < 0 { errno } else { libc::EIO }));
+        }
+    }
+    Ok(())
+}
+
 fn decode(bytes: &[u8], prepared: Option<&preexec_installer::Prepared>) -> String {
+    decode_with_sysctl(
+        bytes,
+        prepared,
+        Path::new("/proc/sys/kernel/apparmor_restrict_unprivileged_userns"),
+    )
+}
+
+fn decode_with_sysctl(
+    bytes: &[u8],
+    prepared: Option<&preexec_installer::Prepared>,
+    sysctl: &Path,
+) -> String {
     if bytes.len() != RECORD_LEN {
         return format!("seccomp install report refused: the child reported {} bytes and one record is {RECORD_LEN}", bytes.len());
     }
@@ -967,6 +1134,24 @@ fn decode(bytes: &[u8], prepared: Option<&preexec_installer::Prepared>) -> Strin
     if tag == GROUP_TAG {
         return format!(
             "provider start is refused: the process group could not be set: errno {errno}"
+        );
+    }
+    if matches!(tag, NETNS_TAG | ID_MAP_TAG) && matches!(errno, libc::EPERM | libc::EACCES) {
+        return if std::fs::read_to_string(sysctl).is_ok_and(|value| value.trim() == "1") {
+            super::super::engine_plan::APPARMOR_USERNS_REFUSAL
+        } else {
+            super::super::engine_plan::USERNS_REFUSAL
+        }
+        .into();
+    }
+    if tag == NETNS_TAG {
+        return format!(
+            "engine start refused: the private network namespace could not be created: errno {errno}"
+        );
+    }
+    if tag == ID_MAP_TAG {
+        return format!(
+            "engine start refused: the namespace id maps could not be written: errno {errno}"
         );
     }
     if tag == 3 {
@@ -1047,6 +1232,7 @@ mod tests {
                 verified,
                 executable,
                 args: spec.args,
+                env: None,
                 stdin: spec.stdio.stdin,
                 stdout: spec.stdio.stdout,
                 reply,
@@ -1103,6 +1289,7 @@ mod tests {
                 verified,
                 executable,
                 args: spec.args,
+                env: None,
                 stdin: spec.stdio.stdin,
                 stdout: spec.stdio.stdout,
                 reply,
@@ -1136,22 +1323,15 @@ mod tests {
         let canary = spec.root.path.with_file_name("canary");
         std::fs::create_dir(&canary).unwrap();
         set_pre_fork_storage_swap(Some(canary));
-        match start_generic(
-            spec.provider,
-            &spec.admitted,
-            spec.root,
-            spec.executable,
-            spec.args,
-            spec.stdio.stdin,
-            spec.stdio.stdout,
-        ) {
+        match start_generic(spec) {
             Err(LaunchError::BeforeFork(reason)) => {
                 assert!(
                     reason.contains("STORAGE_ROOT") && reason.contains("before fork"),
                     "{reason}"
                 );
             }
-            Ok((pid, _verified)) => {
+            Ok(started) => {
+                let pid = started.launched.pid;
                 reap_unconfined(pid);
                 panic!("stale storage started a child");
             }
@@ -1169,15 +1349,8 @@ mod tests {
         std::fs::set_permissions(&canary, std::fs::Permissions::from_mode(0o755)).unwrap();
         let before = std::fs::symlink_metadata(&canary).unwrap();
         set_pre_fork_storage_swap(Some(canary));
-        let result = start_generic(
-            spec.provider,
-            &spec.admitted,
-            spec.root,
-            spec.executable,
-            spec.args,
-            spec.stdio.stdin,
-            spec.stdio.stdout,
-        );
+        let root = spec.root.path.to_path_buf();
+        let result = start_generic(spec);
         match result {
             Err(LaunchError::BeforeFork(reason)) => {
                 assert!(
@@ -1185,14 +1358,15 @@ mod tests {
                     "{reason}"
                 );
             }
-            Ok((pid, _verified)) => {
+            Ok(started) => {
+                let pid = started.launched.pid;
                 reap_unconfined(pid);
                 panic!("stale storage started a child with PID {pid}");
             }
             Err(error) => panic!("stale storage must be refused with zero PIDs: {error:?}"),
         }
-        assert_eq!(std::fs::read(spec.root.path.join("kept")).unwrap(), b"kept");
-        let after = std::fs::symlink_metadata(spec.root.path).unwrap();
+        assert_eq!(std::fs::read(root.join("kept")).unwrap(), b"kept");
+        let after = std::fs::symlink_metadata(root).unwrap();
         assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
         assert_eq!(after.permissions().mode() & 0o777, 0o755);
     }
@@ -1214,6 +1388,7 @@ mod tests {
                 verified,
                 executable,
                 args: spec.args,
+                env: None,
                 stdin: spec.stdio.stdin,
                 stdout: spec.stdio.stdout,
                 reply,
@@ -1860,6 +2035,61 @@ mod tests {
             after_accept.contains("reap_unconfined"),
             "an unconfined child is killed and reaped before its error returns"
         );
+    }
+
+    #[test]
+    fn linux_userns_permission_refusal_names_apparmor_from_sysctl() {
+        use super::super::super::engine_plan::{APPARMOR_USERNS_REFUSAL, USERNS_REFUSAL};
+        let fixture = tempfile::tempdir().unwrap();
+        let sysctl = fixture.path().join("apparmor_restrict_unprivileged_userns");
+        for tag in [NETNS_TAG, ID_MAP_TAG] {
+            for errno in [libc::EPERM, libc::EACCES] {
+                for value in [Some("1\n"), Some("0\n"), None] {
+                    if let Some(value) = value {
+                        std::fs::write(&sysctl, value).unwrap();
+                    } else {
+                        std::fs::remove_file(&sysctl).unwrap();
+                    }
+                    assert_eq!(
+                        decode_with_sysctl(&error_record(tag, errno), None, &sysctl),
+                        if value == Some("1\n") {
+                            APPARMOR_USERNS_REFUSAL
+                        } else {
+                            USERNS_REFUSAL
+                        }
+                    );
+                }
+            }
+        }
+        let reason = decode_with_sysctl(&error_record(NETNS_TAG, libc::ENOSPC), None, &sysctl);
+        assert!(reason.contains("private network namespace"), "{reason}");
+        let reason = decode_with_sysctl(&error_record(ID_MAP_TAG, libc::EIO), None, &sysctl);
+        assert!(reason.contains("id maps"), "{reason}");
+    }
+
+    #[test]
+    fn the_namespace_step_is_named_and_comes_before_the_owner_death_signal() {
+        let (line, length) = id_map_line(1000);
+        assert_eq!(&line[..length], b"1000 1000 1\n");
+        assert_eq!(id_map_line(u32::MAX).1, 24);
+        // A refused namespace always stops the child.
+        assert_eq!(
+            enter_private_netns(true, b"", b""),
+            Err((NETNS_TAG, libc::EPERM))
+        );
+        let body = include_str!("failure_record.rs");
+        let child = body.split("if pid == 0 {").nth(1).unwrap();
+        let child = child.split("drop(stderr_null);").next().unwrap();
+        let entered = child
+            .find("enter_private_netns(")
+            .expect("the child enters");
+        let armed = child
+            .find("libc::PR_SET_PDEATHSIG")
+            .expect("the child arms");
+        let installed = child
+            .find("preexec_installer::install(")
+            .expect("it installs");
+        assert!(entered < armed && armed < installed);
     }
 
     #[test]
