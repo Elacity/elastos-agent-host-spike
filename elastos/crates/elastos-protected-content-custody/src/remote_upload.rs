@@ -60,7 +60,10 @@ impl RemoteSealUploadV1 {
             pool: request.pool,
             epoch: epoch.clone(),
             sealer,
-            opened_at: now,
+            // The minter's Home may read its clock up to the allowed skew
+            // ahead of this node. The session attestation never starts before
+            // the request it answers; every later check still uses `now`.
+            opened_at: now.max(request.issued_at),
             expires_at: request.expires_at.min(descriptor.expires_at()),
             upload_key: SealSessionSecretKeyV1::generate()?,
             parts: request.clear_layout.parts()?,
@@ -332,5 +335,52 @@ mod tests {
         ));
         assert!(upload.resume_upload(NOW).is_err());
         assert!(upload.check_ready_to_finish(NOW).is_err());
+    }
+
+    /// The minter's Home reads its clock 3 s ahead of this sealer, within the
+    /// contract skew. The session attestation starts at the request, so it
+    /// verifies at the sealer's own reading; one stamped at that reading
+    /// would start before the request and be refused.
+    #[test]
+    fn upload_session_opened_behind_a_minter_clock_ahead_starts_at_the_request() {
+        use elastos_protected_content_contracts::SignedSealSessionAttestationV1;
+        let bundle = pool_bundle(xwing_public_key_from_seed, NOW);
+        let descriptor = pool_descriptor_signed_by(&bundle, 1, NOW, POOL_AUTHORITY_SEED).into();
+        let statement = MintRequestV1 {
+            pool: pool_did(),
+            epoch: bundle.epoch_identity().unwrap(),
+            minter_issuer: runtime_issuer(POOL_AUTHORITY_SEED),
+            content_access_id: ContentAccessIdV1::new([0x12; 16]).unwrap(),
+            clear_layout: ClearLayoutV1::Object {
+                content_type: "application/pdf".into(),
+                length: 16,
+            },
+            request_nonce: [0x42; 16],
+            issued_at: NOW + 3,
+            expires_at: NOW + 60,
+        };
+        let signature =
+            signing_key(POOL_AUTHORITY_SEED).sign(&statement.canonical_bytes().unwrap());
+        let request = SignedMintRequestV1::new(statement, signature.to_bytes()).unwrap();
+        let sealer = node_public_key(1);
+        let mut upload = RemoteSealUploadV1::open(&request, &descriptor, sealer, NOW).unwrap();
+        let attest = |statement: SealSessionAttestationV1| {
+            let signature = signing_key(1).sign(&statement.canonical_bytes().unwrap());
+            SignedSealSessionAttestationV1::new(statement, signature.to_bytes()).unwrap()
+        };
+        let statement = upload.attestation_statement().unwrap();
+        assert_eq!(statement.issued_at, NOW + 3);
+        let session_id = statement.seal_session_id;
+        attest(statement.clone())
+            .verify_for_upload(&request, &descriptor, sealer, session_id, NOW)
+            .unwrap();
+        let mut at_reading = statement;
+        at_reading.issued_at = NOW;
+        assert!(attest(at_reading)
+            .verify_for_upload(&request, &descriptor, sealer, session_id, NOW)
+            .is_err());
+        // The session's own checks keep the actual reading.
+        assert_eq!(upload.resume_upload(NOW).unwrap(), None);
+        assert!(upload.resume_upload(NOW + 60).is_err());
     }
 }

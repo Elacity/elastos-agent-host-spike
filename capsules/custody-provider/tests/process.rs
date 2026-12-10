@@ -1332,6 +1332,38 @@ mod pool_release {
             .verify_for_request_at(&descriptor, &request, selected, now_unix_seconds())
             .unwrap();
         assert_eq!(statement, &completion);
+        // The Runtime stamps a completion once and retries with it. A stamp up
+        // to the contract skew after this node's reading (the clock stepped
+        // back after publication, or the session started at a minter clock
+        // ahead) is still signed; a later one is refused.
+        let skew = elastos_protected_content_contracts::RIGHTS_CLOCK_SKEW_SECS;
+        let stamped_at = |completed_at| SealCompletedV1 {
+            completed_at,
+            ..completion.clone()
+        };
+        let ahead = loaded
+            .sign_remote_seal_completion(
+                pool_did(),
+                &descriptor,
+                &request,
+                stamped_at(now + skew),
+                now,
+            )
+            .unwrap();
+        let (ahead, _) = ahead
+            .verify_for_request_at(&descriptor, &request, selected, now)
+            .unwrap();
+        assert_eq!(ahead.completed_at, now + skew);
+        assert_eq!(
+            loaded.sign_remote_seal_completion(
+                pool_did(),
+                &descriptor,
+                &request,
+                stamped_at(now + skew + 1),
+                now,
+            ),
+            Err(CustodyProviderStateRootError::Conflict)
+        );
         let mut changed = completion;
         changed.content_key_commitment = Digest32::new([0x70; 32]);
         assert_eq!(
@@ -1344,6 +1376,78 @@ mod pool_release {
         let fixture = pool_release_fixture(&spec);
         let (request, response) = node.release_fixture(&fixture);
         assert_eq!(contributions_of(&request, &response).len(), 1);
+    }
+
+    /// The minter's Home reads its clock 3 s ahead of this sealer, within the
+    /// contract skew. The share authorization starts at the mint request and
+    /// verifies at the sealer's own reading; one stamped at that reading
+    /// would start before the request and be refused.
+    #[test]
+    fn remote_share_authorization_behind_a_minter_clock_ahead_starts_at_the_request() {
+        use elastos_protected_content_contracts::test_fixtures::{
+            pool_descriptor_signed_by, pool_did, POOL_AUTHORITY_SEED,
+        };
+        use elastos_protected_content_contracts::{
+            ClearLayoutV1, MintRequestV1, SignedMintRequestV1,
+            SignedPoolProvisioningAuthorizationV1,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let node = PoolNode::start(temp.path(), None, None, false);
+        let root = fs::canonicalize(temp.path())
+            .unwrap()
+            .join("providers")
+            .join(format!(
+                "provider-{:02x}-{POOL_NODE:02x}",
+                CUSTODY_KEY_SEED_BASE + POOL_NODE
+            ));
+        let loaded = load_state_from_root(&root).unwrap();
+        let now = node.now + 10;
+        let descriptor =
+            pool_descriptor_signed_by(&node.bundle, 3, node.now, POOL_AUTHORITY_SEED).into();
+        let mint = MintRequestV1 {
+            pool: pool_did(),
+            epoch: node.bundle.epoch_identity().unwrap(),
+            minter_issuer: runtime_issuer(POOL_AUTHORITY_SEED),
+            content_access_id: policy_body().content_access_id(),
+            clear_layout: ClearLayoutV1::Object {
+                content_type: "application/pdf".into(),
+                length: 4096,
+            },
+            request_nonce: [0x52; 16],
+            issued_at: now + 3,
+            expires_at: now + 200,
+        };
+        let mint_signature = node_signing_key(POOL_AUTHORITY_SEED)
+            .sign(&mint.canonical_bytes().unwrap())
+            .to_bytes();
+        let request = SignedMintRequestV1::new(mint, mint_signature).unwrap();
+        let authorized = loaded
+            .authorize_remote_share(
+                pool_did(),
+                &descriptor,
+                &request,
+                &node.key_envelope,
+                runtime_issuer(0x55),
+                now,
+            )
+            .unwrap();
+        assert_eq!(authorized.statement().issued_at, now + 3);
+        authorized
+            .verify_for_mint_request(&descriptor, &request, &node.key_envelope, now)
+            .unwrap();
+        let mut at_reading = authorized.statement().clone();
+        at_reading.issued_at = now;
+        let signature = node_signing_key(POOL_NODE)
+            .sign(&at_reading.canonical_bytes().unwrap())
+            .to_bytes();
+        assert!(
+            SignedPoolProvisioningAuthorizationV1::new(at_reading, signature)
+                .unwrap()
+                .verify_for_mint_request(&descriptor, &request, &node.key_envelope, now)
+                .is_err()
+        );
+        node.provider.stop();
     }
 
     #[test]
@@ -1365,6 +1469,48 @@ mod pool_release {
         let two = pool_release_fixture(&spec);
         let (request, response) = node.release_fixture(&two);
         assert_eq!(contributions_of(&request, &response).len(), 2);
+        node.provider.stop();
+    }
+
+    /// A buyer Home whose clock runs the allowed skew ahead of this node signs
+    /// its rights decision from that clock. Over IPC the provider issues the
+    /// pool contributions from the decision's start, not from its own earlier
+    /// reading, so the release succeeds instead of failing the decision window.
+    #[test]
+    fn v2_release_behind_a_buyer_clock_ahead_starts_at_the_decision() {
+        use elastos_protected_content_contracts::{
+            NodeRightsDecisionStatementV1, RIGHTS_CLOCK_SKEW_SECS,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut node = PoolNode::start(temp.path(), None, None, true);
+        let fixture = pool_release_fixture(&node.spec());
+        let operation = fixture.authenticated();
+        // `node.now` is ten seconds before the provider's first reading.
+        let ahead = node.now + 10 + RIGHTS_CLOCK_SKEW_SECS;
+        let usual =
+            signed_node_rights_decision(&operation, POOL_NODE, RightsDecisionV1::Allowed, node.now);
+        let statement = NodeRightsDecisionStatementV1::new(
+            operation.operation_hash(),
+            operation.rights_request_hash(),
+            operation.binding().clone(),
+            operation.action(),
+            node_public_key(POOL_NODE),
+            RightsDecisionV1::Allowed,
+            Digest32::new([0x90; 32]),
+            ahead,
+            usual.statement().expires_at(),
+        )
+        .unwrap();
+        let signature = node_signing_key(POOL_NODE)
+            .sign(&statement.canonical_bytes().unwrap())
+            .to_bytes()
+            .to_vec();
+        let decision = SignedNodeRightsDecisionV1::new(statement, signature).unwrap();
+        let (request, response) = node.release(&fixture.operation, &decision);
+        let contributions = contributions_of(&request, &response);
+        assert_eq!(contributions.len(), 1);
+        assert!(contributions[0].statement().issued_at() >= ahead);
         node.provider.stop();
     }
 

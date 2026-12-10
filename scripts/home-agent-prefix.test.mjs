@@ -38,7 +38,7 @@ test("the head stays put when a note changes", () => {
 
 test("the prompt cache stays off", () => {
   const source = readFileSync(
-    new URL("../capsules/model-provider/src/local_llama.rs", import.meta.url),
+    new URL("../elastos/crates/elastos-common/src/local_engine.rs", import.meta.url),
     "utf8",
   );
   assert.match(

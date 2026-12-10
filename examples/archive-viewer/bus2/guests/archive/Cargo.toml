@@ -1,0 +1,20 @@
+[package]
+name = "archive-bus2-guest"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Read-only Archive Manager guest built against the elastos:bus@2.0.0 world.
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+archive-viewer = { path = "../../..", default-features = false }
+elastos-frame-rules = { path = "../../../../../elastos/crates/elastos-frame-rules" }
+serde_json = "1"
+wit-bindgen = { version = "=0.60.0", default-features = false, features = ["macros", "async", "realloc"] }
+
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }

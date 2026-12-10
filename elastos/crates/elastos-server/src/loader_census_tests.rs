@@ -109,23 +109,26 @@ fn rows() -> Vec<Row> {
             "P2-8",
             1,
         ),
+        // Both model wrappers delegate to spawn_model_checked. Keep the retired
+        // command rows at zero: a direct Command builder makes them fail. The
+        // checked OS launch sites retain their own rows below and above.
         row(
             "elastos-runtime/src/provider/bridge.rs",
             "spawn_confined_model_linux",
             "command",
             "host process",
-            "CID+DID",
-            "P2-8",
-            1,
+            "admitted rights+checked directory+bound executable",
+            "B3 S10",
+            0,
         ),
         row(
             "elastos-runtime/src/provider/bridge.rs",
-            "spawn_confined_model_with_engine_bundle",
+            "spawn_confined_model",
             "command",
             "host process",
-            "CID+DID",
-            "P2-8",
-            1,
+            "admitted rights+checked directory+bound executable",
+            "B3 S10",
+            0,
         ),
         row(
             "elastos-runtime/src/provider/bridge.rs",
@@ -248,6 +251,26 @@ fn rows() -> Vec<Row> {
         row(
             "elastos-server/src/api/gateway_server.rs",
             "detect_advertisable_ips",
+            "command",
+            "host process",
+            "none",
+            "P2-8",
+            1,
+        ),
+        // `elastos build-capsule` runs cargo from PATH without byte admission.
+        row(
+            "elastos-server/src/build_cmd.rs",
+            "cargo",
+            "command",
+            "host process",
+            "none",
+            "P2-8",
+            1,
+        ),
+        // The same command asks rustc for its sysroot, also from PATH.
+        row(
+            "elastos-server/src/build_cmd.rs",
+            "rustc_sysroot",
             "command",
             "host process",
             "none",
@@ -634,7 +657,7 @@ fn rows() -> Vec<Row> {
             "verify_capsule_signature",
             "release capsule",
             "release capsule",
-            "CID+DID",
+            "CID+DID+closure",
             "P2-2",
             1,
         ),
@@ -1269,32 +1292,57 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
         (
             "elastos-runtime/src/provider/bridge.rs",
             "spawn_confined_model_linux",
-            "verify_at_spawn_blocking()",
+            "Self::spawn_model_checked(binary, config).await?",
         ),
         (
             "elastos-runtime/src/provider/bridge.rs",
-            "spawn_confined_model_linux",
-            "Command::new(prepared.exec_path())",
+            "spawn_confined_model",
+            "Self::spawn_model_checked(binary, config).await?",
         ),
         (
             "elastos-runtime/src/provider/bridge.rs",
-            "spawn_confined_model_linux",
-            "Self::spawn_command(",
+            "spawn_model_checked",
+            "super::child::start(super::child::ChildSpec {",
         ),
         (
             "elastos-runtime/src/provider/bridge.rs",
-            "spawn_confined_model_with_engine_bundle",
-            "verify_at_spawn_blocking()",
+            "spawn_model_checked",
+            "let executable = binary.duplicate();",
         ),
         (
             "elastos-runtime/src/provider/bridge.rs",
-            "spawn_confined_model_with_engine_bundle",
-            "command.arg(\"-p\").arg(policy).arg(prepared.exec_path())",
+            "spawn_model_checked",
+            "tokio::task::spawn_blocking(",
         ),
         (
-            "elastos-runtime/src/provider/bridge.rs",
-            "spawn_confined_model_with_engine_bundle",
-            "Self::spawn_command(",
+            "elastos-runtime/src/provider/child.rs",
+            "start",
+            "os_entry::start_generic_child(spec)?",
+        ),
+        (
+            "elastos-runtime/src/provider/os_entry.rs",
+            "start_generic_child",
+            "failure_record::start_generic(spec)",
+        ),
+        (
+            "elastos-runtime/src/provider/os_entry.rs",
+            "start_generic_child",
+            "super::child::macos_start(spec)",
+        ),
+        (
+            "elastos-runtime/src/provider/failure_record.rs",
+            "start_generic",
+            "preexec_installer::prepare_model(&admitted, inputs, verified.exec_path())",
+        ),
+        (
+            "elastos-runtime/src/provider/failure_record.rs",
+            "start_generic",
+            "verify_at_spawn()",
+        ),
+        (
+            "elastos-runtime/src/provider/child_macos.rs",
+            "macos_start",
+            "spec.executable.verify_at_spawn()?",
         ),
         (
             "elastos-runtime/src/provider/bridge.rs",
@@ -1639,7 +1687,9 @@ fn binds() -> Vec<Bind> {
                 "refresh_support",
                 "run_with_data_dir",
             ];
-            let needle = if agent_host.contains(&row.function) {
+            let needle = if row.function == "verify_capsule_signature" {
+                "verify_installed_release_capsule("
+            } else if agent_host.contains(&row.function) {
                 "verify_bundle_closure("
             } else if release_artifact.contains(&row.function) {
                 "verify_release_artifact_closure_async("
@@ -1660,6 +1710,26 @@ fn binds() -> Vec<Bind> {
         call: String::new(),
         needle: "close_walked_launch(".to_owned(),
     });
+    for (function, needle) in [
+        (
+            "verify_installed_release_capsule",
+            "judge_installed_closure(",
+        ),
+        (
+            "verify_installed_launch_closure",
+            "judge_installed_closure(",
+        ),
+        ("judge_staged_capsule", "judge_installed_closure("),
+        ("verify_kept_release_closures", "judge_installed_closure("),
+        ("judge_installed_closure", "admit_capsule("),
+    ] {
+        binds.push(Bind {
+            file: "elastos-server/src/setup.rs",
+            function,
+            call: String::new(),
+            needle: needle.to_string(),
+        });
+    }
     // Folder walk, the unpinned-requirement name, the publisher DID check,
     // and the slot-accept check. The refusal text is a string, so code-only
     // blanks it; `requirement.name` is the value that refusal formats.
@@ -1762,11 +1832,16 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
     let install_pin = "verify_bundle_closure(";
     let release_pin = "verify_release_artifact_closure_async(";
     let is_closure = |bind: &Bind| {
-        bind.needle == start_pin || bind.needle == install_pin || bind.needle == release_pin
+        matches!(
+            bind.needle.as_str(),
+            "verify_installed_release_capsule(" | "judge_installed_closure(" | "admit_capsule("
+        ) || bind.needle == start_pin
+            || bind.needle == install_pin
+            || bind.needle == release_pin
     };
     let binds = binds();
     let closure = binds.iter().filter(|bind| is_closure(bind)).count();
-    assert_eq!(closure, 14, "a closure row was added or dropped");
+    assert_eq!(closure, 20, "a closure row was added or dropped");
     let closure_calls: BTreeSet<_> = binds
         .iter()
         .filter(|bind| is_closure(bind))
@@ -1774,7 +1849,7 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
         .collect();
     assert_eq!(
         closure_calls.len(),
-        14,
+        20,
         "a closure bind dropped its call key: {closure_calls:?}"
     );
     assert_eq!(
@@ -1834,7 +1909,7 @@ fn each_bound_needle_stripped_from_a_copy_makes_the_binder_refuse() {
     let binds = binds();
     assert_eq!(
         binds.len(),
-        24,
+        30,
         "a bound row or needle was added or dropped"
     );
     for bind in &binds {
