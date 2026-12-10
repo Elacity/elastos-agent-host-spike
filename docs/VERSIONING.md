@@ -355,8 +355,15 @@ The signer derives both lists from verified components. Records name the
 capsule's declared version and stay byte-identical while its bytes and identity
 stay unchanged. A folder beyond the 64 MiB walk budget or the 174-leaf per-file
 UnixFS limit installs and passes release-closure checks using the archive CID as
-its bundle CID. Component launch (`walk_folder_start`) refuses such a folder
-until archive verification at launch is added in a follow-up. Two empty lists
+its bundle CID. At launch, Runtime checks the cached archive against the signed
+size and SHA-256. For a raw CID, Runtime compares its digest with that SHA-256.
+For a dag-pb CID, Runtime rebuilds the CID with Kubo's balanced UnixFS layout.
+It uses 256 KiB chunks, up to 174 links per node, and dag-pb leaves for the
+release import's CIDv0. For CIDv1, it checks the raw-leaf and dag-pb leaf profiles.
+Runtime compares the result with the signed bundle CID and refuses other codecs. It compares the installed tree and its receipts with
+the archive, loads the component from the verified archive bytes, and checks
+its release dependencies with the walk budget left after counting the tree. Folders
+within the walk limits still launch through the folder walk. Two empty lists
 describe a release with zero capsule rows. A Home whose release lacks v2 records
 requires an update before capsule admission.
 

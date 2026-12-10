@@ -1185,7 +1185,24 @@ pub async fn start_approved_provider_bundle(
     data_dir: &Path,
     cid: &str,
 ) -> anyhow::Result<ApprovedProviderStart> {
-    use crate::bundle_admission::{self, BundleKind, BUNDLE_WALK_BUDGET};
+    start_approved_provider_bundle_within(
+        runtime,
+        registry,
+        data_dir,
+        cid,
+        crate::bundle_admission::BUNDLE_WALK_BUDGET,
+    )
+    .await
+}
+
+pub(crate) async fn start_approved_provider_bundle_within(
+    runtime: &Runtime,
+    registry: &Arc<ProviderRegistry>,
+    data_dir: &Path,
+    cid: &str,
+    budget: elastos_bundle_identity::Budget,
+) -> anyhow::Result<ApprovedProviderStart> {
+    use crate::bundle_admission::{self, BundleKind};
     use elastos_bundle_identity::{LabCid, MANIFEST_FILE};
     use sha2::{Digest, Sha256};
     static LAUNCH_ID: AtomicU64 = AtomicU64::new(1);
@@ -1202,7 +1219,7 @@ pub async fn start_approved_provider_bundle(
         .await?;
     let cid: LabCid = cid.parse()?;
     let slot = bundle_admission::bundle_slot(data_dir, &cid);
-    let walked = bundle_admission::walk_folder(&slot, BUNDLE_WALK_BUDGET)?;
+    let walked = bundle_admission::walk_folder(&slot, budget)?;
     anyhow::ensure!(walked.bundle.cid() == cid, "provider_bundle_cid_mismatch");
     let trust = runtime.signature_verifier().await;
     let accepted = bundle_admission::check_bundle_signature(
@@ -1223,7 +1240,7 @@ pub async fn start_approved_provider_bundle(
         &admitted.manifest.name,
         manifest_bytes,
         &trust,
-        bundle_admission::budget_after(BUNDLE_WALK_BUDGET, &walked.report),
+        bundle_admission::budget_after(budget, &walked.report),
         data_dir,
     )
     .await?;
@@ -2122,17 +2139,10 @@ mod startup_wiring_tests {
 
     #[test]
     fn scheme_claim_is_before_spawn() {
-        let text = include_str!("provider_install.rs");
-        let start = text
-            .find("fn start_approved_provider_bundle")
-            .expect("start");
-        let body = &text[start..];
-        let end = body[1..]
-            .find("\nfn ")
-            .or_else(|| body[1..].find("\npub async fn "))
-            .map(|index| index + 1)
-            .unwrap_or(body.len());
-        let body = &body[..end];
+        let body = source_fn(
+            include_str!("provider_install.rs"),
+            "pub(crate) async fn start_approved_provider_bundle_within(",
+        );
         let closure = body.find("admit_pinned_closure(").expect("closure");
         let unlock_trust = body.find("drop(trust)").expect("release trust guard");
         let lock_running = body
@@ -2272,7 +2282,7 @@ mod startup_wiring_tests {
     fn approved_bundle_requires_the_private_copy() {
         let body = source_fn(
             include_str!("provider_install.rs"),
-            "pub async fn start_approved_provider_bundle",
+            "pub(crate) async fn start_approved_provider_bundle_within(",
         );
         let home = body.find("with_home_data_dir(").expect("home");
         let copy = body

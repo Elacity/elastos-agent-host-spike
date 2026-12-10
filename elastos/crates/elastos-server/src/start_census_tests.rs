@@ -400,7 +400,7 @@ fn places() -> Vec<Place> {
         ),
         place(
             "elastos-server/src/provider_install.rs",
-            "start_approved_provider_bundle",
+            "start_approved_provider_bundle_within",
             [spawn.as_str(), "_confined"].concat(),
             1,
             "P2-10: signed bundle+closure, signed approval, confined executable",

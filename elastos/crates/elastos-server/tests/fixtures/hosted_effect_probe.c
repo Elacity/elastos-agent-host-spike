@@ -4,6 +4,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <fcntl.h>
 
 static int nibble(char value) {
     if (value >= '0' && value <= '9') return value - '0';
@@ -12,6 +13,14 @@ static int nibble(char value) {
 }
 
 int main(void) {
+#ifdef __APPLE__
+    /* Exercise the explicit loader read under the final provider allow-list. */
+    int loader = open("/usr/lib/dyld", O_RDONLY);
+    if (loader < 0) return 11;
+    char byte;
+    if (read(loader, &byte, 1) != 1) { close(loader); return 12; }
+    close(loader);
+#endif
     char line[32768];
     while (fgets(line, sizeof(line), stdin)) {
         if (strstr(line, "\"op\":\"init\"") ||

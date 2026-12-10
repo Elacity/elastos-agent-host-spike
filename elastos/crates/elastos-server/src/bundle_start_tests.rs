@@ -7222,6 +7222,22 @@ int main(void) {
             signed(&cid, &key(144)),
         )
         .unwrap();
+        // Exercise the closure's root guard independently of manifest admission.
+        let trust = home.runtime.signature_verifier().await;
+        let error = crate::bundle_admission::admit_pinned_closure(
+            &parsed,
+            manifest["name"].as_str().unwrap(),
+            manifest.to_string().as_bytes(),
+            &trust,
+            BUNDLE_WALK_BUDGET,
+            &home.data(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), "bundle_requirement_unpinned");
+        drop(trust);
+
+        // The stored-bundle start refuses this root at admit_bundle_manifest.
         let registry = Arc::new(ProviderRegistry::new());
         register_bundle_cleanup(&heavy, &home, &registry);
         refused(&home, &registry, &cid, "bundle_requirement_unpinned").await;
@@ -7269,33 +7285,34 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn provider_pins_use_only_the_budget_left_by_the_root() {
-        let _heavy = crate::test_support::enter_heavy_test().await;
-        let (home, provider, _) = pinned_fixture(&manifest("member"), "member", "pin-budget").await;
+        let heavy = crate::test_support::enter_heavy_test().await;
+        let scheme = "pin-budget";
+        let (home, provider, _) = pinned_fixture(&manifest("member"), "member", scheme).await;
         let data = home.data();
-        let cid = provider.parse().unwrap();
-        for max_entries in [4, 3] {
-            let budget = Budget {
-                max_entries,
-                ..BUNDLE_WALK_BUDGET
-            };
-            let root =
-                crate::bundle_admission::walk_folder(&bundle_slot(&data, &cid), budget).unwrap();
-            let trust = home.runtime.signature_verifier().await;
-            let result = crate::bundle_admission::admit_pinned_closure(
-                &cid,
-                root.bundle.manifest_name(),
-                root.bundle.entry("capsule.json").unwrap(),
-                &trust,
-                crate::bundle_admission::budget_after(budget, &root.report),
+        let registry = Arc::new(ProviderRegistry::new());
+        register_bundle_cleanup(&heavy, &home, &registry);
+        // Each bundle has two entries. Both fit alone, but not in one walk budget.
+        let budget = Budget {
+            max_entries: 3,
+            ..BUNDLE_WALK_BUDGET
+        };
+        let error = crate::test_support::on_provider_runtime(
+            install::start_approved_provider_bundle_within(
+                &home.runtime,
+                &registry,
                 &data,
-            )
-            .await;
-            if max_entries == 4 {
-                result.unwrap();
-            } else {
-                assert_eq!(result.unwrap_err().code(), "bundle_walk_over_budget");
-            }
-        }
+                &provider,
+                budget,
+            ),
+        )
+        .await
+        .unwrap_err();
+        let reason = format!("{error:#}");
+        assert!(reason.contains("bundle_walk_over_budget"), "{reason}");
+        assert!(reason.contains("(requirement member)"), "{reason}");
+        assert!(registry.schemes().await.is_empty());
+        assert!(!data.join(format!("provider-{provider}")).exists());
+        assert!(!elastos_runtime::provider::provider_scheme_interned(scheme));
     }
 
     async fn probe(registry: &ProviderRegistry) -> libc::pid_t {
