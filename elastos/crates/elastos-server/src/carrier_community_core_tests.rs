@@ -632,8 +632,17 @@ async fn community_core_real_failed_rejoin_after_sender_removal_rebuilds_and_del
     posts.unwrap();
 }
 
+const COMMUNITY_CORE_OWNED_SOCKETS: &str = "COMMUNITY_CORE_OWNED_SOCKETS";
+
 #[tokio::test]
 async fn community_core_real_more_than_120_rebuilds_release_owned_resources() {
+    // Other tests in this process open sockets into the same fd table.
+    // The rebuild loop and the socket bound run in a child that has only
+    // this test, so the count is the sockets this fixture's process owns.
+    if std::env::var_os(COMMUNITY_CORE_OWNED_SOCKETS).is_none() {
+        run_owned_socket_measurement();
+        return;
+    }
     let f = Fixture::start().await;
     f.exchange("initial actor").await.unwrap();
     let mut watchdog =
@@ -761,16 +770,9 @@ async fn community_core_real_more_than_120_rebuilds_release_owned_resources() {
         connections_closed,
         "only the current gossip connection remains"
     );
-    if let (Some(before), Some(after)) = (before_sockets, after_sockets) {
-        // /proc/self/fd includes sockets from parallel tests. Allow a fixed
-        // 16-socket scheduling margin (observed noise: 1-5), well below the
-        // >120 rebuilds: leaking even one socket per rebuild still fails.
-        // Fixture-owned actor, task, connection and lookup checks stay exact.
-        assert!(
-            after.saturating_sub(before) <= 16,
-            "socket descriptors stay bounded (growth <= 16): {before} -> {after}"
-        );
-    }
+    // The child fd table is only this test. The margin stays 16, below one
+    // socket on each of the >120 rebuilds, so a per-rebuild leak still fails.
+    assert_owned_socket_growth(before_sockets, after_sockets);
     assert!(rebuilt > 120, "rebuilds continue:{rebuilt}");
     assert_eq!(
         (lookups, receivers, senders),
@@ -873,10 +875,75 @@ async fn community_core_real_log_rate_keeps_the_reason_without_private_text() {
     assert!(logs.lines().all(|line| line.len() < 256));
 }
 
+fn run_owned_socket_measurement() {
+    let test = format!(
+        "{}::community_core_real_more_than_120_rebuilds_release_owned_resources",
+        module_path!().split_once("::").unwrap().1
+    );
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .env(COMMUNITY_CORE_OWNED_SOCKETS, "1")
+        .args(["--exact", test.as_str(), "--nocapture", "--test-threads=1"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let passed = stdout.contains("test result: ok. 1 passed")
+        || stderr.contains("test result: ok. 1 passed");
+    let measured = stdout
+        .lines()
+        .chain(stderr.lines())
+        .find(|line| line.contains("community-core owned sockets "));
+    if let Some(line) = measured {
+        println!("{line}");
+    }
+    let need_measure = matches!(std::env::consts::OS, "linux" | "macos");
+    assert!(
+        output.status.success() && passed && (!need_measure || measured.is_some()),
+        "owned-socket child {test} failed: {}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+        output.status,
+        child_output_tail(&stdout),
+        child_output_tail(&stderr),
+    );
+}
+
+fn child_output_tail(text: &str) -> &str {
+    const LIMIT: usize = 4_000;
+    if text.len() <= LIMIT {
+        return text;
+    }
+    let start = text.floor_char_boundary(text.len() - LIMIT);
+    &text[start..]
+}
+
+fn assert_owned_socket_growth(before: Option<usize>, after: Option<usize>) {
+    match (std::env::consts::OS, before, after) {
+        ("linux" | "macos", Some(before), Some(after)) => {
+            assert!(
+                before > 0,
+                "the fixture owns sockets before the rebuilds: {before}"
+            );
+            assert!(
+                after.saturating_sub(before) <= 16,
+                "socket descriptors stay bounded (growth <= 16): {before} -> {after}"
+            );
+            println!("community-core owned sockets {before} -> {after}");
+        }
+        ("linux" | "macos", _, _) => {
+            panic!("this fixture's socket descriptors could not be read");
+        }
+        _ => {}
+    }
+}
+
 fn open_socket_count(platform: &str) -> Option<usize> {
-    if platform != "linux" {
+    if platform != std::env::consts::OS {
         return None;
     }
+    host_open_socket_count()
+}
+
+#[cfg(target_os = "linux")]
+fn host_open_socket_count() -> Option<usize> {
     Some(
         std::fs::read_dir("/proc/self/fd")
             .ok()?
@@ -884,6 +951,28 @@ fn open_socket_count(platform: &str) -> Option<usize> {
             .filter(|target| target.to_string_lossy().starts_with("socket:"))
             .count(),
     )
+}
+
+#[cfg(target_os = "macos")]
+fn host_open_socket_count() -> Option<usize> {
+    use std::os::unix::fs::FileTypeExt;
+    let mut count = 0usize;
+    let mut saw_fd = false;
+    for entry in std::fs::read_dir("/dev/fd").ok()?.flatten() {
+        saw_fd = true;
+        if entry
+            .metadata()
+            .is_ok_and(|meta| meta.file_type().is_socket())
+        {
+            count += 1;
+        }
+    }
+    saw_fd.then_some(count)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn host_open_socket_count() -> Option<usize> {
+    None
 }
 
 #[tokio::test]
