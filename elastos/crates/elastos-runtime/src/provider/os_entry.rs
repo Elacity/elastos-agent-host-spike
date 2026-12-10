@@ -198,6 +198,10 @@ pub(super) fn start_generic_child(
             failure_record::LaunchError::ChildFailed { pid, reason } => {
                 format!("{reason} (child pid {pid})")
             }
+            failure_record::LaunchError::ExitedBeforeCheck { pid, code } => {
+                let reason = failure_record::exited_before_check_reason(code);
+                format!("{reason} (child pid {pid})")
+            }
         })
     }
     #[cfg(all(not(elastos_unsupported_os_check), target_os = "macos"))]
@@ -501,6 +505,10 @@ fn dispatch(
         failure_record::LaunchError::ChildFailed { pid, reason } => {
             format!("{reason} (child pid {pid})")
         }
+        failure_record::LaunchError::ExitedBeforeCheck { pid, code } => {
+            let reason = failure_record::exited_before_check_reason(code);
+            format!("{reason} (child pid {pid})")
+        }
     })?;
     Ok(Launched {
         pid,
@@ -647,8 +655,9 @@ pub(super) fn macos_close_descriptors(command: &mut std::process::Command) -> Re
             std::io::Error::last_os_error()
         ));
     }
+    // An open descriptor can be above the current soft limit.
     let max_fd = macos_fd_sweep_limit(
-        unsafe { limit.assume_init() }.rlim_cur,
+        unsafe { limit.assume_init() }.rlim_max,
         macos_maxfilesperproc(),
     )?;
     // The child's stdio is already mapped when pre_exec runs. Mark every
@@ -705,14 +714,14 @@ pub(super) fn macos_maxfilesperproc() -> Result<libc::rlim_t, String> {
 
 #[cfg(all(not(elastos_unsupported_os_check), target_os = "macos"))]
 fn macos_fd_sweep_limit(
-    soft: libc::rlim_t,
+    hard: libc::rlim_t,
     maxfilesperproc: Result<libc::rlim_t, String>,
 ) -> Result<i32, String> {
     let maxfilesperproc = maxfilesperproc?;
     if maxfilesperproc == 0 || maxfilesperproc > i32::MAX as libc::rlim_t {
         return Err("provider start is refused: kern.maxfilesperproc has an invalid value".into());
     }
-    Ok(soft.min(maxfilesperproc) as i32)
+    Ok(hard.min(maxfilesperproc) as i32)
 }
 
 #[cfg(all(not(elastos_unsupported_os_check), target_os = "macos"))]
@@ -1023,7 +1032,7 @@ mod tests {
 
     #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
     #[test]
-    fn macos_fd_sweep_limit_keeps_small_soft_limit() {
+    fn macos_fd_sweep_limit_keeps_small_hard_limit() {
         assert_eq!(macos_fd_sweep_limit(1024, Ok(184_320)), Ok(1024));
     }
 
@@ -3110,6 +3119,7 @@ fn main() {
             .block_on(super::super::ProviderBridge::spawn_custody_provision(
                 &super::super::CheckedExecutable::for_test(&bin),
                 &data,
+                "inactive",
                 &issuer,
                 8 * 1024,
                 std::time::Duration::from_secs(5),
@@ -3272,6 +3282,7 @@ fn main() {
                 .block_on(super::super::ProviderBridge::spawn_custody_provision(
                     &super::super::CheckedExecutable::for_test(&bin),
                     &data,
+                    "inactive",
                     &issuer,
                     8 * 1024,
                     std::time::Duration::from_secs(5),

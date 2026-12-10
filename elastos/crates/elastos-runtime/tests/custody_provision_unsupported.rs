@@ -11,6 +11,7 @@ async fn custody_provision_os_refusal_names_the_helper_before_start() {
     let error = ProviderBridge::spawn_custody_provision(
         &checked,
         temp.path(),
+        "inactive",
         "0x00",
         8192,
         std::time::Duration::from_secs(5),

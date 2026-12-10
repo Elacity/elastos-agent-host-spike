@@ -1586,6 +1586,7 @@ impl ProviderBridge {
     pub async fn spawn_custody_provision(
         binary_path: &CheckedExecutable,
         data_dir: &Path,
+        root_path: &str,
         issuer_hex: &str,
         output_limit: usize,
         timeout: std::time::Duration,
@@ -1595,8 +1596,19 @@ impl ProviderBridge {
         use tokio::io::AsyncReadExt;
 
         let data_dir = std::fs::canonicalize(data_dir).map_err(|err| err.to_string())?;
-        let state =
-            super::init_base_path(super::rights_table::RuntimeProviderId::Custody, &data_dir);
+        if root_path != "inactive"
+            && !root_path.strip_prefix("pools/").is_some_and(|hex| {
+                hex.len() == 64
+                    && hex
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            })
+        {
+            return Err("custody-provider provisioning refused: invalid custody root".into());
+        }
+        let state = data_dir
+            .join(super::CUSTODY_FENCE_ROOT_RELATIVE)
+            .join(root_path);
         let state = CString::new(state.as_os_str().as_bytes()).map_err(|err| err.to_string())?;
         let issuer = CString::new(issuer_hex).map_err(|err| err.to_string())?;
         let authority = ProviderAuthority {

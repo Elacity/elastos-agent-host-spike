@@ -817,18 +817,28 @@ pub(super) fn provision_custody_node_public_receipt(
 
 #[cfg(unix)]
 fn fenced_custody_provision_stdout(binary: &Path, state_root: &Path, issuer_hex: &str) -> Vec<u8> {
-    let data_dir = state_root
+    let fence = Path::new(elastos_runtime::provider::CUSTODY_FENCE_ROOT_RELATIVE);
+    let fence_root = state_root
         .ancestors()
-        .nth(3)
-        .expect("custody data directory")
-        .to_path_buf();
+        .skip(1)
+        .find(|path| path.ends_with(fence))
+        .expect("custody fence root");
+    let data_dir = fence_root
+        .ancestors()
+        .nth(fence.components().count())
+        .expect("custody data directory");
+    let root_path = state_root
+        .strip_prefix(fence_root)
+        .unwrap()
+        .to_str()
+        .unwrap();
     let checksum = format!(
         "sha256:{}",
         hex::encode(sha2::Sha256::digest(std::fs::read(binary).unwrap()))
     );
     let executable = elastos_runtime::provider::CheckedExecutable::pinned(binary, &checksum)
         .unwrap()
-        .with_home_data_dir(&data_dir);
+        .with_home_data_dir(data_dir);
     std::thread::scope(|scope| {
         scope
             .spawn(move || {
@@ -838,7 +848,8 @@ fn fenced_custody_provision_stdout(binary: &Path, state_root: &Path, issuer_hex:
                     .unwrap()
                     .block_on(ProviderBridge::spawn_custody_provision(
                         &executable,
-                        &data_dir,
+                        data_dir,
+                        root_path,
                         issuer_hex,
                         8 * 1024,
                         std::time::Duration::from_secs(5),
@@ -4382,8 +4393,10 @@ impl PoolShareWrapperForTest {
         let _permit = crate::test_support::enter_heavy_test().await;
         let temp = Arc::new(tempfile::tempdir().unwrap());
         _permit.keep_until_released(Arc::clone(&temp));
-        let home = temp.path();
-        let state_root = home.join("protected-content/custody-provider/inactive");
+        // Seatbelt grants the canonical custody directory. Send the probe
+        // that path in Init so it does not have to resolve /var on macOS.
+        let home = fs::canonicalize(temp.path()).unwrap();
+        let state_root = inactive_custody_state_root(&home);
         owner_only_dir(&state_root);
         let answer_path = state_root.join("pool-share-answer.json");
         fs::write(
@@ -4396,7 +4409,7 @@ impl PoolShareWrapperForTest {
         let registry = Arc::new(ProviderRegistry::new());
         let bridge = spawn_fenced_custody(
             &binary,
-            home,
+            &home,
             ProviderConfig {
                 base_path: state_root.to_str().unwrap().to_owned(),
                 ..Default::default()

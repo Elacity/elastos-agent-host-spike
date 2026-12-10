@@ -1558,6 +1558,7 @@ async fn musl_release_helpers_start_under_the_fence() {
     let provisioned = elastos_runtime::provider::ProviderBridge::spawn_custody_provision(
         &pinned(&custody_bin, &data),
         &data,
+        "inactive",
         &issuer,
         8 * 1024,
         std::time::Duration::from_secs(5),

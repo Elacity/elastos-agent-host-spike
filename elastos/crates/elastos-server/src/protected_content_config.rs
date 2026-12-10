@@ -614,7 +614,7 @@ pub(crate) async fn provision_custody_node_at(
     let root = provisioned_custody_root(data_dir, root_path)
         .map_err(|_| anyhow::anyhow!("custody provider state root is unavailable or unsafe"))?;
     let provisioned =
-        provision_custody_node_with_installed_provider(data_dir, &root, issuer).await?;
+        provision_custody_node_with_installed_provider(data_dir, &root, root_path, issuer).await?;
     let descriptor = CustodyNodeDescriptorV1 {
         schema: CUSTODY_NODE_DESCRIPTOR_SCHEMA_V1.to_string(),
         node_public_key_hex: format!("0x{}", hex::encode(provisioned.node_public_key.as_bytes())),
@@ -1485,7 +1485,8 @@ pub(crate) fn ensure_owner_only_dir(path: &Path, label: &str) -> anyhow::Result<
 
 async fn provision_custody_node_with_installed_provider(
     data_dir: &Path,
-    inactive_root: &Path,
+    root: &Path,
+    root_path: &str,
     issuer: RuntimeOperationIssuerKeyV1,
 ) -> anyhow::Result<ProvisionedCustodyProviderPublicKeys> {
     #[cfg(windows)]
@@ -1510,7 +1511,7 @@ async fn provision_custody_node_with_installed_provider(
     prepared.signed_checksum()?;
     #[cfg(unix)]
     let stdout = {
-        ensure_owner_only_dir(inactive_root, "inactive custody provider root")?;
+        ensure_owner_only_dir(root, "custody provider state root")?;
         let checked = elastos_runtime::provider::CheckedExecutable::pinned(
             &binary,
             prepared.signed_checksum()?,
@@ -1520,6 +1521,7 @@ async fn provision_custody_node_with_installed_provider(
         elastos_runtime::provider::ProviderBridge::spawn_custody_provision(
             &checked,
             data_dir,
+            root_path,
             &format!("0x{}", hex::encode(issuer.as_bytes())),
             MAX_CUSTODY_PROVIDER_PROVISION_OUTPUT_BYTES,
             CUSTODY_PROVIDER_PROVISION_TIMEOUT,
@@ -1530,7 +1532,8 @@ async fn provision_custody_node_with_installed_provider(
     #[cfg(not(unix))]
     let stdout: Vec<u8> = {
         let _ = (
-            inactive_root,
+            root,
+            root_path,
             MAX_CUSTODY_PROVIDER_PROVISION_OUTPUT_BYTES,
             CUSTODY_PROVIDER_PROVISION_TIMEOUT,
         );

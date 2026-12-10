@@ -258,4 +258,5 @@
 # cfg gates on checked-executable helpers. Measured with scripts/core-size.py --check.
 # #1879 refresh onto 853667228: main 16921 plus the custody path-allow fence.
 # Measured 16921 -> 17162 (+241) with python3 scripts/core-size.py --check.
-17162
+# +20: validate the custody provision root at the bridge and handle early Linux exits.
+17182
