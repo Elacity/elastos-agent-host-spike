@@ -500,6 +500,7 @@ pub struct Runtime {
     admitted_loads: StdMutex<HashMap<String, Vec<AdmittedLoad>>>,
     /// Reference to the component provider for ABI-specific launch.
     component_provider: Option<Arc<ComponentProvider>>,
+    host_state: Arc<elastos_compute::providers::HostState>,
     /// Per-launch manifest capability ceilings for capsule bridge requests.
     bridge_manifest_capabilities: Arc<StdRwLock<HashMap<String, Vec<AuthorityBound>>>>,
     /// Model-token ceiling for an admitted agent, by capsule id. A missing
@@ -1080,6 +1081,7 @@ async fn settle_instance_authority(
     authority: Option<&InstanceAuthority>,
     capsule_id: &str,
     cause: &str,
+    host_state: Option<&elastos_compute::providers::HostState>,
     guests: Option<&elastos_compute::providers::ComponentProvider>,
 ) -> std::result::Result<(), String> {
     match authority {
@@ -1101,6 +1103,7 @@ async fn settle_instance_authority(
                 authority.revocation_dir(),
                 capsule_id,
                 cause,
+                host_state,
                 guests,
             )
             .await
@@ -2003,6 +2006,7 @@ impl ActivationContextHeld {
                     self.authority.as_ref(),
                     &self.id.0,
                     cause,
+                    Some(self.component.host_state().as_ref()),
                     Some(self.component.as_ref()),
                 )
                 .await;
@@ -2321,13 +2325,16 @@ struct ComponentBridgeTables {
     model_offer_bounds: Arc<StdRwLock<HashMap<String, crate::resource_bridge::ModelOfferBound>>>,
     activation_stops: Arc<StdRwLock<HashMap<String, Arc<ActivationStop>>>>,
     launch_contents: Arc<StdRwLock<HashMap<String, Arc<LaunchContent>>>>,
-    v2_guests: Option<Arc<ComponentProvider>>,
+    host_state: Option<Arc<elastos_compute::providers::HostState>>,
     plan_book: Arc<StdMutex<PlanBook>>,
 }
 
 impl Runtime {
-    /// The v2 guests this runtime hosts. The owner's revoke routes tell them,
-    /// and `elastos serve` hands the same view to the Supervisor.
+    /// Home's shared grant and frame projection, also used by the Supervisor.
+    pub fn host_state(&self) -> Arc<elastos_compute::providers::HostState> {
+        self.host_state.clone()
+    }
+
     pub fn component_guests(&self) -> Option<Arc<ComponentProvider>> {
         self.component_provider.clone()
     }
@@ -2350,6 +2357,7 @@ impl Runtime {
             start_epoch: Arc::new(tokio::sync::Mutex::new(StartEpoch::default())),
             admitted_loads: StdMutex::new(HashMap::new()),
             component_provider: None,
+            host_state: Arc::new(elastos_compute::providers::HostState::new()),
             bridge_manifest_capabilities: Arc::new(StdRwLock::new(HashMap::new())),
             bridge_model_token_ceilings: Arc::new(StdRwLock::new(HashMap::new())),
             model_budget: Arc::new(ModelBudget::new()),
@@ -2385,6 +2393,10 @@ impl Runtime {
             launch_turns: Arc::new(StdMutex::new(HashMap::new())),
             start_epoch: Arc::new(tokio::sync::Mutex::new(StartEpoch::default())),
             admitted_loads: StdMutex::new(HashMap::new()),
+            host_state: component_provider
+                .as_ref()
+                .map(|component| component.host_state())
+                .unwrap_or_default(),
             component_provider,
             bridge_manifest_capabilities: Arc::new(StdRwLock::new(HashMap::new())),
             bridge_model_token_ceilings: Arc::new(StdRwLock::new(HashMap::new())),
@@ -2502,7 +2514,7 @@ impl Runtime {
             model_token_ceiling,
             model_budget,
             stop,
-            v2_guests: tables.v2_guests.clone(),
+            host_state: tables.host_state.clone(),
             plan_book: Some(Arc::clone(&tables.plan_book)),
         }
     }
@@ -2577,7 +2589,7 @@ impl Runtime {
                 model_offer_bounds: self.model_offer_bounds.clone(),
                 activation_stops: self.activation_stops.clone(),
                 launch_contents: self.launch_contents.clone(),
-                v2_guests: Some(component.clone()),
+                host_state: Some(self.host_state()),
                 plan_book: Arc::clone(&self.plan_book),
             };
             let host_handle = tokio::runtime::Handle::current();
@@ -3403,6 +3415,7 @@ impl Runtime {
                 authority.revocation_dir(),
                 &session,
                 cause,
+                Some(self.host_state.as_ref()),
                 guests.as_deref(),
             )
             .await;
@@ -6309,7 +6322,7 @@ pub(crate) mod tests {
             )
             .await
             .unwrap();
-        let unset = super::settle_instance_authority(None, session, "stopped", None).await;
+        let unset = super::settle_instance_authority(None, session, "stopped", None, None).await;
         assert!(unset.is_ok(), "{unset:?}");
         assert!(manager.can_still_validate(&token).await);
         let dir = tempfile::tempdir().unwrap();
@@ -6320,7 +6333,8 @@ pub(crate) mod tests {
             persist_revocations: true,
         };
         let set =
-            super::settle_instance_authority(Some(&authority), session, "stopped", None).await;
+            super::settle_instance_authority(Some(&authority), session, "stopped", None, None)
+                .await;
         assert!(set.is_ok(), "{set:?}");
         assert!(!manager.can_still_validate(&token).await);
     }
@@ -6818,7 +6832,7 @@ pub(crate) mod tests {
                 model_token_ceiling,
                 model_budget,
                 stop: tables.stop,
-                v2_guests: None,
+                host_state: None,
                 plan_book: Some(Arc::clone(&self.plan_book)),
             }
         }
@@ -10172,7 +10186,7 @@ pub(crate) mod tests {
             model_token_ceiling: None,
             model_budget: None,
             stop: None,
-            v2_guests: None,
+            host_state: None,
             plan_book: None,
         };
         let line = serde_json::json!({
