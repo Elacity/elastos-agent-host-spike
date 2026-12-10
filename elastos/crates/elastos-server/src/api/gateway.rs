@@ -1461,6 +1461,10 @@ fn gateway_router_with_api_url(state: GatewayState, gateway_api_url: String) -> 
         .route("/api/apps/home/summary", get(home_summary))
         .route("/api/apps/home/frame", get(home_v2_frame))
         .route(
+            "/api/apps/home/frame/change",
+            post(home_v2_frame_change).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route(
             "/api/apps/home/frame/submit",
             post(home_v2_frame_submit).layer(axum::extract::DefaultBodyLimit::max(
                 crate::api::routes::FRAME_SUBMIT_BODY_LIMIT,

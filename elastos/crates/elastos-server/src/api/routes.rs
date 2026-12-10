@@ -257,6 +257,60 @@ pub(crate) async fn resident_frame_submit(
     }
 }
 
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ResidentFrameChange {
+    app: String,
+    revision: u64,
+    action: String,
+    value: serde_json::Value,
+}
+
+impl ResidentFrameChange {
+    pub(crate) fn parse(body: &[u8]) -> Result<Self, (StatusCode, &'static str)> {
+        let body =
+            std::str::from_utf8(body).map_err(|_| (StatusCode::BAD_REQUEST, "invalid UTF-8"))?;
+        serde_json::from_str(body)
+            .map_err(|_| (StatusCode::BAD_REQUEST, "invalid choice change JSON"))
+    }
+}
+
+pub(crate) async fn resident_frame_change(
+    Extension(runtime): Extension<Arc<Runtime>>,
+    Extension(sessions): Extension<Arc<elastos_runtime::session::SessionRegistry>>,
+    Extension(shells): Extension<crate::api::handlers::attach::AttachShells>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    let principal = match resident_frame_principal(&sessions, &shells, &headers).await {
+        Ok(principal) => principal,
+        Err(refusal) => return refusal.into_response(),
+    };
+    let change = match ResidentFrameChange::parse(&body) {
+        Ok(change) => change,
+        Err(refusal) => return refusal.into_response(),
+    };
+    if !valid_frame_action(&change.app, &change.action) {
+        return (StatusCode::BAD_REQUEST, "invalid app or action").into_response();
+    }
+    let Some(guests) = runtime.component_guests() else {
+        return (StatusCode::CONFLICT, "the app has stopped").into_response();
+    };
+    match guests
+        .change_v2_frame(
+            Some(&principal),
+            &change.app,
+            change.revision,
+            &change.action,
+            &change.value,
+        )
+        .await
+    {
+        Ok(()) => Json(serde_json::json!({ "changed": true })).into_response(),
+        Err(reason) => (StatusCode::CONFLICT, reason).into_response(),
+    }
+}
+
 fn valid_frame_action(app: &str, action: &str) -> bool {
     !app.is_empty() && app.len() <= 128 && !action.is_empty() && action.len() <= 64
 }

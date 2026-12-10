@@ -27,7 +27,7 @@ import {
   createHomeAuthorityCheck,
   targetById,
 } from "./shell-core.js?v=home-wallpaper-20261030b";
-import { startHomeFrame } from "./home-frame.js?v=home-frame-submit-1";
+import { startHomeFrame } from "./home-frame.js?v=home-frame-choice-1";
 import {
   addAccountPasskey,
   bindHomeUnlock,
@@ -3203,6 +3203,7 @@ if (homeV2Frame) {
     checkAuthority: createHomeAuthorityCheck,
     press: (body) => sendFrameInput("press", body),
     submit: (body) => sendFrameInput("submit", body),
+    change: (body) => sendFrameInput("change", body),
     setInterval: (callback, delay) => window.setInterval(callback, delay),
     setTimeout: (callback, delay) => window.setTimeout(callback, delay),
     clearTimeout: (timer) => window.clearTimeout(timer),

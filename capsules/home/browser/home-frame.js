@@ -6,7 +6,7 @@
 // What each panel last painted, and the picture URLs that paint showed.
 const painted = new WeakMap();
 
-export function paintFrame(root, frame, readImage, press, authorized, submit) {
+export function paintFrame(root, frame, readImage, press, authorized, submit, change) {
   const doc = root.ownerDocument;
   const app = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
   const nodes = frame && Array.isArray(frame.nodes) ? frame.nodes : [];
@@ -39,6 +39,9 @@ export function paintFrame(root, frame, readImage, press, authorized, submit) {
       : null,
     submit: app && Number.isSafeInteger(revision) && revision > 0 && typeof submit === "function"
       ? (action, text) => submit({ app, revision, action, text })
+      : null,
+    change: app && Number.isSafeInteger(revision) && revision > 0 && typeof change === "function"
+      ? (action, value) => change({ app, revision, action, value })
       : null,
     drafts, previousDrafts, revision,
     current: () => painted.get(root) === paint && root.dataset.app === app && (!authorized || authorized()),
@@ -126,6 +129,7 @@ function paintBlock(doc, block, read) {
   }
   if (kind === "rule") return box(doc.createElement("hr"));
   if (kind === "image") return paintImage(doc, block, read);
+  if (kind === "toggle" || kind === "select") return paintChoice(doc, block, read);
   if (kind === "composer") return paintComposer(doc, block, read);
   if (kind === "button") {
     const button = spans(doc.createElement("button"), block.spans, doc);
@@ -156,6 +160,52 @@ function paintBlock(doc, block, read) {
     return wrapper;
   }
   return spans(doc.createElement("p"), [], doc);
+}
+
+function paintChoice(doc, block, read) {
+  const toggle = block.kind === "toggle";
+  const wrapper = box(doc.createElement("div"));
+  const label = spans(doc.createElement("label"), block.spans, doc);
+  const control = box(doc.createElement(toggle ? "input" : "select"));
+  if (toggle) {
+    control.type = "checkbox";
+    control.checked = block.checked;
+  } else {
+    for (const id of block.options) {
+      const option = doc.createElement("option");
+      option.value = id;
+      option.textContent = id;
+      control.appendChild(option);
+    }
+    control.value = block.selected;
+  }
+  control.disabled = block.disabled !== false || !read.change || typeof block.action !== "string";
+  const status = doc.createElement("span");
+  status.setAttribute("role", "status");
+  label.appendChild(control);
+  wrapper.appendChild(label);
+  wrapper.appendChild(status);
+  // Native controls emit one change for keyboard and pointer. The Runtime
+  // accepts one event per action and revision, even if a reply is lost.
+  control.onchange = async () => {
+    if (control.disabled || !read.current()) return;
+    const value = toggle ? control.checked : control.value;
+    control.disabled = true;
+    status.textContent = "";
+    try {
+      await read.change(block.action, value);
+    } catch (error) {
+      if (!read.current()) return;
+      if (toggle) control.checked = block.checked;
+      else control.value = block.selected;
+      const retry = !error?.status || error.status === 503;
+      control.disabled = !retry;
+      status.textContent = retry
+        ? "Home could not confirm this change. Try again."
+        : "This control is no longer available.";
+    }
+  };
+  return wrapper;
 }
 
 const maxSubmitBytes = 1000;
@@ -304,7 +354,7 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
       failures = 0;
       const current = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
       if (current !== app || (authorized && !authorized())) return;
-      paintFrame(root, frame, options.readImage, options.press, authorized, options.submit);
+      paintFrame(root, frame, options.readImage, options.press, authorized, options.submit, options.change);
     } catch {
       failures += 1;
       if (failures >= 2) paintFrame(root, { nodes: [] }, options.readImage);

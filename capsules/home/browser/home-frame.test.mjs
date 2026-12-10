@@ -546,3 +546,34 @@ test("a composer keeps a failed draft, bounds bytes, and discards another sign-i
   paint(2, () => true);
   assert.equal(editor().value, "");
 });
+
+test("toggle and select use native change and send one typed value each", async () => {
+  const panel = root();
+  panel.dataset.app = "notes";
+  const sent = [];
+  paintFrame(panel, { revision: 2, nodes: [
+    { kind: "toggle", action: "alerts", spans: [], disabled: false, checked: true },
+    { kind: "select", action: "mode", spans: [], disabled: false, options: ["quiet", "loud"], selected: "quiet" },
+  ] }, null, null, () => true, null, (body) => sent.push(body));
+  const controls = panel.children[1].children.map((row) => row.children[0]?.children.at(-1));
+  const [toggle, select] = controls;
+  assert.equal(toggle?.type, "checkbox");
+  assert.equal(toggle.checked, true);
+  assert.equal(select.tag, "select");
+  assert.equal(select.value, "quiet");
+  assert.deepEqual(select.children.map((option) => option.value), ["quiet", "loud"]);
+  for (const control of controls) {
+    assert.equal(control.onclick, undefined);
+    assert.equal(control.onkeydown, undefined);
+  }
+  toggle.checked = false;
+  await toggle.onchange();
+  select.value = "loud";
+  await select.onchange();
+  await toggle.onchange();
+  await select.onchange();
+  assert.deepEqual(sent, [
+    { app: "notes", revision: 2, action: "alerts", value: false },
+    { app: "notes", revision: 2, action: "mode", value: "loud" },
+  ]);
+});

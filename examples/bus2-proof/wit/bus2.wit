@@ -26,6 +26,8 @@ interface types {
     closed,
     pressed(string),
     text-submitted(tuple<string, string>), // action, text
+    toggle-changed(tuple<string, bool>),
+    select-changed(tuple<string, string>),
   }
   record credential { kind: string, signer: string, subject-sha256: string, body: list<u8> }
 }
@@ -45,6 +47,9 @@ interface ui {
   variant span { plain(string), strong(string), emphasis(string), code(string) }
   record image { grant: grant-id, alt: string }
   record button { action: string, label: list<span>, grant: option<grant-id> }
+  record selection { options: list<string>, selected: string }
+  variant choice-state { toggle(bool), select(selection) }
+  record choice { control: button, state: choice-state }
   // A block inside a list. Its lists hold spans only, so depth stops at 2.
   variant nested {
     heading(tuple<u8, list<span>>),
@@ -56,6 +61,7 @@ interface ui {
     image(image),
     button(button),
     composer(button),
+    choice(choice),
   }
   variant item { spans(list<span>), blocks(list<nested>) }
   variant block {
@@ -68,6 +74,7 @@ interface ui {
     image(image),
     button(button),
     composer(button),
+    choice(choice),
   }
   present: async func(document: list<block>) -> result<_, bus-error>;
 }

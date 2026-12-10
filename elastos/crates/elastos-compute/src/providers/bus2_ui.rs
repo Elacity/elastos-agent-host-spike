@@ -41,6 +41,38 @@ pub enum Item {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Choice {
+    Toggle(bool),
+    Select {
+        options: Vec<String>,
+        selected: String,
+    },
+}
+
+const MAX_OPTIONS: usize = 16;
+
+fn valid_options(options: impl Iterator<Item = impl AsRef<str>>, selected: &str) -> bool {
+    let mut seen = HashSet::new();
+    for option in options {
+        let option = option.as_ref();
+        if seen.len() == MAX_OPTIONS
+            || elastos_frame_rules::action_refusal(option).is_some()
+            || !seen.insert(option.to_owned())
+        {
+            return false;
+        }
+    }
+    seen.contains(selected)
+}
+
+#[derive(Clone, Copy)]
+pub enum InputKind {
+    Press,
+    Submit,
+    Change,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Block {
     Heading {
         level: u8,
@@ -71,6 +103,13 @@ pub enum Block {
         spans: Vec<Span>,
         grant: Option<String>,
         disabled: bool,
+    },
+    Choice {
+        action: String,
+        spans: Vec<Span>,
+        grant: Option<String>,
+        disabled: bool,
+        state: Choice,
     },
     Image {
         grant: String,
@@ -390,7 +429,63 @@ fn check_block(
             "a document has at most {MAX_BLOCKS} blocks"
         )));
     }
-    let composer = matches!(block, Block::Composer { .. });
+    let mut block = block;
+    if let Block::Button {
+        action,
+        spans,
+        grant,
+        disabled,
+    }
+    | Block::Composer {
+        action,
+        spans,
+        grant,
+        disabled,
+    }
+    | Block::Choice {
+        action,
+        spans,
+        grant,
+        disabled,
+        ..
+    } = &mut block
+    {
+        if let Some(why) = elastos_frame_rules::action_refusal(action) {
+            return Err(PresentError::Invalid(why.into()));
+        }
+        if !counts.actions.insert(action.clone()) {
+            return Err(PresentError::Invalid(
+                "actions are unique within a frame".into(),
+            ));
+        }
+        if counts.actions.len() > MAX_BUTTONS {
+            return Err(PresentError::Invalid(format!(
+                "a document has at most {MAX_BUTTONS} controls"
+            )));
+        }
+        count_text(action, counts)?;
+        if let Some(id) = grant {
+            button_grant(id, book, now_ms)?;
+        }
+        *spans = check_spans(std::mem::take(spans), counts)?;
+        *disabled = false;
+        if let Block::Choice {
+            state: Choice::Select { options, selected },
+            ..
+        } = &block
+        {
+            if !valid_options(options.iter(), selected) {
+                return Err(PresentError::Invalid(
+                    "a select needs 1 to 16 unique option ids and a declared selection".into(),
+                ));
+            }
+            for option in options {
+                count_text(option, counts)?;
+            }
+            count_text(selected, counts)?;
+        }
+        return Ok(block);
+    }
     match block {
         Block::Heading { level, spans } => {
             if !(1..=6).contains(&level) {
@@ -450,51 +545,8 @@ fn check_block(
             })
         }
         Block::Rule => Ok(Block::Rule),
-        Block::Button {
-            action,
-            spans,
-            grant,
-            ..
-        }
-        | Block::Composer {
-            action,
-            spans,
-            grant,
-            ..
-        } => {
-            if let Some(why) = elastos_frame_rules::action_refusal(&action) {
-                return Err(PresentError::Invalid(why.into()));
-            }
-            if !counts.actions.insert(action.clone()) {
-                return Err(PresentError::Invalid(
-                    "actions are unique within a frame".into(),
-                ));
-            }
-            if counts.actions.len() > MAX_BUTTONS {
-                return Err(PresentError::Invalid(format!(
-                    "a document has at most {MAX_BUTTONS} buttons"
-                )));
-            }
-            count_text(&action, counts)?;
-            if let Some(id) = &grant {
-                button_grant(id, book, now_ms)?;
-            }
-            let spans = check_spans(spans, counts)?;
-            Ok(if composer {
-                Block::Composer {
-                    action,
-                    spans,
-                    grant,
-                    disabled: false,
-                }
-            } else {
-                Block::Button {
-                    action,
-                    spans,
-                    grant,
-                    disabled: false,
-                }
-            })
+        Block::Button { .. } | Block::Composer { .. } | Block::Choice { .. } => {
+            unreachable!("controls are checked above")
         }
         Block::Image { grant, alt, .. } => {
             count_text(&alt, counts)?;
@@ -592,23 +644,39 @@ fn button_grant(id: &str, book: &GrantBook, now_ms: u64) -> Result<(), PresentEr
 pub fn control<'a>(
     nodes: &'a [Block],
     action: &str,
-    composer: bool,
-) -> Option<(Option<&'a str>, bool)> {
-    nodes.iter().find_map(|node| match node {
-        Block::Button {
-            action: named,
-            grant,
-            disabled,
-            ..
-        } if !composer && named == action => Some((grant.as_deref(), *disabled)),
-        Block::Composer {
-            action: named,
-            grant,
-            disabled,
-            ..
-        } if composer && named == action => Some((grant.as_deref(), *disabled)),
-        Block::List { items, .. } => items.iter().find_map(|item| match item {
-            Item::Blocks(nodes) => control(nodes, action, composer),
+    kind: InputKind,
+) -> Option<(Option<&'a str>, bool, Option<&'a Choice>)> {
+    nodes.iter().find_map(|node| match (node, kind) {
+        (
+            Block::Button {
+                action: named,
+                grant,
+                disabled,
+                ..
+            },
+            InputKind::Press,
+        )
+        | (
+            Block::Composer {
+                action: named,
+                grant,
+                disabled,
+                ..
+            },
+            InputKind::Submit,
+        ) if named == action => Some((grant.as_deref(), *disabled, None)),
+        (
+            Block::Choice {
+                action: named,
+                grant,
+                disabled,
+                state,
+                ..
+            },
+            InputKind::Change,
+        ) if named == action => Some((grant.as_deref(), *disabled, Some(state))),
+        (Block::List { items, .. }, _) => items.iter().find_map(|item| match item {
+            Item::Blocks(nodes) => control(nodes, action, kind),
             Item::Spans(_) => None,
         }),
         _ => None,
@@ -624,6 +692,9 @@ pub fn button_grants(nodes: &[Block]) -> Vec<String> {
                 grant: Some(id), ..
             }
             | Block::Composer {
+                grant: Some(id), ..
+            }
+            | Block::Choice {
                 grant: Some(id), ..
             } => grants.push(id.clone()),
             Block::List { items, .. } => {
@@ -668,6 +739,11 @@ fn blank_nodes(nodes: &mut [Block], hit: &mut dyn FnMut(&str, &mut bool)) {
                 ..
             }
             | Block::Composer {
+                grant: Some(grant),
+                disabled,
+                ..
+            }
+            | Block::Choice {
                 grant: Some(grant),
                 disabled,
                 ..
@@ -774,6 +850,22 @@ fn encode_block(block: &Block) -> Value {
             "items": items.iter().map(encode_item).collect::<Vec<_>>(),
         }),
         Block::Rule => json!({ "kind": "rule" }),
+        Block::Choice {
+            action,
+            spans,
+            disabled,
+            state,
+            ..
+        } => match state {
+            Choice::Toggle(checked) => json!({
+                "kind": "toggle", "action": action, "spans": encode_spans(spans),
+                "disabled": disabled, "checked": checked,
+            }),
+            Choice::Select { options, selected } => json!({
+                "kind": "select", "action": action, "spans": encode_spans(spans),
+                "disabled": disabled, "options": options, "selected": selected,
+            }),
+        },
         Block::Button {
             action,
             spans,
@@ -946,7 +1038,7 @@ fn clean_block(value: &Value, depth: usize, caps: &mut Caps) -> Option<Value> {
                 "items": clean,
             }))
         }
-        "button" | "composer" if object.len() == 4 => {
+        "button" | "composer" | "toggle" | "select" => {
             let action = object.get("action")?.as_str()?;
             if elastos_frame_rules::action_refusal(action).is_some()
                 || !caps.actions.insert(action.to_string())
@@ -955,9 +1047,38 @@ fn clean_block(value: &Value, depth: usize, caps: &mut Caps) -> Option<Value> {
             {
                 return None;
             }
-            Some(
-                json!({ "kind": kind, "action": action, "spans": clean_spans(object.get("spans")?, caps)?, "disabled": object.get("disabled")?.as_bool()? }),
-            )
+            let mut clean = json!({
+                "kind": kind, "action": action,
+                "spans": clean_spans(object.get("spans")?, caps)?,
+                "disabled": object.get("disabled")?.as_bool()?,
+            });
+            match kind {
+                "toggle" if object.len() == 5 => {
+                    clean["checked"] = json!(object.get("checked")?.as_bool()?);
+                }
+                "select" if object.len() == 6 => {
+                    let options = object.get("options")?.as_array()?;
+                    let selected = object.get("selected")?.as_str()?;
+                    if options.len() > MAX_OPTIONS {
+                        return None;
+                    }
+                    let ids = options
+                        .iter()
+                        .map(Value::as_str)
+                        .collect::<Option<Vec<_>>>()?;
+                    if !valid_options(ids.iter(), selected)
+                        || !ids.iter().all(|id| take_text(id, caps))
+                        || !take_text(selected, caps)
+                    {
+                        return None;
+                    }
+                    clean["options"] = json!(ids);
+                    clean["selected"] = json!(selected);
+                }
+                "button" | "composer" if object.len() == 4 => {}
+                _ => return None,
+            }
+            Some(clean)
         }
         "rule" if object.len() == 1 => Some(json!({ "kind": "rule" })),
         "image" if object.len() == 4 => {
@@ -1053,6 +1174,50 @@ mod tests {
     }
 
     #[test]
+    fn choice_frame_checks_declared_options_and_keeps_typed_state_on_the_wire() {
+        let control = |state| Block::Choice {
+            action: "mode".into(),
+            spans: Vec::new(),
+            grant: None,
+            disabled: false,
+            state,
+        };
+        let book = GrantBook::default();
+        let select = |options: &[&str], selected: &str| Choice::Select {
+            options: options.iter().map(|id| id.to_string()).collect(),
+            selected: selected.into(),
+        };
+        for invalid in [
+            select(&[], "quiet"),
+            select(&["quiet", "quiet"], "quiet"),
+            select(&["quiet"], "missing"),
+            select(&["<bad>"], "<bad>"),
+        ] {
+            assert!(present_blocks(vec![control(invalid)], &book, 0).is_err());
+        }
+        for (state, kind, key, value) in [
+            (Choice::Toggle(false), "toggle", "checked", json!(false)),
+            (
+                select(&["quiet", "loud"], "quiet"),
+                "select",
+                "selected",
+                json!("quiet"),
+            ),
+        ] {
+            let frame = present_blocks(vec![control(state)], &book, 0).unwrap();
+            let wire = encode_frame(&frame);
+            let nodes = accepted_nodes(&wire, MAX_ANSWER_BYTES);
+            assert_eq!(nodes[0]["kind"], kind);
+            assert_eq!(nodes[0][key], value);
+            let mut bad: Value = serde_json::from_slice(&wire).unwrap();
+            bad["nodes"][0][key] = json!("undeclared");
+            assert!(
+                accepted_nodes(&serde_json::to_vec(&bad).unwrap(), MAX_ANSWER_BYTES).is_empty()
+            );
+        }
+    }
+
+    #[test]
     fn button_caps_apply_across_nested_blocks_and_wire_answers() {
         let book = GrantBook::default();
         let valid: Vec<_> = (0..MAX_BUTTONS)
@@ -1110,8 +1275,8 @@ mod tests {
         assert!(present_blocks(vec![control("save", Some("g"))], &book, 10).is_err());
         assert!(blank_grant(&mut frame, "g"));
         assert_eq!(
-            super::control(&frame.nodes, "save", false),
-            Some((Some("g"), true))
+            super::control(&frame.nodes, "save", InputKind::Press),
+            Some((Some("g"), true, None))
         );
         let bytes = encode_frame(&frame);
         assert!(!String::from_utf8_lossy(&bytes).contains("localhost"));
