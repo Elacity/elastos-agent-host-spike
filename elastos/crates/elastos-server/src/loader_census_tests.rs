@@ -257,6 +257,26 @@ fn rows() -> Vec<Row> {
             "P2-8",
             1,
         ),
+        // `elastos build-capsule` runs cargo from PATH without byte admission.
+        row(
+            "elastos-server/src/build_cmd.rs",
+            "cargo",
+            "command",
+            "host process",
+            "none",
+            "P2-8",
+            1,
+        ),
+        // The same command asks rustc for its sysroot, also from PATH.
+        row(
+            "elastos-server/src/build_cmd.rs",
+            "rustc_sysroot",
+            "command",
+            "host process",
+            "none",
+            "P2-8",
+            1,
+        ),
         row(
             "elastos-server/src/carrier.rs",
             "start_carrier_node_with_network",
@@ -637,7 +657,7 @@ fn rows() -> Vec<Row> {
             "verify_capsule_signature",
             "release capsule",
             "release capsule",
-            "CID+DID",
+            "CID+DID+closure",
             "P2-2",
             1,
         ),
@@ -1034,7 +1054,7 @@ fn rows() -> Vec<Row> {
             "verify_installed_binary_version",
             "command",
             "host process",
-            "none",
+            "checksum",
             "P2-8",
             1,
         ),
@@ -1043,7 +1063,7 @@ fn rows() -> Vec<Row> {
             "verify_installed_binary_version",
             "spawn()",
             "host process",
-            "none",
+            "checksum",
             "P2-8",
             1,
         ),
@@ -1052,7 +1072,7 @@ fn rows() -> Vec<Row> {
             "command",
             "command",
             "host process",
-            "none",
+            "checksum",
             "P2-8",
             1,
         ),
@@ -1061,16 +1081,16 @@ fn rows() -> Vec<Row> {
             "exec_controller",
             "command",
             "host process",
-            "none",
+            "checksum",
             "P2-8",
             1,
         ),
         row(
             "elastos-server/src/update_controller/child.rs",
-            "spawn",
+            "spawn_inner",
             "spawn()",
             "host process",
-            "none",
+            "checksum",
             "P2-8",
             1,
         ),
@@ -1667,7 +1687,9 @@ fn binds() -> Vec<Bind> {
                 "refresh_support",
                 "run_with_data_dir",
             ];
-            let needle = if agent_host.contains(&row.function) {
+            let needle = if row.function == "verify_capsule_signature" {
+                "verify_installed_release_capsule("
+            } else if agent_host.contains(&row.function) {
                 "verify_bundle_closure("
             } else if release_artifact.contains(&row.function) {
                 "verify_release_artifact_closure_async("
@@ -1688,6 +1710,26 @@ fn binds() -> Vec<Bind> {
         call: String::new(),
         needle: "close_walked_launch(".to_owned(),
     });
+    for (function, needle) in [
+        (
+            "verify_installed_release_capsule",
+            "judge_installed_closure(",
+        ),
+        (
+            "verify_installed_launch_closure",
+            "judge_installed_closure(",
+        ),
+        ("judge_staged_capsule", "judge_installed_closure("),
+        ("verify_kept_release_closures", "judge_installed_closure("),
+        ("judge_installed_closure", "admit_capsule("),
+    ] {
+        binds.push(Bind {
+            file: "elastos-server/src/setup.rs",
+            function,
+            call: String::new(),
+            needle: needle.to_string(),
+        });
+    }
     // Folder walk, the unpinned-requirement name, the publisher DID check,
     // and the slot-accept check. The refusal text is a string, so code-only
     // blanks it; `requirement.name` is the value that refusal formats.
@@ -1790,11 +1832,16 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
     let install_pin = "verify_bundle_closure(";
     let release_pin = "verify_release_artifact_closure_async(";
     let is_closure = |bind: &Bind| {
-        bind.needle == start_pin || bind.needle == install_pin || bind.needle == release_pin
+        matches!(
+            bind.needle.as_str(),
+            "verify_installed_release_capsule(" | "judge_installed_closure(" | "admit_capsule("
+        ) || bind.needle == start_pin
+            || bind.needle == install_pin
+            || bind.needle == release_pin
     };
     let binds = binds();
     let closure = binds.iter().filter(|bind| is_closure(bind)).count();
-    assert_eq!(closure, 14, "a closure row was added or dropped");
+    assert_eq!(closure, 20, "a closure row was added or dropped");
     let closure_calls: BTreeSet<_> = binds
         .iter()
         .filter(|bind| is_closure(bind))
@@ -1802,7 +1849,7 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
         .collect();
     assert_eq!(
         closure_calls.len(),
-        14,
+        20,
         "a closure bind dropped its call key: {closure_calls:?}"
     );
     assert_eq!(
@@ -1862,7 +1909,7 @@ fn each_bound_needle_stripped_from_a_copy_makes_the_binder_refuse() {
     let binds = binds();
     assert_eq!(
         binds.len(),
-        24,
+        30,
         "a bound row or needle was added or dropped"
     );
     for bind in &binds {

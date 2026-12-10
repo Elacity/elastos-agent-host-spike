@@ -16,6 +16,16 @@ fn test_free_memory() -> Option<u64> {
         .and_then(|value| value.parse::<u64>().ok())
 }
 
-pub(crate) fn counted_input_tokens(live: u64, cached_prefix: u64) -> Option<u64> {
-    live.checked_add(cached_prefix)
+pub(crate) use elastos_common::local_engine::counted_input_tokens;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admission_counts_a_repeated_prefix() {
+        assert_eq!(counted_input_tokens(100, 0), Some(100));
+        assert_eq!(counted_input_tokens(100, 24), Some(124));
+        assert_eq!(counted_input_tokens(u64::MAX, 1), None);
+    }
 }

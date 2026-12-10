@@ -8,8 +8,9 @@
 //! paragraphs, depth 2, 1000 text bytes in one string, 16 KiB of text in one
 //! document, and a drawn frame that fits the 48 KiB answer.
 
-use crate::elastos::bus::ui::{Block, Item, Nested, Span};
+use crate::elastos::bus::ui::{Block, Button, Item, Nested, Span};
 use crate::{BusError, HostState};
+use std::collections::HashSet;
 
 pub use elastos_frame_rules::{
     ANSWER_DOES_NOT_FIT, MAX_ANSWER_BYTES, MAX_BLOCKS, MAX_DEPTH, MAX_DOCUMENT_BYTES, MAX_ITEMS,
@@ -54,6 +55,11 @@ pub enum Node {
         items: Vec<ListItem>,
     },
     Rule,
+    Button {
+        action: String,
+        spans: Vec<Piece>,
+        disabled: bool,
+    },
     Image {
         grant: String,
         resource: String,
@@ -67,6 +73,7 @@ struct Counts {
     items: usize,
     paragraphs: usize,
     text: usize,
+    actions: HashSet<String>,
 }
 
 /// Checks a document and returns the frame it draws.
@@ -82,6 +89,7 @@ pub fn check_document(state: &HostState, document: &[Block]) -> Result<Frame, Bu
         items: 0,
         paragraphs: 0,
         text: 0,
+        actions: HashSet::new(),
     };
     let mut nodes = Vec::with_capacity(document.len());
     for block in document {
@@ -101,6 +109,7 @@ pub fn check_document(state: &HostState, document: &[Block]) -> Result<Frame, Bu
 /// `style` and `text` on every span, and an image with no grant id.
 fn wire_answer(frame: &Frame) -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({
+        "revision": u64::MAX,
         "nodes": frame.nodes.iter().map(wire_node).collect::<Vec<_>>()
     }))
     .unwrap_or_default()
@@ -126,6 +135,13 @@ fn wire_node(node: &Node) -> serde_json::Value {
             "ordered": ordered,
             "items": items.iter().map(wire_item).collect::<Vec<_>>(),
         }),
+        Node::Button {
+            action,
+            spans,
+            disabled,
+        } => {
+            serde_json::json!({ "kind": "button", "action": action, "spans": wire_spans(spans), "disabled": disabled })
+        }
         Node::Rule => serde_json::json!({ "kind": "rule" }),
         Node::Image { resource, alt, .. } => serde_json::json!({
             "kind": "image",
@@ -225,6 +241,7 @@ fn check_block(
                 items: out,
             })
         }
+        Block::Button(button) => check_button(state, button, counts),
         Block::Rule => Ok(Node::Rule),
         Block::Image(image) => {
             count_text(&image.alt, counts)?;
@@ -293,6 +310,7 @@ fn check_nested(state: &HostState, block: &Nested, counts: &mut Counts) -> Resul
                 items: out,
             })
         }
+        Nested::Button(button) => check_button(state, button, counts),
         Nested::Rule => Ok(Node::Rule),
         Nested::Image(image) => {
             count_text(&image.alt, counts)?;
@@ -305,6 +323,51 @@ fn check_nested(state: &HostState, block: &Nested, counts: &mut Counts) -> Resul
             })
         }
     }
+}
+
+fn check_button(state: &HostState, button: &Button, counts: &mut Counts) -> Result<Node, BusError> {
+    if let Some(why) = elastos_frame_rules::action_refusal(&button.action) {
+        return Err(BusError::Invalid(why.into()));
+    }
+    if !counts.actions.insert(button.action.clone()) {
+        return Err(BusError::Invalid(
+            "actions are unique within a frame".into(),
+        ));
+    }
+    if counts.actions.len() > elastos_frame_rules::MAX_BUTTONS {
+        return Err(BusError::Invalid("a document has at most 8 buttons".into()));
+    }
+    count_text(&button.action, counts)?;
+    if let Some(id) = &button.grant {
+        let held =
+            state
+                .grants
+                .iter()
+                .find(|g| g.id == *id)
+                .map(|g| elastos_frame_rules::ImageGrant {
+                    resource: &g.resource,
+                    read: false,
+                    image: false,
+                    expires_at_ms: g.expires_at_ms,
+                });
+        if let Some(why) = elastos_frame_rules::grant_refusal(
+            id,
+            &state.revoked,
+            &state.dropped,
+            held,
+            state.now_ms,
+        ) {
+            return Err(match why {
+                elastos_frame_rules::Refusal::Invalid(why) => BusError::Invalid(why.into()),
+                elastos_frame_rules::Refusal::Denied(why) => BusError::Denied(why),
+            });
+        }
+    }
+    Ok(Node::Button {
+        action: button.action.clone(),
+        spans: pieces(&button.label, counts)?,
+        disabled: false,
+    })
 }
 
 fn pieces(spans: &[Span], counts: &mut Counts) -> Result<Vec<Piece>, BusError> {

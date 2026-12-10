@@ -473,6 +473,22 @@ fn engine_args(offer: &Offer, socket: &std::path::Path) -> Result<Vec<CString>, 
         })
         .collect()
 }
+fn classify_start_refusal(refusal: String) -> StartRefusal {
+    #[cfg(all(target_os = "linux", not(elastos_unsupported_os_check)))]
+    for (prefix, apparmor) in [
+        (engine_plan::APPARMOR_USERNS_REFUSAL, true),
+        (engine_plan::USERNS_REFUSAL, false),
+    ] {
+        if refusal.starts_with(prefix) {
+            return StartRefusal {
+                refusal,
+                fault: Some(LocalLlamaFault::UserNamespacesRestricted { apparmor }),
+            };
+        }
+    }
+    refusal.into()
+}
+
 fn launch(
     offer: Arc<Offer>,
     authority: &ProviderAuthority,
@@ -555,7 +571,7 @@ fn launch(
     if cancelled.load(std::sync::atomic::Ordering::Acquire) {
         return Err("engine ensure refused: launch cancelled".into());
     }
-    let child = child::start(spec)?;
+    let child = child::start(spec).map_err(classify_start_refusal)?;
     drain_output(
         child
             .from_child
@@ -776,7 +792,10 @@ async fn actor(
                 } else {
                     match result {
                         Ok(child) => { running = Some(child); }
-                        Err(reason) => { for reply in waiters.drain(..) { let _ = reply.send(Err(reason.clone())); } }
+                        Err(reason) => {
+                            tracing::warn!(refusal = %reason.refusal, "local model engine start refused");
+                            for reply in waiters.drain(..) { let _ = reply.send(Err(reason.clone())); }
+                        }
                     }
                 }
             }

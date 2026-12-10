@@ -326,6 +326,7 @@ impl LocalLlamaEngines {
                         matches!(
                             fault,
                             LocalLlamaFault::Timeout
+                                | LocalLlamaFault::UserNamespacesRestricted { .. }
                                 | LocalLlamaFault::MemoryUnavailable { .. }
                                 | LocalLlamaFault::MemoryObservationUnavailable
                                 | LocalLlamaFault::MemoryPressureCritical
@@ -700,6 +701,16 @@ mod tests {
 
     #[tokio::test]
     async fn local_engine_start_failure_is_recorded_before_release() {
+        for fault in [
+            LocalLlamaFault::StartFailed,
+            LocalLlamaFault::UserNamespacesRestricted { apparmor: true },
+            LocalLlamaFault::UserNamespacesRestricted { apparmor: false },
+        ] {
+            assert_start_failure_is_recorded_before_release(fault).await;
+        }
+    }
+
+    async fn assert_start_failure_is_recorded_before_release(fault: LocalLlamaFault) {
         let root = tempfile::tempdir_in("/tmp").unwrap();
         let socket = root.path().join("broker.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
@@ -720,10 +731,7 @@ mod tests {
                 if expected.starts_with("POST") {
                     // The release request owns the engine lock here. Observe
                     // publication directly, before replying to that owner.
-                    assert_eq!(
-                        *engines.exit_fault.lock().unwrap(),
-                        Some(LocalLlamaFault::StartFailed)
-                    );
+                    assert_eq!(*engines.exit_fault.lock().unwrap(), Some(fault));
                 }
                 let length = headers
                     .lines()
@@ -734,6 +742,15 @@ mod tests {
                     })
                     .unwrap_or(0);
                 stream.read_exact(&mut vec![0; length]).await.unwrap();
+                if expected.starts_with("GET") && fault != LocalLlamaFault::StartFailed {
+                    let body = serde_json::to_vec(
+                        &elastos_common::local_engine::StartRefusal::from(fault),
+                    )
+                    .unwrap();
+                    stream.write_all(format!("HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes()).await.unwrap();
+                    stream.write_all(&body).await.unwrap();
+                    continue;
+                }
                 stream
                     .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 2\r\n\r\n{}")
                     .await
@@ -759,8 +776,8 @@ mod tests {
             .await
             .unwrap();
         // Release failed, but its generic fault cannot replace startup's cause.
-        assert_eq!(result, Err(LocalLlamaFault::StartFailed));
-        assert_eq!(run.exit_fault().await, Some(LocalLlamaFault::StartFailed));
+        assert_eq!(result, Err(fault));
+        assert_eq!(run.exit_fault().await, Some(fault));
         assert!(engines.retains_artifacts().await);
         engines.engines.lock().await.clear();
         drop(run);
@@ -975,7 +992,82 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert!(!engines.retains_artifacts().await);
+        let next = engines.begin_run().await.unwrap();
+        warm(&engines).await;
+        drop(next);
+        engines.cancel_idle_release();
         broker.abort();
+    }
+
+    #[tokio::test]
+    async fn idle_release_skips_when_run_permit_is_held() {
+        let (_root, engines, mut reasons, broker) = broker(true).await;
+        warm(&engines).await;
+        tokio::time::pause();
+        let run = engines.begin_run().await.unwrap();
+        engines.schedule_idle_release();
+        let idle = engines.idle_release.lock().unwrap().take().unwrap();
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(60)).await;
+        tokio::time::resume();
+        tokio::time::timeout(Duration::from_secs(2), idle)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(reasons.try_recv().is_err());
+        assert!(engines.retains_artifacts().await);
+        drop(run);
+        engines.cancel_idle_release();
+        broker.abort();
+    }
+
+    #[test]
+    fn engine_argument_vector_is_exact() {
+        use elastos_common::local_engine::{Settings, BATCH_SIZE, UBATCH_SIZE};
+        use std::{ffi::OsString, path::Path};
+
+        let settings = Settings {
+            context_size: 4096,
+            parallel: 1,
+            threads: 1,
+            batch_threads: 1,
+            gpu_layers: 99,
+            health_timeout_ms: 1000,
+            shutdown_timeout_ms: 1000,
+            enable_thinking: false,
+        };
+        let expected: Vec<OsString> = [
+            "-m",
+            "model.gguf",
+            "--host",
+            "engine.sock",
+            "--ctx-size",
+            "4096",
+            "--no-context-shift",
+            "--parallel",
+            "1",
+            "--batch-size",
+            &BATCH_SIZE.to_string(),
+            "--ubatch-size",
+            &UBATCH_SIZE.to_string(),
+            "--cache-ram",
+            "0",
+            "--threads",
+            "1",
+            "--threads-batch",
+            "1",
+            "--gpu-layers",
+            "99",
+            "--alias",
+            "alias",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        assert_eq!(
+            settings.arguments(Path::new("model.gguf"), Path::new("engine.sock"), "alias"),
+            expected
+        );
     }
 
     #[tokio::test]

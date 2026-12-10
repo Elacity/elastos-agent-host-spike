@@ -44,7 +44,16 @@ fn provider_profile(authority: &ProviderAuthority) -> String {
     macos_profile::render_macos_profile(RuntimeProviderId::Model, &admitted)
 }
 
-#[cfg(not(elastos_unsupported_os_check))]
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
 #[test]
 fn engine_library_staging_uses_verified_bytes_and_regular_aliases() {
     use sha2::{Digest, Sha256};
@@ -58,7 +67,7 @@ fn engine_library_staging_uses_verified_bytes_and_regular_aliases() {
     // A later path replacement cannot replace the descriptor Runtime verified.
     fs::rename(&source, source.with_extension("held")).unwrap();
     fs::write(&source, b"unverified replacement").unwrap();
-    let copied = with_copy(&inputs, &inputs.copy, &staged).unwrap();
+    let copied = with_copy(&inputs, &inputs.copy, &inputs.lib_dir, &staged).unwrap();
     let first = copied.lib_dir.join("libprobe.so.0");
     let alias = copied.lib_dir.join("libprobe.so.0.1");
     assert_eq!(fs::read(&first).unwrap(), b"weight A");
@@ -69,7 +78,55 @@ fn engine_library_staging_uses_verified_bytes_and_regular_aliases() {
     assert_eq!(first_meta.mode() & 0o777, 0o700);
 }
 
-#[cfg(not(elastos_unsupported_os_check))]
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
+#[test]
+fn engine_library_staging_keeps_installed_binary_separate() {
+    use sha2::{Digest, Sha256};
+    let (temp, inputs) = fixture();
+    let staging = temp.path().join("private-libraries");
+    fs::create_dir(&staging).unwrap();
+    let staging = fs::canonicalize(staging).unwrap();
+    let staged = StagedLibraries {
+        files: vec![(
+            fs::File::open(&inputs.weight).unwrap(),
+            format!("sha256:{:x}", Sha256::digest(b"weight A")),
+        )],
+        entries: vec![("libprobe.so".into(), 0)],
+    };
+    fs::create_dir(inputs.lib_dir.join("licenses")).unwrap();
+    symlink("libengine.so", inputs.lib_dir.join("libalias.so")).unwrap();
+    fs::set_permissions(&inputs.lib_dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let result = with_copy(&inputs, &inputs.copy, &staging, &staged);
+    fs::set_permissions(&inputs.lib_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let copied = result.unwrap();
+    assert_eq!(copied.copy, inputs.copy);
+    assert_eq!(copied.lib_dir, staging);
+    assert_eq!(
+        fs::read(copied.lib_dir.join("libprobe.so")).unwrap(),
+        b"weight A"
+    );
+    assert!(!inputs.lib_dir.join("libprobe.so").exists());
+}
+
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
 #[test]
 fn engine_library_staging_rehashes_copy_and_rejects_reserved_names() {
     for name in [
@@ -90,7 +147,9 @@ fn engine_library_staging_rehashes_copy_and_rejects_reserved_names() {
             )],
             entries: vec![(name.into(), 0)],
         };
-        let error = with_copy(&inputs, &inputs.copy, &staged).err().unwrap();
+        let error = with_copy(&inputs, &inputs.copy, &inputs.lib_dir, &staged)
+            .err()
+            .unwrap();
         assert!(
             error.contains(if name == "libprobe.so" {
                 "copy digest"
@@ -165,7 +224,7 @@ fn one_authority_owns_distinct_provider_and_engine_plans() {
         assert!(engine.contains(name), "engine lost {name}");
     }
     let expected = [
-        ("ENGINE_COPY", &inputs.copy, 1),
+        ("ENGINE_COPY", &inputs.copy, 5),
         ("ENGINE_LIB_DIR", &inputs.lib_dir, 12),
         ("ENGINE_WEIGHT", &inputs.weight, 4),
         ("ENGINE_BIND", &inputs.bind_dir, 518),
@@ -472,6 +531,16 @@ fn symlinked_engine_copy_and_weight_are_refused() {
         .contains("ENGINE_WEIGHT"));
 }
 
+#[cfg(all(
+    not(elastos_unsupported_os_check),
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )
+))]
 #[test]
 fn engine_linux_plan_pins_weight_without_provider_storage() {
     let (_temp, inputs) = fixture();
@@ -486,6 +555,11 @@ fn engine_linux_plan_pins_weight_without_provider_storage() {
         (plan.root_dev[index], plan.root_ino[index]),
         (meta.dev(), meta.ino())
     );
+    assert!(plan.rules.iter().any(|rule| {
+        rule.0 == "ENGINE_COPY"
+            && rule.1 == inputs.copy
+            && rule.2 == crate::provider::landlock_plan::BINARY
+    }));
     assert!(plan
         .rules
         .iter()

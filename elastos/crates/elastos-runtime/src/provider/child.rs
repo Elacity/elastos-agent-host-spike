@@ -38,6 +38,7 @@ pub struct Child {
     stop_channel: std::sync::Arc<std::sync::Mutex<Option<std::fs::File>>>,
     pub process: ForkChild,
     pub payload_generation: (u32, u64),
+    /// Linux engines start only with a confirmed private network namespace.
     /// Runtime confirms private Linux network isolation before accepting an engine.
     pub network: super::engine_plan::NetworkIsolation,
     pub to_child: OwnedFd,
@@ -716,6 +717,44 @@ int main(int argc, char **argv) {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn model_child_executes_verified_installed_inode() {
+        let mut fixture = Fixture::new();
+        let base = std::fs::canonicalize(fixture.dir.path()).unwrap();
+        std::fs::create_dir(base.join("bin")).unwrap();
+        let installed = base.join("bin/model-provider");
+        std::fs::rename(&fixture.executable, &installed).unwrap();
+        fixture.executable = installed.clone();
+        let config = super::super::bridge::ProviderConfig {
+            base_path: base.to_str().unwrap().into(),
+            extra: serde_json::json!({"journal_dir":base.join("providers/model-provider/journal")}),
+            ..Default::default()
+        };
+        let inputs = super::super::model_plan::ModelInputs::new(&config, Vec::new()).unwrap();
+        let mut spec = fixture.spec();
+        spec.provider = RuntimeProviderId::Model;
+        spec.admitted = super::super::rights::admit_runtime_grant(RuntimeProviderId::Model);
+        spec.root = inputs.root();
+        spec.model = Some(&inputs);
+        spec.args.push(CString::new("stay").unwrap());
+        let mut child = start(spec).unwrap();
+        wait_ready(&child.from_child);
+        let actual =
+            std::fs::read_link(format!("/proc/{}/exe", child.process.pid().get())).unwrap();
+        child.request_stop();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            child.process.status_mut(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        child.process.mark_reaped();
+        assert_eq!(actual, std::fs::canonicalize(installed).unwrap());
+        assert!(!base.join("provider-copies").exists());
+    }
+
     #[tokio::test]
     async fn changed_digest_and_stale_directory_refuse_before_pid() {
         let fixture = Fixture::new();
@@ -733,7 +772,11 @@ int main(int argc, char **argv) {
         assert!(error.contains("checked directory"), "{error}");
     }
 
-    #[cfg(all(target_os = "linux", not(elastos_unsupported_os_check)))]
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     #[tokio::test]
     async fn missing_landlock_and_old_abi_refuse_before_launch() {
         let fixture = Fixture::new();

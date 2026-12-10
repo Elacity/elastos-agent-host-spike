@@ -5954,16 +5954,39 @@ fn hosted_access_states_fail_the_run_on_the_socket() {
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_init_refresh_admits_then_retires_local_offer() {
-    let (mut provider, _events, initial, _) =
+    let (mut provider, _events, initial, create) =
         start_local_llama_fixture("linux-refresh", "healthy", "refresh");
     assert!(initial["config"]["extra"]
         .get("runtime_hosted_socket")
         .is_none());
+    let created = provider.request(create.clone());
+    assert_eq!(created["status"], "ok", "{created}");
+    let terminal = wait_for_run_terminal(
+        &mut provider,
+        created["data"]["run_id"].as_str().unwrap(),
+        &access_binding(&create),
+    );
+    assert_eq!(terminal["data"]["status"], "completed", "{terminal}");
     let mut retired = initial.clone();
+    // Runtime explicitly withdraws this fixture's local offer, which has no admission.
+    retired["config"]["extra"]["runtime_pruned_offers"] = json!(["local-text"]);
     retired["config"]["extra"]["offers"] = json!([]);
     retired["config"]["extra"]["runtime_local_sockets"] = json!({});
     retired["config"]["extra"]["runtime_local_aliases"] = json!({});
-    for request in [retired.clone(), initial, retired] {
+    let deadline = Instant::now() + FIXTURE_EVENT_TIMEOUT;
+    loop {
+        let response = provider.request(retired.clone());
+        if response["status"] == "ok" {
+            break;
+        }
+        assert_eq!(response["code"], "selection_unavailable", "{response}");
+        assert!(
+            Instant::now() < deadline,
+            "offer retirement refused: {response}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    for request in [initial, retired] {
         let response = provider.request(request);
         assert_eq!(response["status"], "ok", "{response}");
     }

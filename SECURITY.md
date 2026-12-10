@@ -45,7 +45,10 @@ nor the bind rule covers them. Runtime requires this private namespace for
 Linux engine starts. If the host refuses it, Runtime refuses the start with
 "engine network isolation unavailable on this host" before the engine payload
 runs. Runtime also confirms the engine's private namespace in the parent
-before it accepts the start.
+before it accepts the start. Runtime refuses engine start if it cannot create
+and confirm this namespace. The refusal names an AppArmor user namespace
+restriction when applicable and points to the operator remedies in
+[Model provider](docs/MODEL_PROVIDER.md#linux-user-namespaces).
 Runtime's `engine_owner` owns engine start, health, memory admission,
 idle and pressure release, and reap. Runtime brokers private engine sockets;
 the model provider owns journaling, token counting, protocol adaptation, and

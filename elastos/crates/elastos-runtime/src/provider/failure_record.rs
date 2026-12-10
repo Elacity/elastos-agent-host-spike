@@ -229,16 +229,22 @@ pub(super) fn start_generic(
         args,
         stdio,
     } = spec;
-    let executable = executable.require_private_copy();
     let mut env = None;
     let (prepared, verified) = match engine {
         Some((authority, inputs, staged)) => {
-            let verified = executable
+            let mut verified = executable
                 .verify_at_spawn()
                 .map_err(LaunchError::BeforeFork)?;
             let binary = std::fs::canonicalize(verified.exec_path())
                 .map_err(|error| LaunchError::BeforeFork(error.to_string()))?;
-            let inputs = super::super::engine_plan::with_copy(inputs, &binary, staged)
+            let lib_dir = verified
+                .attach_private_staging_dir(
+                    executable
+                        .home_data_dir()
+                        .map_err(LaunchError::BeforeFork)?,
+                )
+                .map_err(LaunchError::BeforeFork)?;
+            let inputs = super::super::engine_plan::with_copy(inputs, &binary, &lib_dir, staged)
                 .map_err(LaunchError::BeforeFork)?;
             if !staged.entries.is_empty() {
                 let path = inputs.lib_dir.as_os_str().as_bytes();
@@ -310,6 +316,7 @@ pub(super) fn start_generic(
             Some(network) => network,
             None => {
                 // Runtime confirms a private namespace before accepting the engine.
+                // Unreadable or shared: fail closed.
                 reap_unconfined(pid);
                 return Err(LaunchError::ChildFailed {
                     pid,
@@ -437,14 +444,11 @@ fn id_map_line(id: u32) -> IdMapLine {
 /// Whether the started engine left this process's network namespace. The
 /// parent reads the kernel's answer; it does not take the child's word.
 fn engine_network(pid: libc::pid_t) -> Option<super::super::engine_plan::NetworkIsolation> {
-    use super::super::engine_plan::NetworkIsolation;
+    // Runtime confirms a private namespace before accepting the engine.
+    // Unreadable or shared: fail closed.
     let own = std::fs::read_link("/proc/self/ns/net").ok()?;
     let child = std::fs::read_link(format!("/proc/{pid}/ns/net")).ok()?;
-    if own != child {
-        Some(NetworkIsolation::Private)
-    } else {
-        None
-    }
+    (own != child).then_some(super::super::engine_plan::NetworkIsolation::Private)
 }
 
 fn open_dev_null() -> Result<OwnedFd, String> {
@@ -1007,17 +1011,56 @@ fn write_record_and_exit(fd: i32, record: &[u8; RECORD_LEN]) -> ! {
     unsafe { libc::_exit(127) }
 }
 
+/// What a test hook decides before the kernel unshare. Production passes
+/// `None` and always reaches the kernel.
+enum NamespaceHook {
+    AskKernel,
+    /// Host refusal: the caller records it and exits. Nothing was entered.
+    Refused(i32),
+    /// Skip unshare. The parent then rejects the shared namespace.
+    Skip,
+}
+
+trait NamespaceAttempt {
+    fn attempt(self) -> Result<NamespaceHook, (u32, i32)>;
+}
+
+impl NamespaceAttempt for Option<i32> {
+    fn attempt(self) -> Result<NamespaceHook, (u32, i32)> {
+        Ok(match self {
+            None => NamespaceHook::AskKernel,
+            Some(0) => NamespaceHook::Skip,
+            Some(code) => NamespaceHook::Refused(code),
+        })
+    }
+}
+
+#[cfg(test)]
+impl NamespaceAttempt for bool {
+    fn attempt(self) -> Result<NamespaceHook, (u32, i32)> {
+        if self {
+            Err((NETNS_TAG, libc::EPERM))
+        } else {
+            Ok(NamespaceHook::AskKernel)
+        }
+    }
+}
+
 /// Give the engine a user and network namespace of its own. Only
 /// async-signal-safe calls and bytes rendered before fork run here.
-/// `Ok(Some(errno))`: the host refused the namespaces and nothing changed.
+/// `Ok(Some(errno))`: the host refused and nothing changed.
+/// `Ok(None)`: private namespace is in place, or a test skipped unshare.
 /// `Err`: any other failure, including a half-entered namespace.
+/// A bool `true` hook is `Err` so the child stops before exec.
 fn enter_private_netns(
-    test_override: Option<i32>,
+    hook: impl NamespaceAttempt,
     uid_map: &[u8],
     gid_map: &[u8],
 ) -> Result<Option<i32>, (u32, i32)> {
-    if let Some(code) = test_override {
-        return Ok((code != 0).then_some(code));
+    match hook.attempt()? {
+        NamespaceHook::Skip => return Ok(None),
+        NamespaceHook::Refused(code) => return Ok(Some(code)),
+        NamespaceHook::AskKernel => {}
     }
     if unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET) } != 0 {
         let errno = unsafe { *libc::__errno_location() };
@@ -1049,6 +1092,18 @@ fn enter_private_netns(
 }
 
 fn decode(bytes: &[u8], prepared: Option<&preexec_installer::Prepared>) -> String {
+    decode_with_sysctl(
+        bytes,
+        prepared,
+        Path::new("/proc/sys/kernel/apparmor_restrict_unprivileged_userns"),
+    )
+}
+
+fn decode_with_sysctl(
+    bytes: &[u8],
+    prepared: Option<&preexec_installer::Prepared>,
+    sysctl: &Path,
+) -> String {
     if bytes.len() != RECORD_LEN {
         return format!("seccomp install report refused: the child reported {} bytes and one record is {RECORD_LEN}", bytes.len());
     }
@@ -1069,11 +1124,13 @@ fn decode(bytes: &[u8], prepared: Option<&preexec_installer::Prepared>) -> Strin
             "provider start is refused: the process group could not be set: errno {errno}"
         );
     }
-    if tag == NETNS_TAG && (errno == libc::EPERM || errno == libc::EACCES) {
-        return format!(
-            "engine start refused: {} (errno {errno})",
-            super::super::engine_plan::NETWORK_ISOLATION_UNAVAILABLE
-        );
+    if matches!(tag, NETNS_TAG | ID_MAP_TAG) && matches!(errno, libc::EPERM | libc::EACCES) {
+        return if std::fs::read_to_string(sysctl).is_ok_and(|value| value.trim() == "1") {
+            super::super::engine_plan::APPARMOR_USERNS_REFUSAL
+        } else {
+            super::super::engine_plan::USERNS_REFUSAL
+        }
+        .into();
     }
     if tag == NETNS_TAG {
         return format!(
@@ -1905,6 +1962,36 @@ mod tests {
     }
 
     #[test]
+    fn linux_userns_permission_refusal_names_apparmor_from_sysctl() {
+        use super::super::super::engine_plan::{APPARMOR_USERNS_REFUSAL, USERNS_REFUSAL};
+        let fixture = tempfile::tempdir().unwrap();
+        let sysctl = fixture.path().join("apparmor_restrict_unprivileged_userns");
+        for tag in [NETNS_TAG, ID_MAP_TAG] {
+            for errno in [libc::EPERM, libc::EACCES] {
+                for value in [Some("1\n"), Some("0\n"), None] {
+                    if let Some(value) = value {
+                        std::fs::write(&sysctl, value).unwrap();
+                    } else {
+                        std::fs::remove_file(&sysctl).unwrap();
+                    }
+                    assert_eq!(
+                        decode_with_sysctl(&error_record(tag, errno), None, &sysctl),
+                        if value == Some("1\n") {
+                            APPARMOR_USERNS_REFUSAL
+                        } else {
+                            USERNS_REFUSAL
+                        }
+                    );
+                }
+            }
+        }
+        let reason = decode_with_sysctl(&error_record(NETNS_TAG, libc::ENOSPC), None, &sysctl);
+        assert!(reason.contains("private network namespace"), "{reason}");
+        let reason = decode_with_sysctl(&error_record(ID_MAP_TAG, libc::EIO), None, &sysctl);
+        assert!(reason.contains("id maps"), "{reason}");
+    }
+
+    #[test]
     fn the_namespace_step_is_named_and_comes_before_the_owner_death_signal() {
         let unavailable = super::super::super::engine_plan::NETWORK_ISOLATION_UNAVAILABLE;
         for errno in [libc::EPERM, libc::EACCES] {
@@ -1925,6 +2012,11 @@ mod tests {
             Ok(Some(libc::EPERM))
         );
         assert_eq!(enter_private_netns(Some(0), b"", b""), Ok(None));
+        // A refused namespace always stops the child.
+        assert_eq!(
+            enter_private_netns(true, b"", b""),
+            Err((NETNS_TAG, libc::EPERM))
+        );
         let body = include_str!("failure_record.rs");
         let child = body.split("if pid == 0 {").nth(1).unwrap();
         let child = child.split("drop(stderr_null);").next().unwrap();

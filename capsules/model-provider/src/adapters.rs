@@ -2400,6 +2400,14 @@ fn map_local_llama_fault(fault: LocalLlamaFault) -> AdapterFault {
             "model backend timed out",
             "local llama engine health deadline expired",
         ),
+        LocalLlamaFault::UserNamespacesRestricted { apparmor } => AdapterFault::backend_failed(
+            if apparmor {
+                "Ubuntu 24.04 AppArmor restricts unprivileged user namespaces. Ask your operator to allow them for Runtime. See docs/MODEL_PROVIDER.md."
+            } else {
+                "Linux restricts unprivileged user namespaces. Ask your operator to allow them for Runtime. See docs/MODEL_PROVIDER.md."
+            },
+            "local llama engine host namespace policy refused isolation",
+        ),
         LocalLlamaFault::StartFailed => AdapterFault::backend_failed(
             "The local model engine could not start. Check its installation and try again.",
             "local llama engine could not start",
@@ -3822,9 +3830,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn user_namespace_refusals_round_trip_to_safe_recovery_text() {
+        use elastos_common::local_engine::StartRefusal;
+        for apparmor in [true, false] {
+            let fault = LocalLlamaFault::UserNamespacesRestricted { apparmor };
+            let mut refusal = StartRefusal::from(fault);
+            // Runtime logs retain the child identity; Assistant uses only the typed fault.
+            refusal.refusal.push_str(" (child pid 123)");
+            let json = serde_json::to_vec(&refusal).unwrap();
+            let decoded: StartRefusal = serde_json::from_slice(&json).unwrap();
+            assert_eq!(decoded.fault, Some(fault));
+            let error = map_local_llama_fault(decoded.fault.unwrap()).error;
+            assert_eq!(error.class, ErrorClass::BackendFailed);
+            assert!(error.message.contains("unprivileged user namespaces"));
+            assert_eq!(error.message.contains("Ubuntu 24.04 AppArmor"), apparmor);
+            assert!(error.message.contains("docs/MODEL_PROVIDER.md"));
+            assert!(!error.message.contains("child pid"));
+            assert!(!error.message.contains("Check its installation"));
+            assert_eq!(error.message.trim(), error.message);
+            assert!(error.message.len() <= 160);
+            crate::journal::validate_run_error(&error).unwrap();
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
-    async fn broker_memory_refusals_reach_run_errors_with_recovery_and_byte_counts() {
+    async fn broker_refusals_reach_run_errors_with_recovery_and_byte_counts() {
         use elastos_common::local_engine::StartRefusal;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         for (fault, code) in [
@@ -3842,6 +3874,20 @@ mod tests {
             (
                 LocalLlamaFault::MemoryPressureCritical,
                 "model_memory_unavailable",
+            ),
+            (
+                serde_json::from_value(
+                    json!({"code": "user_namespaces_restricted", "apparmor": true}),
+                )
+                .unwrap(),
+                "backend_failed",
+            ),
+            (
+                serde_json::from_value(
+                    json!({"code": "user_namespaces_restricted", "apparmor": false}),
+                )
+                .unwrap(),
+                "backend_failed",
             ),
         ] {
             let root = tempfile::tempdir_in("/tmp").unwrap();
@@ -3935,7 +3981,20 @@ mod tests {
                 .unwrap_err()
                 .error;
             assert_eq!(error.code, code);
-            assert_eq!(error.class, ErrorClass::ContextRejected);
+            if code == "backend_failed" {
+                assert_eq!(error.class, ErrorClass::BackendFailed);
+                assert!(error.message.contains("user namespaces"));
+                assert!(error.message.contains("docs/MODEL_PROVIDER.md"));
+                let apparmor = serde_json::to_value(fault).unwrap()["apparmor"]
+                    .as_bool()
+                    .unwrap();
+                assert_eq!(error.message.contains("Ubuntu 24.04 AppArmor"), apparmor);
+                assert!(!error.message.contains("Check its installation"));
+                assert!(!error.message.contains("child pid"));
+                crate::journal::validate_run_error(&error).unwrap();
+            } else {
+                assert_eq!(error.class, ErrorClass::ContextRejected);
+            }
             if matches!(fault, LocalLlamaFault::MemoryUnavailable { .. }) {
                 assert!(
                     error.message.contains("5 GB") && error.message.contains("2 GB"),
@@ -4033,6 +4092,9 @@ mod tests {
     }
 
     #[cfg(unix)]
+    const FAKE_ENGINE_HANG_GUARD: Duration = Duration::from_secs(60);
+
+    #[cfg(unix)]
     fn fake_engine(
         label: &str,
         mode: &str,
@@ -4081,14 +4143,14 @@ mod tests {
                     threads: 1,
                     batch_threads: 1,
                     gpu_layers: 0,
-                    health_timeout_ms: 30_000,
-                    shutdown_timeout_ms: 5_000,
+                    health_timeout_ms: FAKE_ENGINE_HANG_GUARD.as_millis() as u64,
+                    shutdown_timeout_ms: 15_000,
                     enable_thinking: false,
                 },
                 requested_output_tokens: None,
             },
             offer: offer(),
-            deadline_ms: now_ms().saturating_add(30_000),
+            deadline_ms: now_ms().saturating_add(90_000),
             messages: vec![json!({"role": "user", "content": prompt})],
             cancel_rx,
             updates: update_tx,
@@ -4118,7 +4180,7 @@ mod tests {
 
     #[cfg(unix)]
     async fn fake_engine_event(events: &std::path::Path, event: &str) {
-        let deadline = Instant::now() + crate::test_support::FIXTURE_EVENT_TIMEOUT;
+        let deadline = Instant::now() + FAKE_ENGINE_HANG_GUARD;
         while !std::fs::read_to_string(events)
             .unwrap_or_default()
             .lines()
@@ -4126,10 +4188,33 @@ mod tests {
         {
             assert!(
                 Instant::now() < deadline,
-                "missing fake engine event {event}"
+                "missing fake engine event {event}; recorded events: {}",
+                std::fs::read_to_string(events).unwrap_or_default()
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    #[cfg(unix)]
+    async fn run_until_event_then(
+        task: &mut LocalTextWorkerTask,
+        updates: &mut mpsc::Receiver<WorkerUpdate>,
+        events: &std::path::Path,
+        event: &str,
+        action: impl FnOnce(),
+    ) -> std::result::Result<ReconcileResult, AdapterFault> {
+        let mut run = std::pin::pin!(run_applied(task, updates));
+        tokio::select! {
+            result = &mut run => panic!(
+                "run finished before fake engine event {event}: {result:?}; recorded events: {}",
+                std::fs::read_to_string(events).unwrap_or_default(),
+            ),
+            () = fake_engine_event(events, event) => {},
+        }
+        action();
+        tokio::time::timeout(FAKE_ENGINE_HANG_GUARD, run)
+            .await
+            .expect("run did not stop within hang guard")
     }
 
     #[cfg(unix)]
@@ -4336,6 +4421,7 @@ mod tests {
                 MemoryPressure::Warning
             }
         }
+        CRITICAL.store(false, Ordering::SeqCst);
         let (engine, model, events) = fake_engine("generation", "healthy");
         let signal_root = tempfile::tempdir_in("/tmp").unwrap();
         let signal_path = signal_root.path().join("event.sock");
@@ -4350,6 +4436,7 @@ mod tests {
         // The engine keeps streaming for "stall" until its client goes away.
         let (mut task, _cancel_tx, mut updates) =
             fake_engine_task(&engines, &engine, &model, "stall");
+        // Warning pressure lets it load and enter generation before pressure rises.
         let observe = async {
             // Warning pressure let it load and start generating.
             let mut event = [0; 64];
@@ -4358,7 +4445,7 @@ mod tests {
             CRITICAL.store(true, Ordering::SeqCst);
             std::future::pending::<()>().await;
         };
-        let result = tokio::time::timeout(crate::test_support::FIXTURE_EVENT_TIMEOUT, async {
+        let result = tokio::time::timeout(FAKE_ENGINE_HANG_GUARD, async {
             tokio::select! {
                 result = run_applied(&mut task, &mut updates) => result,
                 () = observe => unreachable!(),
@@ -4402,6 +4489,7 @@ mod tests {
                 MemoryPressure::Warning
             }
         }
+        CRITICAL.store(false, Ordering::SeqCst);
         let completed = |result: &std::result::Result<ReconcileResult, AdapterFault>| {
             matches!(
                 result,
@@ -4448,11 +4536,12 @@ mod tests {
         // settles as an exact local cancellation.
         let (mut task, cancel_tx, mut updates) =
             fake_engine_task(&engines, &engine, &model, "stall");
-        let (result, ()) = tokio::join!(run_applied(&mut task, &mut updates), async {
-            fake_engine_event(&events, "request:stall").await;
-            CRITICAL.store(true, Ordering::SeqCst);
-            cancel_tx.send(true).unwrap();
-        });
+        let result =
+            run_until_event_then(&mut task, &mut updates, &events, "request:stall", || {
+                CRITICAL.store(true, Ordering::SeqCst);
+                cancel_tx.send(true).unwrap();
+            })
+            .await;
         let result = result.unwrap();
         assert!(pure_local_stop_result(&result));
         assert!(matches!(
@@ -4496,7 +4585,7 @@ mod tests {
             }
             std::future::pending().await
         };
-        tokio::time::timeout(crate::test_support::FIXTURE_EVENT_TIMEOUT, async {
+        tokio::time::timeout(FAKE_ENGINE_HANG_GUARD, async {
             tokio::select! {
                 result = run_local_text_worker_inner(task) => result,
                 never = hold => never,

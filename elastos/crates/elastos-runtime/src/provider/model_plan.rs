@@ -178,6 +178,73 @@ impl ModelInputs {
 mod tests {
     use super::*;
 
+    #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
+    #[test]
+    fn model_profile_denies_fork_at_runtime() {
+        use std::process::Command;
+        let home = tempfile::tempdir_in("/private/tmp").unwrap();
+        let base = home.path().canonicalize().unwrap();
+        let binary = base.join("fork-probe");
+        let source = base.join("fork-probe.c");
+        fs::write(
+            &source,
+            r#"#include <errno.h>
+#include <stdio.h>
+#include <unistd.h>
+#include <sys/wait.h>
+int main(void) {
+    errno = 0;
+    pid_t pid = fork();
+    int error = errno;
+    if (pid == 0) _exit(0);
+    if (pid > 0) waitpid(pid, 0, 0);
+    printf("fork=%d errno=%d\n", pid < 0 ? -1 : 1, error);
+    return 0;
+}
+"#,
+        )
+        .unwrap();
+        let compiled = Command::new("/usr/bin/cc")
+            .arg(&source)
+            .arg("-o")
+            .arg(&binary)
+            .output()
+            .unwrap();
+        assert!(compiled.status.success(), "{compiled:?}");
+        let control = Command::new(&binary).output().unwrap();
+        assert!(control.status.success(), "{control:?}");
+        assert_eq!(control.stdout, b"fork=1 errno=0\n");
+        let config = ProviderConfig {
+            base_path: base.to_str().unwrap().into(),
+            extra: serde_json::json!({"journal_dir":base.join("providers/model-provider/journal")}),
+            ..Default::default()
+        };
+        let profile = ModelInputs::new(&config, vec![])
+            .unwrap()
+            .render(&binary)
+            .unwrap();
+        assert!(!profile.contains("process-fork"));
+        for (text, expected) in [
+            (profile.clone(), b"fork=-1 errno=1\n".as_slice()),
+            (
+                profile + "(allow process-fork)\n",
+                b"fork=1 errno=0\n".as_slice(),
+            ),
+        ] {
+            let policy = base.join("probe.sb");
+            fs::write(&policy, text).unwrap();
+            let result = Command::new("/usr/bin/sandbox-exec")
+                .arg("-f")
+                .arg(&policy)
+                .arg(&binary)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{result:?}");
+            assert!(result.stderr.is_empty(), "{result:?}");
+            assert_eq!(result.stdout, expected, "{result:?}");
+        }
+    }
+
     #[test]
     fn r10_model_storage_ancestors_are_private_before_projection() {
         for existing in [false, true] {
@@ -202,6 +269,7 @@ mod tests {
                 let profile = plan.render(&base.join("model-provider")).unwrap();
                 assert!(profile.contains("(subpath \"/System/Library\")"));
                 assert!(!profile.contains("(subpath \"/System\")"));
+                assert!(!profile.contains("process-fork"));
             }
             for part in [
                 "providers",

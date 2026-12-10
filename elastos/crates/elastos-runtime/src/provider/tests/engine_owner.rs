@@ -113,8 +113,8 @@ impl Fixture {
         fs::create_dir_all(&base).unwrap();
         let base = fs::canonicalize(base).unwrap();
         fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
-        let bundle = base.join("bundle");
-        fs::create_dir(&bundle).unwrap();
+        let bundle = base.join("libexec/engine-bundle");
+        fs::create_dir_all(&bundle).unwrap();
         let source = bundle.join("engine.c");
         #[cfg(target_os = "linux")]
         let probe = if dynamic {
@@ -299,8 +299,97 @@ impl Fixture {
         owner
     }
 }
+#[test]
+fn runtime_owner_refuses_engine_outside_installed_artifacts() {
+    let fixture = Fixture::new();
+    let base = PathBuf::from(&fixture.config.base_path);
+    for relative in [
+        "bundle/engine",
+        "provider-copies/copy/engine",
+        "libexec/../engine",
+        "libexec/./engine",
+    ] {
+        let mut value = fixture.config.extra["offers"][0].clone();
+        value["adapter"]["engine"]["path"] = serde_json::json!(base.join(relative));
+        let error = Offer::admit(&value, "unused", &base, "slot-a".into())
+            .err()
+            .unwrap();
+        assert_eq!(
+            error, "engine admission refused: invalid artifact binding",
+            "{relative}"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[tokio::test]
+async fn runtime_owned_engine_executes_installed_inode_with_private_libraries() {
+    for bundled in [false, true] {
+        let fixture = Fixture::with_bundle(bundled, bundled);
+        let installed = PathBuf::from(
+            fixture.config.extra["offers"][0]["adapter"]["engine"]["path"]
+                .as_str()
+                .unwrap(),
+        );
+        let bundle = installed.parent().unwrap();
+        fs::set_permissions(bundle, fs::Permissions::from_mode(0o500)).unwrap();
+        let owner = fixture.owner(authority()).await;
+        let result = owner.ensure("slot-a").await;
+        // Restore the fixture directory even when launch is refused.
+        fs::set_permissions(bundle, fs::Permissions::from_mode(0o700)).unwrap();
+        let (socket, generation) = result.unwrap();
+        let actual = fs::read_link(format!("/proc/{}/exe", generation.0)).unwrap();
+        let dirs = engine_dirs(&fixture);
+        let answer = broker_request(
+            socket.to_str().unwrap(),
+            b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        owner.release(None).await.unwrap();
+        absent(generation, &socket, Duration::from_secs(5)).await;
+        assert_eq!(actual, fs::canonicalize(&installed).unwrap());
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        assert_eq!(dirs.len(), 1);
+        assert!(dirs.iter().all(|dir| !dir.exists()));
+        assert!(engine_dirs(&fixture).is_empty());
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn s3_r_missing_and_changed_engine_row_refuse_before_payload() {
+    use tracing_subscriber::{layer::SubscriberExt, Layer};
+    #[derive(Clone)]
+    struct Refusals(Arc<std::sync::Mutex<Vec<String>>>);
+    impl<S: tracing::Subscriber> Layer<S> for Refusals {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct RefusalVisitor(Option<String>);
+            impl tracing::field::Visit for RefusalVisitor {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    if field.name() == "refusal" {
+                        self.0 = Some(format!("{value:?}"));
+                    }
+                }
+            }
+            if *event.metadata().level() == tracing::Level::WARN {
+                let mut visitor = RefusalVisitor(None);
+                event.record(&mut visitor);
+                if let Some(refusal) = visitor.0 {
+                    self.0.lock().unwrap().push(refusal);
+                }
+            }
+        }
+    }
+    let refusals = Refusals(Arc::default());
+    let subscriber = tracing_subscriber::registry().with(refusals.clone());
+    let _guard = tracing::subscriber::set_default(subscriber);
     let fixture = Fixture::new();
     for changed in [false, true] {
         let mut authority = authority();
@@ -319,6 +408,14 @@ async fn s3_r_missing_and_changed_engine_row_refuse_before_payload() {
             "{error}"
         );
         assert_eq!(engine_dirs(&fixture).len(), 0);
+        assert_eq!(
+            refusals.0.lock().unwrap().pop().as_deref(),
+            Some(error.as_str())
+        );
+        assert!(
+            refusals.0.lock().unwrap().is_empty(),
+            "one warning per launch"
+        );
         owner.release(Some("slot-a")).await.unwrap();
     }
 }
@@ -762,6 +859,70 @@ fn s4_default_namespace_policy() {
     assert!(engine_plan::Netns::default().test_override().is_none());
 }
 
+/// The injected kernel refusal exercises the same fail-closed launch path.
+#[cfg(all(target_os = "linux", not(elastos_unsupported_os_check)))]
+#[tokio::test]
+async fn linux_refused_userns_fails_closed() {
+    let fixture = Fixture::new();
+    let owner = fixture
+        .owner_with(
+            authority(),
+            engine_plan::Netns {
+                deny_for_test: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    let refusal = owner.ensure("slot-a").await.unwrap_err();
+    let expected = if fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+        .is_ok_and(|value| value.trim() == "1")
+    {
+        engine_plan::APPARMOR_USERNS_REFUSAL
+    } else {
+        engine_plan::USERNS_REFUSAL
+    };
+    let suffix = refusal.refusal.strip_prefix(expected).unwrap();
+    assert!(suffix.starts_with(" (child pid ") && suffix.ends_with(')'));
+    assert_eq!(
+        refusal.fault,
+        Some(LocalLlamaFault::UserNamespacesRestricted {
+            apparmor: expected == engine_plan::APPARMOR_USERNS_REFUSAL,
+        })
+    );
+    assert_eq!(owner.network_isolation().await, None);
+    assert!(engine_dirs(&fixture).is_empty());
+    owner.release(None).await.unwrap();
+}
+
+/// CI runs this on stock Ubuntu before enabling namespace-needing tests.
+#[cfg(all(target_os = "linux", not(elastos_unsupported_os_check)))]
+#[tokio::test]
+async fn stock_ubuntu_apparmor_refuses_engine_start() {
+    let restricted = fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+        .is_ok_and(|value| value.trim() == "1");
+    if !restricted {
+        // The injected-path decoder test covers classification on other hosts.
+        return;
+    }
+    let fixture = Fixture::new();
+    let owner = fixture
+        .owner_with(authority(), engine_plan::Netns::default())
+        .await;
+    let refusal = owner.ensure("slot-a").await.unwrap_err();
+    let suffix = refusal
+        .refusal
+        .strip_prefix(engine_plan::APPARMOR_USERNS_REFUSAL)
+        .unwrap();
+    assert!(suffix.starts_with(" (child pid ") && suffix.ends_with(')'));
+    assert_eq!(
+        refusal.fault,
+        Some(LocalLlamaFault::UserNamespacesRestricted { apparmor: true })
+    );
+    assert_eq!(owner.network_isolation().await, None);
+    assert!(engine_dirs(&fixture).is_empty());
+    owner.release(None).await.unwrap();
+}
+
 const ENGINE_COPIES: usize = if cfg!(target_os = "macos") { 2 } else { 1 };
 
 fn engine_dirs(fixture: &Fixture) -> Vec<PathBuf> {
@@ -935,6 +1096,10 @@ async fn provider_probe(
     config.extra["journal_dir"] = serde_json::json!(base.join("providers/model-provider/journal"));
     let plan = super::super::model_plan::ModelInputs::new(&config, Vec::new()).unwrap();
     let offer = owner.assigned("slot-a").await.unwrap();
+    // The provider and engine share probe code, not an executable inode.
+    // Landlock grants execution to the provider's own inode.
+    let provider_path = base.join("providers/model-provider/authority-probe");
+    fs::copy(&offer.engine.path, &provider_path).unwrap();
     let (stdin, to_child) = pipe().unwrap();
     let (from_child, stdout) = pipe().unwrap();
     let spec = child::ChildSpec {
@@ -948,7 +1113,7 @@ async fn provider_probe(
             super::super::rights_table::RIGHTS,
         )
         .unwrap(),
-        executable: CheckedExecutable::pinned(&offer.engine.path, &offer.engine.digest)
+        executable: CheckedExecutable::pinned(&provider_path, &offer.engine.digest)
             .unwrap()
             .with_home_data_dir(&base),
         args: if creation {
@@ -1480,7 +1645,8 @@ async fn r9_bundle_licenses_are_verified_without_library_authority() {
     let owner = fixture.owner(authority()).await;
     assert!(owner.assigned("slot-a").await.unwrap().libraries.is_empty());
     fs::write(
-        PathBuf::from(&fixture.config.base_path).join("bundle/licenses/vendor/LICENSE"),
+        PathBuf::from(&fixture.config.base_path)
+            .join("libexec/engine-bundle/licenses/vendor/LICENSE"),
         b"changed",
     )
     .unwrap();
@@ -2875,7 +3041,7 @@ async fn r41_waitpid_hold_keeps_begin_stop_and_escalation_responsive() {
         .expect("release missed deadline")
         .unwrap()
         .unwrap_err();
-    assert!(error.contains("reap timeout"), "{error}");
+    assert_eq!(error, "engine release refused: reap timeout");
     assert!(began.elapsed() < Duration::from_millis(350));
     owner.provider_exited().await;
     let refused = tokio::time::timeout(bound, owner.ensure("slot-a"))

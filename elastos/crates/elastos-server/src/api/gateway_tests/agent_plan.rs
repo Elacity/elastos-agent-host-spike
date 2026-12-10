@@ -206,7 +206,7 @@ fn submit_with_bounds(
             model_token_ceiling: Some(16),
             model_budget: None,
             stop: None,
-            v2_guests: None,
+            host_state: None,
             plan_book: None,
         };
         crate::runtime::Runtime::bind_detached_plan_for_test(
@@ -2266,7 +2266,7 @@ async fn plan_inflight_row(
         model_token_ceiling: Some(16),
         model_budget: None,
         stop: None,
-        v2_guests: None,
+        host_state: None,
         plan_book: Some(runtime.plan_book()),
     };
     crate::resource_bridge::retain_agent_plan_dispatch_authority(
@@ -2612,7 +2612,7 @@ async fn plant_approved(
         model_token_ceiling: Some(16),
         model_budget: None,
         stop: None,
-        v2_guests: None,
+        host_state: None,
         plan_book: Some(runtime.plan_book()),
     };
     crate::resource_bridge::retain_agent_plan_dispatch_authority(
@@ -2778,7 +2778,7 @@ async fn dispatch_without_an_open_instance(bound_then_gone: bool) {
         model_token_ceiling: None,
         model_budget: None,
         stop: None,
-        v2_guests: None,
+        host_state: None,
         plan_book: None,
     };
     if bound_then_gone {
@@ -3456,7 +3456,7 @@ async fn a_hundred_timeouts_leave_no_flight_and_no_instance() {
             model_token_ceiling: Some(16),
             model_budget: None,
             stop: None,
-            v2_guests: None,
+            host_state: None,
             plan_book: Some(plant.runtime.plan_book()),
         };
         crate::resource_bridge::retain_agent_plan_dispatch_authority(
@@ -4289,7 +4289,7 @@ async fn three_hundred_spent_grants_still_let_stop_settle() {
             model_token_ceiling: Some(16),
             model_budget: None,
             stop: None,
-            v2_guests: None,
+            host_state: None,
             plan_book: Some(plant.runtime.plan_book()),
         };
         crate::resource_bridge::retain_agent_plan_dispatch_authority(

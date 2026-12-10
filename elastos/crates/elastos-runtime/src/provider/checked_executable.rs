@@ -21,9 +21,9 @@ pub struct PreparedExecutable {
     /// after exec, because its interpreter reopens `/proc/self/fd/N`.
     #[cfg(target_os = "linux")]
     script: bool,
-    /// Removing this directory removes the only path to the verified copy.
-    /// The provider bridge owns it until the provider process is reaped, so a
-    /// provider that resolves `current_exe()` after Init still finds itself.
+    /// Owns the private executable copy or the Linux engine library staging.
+    /// The provider bridge keeps these paths until the child is reaped, so a
+    /// running child can still resolve its executable copy and libraries.
     /// The bridge keeps the lock until it reaps the provider. The lock is
     /// close-on-exec so the provider and its descendants receive no access to it.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -253,6 +253,30 @@ pub fn recover_verified_copies(data_dir: &Path) -> Result<(), String> {
 }
 
 impl PreparedExecutable {
+    /// Hold private library copies while executing the verified installed inode.
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(super) fn attach_private_staging_dir(
+        &mut self,
+        data_dir: &Path,
+    ) -> Result<PathBuf, String> {
+        let root = private_copy_root(data_dir, true)?.unwrap();
+        let private_dir = tempfile::Builder::new()
+            .prefix(COPY_PREFIX)
+            .tempdir_in(&root)
+            .map_err(|error| error.to_string())?;
+        std::fs::set_permissions(private_dir.path(), std::fs::Permissions::from_mode(0o700))
+            .map_err(|error| error.to_string())?;
+        let lock = create_copy_lock(private_dir.path())?;
+        let path = std::fs::canonicalize(private_dir.path()).map_err(|error| error.to_string())?;
+        self._private_dir = Some(private_dir);
+        self._liveness_lock = Some(lock);
+        Ok(path)
+    }
+
     pub fn exec_path(&self) -> &Path {
         &self.exec_path
     }
@@ -327,7 +351,16 @@ impl CheckedExecutable {
         }
     }
 
-    #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
     pub(super) fn home_data_dir(&self) -> Result<&Path, String> {
         self.home_data_dir
             .as_deref()

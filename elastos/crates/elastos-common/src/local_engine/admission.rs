@@ -118,7 +118,15 @@ impl Offer {
                 .as_str()
                 .ok_or("engine admission refused: artifact digest unavailable")?
                 .to_string();
-            if !path.starts_with(base)
+            if (name == "engine"
+                && (!(path.starts_with(base.join("bin"))
+                    || path.starts_with(base.join("libexec")))
+                    || path
+                        .as_os_str()
+                        .as_encoded_bytes()
+                        .split(|byte| *byte == b'/')
+                        .any(|part| part == b"." || part == b"..")))
+                || !path.starts_with(base)
                 || !path.is_absolute()
                 || digest.strip_prefix("sha256:").is_none_or(|hex| {
                     hex.len() != 64
@@ -296,9 +304,35 @@ mod tests {
         format!("sha256:{:x}", Sha256::digest(fs::read(path).unwrap()))
     }
     #[test]
-    fn receipt_checks_every_symlink_hop_and_entry_type_by_name() {
+    fn engine_requires_an_installed_artifact_path() {
         let root = tempfile::tempdir().unwrap();
         let base = fs::canonicalize(root.path()).unwrap();
+        for relative in [
+            "bundle/engine",
+            "provider-copies/copy/engine",
+            "libexec/../engine",
+            "libexec/./engine",
+            "bin-other/engine",
+        ] {
+            let value = json!({"id":"a","adapter":{
+                "engine":{"path":base.join(relative),"sha256":format!("sha256:{}", "0".repeat(64))},
+                "model":{"path":base.join("models/weights.gguf"),"sha256":format!("sha256:{}", "0".repeat(64))}}});
+            let error = Offer::admit(&value, "unused", &base, "alias".into())
+                .err()
+                .unwrap();
+            assert_eq!(
+                error, "engine admission refused: invalid artifact binding",
+                "{relative}"
+            );
+        }
+    }
+
+    #[test]
+    fn receipt_checks_every_symlink_hop_and_entry_type_by_name() {
+        let root = tempfile::tempdir().unwrap();
+        let home = fs::canonicalize(root.path()).unwrap();
+        let base = home.join("libexec");
+        fs::create_dir(&base).unwrap();
         let engine = base.join("engine");
         fs::write(&engine, b"engine").unwrap();
         let library = base.join("libprobe.so.0.1");
@@ -332,7 +366,7 @@ mod tests {
             )
             .unwrap();
             fs::set_permissions(&receipt, fs::Permissions::from_mode(0o400)).unwrap();
-            Offer::admit(&value, &digest(&receipt), &base, "alias".into())
+            Offer::admit(&value, &digest(&receipt), &home, "alias".into())
         };
         assert_eq!(admit(entries.clone()).unwrap().libraries.len(), 4);
         let refuses = |entries, name: &str, reason: &str| {

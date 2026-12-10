@@ -117,6 +117,7 @@ impl VerifiedRemoteShareReceipt {
     }
 
     #[cfg(test)]
+    #[cfg(feature = "product-bundle")]
     pub(crate) fn from_local_store(
         receipt: &elastos_protected_content_custody::NodeLocalShareReceiptV1,
     ) -> Self {
@@ -293,6 +294,7 @@ impl RemoteObjectUploadStaging {
             &self.request,
             current.node,
             crate::auth::now_ts(),
+            self.attestation.statement().issued_at,
         )
     }
 
@@ -967,7 +969,7 @@ pub async fn prepare_remote_seal_open(
     };
     anyhow::ensure!(&descriptor == offered, "seal_descriptor_changed");
     let root = crate::protected_content_runtime::custody_root_dir(data_dir, &root_path);
-    let node = custody_provider::load_node_public_key(&root)
+    let node = crate::protected_content_runtime::custody_load_node_public_key(&root)
         .map_err(|_| anyhow::anyhow!("not_eligible_sealer"))?;
     let minter = signed
         .verify_for_sealer(&descriptor, node, now)?
@@ -1003,7 +1005,7 @@ pub async fn prepare_remote_seal_open(
     })
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, unix, feature = "product-bundle"))]
 mod tests {
     use base64::Engine as _;
     use ed25519_dalek::Signer as _;

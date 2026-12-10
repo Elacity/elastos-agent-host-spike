@@ -1,5 +1,6 @@
-//! Per-capsule signed records. A release lists one `elastos.capsule.record/v1`
-//! envelope per published archive under its top-level `capsule_records`. Each
+//! Per-capsule signed records. A release lists one `elastos.capsule.record/v2`
+//! envelope per published archive under `capsule_records_v2`, paired with a v1
+//! archive record under `capsule_records` for older Homes. Each
 //! record is signed on its own and names only the archive's bytes and declared
 //! capsule version, so it stays byte-identical while the capsule is unchanged.
 
@@ -10,12 +11,25 @@ use serde::{Deserialize, Serialize};
 
 use crate::setup::PlatformInfo;
 
-pub(crate) const DOMAIN: &str = "elastos.capsule.record.v1";
-pub(crate) const SCHEMA: &str = "elastos.capsule.record/v1";
-/// Releases before 0.8.0 list no records; this Runtime verifies records when a
-/// release lists them. The next release sets this, and a release without
-/// records is then refused.
-pub(crate) const REQUIRED: bool = false;
+pub(crate) const DOMAIN_V1: &str = "elastos.capsule.record.v1";
+pub(crate) const DOMAIN_V2: &str = "elastos.capsule.record.v2";
+pub(crate) const SCHEMA_V1: &str = "elastos.capsule.record/v1";
+pub(crate) const SCHEMA_V2: &str = "elastos.capsule.record/v2";
+/// Every signed release carries capsule records.
+pub(crate) const REQUIRED: bool = true;
+/// The installed release predates the signed record contract. Only an update
+/// to a recorded release can restore capsule admission.
+#[derive(Debug)]
+pub(crate) struct UpdateRequired;
+
+impl std::fmt::Display for UpdateRequired {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("update required: this Home's release predates signed capsule records")
+    }
+}
+
+impl std::error::Error for UpdateRequired {}
+
 /// A release is one 256 KiB chunk; each record takes about 600 bytes.
 const MAX_RECORDS: usize = 512;
 
@@ -29,8 +43,40 @@ pub(crate) struct CapsuleRecord {
     pub(crate) sha256: String,
     pub(crate) size: u64,
     pub(crate) cid: String,
+    pub(crate) bundle_cid: String,
     pub(crate) release_path: String,
     pub(crate) signer_did: String,
+}
+
+/// The exact archive record older Homes accept. Bundle identity belongs to v2.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CapsuleRecordV1 {
+    schema: String,
+    name: String,
+    platform: String,
+    capsule_version: Option<String>,
+    sha256: String,
+    size: u64,
+    cid: String,
+    release_path: String,
+    signer_did: String,
+}
+
+impl From<&CapsuleRecord> for CapsuleRecordV1 {
+    fn from(record: &CapsuleRecord) -> Self {
+        Self {
+            schema: SCHEMA_V1.to_owned(),
+            name: record.name.clone(),
+            platform: record.platform.clone(),
+            capsule_version: record.capsule_version.clone(),
+            sha256: record.sha256.clone(),
+            size: record.size,
+            cid: record.cid.clone(),
+            release_path: record.release_path.clone(),
+            signer_did: record.signer_did.clone(),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -46,25 +92,23 @@ struct Envelope {
 pub(crate) struct CapsuleRecords(BTreeMap<(String, String), CapsuleRecord>);
 
 impl CapsuleRecords {
-    /// Verify every record a verified release payload lists, each against the
-    /// accepted publisher DIDs. `None` when the release lists no records.
+    /// Verify both signed lists and their one-to-one archive projection.
+    /// A release without v2 records requires a Runtime update for admission.
     pub(crate) fn from_release(
         release: &serde_json::Value,
         publisher_dids: &[String],
     ) -> Result<Option<Self>> {
-        let Some(listed) = release.get("capsule_records") else {
-            anyhow::ensure!(!REQUIRED, "The release lists no capsule records");
+        let Some(listed) = release.get("capsule_records_v2") else {
+            if REQUIRED {
+                return Err(UpdateRequired.into());
+            }
             return Ok(None);
         };
-        let listed = listed
-            .as_array()
-            .context("Release capsule records must be a list")?;
-        anyhow::ensure!(
-            listed.len() <= MAX_RECORDS,
-            "Release lists too many capsule records"
-        );
+        let legacy = release
+            .get("capsule_records")
+            .context("Release v1 capsule records missing beside v2 records")?;
         let mut records = BTreeMap::new();
-        for envelope in listed {
+        for envelope in record_list(listed)? {
             let record = verify(envelope, publisher_dids)?;
             let key = (record.name.clone(), record.release_path.clone());
             anyhow::ensure!(
@@ -72,6 +116,15 @@ impl CapsuleRecords {
                 "Release lists a capsule record twice"
             );
         }
+        let legacy_records = archive_records(legacy, publisher_dids)?;
+        let projected: BTreeMap<_, _> = records
+            .iter()
+            .map(|(key, record)| (key.clone(), CapsuleRecordV1::from(record)))
+            .collect();
+        anyhow::ensure!(
+            legacy_records == projected,
+            "Release v1 and v2 capsule records differ"
+        );
         Ok(Some(Self(records)))
     }
 
@@ -108,68 +161,150 @@ impl CapsuleRecords {
     /// Every released row of a components manifest has exactly the record the
     /// release signer derives from it, and every record belongs to a row.
     pub(crate) fn admit_manifest(&self, manifest: &crate::setup::ComponentsManifest) -> Result<()> {
-        // The signer lists records for `external` rows only and publishes an empty
-        // capsule registry; a registry entry would be a fetchable row without one.
-        anyhow::ensure!(
-            manifest.capsules.is_empty(),
-            "The release lists capsule records, so its capsule registry must be empty"
-        );
-        let mut used = std::collections::BTreeSet::new();
-        for (name, component) in &manifest.external {
-            let metadata = component
-                .capsule_metadata
-                .iter()
-                .flat_map(|metadata| metadata.platforms.iter());
-            for (platform, info) in component.platforms.iter().chain(metadata) {
-                let Some(release_path) =
-                    info.release_path.as_deref().filter(|path| !path.is_empty())
-                else {
-                    continue;
-                };
-                self.admit(name, info)?;
-                let record = &self.0[&(name.clone(), release_path.to_owned())];
-                anyhow::ensure!(
-                    &record.platform == platform && record.capsule_version == component.version,
-                    "The signed capsule record for {name} differs from the release components"
-                );
-                used.insert((name.clone(), release_path.to_owned()));
-            }
-        }
-        anyhow::ensure!(
-            used.len() == self.0.len(),
-            "The release lists a capsule record no component row uses"
-        );
-        Ok(())
+        let records = self
+            .0
+            .iter()
+            .map(|(key, record)| (key.clone(), CapsuleRecordV1::from(record)))
+            .collect();
+        admit_archive_manifest(&records, manifest)
     }
 }
 
-fn verify(envelope: &serde_json::Value, publisher_dids: &[String]) -> Result<CapsuleRecord> {
+fn record_list(value: &serde_json::Value) -> Result<&[serde_json::Value]> {
+    let rows = value
+        .as_array()
+        .context("Release capsule records must be a list")?;
+    anyhow::ensure!(
+        rows.len() <= MAX_RECORDS,
+        "Release lists too many capsule records"
+    );
+    Ok(rows)
+}
+
+/// Check any v1 records before an explicit rollback can return a plan or fetch
+/// Runtime. Binding those records to components remains the later admission gate.
+pub(crate) fn validate_rollback_archive_records(
+    release: &serde_json::Value,
+    publisher_dids: &[String],
+) -> Result<()> {
+    if let Some(listed) = release.get("capsule_records") {
+        archive_records(listed, publisher_dids)?;
+    }
+    Ok(())
+}
+
+fn archive_records(
+    legacy: &serde_json::Value,
+    publisher_dids: &[String],
+) -> Result<BTreeMap<(String, String), CapsuleRecordV1>> {
+    let mut legacy_records = BTreeMap::new();
+    for envelope in record_list(legacy)? {
+        let (payload, signer) = verify_payload(envelope, publisher_dids, DOMAIN_V1)?;
+        let record: CapsuleRecordV1 =
+            serde_json::from_value(payload.clone()).context("Capsule v1 record refused")?;
+        anyhow::ensure!(
+            serde_json::to_value(&record)? == payload,
+            "Capsule v1 record fields refused"
+        );
+        anyhow::ensure!(
+            record.schema == SCHEMA_V1 && record.signer_did == signer,
+            "Capsule v1 record schema or signer refused"
+        );
+        validate_archive(&record)?;
+        let key = (record.name.clone(), record.release_path.clone());
+        anyhow::ensure!(
+            legacy_records.insert(key, record).is_none(),
+            "Release lists a v1 capsule record twice"
+        );
+    }
+    Ok(legacy_records)
+}
+
+fn admit_archive_manifest(
+    records: &BTreeMap<(String, String), CapsuleRecordV1>,
+    manifest: &crate::setup::ComponentsManifest,
+) -> Result<()> {
+    // The signer lists records for `external` rows only and publishes an empty
+    // capsule registry; a registry entry would be a fetchable row without one.
+    anyhow::ensure!(
+        manifest.capsules.is_empty(),
+        "The release lists capsule records, so its capsule registry must be empty"
+    );
+    let mut used = std::collections::BTreeSet::new();
+    for (name, component) in &manifest.external {
+        let metadata = component
+            .capsule_metadata
+            .iter()
+            .flat_map(|metadata| metadata.platforms.iter());
+        for (platform, info) in component.platforms.iter().chain(metadata) {
+            let Some(release_path) = info.release_path.as_deref().filter(|path| !path.is_empty())
+            else {
+                continue;
+            };
+            let record = records
+                .get(&(name.clone(), release_path.to_owned()))
+                .with_context(|| format!("The release has no signed capsule record for {name}"))?;
+            anyhow::ensure!(
+                &record.platform == platform
+                    && record.capsule_version == component.version
+                    && info
+                        .checksum
+                        .as_deref()
+                        .and_then(|value| value.strip_prefix("sha256:"))
+                        == Some(record.sha256.as_str())
+                    && info.size == Some(record.size)
+                    && info.cid.as_deref() == Some(record.cid.as_str()),
+                "The signed capsule record for {name} differs from the release components"
+            );
+            used.insert((name.clone(), release_path.to_owned()));
+        }
+    }
+    anyhow::ensure!(
+        used.len() == records.len(),
+        "The release lists a capsule record no component row uses"
+    );
+    Ok(())
+}
+
+fn verify_payload(
+    envelope: &serde_json::Value,
+    publisher_dids: &[String],
+    domain: &str,
+) -> Result<(serde_json::Value, String)> {
     let envelope: Envelope =
         serde_json::from_value(envelope.clone()).context("Capsule record envelope refused")?;
     anyhow::ensure!(
         publisher_dids.iter().any(|did| did == &envelope.signer_did),
         "Capsule record is not signed by an accepted publisher"
     );
-    // Release payloads are canonical: sorted keys, compact, as signed.
-    let payload = serde_json::to_vec(&envelope.payload)?;
     crate::crypto::verify_domain_separated_signature(
         &envelope.signer_did,
-        DOMAIN,
-        &payload,
+        domain,
+        &serde_json::to_vec(&envelope.payload)?,
         &envelope.signature,
     )
     .context("Capsule record signature refused")?;
+    Ok((envelope.payload, envelope.signer_did))
+}
+
+fn verify(envelope: &serde_json::Value, publisher_dids: &[String]) -> Result<CapsuleRecord> {
+    let (payload, signer) = verify_payload(envelope, publisher_dids, DOMAIN_V2)?;
     let record: CapsuleRecord =
-        serde_json::from_value(envelope.payload.clone()).context("Capsule record refused")?;
-    // Every field is present, so the signed bytes and the record agree.
+        serde_json::from_value(payload.clone()).context("Capsule record refused")?;
     anyhow::ensure!(
-        serde_json::to_value(&record)? == envelope.payload,
+        serde_json::to_value(&record)? == payload,
         "Capsule record fields refused"
     );
     anyhow::ensure!(
-        record.schema == SCHEMA && record.signer_did == envelope.signer_did,
+        record.schema == SCHEMA_V2 && record.signer_did == signer,
         "Capsule record schema or signer refused"
     );
+    validate_archive(&CapsuleRecordV1::from(&record))?;
+    cid::Cid::try_from(record.bundle_cid.as_str()).context("Capsule record bundle CID refused")?;
+    Ok(record)
+}
+
+fn validate_archive(record: &CapsuleRecordV1) -> Result<()> {
     anyhow::ensure!(
         !record.name.is_empty()
             && !record.platform.is_empty()
@@ -184,7 +319,7 @@ fn verify(envelope: &serde_json::Value, publisher_dids: &[String]) -> Result<Cap
         "Capsule record fields refused"
     );
     cid::Cid::try_from(record.cid.as_str()).context("Capsule record CID refused")?;
-    Ok(record)
+    Ok(())
 }
 
 /// The admission of one release's components: every row a Home may fetch from
@@ -195,10 +330,14 @@ pub(crate) struct Admission {
     publisher: Option<String>,
     records: Option<CapsuleRecords>,
     signed: bool,
+    /// A pre-records release may still supply its Browser image. Capsule rows stay refused.
+    image_only: bool,
     /// The admitted manifest's fetchable rows; tests of planning may leave it unbound.
     rows: Option<ManifestRows>,
     #[cfg(unix)]
     pub(crate) pins: Option<std::sync::Arc<ReleasePins>>,
+    #[cfg(unix)]
+    pre_records_rollback: bool,
 }
 
 /// Every fetchable row of one manifest, as signed: `external` rows, their
@@ -251,6 +390,8 @@ pub(crate) struct AdmittedRow {
     info: PlatformInfo,
     #[cfg(unix)]
     pub(crate) pins: Option<std::sync::Arc<ReleasePins>>,
+    #[cfg(unix)]
+    pre_records_rollback: bool,
 }
 
 impl AdmittedRow {
@@ -260,6 +401,21 @@ impl AdmittedRow {
 
     pub(crate) fn info(&self) -> &PlatformInfo {
         &self.info
+    }
+
+    /// Only explicit pre-v2 rollback admission permits unpinned archive requirements.
+    #[cfg(unix)]
+    pub(crate) fn is_pre_records_rollback(&self) -> bool {
+        self.pre_records_rollback
+    }
+
+    /// The row the staged check walks. Callers pass the install path they
+    /// resolved, including one inherited from the component or its metadata.
+    #[cfg(unix)]
+    pub(crate) fn with_install_path(&self, install_path: &str) -> Self {
+        let mut row = self.clone();
+        row.info.install_path = Some(install_path.to_owned());
+        row
     }
 
     /// Archive closure checks use the signer admitted with this row, even while
@@ -287,12 +443,20 @@ impl AdmittedRow {
             #[cfg(unix)]
             pins: None,
             #[cfg(unix)]
+            pre_records_rollback: false,
+            #[cfg(unix)]
             publisher: None,
         }
     }
 }
 
 impl Admission {
+    /// Only an explicit Undo can restore support under the older release's rules.
+    #[cfg(unix)]
+    pub(crate) fn is_pre_records_rollback(&self) -> bool {
+        self.pre_records_rollback
+    }
+
     /// A Home without an installed signed release (a source or CI Home): its
     /// local manifest carries no records to check. Refused on a Home that has
     /// a signed release, which must admit that release's records instead.
@@ -307,9 +471,31 @@ impl Admission {
         Ok(Self {
             records: None,
             signed: false,
+            image_only: false,
             rows: Some(ManifestRows::of(manifest)?),
             #[cfg(unix)]
             pins: None,
+            #[cfg(unix)]
+            pre_records_rollback: false,
+            #[cfg(unix)]
+            publisher: None,
+        })
+    }
+
+    /// Signed components of a release that predates capsule records, limited
+    /// to the Browser image. Launch and repair keep the update refusal.
+    pub(crate) fn pre_records_browser_image(
+        manifest: &crate::setup::ComponentsManifest,
+    ) -> Result<Self> {
+        Ok(Self {
+            records: None,
+            signed: false,
+            image_only: true,
+            rows: Some(ManifestRows::of(manifest)?),
+            #[cfg(unix)]
+            pins: None,
+            #[cfg(unix)]
+            pre_records_rollback: false,
             #[cfg(unix)]
             publisher: None,
         })
@@ -322,9 +508,12 @@ impl Admission {
         Self {
             records,
             signed: true,
+            image_only: false,
             rows: None,
             #[cfg(unix)]
             pins: None,
+            #[cfg(unix)]
+            pre_records_rollback: false,
             #[cfg(unix)]
             publisher: None,
         }
@@ -346,6 +535,12 @@ impl Admission {
                 "'{name}' is not a row of the admitted release"
             );
         }
+        if self.image_only {
+            anyhow::ensure!(
+                name == "browser-vm-image",
+                "a release without capsule records admits only its Browser image"
+            );
+        }
         match &self.records {
             Some(records) => records.admit(name, info)?,
             None if REQUIRED && self.signed => {
@@ -359,6 +554,8 @@ impl Admission {
             #[cfg(unix)]
             pins: self.pins.clone(),
             #[cfg(unix)]
+            pre_records_rollback: self.pre_records_rollback,
+            #[cfg(unix)]
             publisher: self.publisher.clone(),
         })
     }
@@ -371,6 +568,10 @@ impl Admission {
         name: &str,
         entry: &crate::setup::CapsuleEntry,
     ) -> Result<AdmittedRow> {
+        anyhow::ensure!(
+            !self.image_only,
+            "a release without capsule records admits only its Browser image"
+        );
         anyhow::ensure!(
             self.records.is_none() && !(REQUIRED && self.signed),
             "The release lists capsule records, so its capsule registry must be empty"
@@ -400,6 +601,8 @@ impl Admission {
             #[cfg(unix)]
             pins: None,
             #[cfg(unix)]
+            pre_records_rollback: self.pre_records_rollback,
+            #[cfg(unix)]
             publisher: None,
         })
     }
@@ -408,14 +611,76 @@ impl Admission {
 /// Admit a signed release's components for acquisition. The release envelope
 /// must verify against an accepted publisher DID, `components` must be the exact
 /// bytes its `release_platform` descriptor binds, and every row the release can
-/// serve must have exactly its signed record (optional before records are
-/// required). This is the only way to admit rows of a signed release.
+/// serve must have exactly its signed record. Install and launch use this gate;
+/// explicit pre-v2 CLI rollback verifies its archive records separately.
 pub(crate) fn admit_release(
     release: &[u8],
     publisher_dids: &[String],
     components: &[u8],
     release_platform: &str,
 ) -> Result<(crate::setup::ComponentsManifest, Admission)> {
+    let (envelope, manifest) =
+        release_manifest(release, publisher_dids, components, release_platform)?;
+    let payload = &envelope["payload"];
+    let admission = admit_components(
+        CapsuleRecords::from_release(payload, publisher_dids)?,
+        &manifest,
+        envelope["signer_did"]
+            .as_str()
+            .context("release signer missing")?,
+    )?;
+    Ok((manifest, admission))
+}
+
+/// The updater calls this only for explicit CLI rollback to a strictly older
+/// release. Present archive records bind every admitted row; releases that
+/// predate records use only the signed components descriptor and manifest rows.
+pub(crate) fn admit_pre_records_rollback(
+    release: &[u8],
+    publisher_dids: &[String],
+    components: &[u8],
+    release_platform: &str,
+) -> Result<(crate::setup::ComponentsManifest, Admission)> {
+    let (envelope, manifest) =
+        release_manifest(release, publisher_dids, components, release_platform)?;
+    let payload = &envelope["payload"];
+    // This bridge accepts only the typed missing-v2 case; present v2 always uses
+    // normal admission, including malformed, foreign or mismatched records.
+    match CapsuleRecords::from_release(payload, publisher_dids) {
+        Err(error) if error.is::<UpdateRequired>() => {}
+        Err(error) => return Err(error),
+        Ok(_) => anyhow::bail!("Explicit pre-v2 rollback requires missing v2 records"),
+    }
+    if let Some(listed) = payload.get("capsule_records") {
+        let records = archive_records(listed, publisher_dids)?;
+        admit_archive_manifest(&records, &manifest)?;
+    }
+    let admission = Admission {
+        records: None,
+        signed: false,
+        image_only: false,
+        rows: Some(ManifestRows::of(&manifest)?),
+        #[cfg(unix)]
+        pins: None,
+        #[cfg(unix)]
+        pre_records_rollback: true,
+        #[cfg(unix)]
+        publisher: Some(
+            envelope["signer_did"]
+                .as_str()
+                .context("release signer missing")?
+                .to_owned(),
+        ),
+    };
+    Ok((manifest, admission))
+}
+
+fn release_manifest(
+    release: &[u8],
+    publisher_dids: &[String],
+    components: &[u8],
+    release_platform: &str,
+) -> Result<(serde_json::Value, crate::setup::ComponentsManifest)> {
     use sha2::Digest as _;
     let (envelope, _) = crate::crypto::verify_release_envelope_against_dids(
         release,
@@ -429,14 +694,7 @@ pub(crate) fn admit_release(
         components.len() as u64,
     )?;
     let manifest: crate::setup::ComponentsManifest = serde_json::from_slice(components)?;
-    let admission = admit_components(
-        CapsuleRecords::from_release(payload, publisher_dids)?,
-        &manifest,
-        envelope["signer_did"]
-            .as_str()
-            .context("release signer missing")?,
-    )?;
-    Ok((manifest, admission))
+    Ok((envelope, manifest))
 }
 
 /// Admit a release's whole components manifest against its records before any
@@ -457,6 +715,8 @@ fn admit_components(
     }
     Ok(Admission {
         #[cfg(unix)]
+        pre_records_rollback: false,
+        #[cfg(unix)]
         publisher: Some(publisher.to_owned()),
         #[cfg(unix)]
         pins: records.as_ref().map(|records| {
@@ -468,8 +728,34 @@ fn admit_components(
         }),
         records,
         signed: true,
+        image_only: false,
         rows: Some(ManifestRows::of(manifest)?),
     })
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn test_admit_components(
+    records: Option<CapsuleRecords>,
+    manifest: &crate::setup::ComponentsManifest,
+    publisher: &str,
+) -> Result<Admission> {
+    admit_components(records, manifest, publisher)
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn test_release_admission(components: &[u8], release_seed: u8) -> Admission {
+    let key = elastos_runtime::signature::SigningKey::from_bytes(&[71; 32]);
+    let release_key = elastos_runtime::signature::SigningKey::from_bytes(&[release_seed; 32]);
+    let did = crate::crypto::encode_signing_key_did(&key);
+    let release_did = crate::crypto::encode_signing_key_did(&release_key);
+    let fields = records_matching_components(components, &key);
+    let records = CapsuleRecords::from_release(&fields, &[did, release_did.clone()]).unwrap();
+    admit_components(
+        records,
+        &serde_json::from_slice(components).unwrap(),
+        &release_did,
+    )
+    .unwrap()
 }
 
 /// Names and destinations from an admitted release, never from a capsule's own name.
@@ -489,20 +775,28 @@ impl ReleasePins {
     }
 
     pub(crate) fn resolve(&self, name: &str, external: bool) -> Result<AdmittedRow> {
+        self.resolve_for_platform(name, external, &crate::setup::detect_platform())
+    }
+
+    pub(crate) fn resolve_for_platform(
+        &self,
+        name: &str,
+        external: bool,
+        platform: &str,
+    ) -> Result<AdmittedRow> {
         let component = self
             .manifest
             .external
             .get(name)
             .with_context(|| format!("{name} is not in the signed release"))?;
-        let platform = crate::setup::detect_platform();
         let info =
             if let Some(metadata) = component.capsule_metadata.as_ref().filter(|_| !external) {
                 metadata
                     .platforms
-                    .get(&platform)
+                    .get(platform)
                     .or_else(|| metadata.platforms.get("*"))
             } else {
-                crate::setup::resolve_platform_info(component, &platform)
+                crate::setup::resolve_platform_info(component, platform)
             }
             .with_context(|| format!("{name} is not in the signed release"))?;
         self.records.admit(name, info)?;
@@ -531,8 +825,43 @@ impl ReleasePins {
             #[cfg(unix)]
             pins: None,
             #[cfg(unix)]
+            pre_records_rollback: false,
+            #[cfg(unix)]
             publisher: Some(self.publisher.clone()),
         })
+    }
+
+    pub(crate) fn record(&self, row: &AdmittedRow) -> Result<&CapsuleRecord> {
+        self.records.admit(row.name(), row.info())?;
+        self.records
+            .get(row.name(), row.info().release_path.as_deref())
+            .context("The release has no signed capsule record")
+    }
+
+    pub(crate) fn component(&self, name: &str) -> Option<&crate::setup::Component> {
+        self.manifest.external.get(name)
+    }
+
+    /// A copy whose one record names a different bundle CID. Tests use it to
+    /// show launch compares that field.
+    #[cfg(test)]
+    pub(crate) fn rebind_bundle_cid(
+        &self,
+        name: &str,
+        release_path: &str,
+        bundle_cid: &str,
+    ) -> Self {
+        let mut records = self.records.clone();
+        let record = records
+            .0
+            .get_mut(&(name.to_owned(), release_path.to_owned()))
+            .expect("record");
+        record.bundle_cid = bundle_cid.to_owned();
+        Self {
+            manifest: self.manifest.clone(),
+            records,
+            publisher: self.publisher.clone(),
+        }
     }
 
     pub(crate) fn by_cid(&self, cid: &str) -> Result<AdmittedRow> {
@@ -544,18 +873,23 @@ impl ReleasePins {
             .context("dependency CID is not in the signed release")
     }
 
-    pub(crate) fn member(&self, data: &std::path::Path, dest: &std::path::Path) -> bool {
-        let Ok(dest) = canonical_install_path(dest) else {
-            return false;
-        };
-        self.manifest.external.keys().any(|name| {
-            self.resolve(name, false).is_ok_and(|row| {
-                let Some(path) = row.info.install_path.as_deref() else {
-                    return false;
-                };
-                canonical_install_path(&data.join(path)).is_ok_and(|signed| signed == dest)
-            })
+    pub(crate) fn resolve_installed_path(
+        &self,
+        data: &std::path::Path,
+        dest: &std::path::Path,
+    ) -> Option<AdmittedRow> {
+        let dest = canonical_install_path(dest).ok()?;
+        self.manifest.external.keys().find_map(|name| {
+            let row = self.resolve(name, false).ok()?;
+            let path = row.info.install_path.as_deref()?;
+            canonical_install_path(&data.join(path))
+                .is_ok_and(|signed| signed == dest)
+                .then_some(row)
         })
+    }
+
+    pub(crate) fn member(&self, data: &std::path::Path, dest: &std::path::Path) -> bool {
+        self.resolve_installed_path(data, dest).is_some()
     }
 }
 
@@ -616,7 +950,15 @@ pub(crate) enum ReleasePins {}
 
 #[cfg(not(unix))]
 impl ReleasePins {
+    pub(crate) fn component(&self, _: &str) -> Option<&crate::setup::Component> {
+        match *self {}
+    }
+
     pub(crate) fn resolve(&self, _: &str, _: bool) -> Result<AdmittedRow> {
+        match *self {}
+    }
+
+    pub(crate) fn record(&self, _: &AdmittedRow) -> Result<&CapsuleRecord> {
         match *self {}
     }
 }
@@ -676,14 +1018,140 @@ impl UpdateRecords {
     }
 }
 
-/// A record envelope signed by `key`, as the release signer writes it.
+/// Records that match every complete external row. Incomplete rows are left
+/// unmatched so admission still refuses them. Test releases use this so an
+/// update target is a records release. A row that carries `bundle_cid` signs
+/// that folder CID; other rows use a syntactic pin.
 #[cfg(test)]
-pub(crate) fn signed_record(
+pub(crate) fn records_matching_components(
+    components: &[u8],
+    key: &elastos_runtime::signature::SigningKey,
+) -> serde_json::Value {
+    records_matching_components_with(components, key, |_, info| {
+        info.extra
+            .get("bundle_cid")
+            .and_then(|value| value.as_str())
+            .filter(|cid| !cid.is_empty())
+            .map(str::to_owned)
+    })
+}
+
+/// As [`records_matching_components`]. `bundle_cid` supplies the folder CID for
+/// a named row; other rows use a syntactic pin.
+#[cfg(test)]
+pub(crate) fn records_matching_components_with(
+    components: &[u8],
+    key: &elastos_runtime::signature::SigningKey,
+    bundle_cid: impl Fn(&str, &crate::setup::PlatformInfo) -> Option<String>,
+) -> serde_json::Value {
+    let Ok(manifest) = serde_json::from_slice::<crate::setup::ComponentsManifest>(components)
+    else {
+        return record_release_fields(key, Vec::new());
+    };
+    let did = crate::crypto::encode_signing_key_did(key);
+    let mut records = Vec::new();
+    for (name, component) in &manifest.external {
+        let metadata = component
+            .capsule_metadata
+            .iter()
+            .flat_map(|metadata| metadata.platforms.iter());
+        for (platform, info) in component.platforms.iter().chain(metadata) {
+            let Some(release_path) = info.release_path.as_deref().filter(|path| !path.is_empty())
+            else {
+                continue;
+            };
+            let Some(checksum) = info.checksum.as_deref().and_then(|value| {
+                let bare = value.strip_prefix("sha256:")?;
+                (bare.len() == 64
+                    && bare
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+                .then_some(bare)
+            }) else {
+                continue;
+            };
+            let Some(size) = info.size else {
+                continue;
+            };
+            let Some(cid) = info.cid.as_deref().filter(|cid| !cid.is_empty()) else {
+                continue;
+            };
+            records.push(signed_record_v2(
+                key,
+                serde_json::json!({
+                    "schema": SCHEMA_V2,
+                    "name": name,
+                    "platform": platform,
+                    "capsule_version": component.version,
+                    "sha256": checksum,
+                    "size": size,
+                    "cid": cid,
+                    "bundle_cid": bundle_cid(name, info).unwrap_or_else(|| {
+                        "bafkreid46p2l75p47opclbxhh56vvq2355cg3ohh7ruypnygjuy2p52ibu".to_owned()
+                    }),
+                    "release_path": release_path,
+                    "signer_did": did,
+                }),
+            ));
+        }
+    }
+    record_release_fields(key, records)
+}
+
+#[cfg(test)]
+pub(crate) fn with_record_fields(
+    mut release: serde_json::Value,
+    fields: serde_json::Value,
+) -> serde_json::Value {
+    release
+        .as_object_mut()
+        .unwrap()
+        .extend(fields.as_object().unwrap().clone());
+    release
+}
+
+/// Both release fields, derived together from the signed v2 rows.
+#[cfg(test)]
+pub(crate) fn record_release_fields(
+    key: &elastos_runtime::signature::SigningKey,
+    records: Vec<serde_json::Value>,
+) -> serde_json::Value {
+    let legacy: Vec<_> = records
+        .iter()
+        .map(|envelope| {
+            let mut payload = envelope["payload"].clone();
+            payload.as_object_mut().unwrap().remove("bundle_cid");
+            payload["schema"] = serde_json::json!(SCHEMA_V1);
+            signed_record_v1(key, payload)
+        })
+        .collect();
+    serde_json::json!({"capsule_records": legacy, "capsule_records_v2": records})
+}
+
+#[cfg(test)]
+pub(crate) fn signed_record_v1(
     key: &elastos_runtime::signature::SigningKey,
     payload: serde_json::Value,
 ) -> serde_json::Value {
-    let (signature, signer_did) =
-        crate::crypto::domain_separated_sign(key, DOMAIN, &serde_json::to_vec(&payload).unwrap());
+    let (signature, signer_did) = crate::crypto::domain_separated_sign(
+        key,
+        DOMAIN_V1,
+        &serde_json::to_vec(&payload).unwrap(),
+    );
+    serde_json::json!({"payload": payload, "signature": signature, "signer_did": signer_did})
+}
+
+/// A record envelope signed by `key`, as the release signer writes it.
+#[cfg(test)]
+pub(crate) fn signed_record_v2(
+    key: &elastos_runtime::signature::SigningKey,
+    payload: serde_json::Value,
+) -> serde_json::Value {
+    let (signature, signer_did) = crate::crypto::domain_separated_sign(
+        key,
+        DOMAIN_V2,
+        &serde_json::to_vec(&payload).unwrap(),
+    );
     serde_json::json!({"payload": payload, "signature": signature, "signer_did": signer_did})
 }
 
@@ -709,7 +1177,177 @@ mod tests {
     }
 
     fn listed(records: Vec<serde_json::Value>) -> serde_json::Value {
-        serde_json::json!({"schema": "elastos.release/v1", "capsule_records": records})
+        record_release_fields(
+            &elastos_runtime::signature::SigningKey::from_bytes(&[71; 32]),
+            records,
+        )
+    }
+
+    // Pinned to v2.0.2, independently of the current record types.
+    #[derive(Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct Home202Record {
+        schema: String,
+        name: String,
+        platform: String,
+        capsule_version: Option<String>,
+        sha256: String,
+        size: u64,
+        cid: String,
+        release_path: String,
+        signer_did: String,
+    }
+
+    #[test]
+    fn home_202_accepts_real_signed_release_records() {
+        let release: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../tests/fixtures/capsule-record-release.json"
+        ))
+        .unwrap();
+        let did = release["signer_did"].as_str().unwrap().to_owned();
+        for envelope in release["payload"]["capsule_records"].as_array().unwrap() {
+            let record: Home202Record =
+                serde_json::from_value(envelope["payload"].clone()).unwrap();
+            assert_eq!(record.schema, "elastos.capsule.record/v1");
+            assert_eq!(serde_json::to_value(&record).unwrap(), envelope["payload"]);
+            verify_payload(envelope, std::slice::from_ref(&did), DOMAIN_V1).unwrap();
+        }
+        assert_eq!(release["payload"]["capsule_records_v2"][0], fixture().0);
+        CapsuleRecords::from_release(&release["payload"], &[did])
+            .unwrap()
+            .unwrap();
+    }
+
+    #[test]
+    fn paired_lists_require_v2_and_refuse_a_missing_v1_by_name() {
+        let paired = listed(vec![fixture().0]);
+        let mut old = paired.clone();
+        old.as_object_mut().unwrap().remove("capsule_records_v2");
+        assert!(CapsuleRecords::from_release(&old, &[fixture().1])
+            .unwrap_err()
+            .is::<UpdateRequired>());
+        let mut incomplete = paired;
+        incomplete
+            .as_object_mut()
+            .unwrap()
+            .remove("capsule_records");
+        let error = CapsuleRecords::from_release(&incomplete, &[fixture().1]).unwrap_err();
+        assert!(!error.is::<UpdateRequired>());
+        assert!(error.to_string().contains("v1 capsule records missing"));
+    }
+
+    #[test]
+    fn paired_records_require_the_same_set_and_every_shared_field() {
+        let (envelope, did) = fixture();
+        let key = elastos_runtime::signature::SigningKey::from_bytes(&[71; 32]);
+        let other = elastos_runtime::signature::SigningKey::from_bytes(&[72; 32]);
+        let other_did = crate::crypto::encode_signing_key_did(&other);
+        let dids = [did, other_did.clone()];
+        let paired = listed(vec![envelope]);
+        for (field, value) in [
+            ("name", serde_json::json!("other")),
+            ("release_path", serde_json::json!("other.tar.gz")),
+            ("platform", serde_json::json!("other-platform")),
+            ("capsule_version", serde_json::json!("other-version")),
+            ("sha256", serde_json::json!("ab".repeat(32))),
+            ("size", serde_json::json!(38)),
+            (
+                "cid",
+                serde_json::json!("QmQE64AZECkdQfesc8DfxbrC2aHif5ftTqwdXc3EqqPUmj"),
+            ),
+            ("signer_did", serde_json::json!(other_did)),
+        ] {
+            let mut changed = paired.clone();
+            let mut payload = changed["capsule_records"][0]["payload"].clone();
+            payload[field] = value;
+            changed["capsule_records"][0] =
+                signed_record_v1(if field == "signer_did" { &other } else { &key }, payload);
+            let error = CapsuleRecords::from_release(&changed, &dids).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("v1 and v2 capsule records differ"),
+                "{field}: {error:#}"
+            );
+        }
+        for field in ["capsule_records", "capsule_records_v2"] {
+            let mut changed = paired.clone();
+            changed[field] = serde_json::json!([]);
+            assert!(CapsuleRecords::from_release(&changed, &dids)
+                .unwrap_err()
+                .to_string()
+                .contains("v1 and v2 capsule records differ"));
+            let mut changed = paired.clone();
+            let duplicate = changed[field][0].clone();
+            changed[field]
+                .as_array_mut()
+                .unwrap()
+                .push(duplicate.clone());
+            assert!(CapsuleRecords::from_release(&changed, &dids)
+                .unwrap_err()
+                .to_string()
+                .contains("twice"));
+            let mut changed = paired.clone();
+            changed[field] = serde_json::json!(vec![duplicate; MAX_RECORDS + 1]);
+            assert!(CapsuleRecords::from_release(&changed, &dids)
+                .unwrap_err()
+                .to_string()
+                .contains("too many"));
+        }
+    }
+
+    #[test]
+    fn paired_records_refuse_bundle_tampering_shape_and_swapped_domains() {
+        let (envelope, did) = fixture();
+        let key = elastos_runtime::signature::SigningKey::from_bytes(&[71; 32]);
+        let paired = listed(vec![envelope]);
+        let mut tampered = paired.clone();
+        tampered["capsule_records_v2"][0]["payload"]["bundle_cid"] =
+            serde_json::json!("QmQE64AZECkdQfesc8DfxbrC2aHif5ftTqwdXc3EqqPUmj");
+        assert!(
+            CapsuleRecords::from_release(&tampered, std::slice::from_ref(&did))
+                .unwrap_err()
+                .to_string()
+                .contains("signature refused")
+        );
+        for field in ["capsule_records", "capsule_records_v2"] {
+            let mut changed = paired.clone();
+            let payload = paired[field][0]["payload"].clone();
+            changed[field][0] = if field == "capsule_records" {
+                signed_record_v2(&key, payload)
+            } else {
+                signed_record_v1(&key, payload)
+            };
+            assert!(
+                CapsuleRecords::from_release(&changed, std::slice::from_ref(&did))
+                    .unwrap_err()
+                    .to_string()
+                    .contains("signature refused")
+            );
+        }
+        for extra in [
+            serde_json::json!({"bundle_cid":"extra"}),
+            serde_json::json!({"unknown":true}),
+        ] {
+            let mut changed = paired.clone();
+            let mut payload = changed["capsule_records"][0]["payload"].clone();
+            payload
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            changed["capsule_records"][0] = signed_record_v1(&key, payload);
+            assert!(CapsuleRecords::from_release(&changed, std::slice::from_ref(&did)).is_err());
+        }
+        for value in [None, Some(serde_json::json!(""))] {
+            let mut changed = paired.clone();
+            let mut payload = changed["capsule_records_v2"][0]["payload"].clone();
+            payload.as_object_mut().unwrap().remove("bundle_cid");
+            if let Some(value) = value {
+                payload["bundle_cid"] = value;
+            }
+            changed["capsule_records_v2"][0] = signed_record_v2(&key, payload);
+            assert!(CapsuleRecords::from_release(&changed, std::slice::from_ref(&did)).is_err());
+        }
     }
 
     #[test]
@@ -750,7 +1388,7 @@ mod tests {
         let mut payload = envelope["payload"].clone();
         payload["signer_did"] = serde_json::json!(other_did);
         let error = CapsuleRecords::from_release(
-            &listed(vec![signed_record(&other, payload)]),
+            &listed(vec![signed_record_v2(&other, payload)]),
             &[fixture().1],
         )
         .unwrap_err();
@@ -801,10 +1439,12 @@ mod tests {
     fn record_shape_is_exact_and_listed_once() {
         let (key, _) = elastos_runtime::signature::generate_keypair();
         let did = crate::crypto::encode_signing_key_did(&key);
+        let listed = |rows| record_release_fields(&key, rows);
         let payload = |extra: serde_json::Value| {
             let mut payload = serde_json::json!({
-                "schema": SCHEMA, "name": "system", "platform": "*", "capsule_version": null,
+                "schema": SCHEMA_V2, "name": "system", "platform": "*", "capsule_version": null,
                 "sha256": "7cf3f4bff5fcfb9e2586e73f7d5ac35bef446db8e7fc6987b7064d31a7f7480d",
+                "bundle_cid": "bafkreid46p2l75p47opclbxhh56vvq2355cg3ohh7ruypnygjuy2p52ibu",
                 "size": 37, "cid": "bafkreid46p2l75p47opclbxhh56vvq2355cg3ohh7ruypnygjuy2p52ibu",
                 "release_path": "system.tar.gz", "signer_did": did
             });
@@ -814,7 +1454,7 @@ mod tests {
                 .extend(extra.as_object().unwrap().clone());
             payload
         };
-        let accepted = signed_record(&key, payload(serde_json::json!({})));
+        let accepted = signed_record_v2(&key, payload(serde_json::json!({})));
         assert!(CapsuleRecords::from_release(
             &listed(vec![accepted.clone()]),
             std::slice::from_ref(&did)
@@ -827,13 +1467,14 @@ mod tests {
             ),
             (
                 "schema",
-                serde_json::json!({"schema": "elastos.capsule.record/v2"}),
+                serde_json::json!({"schema": "elastos.capsule.record/v1"}),
             ),
             ("hash", serde_json::json!({"sha256": "ABC"})),
             ("size", serde_json::json!({"size": 0})),
             ("cid", serde_json::json!({"cid": "not-a-cid"})),
+            ("bundle cid", serde_json::json!({"bundle_cid": "not-a-cid"})),
         ] {
-            let record = signed_record(&key, payload(extra));
+            let record = signed_record_v2(&key, payload(extra));
             assert!(
                 CapsuleRecords::from_release(&listed(vec![record]), std::slice::from_ref(&did))
                     .is_err(),
@@ -843,7 +1484,7 @@ mod tests {
         let mut missing = payload(serde_json::json!({}));
         missing.as_object_mut().unwrap().remove("capsule_version");
         assert!(CapsuleRecords::from_release(
-            &listed(vec![signed_record(&key, missing)]),
+            &listed(vec![signed_record_v2(&key, missing)]),
             std::slice::from_ref(&did)
         )
         .is_err());
@@ -918,10 +1559,11 @@ mod tests {
                 "profiles": {}, "external": {}, "capsules": {"fixture-app": entry}
             }))
             .unwrap();
-        // An empty record list with a registry entry and no external rows is refused.
-        let empty =
-            CapsuleRecords::from_release(&listed(vec![]), std::slice::from_ref(&did)).unwrap();
-        let error = admit_components(empty, &registry, "").err().unwrap();
+        // An empty list is a records release. It still refuses a registry download.
+        let empty = CapsuleRecords::from_release(&listed(vec![]), std::slice::from_ref(&did))
+            .unwrap()
+            .unwrap();
+        let error = empty.admit_manifest(&registry).unwrap_err();
         assert!(error.to_string().contains("capsule registry must be empty"));
         let listing = CapsuleRecords::from_release(&listed(vec![envelope]), &[did]).unwrap();
         let error = Admission::listing(listing)
@@ -929,12 +1571,7 @@ mod tests {
             .err()
             .unwrap();
         assert!(error.to_string().contains("capsule registry must be empty"));
-        // A release before records, or a Home without a signed release, keeps
-        // registry downloads, each with its signed checksum.
-        assert!(admit_components(None, &registry, "")
-            .unwrap()
-            .registry_entry("fixture-app", &entry)
-            .is_ok());
+        assert!(admit_components(None, &registry, "").is_err());
         let mut unsigned = entry.clone();
         unsigned.sha256.clear();
         let local: crate::setup::ComponentsManifest = serde_json::from_value(serde_json::json!({
@@ -945,8 +1582,9 @@ mod tests {
         let admission = Admission::unsigned_home(home.path(), &local).unwrap();
         assert!(admission.registry_entry("fixture-app", &unsigned).is_err());
         // Only rows of the admitted manifest are admitted.
-        let error = admit_components(None, &registry, "")
-            .unwrap()
+        let home = tempfile::tempdir().unwrap();
+        let admission = Admission::unsigned_home(home.path(), &registry).unwrap();
+        let error = admission
             .registry_entry("fixture-app", &unsigned)
             .err()
             .unwrap();
@@ -966,21 +1604,47 @@ mod tests {
     }
 
     #[test]
-    fn releases_without_records_stay_admitted_until_records_are_required() {
-        let (envelope, did) = fixture();
-        let release = serde_json::json!({"schema": "elastos.release/v1"});
-        assert_eq!(
-            CapsuleRecords::from_release(&release, &[did]).unwrap(),
-            None
-        );
-        let manifest: crate::setup::ComponentsManifest = serde_json::from_value(serde_json::json!({
-            "profiles": {}, "external": {"system": {"platforms": {"*": row(&envelope["payload"])}}}
+    fn release_without_records_is_refused() {
+        let missing = CapsuleRecords::from_release(&serde_json::json!({}), &[]).unwrap_err();
+        assert!(missing.is::<UpdateRequired>());
+        let empty = CapsuleRecords::from_release(&listed(vec![]), &[])
+            .unwrap()
+            .unwrap();
+        let manifest =
+            serde_json::from_value(serde_json::json!({"profiles": {}, "external": {}})).unwrap();
+        assert!(admit_components(None, &manifest, "").is_err());
+        assert!(admit_components(Some(empty.clone()), &manifest, "").is_ok());
+        let row = serde_json::json!({
+            "checksum": format!("sha256:{}", "ab".repeat(32)),
+            "size": 1,
+            "cid": "bafkreid46p2l75p47opclbxhh56vvq2355cg3ohh7ruypnygjuy2p52ibu",
+            "release_path": "system.tar.gz"
+        });
+        let with_row = serde_json::from_value(serde_json::json!({
+            "profiles": {},
+            "external": {"system": {"platforms": {"*": row}}}
         }))
         .unwrap();
-        assert!(admit_components(None, &manifest, "")
-            .unwrap()
-            .row("system", &row(&envelope["payload"]))
-            .is_ok());
+        let error = empty.admit_manifest(&with_row).unwrap_err();
+        assert!(error.to_string().contains("no signed capsule record"));
+    }
+
+    #[test]
+    fn record_without_bundle_cid_is_refused() {
+        let key = elastos_runtime::signature::SigningKey::from_bytes(&[71; 32]);
+        let did = crate::crypto::encode_signing_key_did(&key);
+        let (envelope, _) = fixture();
+        for schema in [SCHEMA_V2, "elastos.capsule.record/v1"] {
+            let mut payload = envelope["payload"].clone();
+            payload["schema"] = serde_json::json!(schema);
+            payload["signer_did"] = serde_json::json!(did);
+            payload.as_object_mut().unwrap().remove("bundle_cid");
+            assert!(CapsuleRecords::from_release(
+                &listed(vec![signed_record_v2(&key, payload)]),
+                std::slice::from_ref(&did)
+            )
+            .is_err());
+        }
     }
 
     #[test]
@@ -988,15 +1652,24 @@ mod tests {
         use sha2::Digest as _;
         let (key, _) = elastos_runtime::signature::generate_keypair();
         let did = crate::crypto::encode_signing_key_did(&key);
-        let components = br#"{"profiles":{},"external":{}}"#.to_vec();
+        let (mut record, _) = fixture();
+        record["payload"]["signer_did"] = serde_json::json!(did);
+        let record = signed_record_v2(&key, record["payload"].clone());
+        let components = serde_json::to_vec(&serde_json::json!({"profiles":{},"external":{"system":{"platforms":{"*": row(&record["payload"])}}}})).unwrap();
         let multihash =
             cid::multihash::Multihash::<64>::wrap(0x12, &sha2::Sha256::digest(&components))
                 .unwrap();
-        let payload = serde_json::json!({"schema": "elastos.release/v1", "capsule_records": [],
+        let mut payload = serde_json::json!({"schema": "elastos.release/v1",
             "platforms": {"aarch64-darwin": {"components": {
                 "cid": cid::Cid::new_v1(0x55, multihash).to_string(),
                 "sha256": hex::encode(sha2::Sha256::digest(&components)),
                 "size": components.len()}}}});
+        payload.as_object_mut().unwrap().extend(
+            record_release_fields(&key, vec![record])
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
         let sign = |key: &elastos_runtime::signature::SigningKey, payload: &serde_json::Value| {
             let (signature, signer_did) = crate::crypto::domain_separated_sign(
                 key,
@@ -1021,5 +1694,122 @@ mod tests {
         altered.push(b'\n');
         assert!(admit_release(&release, dids, &altered, "aarch64-darwin").is_err());
         assert!(admit_release(&release, dids, &components, "x86_64-linux").is_err());
+
+        // Explicit Undo uses the same signed v1 archive rows and descriptor.
+        let mut legacy = payload.clone();
+        legacy.as_object_mut().unwrap().remove("capsule_records_v2");
+        let legacy_release = sign(&key, &legacy);
+        let (_, admission) =
+            admit_pre_records_rollback(&legacy_release, dids, &components, "aarch64-darwin")
+                .unwrap();
+        admission
+            .row("system", &row(&legacy["capsule_records"][0]["payload"]))
+            .unwrap();
+        #[cfg(unix)]
+        {
+            let rollback_row = admission
+                .row("system", &row(&legacy["capsule_records"][0]["payload"]))
+                .unwrap();
+            assert!(rollback_row.is_pre_records_rollback());
+            assert!(rollback_row
+                .with_install_path("capsules/system")
+                .is_pre_records_rollback());
+            let (_, ordinary) =
+                admit_release(&release, dids, &components, "aarch64-darwin").unwrap();
+            assert!(!ordinary
+                .row("system", rollback_row.info())
+                .unwrap()
+                .is_pre_records_rollback());
+        }
+        let mut no_records = legacy.clone();
+        no_records
+            .as_object_mut()
+            .unwrap()
+            .remove("capsule_records");
+        let no_records_release = sign(&key, &no_records);
+        assert!(
+            admit_release(&no_records_release, dids, &components, "aarch64-darwin")
+                .err()
+                .unwrap()
+                .is::<UpdateRequired>()
+        );
+        let (_, admission) =
+            admit_pre_records_rollback(&no_records_release, dids, &components, "aarch64-darwin")
+                .unwrap();
+        admission
+            .row("system", &row(&legacy["capsule_records"][0]["payload"]))
+            .unwrap();
+        #[cfg(unix)]
+        {
+            let rollback_row = admission
+                .row("system", &row(&legacy["capsule_records"][0]["payload"]))
+                .unwrap();
+            assert!(rollback_row.is_pre_records_rollback());
+            assert!(rollback_row
+                .with_install_path("capsules/system")
+                .is_pre_records_rollback());
+            let (_, ordinary) =
+                admit_release(&release, dids, &components, "aarch64-darwin").unwrap();
+            assert!(!ordinary
+                .row("system", rollback_row.info())
+                .unwrap()
+                .is_pre_records_rollback());
+        }
+        assert!(admission
+            .row("other", &row(&legacy["capsule_records"][0]["payload"]))
+            .is_err());
+        assert!(
+            admit_pre_records_rollback(&legacy_release, dids, &altered, "aarch64-darwin").is_err()
+        );
+        assert!(
+            admit_pre_records_rollback(&legacy_release, dids, &components, "x86_64-linux").is_err()
+        );
+        assert!(admit_pre_records_rollback(
+            &sign(&other, &legacy),
+            dids,
+            &components,
+            "aarch64-darwin"
+        )
+        .is_err());
+        for case in [
+            "bad signature",
+            "wrong signer",
+            "mismatched row",
+            "missing row",
+            "duplicate row",
+            "tampered v2",
+        ] {
+            let mut refused = legacy.clone();
+            let record = &legacy["capsule_records"][0]["payload"];
+            match case {
+                "bad signature" => {
+                    refused["capsule_records"][0]["payload"]["size"] = serde_json::json!(9)
+                }
+                "wrong signer" => {
+                    refused["capsule_records"][0] = signed_record_v1(&other, record.clone())
+                }
+                "mismatched row" => {
+                    let mut changed = record.clone();
+                    changed["size"] = serde_json::json!(9);
+                    refused["capsule_records"][0] = signed_record_v1(&key, changed);
+                }
+                "missing row" => refused["capsule_records"] = serde_json::json!([]),
+                "duplicate row" => refused["capsule_records"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(legacy["capsule_records"][0].clone()),
+                _ => refused["capsule_records_v2"] = serde_json::json!([{}]),
+            }
+            assert!(
+                admit_pre_records_rollback(
+                    &sign(&key, &refused),
+                    dids,
+                    &components,
+                    "aarch64-darwin"
+                )
+                .is_err(),
+                "{case}"
+            );
+        }
     }
 }
