@@ -27,7 +27,12 @@ export function watchWalletSigninMethods(refresh,origin) {
   document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')void refresh();});
   window.addEventListener('message',event=>{
     if(event.source!==window.top || event.origin!==origin)return;
-    if(event.data?.type==='home:wallet-signin-changed' && Object.keys(event.data).length===1)void refresh();
+    if(event.data?.type==='home:wallet-signin-changed') {
+      const {requestId}=event.data;
+      const keys=Object.keys(event.data).length;
+      if(keys===1)void refresh();
+      else if(keys===2 && typeof requestId==='string' && requestId.length>0 && requestId.length<=64)void refresh(requestId);
+    }
     if(event.data?.type==='elastos:runtime-events' && event.data?.schema==='elastos.home.runtime-events/v1'
       && Array.isArray(event.data.events)
       && event.data.events.some(item=>item?.kind==='wallet.accounts.changed'))void refresh();

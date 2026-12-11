@@ -72,7 +72,16 @@ function openRegion(root, doc, app) {
   return body;
 }
 
-function paintBlock(doc, block, read) {
+// The renderer keeps the existing Bus v2 list and text limits. Table
+// columns have a separate display limit so a row stays easy to scan.
+const MAX_ROWS = 32;
+const MAX_COLUMNS = 8;
+const MAX_LIST_ITEMS = 32;
+const MAX_LIST_BLOCKS = 32;
+const MAX_SPANS = 64;
+const MAX_TEXT_BYTES = 1000;
+
+function paintBlock(doc, block, read, depth = 1) {
   const kind = block && typeof block.kind === "string" ? block.kind : "";
   if (kind === "heading") {
     const level = Number(block.level);
@@ -95,20 +104,10 @@ function paintBlock(doc, block, read) {
     }
     return quote;
   }
-  if (kind === "list") {
-    const list = box(doc.createElement(block.ordered === true ? "ol" : "ul"));
-    const items = Array.isArray(block.items) ? block.items : [];
-    for (const item of items) {
-      const line = box(doc.createElement("li"));
-      if (item && Array.isArray(item.blocks)) {
-        for (const nested of item.blocks) line.appendChild(paintBlock(doc, nested, read));
-      } else {
-        spans(line, item && item.spans, doc);
-      }
-      list.appendChild(line);
-    }
-    return list;
-  }
+  if (kind === "list") return paintList(doc, block, read, depth);
+  if (kind === "table") return paintTable(doc, block);
+  if (kind === "card") return paintCard(doc, block, read);
+  if (kind === "status_badge") return paintStatusBadge(doc, block);
   if (kind === "rule") return box(doc.createElement("hr"));
   if (kind === "image") return paintImage(doc, block, read);
   if (kind === "button") {
@@ -142,6 +141,140 @@ function paintBlock(doc, block, read) {
   return spans(doc.createElement("p"), [], doc);
 }
 
+function displayLimits() {
+  let shortened = false;
+  return {
+    take(values, limit) {
+      if (!Array.isArray(values)) return [];
+      if (values.length > limit) shortened = true;
+      return values.slice(0, limit);
+    },
+    text(value) {
+      if (typeof value !== "string") return "";
+      if (value.length <= MAX_TEXT_BYTES / 3) return value;
+      let bytes = 0;
+      let end = 0;
+      for (const char of value) {
+        const cp = char.codePointAt(0);
+        bytes += cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+        if (bytes > MAX_TEXT_BYTES) {
+          shortened = true;
+          return value.slice(0, end);
+        }
+        end += char.length;
+      }
+      return value;
+    },
+    finish(doc, element, container = box(doc.createElement("div"))) {
+      if (!shortened) return element;
+      if (container !== element) container.appendChild(element);
+      const note = box(doc.createElement("p"));
+      note.textContent = "Some content was shortened.";
+      container.appendChild(note);
+      return container;
+    },
+  };
+}
+
+function paintList(doc, block, read, depth) {
+  const limits = displayLimits();
+  const list = box(doc.createElement(block.ordered === true ? "ol" : "ul"));
+  let blocksLeft = MAX_LIST_BLOCKS;
+  let spansLeft = MAX_SPANS;
+  for (const item of limits.take(block.items, MAX_LIST_ITEMS)) {
+    const line = box(doc.createElement("li"));
+    if (item && Array.isArray(item.blocks)) {
+      const nested = limits.take(item.blocks, depth < 2 ? blocksLeft : 0);
+      blocksLeft -= nested.length;
+      for (const entry of nested) line.appendChild(paintBlock(doc, entry, read, depth + 1));
+    } else {
+      const inline = limits.take(item && item.spans, spansLeft);
+      spansLeft -= inline.length;
+      spans(line, inline, doc, limits.text);
+    }
+    list.appendChild(line);
+  }
+  return limits.finish(doc, list);
+}
+
+function displayText(doc, tag, value, limits) {
+  const element = box(doc.createElement(tag));
+  element.textContent = limits.text(value);
+  return element;
+}
+
+function paintTable(doc, block) {
+  const limits = displayLimits();
+  const headers = limits.take(block.headers, MAX_COLUMNS);
+  const region = box(doc.createElement("div"));
+  region.style.overflowX = "auto";
+  region.setAttribute("tabindex", "0");
+  region.setAttribute("role", "region");
+  region.setAttribute("aria-label", "Table (scroll if needed)");
+  const table = box(doc.createElement("table"));
+  table.style.maxWidth = "none";
+  table.style.width = "100%";
+  table.style.minWidth = `${headers.length * 6}rem`;
+  table.style.tableLayout = "fixed";
+  table.style.borderCollapse = "collapse";
+  region.appendChild(table);
+
+  function cell(tag, value) {
+    const element = displayText(doc, tag, value, limits);
+    element.style.padding = "0.35rem";
+    element.style.textAlign = "start";
+    element.style.verticalAlign = "top";
+    element.style.borderBlockEnd = "1px solid currentColor";
+    return element;
+  }
+
+  const head = doc.createElement("thead");
+  const headingRow = doc.createElement("tr");
+  for (const header of headers) {
+    const heading = cell("th", header);
+    heading.setAttribute("scope", "col");
+    headingRow.appendChild(heading);
+  }
+  head.appendChild(headingRow);
+  table.appendChild(head);
+  const body = doc.createElement("tbody");
+  for (const row of limits.take(block.rows, MAX_ROWS)) {
+    const line = doc.createElement("tr");
+    const values = limits.take(row, headers.length);
+    for (let i = 0; i < headers.length; i += 1) {
+      line.appendChild(cell("td", values[i]));
+    }
+    body.appendChild(line);
+  }
+  table.appendChild(body);
+  return limits.finish(doc, region, region);
+}
+
+function paintCard(doc, block, read) {
+  const limits = displayLimits();
+  const card = box(doc.createElement("article"));
+  card.style.border = "1px solid currentColor";
+  card.style.borderRadius = "0.5rem";
+  card.style.padding = "0.75rem";
+  card.appendChild(displayText(doc, read.shift ? "h3" : "h2", block.title, limits));
+  card.appendChild(displayText(doc, "p", block.body, limits));
+  return limits.finish(doc, card, card);
+}
+
+function paintStatusBadge(doc, block) {
+  const limits = displayLimits();
+  const badge = box(doc.createElement("div"));
+  const label = displayText(doc, "span", block.label, limits);
+  const state = displayText(doc, "strong", block.state, limits);
+  state.style.border = "1px solid currentColor";
+  state.style.borderRadius = "0.5rem";
+  state.style.paddingInline = "0.35em";
+  badge.appendChild(label);
+  state.style.marginInlineStart = "0.35em";
+  badge.appendChild(state);
+  return limits.finish(doc, badge, badge);
+}
+
 function paintImage(doc, block, read) {
   const resource = String(block.resource == null ? "" : block.resource);
   const alt = String(block.alt == null ? "" : block.alt).trim();
@@ -164,14 +297,14 @@ function paintImage(doc, block, read) {
   return image;
 }
 
-function spans(el, list, doc) {
+function spans(el, list, doc, format = (value) => String(value ?? "")) {
   box(el);
   const spans = Array.isArray(list) ? list : [];
   for (const span of spans) {
     const style = span && span.style;
     const tag = style === "strong" ? "strong" : style === "emphasis" ? "em" : style === "code" ? "code" : "span";
     const node = box(doc.createElement(tag));
-    node.textContent = String(span && span.text != null ? span.text : "");
+    node.textContent = format(span && span.text);
     el.appendChild(node);
   }
   return el;

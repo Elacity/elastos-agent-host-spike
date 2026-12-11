@@ -1885,6 +1885,25 @@ struct HostStartJournal {
     image: Option<RunningImage>,
 }
 
+/// The catalogue already selected and reread its source. Use its Runtime only
+/// when no retained controller owns the installation's recovery fence.
+#[cfg(unix)]
+pub(crate) fn authorize_catalogue_probe(data_dir: &Path, binary: &Path) -> anyhow::Result<()> {
+    let retained = crate::update_controller::installed_host_binary(data_dir)?;
+    claim_host_start_journal(
+        read_host_start_journal(
+            data_dir,
+            binary,
+            Some(retained.as_deref().unwrap_or(binary)),
+            None,
+        )?,
+        binary,
+        std::env::var("ELASTOS_UPDATE_GENERATION").ok().as_deref(),
+        std::process::id(),
+    )
+    .map(drop)
+}
+
 fn claimed_host_start(
     data_dir: &Path,
     binary: &Path,
@@ -1892,11 +1911,29 @@ fn claimed_host_start(
     process_id: u32,
     running_image: Option<ReadRunningImage>,
 ) -> anyhow::Result<bool> {
+    let installed = installed_binary(
+        data_dir,
+        crate::update_controller::installed_host_binary(data_dir)?,
+    )?;
+    claim_host_start_journal(
+        read_host_start_journal(data_dir, binary, installed.as_deref(), running_image)?,
+        binary,
+        generation,
+        process_id,
+    )
+}
+
+fn claim_host_start_journal(
+    found: Option<HostStartJournal>,
+    binary: &Path,
+    generation: Option<&str>,
+    process_id: u32,
+) -> anyhow::Result<bool> {
     let Some(HostStartJournal {
         journal,
         owner,
         image,
-    }) = read_host_start_journal(data_dir, binary, running_image)?
+    }) = found
     else {
         return Ok(false);
     };
@@ -1946,6 +1983,8 @@ fn claimed_host_start(
             },
             expected,
             if private_host_exec_copy(binary) {
+                // VerifiedExecutable gives the held macOS image owner read/exec
+                // permission. Its bytes still have to match the claimed release.
                 Some(0o500)
             } else {
                 expected_mode
@@ -2001,24 +2040,17 @@ fn pending_home_recovery_hint(journal: &Journal) -> &'static str {
 fn read_host_start_journal(
     data_dir: &Path,
     binary: &Path,
+    installed: Option<&Path>,
     running_image: Option<ReadRunningImage>,
 ) -> anyhow::Result<Option<HostStartJournal>> {
-    let installed = installed_binary(
-        data_dir,
-        crate::update_controller::installed_host_binary(data_dir)?,
-    )?;
     // Installation ownership precedes the invoking binary's own recovery fence.
-    for journal_binary in installed
-        .as_deref()
-        .into_iter()
-        .chain(std::iter::once(binary))
-    {
+    for journal_binary in installed.into_iter().chain(std::iter::once(binary)) {
         let Some(journal) = read_host_start_journal_at(data_dir, journal_binary)? else {
             continue;
         };
-        let owner = installed.as_deref().unwrap_or(binary);
+        let owner = installed.unwrap_or(binary);
         let image = running_image.map(|read| read()).transpose()?;
-        let held_install_copy = installed.as_deref() == Some(journal_binary)
+        let held_install_copy = installed == Some(journal_binary)
             && image.as_ref().map_or_else(
                 || private_host_exec_copy(binary),
                 RunningImage::is_held_copy,

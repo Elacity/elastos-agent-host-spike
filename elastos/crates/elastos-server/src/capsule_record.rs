@@ -336,7 +336,7 @@ pub(crate) struct Admission {
     rows: Option<ManifestRows>,
     #[cfg(unix)]
     pub(crate) pins: Option<std::sync::Arc<ReleasePins>>,
-    #[cfg(unix)]
+    #[cfg(all(unix, test))]
     pre_records_rollback: bool,
 }
 
@@ -390,7 +390,7 @@ pub(crate) struct AdmittedRow {
     info: PlatformInfo,
     #[cfg(unix)]
     pub(crate) pins: Option<std::sync::Arc<ReleasePins>>,
-    #[cfg(unix)]
+    #[cfg(all(unix, test))]
     pre_records_rollback: bool,
 }
 
@@ -404,7 +404,7 @@ impl AdmittedRow {
     }
 
     /// Only explicit pre-v2 rollback admission permits unpinned archive requirements.
-    #[cfg(unix)]
+    #[cfg(all(unix, test))]
     pub(crate) fn is_pre_records_rollback(&self) -> bool {
         self.pre_records_rollback
     }
@@ -442,7 +442,7 @@ impl AdmittedRow {
             info: info.clone(),
             #[cfg(unix)]
             pins: None,
-            #[cfg(unix)]
+            #[cfg(all(unix, test))]
             pre_records_rollback: false,
             #[cfg(unix)]
             publisher: None,
@@ -451,12 +451,6 @@ impl AdmittedRow {
 }
 
 impl Admission {
-    /// Only an explicit Undo can restore support under the older release's rules.
-    #[cfg(unix)]
-    pub(crate) fn is_pre_records_rollback(&self) -> bool {
-        self.pre_records_rollback
-    }
-
     /// A Home without an installed signed release (a source or CI Home): its
     /// local manifest carries no records to check. Refused on a Home that has
     /// a signed release, which must admit that release's records instead.
@@ -475,7 +469,7 @@ impl Admission {
             rows: Some(ManifestRows::of(manifest)?),
             #[cfg(unix)]
             pins: None,
-            #[cfg(unix)]
+            #[cfg(all(unix, test))]
             pre_records_rollback: false,
             #[cfg(unix)]
             publisher: None,
@@ -494,7 +488,7 @@ impl Admission {
             rows: Some(ManifestRows::of(manifest)?),
             #[cfg(unix)]
             pins: None,
-            #[cfg(unix)]
+            #[cfg(all(unix, test))]
             pre_records_rollback: false,
             #[cfg(unix)]
             publisher: None,
@@ -512,7 +506,7 @@ impl Admission {
             rows: None,
             #[cfg(unix)]
             pins: None,
-            #[cfg(unix)]
+            #[cfg(all(unix, test))]
             pre_records_rollback: false,
             #[cfg(unix)]
             publisher: None,
@@ -553,7 +547,7 @@ impl Admission {
             info: info.clone(),
             #[cfg(unix)]
             pins: self.pins.clone(),
-            #[cfg(unix)]
+            #[cfg(all(unix, test))]
             pre_records_rollback: self.pre_records_rollback,
             #[cfg(unix)]
             publisher: self.publisher.clone(),
@@ -600,7 +594,7 @@ impl Admission {
             info,
             #[cfg(unix)]
             pins: None,
-            #[cfg(unix)]
+            #[cfg(all(unix, test))]
             pre_records_rollback: self.pre_records_rollback,
             #[cfg(unix)]
             publisher: None,
@@ -611,8 +605,8 @@ impl Admission {
 /// Admit a signed release's components for acquisition. The release envelope
 /// must verify against an accepted publisher DID, `components` must be the exact
 /// bytes its `release_platform` descriptor binds, and every row the release can
-/// serve must have exactly its signed record. Install and launch use this gate;
-/// explicit pre-v2 CLI rollback verifies its archive records separately.
+/// serve must have exactly its signed record. Install, launch and rollback
+/// use this gate.
 pub(crate) fn admit_release(
     release: &[u8],
     publisher_dids: &[String],
@@ -632,9 +626,8 @@ pub(crate) fn admit_release(
     Ok((manifest, admission))
 }
 
-/// The updater calls this only for explicit CLI rollback to a strictly older
-/// release. Present archive records bind every admitted row; releases that
-/// predate records use only the signed components descriptor and manifest rows.
+/// Historical archive binding fixture. The updater requires v2 pins.
+#[cfg(test)]
 pub(crate) fn admit_pre_records_rollback(
     release: &[u8],
     publisher_dids: &[String],
@@ -662,7 +655,7 @@ pub(crate) fn admit_pre_records_rollback(
         rows: Some(ManifestRows::of(&manifest)?),
         #[cfg(unix)]
         pins: None,
-        #[cfg(unix)]
+        #[cfg(all(unix, test))]
         pre_records_rollback: true,
         #[cfg(unix)]
         publisher: Some(
@@ -714,7 +707,7 @@ fn admit_components(
         None => {}
     }
     Ok(Admission {
-        #[cfg(unix)]
+        #[cfg(all(unix, test))]
         pre_records_rollback: false,
         #[cfg(unix)]
         publisher: Some(publisher.to_owned()),
@@ -824,7 +817,7 @@ impl ReleasePins {
             info,
             #[cfg(unix)]
             pins: None,
-            #[cfg(unix)]
+            #[cfg(all(unix, test))]
             pre_records_rollback: false,
             #[cfg(unix)]
             publisher: Some(self.publisher.clone()),
