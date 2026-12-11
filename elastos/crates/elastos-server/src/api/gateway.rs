@@ -245,6 +245,10 @@ pub(super) use gateway_home_token::home_session_cookie_name;
 #[cfg(test)]
 pub(super) use gateway_home_token::issue_home_agent_launch_token_at_for_test;
 pub(super) use gateway_home_token::issue_home_agent_launch_token_with_context;
+#[cfg(not(test))]
+pub(super) use gateway_home_token::issue_home_launch_token_for_auth_grant;
+#[cfg(test)]
+pub(crate) use gateway_home_token::issue_home_launch_token_for_auth_grant;
 #[cfg(test)]
 pub(super) use gateway_home_token::issue_home_launch_token_with_context;
 #[cfg(unix)]
@@ -255,24 +259,23 @@ pub(crate) use gateway_home_token::set_test_home_launch_auth_data_dir;
 #[cfg(all(test, unix))]
 pub(super) use gateway_home_token::sign_direct_launch_for_test;
 pub(super) use gateway_home_token::HomeLaunchTokenContext;
-pub(crate) use gateway_home_token::RuntimeWalletAuthority;
-pub(crate) use gateway_home_token::VerifiedLaunchGrant;
 pub(super) use gateway_home_token::{
     home_browser_origin, home_launch_token_header, home_session_clear_cookie_header,
-    home_session_cookie_header, issue_home_launch_token_for_auth_grant,
-    issue_home_launch_token_for_verified_grant, issue_home_projection_launch_token_with_context,
-    issue_launch_page_token, require_app_runtime_wallet_authority,
-    require_carried_home_launch_token, require_home_launch_token,
-    require_home_launch_token_binding, require_home_launch_token_context,
-    require_home_launch_token_for_any_app_context, require_home_launch_token_for_any_context,
-    require_home_page_or_cli_launch_context, require_home_projection_launch_token_context,
-    require_home_runtime_wallet_authority, require_home_token, require_home_token_context,
-    require_home_viewer_launch_token_context, require_internal_shell_agent_launch_grant,
-    require_internal_shell_content_open_context, require_internal_shell_launch_grant_principal,
-    require_internal_shell_projection_context, require_internal_shell_runtime_wallet_authority,
-    require_launch_bound_token, require_runtime_wallet_authority, runtime_wallet_authority,
-    HomeLaunchContext, RequiredHomeLaunchToken,
+    home_session_cookie_header, issue_home_launch_token_for_verified_grant,
+    issue_home_projection_launch_token_with_context, issue_launch_page_token,
+    require_app_runtime_wallet_authority, require_carried_home_launch_token,
+    require_home_launch_token, require_home_launch_token_binding,
+    require_home_launch_token_context, require_home_launch_token_for_any_app_context,
+    require_home_launch_token_for_any_context, require_home_page_or_cli_launch_context,
+    require_home_projection_launch_token_context, require_home_runtime_wallet_authority,
+    require_home_token, require_home_token_context, require_home_viewer_launch_token_context,
+    require_internal_shell_agent_launch_grant, require_internal_shell_content_open_context,
+    require_internal_shell_launch_grant_principal, require_internal_shell_projection_context,
+    require_internal_shell_runtime_wallet_authority, require_launch_bound_token,
+    require_runtime_wallet_authority, runtime_wallet_authority, HomeLaunchContext,
+    RequiredHomeLaunchToken,
 };
+pub(crate) use gateway_home_token::{RuntimeWalletAuthority, VerifiedLaunchGrant};
 use gateway_home_update::*;
 
 #[cfg(test)]
@@ -287,9 +290,10 @@ use gateway_home_cli_mint::{
     home_cli_mint_request, home_cli_mint_waiting,
 };
 #[cfg(test)]
+pub(crate) use gateway_home_token::issue_home_launch_token;
+#[cfg(test)]
 pub(in crate::api) use gateway_home_token::{
-    decode_home_launch_token_payload_for_test, issue_home_launch_token,
-    local_home_launch_token_context, uuid_like_token,
+    decode_home_launch_token_payload_for_test, local_home_launch_token_context, uuid_like_token,
 };
 #[cfg(unix)]
 #[cfg(test)]
@@ -1926,11 +1930,15 @@ pub(super) fn gateway_error_text(what: &str, err: &anyhow::Error) -> String {
 /// local path, in which case the fixed sentence (and `err` goes to the log).
 pub(super) fn gateway_shown_text(what: &str, text: String, err: &anyhow::Error) -> String {
     if crate::library::hides_a_local_path(&text) || crate::library::is_raw_fault(err) {
-        tracing::warn!("{what} request failed: {err:#}");
-        format!("{what} {GATEWAY_INTERNAL_ERROR_TEXT}")
+        gateway_private_error_text(what, err)
     } else {
         text
     }
+}
+
+fn gateway_private_error_text(what: &str, err: &anyhow::Error) -> String {
+    tracing::warn!("{what} request failed: {err:#}");
+    format!("{what} {GATEWAY_INTERNAL_ERROR_TEXT}")
 }
 
 fn gateway_internal_error(err: anyhow::Error) -> (StatusCode, Json<serde_json::Value>) {

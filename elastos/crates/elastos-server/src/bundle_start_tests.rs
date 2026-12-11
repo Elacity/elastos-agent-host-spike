@@ -7077,6 +7077,52 @@ int main(void) {
     }
 
     #[tokio::test]
+    async fn provider_install_update_refuses_tampered_grant_principal() {
+        let (home, old) = fixture(false).await;
+        approve(&home, &old).await;
+        install::with_store(&home.data(), false, |store| {
+            store.grants.get_mut(&old).unwrap().granted_by_principal_id =
+                "principal:tampered".into();
+            Ok(((), true))
+        })
+        .unwrap();
+        let record = home
+            .data()
+            .join("ElastOS/System/Auth/provider-install-grants.json");
+        let before = fs::read(&record).unwrap();
+        let slot = bundle_slot(&home.data(), &old.parse().unwrap());
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(slot.join("capsule.json")).unwrap()).unwrap();
+        manifest["version"] = "0.2.0".into();
+        let source = home.bundle(
+            "tampered-principal",
+            &manifest.to_string(),
+            &fs::read(slot.join(ENTRYPOINT)).unwrap(),
+        );
+        let new = bundle_cid(&source).unwrap();
+        let signature = home.dir.path().join("tampered-principal.sig.json");
+        fs::write(&signature, signed(&new, &key(144))).unwrap();
+        let error = stage_bundle(&home.runtime, &home.data(), &source, &signature)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("provider_install_approval_invalid"),
+            "{error}"
+        );
+        assert!(
+            !bundle_slot(&home.data(), &new.parse().unwrap()).exists(),
+            "a refused update wrote the successor bundle"
+        );
+        assert_eq!(
+            fs::read(&record).unwrap(),
+            before,
+            "a refused update re-signed or stored a successor grant"
+        );
+    }
+
+    #[tokio::test]
     async fn provider_start_checks_walk_identity_and_trusted_signature() {
         let (home, cid) = fixture(false).await;
         let registry = Arc::new(ProviderRegistry::new());
@@ -7339,6 +7385,268 @@ int main(void) {
         ))
         .await
         .is_err());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn gateway_provider_route_reaches_started_bundle_and_stops_after_uninstall() {
+        let heavy = crate::test_support::enter_heavy_test().await;
+        let (home, cid) = fixture(true).await;
+        approve(&home, &cid).await;
+        let registry = Arc::new(ProviderRegistry::new());
+        register_bundle_cleanup(&heavy, &home, &registry);
+        crate::test_support::on_provider_runtime(start(
+            &home.runtime,
+            &registry,
+            &home.data(),
+            &cid,
+        ))
+        .await
+        .unwrap();
+        let pid = probe(&registry).await;
+        let (app, owner_token, device_token) = example_app_gateway(&home, &registry);
+
+        async fn post(
+            app: &axum::Router,
+            op: &str,
+            token: &str,
+        ) -> (StatusCode, serde_json::Value) {
+            let request = Request::builder()
+                .method("POST")
+                .uri(format!("/api/provider/example/{op}"))
+                .header("host", "localhost")
+                .header("origin", "null")
+                .header("x-elastos-home-token", token)
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"key":"hello"}"#))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&bytes)
+                .unwrap_or_else(|_| panic!("expected JSON, got {:?}", bytes));
+            (status, json)
+        }
+
+        let (ok_status, ok_body) = post(&app, "get", &owner_token).await;
+        assert_eq!(ok_status, StatusCode::OK, "{ok_body}");
+        assert_eq!(ok_body["status"], "ok");
+        let content: Vec<u8> = ok_body["data"]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| u8::try_from(item.as_u64().unwrap()).unwrap())
+            .collect();
+        assert_eq!(content.len(), 6);
+        assert_eq!(&content[..2], &[0, 0]);
+        let child_pid: libc::pid_t = u32::from_le_bytes(content[2..].try_into().unwrap())
+            .try_into()
+            .unwrap();
+        assert_eq!(child_pid, pid);
+
+        let (undeclared_status, undeclared_body) = post(&app, "undeclared", &owner_token).await;
+        assert_eq!(
+            undeclared_status,
+            StatusCode::FORBIDDEN,
+            "{undeclared_body}"
+        );
+        assert_eq!(undeclared_body["code"], "provider_operation_not_declared");
+
+        let (mismatch_status, mismatch_body) = post(&app, "get", &device_token).await;
+        assert_eq!(mismatch_status, StatusCode::FORBIDDEN, "{mismatch_body}");
+        assert_eq!(mismatch_body["code"], "provider_grant_principal_mismatch");
+
+        remove(&home, &cid).await;
+        let (revoked_status, revoked_body) = post(&app, "get", &owner_token).await;
+        assert_eq!(revoked_status, StatusCode::FORBIDDEN, "{revoked_body}");
+        assert_eq!(revoked_body["code"], "provider_not_granted");
+        assert!(unsafe { libc::kill(pid, 0) } != 0);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn example_app_gateway(
+        home: &Home,
+        registry: &Arc<ProviderRegistry>,
+    ) -> (axum::Router, String, String) {
+        let app_name = "example-app";
+        let components_path = home.data().join("components.json");
+        let mut components = fs::read(&components_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .unwrap_or_else(|| {
+                serde_json::json!({
+                    "external": {},
+                    "capsules": {},
+                    "profiles": {}
+                })
+            });
+        components["external"][app_name] = serde_json::json!({
+            "install_path": format!("capsules/{app_name}"),
+            "platforms": {}
+        });
+        fs::write(
+            &components_path,
+            serde_json::to_vec_pretty(&components).unwrap(),
+        )
+        .unwrap();
+        let app_dir = home.data().join("capsules").join(app_name);
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::write(
+            app_dir.join("capsule.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "schema": "elastos.capsule/v1",
+                "name": app_name,
+                "version": "0.1.0",
+                "description": "Integration app for approved provider route",
+                "author": "lab",
+                "role": "app",
+                "type": "wasm",
+                "entrypoint": format!("{app_name}.wasm"),
+                "asks": [
+                    {
+                        "resource": "elastos://example/get",
+                        "actions": ["read"]
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(app_dir.join(format!("{app_name}.wasm")), b"\0asm").unwrap();
+        let owner = &crate::auth::load_auth_state(&home.data())
+            .unwrap()
+            .principals[0];
+        let now = crate::auth::now_ts();
+        let session_grant = elastos_runtime::auth::AuthSessionGrantV1 {
+            schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.to_string(),
+            grant_id: "grant:0123456789abcdef0123456789abcdef".to_string(),
+            session_id: "auth:0123456789abcdef0123456789abcdef".to_string(),
+            principal_id: owner.principal_id.clone(),
+            proof_binding_id: owner.proof_binding_id.clone(),
+            issued_at: now,
+            expires_at: now + 3600,
+            apps: vec![app_name.to_string()],
+        };
+        crate::auth::store_session_grant(&home.data(), session_grant.clone()).unwrap();
+        let owner_token = crate::api::gateway::issue_home_launch_token_for_auth_grant(
+            &home.data(),
+            app_name,
+            &session_grant,
+        )
+        .unwrap();
+        let device_token =
+            crate::api::gateway::issue_home_launch_token(&home.data(), app_name).unwrap();
+        let app = crate::api::gateway::gateway_router(crate::api::gateway::GatewayState {
+            provider_registry: Some(Arc::clone(registry)),
+            collaboration_chat_product_port: None,
+            collaboration_presence_product_port: None,
+            carrier_endpoint: None,
+            collaboration_discovery_service: None,
+            browser_internet: Default::default(),
+            walletconnect: Default::default(),
+            identity_manager: Arc::new(std::sync::OnceLock::new()),
+            cache_dir: home.data().join("cache"),
+            data_dir: home.data(),
+        });
+        (app, owner_token, device_token)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn post_example_provider(
+        app: &axum::Router,
+        op: &str,
+        token: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        let request = Request::builder()
+            .method("POST")
+            .uri(format!("/api/provider/example/{op}"))
+            .header("host", "localhost")
+            .header("origin", "null")
+            .header("x-elastos-home-token", token)
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"key":"hello"}"#))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| panic!("expected JSON, got {:?}", bytes));
+        (status, json)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn provider_child_pid(body: &serde_json::Value) -> libc::pid_t {
+        let content: Vec<u8> = body["data"]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| u8::try_from(item.as_u64().unwrap()).unwrap())
+            .collect();
+        assert_eq!(content.len(), 6);
+        u32::from_le_bytes(content[2..].try_into().unwrap())
+            .try_into()
+            .unwrap()
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn gateway_provider_route_reaches_updated_running_provider() {
+        let heavy = crate::test_support::enter_heavy_test().await;
+        let (home, old) = fixture(true).await;
+        approve(&home, &old).await;
+        let _host =
+            crate::host_lock::acquire_host_process_lock(&home.data(), "gateway", "route-update")
+                .unwrap();
+        let registry = Arc::new(ProviderRegistry::new());
+        register_bundle_cleanup(&heavy, &home, &registry);
+        crate::test_support::on_provider_runtime(start(
+            &home.runtime,
+            &registry,
+            &home.data(),
+            &old,
+        ))
+        .await
+        .unwrap();
+        let old_pid = probe(&registry).await;
+        let (app, owner_token, _) = example_app_gateway(&home, &registry);
+        let (status, body) = post_example_provider(&app, "get", &owner_token).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(provider_child_pid(&body), old_pid);
+
+        let new = update(&home, &old, "example", false).await;
+        match install::grant_for_scheme(&home.data(), "example").unwrap() {
+            install::SchemeGrantLookup::Unique(grant) => {
+                assert_eq!(grant.request.bundle_cid, new);
+            }
+            other => panic!("updated provider must have one grant, got {other:?}"),
+        }
+        let (status, body) = post_example_provider(&app, "get", &owner_token).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["code"], "provider_bundle_mismatch");
+        assert_eq!(probe(&registry).await, old_pid);
+
+        crate::test_support::on_provider_runtime(install::start_all_approved_providers(
+            &home.runtime,
+            &registry,
+            &home.data(),
+        ))
+        .await;
+        wait_replacement_settled(&home, &new).await;
+        let (owner, _) = registry.get_with_owner("example").await.unwrap();
+        assert!(owner.starts_with(&format!("capsule:{new}:")), "{owner}");
+        let new_pid = probe(&registry).await;
+        assert_ne!(new_pid, old_pid);
+        let (status, body) = post_example_provider(&app, "get", &owner_token).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(provider_child_pid(&body), new_pid);
+        assert!(
+            unsafe { libc::kill(old_pid, 0) } != 0,
+            "predecessor still answers after the update"
+        );
     }
 
     #[tokio::test]

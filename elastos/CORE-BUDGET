@@ -132,6 +132,9 @@
 # 3 Dec 2026.
 # +1: forward ELASTOS_TLS_PQ in CHAIN_OPERATOR_KEYS so confined chain-provider
 # receives the TLS key-exchange kill switch through Init.
+# +7: P2-10 S6 r2: ProviderRegistry::get_with_owner, a read-only snapshot of a
+# scheme's claim owner and provider, so the Home route can check the running
+# provider is the exact granted bundle before dispatch. Measured 4 Dec 2026.
 # Merged with main 4 Dec 2026 (sync merge 5): measured on the merged tree.
 # +612: B3-R/C0-R slice 1 keeps the checked child, launcher, and re-exec watcher in Runtime; slice 4 retires 134 legacy lines.
 # +26: slice 1 round 2 installs the watcher fence after fork and shares the macOS descriptor sweep. Measured 4 Dec 2026.
@@ -256,6 +259,16 @@
 # separate locked library staging directory until the child is reaped.
 # #2044 fix d: 16911 -> 16921 (+10) from explicit platform and architecture
 # cfg gates on checked-executable helpers. Measured with scripts/core-size.py --check.
+# Merge of origin/spike/agent-host (853667228, budget 16921) into P2-10 S6.
+# This PR adds ProviderRegistry::get_with_owner. python3 scripts/core-size.py
+# on the merged tree counts 16928 code lines: main's 16921 plus that measured
+# growth of 7. The budget is that sum.
+# +31: a live same-scheme provider update hands the registry claim from the
+# predecessor bundle to the successor in one write. Measured 16928 -> 16959
+# with python3 scripts/core-size.py.
 # +19: forward the verified engine weight descriptor and pin its regular inode
 # in Linux Landlock. Measured with scripts/core-size.py (16921 -> 16940).
-16940
+# Merge of origin/spike/agent-host (1423f3746) into P2-10 S6: measured
+# 16978 production lines with scripts/core-size.py (16940 on main plus
+# 38 from S6: 7 for the owner snapshot and 31 for the claim transfer).
+16978

@@ -548,6 +548,12 @@
     },
     {
       "count": 1,
+      "file": "elastos/crates/elastos-server/src/provider_claims.rs",
+      "function": "transfer_capsule",
+      "label": "transfer"
+    },
+    {
+      "count": 1,
       "file": "elastos/crates/elastos-server/src/public_ipfs_store.rs",
       "function": "start",
       "label": "register_runtime_provider_target"
