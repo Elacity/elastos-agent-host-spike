@@ -14951,6 +14951,7 @@ fn main() {
             "wallet-provider",
             "ipfs-provider",
             "custody-provider",
+            "model-provider",
         ] {
             if omit.contains(&name) {
                 continue;
@@ -15283,6 +15284,71 @@ fn main() {
         assert!(
             message.contains("no signed capsule record for ipfs-provider"),
             "{message}"
+        );
+    }
+
+    /// The Linux model-startup probe signs its Home through `sign_test_home`.
+    /// That release admits model-provider by its signed capsule record. The
+    /// probe never reaches Init when the signer omits that name.
+    #[cfg(unix)]
+    #[test]
+    fn model_startup_home_admits_its_signed_model_provider_record() {
+        use sha2::{Digest as _, Sha256};
+        let temp = TempDir::new().unwrap();
+        let data_dir = fs::canonicalize(temp.path()).unwrap().join("data");
+        owner_only_test_dir(&data_dir);
+        let binary = data_dir.join("bin/model-provider");
+        fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        let bytes = b"model-provider-fixture";
+        fs::write(&binary, bytes).unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        let checksum = format!("sha256:{}", hex::encode(Sha256::digest(bytes)));
+        let components = serde_json::json!({
+            "external": {
+                "model-provider": {
+                    "version": "test",
+                    "install_path": "bin/model-provider",
+                    "provider_runtime": {
+                        "role": "provider",
+                        "substrate": "native",
+                        "runtime_abi": "elastos.provider-stdio/v1",
+                        "execution": "native-provider",
+                        "provides": "elastos://model/*"
+                    },
+                    "platforms": {
+                        (elastos_server::setup::detect_platform()): {
+                            "checksum": checksum,
+                            "source": binary.to_string_lossy(),
+                            "strategy": "local-copy"
+                        }
+                    }
+                }
+            },
+            "capsules": {},
+            "profiles": {}
+        });
+        fs::write(
+            data_dir.join("components.json"),
+            serde_json::to_vec(&components).unwrap(),
+        )
+        .unwrap();
+        let capsule = data_dir.join("capsules/model-provider");
+        fs::create_dir_all(&capsule).unwrap();
+        fs::write(
+            capsule.join("capsule.json"),
+            include_str!("../../../../capsules/model-provider/capsule.json"),
+        )
+        .unwrap();
+        sign_test_home(&data_dir);
+        let admitted = elastos_server::binaries::AdmittedProvider::admit_path(
+            &data_dir,
+            "model-provider",
+            &binary,
+        )
+        .unwrap_or_else(|error| panic!("model-provider admission refused: {error:#}"));
+        assert!(
+            admitted.is_some(),
+            "model-provider admission returned no row"
         );
     }
 
