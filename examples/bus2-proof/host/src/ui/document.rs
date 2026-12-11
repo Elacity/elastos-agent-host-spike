@@ -251,6 +251,9 @@ fn check_block(
         Block::FilePickerIntent(_) => Err(BusError::Invalid(
             "the proof renderer has no Home file picker".into(),
         )),
+        Block::MediaSurface(_) => Err(BusError::Invalid(
+            "the proof renderer does not render media surfaces".into(),
+        )),
         Block::Rule => Ok(Node::Rule),
         Block::Image(image) => {
             count_text(&image.alt, counts)?;

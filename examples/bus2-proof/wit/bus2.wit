@@ -78,6 +78,7 @@ interface ui {
     tabs(list<tab>),
     modal-confirm(confirmation),
     file-picker-intent(button),
+    media-surface(image),
   }
   present: async func(document: list<block>) -> result<_, bus-error>;
 }
