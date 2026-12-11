@@ -256,6 +256,67 @@ async fn frame_shell_principal(
     Err((StatusCode::UNAUTHORIZED, "no session").into_response())
 }
 
+async fn resident_frame_principal(
+    sessions: &elastos_runtime::session::SessionRegistry,
+    shells: &crate::api::handlers::attach::AttachShells,
+    headers: &HeaderMap,
+) -> Result<String, (StatusCode, &'static str)> {
+    let Some(token) = frame_bearer(headers) else {
+        return Err((StatusCode::UNAUTHORIZED, "no session"));
+    };
+    if let Some(session) = sessions.validate_token(&token).await {
+        if session.is_shell() {
+            return shells
+                .frame_principal(&token)
+                .ok_or((StatusCode::FORBIDDEN, "shell has no frame principal"));
+        }
+        return Err((StatusCode::FORBIDDEN, "guest session"));
+    }
+    shells.forget(&token);
+    if home_app_session_token(&token) {
+        return Err((StatusCode::FORBIDDEN, "Home app session"));
+    }
+    Err((StatusCode::UNAUTHORIZED, "no session"))
+}
+
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ResidentFramePress {
+    app: String,
+    revision: u64,
+    action: String,
+}
+
+pub(crate) async fn resident_frame_press(
+    Extension(runtime): Extension<Arc<Runtime>>,
+    Extension(sessions): Extension<Arc<elastos_runtime::session::SessionRegistry>>,
+    Extension(shells): Extension<crate::api::handlers::attach::AttachShells>,
+    headers: HeaderMap,
+    Json(press): Json<ResidentFramePress>,
+) -> axum::response::Response {
+    let principal = match resident_frame_principal(&sessions, &shells, &headers).await {
+        Ok(principal) => principal,
+        Err(refusal) => return refusal.into_response(),
+    };
+    if press.app.is_empty()
+        || press.app.len() > 128
+        || press.action.is_empty()
+        || press.action.len() > 64
+    {
+        return (StatusCode::BAD_REQUEST, "invalid app or action").into_response();
+    }
+    let Some(guests) = runtime.component_guests() else {
+        return (StatusCode::CONFLICT, "the app has stopped").into_response();
+    };
+    match guests
+        .press_v2_frame(Some(&principal), &press.app, press.revision, &press.action)
+        .await
+    {
+        Ok(()) => Json(serde_json::json!({ "pressed": true })).into_response(),
+        Err(reason) => (StatusCode::CONFLICT, reason).into_response(),
+    }
+}
+
 fn frame_bearer(headers: &HeaderMap) -> Option<String> {
     headers
         .get(axum::http::header::AUTHORIZATION)?

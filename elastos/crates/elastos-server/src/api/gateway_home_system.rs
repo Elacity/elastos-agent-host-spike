@@ -1450,6 +1450,75 @@ pub(super) async fn home_v2_frame(
     Json(serde_json::json!({ "revision": revision, "nodes": nodes })).into_response()
 }
 
+pub(super) async fn home_v2_frame_press(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Json(press): Json<crate::api::routes::ResidentFramePress>,
+) -> Response {
+    let context = match require_home_token_context(&state.data_dir, &headers) {
+        Ok(context) => context,
+        Err(err) => return home_error_response(err),
+    };
+    if home_frame_guest(&state.data_dir, &context) {
+        return (StatusCode::FORBIDDEN, "guest session").into_response();
+    }
+    let unavailable = || {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the app Runtime is unavailable",
+        )
+            .into_response()
+    };
+    let Some(coords) = frame_coords(&state.data_dir) else {
+        return unavailable();
+    };
+    let Some((client, shell)) = frame_shell(&coords.api_url, &coords.attach_secret, &context).await
+    else {
+        return unavailable();
+    };
+    // Only reads renew and retry. A lost press reply can follow a delivered event.
+    let Ok(response) = client
+        .post(format!(
+            "{}/api/residents/frame/press",
+            coords.api_url.trim_end_matches('/')
+        ))
+        .bearer_auth(shell)
+        .json(&press)
+        .send()
+        .await
+    else {
+        return unavailable();
+    };
+    let status = response.status();
+    if status == StatusCode::OK {
+        return Json(serde_json::json!({ "pressed": true })).into_response();
+    }
+    if status == StatusCode::UNAUTHORIZED {
+        drop_frame_shell(
+            &coords.api_url,
+            &coords.attach_secret,
+            context.principal_id(),
+        )
+        .await;
+    }
+    (status, frame_bytes(response).await).into_response()
+}
+
+/// A token with no proof binding is the device owner. The launch-token
+/// verifier admits `proof_binding_id == None` only for schema
+/// `elastos.home.launch-token/v4`, and only as the device principal for
+/// `home` and `home-cli`. Every other verified token carries a binding.
+/// A missing binding is therefore the owner, and this function returns false.
+fn home_frame_guest(data_dir: &std::path::Path, context: &HomeLaunchTokenContext) -> bool {
+    let Some(id) = context.proof_binding_id() else {
+        return false;
+    };
+    !matches!(
+        crate::auth::load_principal_for_proof_binding(data_dir, id),
+        Ok(principal) if principal.role != crate::auth::RuntimePrincipalRole::Guest
+    )
+}
+
 /// Home submits a press as its verified principal through an attach shell.
 /// A signed-in Guest presses that same principal's frame. Only a refused
 /// session is retried: a lost answer can follow a consumed press.

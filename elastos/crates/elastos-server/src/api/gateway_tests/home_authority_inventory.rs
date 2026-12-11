@@ -422,6 +422,13 @@ fn rows() -> Vec<AuthorityRow> {
         ),
         row(
             HOME_SYSTEM,
+            "home_v2_frame_press",
+            "require_home_token_context",
+            1,
+            "home-own: Home sends the verified principal's press through its managed Runtime attach shell",
+        ),
+        row(
+            HOME_SYSTEM,
             "home_runtime_ensure",
             "require_home_token",
             1,

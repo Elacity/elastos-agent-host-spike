@@ -6,7 +6,7 @@
 // What each panel last painted, its press revision, and its picture URLs.
 const painted = new WeakMap();
 
-export function paintFrame(root, frame, readImage, press) {
+export function paintFrame(root, frame, readImage, press, authorized) {
   const doc = root.ownerDocument;
   const app = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
   const nodes = frame && Array.isArray(frame.nodes) ? frame.nodes : [];
@@ -16,12 +16,17 @@ export function paintFrame(root, frame, readImage, press) {
       : 0;
   // The same document from the same app is not painted again, so focus and
   // a screen reader's place stay where they were. Keep revision and press
-  // current so a button press never sends a stale revision.
+  // current so a button press never sends a stale revision. A lost sign-in
+  // paints again, and the buttons of that paint refuse the press.
   const seen = app + "\n" + JSON.stringify(nodes);
   const last = painted.get(root);
-  if (last && last.seen === seen) {
+  const signedIn = typeof authorized !== "function" || authorized();
+  if (last && last.seen === seen && signedIn) {
+    const revisionChanged = last.revision !== revision;
     last.revision = revision;
     last.press = press;
+    last.authorized = authorized;
+    if (revisionChanged) reenableConfirmedButtons(last);
     if (nodes.length === 0) root.setAttribute("hidden", "");
     else root.removeAttribute("hidden");
     return;
@@ -90,6 +95,7 @@ export function paintFrame(root, frame, readImage, press) {
     app,
     revision,
     press,
+    authorized,
     readImage,
     target,
     items: nextItems,
@@ -158,6 +164,30 @@ export function paintFrame(root, frame, readImage, press) {
       }
     }
   }
+}
+
+function buttonStillShown(state, button) {
+  return Array.isArray(state.items) && state.items.some((item) => item.el === button);
+}
+
+function reenableConfirmedButtons(state) {
+  if (!state || !Array.isArray(state.items)) return;
+  for (const item of state.items) {
+    const el = item.el;
+    if (!el || !el.dataset || el.dataset.blockDisabled === "true") continue;
+    const tag = String(el.tagName || el.tag || "").toLowerCase();
+    if (tag !== "button") continue;
+    el.disabled = false;
+  }
+}
+
+function ensureButtonStatus(button, doc) {
+  if (button.pressStatus) return button.pressStatus;
+  const status = doc.createElement("span");
+  status.setAttribute("role", "status");
+  button.pressStatus = status;
+  if (typeof button.appendChild === "function") button.appendChild(status);
+  return status;
 }
 
 function containsNode(ancestor, node) {
@@ -307,18 +337,46 @@ function paintBlock(doc, block, read) {
     button.type = "button";
     button.setAttribute("type", "button");
     button.dataset.action = String(block.action == null ? "" : block.action);
+    button.dataset.blockDisabled = block.disabled === true ? "true" : "false";
     button.disabled = block.disabled === true;
-    if (typeof button.addEventListener === "function") {
-      button.addEventListener("click", () => {
-        if (button.disabled) return;
-        const state = painted.get(read.root);
-        if (!state || typeof state.press !== "function") return;
-        state.press({
+    const onPress = async () => {
+      if (button.disabled) return;
+      const state = painted.get(read.root);
+      if (!state || !buttonStillShown(state, button)) return;
+      if (typeof state.authorized === "function" && !state.authorized()) return;
+      if (typeof state.press !== "function") return;
+      if (button.pressStatus) button.pressStatus.textContent = "";
+      try {
+        const result = await state.press({
           app: state.app,
           revision: state.revision,
           action: button.dataset.action,
         });
-      });
+        const latest = painted.get(read.root);
+        if (!latest || !buttonStillShown(latest, button)) return;
+        if (typeof latest.authorized === "function" && !latest.authorized()) return;
+        // The frame handler owns a 204 or a 409 and leaves the button usable.
+        // A press that only confirms delivery stays disabled until a new revision.
+        if (result && result.handled) {
+          button.disabled = button.dataset.blockDisabled === "true";
+          return;
+        }
+        button.disabled = true;
+      } catch (error) {
+        const latest = painted.get(read.root);
+        if (!latest || !buttonStillShown(latest, button)) return;
+        // A lost reply is ambiguous. A manual retry uses the same revision
+        // and action, so the Runtime can refuse a press it already delivered.
+        const retry = !error || error.status == null || error.status === 503;
+        button.disabled = !retry || button.dataset.blockDisabled === "true";
+        const status = ensureButtonStatus(button, doc);
+        status.textContent = retry
+          ? "Home could not confirm this action. Try again."
+          : "This action is no longer available.";
+      }
+    };
+    if (typeof button.addEventListener === "function") {
+      button.addEventListener("click", onPress);
     }
     return button;
   }
@@ -397,10 +455,11 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
       ? async (payload) => {
           const currentApp = () =>
             root.dataset && root.dataset.app ? String(root.dataset.app) : "";
-          if (!payload || !payload.app || currentApp() !== payload.app) return;
+          const handled = { handled: true };
+          if (!payload || !payload.app || currentApp() !== payload.app) return handled;
           try {
             const answer = await Promise.resolve(options.press(payload));
-            if (currentApp() !== payload.app) return;
+            if (currentApp() !== payload.app) return handled;
             const status =
               answer && typeof answer.status === "number"
                 ? answer.status
@@ -417,25 +476,26 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
             if (status === 204 || (answer && answer.ok)) {
               setStatus("");
               repoll();
-              return;
+              return handled;
             }
             if (status === 409) {
               const lower = text.toLowerCase();
               if (lower.includes("revision")) {
                 setStatus("This document changed; it will refresh.");
                 repoll();
-                return;
+                return handled;
               }
               if (lower.includes("already pressed")) {
                 setStatus("That button was already pressed.");
-                return;
+                return handled;
               }
             }
             setStatus(text || "Could not complete that action. Try again.");
           } catch {
-            if (currentApp() !== payload.app) return;
+            if (currentApp() !== payload.app) return handled;
             setStatus("Could not reach Home. Try again.");
           }
+          return handled;
         }
       : undefined;
   const tick = async () => {
@@ -451,6 +511,8 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
       lastApp = app;
       setStatus("");
     }
+    const authorized =
+      typeof options.checkAuthority === "function" ? options.checkAuthority() : undefined;
     try {
       const frame = await Promise.race([
         Promise.resolve(readFrame(controller ? controller.signal : undefined)),
@@ -463,12 +525,12 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
       ]);
       failures = 0;
       const current = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
-      if (current !== app) return;
-      paintFrame(root, frame, options.readImage, handlePress);
+      if (current !== app || (typeof authorized === "function" && !authorized())) return;
+      paintFrame(root, frame, options.readImage, handlePress, authorized);
     } catch {
       failures += 1;
       if (failures >= 2) {
-        paintFrame(root, { revision: 0, nodes: [] }, options.readImage, handlePress);
+        paintFrame(root, { revision: 0, nodes: [] }, options.readImage, handlePress, authorized);
       }
     } finally {
       clearDeadline(timer);

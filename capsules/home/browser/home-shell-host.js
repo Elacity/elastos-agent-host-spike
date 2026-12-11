@@ -29,7 +29,7 @@ import {
   createHomeAuthorityCheck,
   targetById,
 } from "./shell-core.js?v=home-wallpaper-20261030b";
-import { startHomeFrame } from "./home-frame.js?v=home-frame-20261205b";
+import { startHomeFrame } from "./home-frame.js?v=home-frame-press-documents-1";
 import {
   addAccountPasskey,
   bindHomeUnlock,
@@ -3282,6 +3282,7 @@ if (homeV2Frame) {
     if (!app) return Promise.resolve({ revision: 0, nodes: [] });
     return fetchJson("/api/apps/home/frame?app=" + encodeURIComponent(app), { signal });
   }, 2000, {
+    checkAuthority: createHomeAuthorityCheck,
     press: pressHomeV2Frame,
     status: homeV2FrameStatus,
     onRefresh: (repoll) => {

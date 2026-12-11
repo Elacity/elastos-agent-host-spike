@@ -78,6 +78,208 @@ async fn home_test_get_json_without_origin(
     (status, payload)
 }
 
+#[tokio::test]
+async fn gateway_home_frame_press_requires_home_authority_and_a_managed_runtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    let app = gateway_router(test_state(dir.path()));
+    for (token, expected) in [
+        ("invalid", StatusCode::FORBIDDEN),
+        (owner.home_token.as_str(), StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                test_browser_request("localhost:61180", "http://localhost:61180")
+                    .method("POST")
+                    .uri("/api/apps/home/frame/press")
+                    .header("x-elastos-home-token", token)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"app":"notes","revision":1,"action":"save"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+    }
+}
+
+async fn frame_press_guest() -> (
+    Arc<elastos_compute::providers::ComponentProvider>,
+    elastos_compute::CapsuleHandle,
+) {
+    let provider = Arc::new(elastos_compute::providers::ComponentProvider::new());
+    let bytes = wat::parse_str(include_str!(
+        "../../../../../tests/fixtures/components/v2-resident.wat"
+    ))
+    .unwrap();
+    let manifest_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/components/bus-v1/capsule.json");
+    let mut manifest: elastos_common::CapsuleManifest =
+        serde_json::from_slice(&std::fs::read(manifest_path).unwrap()).unwrap();
+    manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
+    manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+    let handle = provider.load_admitted(bytes, manifest).await.unwrap();
+    (provider, handle)
+}
+
+#[tokio::test]
+async fn gateway_home_resident_press_delivers_only_the_current_owners_enabled_action() {
+    use elastos_compute::{providers::bus2_ui::Block, ComputeProvider};
+    use elastos_runtime::session::{SessionRegistry, SessionType};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (provider, handle) = frame_press_guest().await;
+    let mut events = provider.testing_observe_presses(&handle.id).await;
+    provider
+        .testing_hold_grant(&handle.id, "expiring", "localhost://photo", "read")
+        .await;
+    ComputeProvider::start(provider.as_ref(), &handle)
+        .await
+        .unwrap();
+    provider.testing_store_v2_frame(
+        handle.id.as_str(),
+        Some("owner"),
+        vec![
+            Block::Button {
+                action: "save".into(),
+                spans: Vec::new(),
+                grant: None,
+                disabled: false,
+            },
+            Block::Button {
+                action: "expire".into(),
+                spans: Vec::new(),
+                grant: Some("expiring".into()),
+                disabled: false,
+            },
+        ],
+    );
+    let revision = provider
+        .read_v2_frame(Some("owner"), handle.id.as_str())
+        .await
+        .unwrap()
+        .revision;
+    provider.testing_expire_grant(&handle.id, "expiring").await;
+
+    let storage = elastos_storage::providers::LocalFSProvider::new(dir.path().join("storage"));
+    let runtime = Arc::new(crate::runtime::Runtime::with_providers_and_component(
+        Arc::new(storage.await.unwrap()),
+        Vec::new(),
+        Some(provider.clone()),
+    ));
+    let sessions = Arc::new(SessionRegistry::new(Arc::new(
+        elastos_runtime::primitives::audit::AuditLog::new(),
+    )));
+    let owner = sessions.create_session(SessionType::Shell, None).await;
+    let other = sessions.create_session(SessionType::Shell, None).await;
+    let ordinary = sessions.create_session(SessionType::Shell, None).await;
+    let guest = sessions.create_session(SessionType::Capsule, None).await;
+    let shells = crate::api::handlers::attach::AttachShells::default();
+    shells.note_frame(&owner.token, "owner");
+    shells.note_frame(&other.token, "other");
+    let app = crate::api::server::resident_frame_routes(runtime, sessions, shells);
+    for (token, revision, action, status, why) in [
+        (
+            "unknown",
+            revision,
+            "save",
+            StatusCode::UNAUTHORIZED,
+            "no session",
+        ),
+        (
+            ordinary.token.as_str(),
+            revision,
+            "save",
+            StatusCode::FORBIDDEN,
+            "shell has no frame principal",
+        ),
+        (
+            guest.token.as_str(),
+            revision,
+            "save",
+            StatusCode::FORBIDDEN,
+            "guest session",
+        ),
+        (
+            other.token.as_str(),
+            revision,
+            "save",
+            StatusCode::CONFLICT,
+            "the frame belongs to another principal",
+        ),
+        (
+            owner.token.as_str(),
+            revision + 1,
+            "save",
+            StatusCode::CONFLICT,
+            "the frame revision is stale",
+        ),
+        (
+            owner.token.as_str(),
+            revision,
+            "expire",
+            StatusCode::CONFLICT,
+            "the button grant has expired",
+        ),
+        (
+            owner.token.as_str(),
+            revision,
+            "save",
+            StatusCode::OK,
+            r#"{"pressed":true}"#,
+        ),
+        (
+            owner.token.as_str(),
+            revision,
+            "save",
+            StatusCode::CONFLICT,
+            "the button was already pressed",
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/residents/frame/press")
+                    .header(AUTHORIZATION, format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"app":handle.id.as_str(),"revision":revision,"action":action})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status, "{why}");
+        let body = axum::body::to_bytes(response.into_body(), 256)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), why.as_bytes());
+    }
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), events.recv())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("save")
+    );
+    ComputeProvider::stop(provider.as_ref(), &handle)
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), events.recv())
+            .await
+            .unwrap(),
+        None,
+        "only the accepted press reached the guest stream"
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn home_frame_comes_from_the_managed_runtime() {
@@ -97,21 +299,14 @@ async fn home_frame_comes_from_the_managed_runtime() {
         Some("guest"),
         crate::auth::RuntimePrincipalRole::Guest,
     );
-    let provider = Arc::new(elastos_compute::providers::ComponentProvider::new());
-    let bytes = wat::parse_str(include_str!(
-        "../../../../../tests/fixtures/components/v2-resident.wat"
-    ))
-    .unwrap();
-    let manifest_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures/components/bus-v1/capsule.json");
-    let mut manifest: elastos_common::CapsuleManifest =
-        serde_json::from_slice(&std::fs::read(manifest_path).unwrap()).unwrap();
-    manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
-    manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
-    let handle = provider.load_admitted(bytes, manifest).await.unwrap();
+    let (provider, handle) = frame_press_guest().await;
     provider
         .testing_hold_grant(&handle.id, "grant-frame", "localhost://photo", "read")
         .await;
+    provider
+        .testing_hold_grant(&handle.id, "grant-expiring", "localhost://photo", "read")
+        .await;
+    let mut events = provider.testing_observe_presses(&handle.id).await;
     ComputeProvider::start(provider.as_ref(), &handle)
         .await
         .unwrap();
@@ -123,6 +318,18 @@ async fn home_frame_comes_from_the_managed_runtime() {
         vec![
             elastos_compute::providers::bus2_ui::Block::text("<script>alert(1)</script>"),
             elastos_compute::providers::bus2_ui::Block::image("grant-frame", "localhost://photo"),
+            elastos_compute::providers::bus2_ui::Block::Button {
+                action: "save".into(),
+                spans: Vec::new(),
+                grant: None,
+                disabled: false,
+            },
+            elastos_compute::providers::bus2_ui::Block::Button {
+                action: "expire".into(),
+                spans: Vec::new(),
+                grant: Some("grant-expiring".into()),
+                disabled: false,
+            },
         ],
     );
     let storage = elastos_storage::providers::LocalFSProvider::new(dir.path().join("storage"));
@@ -146,6 +353,72 @@ async fn home_frame_comes_from_the_managed_runtime() {
     );
     assert_eq!(owner_frame["nodes"][1]["resource"], "localhost://photo");
     assert_eq!(owner_frame["nodes"][1]["empty"], false);
+    let revision = owner_frame["revision"]
+        .as_u64()
+        .expect("Home passes the revision");
+    assert_eq!(owner_frame["nodes"][3]["disabled"], false);
+    let press = |token: &str, revision, action: &str| {
+        test_browser_request("localhost:61180", "http://localhost:61180")
+            .method("POST")
+            .uri("/api/apps/home/frame/press")
+            .header("x-elastos-home-token", token)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "app": app_id, "revision": revision, "action": action }).to_string(),
+            ))
+            .unwrap()
+    };
+    let answer = app
+        .clone()
+        .oneshot(press(&owner.home_token, revision, "save"))
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), StatusCode::OK);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), events.recv())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("save")
+    );
+    provider
+        .testing_expire_grant(&handle.id, "grant-expiring")
+        .await;
+    for (token, revision, action, why) in [
+        (
+            &owner.home_token,
+            revision,
+            "save",
+            "the button was already pressed",
+        ),
+        (
+            &owner.home_token,
+            revision + 1,
+            "save",
+            "the frame revision is stale",
+        ),
+        (
+            &other.home_token,
+            revision,
+            "save",
+            "the frame belongs to another principal",
+        ),
+        (
+            &owner.home_token,
+            revision,
+            "expire",
+            "the button grant has expired",
+        ),
+    ] {
+        let answer = app
+            .clone()
+            .oneshot(press(token, revision, action))
+            .await
+            .unwrap();
+        assert_eq!(answer.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(answer.into_body(), 256).await.unwrap();
+        assert_eq!(body.as_ref(), why.as_bytes());
+    }
     fn no_grant(value: &serde_json::Value) {
         match value {
             serde_json::Value::Array(items) => {
@@ -337,6 +610,13 @@ async fn home_frame_comes_from_the_managed_runtime() {
     ComputeProvider::stop(provider.as_ref(), &handle)
         .await
         .unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), events.recv())
+            .await
+            .expect("the guest stream closed"),
+        None,
+        "only one press reached the guest stream"
+    );
     let (_, stopped) = frame_body(&app, &owner.home_token, &app_query).await;
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&stopped).unwrap()["nodes"]
@@ -1546,20 +1826,11 @@ async fn spawn_frame_runtime(
     let app = Router::new()
         .route("/api/health", get(crate::api::routes::health))
         .merge(attach)
-        .merge(
-            Router::new()
-                .route(
-                    "/api/residents/frame",
-                    get(crate::api::routes::resident_frame),
-                )
-                .route(
-                    "/api/residents/press",
-                    post(crate::api::routes::resident_press),
-                )
-                .layer(Extension(runtime))
-                .layer(Extension(sessions.clone()))
-                .layer(Extension(shells.clone())),
-        );
+        .merge(crate::api::server::resident_frame_routes(
+            runtime,
+            sessions.clone(),
+            shells.clone(),
+        ));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let api_url = format!("http://{}", listener.local_addr().unwrap());
     let task = tokio::spawn(async move {
