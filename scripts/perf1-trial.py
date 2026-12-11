@@ -672,7 +672,52 @@ def provider_skip(role, home, arch, browser_config, walletconnect_config):
     return None
 
 
-def startup_evidence(data, report, manifest, arch, idle_end, census_s):
+def startup_log_section(data, generation):
+    """Return only fixed marker names from the selected controller log section."""
+    if not generation:
+        return None
+    limit = 8 * 1024**2
+    try:
+        with (data / "update-controller/runtime.log").open("rb") as stream:
+            stream.seek(max(0, os.fstat(stream.fileno()).st_size - limit))
+            raw = stream.read(limit).decode(errors="replace")
+    except FileNotFoundError:
+        return None
+    sections = re.split(r"^=== [^\n]*?; generation ([^\n]+?); unix time \d+ ===\r?$",
+                        raw, flags=re.M)
+    for logged_generation, body in zip(sections[1::2], sections[2::2]):
+        if logged_generation == generation:
+            break
+    else:
+        return None
+
+    fixed = (
+        ("[gateway] ElastOS", "gateway_started"),
+        ("collaboration startup: starting Carrier", "carrier_starting_in_host"),
+        ("Carrier node online", "carrier_online_in_host"),
+    )
+    roles = "|".join(map(re.escape, PROCESS_ROLES))
+    provider = re.compile(
+        rf"\b(?:(Skipping|Failed to spawn) ({roles})\b|"
+        rf"({roles}) (helper|(?:v2 )?capsule) from )")
+    markers = []
+    for line in body.splitlines():
+        for phrase, event in fixed:
+            if phrase in line:
+                markers.append({"event": event})
+                break
+        else:
+            match = provider.search(line)
+            if match:
+                action, failure_role, start_role, kind = match.groups()
+                event = ("provider_skipped" if action == "Skipping" else
+                         "provider_spawn_failed" if action else
+                         "local_exit_started" if kind == "helper" else "provider_started")
+                markers.append({"event": event, "role": failure_role or start_role})
+    return {"generation": generation, "markers": markers}
+
+
+def startup_evidence(data, report, manifest, arch, idle_end, census_s, *, generation=None):
     """A spawn sample alone is not evidence that a provider started."""
     home = home_profile(manifest)
     roles = set(PROCESS_ROLES) | profile_process_roles(manifest)
@@ -716,12 +761,20 @@ def startup_evidence(data, report, manifest, arch, idle_end, census_s):
         else:
             result = dict(state="failed", reason="no_confirmed_process_at_idle_end")
         results[role] = result
+    log_section = startup_log_section(data, generation)
+    markers = log_section["markers"] if log_section is not None else []
+    events = {marker["event"] for marker in markers}
     return {"default_profile": home, "startup_order": list(PROVIDERS),
             "browser_platform_available": arch in ("arm64", "aarch64"),
             "browser_local_exit_config_present": browser_config,
             "walletconnect_connector_config_present": walletconnect_config,
             "walletconnect_sdk_present": (data / "capsules/wallet-walletconnect/vendor/reown-appkit.js").is_file(),
             "provider_results": results, "provider_census_s": census_s,
+            "log_section": log_section,
+            "gateway_started": "gateway_started" in events,
+            "carrier_starting_in_host": "carrier_starting_in_host" in events,
+            "carrier_online_in_host": "carrier_online_in_host" in events,
+            "local_exit_log_order": [m["role"] for m in markers if m["event"] == "local_exit_started"],
             # Compatibility diagnostics for existing receipt readers. The
             # baseline uses only provider_results for its coverage decision.
             "pids_by_role": {r: [p["pid"] for p in rows] for r, rows in seen.items() if rows},
@@ -997,7 +1050,7 @@ def measure(args, root, pin, receipt):
             try:
                 receipt["startup"] = startup_evidence(
                     data, receipt["rss"], receipt.get("installed", {}).get("components_manifest", {}),
-                    platform.machine(), idle_end_processes, provider_census_s)
+                    platform.machine(), idle_end_processes, provider_census_s, generation=generation)
             finally:
                 for sig, handler in handlers.items():
                     signal.signal(sig, handler)
