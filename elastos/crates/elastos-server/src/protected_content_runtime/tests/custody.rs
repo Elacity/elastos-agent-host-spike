@@ -930,13 +930,40 @@ async fn custody_target_registration_adds_no_capsule_sub_provider_scheme() {
     assert_eq!(schemes, vec!["library".to_string()]);
 }
 
+/// A home reached through a directory alias. Init must report the canonical
+/// directory: the alias spelling is a different path on Linux, where the
+/// temporary directory is already canonical.
+#[cfg(unix)]
+fn home_through_alias(temp: &Path) -> PathBuf {
+    let real_root = temp.join("real");
+    owner_only_dir(&real_root);
+    let link = temp.join("link");
+    std::os::unix::fs::symlink(&real_root, &link).unwrap();
+    let data_dir = link.join("data");
+    owner_only_dir(&data_dir);
+    data_dir
+}
+
+#[cfg(unix)]
+fn assert_base_path_is_canonical(actual: &Value, spelled: &Path) {
+    let canonical = std::fs::canonicalize(spelled).unwrap();
+    assert_ne!(
+        spelled,
+        canonical.as_path(),
+        "the fixture path and its canonical path must differ"
+    );
+    assert_eq!(
+        actual,
+        &Value::String(canonical.to_string_lossy().into_owned())
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn custody_registration_passes_the_root_set_from_disk() {
     let _heavy = crate::test_support::enter_heavy_test().await;
     let temp = Arc::new(tempfile::tempdir().unwrap());
-    let data_dir = temp.path().join("data");
-    owner_only_dir(&data_dir);
+    let data_dir = home_through_alias(temp.path());
     let state_root = inactive_custody_state_root(&data_dir);
     owner_only_dir(&state_root);
     let (binary, _pid_file, request_log) =
@@ -986,15 +1013,7 @@ async fn custody_registration_passes_the_root_set_from_disk() {
     assert_eq!(init["op"], "init");
     // Plan B T2.1: the base is the custody-provider folder and `extra`
     // lists the roots found on disk, capped by the node settings.
-    assert_eq!(
-        init["config"]["base_path"],
-        Value::String(
-            std::fs::canonicalize(state_root.parent().unwrap())
-                .unwrap()
-                .to_string_lossy()
-                .to_string()
-        )
-    );
+    assert_base_path_is_canonical(&init["config"]["base_path"], state_root.parent().unwrap());
     assert_eq!(init["config"]["allowed_paths"], json!([]));
     assert_eq!(init["config"]["read_only"], false);
     assert_eq!(init["config"]["encryption_key"], "");
@@ -3633,8 +3652,7 @@ async fn custody_host_registration_passes_one_legacy_root() {
     // The custody-host profile keeps the legacy init: the root itself and
     // `extra: null`.
     let temp = Arc::new(tempfile::tempdir().unwrap());
-    let data_dir = temp.path().join("data");
-    owner_only_dir(&data_dir);
+    let data_dir = home_through_alias(temp.path());
     let state_root = inactive_custody_state_root(&data_dir);
     owner_only_dir(&state_root);
     let (binary, _pid_file, request_log) = write_mock_custody_provider(&state_root);
@@ -3664,15 +3682,7 @@ async fn custody_host_registration_passes_one_legacy_root() {
     )
     .unwrap();
     assert_eq!(init["op"], "init");
-    assert_eq!(
-        init["config"]["base_path"],
-        Value::String(
-            std::fs::canonicalize(&state_root)
-                .unwrap()
-                .to_string_lossy()
-                .to_string()
-        )
-    );
+    assert_base_path_is_canonical(&init["config"]["base_path"], &state_root);
     assert!(init["config"]["extra"].is_null());
 }
 
@@ -3848,12 +3858,16 @@ async fn new_root_reaches_the_running_provider_without_restart() {
     let _heavy = crate::test_support::enter_heavy_test().await;
     // Plan B T2.2 (S2-Q1, user decision 2026-11-12 10:35): the server keeps
     // the custody bridge and sends a fresh init; no registry change.
+    // The pool is created after launch, so the first init does not name it.
+    // The same process opens that directory before it reports the root
+    // configured. A directory outside the fence stays closed.
     let temp = Arc::new(tempfile::tempdir().unwrap());
     let data_dir = temp.path().join("data");
     owner_only_dir(&data_dir);
     let state_root = inactive_custody_state_root(&data_dir);
     owner_only_dir(&state_root);
-    let (binary, request_log) = write_mock_root_set_custody_provider(state_root.parent().unwrap());
+    let base = state_root.parent().unwrap().to_path_buf();
+    let (binary, request_log) = write_mock_root_set_custody_provider(&base);
     let registry = Arc::new(ProviderRegistry::new());
     settle_registry_on_test_release(
         &_heavy,
@@ -3873,7 +3887,19 @@ async fn new_root_reaches_the_running_provider_without_restart() {
     let pool = format!("pools/{}", "c".repeat(64));
     assert!(!super::super::custody_root_loaded(&data_dir, &pool).await);
 
-    owner_only_dir(&state_root.parent().unwrap().join(&pool));
+    let pool_dir = base.join(&pool);
+    owner_only_dir(&pool_dir);
+    fs::write(pool_dir.join("open-token"), b"inside-fence\n").unwrap();
+    assert!(!pool_dir.join("provider-opened").exists());
+    let unassigned = data_dir.join("unassigned-root");
+    owner_only_dir(&unassigned);
+    fs::write(unassigned.join("open-token"), b"outside-fence\n").unwrap();
+    let unassigned_real = std::fs::canonicalize(&unassigned).unwrap();
+    fs::write(
+        base.join("unassigned-root.path"),
+        format!("{}\n", unassigned_real.display()),
+    )
+    .unwrap();
     let roots = super::super::refresh_custody_roots(&data_dir)
         .await
         .unwrap();
@@ -3895,8 +3921,32 @@ async fn new_root_reaches_the_running_provider_without_restart() {
         .collect();
     assert_eq!(inits.len(), 2);
     assert_eq!(
+        inits[0]["config"]["extra"]["roots"],
+        json!([{"path": "inactive"}])
+    );
+    assert_eq!(
         inits[1]["config"]["extra"]["roots"],
         json!([{"path": "inactive"}, {"path": pool}])
+    );
+    assert_eq!(
+        fs::read(pool_dir.join("provider-opened")).unwrap(),
+        b"opened"
+    );
+    let opened = fs::read_to_string(base.join("opened-root-tokens")).unwrap();
+    assert!(
+        opened
+            .lines()
+            .any(|line| line == format!("{pool}\tinside-fence")),
+        "{opened}"
+    );
+    assert_eq!(
+        fs::read_to_string(base.join("unassigned-root.result")).unwrap(),
+        format!("denied {}", unassigned_real.display())
+    );
+    assert!(!unassigned_real.join("provider-opened").exists());
+    assert_eq!(
+        fs::read(unassigned_real.join("open-token")).unwrap(),
+        b"outside-fence\n"
     );
     assert!(
         registry

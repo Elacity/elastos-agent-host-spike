@@ -3576,6 +3576,32 @@ fn base_path(line: &str) -> Option<String> {{
     let end = rest.find('"')?;
     Some(rest[..end].to_string())
 }}
+fn open_append(path: &std::path::Path) -> Option<std::fs::File> {{
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .ok()
+}}
+fn request_log(base: &str) -> Option<std::fs::File> {{
+    let name = "mock-custody-provider.requests";
+    if let Some(file) = open_append(&std::path::Path::new(base).join(name)) {{
+        return Some(file);
+    }}
+    // The fence grants the canonical directory. A different spelling cannot
+    // be opened, so the log is written beside that grant and the test can
+    // still read the init path.
+    let Ok(data) = std::env::var("ELASTOS_DATA_DIR") else {{
+        return None;
+    }};
+    let root = std::path::Path::new(&data).join("protected-content/custody-provider");
+    let path = if base.ends_with("/inactive") {{
+        root.join("inactive").join(name)
+    }} else {{
+        root.join(name)
+    }};
+    open_append(&path)
+}}
 fn status_body(root: &std::path::Path) -> String {{
     let path = root.join("mock-custody-provider.status");
     if let Ok(text) = std::fs::read_to_string(path) {{
@@ -3633,11 +3659,7 @@ fn main() {{
                 {{
                     let _ = writeln!(file, "{{}}", own_pid());
                 }}
-                log = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(root.join("mock-custody-provider.requests"))
-                    .ok();
+                log = request_log(&path);
                 root_path = Some(path);
             }}
         }}
@@ -8419,9 +8441,9 @@ pub(super) fn custody_status_with_roots(node_public_key_hex: &str) -> Value {
     status
 }
 
-/// A custody provider stand-in that answers `init` and `status` alike with a
-/// status listing one configured root per `"path"` in the last init it was
-/// sent, and logs every frame inside that init's base path.
+/// A custody provider stand-in that answers `init` and `status` with the last
+/// init's roots. A root is configured only after this process opens that
+/// directory. It logs every frame inside that init's base path.
 #[cfg(unix)]
 pub(super) fn write_mock_root_set_custody_provider(base: &Path) -> (PathBuf, PathBuf) {
     fs::create_dir_all(base).unwrap();
@@ -8457,7 +8479,51 @@ fn base_path(line: &str) -> Option<String> {{
     let end = rest.find('"')?;
     Some(rest[..end].to_string())
 }}
-fn roots_from(line: &str) -> String {{
+fn directory_opened(path: &std::path::Path) -> bool {{
+    let Ok(entries) = std::fs::read_dir(path) else {{
+        return false;
+    }};
+    for _ in entries {{}}
+    std::fs::write(path.join("provider-opened"), b"opened").is_ok()
+}}
+fn opened_token(path: &std::path::Path) -> Option<String> {{
+    let text = std::fs::read_to_string(path.join("open-token")).ok()?;
+    let token = text.trim();
+    if token.is_empty() {{
+        None
+    }} else {{
+        Some(token.to_string())
+    }}
+}}
+fn remember_opened_token(base: &std::path::Path, rel: &str, token: &str) {{
+    let mut line = String::new();
+    line.push_str(rel);
+    line.push('\t');
+    line.push_str(token);
+    line.push('\n');
+    let path = base.join("opened-root-tokens");
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {{
+        let _ = file.write_all(line.as_bytes());
+    }}
+}}
+fn push_root(out: &mut String, base: &std::path::Path, rel: &str, first: bool) {{
+    if !first {{
+        out.push(',');
+    }}
+    let dir = base.join(rel);
+    let opened = directory_opened(&dir);
+    if opened {{
+        if let Some(token) = opened_token(&dir) {{
+            remember_opened_token(base, rel, &token);
+        }}
+    }}
+    out.push_str("{{\"path\":\"");
+    out.push_str(rel);
+    out.push_str("\",\"node_public_key\":null,\"configured\":");
+    out.push_str(if opened {{ "true" }} else {{ "false" }});
+    out.push_str(",\"shares_held\":0}}");
+}}
+fn roots_from(base: &std::path::Path, line: &str) -> String {{
     let Some(at) = line.find("\"roots\":") else {{
         return "[]".to_string();
     }};
@@ -8489,18 +8555,32 @@ fn roots_from(line: &str) -> String {{
         let Some(end) = rest.find('"') else {{
             break;
         }};
-        if !first {{
-            out.push(',');
-        }}
+        push_root(&mut out, base, &rest[..end], first);
         first = false;
-        out.push_str(&format!(
-            "{{{{\"path\":\"{{}}\",\"node_public_key\":null,\"configured\":true,\"shares_held\":0}}}}",
-            &rest[..end]
-        ));
         search = &rest[end + 1..];
     }}
     out.push(']');
     out
+}}
+fn probe_unassigned(base: &std::path::Path) {{
+    let Ok(text) = std::fs::read_to_string(base.join("unassigned-root.path")) else {{
+        return;
+    }};
+    let target = text.trim();
+    if target.is_empty() {{
+        return;
+    }}
+    let path = std::path::Path::new(target);
+    let opened = directory_opened(path);
+    let mut result = String::from(if opened {{ "opened " }} else {{ "denied " }});
+    result.push_str(target);
+    if opened {{
+        if let Some(token) = opened_token(path) {{
+            result.push(' ');
+            result.push_str(&token);
+        }}
+    }}
+    let _ = std::fs::write(base.join("unassigned-root.result"), result);
 }}
 fn status_with_roots(roots: &str) -> String {{
     let mut status = STATUS.to_string();
@@ -8538,7 +8618,8 @@ fn main() {{
             continue;
         }}
         if line.contains("\"op\":\"init\"") {{
-            roots = roots_from(&line);
+            roots = roots_from(root, &line);
+            probe_unassigned(root);
         }}
         let response = if line.contains("\"op\":\"shutdown\"") {{
             "{{\"status\":\"ok\"}}".to_string()
