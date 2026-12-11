@@ -8443,7 +8443,9 @@ pub(super) fn custody_status_with_roots(node_public_key_hex: &str) -> Value {
 
 /// A custody provider stand-in that answers `init` and `status` with the last
 /// init's roots. A root is configured only after this process opens that
-/// directory. It logs every frame inside that init's base path.
+/// directory. Each logged frame carries this process's pid and the session
+/// minted at start. A probed directory reports that open on its own, then
+/// the marker write on its own.
 #[cfg(unix)]
 pub(super) fn write_mock_root_set_custody_provider(base: &Path) -> (PathBuf, PathBuf) {
     fs::create_dir_all(base).unwrap();
@@ -8479,12 +8481,94 @@ fn base_path(line: &str) -> Option<String> {{
     let end = rest.find('"')?;
     Some(rest[..end].to_string())
 }}
-fn directory_opened(path: &std::path::Path) -> bool {{
+fn own_pid() -> u32 {{
+    #[cfg(target_os = "linux")]
+    unsafe {{
+        extern "C" {{
+            fn syscall(number: isize, ...) -> isize;
+        }}
+        // set_tid_address returns this thread's id. Custody's filter denies getpid.
+        let number: isize = if cfg!(target_arch = "aarch64") {{ 96 }} else {{ 218 }};
+        let tid = syscall(number, std::ptr::null_mut::<u8>());
+        if tid > 0 {{
+            return tid as u32;
+        }}
+    }}
+    std::process::id()
+}}
+fn session_id() -> &'static str {{
+    static SESSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SESSION.get_or_init(new_session).as_str()
+}}
+fn new_session() -> String {{
+    let mut bytes = [0u8; 16];
+    fill_session(&mut bytes);
+    let mut text = String::with_capacity(32);
+    for byte in bytes {{
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        text.push(HEX[(byte >> 4) as usize] as char);
+        text.push(HEX[(byte & 0x0f) as usize] as char);
+    }}
+    text
+}}
+fn fill_session(bytes: &mut [u8; 16]) {{
+    #[cfg(target_os = "linux")]
+    unsafe {{
+        extern "C" {{
+            fn syscall(number: isize, ...) -> isize;
+        }}
+        // getrandom. The filter allows it and denies a random device node.
+        let number: isize = if cfg!(target_arch = "aarch64") {{ 278 }} else {{ 318 }};
+        let wrote = syscall(number, bytes.as_mut_ptr(), bytes.len(), 0isize);
+        if wrote == bytes.len() as isize {{
+            return;
+        }}
+    }}
+    #[cfg(not(target_os = "linux"))]
+    unsafe {{
+        extern "C" {{
+            fn getentropy(buf: *mut u8, len: usize) -> i32;
+        }}
+        if getentropy(bytes.as_mut_ptr(), bytes.len()) == 0 {{
+            return;
+        }}
+    }}
+    panic!("custody probe session");
+}}
+fn stamp_line(line: &str) -> String {{
+    let trimmed = line.trim_start();
+    let Some(rest) = trimmed.strip_prefix('{{') else {{
+        return line.to_string();
+    }};
+    let mut out = String::from("{{\"provider_pid\":");
+    out.push_str(&own_pid().to_string());
+    out.push_str(",\"provider_session\":\"");
+    out.push_str(session_id());
+    out.push_str("\",");
+    out.push_str(rest);
+    out
+}}
+fn marker_body() -> String {{
+    let mut body = String::from("opened ");
+    body.push_str(&own_pid().to_string());
+    body.push(' ');
+    body.push_str(session_id());
+    body.push('\n');
+    body
+}}
+fn directory_open(path: &std::path::Path) -> bool {{
     let Ok(entries) = std::fs::read_dir(path) else {{
         return false;
     }};
-    for _ in entries {{}}
-    std::fs::write(path.join("provider-opened"), b"opened").is_ok()
+    for entry in entries {{
+        if entry.is_err() {{
+            return false;
+        }}
+    }}
+    true
+}}
+fn directory_opened(path: &std::path::Path) -> bool {{
+    directory_open(path) && std::fs::write(path.join("provider-opened"), marker_body()).is_ok()
 }}
 fn opened_token(path: &std::path::Path) -> Option<String> {{
     let text = std::fs::read_to_string(path.join("open-token")).ok()?;
@@ -8500,6 +8584,10 @@ fn remember_opened_token(base: &std::path::Path, rel: &str, token: &str) {{
     line.push_str(rel);
     line.push('\t');
     line.push_str(token);
+    line.push('\t');
+    line.push_str(&own_pid().to_string());
+    line.push('\t');
+    line.push_str(session_id());
     line.push('\n');
     let path = base.join("opened-root-tokens");
     if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {{
@@ -8562,8 +8650,8 @@ fn roots_from(base: &std::path::Path, line: &str) -> String {{
     out.push(']');
     out
 }}
-fn probe_unassigned(base: &std::path::Path) {{
-    let Ok(text) = std::fs::read_to_string(base.join("unassigned-root.path")) else {{
+fn probe_directory(base: &std::path::Path, name: &str) {{
+    let Ok(text) = std::fs::read_to_string(base.join(format!("{{name}}.path"))) else {{
         return;
     }};
     let target = text.trim();
@@ -8571,16 +8659,21 @@ fn probe_unassigned(base: &std::path::Path) {{
         return;
     }}
     let path = std::path::Path::new(target);
-    let opened = directory_opened(path);
-    let mut result = String::from(if opened {{ "opened " }} else {{ "denied " }});
-    result.push_str(target);
+    // Fixed before the marker write. A failed write does not deny the open.
+    let opened = directory_open(path);
+    let mut open_result = String::from(if opened {{ "opened " }} else {{ "denied " }});
+    open_result.push_str(target);
     if opened {{
         if let Some(token) = opened_token(path) {{
-            result.push(' ');
-            result.push_str(&token);
+            open_result.push(' ');
+            open_result.push_str(&token);
         }}
     }}
-    let _ = std::fs::write(base.join("unassigned-root.result"), result);
+    let wrote = std::fs::write(path.join("provider-opened"), marker_body()).is_ok();
+    let mut write_result = String::from(if wrote {{ "wrote " }} else {{ "denied " }});
+    write_result.push_str(target);
+    let _ = std::fs::write(base.join(format!("{{name}}.result")), open_result);
+    let _ = std::fs::write(base.join(format!("{{name}}.write-result")), write_result);
 }}
 fn status_with_roots(roots: &str) -> String {{
     let mut status = STATUS.to_string();
@@ -8605,7 +8698,7 @@ fn main() {{
         if let Some(path) = root_path.as_deref() {{
             let log = std::path::Path::new(path).join("mock-root-set-custody-provider.requests");
             if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(log) {{
-                let _ = writeln!(file, "{{line}}");
+                let _ = writeln!(file, "{{}}", stamp_line(&line));
             }}
         }}
         let root = std::path::Path::new(root_path.as_deref().unwrap_or("."));
@@ -8619,7 +8712,8 @@ fn main() {{
         }}
         if line.contains("\"op\":\"init\"") {{
             roots = roots_from(root, &line);
-            probe_unassigned(root);
+            probe_directory(root, "unassigned-root");
+            probe_directory(root, "split-open");
         }}
         let response = if line.contains("\"op\":\"shutdown\"") {{
             "{{\"status\":\"ok\"}}".to_string()

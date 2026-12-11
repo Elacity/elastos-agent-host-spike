@@ -3859,8 +3859,10 @@ async fn new_root_reaches_the_running_provider_without_restart() {
     // Plan B T2.2 (S2-Q1, user decision 2026-11-12 10:35): the server keeps
     // the custody bridge and sends a fresh init; no registry change.
     // The pool is created after launch, so the first init does not name it.
-    // The same process opens that directory before it reports the root
-    // configured. A directory outside the fence stays closed.
+    // Both inits carry this process's pid and the session minted at start,
+    // and that same pair opens the pool. A directory outside the fence stays
+    // closed. An open the fence allows is reported even when the marker
+    // write fails.
     let temp = Arc::new(tempfile::tempdir().unwrap());
     let data_dir = temp.path().join("data");
     owner_only_dir(&data_dir);
@@ -3900,6 +3902,16 @@ async fn new_root_reaches_the_running_provider_without_restart() {
         format!("{}\n", unassigned_real.display()),
     )
     .unwrap();
+    // Inside the fence, but the marker path is a directory, so the write fails.
+    let split = base.join("split-open");
+    owner_only_dir(&split);
+    owner_only_dir(&split.join("provider-opened"));
+    let split_real = std::fs::canonicalize(&split).unwrap();
+    fs::write(
+        base.join("split-open.path"),
+        format!("{}\n", split_real.display()),
+    )
+    .unwrap();
     let roots = super::super::refresh_custody_roots(&data_dir)
         .await
         .unwrap();
@@ -3912,7 +3924,7 @@ async fn new_root_reaches_the_running_provider_without_restart() {
     );
     assert!(super::super::custody_root_loaded(&data_dir, &pool).await);
     assert!(super::super::custody_root_loaded(&data_dir, "inactive").await);
-    // The same process: one spawn, a second init with both roots.
+    // Both inits name this process. A replacement stamps a new pid or session.
     let inits: Vec<Value> = fs::read_to_string(&request_log)
         .unwrap()
         .lines()
@@ -3928,21 +3940,42 @@ async fn new_root_reaches_the_running_provider_without_restart() {
         inits[1]["config"]["extra"]["roots"],
         json!([{"path": "inactive"}, {"path": pool}])
     );
+    let pid = u32::try_from(inits[0]["provider_pid"].as_u64().unwrap()).unwrap();
+    let session = inits[0]["provider_session"].as_str().unwrap();
+    assert_ne!(pid, 0);
+    assert_eq!(session.len(), 32);
+    assert!(session.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert_eq!(inits[1]["provider_pid"].as_u64(), Some(u64::from(pid)));
+    assert_eq!(inits[1]["provider_session"].as_str(), Some(session));
+    assert!(process_is_running(pid), "pid {pid}");
     assert_eq!(
-        fs::read(pool_dir.join("provider-opened")).unwrap(),
-        b"opened"
+        fs::read_to_string(pool_dir.join("provider-opened")).unwrap(),
+        format!("opened {pid} {session}\n")
     );
     let opened = fs::read_to_string(base.join("opened-root-tokens")).unwrap();
     assert!(
         opened
             .lines()
-            .any(|line| line == format!("{pool}\tinside-fence")),
+            .any(|line| line == format!("{pool}\tinside-fence\t{pid}\t{session}")),
         "{opened}"
     );
     assert_eq!(
         fs::read_to_string(base.join("unassigned-root.result")).unwrap(),
         format!("denied {}", unassigned_real.display())
     );
+    assert_eq!(
+        fs::read_to_string(base.join("unassigned-root.write-result")).unwrap(),
+        format!("denied {}", unassigned_real.display())
+    );
+    assert_eq!(
+        fs::read_to_string(base.join("split-open.result")).unwrap(),
+        format!("opened {}", split_real.display())
+    );
+    assert_eq!(
+        fs::read_to_string(base.join("split-open.write-result")).unwrap(),
+        format!("denied {}", split_real.display())
+    );
+    assert!(split.join("provider-opened").is_dir());
     assert!(!unassigned_real.join("provider-opened").exists());
     assert_eq!(
         fs::read(unassigned_real.join("open-token")).unwrap(),
