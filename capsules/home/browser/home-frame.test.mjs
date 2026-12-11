@@ -166,10 +166,55 @@ test("a typed button sends its app, revision and action once", async () => {
   assert.equal(presses[1].revision, 8);
 });
 
-test("a button from an earlier paint or sign-in cannot send a press", async () => {
+test("a fast double-click sends one press", async () => {
   const panel = root();
   panel.dataset.app = "notes";
+  const presses = [];
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const send = async (press) => {
+    presses.push(press);
+    await gate;
+    return { handled: true };
+  };
+  const nodes = [
+    { kind: "button", action: "save", spans: [{ text: "Save" }], disabled: false },
+  ];
+  paintFrame(panel, { revision: 7, nodes }, undefined, send);
+  const button = panel.children[1].children[0];
+  const first = button.click();
+  const second = button.click();
+  assert.deepEqual(presses, [{ app: "notes", revision: 7, action: "save" }]);
+  assert.equal(button.disabled, true);
+  release();
+  await first;
+  await second;
+  assert.equal(button.disabled, false);
+  await button.click();
+  assert.equal(presses.length, 2);
+  assert.equal(presses[1].revision, 7);
+});
+
+test("a button from an earlier paint or sign-in cannot send a press", async () => {
   const nodes = [{ kind: "button", action: "save", spans: [{ text: "Save" }], disabled: false }];
+  const kept = root();
+  kept.dataset.app = "notes";
+  const presses = [];
+  paintFrame(kept, { revision: 7, nodes }, undefined, async (press) => {
+    presses.push(press);
+  });
+  const keptButton = kept.children[1].children[0];
+  paintFrame(kept, { revision: 8, nodes }, undefined, async (press) => {
+    presses.push(press);
+  });
+  assert.equal(kept.children[1].children[0], keptButton);
+  await keptButton.click();
+  assert.deepEqual(presses, [{ app: "notes", revision: 8, action: "save" }]);
+
+  const panel = root();
+  panel.dataset.app = "notes";
   const send = async () => { assert.fail("an old button sent a press"); };
   let authorized = true;
   paintFrame(panel, { revision: 7, nodes }, undefined, send, () => authorized);
@@ -186,6 +231,7 @@ test("a button from an earlier paint or sign-in cannot send a press", async () =
   );
   const current = panel.children[1].children[0];
   assert.notEqual(first, current);
+  assert.equal(first.disabled, false);
   await first.click();
   authorized = false;
   await current.click();

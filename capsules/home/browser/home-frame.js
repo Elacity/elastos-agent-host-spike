@@ -345,6 +345,8 @@ function paintBlock(doc, block, read) {
       if (!state || !buttonStillShown(state, button)) return;
       if (typeof state.authorized === "function" && !state.authorized()) return;
       if (typeof state.press !== "function") return;
+      // A second click before the answer must not send another press.
+      button.disabled = true;
       if (button.pressStatus) button.pressStatus.textContent = "";
       try {
         const result = await state.press({
