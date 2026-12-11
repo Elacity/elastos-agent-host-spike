@@ -182,6 +182,8 @@ struct ComponentActivation {
     /// Fuel a v2 resident starts with. v1 keeps `fuel`.
     v2_fuel: u64,
     run_deadline: Duration,
+    #[cfg(any(test, feature = "test-hooks"))]
+    v1_cleanup_hold: Option<tokio::sync::oneshot::Receiver<()>>,
     events: Option<mpsc::UnboundedSender<v2::elastos::bus::types::Event>>,
     cancel_requested: Arc<AtomicBool>,
     task: Option<tokio::task::AbortHandle>,
@@ -1052,6 +1054,20 @@ impl ComponentProvider {
         true
     }
 
+    /// Keep the v1 worker from removing its entry until the test drops the sender.
+    /// Arm this before starting the worker.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub async fn hold_v1_cleanup_for_test(
+        &self,
+        id: &CapsuleId,
+    ) -> Option<tokio::sync::oneshot::Sender<()>> {
+        let mut instances = self.instances.write().await;
+        let entry = instances.get_mut(id)?;
+        let (release, hold) = tokio::sync::oneshot::channel();
+        entry.v1_cleanup_hold = Some(hold);
+        Some(release)
+    }
+
     /// The one engine every v1 component in this process compiles and runs on.
     /// The v1 ABI uses none of these proposals, so they are off here as well as
     /// compiled out of the build (`threads`, `gc`, `stack-switching` in Cargo.toml).
@@ -1262,6 +1278,8 @@ impl ComponentProvider {
                 fuel: COMPONENT_FUEL,
                 v2_fuel: super::fuel_bucket::V2_BUCKET_CAPACITY,
                 run_deadline: COMPONENT_RUN_DEADLINE,
+                #[cfg(any(test, feature = "test-hooks"))]
+                v1_cleanup_hold: None,
                 events: None,
                 cancel_requested: Arc::new(AtomicBool::new(false)),
                 task: None,
@@ -2561,6 +2579,8 @@ impl ResidentLifecycle for ComponentProvider {
             .get(&handle.id)
             .cloned()
             .flatten();
+        #[cfg(any(test, feature = "test-hooks"))]
+        let v1_cleanup_hold;
         let (engine, component, sealed, stop_requested, fuel, run_deadline, exit_order) = {
             let mut instances = self.instances.write().await;
             let instance = instances
@@ -2573,6 +2593,10 @@ impl ResidentLifecycle for ComponentProvider {
                 )));
             }
             instance.status = CapsuleStatus::Running;
+            #[cfg(any(test, feature = "test-hooks"))]
+            {
+                v1_cleanup_hold = instance.v1_cleanup_hold.take();
+            }
             (
                 instance.engine.clone(),
                 instance.component.clone(),
@@ -2610,6 +2634,10 @@ impl ResidentLifecycle for ComponentProvider {
                 };
             if let Some(order) = exit_order {
                 order.observe_outcome(Some(&outcome));
+            }
+            #[cfg(any(test, feature = "test-hooks"))]
+            if let Some(hold) = v1_cleanup_hold {
+                let _ = hold.blocking_recv();
             }
             drop(entry);
             let _ = outcome_tx.send(Some(outcome));
