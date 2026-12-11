@@ -182,19 +182,21 @@ fn filter(writes: bool, role: &Role, supervisor: Option<i32>) -> Vec<libc::sock_
     if writes {
         // create_dir_all needs EEXIST for the preflighted root. Landlock
         // still handles and denies MAKE_DIR for paths that do not exist.
-        let calls = [
-            libc::SYS_renameat,
-            libc::SYS_renameat2,
-            libc::SYS_unlinkat,
-            libc::SYS_mkdirat,
+        let mut calls = vec![
+            libc::SYS_renameat2 as i64,
+            libc::SYS_unlinkat as i64,
+            libc::SYS_mkdirat as i64,
         ];
+        if let Some(number) = super::linux_syscall_number("renameat", std::env::consts::ARCH) {
+            calls.push(number);
+        }
         #[cfg(target_arch = "x86_64")]
-        let calls = calls.into_iter().chain([
-            libc::SYS_rename,
-            libc::SYS_unlink,
-            libc::SYS_mkdir,
-            libc::SYS_stat,
-            libc::SYS_lstat,
+        calls.extend([
+            libc::SYS_rename as i64,
+            libc::SYS_unlink as i64,
+            libc::SYS_mkdir as i64,
+            libc::SYS_stat as i64,
+            libc::SYS_lstat as i64,
         ]);
         for call in calls {
             program.extend([bpf(0x15, 0, 1, call as u32), allow]);
@@ -202,13 +204,15 @@ fn filter(writes: bool, role: &Role, supervisor: Option<i32>) -> Vec<libc::sock_
     }
     if role.children {
         let mut calls = vec![
-            libc::SYS_clone,
-            libc::SYS_vfork,
-            libc::SYS_wait4,
-            libc::SYS_waitid,
+            libc::SYS_clone as i64,
+            libc::SYS_wait4 as i64,
+            libc::SYS_waitid as i64,
         ];
+        if let Some(number) = super::linux_syscall_number("vfork", std::env::consts::ARCH) {
+            calls.push(number);
+        }
         #[cfg(target_arch = "x86_64")]
-        calls.push(libc::SYS_fork);
+        calls.push(libc::SYS_fork as i64);
         for call in calls {
             program.extend([bpf(0x15, 0, 1, call as u32), allow]);
         }
@@ -318,7 +322,7 @@ fn syscall_nr(name: &str) -> Option<i64> {
     let number = match name {
         "pipe2" => libc::SYS_pipe2,
         "dup" => libc::SYS_dup,
-        "dup2" => libc::SYS_dup2,
+        "dup2" => return super::linux_syscall_number("dup2", std::env::consts::ARCH),
         "dup3" => libc::SYS_dup3,
         "fsync" => libc::SYS_fsync,
         "fdatasync" => libc::SYS_fdatasync,
@@ -330,7 +334,7 @@ fn syscall_nr(name: &str) -> Option<i64> {
         "nanosleep" => libc::SYS_nanosleep,
         "epoll_create1" => libc::SYS_epoll_create1,
         "epoll_ctl" => libc::SYS_epoll_ctl,
-        "epoll_wait" => libc::SYS_epoll_wait,
+        "epoll_wait" => return super::linux_syscall_number("epoll_wait", std::env::consts::ARCH),
         "epoll_pwait" => libc::SYS_epoll_pwait,
         "eventfd2" => libc::SYS_eventfd2,
         "sched_yield" => libc::SYS_sched_yield,
@@ -662,7 +666,7 @@ struct SeccompNotif {
 struct SeccompNotifResp {
     id: u64,
     val: i64,
-    error: u32,
+    error: i32,
     flags: u32,
 }
 
@@ -724,16 +728,26 @@ fn supervise_addresses(read_fd: OwnedFd) {
             }
             break;
         }
-        let allow = destination_is_loopback(&notif);
+        let action = loopback_action(&notif);
+        let result = if action == super::LoopbackAction::Emulate {
+            emulate_loopback(&notif)
+        } else {
+            0
+        };
+        let reply = super::loopback_reply(action, result);
         let mut response = SeccompNotifResp {
             id: notif.id,
-            val: 0,
-            error: if allow { 0 } else { libc::EACCES as u32 },
-            flags: if allow { 1 } else { 0 },
+            val: reply.val,
+            error: reply.error,
+            flags: reply.flags,
         };
-        if unsafe { libc::ioctl(listener.as_raw_fd(), send, &mut response) } < 0 && allow {
-            response.flags = 0;
-            response.error = libc::EACCES as u32;
+        if unsafe { libc::ioctl(listener.as_raw_fd(), send, &mut response) } < 0
+            && response.flags == super::LOOPBACK_CONTINUE
+        {
+            let denied = super::loopback_reply(super::LoopbackAction::Deny, 0);
+            response.val = denied.val;
+            response.error = denied.error;
+            response.flags = denied.flags;
             unsafe { libc::ioctl(listener.as_raw_fd(), send, &mut response) };
         }
     }
@@ -767,52 +781,249 @@ fn recv_listener(socket: i32) -> Option<OwnedFd> {
     Some(unsafe { OwnedFd::from_raw_fd(raw) })
 }
 
-fn destination_is_loopback(notif: &SeccompNotif) -> bool {
-    let nr = notif.data.nr as i64;
-    if nr == libc::SYS_sendmsg as i64 {
-        return sendmsg_is_loopback(notif);
+fn loopback_action(notif: &SeccompNotif) -> super::LoopbackAction {
+    let sendto = notif.data.nr as i64 == libc::SYS_sendto as i64;
+    super::loopback_notification_action(super::LoopbackCall {
+        number: notif.data.nr as i64,
+        connect: libc::SYS_connect as i64,
+        bind: libc::SYS_bind as i64,
+        sendto: libc::SYS_sendto as i64,
+        sendmsg: libc::SYS_sendmsg as i64,
+        address: if sendto {
+            notif.data.args[4]
+        } else {
+            notif.data.args[1]
+        },
+        length: if sendto {
+            notif.data.args[5]
+        } else {
+            notif.data.args[2]
+        },
+    })
+}
+
+const LOOPBACK_MAX_PAYLOAD: usize = 16 * 1024 * 1024;
+
+fn loopback_denied() -> i64 {
+    -(libc::EACCES as i64)
+}
+
+fn syscall_rc(rc: libc::c_int) -> i64 {
+    if rc >= 0 {
+        return i64::from(rc);
     }
-    if nr == libc::SYS_connect as i64 || nr == libc::SYS_bind as i64 {
-        return sockaddr_is_loopback(notif.pid, notif.data.args[1], notif.data.args[2]);
+    let errno = std::io::Error::last_os_error()
+        .raw_os_error()
+        .unwrap_or(libc::EACCES);
+    -(errno as i64)
+}
+
+fn provider_socket(pid: u32, fd: i32) -> Option<OwnedFd> {
+    let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    if pidfd < 0 {
+        return None;
+    }
+    let pidfd = unsafe { OwnedFd::from_raw_fd(pidfd as i32) };
+    let duped = unsafe { libc::syscall(libc::SYS_pidfd_getfd, pidfd.as_raw_fd(), fd, 0) };
+    if duped < 0 {
+        return None;
+    }
+    Some(unsafe { OwnedFd::from_raw_fd(duped as i32) })
+}
+
+fn emulate_loopback(notif: &SeccompNotif) -> i64 {
+    let nr = notif.data.nr as i64;
+    if nr == libc::SYS_connect as i64 {
+        return emulate_address(notif, AddressCall::Connect);
+    }
+    if nr == libc::SYS_bind as i64 {
+        return emulate_address(notif, AddressCall::Bind);
     }
     if nr == libc::SYS_sendto as i64 {
-        return sockaddr_is_loopback(notif.pid, notif.data.args[4], notif.data.args[5]);
+        return emulate_sendto(notif);
     }
-    false
+    if nr == libc::SYS_sendmsg as i64 {
+        return emulate_sendmsg(notif);
+    }
+    loopback_denied()
 }
 
-fn sendmsg_is_loopback(notif: &SeccompNotif) -> bool {
-    let Some(header) = read_remote(notif.pid, notif.data.args[1], 16) else {
-        return false;
-    };
-    let name = u64::from_ne_bytes(header[0..8].try_into().unwrap_or([0; 8]));
-    let len = u32::from_ne_bytes(header[8..12].try_into().unwrap_or([0; 4])) as u64;
-    if name == 0 {
-        // No destination: the socket is already connected through a checked call.
-        return true;
-    }
-    sockaddr_is_loopback(notif.pid, name, len)
+enum AddressCall {
+    Connect,
+    Bind,
 }
 
-fn sockaddr_is_loopback(pid: u32, address: u64, len: u64) -> bool {
-    if len < 2 || len > 128 {
-        return false;
+fn copied_loopback(pid: u32, address: u64, len: u64) -> Option<Vec<u8>> {
+    if address == 0 || !(2..=128).contains(&len) {
+        return None;
     }
-    let Some(bytes) = read_remote(pid, address, len as usize) else {
-        return false;
+    let bytes = read_remote(pid, address, len as usize)?;
+    if super::sockaddr_bytes_are_loopback(&bytes) {
+        Some(bytes)
+    } else {
+        None
+    }
+}
+
+fn emulate_address(notif: &SeccompNotif, call: AddressCall) -> i64 {
+    let Some(bytes) = copied_loopback(notif.pid, notif.data.args[1], notif.data.args[2]) else {
+        return loopback_denied();
     };
-    let family = u16::from_ne_bytes([bytes[0], bytes[1]]);
-    if family == libc::AF_INET as u16 {
-        return bytes.len() >= 8 && bytes[4] == 127;
+    let Some(socket) = provider_socket(notif.pid, notif.data.args[0] as i32) else {
+        return loopback_denied();
+    };
+    let rc = unsafe {
+        let fd = socket.as_raw_fd();
+        let ptr = bytes.as_ptr().cast();
+        let len = bytes.len() as libc::socklen_t;
+        match call {
+            AddressCall::Connect => libc::connect(fd, ptr, len),
+            AddressCall::Bind => libc::bind(fd, ptr, len),
+        }
+    };
+    syscall_rc(rc)
+}
+
+fn emulate_sendto(notif: &SeccompNotif) -> i64 {
+    let Some(payload) = read_payload(notif.pid, notif.data.args[1], notif.data.args[2] as usize)
+    else {
+        return loopback_denied();
+    };
+    let Some(address) = copied_loopback(notif.pid, notif.data.args[4], notif.data.args[5]) else {
+        return loopback_denied();
+    };
+    let Some(socket) = provider_socket(notif.pid, notif.data.args[0] as i32) else {
+        return loopback_denied();
+    };
+    let rc = unsafe {
+        libc::sendto(
+            socket.as_raw_fd(),
+            payload.as_ptr().cast(),
+            payload.len(),
+            notif.data.args[3] as libc::c_int,
+            address.as_ptr().cast(),
+            address.len() as libc::socklen_t,
+        )
+    };
+    syscall_rc(rc)
+}
+
+fn emulate_sendmsg(notif: &SeccompNotif) -> i64 {
+    let header_len = std::mem::size_of::<libc::msghdr>();
+    let Some(raw) = read_remote_limited(notif.pid, notif.data.args[1], header_len, header_len)
+    else {
+        return loopback_denied();
+    };
+    let mut header: libc::msghdr = unsafe { std::mem::zeroed() };
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            raw.as_ptr(),
+            (&mut header as *mut libc::msghdr).cast(),
+            header_len,
+        );
     }
-    if family == libc::AF_INET6 as u16 && bytes.len() >= 24 {
-        return bytes[8..24] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    if header.msg_controllen != 0 {
+        return loopback_denied();
     }
-    false
+    let name = header.msg_name as usize as u64;
+    let name_len = header.msg_namelen as u64;
+    let name_bytes = if name == 0 {
+        if name_len != 0 {
+            return loopback_denied();
+        }
+        None
+    } else {
+        let Some(bytes) = copied_loopback(notif.pid, name, name_len) else {
+            return loopback_denied();
+        };
+        Some(bytes)
+    };
+    if header.msg_iovlen > 1024 {
+        return loopback_denied();
+    }
+    let iov_size = std::mem::size_of::<libc::iovec>();
+    let Some(table_len) = header.msg_iovlen.checked_mul(iov_size) else {
+        return loopback_denied();
+    };
+    let table = if header.msg_iovlen == 0 {
+        Vec::new()
+    } else {
+        let Some(bytes) = read_remote_limited(
+            notif.pid,
+            header.msg_iov as usize as u64,
+            table_len,
+            table_len,
+        ) else {
+            return loopback_denied();
+        };
+        bytes
+    };
+    let mut payloads = Vec::with_capacity(table.len() / iov_size);
+    let mut total = 0usize;
+    for chunk in table.chunks_exact(iov_size) {
+        let mut iov: libc::iovec = unsafe { std::mem::zeroed() };
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                chunk.as_ptr(),
+                (&mut iov as *mut libc::iovec).cast(),
+                iov_size,
+            );
+        }
+        if total.saturating_add(iov.iov_len) > LOOPBACK_MAX_PAYLOAD {
+            return loopback_denied();
+        }
+        total += iov.iov_len;
+        let Some(payload) = read_payload(notif.pid, iov.iov_base as usize as u64, iov.iov_len)
+        else {
+            return loopback_denied();
+        };
+        payloads.push(payload);
+    }
+    let mut local_iov: Vec<libc::iovec> = payloads
+        .iter_mut()
+        .map(|buf| libc::iovec {
+            iov_base: buf.as_mut_ptr().cast(),
+            iov_len: buf.len(),
+        })
+        .collect();
+    let mut local: libc::msghdr = unsafe { std::mem::zeroed() };
+    if let Some(bytes) = name_bytes.as_ref() {
+        local.msg_name = bytes.as_ptr() as *mut libc::c_void;
+        local.msg_namelen = bytes.len() as libc::socklen_t;
+    }
+    if !local_iov.is_empty() {
+        local.msg_iov = local_iov.as_mut_ptr();
+        local.msg_iovlen = local_iov.len();
+    }
+    let Some(socket) = provider_socket(notif.pid, notif.data.args[0] as i32) else {
+        return loopback_denied();
+    };
+    let rc = unsafe {
+        libc::sendmsg(
+            socket.as_raw_fd(),
+            &local,
+            notif.data.args[2] as libc::c_int,
+        )
+    };
+    syscall_rc(rc)
+}
+
+fn read_payload(pid: u32, address: u64, len: usize) -> Option<Vec<u8>> {
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    if address == 0 || len > LOOPBACK_MAX_PAYLOAD {
+        return None;
+    }
+    read_remote_limited(pid, address, len, LOOPBACK_MAX_PAYLOAD)
 }
 
 fn read_remote(pid: u32, address: u64, len: usize) -> Option<Vec<u8>> {
-    if address == 0 || len == 0 || len > 128 {
+    read_remote_limited(pid, address, len, 128)
+}
+
+fn read_remote_limited(pid: u32, address: u64, len: usize, max: usize) -> Option<Vec<u8>> {
+    if address == 0 || len == 0 || len > max {
         return None;
     }
     let mut bytes = vec![0u8; len];
@@ -989,7 +1200,24 @@ mod tests {
         };
         let program = filter(true, &media, None);
         assert!(program.iter().any(|insn| insn.k == libc::SYS_pipe2 as u32));
-        assert!(program.iter().any(|insn| insn.k == libc::SYS_dup2 as u32));
+        match super::linux_syscall_number("dup2", std::env::consts::ARCH) {
+            Some(dup2) => {
+                assert!(program.iter().any(|insn| insn.k == dup2 as u32));
+                #[cfg(target_arch = "x86_64")]
+                assert_eq!(dup2, libc::SYS_dup2 as i64);
+            }
+            None => assert!(program.iter().all(|insn| insn.k != 33)),
+        }
+        let renameat = super::linux_syscall_number("renameat", std::env::consts::ARCH).unwrap();
+        assert!(program.iter().any(|insn| insn.k == renameat as u32));
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(renameat, libc::SYS_renameat as i64);
+        if let Some(vfork) = super::linux_syscall_number("vfork", std::env::consts::ARCH) {
+            assert!(program.iter().any(|insn| insn.k == vfork as u32));
+            #[cfg(target_arch = "x86_64")]
+            assert_eq!(vfork, libc::SYS_vfork as i64);
+        }
+        assert!(program.iter().any(|insn| insn.k == libc::SYS_dup3 as u32));
         let enosys = libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32;
         assert!(program.iter().any(|insn| insn.k == enosys));
         let site = Role {
@@ -1007,5 +1235,11 @@ mod tests {
             .any(|insn| insn.code == 0x54 && insn.k == 0x0001_0000));
         #[cfg(target_arch = "x86_64")]
         assert!(program.iter().all(|insn| insn.k != libc::SYS_fork as u32));
+    }
+
+    #[test]
+    fn linux_address_families_match_the_loopback_bytes() {
+        assert_eq!(libc::AF_INET as u16, 2);
+        assert_eq!(libc::AF_INET6 as u16, 10);
     }
 }

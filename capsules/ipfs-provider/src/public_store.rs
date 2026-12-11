@@ -1016,10 +1016,15 @@ impl IpfsProvider {
 /// Opens, checks and flocks the public startup lock. Its content is the
 /// `public` marker; a lock marked otherwise is refused.
 fn open_public_lock(data_dir: &Path) -> Result<fs::File, String> {
-    fs::create_dir_all(data_dir).map_err(|e| format!("Failed to create data dir: {e}"))?;
     let lock_path = public_lock_path(data_dir);
-    if let Some(parent) = lock_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("Failed to create data dir: {e}"))?;
+    // A legacy lock is a file in the Home root. Creating that directory is
+    // not this function's job, and a write grant on the Home would cover the
+    // device key. The fence creates the lock file before the provider starts.
+    if lock_path.parent() != Some(data_dir) {
+        fs::create_dir_all(data_dir).map_err(|e| format!("Failed to create data dir: {e}"))?;
+        if let Some(parent) = lock_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("Failed to create data dir: {e}"))?;
+        }
     }
     let mut file = fs::OpenOptions::new()
         .read(true)
@@ -1154,13 +1159,34 @@ fn clear_stale_public_coord(data_dir: &Path) -> Result<(), String> {
 
 fn write_public_coord(data_dir: &Path, coord: &PublicCoord) -> Result<(), String> {
     let path = public_coord_path(data_dir);
+    let body = serde_json::to_vec_pretty(coord).map_err(|e| format!("public coord: {e}"))?;
+    if path.parent() == Some(data_dir) {
+        // The legacy coord sits in the Home root. A directory write there
+        // would cover the device key, so this write stays on the granted inode.
+        return write_granted_file(&path, &body);
+    }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Failed to write the public coord: {e}"))?;
     }
     let tmp = path.with_extension("tmp");
-    let body = serde_json::to_vec_pretty(coord).map_err(|e| format!("public coord: {e}"))?;
     fs::write(&tmp, body)
         .and_then(|()| fs::rename(&tmp, &path))
+        .map_err(|e| format!("Failed to write the public coord: {e}"))
+}
+
+fn write_granted_file(path: &Path, body: &[u8]) -> Result<(), String> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|e| format!("Failed to write the public coord: {e}"))?;
+    file.write_all(body)
+        .and_then(|()| file.sync_all())
         .map_err(|e| format!("Failed to write the public coord: {e}"))
 }
 
@@ -1302,4 +1328,71 @@ fn check_event_stream(response: ureq::Response, deadline: Instant) -> Result<(),
         return Err("kubo event stream -> operation deadline passed".into());
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::{write_public_coord, PublicCoord};
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RestoreMode {
+        path: std::path::PathBuf,
+        mode: u32,
+    }
+
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ =
+                std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(self.mode));
+        }
+    }
+
+    #[test]
+    fn legacy_coord_is_rewritten_without_a_new_home_file() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path();
+        std::fs::create_dir(data.join("ipfs-public-repo")).unwrap();
+        let coord = data.join("ipfs-public-coords.json");
+        std::fs::write(&coord, b"{}").unwrap();
+        std::fs::set_permissions(&coord, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let _restore = RestoreMode {
+            path: data.to_path_buf(),
+            mode: 0o700,
+        };
+        std::fs::set_permissions(data, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let result = write_public_coord(
+            data,
+            &PublicCoord {
+                mode: "public".to_string(),
+                pid: 7,
+                identity: "stub".to_string(),
+            },
+        );
+        std::fs::set_permissions(data, std::fs::Permissions::from_mode(0o700)).unwrap();
+        result.unwrap();
+        assert!(!data.join("ipfs-public-coords.tmp").exists());
+        let text = std::fs::read_to_string(&coord).unwrap();
+        assert!(text.contains("\"pid\": 7"), "{text}");
+        assert!(text.contains("public"), "{text}");
+    }
+
+    #[test]
+    fn current_public_coord_still_replaces_its_file_inside_the_store() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path();
+        write_public_coord(
+            data,
+            &PublicCoord {
+                mode: "public".to_string(),
+                pid: 9,
+                identity: "stub".to_string(),
+            },
+        )
+        .unwrap();
+        let coord = data.join("ipfs-public/coords.json");
+        assert!(coord.is_file());
+        assert!(!data.join("ipfs-public/coords.tmp").exists());
+        let text = std::fs::read_to_string(coord).unwrap();
+        assert!(text.contains("\"pid\": 9"), "{text}");
+    }
 }

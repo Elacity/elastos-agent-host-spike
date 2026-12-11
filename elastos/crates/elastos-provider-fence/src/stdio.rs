@@ -158,15 +158,18 @@ impl FencePlan {
     }
 
     /// The canonical Home. The private plan grants the private repository,
-    /// the coord directory, kubo when it is installed there, and loopback
-    /// plus swarm. It does not create the public repository or a coord file.
+    /// the coord directory, the startup lock, kubo when it is installed
+    /// there, and loopback plus swarm. It does not create the public
+    /// repository or a coord file.
     pub fn ipfs(home: PathBuf) -> Result<Self, &'static str> {
         Self::ipfs_role(home, false)
     }
 
     /// The public store. The plan grants `ipfs-public/` so the provider can
     /// create the repo and the coord file itself. A legacy public repo that
-    /// already exists is granted as it is and is not recreated.
+    /// already exists keeps that directory. Its coord and lock are files in
+    /// the Home root, granted on their own inodes even after Runtime has
+    /// deleted them. The Home directory itself is not writable.
     pub fn ipfs_public(home: PathBuf) -> Result<Self, &'static str> {
         Self::ipfs_role(home, true)
     }
@@ -403,16 +406,16 @@ impl FencePlan {
                     let legacy_repo = plan.home.join("ipfs-public-repo");
                     if legacy_repo.is_dir() {
                         role.existing_writes.push(legacy_repo);
-                    }
-                    for name in ["ipfs-public-coords.json", "ipfs-public-startup.lock"] {
-                        let path = plan.home.join(name);
-                        if is_real_file(&path).unwrap_or(false) {
-                            role.files.push(path);
-                        }
+                        // clear_public_kubo deletes these before the plan is
+                        // built. A directory grant on the Home would cover the
+                        // device key, so each file is created on its own inode.
+                        role.files.push(plan.home.join("ipfs-public-coords.json"));
+                        role.files.push(plan.home.join("ipfs-public-startup.lock"));
                     }
                 } else {
                     role.writable_dirs =
                         vec![plan.home.join("ipfs-repo"), plan.home.join("ipfs-coord")];
+                    role.files.push(plan.home.join("ipfs-startup.lock"));
                     // Traverse the Home to reach Users. File bytes in the Home
                     // stay denied; Users is the object tree.
                     role.metadata_dirs.push(plan.home.clone());
@@ -537,6 +540,17 @@ fn accept_socket(path: &Path) -> Result<PathBuf, &'static str> {
     let parent = resolve_root_once(parent)?;
     if is_temp_root(&parent) {
         return Err(CONFINEMENT_REFUSAL);
+    }
+    #[cfg(any(
+        test,
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
+    if parent.exists() {
+        require_private_socket_parent(&parent)?;
     }
     Ok(parent.join(name))
 }
@@ -1048,7 +1062,10 @@ pub(super) fn materialize(role: &Role) -> Result<(), &'static str> {
     for dir in &role.writable_dirs {
         ensure_private_dir(dir)?;
     }
-    for dir in role.socket_dirs.iter().chain(role.executable_trees.iter()) {
+    for dir in &role.socket_dirs {
+        prepare_socket_dir(dir)?;
+    }
+    for dir in &role.executable_trees {
         if role.writable_dirs.contains(dir) || role.private_dirs.contains(dir) {
             continue;
         }
@@ -1146,6 +1163,54 @@ fn ensure_private_dir(dir: &Path) -> Result<(), &'static str> {
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
+fn prepare_socket_dir(dir: &Path) -> Result<(), &'static str> {
+    if !dir.exists() {
+        ensure_private_dir(dir)?;
+    }
+    require_private_socket_parent(dir)
+}
+
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn require_private_socket_parent(dir: &Path) -> Result<(), &'static str> {
+    let directory = open_dir_nofollow(dir, false)?;
+    require_owner_mode(&directory, 0o700)
+}
+
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn require_owner_mode(file: &std::fs::File, mode: u32) -> Result<(), &'static str> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = file.metadata().map_err(|_| CONFINEMENT_REFUSAL)?;
+    if metadata.uid() != unsafe { libc::geteuid() } {
+        return Err(CONFINEMENT_REFUSAL);
+    }
+    if metadata.mode() & 0o777 != mode {
+        return Err(CONFINEMENT_REFUSAL);
+    }
+    Ok(())
+}
+
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
 fn ensure_private_file(path: &Path) -> Result<(), &'static str> {
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
@@ -1189,6 +1254,197 @@ fn tighten(file: &std::fs::File, mode: u32) -> Result<(), &'static str> {
         return Err(CONFINEMENT_REFUSAL);
     }
     Ok(())
+}
+
+/// Numbers for calls whose libc constant is missing on some Linux targets.
+/// aarch64 glibc has no `SYS_dup2`, `SYS_vfork`, or `SYS_epoll_wait`, and
+/// no `SYS_renameat` (the kernel number is 38). `None` means the call is
+/// not installed.
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+pub(super) fn linux_syscall_number(name: &str, arch: &str) -> Option<i64> {
+    match (name, arch) {
+        ("dup2", "x86_64") => Some(33),
+        ("vfork", "x86_64") => Some(58),
+        ("epoll_wait", "x86_64") => Some(232),
+        ("renameat", "x86_64") => Some(264),
+        ("renameat", "aarch64") => Some(38),
+        _ => None,
+    }
+}
+
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+const LINUX_AF_INET: u16 = 2;
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+const LINUX_AF_INET6: u16 = 10;
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+pub(super) const LOOPBACK_CONTINUE: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+pub(super) enum LoopbackAction {
+    ContinueConnected,
+    Emulate,
+    Deny,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+pub(super) struct LoopbackReply {
+    pub error: i32,
+    pub val: i64,
+    pub flags: u32,
+}
+
+/// The syscall numbers are the caller's. Only `sendto` with a null address
+/// and a zero length is continued: those registers are the whole request.
+/// `connect`, `bind`, and `sendmsg` always emulate, because the address or
+/// the header lives in provider memory.
+#[derive(Debug, Clone, Copy)]
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+pub(super) struct LoopbackCall {
+    pub number: i64,
+    pub connect: i64,
+    pub bind: i64,
+    pub sendto: i64,
+    pub sendmsg: i64,
+    pub address: u64,
+    pub length: u64,
+}
+
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+pub(super) fn loopback_notification_action(call: LoopbackCall) -> LoopbackAction {
+    if call.number == call.sendto {
+        return loopback_sendto_action(call.address, call.length);
+    }
+    if call.number == call.connect || call.number == call.bind || call.number == call.sendmsg {
+        return LoopbackAction::Emulate;
+    }
+    LoopbackAction::Deny
+}
+
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+pub(super) fn loopback_sendto_action(address: u64, length: u64) -> LoopbackAction {
+    if address == 0 && length == 0 {
+        LoopbackAction::ContinueConnected
+    } else if address == 0 || !(2..=128).contains(&length) {
+        LoopbackAction::Deny
+    } else {
+        LoopbackAction::Emulate
+    }
+}
+
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+pub(super) fn loopback_reply(action: LoopbackAction, result: i64) -> LoopbackReply {
+    match action {
+        LoopbackAction::Deny => LoopbackReply {
+            error: -libc::EACCES,
+            val: 0,
+            flags: 0,
+        },
+        LoopbackAction::ContinueConnected => LoopbackReply {
+            error: 0,
+            val: 0,
+            flags: LOOPBACK_CONTINUE,
+        },
+        LoopbackAction::Emulate => {
+            if result < 0 {
+                LoopbackReply {
+                    error: result as i32,
+                    val: 0,
+                    flags: 0,
+                }
+            } else {
+                LoopbackReply {
+                    error: 0,
+                    val: result,
+                    flags: 0,
+                }
+            }
+        }
+    }
+}
+
+/// Linux `sockaddr` layout. The first address octet of IPv4 is byte 4.
+/// IPv6 `::1` is bytes 8 through 23. These numbers are Linux's, not the
+/// host libc's.
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+pub(super) fn sockaddr_bytes_are_loopback(bytes: &[u8]) -> bool {
+    if bytes.len() < 2 {
+        return false;
+    }
+    let family = u16::from_ne_bytes([bytes[0], bytes[1]]);
+    if family == LINUX_AF_INET {
+        return bytes.len() >= 8 && bytes[4] == 127;
+    }
+    family == LINUX_AF_INET6
+        && bytes.len() >= 24
+        && bytes[8..24] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
 }
 
 #[cfg(all(
@@ -1444,6 +1700,7 @@ mod tests {
         assert!(!role.read_dirs.contains(&home.0));
         assert!(role.read_dirs.contains(&home.0.join("Users")));
         assert!(role.metadata_dirs.contains(&home.0));
+        assert!(role.files.contains(&home.0.join("ipfs-startup.lock")));
         assert!(!role.files.contains(&home.0.join("ipfs-coords.json")));
         assert!(!role.files.contains(&home.0.join("ipfs-public-coords.json")));
         assert!(role.denies.contains(&home.0.join("identity/device.key")));
@@ -1460,6 +1717,10 @@ mod tests {
         assert!(!home.0.join("ipfs-coords.json").exists());
         assert!(!home.0.join("ipfs-public-coords.json").exists());
         assert!(!home.0.join("ipfs-coord/coords.json").exists());
+        let lock = home.0.join("ipfs-startup.lock");
+        assert!(lock.is_file());
+        assert_eq!(lock.metadata().unwrap().mode() & 0o777, 0o600);
+        assert!(!home.0.join("ipfs-public-startup.lock").exists());
     }
 
     #[test]
@@ -1491,18 +1752,57 @@ mod tests {
             b"{\"mode\":\"public\"}",
         )
         .unwrap();
+        std::fs::write(home.0.join("ipfs-public-startup.lock"), b"public").unwrap();
         let role = FencePlan::ipfs_public(home.0.clone())
             .unwrap()
             .role()
             .unwrap();
         assert!(role.existing_writes.contains(&legacy));
         assert!(role.files.contains(&home.0.join("ipfs-public-coords.json")));
+        assert!(role
+            .files
+            .contains(&home.0.join("ipfs-public-startup.lock")));
+        assert!(!role.writable_dirs.contains(&home.0));
         let before = std::fs::read(home.0.join("ipfs-public-coords.json")).unwrap();
+        let lock_before = std::fs::read(home.0.join("ipfs-public-startup.lock")).unwrap();
         materialize(&role).unwrap();
         assert_eq!(
             std::fs::read(home.0.join("ipfs-public-coords.json")).unwrap(),
             before
         );
+        assert_eq!(
+            std::fs::read(home.0.join("ipfs-public-startup.lock")).unwrap(),
+            lock_before
+        );
+    }
+
+    #[test]
+    fn legacy_public_files_are_granted_after_runtime_deletes_them() {
+        let home = TestHome::new();
+        std::fs::create_dir_all(home.0.join("ipfs-public-repo")).unwrap();
+        let coord = home.0.join("ipfs-public-coords.json");
+        let lock = home.0.join("ipfs-public-startup.lock");
+        assert!(!coord.exists());
+        assert!(!lock.exists());
+        let role = FencePlan::ipfs_public(home.0.clone())
+            .unwrap()
+            .role()
+            .unwrap();
+        assert!(role.files.contains(&coord));
+        assert!(role.files.contains(&lock));
+        assert!(!role.writable_dirs.contains(&home.0));
+        assert!(!role.existing_writes.contains(&home.0));
+        assert!(role.files.iter().all(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_none_or(|name| !name.ends_with(".tmp"))
+        }));
+        materialize(&role).unwrap();
+        assert!(coord.is_file());
+        assert!(lock.is_file());
+        assert_eq!(coord.metadata().unwrap().mode() & 0o777, 0o600);
+        assert_eq!(lock.metadata().unwrap().mode() & 0o777, 0o600);
+        assert!(!home.0.join("ipfs-public-coords.tmp").exists());
     }
 
     #[test]
@@ -1878,6 +2178,14 @@ mod tests {
         assert!(helper_stdio_syscalls().contains(&"pipe2"));
         assert!(helper_stdio_syscalls().contains(&"dup2"));
         assert!(helper_stdio_syscalls().contains(&"dup3"));
+        assert_eq!(linux_syscall_number("dup2", "x86_64"), Some(33));
+        assert_eq!(linux_syscall_number("dup2", "aarch64"), None);
+        assert_eq!(linux_syscall_number("vfork", "x86_64"), Some(58));
+        assert_eq!(linux_syscall_number("vfork", "aarch64"), None);
+        assert_eq!(linux_syscall_number("epoll_wait", "x86_64"), Some(232));
+        assert_eq!(linux_syscall_number("epoll_wait", "aarch64"), None);
+        assert_eq!(linux_syscall_number("renameat", "x86_64"), Some(264));
+        assert_eq!(linux_syscall_number("renameat", "aarch64"), Some(38));
         assert!(thread_event_syscalls().contains(&"clone"));
         assert!(!thread_event_syscalls().contains(&"fork"));
         assert!(!helper_stdio_syscalls().contains(&"fork"));
@@ -1889,5 +2197,126 @@ mod tests {
         assert!(allowed_fcntl_commands().contains(&"F_SETFD"));
         assert!(allowed_fcntl_commands().contains(&"F_SETFL"));
         assert!(allowed_fcntl_commands().contains(&"F_SETLK"));
+    }
+
+    #[test]
+    fn loopback_notification_denies_with_a_negative_errno_and_copies_addresses() {
+        let denied = loopback_reply(LoopbackAction::Deny, 0);
+        assert!(denied.error < 0);
+        assert_eq!(denied.error, -libc::EACCES);
+        assert_eq!(denied.flags, 0);
+        assert_eq!(denied.val, 0);
+        let connected = loopback_sendto_action(0, 0);
+        assert_eq!(connected, LoopbackAction::ContinueConnected);
+        assert_eq!(loopback_reply(connected, 0).flags, LOOPBACK_CONTINUE);
+        assert_eq!(loopback_reply(connected, 0).error, 0);
+        let addressed = loopback_sendto_action(0x1000, 16);
+        assert_eq!(addressed, LoopbackAction::Emulate);
+        let wrote = loopback_reply(addressed, 4);
+        assert_eq!(wrote.flags, 0);
+        assert_eq!(wrote.val, 4);
+        assert_eq!(wrote.error, 0);
+        let refused = loopback_reply(addressed, -(libc::ECONNREFUSED as i64));
+        assert_eq!(refused.error, -libc::ECONNREFUSED);
+        assert_eq!(refused.flags, 0);
+        assert_eq!(loopback_sendto_action(0, 16), LoopbackAction::Deny);
+        assert_eq!(loopback_sendto_action(0x1000, 0), LoopbackAction::Deny);
+        let connect = LoopbackCall {
+            number: 2,
+            connect: 2,
+            bind: 3,
+            sendto: 4,
+            sendmsg: 5,
+            address: 0x1000,
+            length: 16,
+        };
+        assert_eq!(
+            loopback_notification_action(connect),
+            LoopbackAction::Emulate
+        );
+        let bind = LoopbackCall {
+            number: 3,
+            ..connect
+        };
+        assert_eq!(loopback_notification_action(bind), LoopbackAction::Emulate);
+        let sendmsg = LoopbackCall {
+            number: 5,
+            address: 0,
+            length: 0,
+            ..connect
+        };
+        assert_eq!(
+            loopback_notification_action(sendmsg),
+            LoopbackAction::Emulate
+        );
+        assert_eq!(
+            loopback_reply(loopback_notification_action(sendmsg), 4).flags,
+            0
+        );
+        let sendto = LoopbackCall {
+            number: 4,
+            address: 0,
+            length: 0,
+            ..connect
+        };
+        assert_eq!(
+            loopback_notification_action(sendto),
+            LoopbackAction::ContinueConnected
+        );
+        assert!(!sockaddr_bytes_are_loopback(&[2, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(sockaddr_bytes_are_loopback(&[2, 0, 0, 0, 127, 0, 0, 1]));
+        assert!(sockaddr_bytes_are_loopback(&[2, 0, 0, 0, 127, 1, 2, 3]));
+        assert!(!sockaddr_bytes_are_loopback(&[2, 0, 0, 0, 203, 0, 113, 1]));
+        let mut v6 = [0u8; 28];
+        v6[0] = 10;
+        v6[23] = 1;
+        assert!(sockaddr_bytes_are_loopback(&v6));
+        v6[23] = 2;
+        assert!(!sockaddr_bytes_are_loopback(&v6));
+    }
+
+    #[test]
+    fn socket_dir_must_already_be_private_when_it_exists() {
+        struct RemoveDir(PathBuf);
+        impl Drop for RemoveDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let base = Path::new("/tmp").canonicalize().unwrap();
+        let name = format!("elastos-ipc-mode-{}", std::process::id());
+        let dir = base.join(&name);
+        let _remove = RemoveDir(dir.clone());
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let socket = dir.join("control.sock");
+        assert_eq!(
+            FencePlan::browser_engine(Vec::new(), vec![socket.clone()], Vec::new()).err(),
+            Some(CONFINEMENT_REFUSAL)
+        );
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let plan = FencePlan::browser_engine(Vec::new(), vec![socket], Vec::new()).unwrap();
+        let role = plan.role().unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(materialize(&role).err(), Some(CONFINEMENT_REFUSAL));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        materialize(&role).unwrap();
+        assert_eq!(dir.metadata().unwrap().mode() & 0o777, 0o700);
+        std::fs::remove_dir_all(&dir).unwrap();
+        materialize(&role).unwrap();
+        assert_eq!(dir.metadata().unwrap().mode() & 0o777, 0o700);
+    }
+
+    #[test]
+    fn executable_tree_keeps_an_existing_directory_mode() {
+        let home = TestHome::new();
+        let bin = home.0.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut role = Role::default();
+        role.executable_trees.push(bin.clone());
+        materialize(&role).unwrap();
+        assert_eq!(bin.metadata().unwrap().mode() & 0o777, 0o755);
     }
 }

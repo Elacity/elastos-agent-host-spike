@@ -14,7 +14,7 @@ if [ "$#" -gt 0 ]; then
   binary_dir="$fixture/$1/release"
 fi
 
-for name in net-provider protected-content-decrypt-provider webspace-provider; do
+for name in net-provider protected-content-decrypt-provider webspace-provider exit-provider ipfs-provider browser-engine-adapter; do
   (
     cd "$root/capsules/$name"
     CARGO_TARGET_DIR="$fixture" CARGO_BUILD_BUILD_DIR="$fixture/build" \

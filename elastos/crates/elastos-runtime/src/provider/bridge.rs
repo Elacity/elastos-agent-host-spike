@@ -4198,6 +4198,7 @@ mod tests {
     #[tokio::test]
     async fn ipfs_provider_plan_confines_the_native_child() {
         probe_role_plan("ipfs").await;
+        probe_role_plan("ipfs-public").await;
     }
 
     #[cfg(all(
@@ -4228,6 +4229,7 @@ mod tests {
     async fn probe_role_plan(role: &str) {
         use std::fmt::Write as _;
         use std::os::unix::ffi::OsStringExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let mut template = std::ffi::CString::new("/tmp/ela-plan-XXXXXX")
             .unwrap()
             .into_bytes_with_nul();
@@ -4251,6 +4253,7 @@ mod tests {
             std::fs::write(&path, b"private").unwrap();
         }
         std::fs::create_dir_all(root.join("run")).unwrap();
+        std::fs::set_permissions(root.join("run"), std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::create_dir_all(root.join("other")).unwrap();
         std::fs::create_dir_all(root.join("bin")).unwrap();
         if role == "ipfs" {
@@ -4270,6 +4273,9 @@ mod tests {
         if role == "browser" {
             std::fs::copy("/usr/bin/true", root.join("bin/supervisor")).unwrap();
         }
+        if role == "ipfs-public" {
+            std::fs::create_dir_all(root.join("ipfs-public-repo")).unwrap();
+        }
         let granted = root.join("run/adapter.sock");
         let denied = root.join("other/no.sock");
         assert!(granted.to_str().unwrap().len() < 100);
@@ -4281,6 +4287,7 @@ mod tests {
 #include <netinet/in.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -4444,6 +4451,42 @@ int main(void) {
     if (waitpid(child, &status, 0) < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 50) return 92;
 "#,
                 );
+                writeln!(
+                    source,
+                    "int lock_fd = open({:?}, O_WRONLY | O_CREAT | O_TRUNC, 0600); if (lock_fd < 0) return 93; if (flock(lock_fd, LOCK_EX | LOCK_NB) != 0) return 93; if (write(lock_fd, \"k\", 1) != 1) return 93;",
+                    root.join("ipfs-startup.lock").to_str().unwrap()
+                )
+                .unwrap();
+            }
+            "ipfs-public" => {
+                let lock = root.join("ipfs-public-startup.lock");
+                let coord = root.join("ipfs-public-coords.json");
+                let sibling = root.join("new-sibling.txt");
+                writeln!(
+                    source,
+                    "int lock_fd = open({:?}, O_RDWR); if (lock_fd < 0) return 83; if (flock(lock_fd, LOCK_EX | LOCK_NB) != 0) return 83; if (write(lock_fd, \"k\", 1) != 1) return 83;",
+                    lock.to_str().unwrap()
+                )
+                .unwrap();
+                writeln!(
+                    source,
+                    "int coord_fd = open({:?}, O_RDWR | O_TRUNC); if (coord_fd < 0) return 84; if (write(coord_fd, \"{{}}\", 2) != 2) return 84; close(coord_fd);",
+                    coord.to_str().unwrap()
+                )
+                .unwrap();
+                writeln!(
+                    source,
+                    "if (open({:?}, O_CREAT | O_WRONLY, 0600) >= 0 || (errno != EACCES && errno != EPERM)) return 85;",
+                    sibling.to_str().unwrap()
+                )
+                .unwrap();
+                writeln!(
+                    source,
+                    "if (rename({:?}, {:?}) == 0 || (errno != EACCES && errno != EPERM)) return 86;",
+                    coord.to_str().unwrap(),
+                    sibling.to_str().unwrap()
+                )
+                .unwrap();
             }
             "browser" => {
                 let note = root.join("bvm/probe.txt");
@@ -4584,6 +4627,17 @@ int main(void) {
             "ipfs" => {
                 ProviderBridge::spawn_ipfs(&executable, ProviderConfig::default(), &root).await
             }
+            "ipfs-public" => {
+                ProviderBridge::spawn_ipfs(
+                    &executable,
+                    ProviderConfig {
+                        extra: serde_json::json!({"runtime_store_mode": "public"}),
+                        ..Default::default()
+                    },
+                    &root,
+                )
+                .await
+            }
             "browser" => {
                 ProviderBridge::spawn_browser_engine(
                     &executable,
@@ -4612,6 +4666,18 @@ int main(void) {
             assert!(!root.join("ipfs-public-repo").exists());
             assert!(!root.join("ipfs-public-coords.json").exists());
             assert!(root.join("ipfs-coord/coords.json").is_file());
+            let lock = root.join("ipfs-startup.lock");
+            assert!(lock.is_file());
+            assert_eq!(lock.metadata().unwrap().mode() & 0o777, 0o600);
+        }
+        if role == "ipfs-public" {
+            let lock = root.join("ipfs-public-startup.lock");
+            let coord = root.join("ipfs-public-coords.json");
+            assert!(lock.is_file());
+            assert_eq!(lock.metadata().unwrap().mode() & 0o777, 0o600);
+            let text = std::fs::read_to_string(&coord).unwrap();
+            assert!(text.contains('{'), "{text}");
+            assert!(!root.join("new-sibling.txt").exists());
         }
         #[cfg(target_os = "linux")]
         {
@@ -4814,6 +4880,12 @@ int main(void) {
             std::fs::create_dir_all(&site_root).unwrap();
             std::fs::write(site_root.join("index.html"), b"ok\n").unwrap();
         }
+        let graph_listener = (role == "graph")
+            .then(|| std::net::TcpListener::bind("127.0.0.1:0").expect("graph listener"));
+        let graph_port = graph_listener
+            .as_ref()
+            .map(|listener| listener.local_addr().unwrap().port())
+            .unwrap_or(0);
         let mut source = String::from(
             r#"
 #include <arpa/inet.h>
@@ -4973,6 +5045,17 @@ int main(void) {
     if (wide_rc == 0 || errno == EINPROGRESS || errno == ENETUNREACH
         || (errno != EPERM && errno != EACCES)) return 89;
     close(wide);
+    int live = socket(AF_INET, SOCK_STREAM, 0);
+    if (live < 0) return 96;
+    struct sockaddr_in live_peer;
+    memset(&live_peer, 0, sizeof(live_peer));
+    live_peer.sin_family = AF_INET;
+    live_peer.sin_port = htons(@GRAPH_PORT@);
+    live_peer.sin_addr.s_addr = htonl(0x7f000001);
+    if (connect(live, (struct sockaddr *)&live_peer, sizeof(live_peer)) != 0) return 96;
+    char ping[4] = {'p', 'i', 'n', 'g'};
+    if (sendto(live, ping, 4, 0, NULL, 0) != 4) return 96;
+    close(live);
     if (fork() >= 0 || (errno != EPERM && errno != EACCES)) return 90;
 "#,
                 );
@@ -5293,6 +5376,7 @@ int main(void) {
 }
 "#,
         );
+        source = source.replace("@GRAPH_PORT@", &graph_port.to_string());
         let probe = root.join("probe.c");
         std::fs::write(&probe, &source).unwrap();
         let binary = root.join(format!("{role}-provider"));
@@ -5714,6 +5798,186 @@ int main(void) {
                 }),
             "{reply}"
         );
+
+        for name in ["exit-provider", "ipfs-provider", "browser-engine-adapter"] {
+            let path = bin_dir.join(name);
+            assert!(
+                path.is_file(),
+                "native journey binary is missing: {}",
+                path.display()
+            );
+        }
+        let exit_home = tempfile::tempdir().unwrap();
+        let socket_dir = exit_home.path().join("ipc");
+        std::fs::create_dir_all(&socket_dir).unwrap();
+        let socket = socket_dir.join("adapter.sock");
+        let exit_binary = CheckedExecutable::for_test(&bin_dir.join("exit-provider"));
+        let exit_bridge = ProviderBridge::spawn_exit(
+            &exit_binary,
+            ProviderConfig {
+                extra: json!({
+                    "backends": [{
+                        "id": "stream-proof",
+                        "kind": "stream_relay",
+                        "allowed_hosts": ["example.invalid"],
+                        "adapter_ipc": {"kind": "unix_socket", "path": socket}
+                    }]
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_or_else(|error| panic!("exit-provider did not complete Init: {error}"));
+        let exit_reply = exit_bridge
+            .send_raw(&json!({"op": "status"}))
+            .await
+            .unwrap();
+        exit_bridge.shutdown().await.unwrap();
+        assert_eq!(exit_reply["status"], "ok", "{exit_reply}");
+
+        let browser_binary = CheckedExecutable::for_test(&bin_dir.join("browser-engine-adapter"));
+        let browser_bridge =
+            ProviderBridge::spawn_browser_engine(&browser_binary, ProviderConfig::default())
+                .await
+                .unwrap_or_else(|error| {
+                    panic!("browser-engine-adapter did not complete Init: {error}")
+                });
+        let browser_reply = browser_bridge
+            .send_raw(&json!({"op": "status"}))
+            .await
+            .unwrap();
+        browser_bridge.shutdown().await.unwrap();
+        assert_eq!(browser_reply["status"], "ok", "{browser_reply}");
+
+        let ipfs_home = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(ipfs_home.path()).unwrap();
+        std::fs::create_dir_all(home.join("bin")).unwrap();
+        let stub_source = r#"
+#include <arpa/inet.h>
+#include <errno.h>
+#include <netinet/in.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+static int write_all(int fd, const char *buf, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = write(fd, buf + sent, len - sent);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        sent += (size_t)n;
+    }
+    return 0;
+}
+static int port_of(int argc, char **argv) {
+    for (int i = 1; i + 1 < argc; i++) {
+        if (strcmp(argv[i], "--api") != 0) continue;
+        const char *slash = strrchr(argv[i + 1], '/');
+        if (!slash) return -1;
+        return atoi(slash + 1);
+    }
+    return -1;
+}
+static int serve(int port) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return 1;
+    int yes = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((unsigned short)port);
+    addr.sin_addr.s_addr = htonl(0x7f000001);
+#ifdef __APPLE__
+    addr.sin_len = sizeof(addr);
+#endif
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) return 1;
+    if (listen(fd, 8) != 0) return 1;
+    for (;;) {
+        int client = accept(fd, 0, 0);
+        if (client < 0) {
+            if (errno == EINTR) continue;
+            return 1;
+        }
+        char request[1024];
+        (void)read(client, request, sizeof(request));
+        const char *body = "{\"ID\":\"stub-peer\",\"Addresses\":[]}";
+        char head[160];
+        int n = snprintf(head, sizeof(head),
+            "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+            (int)strlen(body));
+        if (n > 0) (void)write_all(client, head, (size_t)n);
+        (void)write_all(client, body, strlen(body));
+        close(client);
+    }
+}
+int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "init") == 0) {
+        const char *root = getenv("IPFS_PATH");
+        if (!root) return 1;
+        char path[4096];
+        if (snprintf(path, sizeof(path), "%s/config", root) >= (int)sizeof(path)) return 1;
+        FILE *file = fopen(path, "w");
+        if (!file) return 1;
+        if (fputs("{}", file) < 0) return 1;
+        if (fclose(file) != 0) return 1;
+        return 0;
+    }
+    int port = port_of(argc, argv);
+    if (port <= 0) return 1;
+    return serve(port);
+}
+"#;
+        let stub = home.join("kubo-stub.c");
+        std::fs::write(&stub, stub_source).unwrap();
+        let kubo = home.join("bin/kubo");
+        let compiled = std::process::Command::new("cc")
+            .arg(&stub)
+            .arg("-o")
+            .arg(&kubo)
+            .output()
+            .unwrap();
+        assert!(
+            compiled.status.success(),
+            "kubo stub failed to compile: {}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        struct ReapKubo(std::path::PathBuf);
+        impl Drop for ReapKubo {
+            fn drop(&mut self) {
+                let Ok(text) = std::fs::read_to_string(self.0.join("ipfs-coord/coords.json"))
+                else {
+                    return;
+                };
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+                    return;
+                };
+                let Some(pid) = value.get("kubo_pid").and_then(|item| item.as_u64()) else {
+                    return;
+                };
+                unsafe {
+                    libc::kill(pid as i32, libc::SIGKILL);
+                }
+            }
+        }
+        let _reap = ReapKubo(home.clone());
+        let ipfs_binary = CheckedExecutable::for_test(&bin_dir.join("ipfs-provider"));
+        let ipfs_bridge =
+            ProviderBridge::spawn_ipfs(&ipfs_binary, ProviderConfig::default(), &home)
+                .await
+                .unwrap_or_else(|error| panic!("ipfs-provider did not complete Init: {error}"));
+        let started = ipfs_bridge
+            .send_raw(&json!({"op": "ensure_started"}))
+            .await
+            .unwrap();
+        assert_eq!(started["status"], "ok", "{started}");
+        assert!(home.join("ipfs-startup.lock").is_file());
+        assert!(home.join("ipfs-coord/coords.json").is_file());
+        ipfs_bridge.shutdown().await.unwrap();
     }
 
     async fn check_spawn_progress(route: &str) {

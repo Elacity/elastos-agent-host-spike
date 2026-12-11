@@ -133,6 +133,10 @@ fn extend_profile(profile: &mut String, role: &Role) -> Result<(), &'static str>
     if role.network == Network::LoopbackBind {
         // Bind and accept on loopback, including the numeric address. The
         // UDP denies are last, so the ip filters do not open UDP.
+        // Seatbelt's host filter accepts only "*" or "localhost". "localhost"
+        // also matches 0.0.0.0, and a later deny of "*" denies 127.0.0.1
+        // with it. A foreign address stays denied. Linux refuses 0.0.0.0 in
+        // the supervisor.
         profile.push_str("(allow network-bind (local tcp \"localhost:*\"))\n");
         profile.push_str("(allow network-bind (local ip \"localhost:*\"))\n");
         profile.push_str("(allow network-inbound (local tcp \"localhost:*\"))\n");
@@ -147,6 +151,12 @@ fn extend_profile(profile: &mut String, role: &Role) -> Result<(), &'static str>
         profile.push_str("(allow network-bind (local ip \"*:*\"))\n");
         profile.push_str("(allow network-bind (local tcp \"*:*\"))\n");
         profile.push_str("(allow network-bind (local udp \"*:*\"))\n");
+        // listen() is network-inbound, and TcpListener::bind listens.
+        // The API accepts on 127.0.0.1. localhost matches that address.
+        // Inbound stays on localhost: a wildcard would accept on every
+        // interface the bind rule already permits.
+        profile.push_str("(allow network-inbound (local tcp \"localhost:*\"))\n");
+        profile.push_str("(allow network-inbound (local ip \"localhost:*\"))\n");
     }
     if role.children {
         profile.push_str("(allow process-fork)\n");
@@ -244,8 +254,7 @@ mod tests {
         assert!(!profile.contains("mDNSResponder"));
         assert!(!profile.contains("(remote ip))"));
         assert!(!profile.contains("network-bind"));
-        assert!(!profile.contains("file-write*"));
-        assert!(profile.contains("(allow file-read* file-write-data (literal \"/dev/null\"))"));
+        only_dev_null_is_writable(&profile);
     }
 
     #[test]
@@ -260,8 +269,7 @@ mod tests {
             "(allow network-outbound (remote unix-socket (literal \"/private/var/run/mDNSResponder\")) (remote ip))"
         ));
         assert!(!profile.contains("network-bind"));
-        assert!(!profile.contains("file-write*"));
-        assert!(profile.contains("(allow file-read* file-write-data (literal \"/dev/null\"))"));
+        only_dev_null_is_writable(&profile);
         assert!(!profile.contains("localhost:*"));
     }
 
@@ -280,7 +288,35 @@ mod tests {
         assert!(profile.contains("(deny network-outbound (remote udp \"*:*\"))"));
         assert!(!profile.contains("mDNSResponder"));
         assert!(!profile.contains("(remote ip))"));
-        assert!(!profile.contains("file-write*"));
+        only_dev_null_is_writable(&profile);
         assert!(profile.contains("(allow file-read* (literal \"/dev/urandom\"))"));
+    }
+
+    #[test]
+    fn ipfs_profile_listens_on_localhost() {
+        let role = super::Role {
+            network: super::Network::Ipfs,
+            children: true,
+            ..super::Role::default()
+        };
+        let mut profile = super::PROFILE.to_owned();
+        super::extend_profile(&mut profile, &role).unwrap();
+        assert!(profile.contains("(allow network-bind (local tcp \"*:*\"))"));
+        assert!(profile.contains("(allow network-inbound (local tcp \"localhost:*\"))"));
+        assert!(profile.contains("(allow network-inbound (local ip \"localhost:*\"))"));
+        assert!(!profile.contains("(allow network-inbound (local tcp \"*:*\"))"));
+        assert!(!profile.contains("(allow network-inbound (local ip \"*:*\"))"));
+        assert!(!profile.contains("(allow network-inbound (local udp"));
+    }
+
+    fn only_dev_null_is_writable(profile: &str) {
+        let writes: Vec<_> = profile
+            .lines()
+            .filter(|line| line.contains("file-write"))
+            .collect();
+        assert_eq!(
+            writes,
+            ["(allow file-read* file-write-data (literal \"/dev/null\"))"]
+        );
     }
 }
