@@ -2271,7 +2271,7 @@ jobs:
           export ELASTOS_CI_FIXTURE_MANIFEST_SHA256="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["manifest_sha256"])' "$CI_HOP_ROOT/generation.json")"
           python3 scripts/update-hop-compare.py inspect "$CI_HOP_ROOT/package/fixture.json"
           python3 scripts/update-hop-compare.py run "$CI_HOP_ROOT/package/fixture.json" "$CI_HOP_ROOT/package/results"
-      - name: require the update from the published release, no new provider warnings and Undo
+      - name: require the update from the published release, no new provider warnings, signed Undo and legacy refusal
         run: python3 scripts/update-hop-compare.py check-result "$CI_HOP_ROOT/package/results/result.json"
       - name: retain the safe CI hop receipt
         if: always()
@@ -2543,7 +2543,7 @@ jobs:
           export ELASTOS_CI_FIXTURE_MANIFEST_SHA256="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["manifest_sha256"])' "$CI_HOP_ROOT/generation.json")"
           python3 scripts/update-hop-compare.py inspect "$CI_HOP_ROOT/package/fixture.json"
           python3 scripts/update-hop-compare.py run "$CI_HOP_ROOT/package/fixture.json" "$CI_HOP_ROOT/package/results"
-      - name: require the update from the published release, no new provider warnings and Undo
+      - name: require the update from the published release, no new provider warnings, signed Undo and legacy refusal
         run: |
           set -euo pipefail
           python3 scripts/update-hop-compare.py check-result "$CI_HOP_ROOT/package/results/result.json" | tee -a "$GITHUB_STEP_SUMMARY"

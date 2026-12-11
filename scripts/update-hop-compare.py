@@ -82,9 +82,10 @@ next's version and are offered to an installed new release, so this source's
 update code refuses them. Through the pages, old's System installs new although its
 support changed (#246) and Home reconnects on it; new's System refuses a tampered
 offer, shows the install command for a release with an unknown component kind (#89)
-and applies next; data is written and the hop is undone with
-`update --rollback-to` after a plain update to old is refused. check-result is the
-CI verdict on result.json.
+and applies next. After a plain update to old is refused, explicit Undo restores
+new from next. An explicit rollback to old is refused because old has no signed
+capsule records. The running Home and its installed files stay unchanged.
+check-result is the CI verdict on result.json.
 `selectors` uses m1-install/old and m2-discovery/new with the same refusal list.
 
 `holder.files` maps Home-relative destinations to inventoried public payload
@@ -623,6 +624,7 @@ CLI_INSTALL_COMMAND = "Run this once: curl -fsSL '" + CLI_INSTALL_GATEWAY + "/in
 CLI_PHASES = ("old", "new", *CLI_REFUSALS, CLI_INSTALLER_CASE)
 # A cross-version fixture also publishes the release after new, which new's System applies.
 CLI_SYSTEM_PHASE = "next"
+CLI_PRE_RECORDS_REFUSAL = "update required: this Home's release predates signed capsule records"
 CLI_DATA = "Library/Application Support/elastos" if sys.platform == "darwin" else ".local/share/elastos"
 # `home --browser` opens Home with `open` on Mac and `xdg-open` on Linux; the fixture's no-op replaces it.
 CLI_OPENER = "fixture-tools/" + ("open" if sys.platform == "darwin" else "xdg-open")
@@ -3463,6 +3465,18 @@ def cli_home_snapshot(manifest, home_path):
                           for key, paths in manifest["preserve"].items()}}
 
 
+def cli_home_disk_snapshot(home_path):
+    """Bind paths, ownership, modes and bytes throughout the disposable Home."""
+    def entry(path):
+        info = path.lstat()
+        content = digest(path) if stat.S_ISREG(info.st_mode) else (
+            os.readlink(path) if stat.S_ISLNK(info.st_mode) else None)
+        return (info.st_mode, info.st_uid, info.st_gid, content)
+
+    return {str(path.relative_to(home_path)): entry(path)
+            for path in (home_path, *home_path.rglob("*"))}
+
+
 def cli_observe_initial_home(processes, manifest, home_path, process, status, release="old", *, no_open=False):
     directory = home_path / CLI_DATA
     expected = manifest["files"][manifest["publications"][release]["binary"]]["sha256"]
@@ -3546,7 +3560,7 @@ def cli_port_released(value):
 def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None, root=None):
     """Run the installed entrypoint; Runtime alone admits and owns its child. A real-runtime
     fixture then runs the supported update path through the pages (cli_home_system_journey)
-    and undoes it, starting Home again on the published release."""
+    and undoes it, starting Home again on the first release with signed records."""
     before = cli_home_snapshot(manifest, home_path)
     expected_metadata = cli_expected_installed_metadata(manifest, "old")
     need(before["installed_metadata"] in (None, expected_metadata), "initial Home installed metadata differs from signed old release")
@@ -3628,11 +3642,11 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
         """Start Home on the installed release; the browser reopens it when it sees this file."""
         ready = start(label, release)
         write(stages / ("restart-" + name + ".json"), {"version": manifest[release]["version"], "generation": ready["generation"]})
-        return {key: ready[key] for key in ("generation", "controller_sha256", "authenticated_health")}
+        return ready
 
     def undo(browser):
-        """Data written on the updated release survives an explicit CLI Undo; a plain update
-        to the older release is refused; Home starts again on it with the same account."""
+        """Refuse a plain downgrade, then Undo to the signed release with the same data
+        and account. Refuse explicit rollback to the pre-records release while Home runs."""
         written = cli_path(directory, "state/written-after-update")
         written.write_text(os.urandom(16).hex() + "\n")
         written.chmod(0o600)
@@ -3646,23 +3660,38 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
         need(refused["exit"] != 0 and "older than installed release" in processes.text("undo-plain-update", "stderr")
              + processes.text("undo-plain-update") and cli_home_snapshot(manifest, home_path) == before,
              "a plain update to the older release was not refused unchanged")
-        rollback = command("undo-rollback", ["update", "--rollback-to", head("old"), "--yes"])
+        publish("new")
+        rollback = command("undo-rollback", ["update", "--rollback-to", head("new"), "--yes"])
         need(cli_success(processes, "undo-rollback", rollback) and "Rollback plan" in processes.text("undo-rollback"),
              "explicit Undo failed; command exit " + str(rollback["exit"]) + cli_ci_stderr_detail(processes, manifest, "undo-rollback", "Undo"))
         version = command("undo-version", ["--version"])
-        need(version["exit"] == 0 and processes.text("undo-version") == "elastos " + manifest["old"]["version"] + "\n",
+        need(version["exit"] == 0 and processes.text("undo-version") == "elastos " + manifest["new"]["version"] + "\n",
              "Undo did not restore the previous Runtime")
-        expect("old")
+        expect("new")
         need(cli_home_snapshot(manifest, home_path) == before, "Undo changed user data or installed another release")
-        cli_verify_setup_support(root, cli_support_view(manifest, "old"), home_path)
-        readiness = restart("undo", "undo-home-start", "old")
+        cli_verify_setup_support(root, cli_support_view(manifest, "new"), home_path)
+        ready = restart("undo", "undo-home-start", "new")
         need(browser.wait(timeout=420) == 0 and (stages / "undone.json").exists(),
              "Home did not reconnect the same account and preference on the previous release"
              + cli_ci_stderr_detail(processes, manifest, "home-system", "System"))
         need(cli_home_snapshot(manifest, home_path) == before, "the previous release changed data written after the update")
-        return {"status": "passed", "version": manifest["old"]["version"], "head_cid": head("old"),
+        publish("old")
+        disk_before = cli_home_disk_snapshot(home_path)
+        legacy = command("undo-pre-records", ["update", "--rollback-to", head("old"), "--yes"])
+        need(legacy["exit"] != 0 and not legacy["timed_out"] and CLI_PRE_RECORDS_REFUSAL in
+             (processes.text("undo-pre-records", "stderr") + processes.text("undo-pre-records")),
+             "pre-records rollback did not report UpdateRequired"
+             + cli_ci_stderr_detail(processes, manifest, "undo-pre-records", "Undo"))
+        need(cli_home_disk_snapshot(home_path) == disk_before, "pre-records rollback changed files in the Home")
+        status = cli_private_json(directory / "update-controller/status.json")
+        still_ready = cli_observe_initial_home(processes, manifest, home_path, process, status, "new")
+        need(still_ready == ready, "pre-records rollback changed the running Home")
+        return {"status": "passed", "from": manifest[CLI_SYSTEM_PHASE]["version"],
+                "version": manifest["new"]["version"], "head_cid": head("new"),
                 "refused_plain_update": {"boundary": "older than installed release", **refused}, "rollback": rollback,
-                "readiness": readiness,
+                "refused_pre_records": {**legacy, "version": manifest["old"]["version"], "head_cid": head("old"),
+                                        "boundary": CLI_PRE_RECORDS_REFUSAL, "disk_unchanged": True, "home_kept": True},
+                "readiness": {key: ready[key] for key in ("generation", "controller_sha256", "authenticated_health")},
                 "user_data": {"before_update": sorted(relative for group in before["preserved"].values() for relative in group),
                               "after_update": ["state/written-after-update"]},
                 "account": {"written": cli_json(stages / "post-update-item.json"), "after_undo": cli_json(stages / "undone.json")}}
@@ -4286,13 +4315,19 @@ def cli_check_result(result, platform):
          and ubuntu["home"]["authenticated_health"] and ubuntu["update"]["to"] == next_version),
          "the default Ubuntu account layout (umask 002, group-writable ~/.local) did not install, start and update")
     undo = home.get("undo", {})
-    need(undo.get("status") == "passed" and undo["version"] == previous["version"]
+    need(undo.get("status") == "passed" and undo.get("from") == next_version and undo["version"] == result["new"]["version"]
          and undo["refused_plain_update"]["exit"] != 0 and undo["rollback"]["exit"] == 0,
-         "the explicit Undo to the published release did not pass")
+         "the explicit Undo between releases with signed records did not pass")
+    legacy = undo.get("refused_pre_records", {})
+    need(type(legacy.get("exit")) is int and legacy["exit"] != 0 and legacy.get("timed_out") is False
+         and legacy.get("version") == previous["version"] and legacy.get("boundary") == CLI_PRE_RECORDS_REFUSAL
+         and legacy.get("disk_unchanged") is True and legacy.get("home_kept") is True,
+         "the rollback to the pre-records release was not refused with disk and Home unchanged")
     return {"status": "passed", "from": previous["version"], "to": result["new"]["version"], "next": next_version,
             "system_refused": "tampered-binary", "cli_refused": {name: list(CLI_REFUSALS) for name in result["paths"]},
             "cli_installer_required": CLI_INSTALLER_CASE, "system_installer_required": CLI_INSTALLER_CASE,
-            "provider_warnings_new": [], "undo": {"version": undo["version"], "plain_update_refused": True}}
+            "provider_warnings_new": [], "undo": {"version": undo["version"], "plain_update_refused": True,
+                                                   "pre_records_rollback_refused": legacy["version"]}}
 
 
 def main():

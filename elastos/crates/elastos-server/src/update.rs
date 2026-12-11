@@ -4255,81 +4255,87 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn update_capsule_archive(name: &str, payload: &[u8], requires: serde_json::Value) -> Vec<u8> {
+        let manifest = serde_json::to_vec(&serde_json::json!({
+            "schema":"elastos.capsule/v1", "name":name, "version":"0.1.0",
+            "role":"content", "type":"data", "entrypoint":"payload.bin",
+            "projections":["content"], "requires":requires
+        }))
+        .unwrap();
+        let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let mut tar = tar::Builder::new(encoder);
+        for (name, bytes) in [
+            ("pkg/capsule.json", manifest.as_slice()),
+            ("pkg/payload.bin", payload),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            tar.append_data(&mut header, name, bytes).unwrap();
+        }
+        tar.into_inner().unwrap().finish().unwrap()
+    }
+
+    #[cfg(unix)]
+    // Same receipts `write_recorded_receipts` adds before the folder walk.
+    fn update_capsule_folder_cid(archive: &[u8], installed: bool) -> String {
+        use sha2::Digest as _;
+        let scratch = tempfile::tempdir().unwrap();
+        tar::Archive::new(flate2::read::GzDecoder::new(archive))
+            .unpack(scratch.path())
+            .unwrap();
+        let folder = scratch.path().join("pkg");
+        if installed {
+            let cid = raw_cid(archive);
+            let sha = hex::encode(sha2::Sha256::digest(archive));
+            std::fs::write(folder.join(".elastos-cid"), format!("{cid}\n")).unwrap();
+            std::fs::write(folder.join(".elastos-artifact-sha256"), format!("{sha}\n")).unwrap();
+        }
+        crate::stage_cmd::bundle_cid(&folder).unwrap()
+    }
+
+    #[cfg(unix)]
+    fn update_capsule_component(name: &str, bytes: &[u8]) -> serde_json::Value {
+        use sha2::Digest as _;
+        let path = format!("capsules/{name}");
+        serde_json::json!({
+            "type":"data", "install_path":path, "platforms":{(crate::setup::detect_platform()):{
+                "release_path":format!("{name}.tar.gz"), "install_path":path,
+                "extract_path":"pkg", "cid":raw_cid(bytes), "size":bytes.len(),
+                "checksum":format!("sha256:{}",hex::encode(sha2::Sha256::digest(bytes))),
+                "bundle_cid":update_capsule_folder_cid(bytes, true)
+            }}
+        })
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn explicit_undo_restores_admitted_archive_while_its_journal_is_pending() {
-        use sha2::Digest as _;
         // The signed record names this archive's folder after the receipts
         // setup writes. Carrier transport is replaced; the transaction,
         // archive and closure checks all run through the normal update path.
-        let archive = |name: &str, payload: &[u8], requires: serde_json::Value| {
-            let manifest = serde_json::to_vec(&serde_json::json!({
-                "schema":"elastos.capsule/v1", "name":name, "version":"0.1.0",
-                "role":"content", "type":"data", "entrypoint":"payload.bin",
-                "projections":["content"], "requires":requires
-            }))
-            .unwrap();
-            let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-            let mut tar = tar::Builder::new(encoder);
-            for (name, bytes) in [
-                ("pkg/capsule.json", manifest.as_slice()),
-                ("pkg/payload.bin", payload),
-            ] {
-                let mut header = tar::Header::new_gnu();
-                header.set_size(bytes.len() as u64);
-                header.set_mode(0o644);
-                header.set_cksum();
-                tar.append_data(&mut header, name, bytes).unwrap();
-            }
-            tar.into_inner().unwrap().finish().unwrap()
-        };
-        let dep = archive("dep", b"signed dependency", serde_json::json!([]));
-        // Same receipts `write_recorded_receipts` adds before the folder walk.
-        let folder_cid = |archive: &[u8], installed: bool| {
-            let scratch = tempfile::tempdir().unwrap();
-            tar::Archive::new(flate2::read::GzDecoder::new(archive))
-                .unpack(scratch.path())
-                .unwrap();
-            let folder = scratch.path().join("pkg");
-            if installed {
-                let cid = raw_cid(archive);
-                let sha = hex::encode(sha2::Sha256::digest(archive));
-                std::fs::write(folder.join(".elastos-cid"), format!("{cid}\n")).unwrap();
-                std::fs::write(folder.join(".elastos-artifact-sha256"), format!("{sha}\n"))
-                    .unwrap();
-            }
-            crate::stage_cmd::bundle_cid(&folder).unwrap()
-        };
+        let dep = update_capsule_archive("dep", b"signed dependency", serde_json::json!([]));
         // The explicit requirement names the unpacked bundle. The release
         // record separately binds the installed folder with its receipts.
-        let dep_bundle = folder_cid(&dep, false);
-        let old = archive(
+        let dep_bundle = update_capsule_folder_cid(&dep, false);
+        let old = update_capsule_archive(
             "system",
             b"previous release support",
             serde_json::json!([
                 {"name":"dep", "kind":"capsule", "cid":dep_bundle}
             ]),
         );
-        let component = |name: &str, bytes: &[u8]| {
-            let path = format!("capsules/{name}");
-            serde_json::json!({
-                "type":"data", "install_path":path, "platforms":{(crate::setup::detect_platform()):{
-                    "release_path":format!("{name}.tar.gz"), "install_path":path,
-                    "extract_path":"pkg", "cid":raw_cid(bytes), "size":bytes.len(),
-                    "checksum":format!("sha256:{}",hex::encode(sha2::Sha256::digest(bytes))),
-                    "bundle_cid":folder_cid(bytes, true)
-                }}
-            })
-        };
         let components = |dependency: &[u8]| {
             serde_json::to_vec(&serde_json::json!({
                 "schema":"elastos.components/v1",
-                "external":{"system":component("system", &old), "dep":component("dep", dependency)},
+                "external":{"system":update_capsule_component("system", &old), "dep":update_capsule_component("dep", dependency)},
                 "capsules":{}, "profiles":{"home":{"components":["system", "dep"]}}
             }))
             .unwrap()
         };
         let previous_components = components(&dep);
-        let other_dep = archive("dep", b"changed dependency", serde_json::json!([]));
+        let other_dep = update_capsule_archive("dep", b"changed dependency", serde_json::json!([]));
         // A correctly signed archive still cannot satisfy a different
         // bundle CID in the root's requirement.
         let changed_components = components(&other_dep);
@@ -4447,6 +4453,79 @@ mod tests {
         crate::setup::verify_installed_launch_closure(&data, "system")
             .await
             .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn signed_new_to_next_and_back_admits_the_restored_capsule() {
+        let (new_version, next_version) = ("0.7.1", "0.7.2");
+        let new_archive = update_capsule_archive("system", b"new support", serde_json::json!([]));
+        let next_archive = update_capsule_archive("system", b"next support", serde_json::json!([]));
+        let components = |archive: &[u8]| {
+            serde_json::to_vec(&serde_json::json!({
+                "schema":"elastos.components/v1",
+                "external":{"system":update_capsule_component("system", archive)},
+                "capsules":{}, "profiles":{"home":{"components":["system"]}}
+            }))
+            .unwrap()
+        };
+        let new_components = components(&new_archive);
+        let next_components = components(&next_archive);
+        let new_binary = NEXT_EXECUTABLE;
+        let next_binary = b"#!/bin/sh\nprintf 'elastos 0.7.2\n'\n";
+        let (_fixture, data, binary, _) = default_apply_fixture(EMPTY_COMPONENTS);
+        let served = std::collections::HashMap::from([
+            (raw_cid(&new_archive), new_archive),
+            (raw_cid(&next_archive), next_archive),
+        ]);
+        crate::setup::release_closure_tests::transport::FILES
+            .scope(served, async {
+                for (executable, components, version, rollback, payload) in [
+                    (
+                        new_binary,
+                        &new_components,
+                        new_version,
+                        false,
+                        b"new support".as_slice(),
+                    ),
+                    (
+                        next_binary.as_slice(),
+                        &next_components,
+                        next_version,
+                        false,
+                        b"next support".as_slice(),
+                    ),
+                    (
+                        new_binary,
+                        &new_components,
+                        new_version,
+                        true,
+                        b"new support".as_slice(),
+                    ),
+                ] {
+                    apply_signed_fixture_with_version(
+                        &data,
+                        executable,
+                        components,
+                        ApplyMode::Normal,
+                        version,
+                        false,
+                        rollback,
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(std::fs::read(&binary).unwrap(), executable);
+                    assert_eq!(
+                        std::fs::read(data.join("capsules/system/payload.bin")).unwrap(),
+                        payload
+                    );
+                    // The launch check resolves the installed signed row and calls admit_capsule.
+                    crate::setup::verify_installed_launch_closure(&data, "system")
+                        .await
+                        .unwrap();
+                }
+            })
+            .await;
     }
 
     #[cfg(unix)]

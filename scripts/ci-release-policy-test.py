@@ -3515,7 +3515,7 @@ class ReleasePolicyTests(unittest.TestCase):
             "source-home into isolated HOME", "prepare installed Home browser", "install the pinned published release",
             "build two actual Runtime versions", "generate disposable signed install and update fixture",
             "prove installed Home account and System update with Carrier hop and refusals",
-            "require the update from the published release, no new provider warnings and Undo")]
+            "require the update from the published release, no new provider warnings, signed Undo and legacy refusal")]
         self.assertEqual(order, sorted(order))
         self.assertEqual(order[2:], list(range(order[2], order[2] + 5)))
         source_home, _, install, build, generate, prove, verdict = (linux_steps[index] for index in order)
