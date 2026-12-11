@@ -805,11 +805,9 @@ fn bootstrap_controller(
         Ok(bootstrap) => Ok(Some(bootstrap)),
         Err(error) if controller_space_error(&error) => {
             crate::install_transaction::refuse_pending_home_start(data, binary)?;
-            if first_start_without_controller_authority(data)? {
-                Ok(None)
-            } else {
-                Err(error)
-            }
+            // Keep existing controller or lease refusals ahead of the space error.
+            first_start_without_controller_authority(data)?;
+            Err(error.context(CONTROLLER_START_SPACE_GUIDANCE))
         }
         Err(error) => Err(error),
     }
@@ -843,12 +841,13 @@ fn reuse_home_inputs_after_space_refusal(
     match result {
         Err(error) if controller_space_error(&error) => {
             let installed = crate::installed_release::read_without_migration(data, binary, source)?;
-            if prepare_controller(directory, binary, &installed.binary_sha256, |_, _| {
+            match prepare_controller(directory, binary, &installed.binary_sha256, |_, _| {
                 Err(storage_full_error().into())
-            })? {
-                Ok(installed)
-            } else {
-                Err(error)
+            }) {
+                Ok(true) => Ok(installed),
+                Ok(false) => Err(error),
+                Err(check) if controller_space_error(&check) => Err(error),
+                Err(check) => Err(check),
             }
         }
         result => result,
@@ -932,13 +931,11 @@ fn enter_browser_home_controller(
         expected,
     }) = bootstrap()?
     else {
-        eprintln!("{}", controller_space_notice(no_open));
-        return Ok(());
+        anyhow::bail!(CONTROLLER_START_SPACE_GUIDANCE);
     };
     let controller = directory.join("runtime");
-    if !prepare(&directory, binary, &expected)? {
-        eprintln!("{}", controller_space_notice(no_open));
-        return Ok(());
+    if !prepare(&directory, binary, &expected).map_err(home_start_error)? {
+        anyhow::bail!(CONTROLLER_START_SPACE_GUIDANCE);
     }
     let launch = LaunchPlan::capture(no_open)?;
     let receipt = Receipt {
@@ -953,22 +950,19 @@ fn enter_browser_home_controller(
         launch,
     };
     let path = directory.join(RECEIPT);
-    if let Err(error) = write_receipt(&path, &receipt) {
-        if controller_space_error(&error) {
-            eprintln!("{}", controller_space_notice(no_open));
-            return Ok(());
-        }
-        return Err(error);
-    }
+    write_receipt(&path, &receipt).map_err(home_start_error)?;
     drop(writer);
     Err(exec_controller(&controller, &path, &lease))
 }
 
-fn controller_space_notice(no_open: bool) -> &'static str {
-    if no_open {
-        "Home will start. Free some disk space before updating."
+const CONTROLLER_START_SPACE_GUIDANCE: &str =
+    "Home needs more free disk space. Free some disk space and run `elastos home --browser` again.";
+
+fn home_start_error(error: anyhow::Error) -> anyhow::Error {
+    if controller_space_error(&error) {
+        error.context(CONTROLLER_START_SPACE_GUIDANCE)
     } else {
-        "Home will open. Free some disk space before updating."
+        error
     }
 }
 
@@ -2269,13 +2263,9 @@ fn prepare_controller(
         // Also repairs a crash after current signed bytes replaced an older receipt's bytes.
         return Ok(true);
     }
-    let result = require_space(directory, fs::metadata(binary)?.len() + MAX_PRIVATE_JSON)
-        .and_then(|()| copy_controller(binary, &controller, expected));
-    match result {
-        Ok(()) => Ok(true),
-        Err(error) if controller_space_error(&error) => Ok(false),
-        Err(error) => Err(error),
-    }
+    require_space(directory, fs::metadata(binary)?.len() + MAX_PRIVATE_JSON)?;
+    copy_controller(binary, &controller, expected)?;
+    Ok(true)
 }
 
 /// Held while pass two replaces localhost files. `None` means that pass holds it.
