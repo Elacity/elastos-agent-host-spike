@@ -144,8 +144,7 @@ impl PrivateFixture {
             acquire_lease,
             crate::install_transaction::InstallationGuard::acquire,
         )
-        .unwrap()
-        .expect("Home controller bootstrap");
+        .unwrap();
         assert_eq!(
             admit_release_digest(&bootstrap.signed, source).unwrap(),
             bootstrap.expected
@@ -2158,7 +2157,6 @@ fn first_start_enospc_at_each_bootstrap_step_refuses_controller_start() {
             panic!("bootstrap must refuse low disk space");
         };
         assert!(controller_space_error(&error), "{step}: {error:#}");
-        assert_eq!(error.to_string(), CONTROLLER_START_SPACE_GUIDANCE);
         assert_eq!(
             fs::read(&fixture.binary).unwrap(),
             b"signed fixture Runtime"
@@ -2279,13 +2277,10 @@ fn verified_current_controller_reuses_its_inode_without_a_free_space_check() {
     let before = fixture.snapshot();
     let identity = fs::metadata(fixture.controller()).unwrap();
     let expected = digest(b"signed fixture Runtime");
-    assert!(prepare_controller(
-        &fixture.directory,
-        &fixture.binary,
-        &expected,
-        |_, _| panic!("same-hash reuse requested a free-space check")
-    )
-    .unwrap());
+    prepare_controller(&fixture.directory, &fixture.binary, &expected, |_, _| {
+        panic!("same-hash reuse requested a free-space check")
+    })
+    .unwrap();
     let after = fs::metadata(fixture.controller()).unwrap();
     assert_eq!((identity.dev(), identity.ino()), (after.dev(), after.ino()));
     assert_eq!(fixture.snapshot(), before);
@@ -2516,7 +2511,7 @@ fn signed_current_controller_repairs_only_an_admitted_prior_receipt() {
         });
         if tamper == "none" {
             host.unwrap();
-            assert!(result.unwrap());
+            result.unwrap();
             assert_eq!(fixture.snapshot(), before);
             receipt.controller_sha256 = expected;
             receipt.signed_controller_release = BASE64.encode(release);
@@ -4598,25 +4593,36 @@ async fn home_browser_no_open_ready_recovery_initial_start_keeps_choice() {
 }
 
 #[test]
-fn home_browser_no_open_space_notices_follow_real_start_choice() {
+fn installed_home_refuses_low_space_then_retries_through_controller() {
     let _heavy = crate::test_support::enter_heavy_test_blocking();
+    let scratch = tempfile::tempdir().unwrap();
     for step in ["bootstrap", "prepare", "receipt"] {
         for no_open in [false, true] {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "update_controller::tests::home_browser_space_notice_fixture",
+                    "update_controller::tests::installed_home_low_space_retry_fixture",
                     "--ignored",
                     "--nocapture",
                 ])
+                .env("TMPDIR", scratch.path())
                 .env("QUIET_START_SPACE_STEP", step)
                 .env("QUIET_START_SPACE_NO_OPEN", if no_open { "1" } else { "0" })
                 .output()
                 .unwrap();
-            assert_eq!(output.status.code(), Some(1), "{output:?}");
-            let stderr = String::from_utf8(output.stderr).unwrap();
             assert!(
-                stderr.contains("Free some disk space and run `elastos home --browser` again."),
+                output.status.success(),
+                "{step}, no_open={no_open}: {output:?}"
+            );
+            assert!(String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .any(|line| line == "controller started with receipt"));
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            let quiet_flag = if no_open { " --no-open" } else { "" };
+            assert!(
+                stderr.contains(&format!(
+                    "Free some disk space and run `elastos home --browser{quiet_flag}` again."
+                )),
                 "{step}, no_open={no_open}: {stderr}"
             );
         }
@@ -4625,65 +4631,75 @@ fn home_browser_no_open_space_notices_follow_real_start_choice() {
 
 #[test]
 #[ignore = "isolated process for the real installed-start low-space branches"]
-fn home_browser_space_notice_fixture() {
+fn installed_home_low_space_retry_fixture() {
     let step = std::env::var("QUIET_START_SPACE_STEP").unwrap();
     let no_open = std::env::var("QUIET_START_SPACE_NO_OPEN").unwrap() == "1";
     let fixture = PrivateFixture::new();
-    let source = fixture.publish_installed_release();
-    let key = elastos_identity::load_or_create_device_key(&fixture.data).unwrap();
-    let (_, did_before) = elastos_identity::derive_did(&key);
-    let key_path = elastos_identity::device_key_path(&fixture.data);
-    let key_before = fs::read(&key_path).unwrap();
-    let result = enter_browser_home_controller(
-        no_open,
-        &fixture.data,
+    fs::write(
         &fixture.binary,
-        &source,
-        || {
-            bootstrap_controller(
-                &fixture.data,
-                &fixture.binary,
-                &source,
-                |data| {
-                    if step == "bootstrap" {
+        br#"#!/bin/sh
+set -eu
+test "$#" -eq 3
+test "$1" = __update-controller
+test "$2" = --receipt
+test "${3##*/}" = receipt.json
+test -s "$3"
+test -n "$ELASTOS_UPDATE_CONTROLLER_LEASE"
+printf '\ncontroller started with receipt\n'
+"#,
+    )
+    .unwrap();
+    let source = fixture.publish_installed_release();
+    let launch = |low_space| {
+        enter_browser_home_controller(
+            no_open,
+            &fixture.data,
+            &fixture.binary,
+            &source,
+            || {
+                bootstrap_controller(
+                    &fixture.data,
+                    &fixture.binary,
+                    &source,
+                    |data| {
+                        if low_space && step == "bootstrap" {
+                            return Err(storage_full_error().into());
+                        }
+                        controller_directory(data)
+                    },
+                    acquire_lease,
+                    crate::install_transaction::InstallationGuard::acquire,
+                )
+            },
+            |directory, binary, expected| {
+                prepare_controller(directory, binary, expected, |path, needed| {
+                    if low_space && step == "prepare" {
                         return Err(storage_full_error().into());
                     }
-                    controller_directory(data)
-                },
-                acquire_lease,
-                crate::install_transaction::InstallationGuard::acquire,
-            )
-        },
-        |directory, binary, expected| {
-            assert_ne!(step, "bootstrap");
-            prepare_controller(directory, binary, expected, |_, _| {
-                if step == "prepare" {
+                    crate::install_transaction::require_controller_update_space(path, needed)
+                })
+            },
+            |path, receipt| {
+                assert_eq!(
+                    receipt.launch.args.contains(&BASE64.encode(b"--no-open")),
+                    no_open
+                );
+                if low_space {
+                    assert_eq!(step, "receipt");
                     return Err(storage_full_error().into());
                 }
-                Ok(())
-            })
-        },
-        |_, receipt| {
-            assert_eq!(step, "receipt");
-            assert_eq!(
-                receipt.launch.args.contains(&BASE64.encode(b"--no-open")),
-                no_open
-            );
-            Err(std::io::Error::from_raw_os_error(libc::ENOSPC).into())
-        },
-    );
-    let key_after = fs::read(&key_path).unwrap();
-    assert!(key_after == key_before, "the fixture key changed");
-    let key = elastos_identity::load_or_create_device_key(&fixture.data).unwrap();
-    assert_eq!(elastos_identity::derive_did(&key).1, did_before);
+                write_private(path, receipt)
+            },
+        )
+    };
+    let error = launch(true).expect_err("low space must stop the installed launch");
+    assert!(controller_space_error(&error), "{error:#}");
+    eprintln!("{error:#}");
     assert!(!fixture.directory.join(RECEIPT).exists());
     assert!(acquire_lease(&fixture.directory).is_ok());
-    drop(fixture);
-    if let Err(error) = result {
-        eprintln!("{error:#}");
-        std::process::exit(1);
-    }
-    eprintln!("Installed launch continued to the gateway.");
+    // Clear the injected fault and retry the same installation. A successful
+    // controller exec replaces this fixture process.
+    panic!("retry did not execute the controller: {:?}", launch(false));
 }
 
 fn assert_launch_observations(fixture: &PrivateFixture, no_open: bool, starts: usize) {

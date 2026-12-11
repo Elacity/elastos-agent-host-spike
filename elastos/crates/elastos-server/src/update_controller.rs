@@ -780,7 +780,7 @@ fn bootstrap_controller(
     directory: impl FnOnce(&Path) -> Result<PathBuf>,
     lease: impl FnOnce(&Path) -> Result<FileLock>,
     writer: impl FnOnce(&Path) -> Result<crate::install_transaction::InstallationGuard>,
-) -> Result<Option<ControllerBootstrap>> {
+) -> Result<ControllerBootstrap> {
     crate::install_transaction::refuse_pending_home_start(data, binary)?;
     crate::installed_release::read_without_migration(data, binary, source)?;
     let result = (|| {
@@ -802,14 +802,13 @@ fn bootstrap_controller(
         })
     })();
     match result {
-        Ok(bootstrap) => Ok(Some(bootstrap)),
         Err(error) if controller_space_error(&error) => {
             crate::install_transaction::refuse_pending_home_start(data, binary)?;
             // Keep existing controller or lease refusals ahead of the space error.
-            first_start_without_controller_authority(data)?;
-            Err(error.context(CONTROLLER_START_SPACE_GUIDANCE))
+            recheck_first_start_controller_lease(data)?;
+            Err(error)
         }
-        Err(error) => Err(error),
+        result => result,
     }
 }
 
@@ -844,8 +843,7 @@ fn reuse_home_inputs_after_space_refusal(
             match prepare_controller(directory, binary, &installed.binary_sha256, |_, _| {
                 Err(storage_full_error().into())
             }) {
-                Ok(true) => Ok(installed),
-                Ok(false) => Err(error),
+                Ok(()) => Ok(installed),
                 Err(check) if controller_space_error(&check) => Err(error),
                 Err(check) => Err(check),
             }
@@ -854,24 +852,24 @@ fn reuse_home_inputs_after_space_refusal(
     }
 }
 
-fn first_start_without_controller_authority(data: &Path) -> Result<bool> {
+fn recheck_first_start_controller_lease(data: &Path) -> Result<()> {
     let directory = data.join(DIRECTORY);
     if !path_present(&directory)? {
-        return Ok(true);
+        return Ok(());
     }
     check_controller_directory(&directory)?;
     let mut lease = None;
     for entry in fs::read_dir(&directory)? {
         let entry = entry?;
         if entry.file_name() != "controller.lock" {
-            return Ok(false);
+            return Ok(());
         }
         // An empty safe lock carries no receipt authority, but an active lease
         // still owns startup even before its first controller copy.
         lease = Some(acquire_lease(&directory)?);
     }
     drop(lease);
-    Ok(true)
+    Ok(())
 }
 
 /// Used by the existing Home browser entry. Source Homes keep their current launcher.
@@ -919,24 +917,19 @@ fn enter_browser_home_controller(
     data: &Path,
     binary: &Path,
     source: &TrustedSource,
-    bootstrap: impl FnOnce() -> Result<Option<ControllerBootstrap>>,
-    prepare: impl FnOnce(&Path, &Path, &str) -> Result<bool>,
+    bootstrap: impl FnOnce() -> Result<ControllerBootstrap>,
+    prepare: impl FnOnce(&Path, &Path, &str) -> Result<()>,
     write_receipt: impl FnOnce(&Path, &Receipt) -> Result<()>,
 ) -> Result<()> {
-    let Some(ControllerBootstrap {
+    let ControllerBootstrap {
         directory,
         lease,
         writer,
         signed,
         expected,
-    }) = bootstrap()?
-    else {
-        anyhow::bail!(CONTROLLER_START_SPACE_GUIDANCE);
-    };
+    } = bootstrap().map_err(|error| home_start_error(error, no_open))?;
     let controller = directory.join("runtime");
-    if !prepare(&directory, binary, &expected).map_err(home_start_error)? {
-        anyhow::bail!(CONTROLLER_START_SPACE_GUIDANCE);
-    }
+    prepare(&directory, binary, &expected).map_err(|error| home_start_error(error, no_open))?;
     let launch = LaunchPlan::capture(no_open)?;
     let receipt = Receipt {
         schema: "elastos.update-controller/v1".into(),
@@ -950,17 +943,21 @@ fn enter_browser_home_controller(
         launch,
     };
     let path = directory.join(RECEIPT);
-    write_receipt(&path, &receipt).map_err(home_start_error)?;
+    write_receipt(&path, &receipt).map_err(|error| home_start_error(error, no_open))?;
     drop(writer);
     Err(exec_controller(&controller, &path, &lease))
 }
 
-const CONTROLLER_START_SPACE_GUIDANCE: &str =
-    "Home needs more free disk space. Free some disk space and run `elastos home --browser` again.";
-
-fn home_start_error(error: anyhow::Error) -> anyhow::Error {
+fn home_start_error(error: anyhow::Error, no_open: bool) -> anyhow::Error {
     if controller_space_error(&error) {
-        error.context(CONTROLLER_START_SPACE_GUIDANCE)
+        let command = if no_open {
+            "elastos home --browser --no-open"
+        } else {
+            "elastos home --browser"
+        };
+        error.context(format!(
+            "Home needs more free disk space. Free some disk space and run `{command}` again."
+        ))
     } else {
         error
     }
@@ -2236,7 +2233,7 @@ fn prepare_controller(
     binary: &Path,
     expected: &str,
     require_space: impl FnOnce(&Path, u64) -> Result<()>,
-) -> Result<bool> {
+) -> Result<()> {
     crate::install_transaction::refuse_pending_home_start(directory.parent().unwrap(), binary)?;
     let controller = directory.join("runtime");
     controller_file_digest(&controller.with_extension("partial"))?;
@@ -2261,11 +2258,11 @@ fn prepare_controller(
     }
     if existing.as_deref() == Some(expected) {
         // Also repairs a crash after current signed bytes replaced an older receipt's bytes.
-        return Ok(true);
+        return Ok(());
     }
     require_space(directory, fs::metadata(binary)?.len() + MAX_PRIVATE_JSON)?;
     copy_controller(binary, &controller, expected)?;
-    Ok(true)
+    Ok(())
 }
 
 /// Held while pass two replaces localhost files. `None` means that pass holds it.
