@@ -86,8 +86,7 @@ async function run({ image = signed, trust = trusted, helper = clean, mode = 0 }
   view.set(image, start);
   view.set(did, didAt);
   view.set(helper, helperAt);
-  const length = load(start, image.length, didAt, did.length, helperAt,
-    helper.length, mode, outAt, 256);
+  const length = load(start, image.length, did.length, helper.length, mode, outAt, 256);
   return new TextDecoder().decode(new Uint8Array(memory.buffer, outAt, length));
 }
 

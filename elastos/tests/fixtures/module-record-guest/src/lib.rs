@@ -8,6 +8,7 @@
 
 #![cfg_attr(all(target_arch = "wasm32", not(test)), no_std)]
 
+#[cfg(all(target_arch = "wasm32", not(test)))]
 extern crate alloc;
 
 mod load_fixture;
