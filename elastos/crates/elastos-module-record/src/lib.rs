@@ -10,7 +10,7 @@
 
 extern crate alloc;
 
-use alloc::collections::BTreeSet;
+use alloc::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -312,6 +312,18 @@ pub fn verify_module_record(
     dependencies: &[ModuleDependency<'_>],
     trusted_creator_dids: &[&str],
 ) -> Result<VerifiedModuleRecord, ModuleRecordError> {
+    let authenticated = authenticate_record(record, module_bytes, trusted_creator_dids)?;
+    if !same_dependencies(&authenticated.dependencies, dependencies) {
+        return Err(ModuleRecordError::DependencyListMismatch);
+    }
+    Ok(authenticated)
+}
+
+fn authenticate_record(
+    record: &[u8],
+    module_bytes: &[u8],
+    trusted_creator_dids: &[&str],
+) -> Result<VerifiedModuleRecord, ModuleRecordError> {
     screen_trust(trusted_creator_dids)?;
     if record.len() > MAX_RECORD_BYTES {
         return Err(ModuleRecordError::OversizeRecord);
@@ -350,9 +362,6 @@ pub fn verify_module_record(
     if checked.module_sha256 != content_sha256(module_bytes) {
         return Err(ModuleRecordError::ModuleHashMismatch);
     }
-    if !same_dependencies(&checked.dependencies, dependencies) {
-        return Err(ModuleRecordError::DependencyListMismatch);
-    }
     Ok(VerifiedModuleRecord {
         name: raw.name,
         creator_did: raw.creator_did,
@@ -389,6 +398,74 @@ pub fn verify_signed_wasm(
 ) -> Result<VerifiedModuleRecord, ModuleRecordError> {
     let (module, record) = split_module_record(wasm)?;
     verify_module_record(record, &module, dependencies, trusted_creator_dids)
+}
+
+/// Why the guest refused a package. Root errors carry no record names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModuleLoadError {
+    Record(ModuleRecordError),
+    MissingDependency(String),
+    ExtraDependency(String),
+    DuplicateSuppliedDependency(String),
+    DependencyHashMismatch(String),
+}
+
+impl core::fmt::Display for ModuleLoadError {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Record(error) => error.fmt(formatter),
+            Self::MissingDependency(name) => write!(formatter, "missing dependency: {name}"),
+            Self::ExtraDependency(name) => write!(formatter, "extra dependency: {name}"),
+            Self::DuplicateSuppliedDependency(name) => {
+                write!(formatter, "duplicate supplied dependency: {name}")
+            }
+            Self::DependencyHashMismatch(name) => {
+                write!(formatter, "dependency hash mismatch: {name}")
+            }
+        }
+    }
+}
+
+impl core::error::Error for ModuleLoadError {}
+
+/// Authenticate the signed root with caller trust, then resolve its complete
+/// dependency set by name. The guest gets the exact owned buffers it checked.
+/// A refusal returns no buffers. The caller supplies trust outside the package.
+pub fn load_signed_wasm_dependencies(
+    wasm: &[u8],
+    supplied: Vec<(String, Vec<u8>)>,
+    trusted_creator_dids: &[&str],
+) -> Result<BTreeMap<String, Vec<u8>>, ModuleLoadError> {
+    let (module, record) = split_module_record(wasm).map_err(ModuleLoadError::Record)?;
+    let authenticated = authenticate_record(record, &module, trusted_creator_dids)
+        .map_err(ModuleLoadError::Record)?;
+
+    let mut verified = BTreeMap::new();
+    for (name, bytes) in supplied {
+        check_name(&name).map_err(ModuleLoadError::Record)?;
+        let Some(pin) = authenticated
+            .dependencies
+            .iter()
+            .find(|pin| pin.name == name)
+        else {
+            return Err(ModuleLoadError::ExtraDependency(name));
+        };
+        let Entry::Vacant(entry) = verified.entry(name) else {
+            return Err(ModuleLoadError::DuplicateSuppliedDependency(
+                pin.name.clone(),
+            ));
+        };
+        if content_sha256(&bytes) != pin.sha256 {
+            return Err(ModuleLoadError::DependencyHashMismatch(pin.name.clone()));
+        }
+        entry.insert(bytes);
+    }
+    for pin in authenticated.dependencies {
+        if !verified.contains_key(&pin.name) {
+            return Err(ModuleLoadError::MissingDependency(pin.name));
+        }
+    }
+    Ok(verified)
 }
 
 type Span = core::ops::Range<usize>;

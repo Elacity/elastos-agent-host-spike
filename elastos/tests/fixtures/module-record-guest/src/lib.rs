@@ -8,6 +8,10 @@
 
 #![cfg_attr(all(target_arch = "wasm32", not(test)), no_std)]
 
+extern crate alloc;
+
+mod load_fixture;
+
 use elastos_module_record::{
     verify_signed_wasm, ModuleDependency, ModuleRecordError, VerifiedModuleRecord,
 };
