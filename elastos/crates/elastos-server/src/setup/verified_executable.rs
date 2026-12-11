@@ -1,4 +1,8 @@
-//! Keep the verified executable bytes selected until process creation.
+//! Verify executable contents before launch when a signed digest is required.
+//! Linux holds the checked file by descriptor. macOS normally checks a private
+//! copy and uses the installed path for legacy rollback. Neither makes the
+//! checked bytes immutable. A process with the same UID can change the bytes
+//! that exec reads after the digest check.
 
 use anyhow::{Context, Result};
 use sha2::Digest;
@@ -29,6 +33,39 @@ pub struct VerifiedExecutable {
 impl VerifiedExecutable {
     pub fn prepare(path: &Path, checksum: &str) -> Result<Self> {
         Self::hold(path, Some(checksum), true)
+    }
+
+    /// Older releases admit a recovery start only at their installed path.
+    pub(crate) fn prepare_in_place(path: &Path, checksum: &str) -> Result<Self> {
+        #[cfg(not(target_os = "macos"))]
+        {
+            Self::prepare(path, checksum)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let exec_path = std::path::absolute(path)?;
+            let mut file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&exec_path)?;
+            let expected = file.metadata()?;
+            anyhow::ensure!(
+                expected.is_file() && std::os::unix::fs::MetadataExt::mode(&expected) & 0o7022 == 0,
+                "installed executable has unsafe permissions"
+            );
+            let content_sha256 = sha256_hex(&mut file)?;
+            anyhow::ensure!(
+                held_matches(checksum, &content_sha256, &mut file)?,
+                "installed executable differs from signed release digest"
+            );
+            Ok(Self {
+                _copy_lock: None,
+                _private_dir: None,
+                exec_path,
+                content_sha256,
+                checksum: Some(checksum.to_owned()),
+            })
+        }
     }
 
     /// Checked bytes for one version probe.
