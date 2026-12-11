@@ -6,6 +6,7 @@ use std::path::Path;
 use std::pin::Pin;
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
+use std::sync::mpsc as thread_mpsc;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Condvar, Mutex, OnceLock,
@@ -77,7 +78,8 @@ const V2_SLEEP_FLOOR: Duration = Duration::from_millis(1);
 /// Fuel counts instructions, and how long an instruction takes depends on the
 /// instruction and the machine; this bounds the time itself.
 const COMPONENT_RUN_DEADLINE: Duration = Duration::from_secs(10);
-/// Stop first closes events; a guest that keeps running is then aborted.
+/// Stop closes events and joins immediately if the guest returns. At grace
+/// expiry, the next epoch check or fuel yield interrupts the guest.
 #[cfg(not(test))]
 const V2_STOP_GRACE: Duration = Duration::from_millis(200);
 #[cfg(test)]
@@ -110,6 +112,7 @@ const V2_RESIDENT_CAP: usize = 8;
 const ENDING_FUEL_EXHAUSTED: &str = "fuel-exhausted";
 /// The named ending of a run that a stop request ended.
 const ENDING_STOPPED: &str = "stopped";
+const ENDING_STOP_DEADLINE: &str = "interrupted-at-stop-deadline";
 
 /// A test blocks one thread here and releases it from another.
 #[cfg(test)]
@@ -269,8 +272,10 @@ pub enum ActivationOutcome {
     Trapped(String),
     /// Wasmtime enforced a fuel or epoch limit.
     Limited(String),
-    /// A stop request trapped the guest in its epoch callback.
+    /// The guest returned on Stop, or a v1 stop interrupted the guest.
     Stopped,
+    /// A v2 guest did not finish before its Stop deadline.
+    InterruptedAtStopDeadline,
 }
 
 /// One sequence orders Runtime stop intents and the worker's observed exit.
@@ -348,6 +353,7 @@ impl std::fmt::Display for ActivationOutcome {
                 write!(f, "Compute error: {message}")
             }
             Self::Stopped => write!(f, "Compute error: stopped by request"),
+            Self::InterruptedAtStopDeadline => f.write_str(ENDING_STOP_DEADLINE),
         }
     }
 }
@@ -395,6 +401,7 @@ struct V2RunControl {
     runtime_limit: Arc<AtomicBool>,
     stop_requested: Arc<AtomicBool>,
     cancel_requested: Arc<AtomicBool>,
+    stop_deadline_elapsed: Arc<AtomicBool>,
     max_ticks: u64,
     fuel: u64,
     fuel_slice: u64,
@@ -1493,6 +1500,7 @@ impl ComponentProvider {
             runtime_limit: Arc::new(AtomicBool::new(false)),
             stop_requested: instance.stop_requested.clone(),
             cancel_requested: instance.cancel_requested.clone(),
+            stop_deadline_elapsed: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             max_ticks: instance.test_max_ticks,
             #[cfg(not(test))]
@@ -1510,17 +1518,23 @@ impl ComponentProvider {
         };
         let ending_limit = control.runtime_limit.clone();
         let ending_cancel = control.cancel_requested.clone();
+        let ending_stop = control.stop_requested.clone();
+        let stop_deadline_elapsed = control.stop_deadline_elapsed.clone();
+        let ending_deadline = stop_deadline_elapsed.clone();
         let exit_order = instance.exit_order.clone();
         #[cfg(any(test, feature = "test-fixtures"))]
         let panic_now = self.panic_next_v2.swap(false, Ordering::AcqRel);
         #[cfg(not(any(test, feature = "test-fixtures")))]
         let panic_now = false;
         let (abort_tx, abort_rx) = tokio::sync::oneshot::channel();
+        let (worker_done_tx, worker_done_rx) = thread_mpsc::channel();
         #[cfg(test)]
         let threads_live = self.threads_live.clone();
         let spawned_worker = std::thread::Builder::new()
             .name("component-v2".into())
             .spawn(move || {
+                // Disconnect on every exit, after the guest runtime is dropped.
+                let _worker_done = worker_done_tx;
                 #[cfg(test)]
                 struct LiveGuard(Arc<AtomicUsize>);
                 #[cfg(test)]
@@ -1559,7 +1573,15 @@ impl ComponentProvider {
                     Ok(Ok(ending)) => ending.to_string(),
                     Ok(Err(_)) if ending_cancel.load(Ordering::Acquire) => "cancelled".to_string(),
                     Ok(Err(error)) => error.to_string(),
-                    Err(error) if error.is_cancelled() => "cancelled".to_string(),
+                    Err(error) if error.is_cancelled() => {
+                        if ending_deadline.load(Ordering::Acquire)
+                            && ending_stop.load(Ordering::Acquire)
+                        {
+                            ENDING_STOP_DEADLINE.to_string()
+                        } else {
+                            "cancelled".to_string()
+                        }
+                    }
                     Err(error) => format!("panicked: {error}"),
                 };
                 let limited = ending_limit.load(Ordering::Acquire);
@@ -1600,6 +1622,10 @@ impl ComponentProvider {
             let join = V2Join::prepare(
                 None,
                 Some(worker),
+                Some(V2WorkerExit {
+                    done: worker_done_rx,
+                    stop_deadline_elapsed,
+                }),
                 instance.cancel_requested.clone(),
                 instance.wake.clone(),
                 #[cfg(test)]
@@ -1669,7 +1695,8 @@ impl ComponentProvider {
             tracing::info!(capsule_id = %id_for_end, %ending, "component v2 run ended");
             let outcome = match ending.as_str() {
                 "returned" => ActivationOutcome::Returned,
-                "stopped" | "cancelled" => ActivationOutcome::Stopped,
+                ENDING_STOPPED | "cancelled" => ActivationOutcome::Stopped,
+                ENDING_STOP_DEADLINE => ActivationOutcome::InterruptedAtStopDeadline,
                 _ if limited => ActivationOutcome::Limited(ending.clone()),
                 _ => ActivationOutcome::Trapped(ending.clone()),
             };
@@ -1857,13 +1884,17 @@ impl ComponentProvider {
         store
             .set_fuel(control.fuel)
             .map_err(|err| run_error("v2 fuel", err))?;
-        // Epochs are only the wall-clock backstop. A guest parked in a host
-        // wait does not spend a tick. Fuel is the bucket, settled at waits.
+        // Epochs enforce the Stop deadline and the guest wall-clock budget.
+        // A guest parked in a host wait does not spend its execution budget.
         store.set_epoch_deadline(1);
         let cancel_requested = control.cancel_requested.clone();
+        let stop_deadline_elapsed = control.stop_deadline_elapsed.clone();
         let max_ticks = control.max_ticks;
-        store.epoch_deadline_callback(move |context| {
+        store.epoch_deadline_callback(move |mut context| {
             if cancel_requested.load(Ordering::Acquire) {
+                let state = context.data_mut();
+                state.ended_by_stop = stop_deadline_elapsed.load(Ordering::Acquire)
+                    && state.stop_requested.load(Ordering::Acquire);
                 return Ok(UpdateDeadline::Interrupt);
             }
             let remaining = context.get_fuel().ok();
@@ -1942,6 +1973,9 @@ impl ComponentProvider {
                     .await
             })
             .await;
+        if store.data().ended_by_stop {
+            return Ok(ENDING_STOP_DEADLINE);
+        }
         let fault = store
             .data()
             .fuel_bucket
@@ -1970,7 +2004,7 @@ impl ComponentProvider {
         })?
         .map_err(|err| ElastosError::Compute(format!("V2 lifecycle denied: {err:?}")))?;
         Ok(if control.stop_requested.load(Ordering::Acquire) {
-            "stopped"
+            ENDING_STOPPED
         } else {
             "returned"
         })
@@ -2114,10 +2148,16 @@ struct JoinedTask {
     aborted: bool,
 }
 
+struct V2WorkerExit {
+    done: thread_mpsc::Receiver<()>,
+    stop_deadline_elapsed: Arc<AtomicBool>,
+}
+
 /// One owner of a v2 worker. Later stops wait on this completion. The slot
 /// stays until `wait` reports the worker has ended.
 struct V2Join {
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+    worker_done: Mutex<Option<V2WorkerExit>>,
     task: Mutex<JoinedTask>,
     cancel: Arc<AtomicBool>,
     done: Mutex<bool>,
@@ -2141,6 +2181,7 @@ impl V2Join {
     fn prepare(
         task: Option<tokio::task::AbortHandle>,
         worker: Option<std::thread::JoinHandle<()>>,
+        worker_done: Option<V2WorkerExit>,
         cancel: Arc<AtomicBool>,
         wake: Arc<tokio::sync::Notify>,
         #[cfg(test)] refuse_spawn: bool,
@@ -2148,6 +2189,7 @@ impl V2Join {
     ) -> Arc<Self> {
         Arc::new(Self {
             worker: Mutex::new(worker),
+            worker_done: Mutex::new(worker_done),
             task: Mutex::new(JoinedTask {
                 task,
                 aborted: false,
@@ -2236,13 +2278,30 @@ impl V2Join {
             let _guard = self.cv.wait_while(guard, |done| !*done).expect("join");
             return;
         }
-        std::thread::sleep(V2_STOP_GRACE);
-        let mut slot = self.task.lock().expect("join");
-        slot.aborted = true;
-        let task = slot.task.take().filter(|task| !task.is_finished());
-        drop(slot);
-        if let Some(task) = task {
-            self.abort_task(&task);
+        let worker_done = self.worker_done.lock().expect("join").take();
+        let grace_expired = match worker_done {
+            Some(exit) => {
+                let expired = exit.done.recv_timeout(V2_STOP_GRACE)
+                    == Err(thread_mpsc::RecvTimeoutError::Timeout);
+                if expired {
+                    exit.stop_deadline_elapsed.store(true, Ordering::Release);
+                }
+                expired
+            }
+            None => {
+                std::thread::sleep(V2_STOP_GRACE);
+                true
+            }
+        };
+        if grace_expired {
+            // The epoch callback can interrupt even before start attaches the
+            // task handle. Abort also wakes a task suspended in a host wait.
+            raise_flag(&self.cancel, &self.wake);
+            let mut slot = self.task.lock().expect("join");
+            slot.aborted = true;
+            if let Some(task) = slot.task.take() {
+                task.abort();
+            }
         }
         if let Some(worker) = self.worker.lock().expect("join").take() {
             let _ = worker.join();
@@ -2317,6 +2376,7 @@ fn begin_v2_join(instance: &mut ComponentActivation) -> Option<Arc<V2Join>> {
     let join = V2Join::prepare(
         task,
         worker,
+        None,
         instance.cancel_requested.clone(),
         wake,
         #[cfg(test)]
@@ -2805,7 +2865,9 @@ impl ComputeProvider for ComponentProvider {
                 Err(ElastosError::Compute(message))
             }
             // A natural return and an intentional stop both end well.
-            ActivationOutcome::Returned | ActivationOutcome::Stopped => Ok(()),
+            ActivationOutcome::Returned
+            | ActivationOutcome::Stopped
+            | ActivationOutcome::InterruptedAtStopDeadline => Ok(()),
         }
     }
 
@@ -2861,9 +2923,15 @@ impl ComputeProvider for ComponentProvider {
             self.host_state.close_guest(&id);
             return Ok(());
         };
-        if wait_v2_join(join, bound).await {
-            self.instances.write().await.remove(&id);
-            self.host_state.close_guest(&id);
+        if wait_v2_join(join.clone(), bound).await {
+            let mut instances = self.instances.write().await;
+            if instances
+                .get(&id)
+                .and_then(|instance| instance.join.as_ref())
+                .is_some_and(|current| Arc::ptr_eq(current, &join))
+            {
+                instances.remove(&id);
+            }
             Ok(())
         } else {
             tracing::error!(capsule_id = %id, "stop left a guest thread running");
@@ -4981,7 +5049,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn v2_ignore_close_ends_cancelled_after_grace() {
+    async fn v2_ignore_close_is_interrupted_at_the_stop_deadline() {
         let provider = ComponentProvider::new();
         let bytes = v2_variant(&[(
             "local.get $event i32.const 2 i32.eq\n      if",
@@ -4992,7 +5060,7 @@ mod tests {
         v2_pending_read(&provider, &handle).await;
         let stopped_at = Instant::now();
         provider.stop(&handle).await.unwrap();
-        assert_eq!(v2_ending(&provider, &handle).await, "cancelled");
+        assert_eq!(v2_ending(&provider, &handle).await, ENDING_STOP_DEADLINE);
         assert!(stopped_at.elapsed() >= V2_STOP_GRACE);
         assert!(
             stopped_at.elapsed() < Duration::from_millis(180),
@@ -5075,7 +5143,7 @@ mod tests {
             "../../../../tests/fixtures/components/v2-resident.wat"
         ))
         .unwrap();
-        let first = load_v2_fixture(&provider, bytes.clone()).await;
+        let first = load_v2_fixture(&provider, spin_guest()).await;
         let second = load_v2_fixture(&provider, bytes.clone()).await;
         let third = load_v2_fixture(&provider, bytes).await;
         provider.start(&first).await.unwrap();
@@ -5655,7 +5723,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn v2_wait_after_close_ends_cancelled_after_grace() {
+    async fn v2_wait_after_close_is_interrupted_at_the_stop_deadline() {
         let provider = ComponentProvider::new();
         let bytes = v2_variant(&[(
             "local.get $event i32.const 2 i32.eq\n      if",
@@ -5669,7 +5737,7 @@ mod tests {
             tokio::time::timeout(Duration::from_millis(500), v2_ending(&provider, &handle))
                 .await
                 .expect("waiting guest must be aborted after grace"),
-            "cancelled"
+            ENDING_STOP_DEADLINE
         );
         assert!(provider.instances.read().await.is_empty());
     }
@@ -5733,6 +5801,7 @@ mod tests {
             runtime_limit: Arc::new(AtomicBool::new(false)),
             stop_requested: Arc::new(AtomicBool::new(false)),
             cancel_requested: Arc::new(AtomicBool::new(false)),
+            stop_deadline_elapsed: Arc::new(AtomicBool::new(false)),
             max_ticks: 32,
             fuel: crate::providers::fuel_bucket::V2_BUCKET_CAPACITY,
             fuel_slice: 1_000,
@@ -6804,6 +6873,7 @@ mod tests {
             runtime_limit: Arc::new(AtomicBool::new(false)),
             stop_requested: Arc::new(AtomicBool::new(close)),
             cancel_requested: Arc::new(AtomicBool::new(false)),
+            stop_deadline_elapsed: Arc::new(AtomicBool::new(false)),
             max_ticks,
             fuel,
             fuel_slice,
@@ -11659,6 +11729,91 @@ mod tests {
         )])
     }
 
+    #[tokio::test]
+    async fn v2_stop_joins_a_busy_guest_without_stopping_an_idle_peer() {
+        let provider = ComponentProvider::new();
+        let idle = load_v2_fixture(
+            &provider,
+            wat::parse_str(include_str!(
+                "../../../../tests/fixtures/components/v2-resident.wat"
+            ))
+            .unwrap(),
+        )
+        .await;
+        let busy = load_v2_fixture(&provider, spin_guest()).await;
+        let mut idle_activation = provider.start_resident(&idle).await.unwrap();
+        v2_pending_read(&provider, &idle).await;
+        let mut busy_activation = provider.start_resident(&busy).await.unwrap();
+        tokio::time::timeout(
+            V2_STOP_GRACE + 2 * DEADLINE_TICK + Duration::from_millis(100),
+            provider.stop_resident(&busy),
+        )
+        .await
+        .expect("Stop must beat the guest execution budget")
+        .unwrap();
+        assert_eq!(
+            busy_activation.ended().await.to_string(),
+            "interrupted-at-stop-deadline"
+        );
+        assert!(provider.status(&busy).await.is_err());
+        provider.stop_resident(&busy).await.unwrap();
+        assert_eq!(
+            provider.status(&idle).await.unwrap(),
+            CapsuleStatus::Running
+        );
+
+        let idle_join = provider.instances.read().await[&idle.id]
+            .join
+            .clone()
+            .unwrap();
+        provider.stop_resident(&idle).await.unwrap();
+        assert!(!idle_join.is_aborted(), "idle Stop must not wait out grace");
+        assert_eq!(idle_activation.ended().await, ActivationOutcome::Stopped);
+        assert!(provider.instances.read().await.is_empty());
+        assert_eq!(provider.threads_live.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v2_stop_interrupts_a_spin_before_the_abort_handle_is_attached() {
+        let provider = Arc::new(ComponentProvider::new());
+        let handle = load_v2_fixture(&provider, spin_guest()).await;
+        let gate = TestGate::new();
+        {
+            let mut instances = provider.instances.write().await;
+            let instance = instances.get_mut(&handle.id).unwrap();
+            instance.attach_gate = Some(gate.clone());
+            instance.test_max_ticks = 500;
+            instance.v2_fuel = 100_000_000_000;
+        }
+        let starting = {
+            let provider = provider.clone();
+            let handle = handle.clone();
+            tokio::spawn(async move { provider.start_resident(&handle).await })
+        };
+        tokio::task::spawn_blocking({
+            let gate = gate.clone();
+            move || gate.entered()
+        })
+        .await
+        .unwrap();
+
+        // Without the task handle, only the guest's epoch check can stop
+        // this loop. Open the gate before asserting so a failure still joins.
+        let stopped = tokio::time::timeout(
+            V2_STOP_GRACE + 2 * DEADLINE_TICK + Duration::from_millis(100),
+            provider.stop_resident(&handle),
+        )
+        .await;
+        gate.open();
+        let started = starting.await.unwrap();
+        stopped
+            .expect("epoch must interrupt the spin without the task handle")
+            .unwrap();
+        assert!(started.is_err());
+        assert!(provider.instances.read().await.is_empty());
+        assert_eq!(provider.threads_live.load(Ordering::Acquire), 0);
+    }
+
     async fn a_late_attach_ends_with(forget: bool) {
         let provider = Arc::new(ComponentProvider::new());
         let handle = load_v2_fixture(&provider, spin_guest()).await;
@@ -11750,6 +11905,7 @@ mod tests {
         let join = V2Join::prepare(
             None,
             Some(worker),
+            None,
             Arc::new(AtomicBool::new(false)),
             Arc::new(tokio::sync::Notify::new()),
             false,
@@ -11801,6 +11957,7 @@ mod tests {
         let inline = V2Join::prepare(
             None,
             None,
+            None,
             Arc::new(AtomicBool::new(false)),
             wake.clone(),
             true,
@@ -11810,6 +11967,7 @@ mod tests {
         assert!(inline.started.load(Ordering::Acquire));
         assert!(!inline.owns_thread());
         let threaded = V2Join::prepare(
+            None,
             None,
             None,
             Arc::new(AtomicBool::new(false)),

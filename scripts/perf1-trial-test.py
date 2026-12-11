@@ -16,6 +16,12 @@ spec.loader.exec_module(trial)
 
 
 class TrialFailures(unittest.TestCase):
+    def assert_impostor_listening(self, server, loopback):
+        with socket.socket(server.family) as client:
+            client.settimeout(1)
+            self.assertEqual(client.connect_ex((loopback, server.getsockname()[1])), 0,
+                             "impostor must still accept connections")
+
     def test_listening_impostor(self):
         with socket.socket() as server:
             try:
@@ -25,10 +31,13 @@ class TrialFailures(unittest.TestCase):
                 self.skipTest(str(exc))
             with self.assertRaisesRegex(trial.Failure, "^listening_impostor$"):
                 trial.require_free_port(server.getsockname()[1])
-            self.assertTrue(server.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN))
+            self.assert_impostor_listening(server, "127.0.0.1")
 
     def test_wildcard_listening_impostor(self):
-        for family, wildcard in ((socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::")):
+        for family, wildcard, loopback in (
+            (socket.AF_INET, "0.0.0.0", "127.0.0.1"),
+            (socket.AF_INET6, "::", "::1"),
+        ):
             with self.subTest(wildcard=wildcard):
                 try:
                     with socket.socket(family) as server:
@@ -38,7 +47,7 @@ class TrialFailures(unittest.TestCase):
                         server.listen()
                         with self.assertRaisesRegex(trial.Failure, "^listening_impostor$"):
                             trial.require_free_port(server.getsockname()[1])
-                        self.assertTrue(server.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN))
+                        self.assert_impostor_listening(server, loopback)
                 except OSError as exc:
                     if exc.errno not in (errno.EPERM, errno.EACCES, errno.EAFNOSUPPORT,
                                          errno.EADDRNOTAVAIL, errno.EPROTONOSUPPORT):
