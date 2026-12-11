@@ -12,6 +12,60 @@ use std::time::{Duration, Instant};
 
 const REFUSAL: &str = "This command requires a running runtime.";
 
+#[test]
+fn not_applicable_refuses_and_names_the_reason() {
+    if std::env::var("AC_NOT_APPLICABLE_CHILD").is_ok() {
+        common::not_applicable(agent_conformance::report::DARWIN_ONLY_OPERATOR_FIXTURE);
+    }
+    let output = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+        .args([
+            "--exact",
+            "not_applicable_refuses_and_names_the_reason",
+            "--format",
+            "pretty",
+            "--color",
+            "never",
+            "--show-output",
+            "--test-threads=1",
+        ])
+        .env("AC_NOT_APPLICABLE_CHILD", "1")
+        .output()
+        .expect("re-run not_applicable");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !output.status.success(),
+        "not_applicable must refuse; output {combined}"
+    );
+    let stdout = String::from_utf8(output.stdout).expect("libtest stdout must be UTF-8");
+    let (table, passed) = agent_conformance::report::table(
+        "not_applicable_refuses_and_names_the_reason: test\n",
+        &stdout,
+        output.status.success(),
+        Some(""),
+    );
+    assert!(!passed, "not applicable must not pass the suite: {table}");
+    assert!(
+        table.lines().any(|line| line
+            == "not_applicable_refuses_and_names_the_reason | NOT_APPLICABLE (Darwin-only operator fixture)"),
+        "{table}"
+    );
+    let marker =
+        "NOT_APPLICABLE not_applicable_refuses_and_names_the_reason: Darwin-only operator fixture";
+    assert_eq!(
+        stdout.lines().filter(|line| *line == marker).count(),
+        1,
+        "the marker must be a standalone line; output {combined}"
+    );
+    assert!(
+        combined.contains("operator fixture is not applicable on this platform"),
+        "not_applicable must panic; output {combined}"
+    );
+}
+
 fn run_probe(home: &ThrowawayHome) -> String {
     let runtime = runtime_under_test().expect("build the checkout Runtime offline");
     // Locate the same probe from the launch cwd without putting a private
@@ -106,6 +160,31 @@ fn run_by_cid_without_content_provider_is_refused() {
 }
 
 #[test]
+fn operator_platform_admits_the_linux_fixture_labels() {
+    use common::operator_platform_for;
+    assert_eq!(operator_platform_for("linux", "x86_64"), Ok("linux-amd64"));
+    assert_eq!(operator_platform_for("linux", "aarch64"), Ok("linux-arm64"));
+    assert_eq!(
+        operator_platform_for("macos", "aarch64"),
+        Ok("darwin-arm64")
+    );
+    assert_eq!(operator_platform_for("macos", "x86_64"), Ok("darwin-amd64"));
+    assert_eq!(
+        operator_platform_for("linux", "riscv64"),
+        Err("Darwin-only operator fixture")
+    );
+    assert_eq!(
+        operator_platform_for("windows", "x86_64"),
+        Err("Darwin-only operator fixture")
+    );
+    let host = operator_platform_for(std::env::consts::OS, std::env::consts::ARCH);
+    assert_eq!(common::operator_platform(), host);
+    if let Ok(label) = host {
+        assert_eq!(common::admit_operator_platform(), label);
+    }
+}
+
+#[test]
 fn run_by_cid_refuses_content_provider_whose_bytes_differ_from_its_hash() {
     let home = ThrowawayHome::new().unwrap();
     let script = b"#!/bin/sh\n: > \"$HOME/../cid-provider-started\"\nexit 1\n";
@@ -176,6 +255,7 @@ fn runtime_data_dir_is_under_throwaway_home() {
 
 #[test]
 fn serve_refuses_provider_whose_bytes_differ_from_its_hash() {
+    common::admit_operator_platform();
     let runtime = runtime_under_test().expect("build the checkout Runtime offline");
     let home = ThrowawayHome::new().unwrap();
     let installed =
@@ -201,8 +281,8 @@ fn serve_refuses_provider_whose_bytes_differ_from_its_hash() {
     assert_eq!(manifest.as_object().unwrap().len(), 2);
     assert_eq!(manifest["external"].as_object().unwrap().len(), 1);
     assert_eq!(manifest["profiles"], serde_json::json!({}));
-    let info = &manifest["external"]["localhost-provider"]["platforms"]
-        [common::operator_platform().unwrap()];
+    let info =
+        &manifest["external"]["localhost-provider"]["platforms"][common::admit_operator_platform()];
     assert_eq!(info["checksum"], format!("sha256:{}", provider.sha256));
     assert_eq!(info["size"], bytes.len());
     assert_eq!(info["install_path"], "bin/localhost-provider");
