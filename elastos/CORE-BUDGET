@@ -256,4 +256,6 @@
 # separate locked library staging directory until the child is reaped.
 # #2044 fix d: 16911 -> 16921 (+10) from explicit platform and architecture
 # cfg gates on checked-executable helpers. Measured with scripts/core-size.py --check.
-16921
+# KIT-1 file picker: 16921 -> 16954 (+33) for the one-file read grant a picker choice creates
+# (capability/pending.rs). Measured with scripts/core-size.py --check.
+16954

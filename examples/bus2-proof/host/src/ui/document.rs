@@ -248,6 +248,9 @@ fn check_block(
         Block::Tabs(_) | Block::ModalConfirm(_) => Err(BusError::Invalid(
             "the proof renderer does not render tabs or confirmation".into(),
         )),
+        Block::FilePickerIntent(_) => Err(BusError::Invalid(
+            "the proof renderer has no Home file picker".into(),
+        )),
         Block::Rule => Ok(Node::Rule),
         Block::Image(image) => {
             count_text(&image.alt, counts)?;

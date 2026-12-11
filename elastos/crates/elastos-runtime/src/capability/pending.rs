@@ -358,6 +358,42 @@ impl PendingRequestStore {
         request
     }
 
+    /// Record an already approved session grant without exposing a second
+    /// approval request. The caller holds the delivery gate, so do not wait.
+    pub fn record_approved_session_grant(
+        &self,
+        session: SessionId,
+        resource: ResourceId,
+        action: Action,
+        reason: String,
+        issue: impl FnOnce() -> CapabilityToken,
+    ) -> Result<CapabilityToken, &'static str> {
+        let busy = "the capability store is busy";
+        let mut sessions = self.session_requests.try_write().map_err(|_| busy)?;
+        let mut requests = self.requests.try_write().map_err(|_| busy)?;
+        if requests.len() >= MAX_PENDING_REQUESTS {
+            return Err("the capability store is full");
+        }
+        let token = issue();
+        let mut row = PendingCapabilityRequest::new_with_reason(
+            session.clone(),
+            resource,
+            action,
+            reason,
+            self.timeout_secs,
+        );
+        row.status = RequestStatus::Granted {
+            token: Box::new(token.clone()),
+            duration: GrantDuration::Session,
+        };
+        sessions
+            .entry(session.0)
+            .or_default()
+            .push(row.id.0.clone());
+        requests.insert(row.id.0.clone(), row);
+        Ok(token)
+    }
+
     /// Get a request by ID
     pub async fn get_request(&self, request_id: &str) -> Option<PendingCapabilityRequest> {
         let requests = self.requests.read().await;

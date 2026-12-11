@@ -287,6 +287,72 @@ pub(crate) async fn resident_frame_press(
     }
 }
 
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ResidentFramePicker {
+    app: String,
+    revision: u64,
+    action: String,
+    choice: FrameFileChoice,
+}
+
+#[derive(Deserialize, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum FrameFileChoice {
+    Browse {
+        #[serde(default)]
+        directory: String,
+        #[serde(default)]
+        start: u16,
+    },
+    Cancelled,
+    Selected {
+        uri: String,
+    },
+}
+
+pub(crate) async fn resident_frame_picker(
+    Extension(runtime): Extension<Arc<Runtime>>,
+    Extension(sessions): Extension<Arc<elastos_runtime::session::SessionRegistry>>,
+    Extension(shells): Extension<crate::api::handlers::attach::AttachShells>,
+    headers: HeaderMap,
+    Json(pick): Json<ResidentFramePicker>,
+) -> axum::response::Response {
+    use elastos_compute::providers::PickerInput;
+    let principal = match resident_frame_principal(&sessions, &shells, &headers).await {
+        Ok(principal) => principal,
+        Err(refusal) => return refusal.into_response(),
+    };
+    if !valid_frame_action(&pick.app, &pick.action) {
+        return (StatusCode::BAD_REQUEST, "invalid app or action").into_response();
+    }
+    let Some(guests) = runtime.component_guests() else {
+        return (StatusCode::CONFLICT, "the app has stopped").into_response();
+    };
+    let issue = |uri: &str| runtime.grant_frame_file(&pick.app, &principal, uri);
+    let input = match &pick.choice {
+        FrameFileChoice::Browse { .. } => PickerInput::Browse,
+        FrameFileChoice::Cancelled => PickerInput::Cancel,
+        FrameFileChoice::Selected { uri } => PickerInput::Select {
+            resource: uri,
+            issue: &issue,
+        },
+    };
+    if let Err(reason) = guests
+        .pick_v2_frame(&principal, &pick.app, pick.revision, &pick.action, input)
+        .await
+    {
+        return (StatusCode::CONFLICT, reason).into_response();
+    }
+    if let FrameFileChoice::Browse { directory, start } = pick.choice {
+        return match runtime.browse_frame_files(&principal, &directory, start) {
+            Ok(entries) => Json(entries).into_response(),
+            Err(reason) => (StatusCode::BAD_REQUEST, reason).into_response(),
+        };
+    }
+    Json(serde_json::json!({ "answered": true })).into_response()
+}
+
 fn frame_bearer(headers: &HeaderMap) -> Option<String> {
     headers
         .get(axum::http::header::AUTHORIZATION)?

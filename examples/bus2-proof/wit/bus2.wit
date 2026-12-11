@@ -28,6 +28,8 @@ interface types {
     text-submitted(tuple<string, string>), // action, text
     tab-selected(string), // declared tab action
     confirmed(string), // declared confirmation action
+    cancelled(string), // file-picker action
+    file-picked(tuple<string, grant-id>), // action, grant; read via elastos://picker/selection
   }
   record credential { kind: string, signer: string, subject-sha256: string, body: list<u8> }
 }
@@ -75,6 +77,7 @@ interface ui {
     composer(button),
     tabs(list<tab>),
     modal-confirm(confirmation),
+    file-picker-intent(button),
   }
   present: async func(document: list<block>) -> result<_, bus-error>;
 }

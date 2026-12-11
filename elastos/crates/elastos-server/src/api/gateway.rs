@@ -1467,6 +1467,10 @@ fn gateway_router_with_api_url(state: GatewayState, gateway_api_url: String) -> 
             )),
         )
         .route(
+            "/api/apps/home/frame/picker",
+            post(home_v2_frame_picker).layer(axum::extract::DefaultBodyLimit::max(8192)),
+        )
+        .route(
             "/api/apps/home/frame/press",
             post(home_v2_frame_press).layer(axum::extract::DefaultBodyLimit::max(4096)),
         )

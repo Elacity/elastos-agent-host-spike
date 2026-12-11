@@ -183,6 +183,10 @@ pub(crate) fn resident_frame_routes(
             )),
         )
         .route(
+            "/api/residents/frame/picker",
+            post(routes::resident_frame_picker).layer(axum::extract::DefaultBodyLimit::max(8192)),
+        )
+        .route(
             "/api/residents/frame/press",
             post(routes::resident_frame_press).layer(axum::extract::DefaultBodyLimit::max(4096)),
         )

@@ -8,7 +8,7 @@ const painted = new WeakMap();
 const unavailableFrame = { nodes: [] };
 let nextWidgetId = 0;
 
-export function paintFrame(root, frame, readImage, press, authorized, submit) {
+export function paintFrame(root, frame, readImage, press, authorized, submit, picker) {
   const doc = root.ownerDocument;
   const app = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
   const nodes = frame && Array.isArray(frame.nodes) ? frame.nodes : [];
@@ -53,6 +53,9 @@ export function paintFrame(root, frame, readImage, press, authorized, submit) {
       : null,
     submit: app && Number.isSafeInteger(revision) && revision > 0 && typeof submit === "function"
       ? (action, text) => submit({ app, revision, action, text })
+      : null,
+    picker: app && Number.isSafeInteger(revision) && revision > 0 && typeof picker === "function"
+      ? (action, choice) => picker({ app, revision, action, choice })
       : null,
     drafts, previousDrafts, revision, modals: paint.modals,
     tabGroups: paint.tabGroups, previousTabs: previous?.tabGroups,
@@ -144,6 +147,7 @@ function paintBlock(doc, block, read) {
   if (kind === "rule") return box(doc.createElement("hr"));
   if (kind === "image") return paintImage(doc, block, read);
   if (kind === "tabs") return paintTabs(doc, block, read);
+  if (kind === "file-picker-intent") return paintPicker(doc, block, read);
   if (kind === "modal-confirm") return paintConfirm(doc, block, read);
   if (kind === "composer") return paintComposer(doc, block, read);
   if (kind === "button") {
@@ -325,6 +329,114 @@ function paintConfirm(doc, block, read) {
   return wrap;
 }
 
+function paintPicker(doc, block, read) {
+  const wrap = box(doc.createElement("div"));
+  const opener = spans(doc.createElement("button"), block.spans, doc);
+  const dialog = box(doc.createElement("dialog"));
+  const title = doc.createElement("h3");
+  const files = box(doc.createElement("div"));
+  const status = statusLine(doc);
+  const feedback = statusLine(doc);
+  const button = (label) => {
+    const node = box(doc.createElement("button"));
+    node.type = "button";
+    node.textContent = label;
+    return node;
+  };
+  const cancel = button("Cancel");
+  const back = button("Up one folder");
+  const retry = button("Reload folder");
+  const more = button("More files");
+  title.id = "home-frame-picker-" + ++nextWidgetId;
+  dialog.setAttribute("aria-labelledby", title.id);
+  dialog.style.maxWidth = "min(32rem, 90vw)";
+  dialog.style.maxHeight = "85vh";
+  title.textContent = "Choose one file";
+  opener.type = "button";
+  opener.disabled = block.disabled !== false || !read.picker || typeof block.action !== "string";
+  opener.setAttribute("aria-haspopup", "dialog");
+  for (const node of [title, cancel, back, retry, status, files, more]) dialog.appendChild(node);
+  for (const node of [opener, dialog, feedback]) wrap.appendChild(node);
+  let directory = "";
+  let offset = 0;
+  let view = 0;
+  let answering = false;
+  const close = () => {
+    view += 1;
+    if (dialog.open) dialog.close();
+    if (read.current()) opener.focus();
+  };
+  read.modals.push(close);
+  const send = (choice) => read.picker(block.action, choice);
+  async function answer(choice) {
+    if (answering || !dialog.open || !read.current()) return;
+    answering = true;
+    status.textContent = "Sending your choice…";
+    try {
+      await send(choice);
+      if (!read.current()) return;
+      opener.setAttribute("aria-disabled", "true");
+      close();
+    } catch (error) {
+      if (!read.current()) return;
+      if (error.status === 409 && /app cannot read this file|selected file is not available|capability store is busy/.test(error.message)) {
+        status.textContent = "Home could not share this file. Choose another file or cancel.";
+        answering = false;
+      } else {
+        opener.setAttribute("aria-disabled", "true");
+        feedback.textContent = "Home could not confirm your choice. Open the app again to retry.";
+        close();
+      }
+    }
+  }
+  async function browse(folder, start = 0) {
+    if (!dialog.open || !read.current() || answering) return;
+    const turn = ++view;
+    directory = folder;
+    offset = start;
+    back.disabled = !directory;
+    retry.hidden = more.hidden = true;
+    files.replaceChildren();
+    status.textContent = "Loading files…";
+    try {
+      const choice = { kind: "browse" };
+      if (directory) choice.directory = directory;
+      if (start) choice.start = start;
+      const { entries, next } = await send(choice);
+      if (turn !== view || !dialog.open || !read.current() || answering) return;
+      more.hidden = !Number.isSafeInteger(next);
+      more.onclick = () => browse(directory, next);
+      status.textContent = entries.length ? "" : "This page has no files.";
+      for (const entry of entries) {
+        const row = doc.createElement("div");
+        const item = button(entry.directory ? "Open folder " + entry.name : entry.name);
+        item.onclick = () => turn === view && (entry.directory
+          ? browse(entry.uri) : answer({ kind: "selected", uri: entry.uri }));
+        row.appendChild(item);
+        files.appendChild(row);
+      }
+    } catch {
+      if (turn !== view || !dialog.open || !read.current() || answering) return;
+      status.textContent = "Home could not load files in this folder.";
+      retry.hidden = false;
+    }
+  }
+  opener.onclick = () => {
+    if (!read.current() || opener.disabled || answering || dialog.open) return;
+    dialog.showModal();
+    cancel.focus();
+    return browse("");
+  };
+  back.onclick = () => browse(directory.split("/").slice(0, -1).join("/"));
+  retry.onclick = () => browse(directory, offset);
+  cancel.onclick = () => answer({ kind: "cancelled" });
+  dialog.oncancel = (event) => {
+    event.preventDefault();
+    return cancel.onclick();
+  };
+  return wrap;
+}
+
 const maxSubmitBytes = 1000;
 
 function paintComposer(doc, block, read) {
@@ -471,7 +583,7 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
       failures = 0;
       const current = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
       if (current !== app || (authorized && !authorized())) return;
-      paintFrame(root, frame, options.readImage, options.press, authorized, options.submit);
+      paintFrame(root, frame, options.readImage, options.press, authorized, options.submit, options.picker);
     } catch {
       failures += 1;
       if (failures >= 2) paintFrame(root, unavailableFrame, options.readImage, undefined, authorized);

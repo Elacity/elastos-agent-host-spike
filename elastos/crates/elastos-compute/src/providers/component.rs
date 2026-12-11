@@ -463,6 +463,24 @@ struct ComponentState {
 }
 
 // Process-wide revisions keep a replacement activation distinct from its old frame.
+type IssuePickerGrant<'a> =
+    dyn Fn(&str) -> std::result::Result<(String, String), &'static str> + Sync + 'a;
+
+pub enum PickerInput<'a> {
+    Browse,
+    Cancel,
+    Select {
+        resource: &'a str,
+        issue: &'a IssuePickerGrant<'a>,
+    },
+}
+
+enum FrameInput<'a> {
+    Press,
+    Text(&'a str),
+    Picker(PickerInput<'a>),
+}
+
 static NEXT_FRAME_REVISION: AtomicU64 = AtomicU64::new(1);
 
 /// The host's copy of one presented frame. The principal is the caller the
@@ -801,6 +819,24 @@ impl ComponentProvider {
         self.host_state.read_v2_frame(caller, id)
     }
 
+    pub async fn pick_v2_frame(
+        &self,
+        caller: &str,
+        app: &str,
+        revision: u64,
+        action: &str,
+        picker: PickerInput<'_>,
+    ) -> std::result::Result<(), &'static str> {
+        self.send_v2_frame_input(
+            Some(caller),
+            app,
+            revision,
+            action,
+            FrameInput::Picker(picker),
+        )
+        .await
+    }
+
     /// Consumes one declared action in the caller's current frame and sends
     /// it to that activation's event pipe. Each effect still needs its own grant.
     pub async fn press_v2_frame(
@@ -810,7 +846,7 @@ impl ComponentProvider {
         revision: u64,
         action: &str,
     ) -> std::result::Result<(), &'static str> {
-        self.send_v2_frame_input(caller, app, revision, action, None)
+        self.send_v2_frame_input(caller, app, revision, action, FrameInput::Press)
             .await
     }
 
@@ -825,7 +861,7 @@ impl ComponentProvider {
         if text.len() > crate::providers::bus2_ui::MAX_TEXT_BYTES {
             return Err("text exceeds 1000 UTF-8 bytes");
         }
-        self.send_v2_frame_input(caller, app, revision, action, Some(text))
+        self.send_v2_frame_input(caller, app, revision, action, FrameInput::Text(text))
             .await
     }
 
@@ -835,13 +871,14 @@ impl ComponentProvider {
         app: &str,
         revision: u64,
         action: &str,
-        text: Option<&str>,
+        input: FrameInput<'_>,
     ) -> std::result::Result<(), &'static str> {
+        let composer = matches!(input, FrameInput::Text(_));
         let instances = self.instances.read().await;
         let instance = instances
             .get(&CapsuleId::new(app))
             .ok_or("the app has stopped")?;
-        let book = instance.grants.lock().expect("grant book");
+        let mut book = instance.grants.lock().expect("grant book");
         if book.closed
             || instance.stop_requested.load(Ordering::Acquire)
             || instance.cancel_requested.load(Ordering::Acquire)
@@ -858,8 +895,7 @@ impl ComponentProvider {
         if stored.principal.as_deref() != caller {
             return Err("the frame belongs to another principal");
         }
-        let control =
-            crate::providers::bus2_ui::control(&stored.frame.nodes, action, text.is_some());
+        let control = crate::providers::bus2_ui::control(&stored.frame.nodes, action, composer);
         let disabled = control.is_some_and(|(grant, disabled, _)| {
             disabled || grant.is_some_and(|id| !book.holds_unexpired(id))
         });
@@ -869,7 +905,7 @@ impl ComponentProvider {
                 !disabled && grant.is_some_and(|id| book.held_grant_expired(id))
             })
         {
-            return Err(if text.is_some() {
+            return Err(if composer {
                 "the composer grant has expired"
             } else {
                 "the button grant has expired"
@@ -881,26 +917,52 @@ impl ComponentProvider {
             control.is_some(),
             disabled,
             stored.pressed.contains(action),
-            text.is_some(),
+            composer,
         ) {
-            return Err(why);
+            return Err(
+                if matches!(input, FrameInput::Picker(_)) && why == "the button was already pressed"
+                {
+                    "the file picker request was already answered"
+                } else {
+                    why
+                },
+            );
         }
         use crate::providers::bus2_ui::ControlKind;
+        let kind = control.map(|(_, _, kind)| kind);
+        if matches!(kind, Some(ControlKind::Picker)) != matches!(input, FrameInput::Picker(_)) {
+            return Err("the action type does not match the file picker");
+        }
         use v2::elastos::bus::types::Event;
         let action = action.to_owned();
-        let event = match control.map(|(_, _, kind)| kind) {
+        let mut picked = None;
+        let event = match kind {
+            Some(ControlKind::Picker) => match input {
+                FrameInput::Picker(PickerInput::Browse) if !instance.sealed => return Ok(()),
+                FrameInput::Picker(PickerInput::Cancel) => Event::Cancelled(action.clone()),
+                FrameInput::Picker(PickerInput::Select { resource, issue }) if !instance.sealed => {
+                    let (grant, exact) = issue(resource)?;
+                    picked = Some((grant.clone(), exact));
+                    Event::FilePicked((action.clone(), grant))
+                }
+                _ => return Err("this app cannot use the file picker"),
+            },
             Some(ControlKind::Tab) => Event::TabSelected(action.clone()),
             Some(ControlKind::Confirm) => Event::Confirmed(action.clone()),
             Some(ControlKind::Press) => Event::Pressed(action.clone()),
-            Some(ControlKind::Submit) => Event::TextSubmitted((
-                action.clone(),
-                text.ok_or("the composer requires text")?.to_owned(),
-            )),
+            Some(ControlKind::Submit) => match input {
+                FrameInput::Text(text) => Event::TextSubmitted((action.clone(), text.to_owned())),
+                _ => return Err("the composer requires text"),
+            },
             None => return Err("the control is not declared"),
         };
         sender
             .send(event)
             .map_err(|_| "the guest event pipe is closed")?;
+        // A guest read takes this same book lock, so it sees the issued grant.
+        if let Some((grant, resource)) = picked {
+            book.hold_picked(&grant, &resource);
+        }
         stored.pressed.insert(action);
         Ok(())
     }
@@ -3231,7 +3293,7 @@ impl ComponentState {
             .ok_or_else(|| {
                 V2BusError::Denied("resource invoke requires a capability grant".into())
             })?;
-        {
+        let resource = {
             let book = self.grants.lock().expect("grant book");
             if book.blocks_read(&grant) {
                 // Spent is the one refusal that still holds the grant. A
@@ -3243,11 +3305,14 @@ impl ComponentState {
                 };
                 return Err(V2BusError::Denied(format!("the grant is {why}")));
             }
-        }
+            book.read_resource(&grant, &request.resource)
+                .ok_or_else(|| V2BusError::Denied("the grant does not read that resource".into()))?
+                .to_owned()
+        };
         let hold = super::bus2_stream::ReadHold::try_reserve(&self.reads, cap)
             .ok_or_else(|| V2BusError::Unavailable("the host read cap is already in use".into()))?;
         let mut body = serde_json::json!({
-            "path": request.resource,
+            "path": resource,
             "offset": offset,
             "length": cap as u64 + u64::from(!ranged),
             "check_revision": true,
@@ -3261,7 +3326,7 @@ impl ComponentState {
         let line = guest_bus::bridge_envelope_json(
             1,
             guest_bus::invoke_request(guest_bus::InvokeRequest {
-                resource: request.resource.clone(),
+                resource,
                 operation: "read".into(),
                 body,
                 grant: Some(grant.clone()),
@@ -4164,6 +4229,12 @@ fn host_block(block: v2::elastos::bus::ui::Block) -> crate::providers::bus2_ui::
                     }),
                 })
                 .collect(),
+        },
+        Guest::FilePickerIntent(button) => Block::FilePickerIntent {
+            action: button.action,
+            spans: button.label.into_iter().map(host_span).collect(),
+            grant: button.grant,
+            disabled: false,
         },
         Guest::ModalConfirm(confirm) => Block::ModalConfirm {
             spans: confirm.opener.label.into_iter().map(host_span).collect(),
@@ -6992,10 +7063,8 @@ mod tests {
         mpsc::UnboundedReceiver<v2::elastos::bus::types::Event>,
     ) {
         let provider = ComponentProvider::new();
-        let bytes = wat::parse_str(include_str!(
-            "../../../../tests/fixtures/components/v2-resident.wat"
-        ))
-        .unwrap();
+        // These dispatch tests use a test receiver, never a guest export.
+        let bytes = wat::parse_str("(component)").unwrap();
         let handle = load_v2_fixture(&provider, bytes).await;
         let (tx, rx) = mpsc::unbounded_channel();
         let mut state = ComponentState::new(None, handle.id.0.clone(), Some("person:a".into()));
@@ -7014,6 +7083,127 @@ mod tests {
             }])
             .unwrap();
         (provider, state, rx)
+    }
+
+    #[tokio::test]
+    async fn v2_file_picker_checks_the_frame_before_issuing_a_single_read_grant() {
+        use crate::providers::bus2_ui::{accept_frame, encode_frame, Span, MAX_ANSWER_BYTES};
+        use v2::elastos::bus::types::Event;
+
+        let (provider, mut state, mut rx) = press_fixture().await;
+        let app = state.capsule_id.clone();
+        let nodes = vec![Block::FilePickerIntent {
+            action: "attach".into(),
+            spans: vec![Span::Plain("Choose a file".into())],
+            grant: None,
+            disabled: false,
+        }];
+        let read = || provider.read_v2_frame(Some("person:a"), &app);
+        let base = read().await.unwrap().revision;
+        state.present_document(nodes.clone()).unwrap();
+        let frame = read().await.unwrap();
+        let wire = accept_frame(&encode_frame(&frame), MAX_ANSWER_BYTES).unwrap();
+        assert_eq!(wire.nodes[0]["kind"], "file-picker-intent");
+
+        let chosen = "localhost://Users/a/Documents/chosen.txt";
+        let calls = AtomicUsize::new(0);
+        let issue = |resource: &str| {
+            assert_eq!(resource, "Documents/chosen.txt");
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(("picked-grant".into(), chosen.into()))
+        };
+        let select = || PickerInput::Select {
+            resource: "Documents/chosen.txt",
+            issue: &issue,
+        };
+        assert_eq!(
+            provider
+                .pick_v2_frame("person:a", &app, base, "attach", select())
+                .await,
+            Err("the frame revision is stale")
+        );
+        assert_eq!(
+            provider
+                .pick_v2_frame("person:b", &app, frame.revision, "attach", select())
+                .await,
+            Err("the frame belongs to another principal")
+        );
+        assert_eq!(
+            provider
+                .press_v2_frame(Some("person:a"), &app, frame.revision, "attach")
+                .await,
+            Err("the action type does not match the file picker")
+        );
+        provider
+            .pick_v2_frame(
+                "person:a",
+                &app,
+                frame.revision,
+                "attach",
+                PickerInput::Browse,
+            )
+            .await
+            .unwrap();
+        provider
+            .pick_v2_frame(
+                "person:a",
+                &app,
+                frame.revision,
+                "attach",
+                PickerInput::Cancel,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Event::Cancelled(action)) if action == "attach"));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert!(state.grants.lock().unwrap().blocks_read("picked-grant"));
+
+        state.present_document(nodes).unwrap();
+        let rev = read().await.unwrap().revision;
+        provider
+            .pick_v2_frame("person:a", &app, rev, "attach", select())
+            .await
+            .unwrap();
+        assert_eq!(
+            provider
+                .pick_v2_frame("person:a", &app, rev, "attach", select())
+                .await,
+            Err("the file picker request was already answered")
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(
+            matches!(rx.try_recv(), Ok(Event::FilePicked((action, grant))) if action == "attach" && grant == "picked-grant")
+        );
+        assert!(rx.try_recv().is_err());
+        let mut request = v2::elastos::bus::types::InvokeRequest {
+            resource: "localhost://Users/a/Documents/other.txt".into(),
+            operation: "read".into(),
+            grant: Some("picked-grant".into()),
+            params: br#"{"max_bytes":8}"#.to_vec(),
+        };
+        assert!(
+            matches!(state.begin_read(&request, false), Err(V2BusError::Denied(why))
+            if why == "the grant does not read that resource")
+        );
+        request.resource = "elastos://picker/selection".into();
+        state.hostcall = Some(Arc::new(move |line, _, principal| {
+            let envelope: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(principal, Some("person:a"));
+            assert_eq!(envelope["request"]["uri"], chosen);
+            assert_eq!(envelope["request"]["body"]["path"], chosen);
+            assert_eq!(envelope["request"]["token"], "picked-grant");
+            Ok(r#"{"id":1,"response":{"type":"resource_result","result":{"status":"ok","data":{"content":{"b64":"aGk="},"size":2}}}}"#.into())
+        }));
+        assert_eq!(state.windowed_read(&request, false).unwrap().bytes, b"hi");
+        provider
+            .deliver_grant_revoked(&CapsuleId::new(&app), "picked-grant")
+            .await
+            .unwrap();
+        assert!(
+            matches!(state.begin_read(&request, false), Err(V2BusError::Denied(why))
+            if why == "the grant is closed")
+        );
     }
 
     #[tokio::test]
