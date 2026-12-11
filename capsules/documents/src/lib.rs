@@ -163,6 +163,29 @@ fn ui_block(block: &Block) -> UiBlock {
     }
 }
 
+fn document_blocks(uri: &str, text: &str) -> Vec<UiBlock> {
+    let kind = Kind::from_name(uri);
+    let blocks = match docs_model::blocks(kind.unwrap_or(Kind::Text), text) {
+        Ok(blocks) => blocks,
+        Err(ModelError::TooLong) => return not_shown(uri, "has too many blocks or spans"),
+    };
+    let mut nodes = Vec::new();
+    if kind == Some(Kind::Text) {
+        let file = uri.rsplit('/').next().unwrap_or_default();
+        if let Some((title, _)) = file.rsplit_once('.') {
+            if !title.trim().is_empty() {
+                // The title is file metadata. Keep Markdown syntax in the body literal.
+                nodes.push((
+                    UiBlock::Heading((1, vec![UiSpan::Plain(cut_bytes(title))])),
+                    0,
+                ));
+            }
+        }
+    }
+    nodes.extend(blocks.iter().map(|block| (ui_block(block), 0)));
+    fit(nodes)
+}
+
 /// Remaining host budgets. Every emitted unit consumes its budget here.
 struct Room {
     nodes: usize,
@@ -487,17 +510,7 @@ impl exports::elastos::bus::lifecycle::Guest for Reader {
                     let uri = session.accept_uri(bytes)?;
                     session.blocks = match read_document(&uri).await? {
                         Ok((_, bytes)) => match text::check_whole(&bytes) {
-                            Ok(text) => {
-                                let kind = Kind::from_name(&uri).unwrap_or(Kind::Text);
-                                match docs_model::blocks(kind, text) {
-                                    Ok(blocks) => {
-                                        fit(blocks.iter().map(|b| (ui_block(b), 0)).collect())
-                                    }
-                                    Err(ModelError::TooLong) => {
-                                        not_shown(&uri, "has too many blocks or spans")
-                                    }
-                                }
-                            }
+                            Ok(text) => document_blocks(&uri, text),
                             Err(_) => not_shown(&uri, "is not UTF-8 text"),
                         },
                         Err(why) => not_shown(&uri, &why),
@@ -555,6 +568,33 @@ mod tests {
             .accept_uri(b"localhost://Users/self/bad\0name.md".to_vec())
             .is_err());
     }
+    #[test]
+    fn plain_text_shows_the_file_title_and_preserves_the_literal_body() {
+        let blocks = document_blocks(
+            "localhost://Users/self/Documents/New File.txt",
+            "# New File\n\nA name with a space.\n",
+        );
+        assert!(matches!(
+            blocks.as_slice(),
+            [UiBlock::Heading((1, title)), UiBlock::Paragraph(first), UiBlock::Paragraph(second)]
+                if span_text(&title[0]) == "New File"
+                    && span_text(&first[0]) == "# New File"
+                    && span_text(&second[0]) == "A name with a space."
+        ));
+    }
+
+    #[test]
+    fn markdown_uses_its_own_heading_without_a_file_title() {
+        let blocks = document_blocks(
+            "localhost://Users/self/Documents/Other Name.md",
+            "# Document heading\n",
+        );
+        assert!(matches!(
+            blocks.as_slice(),
+            [UiBlock::Heading((1, title))] if span_text(&title[0]) == "Document heading"
+        ));
+    }
+
     #[test]
     fn press_repaints_retained_document_and_refuses_unknown_action() {
         let session = Session {
