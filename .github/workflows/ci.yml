@@ -1782,6 +1782,12 @@ jobs:
       - name: verify Playwright system library parity
         if: runner.environment == 'github-hosted'
         run: python3 -I scripts/ci-playwright-deps-check.py elastos/tools/browser-playwright-engine/node_modules/.bin/playwright chromium
+      - name: installed Documents typed frame and removed web paths
+        if: matrix.shard == 'all' || matrix.shard == 'core'
+        timeout-minutes: 10
+        env:
+          CI_SOURCE_HOME: ${{ runner.temp }}/elastos-source-home
+        run: scripts/ci-installed-journeys.sh documents
       - name: local-carrier setup smoke
         if: matrix.shard == 'all' || matrix.shard == 'core'
         env:
@@ -2186,6 +2192,11 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '26'
+      - name: installed Documents typed frame and removed web paths
+        timeout-minutes: 10
+        env:
+          CI_SOURCE_HOME: ${{ runner.temp }}/elastos-mac-test-home
+        run: scripts/ci-installed-journeys.sh documents
       - name: prepare signed SmolLM2 fixture
         timeout-minutes: 20
         env:

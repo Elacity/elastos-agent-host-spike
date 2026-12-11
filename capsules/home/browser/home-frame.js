@@ -3,41 +3,231 @@
 // read of a grant the presenting app holds, and that read is a blob: URL.
 // Nothing here builds a script, a link, or a byte URL.
 
-// What each panel last painted, and the picture URLs that paint showed.
+// What each panel last painted, its press revision, and its picture URLs.
 const painted = new WeakMap();
 
 export function paintFrame(root, frame, readImage, press, authorized) {
   const doc = root.ownerDocument;
   const app = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
   const nodes = frame && Array.isArray(frame.nodes) ? frame.nodes : [];
+  const revision =
+    frame && Number.isSafeInteger(frame.revision) && frame.revision >= 0
+      ? frame.revision
+      : 0;
   // The same document from the same app is not painted again, so focus and
-  // a screen reader's place stay where they were.
-  const revision = frame?.revision;
-  const seen = JSON.stringify([app, revision, nodes]);
+  // a screen reader's place stay where they were. Keep revision and press
+  // current so a button press never sends a stale revision. A lost sign-in
+  // paints again, and the buttons of that paint refuse the press.
+  const seen = app + "\n" + JSON.stringify(nodes);
   const last = painted.get(root);
-  if (last && last.seen === seen && (!last.authorized || last.authorized())) return;
-  if (last) for (const url of last.urls) forgetUrl(url);
-  const urls = [];
-  const paint = { seen, urls, authorized };
-  painted.set(root, paint);
+  const signedIn = typeof authorized !== "function" || authorized();
+  if (last && last.seen === seen && signedIn) {
+    const revisionChanged = last.revision !== revision;
+    last.revision = revision;
+    last.press = press;
+    last.authorized = authorized;
+    if (revisionChanged) reenableConfirmedButtons(last);
+    if (nodes.length === 0) root.setAttribute("hidden", "");
+    else root.removeAttribute("hidden");
+    return;
+  }
+  if ((last && last.app !== app) || app === "") clearStatus(root, doc);
+  const activeEl = doc && doc.activeElement ? doc.activeElement : null;
+  const activeClose = Boolean(
+    activeEl &&
+      activeEl.dataset &&
+      activeEl.dataset.framePart === "close" &&
+      containsNode(root, activeEl),
+  );
+  const hadNodes = Boolean(
+    last && last.app === app && Array.isArray(last.items) && last.items.length > 0,
+  );
+  const activeAction =
+    activeEl &&
+    activeEl.dataset &&
+    typeof activeEl.dataset.action === "string" &&
+    containsNode(root, activeEl)
+      ? activeEl.dataset.action
+      : null;
   if (app === "") root.removeAttribute("aria-labelledby");
   const target = app === "" ? root : openRegion(root, doc, app);
-  target.replaceChildren();
+  const canReuse = Boolean(
+    last &&
+      last.app === app &&
+      last.target === target &&
+      last.readImage === readImage &&
+      Array.isArray(last.items),
+  );
+  const reused = new Set();
+  const nextItems = [];
+  const urls = [];
+  // Inside a named region the app's headings start below Home's own h2.
+  const shift = app === "" ? 0 : 2;
+  for (let i = 0; i < nodes.length; i += 1) {
+    const block = nodes[i];
+    const key = JSON.stringify(block);
+    const oldItem = canReuse && i < last.items.length ? last.items[i] : null;
+    if (oldItem && oldItem.key === key && target.children[i] === oldItem.el) {
+      reused.add(oldItem);
+      nextItems.push(oldItem);
+      for (const url of oldItem.urls) urls.push(url);
+    } else {
+      const blockUrls = [];
+      const read = { readImage, app, urls: blockUrls, shift, root };
+      const el = paintBlock(doc, block, read);
+      nextItems.push({ key, el, urls: blockUrls });
+      for (const url of blockUrls) urls.push(url);
+    }
+  }
+  if (last) {
+    if (Array.isArray(last.items)) {
+      for (const oldItem of last.items) {
+        if (!reused.has(oldItem)) {
+          for (const url of oldItem.urls) forgetUrl(url);
+        }
+      }
+    } else if (Array.isArray(last.urls)) {
+      for (const url of last.urls) forgetUrl(url);
+    }
+  }
+  painted.set(root, {
+    seen,
+    app,
+    revision,
+    press,
+    authorized,
+    readImage,
+    target,
+    items: nextItems,
+    urls,
+  });
   box(target);
   if (target !== root) box(root);
-  // Inside a named region the app's headings start below Home's own h2.
-  const read = {
-    readImage, app, urls, shift: app === "" ? 0 : 2,
-    press: app && Number.isSafeInteger(revision) && revision > 0 && typeof press === "function"
-      ? (action) => press({ app, revision, action })
-      : null,
-    current: () => painted.get(root) === paint && root.dataset.app === app && (!authorized || authorized()),
-  };
-  for (const block of nodes) {
-    target.appendChild(paintBlock(doc, block, read));
+  // Home's Close control is not part of the document. A paint keeps it.
+  const chrome = target === root ? takeFrameClose(target) : [];
+  if (
+    canReuse &&
+    typeof target.insertBefore === "function" &&
+    typeof target.removeChild === "function"
+  ) {
+    for (let i = 0; i < nextItems.length; i += 1) {
+      const desired = nextItems[i].el;
+      const current = target.children[i];
+      if (current === desired) continue;
+      if (current) {
+        target.insertBefore(desired, current);
+        target.removeChild(current);
+      } else {
+        target.appendChild(desired);
+      }
+    }
+    while (target.children.length > nextItems.length) {
+      target.removeChild(target.children[target.children.length - 1]);
+    }
+  } else {
+    target.replaceChildren();
+    for (const item of nextItems) {
+      target.appendChild(item.el);
+    }
   }
+  restoreFrameClose(target, chrome);
   if (nodes.length === 0) root.setAttribute("hidden", "");
   else root.removeAttribute("hidden");
+  if (activeAction !== null) {
+    const nowActive = doc && doc.activeElement ? doc.activeElement : null;
+    const stillFocused =
+      nowActive &&
+      containsNode(root, nowActive) &&
+      nowActive.dataset &&
+      nowActive.dataset.action === activeAction &&
+      nowActive.disabled !== true;
+    if (!stillFocused) {
+      const match = findActionButton(target, activeAction);
+      if (match && match.disabled !== true && typeof match.focus === "function") {
+        match.focus({ preventScroll: true });
+      }
+    }
+  } else if (nodes.length > 0) {
+    // An empty poll hides the frame, and the first region detaches Close.
+    // Either drop happens before this paint; put Close back when it had the
+    // frame, or when this is the first document and focus is still in it.
+    const nowActive = doc && doc.activeElement ? doc.activeElement : null;
+    const focusStillHere =
+      nowActive == null ||
+      nowActive === doc.body ||
+      nowActive === doc.documentElement ||
+      containsNode(root, nowActive);
+    if (activeClose || (!hadNodes && focusStillHere)) {
+      const close = frameCloseButton(root);
+      if (close && close.disabled !== true && typeof close.focus === "function") {
+        close.focus({ preventScroll: true });
+      }
+    }
+  }
+}
+
+function buttonStillShown(state, button) {
+  return Array.isArray(state.items) && state.items.some((item) => item.el === button);
+}
+
+function reenableConfirmedButtons(state) {
+  if (!state || !Array.isArray(state.items)) return;
+  for (const item of state.items) {
+    const el = item.el;
+    if (!el || !el.dataset || el.dataset.blockDisabled === "true") continue;
+    const tag = String(el.tagName || el.tag || "").toLowerCase();
+    if (tag !== "button") continue;
+    el.disabled = false;
+  }
+}
+
+function ensureButtonStatus(button, doc) {
+  if (button.pressStatus) return button.pressStatus;
+  const status = doc.createElement("span");
+  status.setAttribute("role", "status");
+  button.pressStatus = status;
+  if (typeof button.appendChild === "function") button.appendChild(status);
+  return status;
+}
+
+function containsNode(ancestor, node) {
+  if (!ancestor || !node) return false;
+  if (typeof ancestor.contains === "function") return ancestor.contains(node);
+  if (ancestor === node) return true;
+  if (Array.isArray(ancestor.children)) {
+    for (const child of ancestor.children) {
+      if (containsNode(child, node)) return true;
+    }
+  }
+  return false;
+}
+
+function findActionButton(node, action) {
+  if (!node || !node.children) return null;
+  for (const child of node.children) {
+    const tag = String(child.tagName || child.tag || "").toLowerCase();
+    if (tag === "button" && child.dataset && child.dataset.action === action) {
+      return child;
+    }
+    const nested = findActionButton(child, action);
+    if (nested) return nested;
+  }
+  return null;
+}
+
+function statusNode(root, doc, explicit) {
+  if (explicit) return explicit;
+  if (!doc || typeof doc.getElementById !== "function") return null;
+  const id =
+    typeof root.getAttribute === "function"
+      ? root.getAttribute("aria-describedby")
+      : root["aria-describedby"];
+  return doc.getElementById(id || "home-v2-frame-status");
+}
+
+function clearStatus(root, doc, explicit) {
+  const el = statusNode(root, doc, explicit);
+  if (el) el.textContent = "";
 }
 
 function forgetUrl(url) {
@@ -48,6 +238,35 @@ function forgetUrl(url) {
 
 // The region stays. A poll replaces the document, not the heading, and
 // aria-live stays off so the panel is not read again every tick.
+function frameCloseButton(root) {
+  if (!root || !root.children) return null;
+  for (const child of root.children) {
+    if (child && child.dataset && child.dataset.framePart === "close") return child;
+  }
+  return null;
+}
+
+function takeFrameClose(root) {
+  const kept = [];
+  if (!root || !root.children) return kept;
+  for (const child of Array.from(root.children)) {
+    if (!child || !child.dataset || child.dataset.framePart !== "close") continue;
+    kept.push(child);
+    if (typeof root.removeChild === "function") root.removeChild(child);
+  }
+  return kept;
+}
+
+function restoreFrameClose(root, kept) {
+  if (!root || !kept || kept.length === 0) return;
+  for (let i = kept.length - 1; i >= 0; i -= 1) {
+    const node = kept[i];
+    const first = root.children && root.children[0];
+    if (first && typeof root.insertBefore === "function") root.insertBefore(node, first);
+    else if (typeof root.appendChild === "function") root.appendChild(node);
+  }
+}
+
 function openRegion(root, doc, app) {
   root.setAttribute("role", "region");
   root.setAttribute("aria-live", "off");
@@ -58,6 +277,7 @@ function openRegion(root, doc, app) {
     if (child.dataset && child.dataset.framePart === "body") body = child;
   }
   if (!heading || !body) {
+    const chrome = takeFrameClose(root);
     root.replaceChildren();
     heading = box(doc.createElement("h2"));
     heading.dataset.framePart = "heading";
@@ -65,6 +285,7 @@ function openRegion(root, doc, app) {
     body.dataset.framePart = "body";
     root.appendChild(heading);
     root.appendChild(body);
+    restoreFrameClose(root, chrome);
   }
   if (heading.textContent !== app) heading.textContent = app;
   if (!heading.id) heading.id = (root.id || "home-v2-frame") + "-name";
@@ -113,30 +334,52 @@ function paintBlock(doc, block, read, depth = 1) {
   if (kind === "button") {
     const button = spans(doc.createElement("button"), block.spans, doc);
     button.type = "button";
-    button.disabled = block.disabled !== false || !read.press || typeof block.action !== "string";
-    const status = doc.createElement("span");
-    status.setAttribute("role", "status");
-    button.onclick = async () => {
-      if (button.disabled || !read.current()) return;
+    button.setAttribute("type", "button");
+    button.dataset.action = String(block.action == null ? "" : block.action);
+    button.dataset.blockDisabled = block.disabled === true ? "true" : "false";
+    button.disabled = block.disabled === true;
+    const onPress = async () => {
+      if (button.disabled) return;
+      const state = painted.get(read.root);
+      if (!state || !buttonStillShown(state, button)) return;
+      if (typeof state.authorized === "function" && !state.authorized()) return;
+      if (typeof state.press !== "function") return;
+      // A second click before the answer must not send another press.
       button.disabled = true;
-      status.textContent = "";
+      if (button.pressStatus) button.pressStatus.textContent = "";
       try {
-        await read.press(block.action);
+        const result = await state.press({
+          app: state.app,
+          revision: state.revision,
+          action: button.dataset.action,
+        });
+        const latest = painted.get(read.root);
+        if (!latest || !buttonStillShown(latest, button)) return;
+        if (typeof latest.authorized === "function" && !latest.authorized()) return;
+        // The frame handler owns a 204 or a 409 and leaves the button usable.
+        // A press that only confirms delivery stays disabled until a new revision.
+        if (result && result.handled) {
+          button.disabled = button.dataset.blockDisabled === "true";
+          return;
+        }
+        button.disabled = true;
       } catch (error) {
-        if (!read.current()) return;
+        const latest = painted.get(read.root);
+        if (!latest || !buttonStillShown(latest, button)) return;
         // A lost reply is ambiguous. A manual retry uses the same revision
         // and action, so the Runtime can refuse a press it already delivered.
-        const retry = !error?.status || error.status === 503;
-        button.disabled = !retry;
+        const retry = !error || error.status == null || error.status === 503;
+        button.disabled = !retry || button.dataset.blockDisabled === "true";
+        const status = ensureButtonStatus(button, doc);
         status.textContent = retry
           ? "Home could not confirm this action. Try again."
           : "This action is no longer available.";
       }
     };
-    const wrapper = box(doc.createElement("div"));
-    wrapper.appendChild(button);
-    wrapper.appendChild(status);
-    return wrapper;
+    if (typeof button.addEventListener === "function") {
+      button.addEventListener("click", onPress);
+    }
+    return button;
   }
   return spans(doc.createElement("p"), [], doc);
 }
@@ -324,10 +567,72 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
   const deadlineMs = options.deadlineMs == null ? 1500 : options.deadlineMs;
   let failures = 0;
   let busy = false;
+  let again = false;
+  let lastApp = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
   const hidden = () => {
     if (typeof options.hidden === "function") return options.hidden();
     return typeof document !== "undefined" && document.hidden;
   };
+  const setStatus = (message) => {
+    const el = statusNode(root, root && root.ownerDocument, options.status);
+    if (el) el.textContent = message;
+  };
+  const repoll = () => {
+    if (hidden()) return;
+    if (busy) {
+      again = true;
+      return;
+    }
+    tick();
+  };
+  const handlePress =
+    typeof options.press === "function"
+      ? async (payload) => {
+          const currentApp = () =>
+            root.dataset && root.dataset.app ? String(root.dataset.app) : "";
+          const handled = { handled: true };
+          if (!payload || !payload.app || currentApp() !== payload.app) return handled;
+          try {
+            const answer = await Promise.resolve(options.press(payload));
+            if (currentApp() !== payload.app) return handled;
+            const status =
+              answer && typeof answer.status === "number"
+                ? answer.status
+                : answer && answer.ok
+                  ? 204
+                  : 0;
+            const rawText =
+              answer && typeof answer.text === "function"
+                ? await answer.text().catch(() => "")
+                : answer && typeof answer.text === "string"
+                  ? answer.text
+                  : "";
+            const text = rawText.trim();
+            if (status === 204 || (answer && answer.ok)) {
+              setStatus("");
+              repoll();
+              return handled;
+            }
+            if (status === 409) {
+              const lower = text.toLowerCase();
+              if (lower.includes("revision")) {
+                setStatus("This document changed; it will refresh.");
+                repoll();
+                return handled;
+              }
+              if (lower.includes("already pressed")) {
+                setStatus("That button was already pressed.");
+                return handled;
+              }
+            }
+            setStatus(text || "Could not complete that action. Try again.");
+          } catch {
+            if (currentApp() !== payload.app) return handled;
+            setStatus("Could not reach Home. Try again.");
+          }
+          return handled;
+        }
+      : undefined;
   const tick = async () => {
     if (hidden() || busy) return;
     busy = true;
@@ -337,7 +642,12 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
     // app while the read is in flight drops the late answer, so its blocks
     // and its picture reads stay under the app that started them.
     const app = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
-    const authorized = options.checkAuthority?.();
+    if (app !== lastApp) {
+      lastApp = app;
+      setStatus("");
+    }
+    const authorized =
+      typeof options.checkAuthority === "function" ? options.checkAuthority() : undefined;
     try {
       const frame = await Promise.race([
         Promise.resolve(readFrame(controller ? controller.signal : undefined)),
@@ -350,16 +660,23 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
       ]);
       failures = 0;
       const current = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
-      if (current !== app || (authorized && !authorized())) return;
-      paintFrame(root, frame, options.readImage, options.press, authorized);
+      if (current !== app || (typeof authorized === "function" && !authorized())) return;
+      paintFrame(root, frame, options.readImage, handlePress, authorized);
     } catch {
       failures += 1;
-      if (failures >= 2) paintFrame(root, { nodes: [] }, options.readImage);
+      if (failures >= 2) {
+        paintFrame(root, { revision: 0, nodes: [] }, options.readImage, handlePress, authorized);
+      }
     } finally {
       clearDeadline(timer);
       busy = false;
+      if (again && !hidden()) {
+        again = false;
+        tick();
+      }
     }
   };
+  if (typeof options.onRefresh === "function") options.onRefresh(repoll);
   tick();
   const poll = schedulePoll(tick, intervalMs);
   if (typeof document !== "undefined" && typeof options.hidden !== "function") {

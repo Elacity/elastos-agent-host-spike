@@ -526,6 +526,7 @@ fn hook6_stage_writes_the_slot_and_run_starts_by_fingerprint_today() {
         &[
             &join(&["with_providers_", "and_component"]),
             &join(&["configure_capsule_", "admission"]),
+            &join(&["configure_home_capsule_", "admission"]),
             &registration_or_answer[0],
             &registration_or_answer[1],
             &registration_or_answer[2],
@@ -538,6 +539,8 @@ fn hook6_stage_writes_the_slot_and_run_starts_by_fingerprint_today() {
         &[
             "check_bundle_signature",
             "configure_capsule_admission",
+            "configure_capsule_admission_at",
+            "configure_home_capsule_admission",
             "run_by_bundle",
             "run_by_bundle_observed",
             "start_by_bundle",

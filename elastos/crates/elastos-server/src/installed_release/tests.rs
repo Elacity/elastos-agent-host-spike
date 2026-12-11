@@ -866,11 +866,20 @@ impl Fixture {
     }
 
     pub(crate) fn bind_components(&mut self) {
+        self.bind_components_with_records(false);
+    }
+
+    pub(crate) fn bind_components_with_records(&mut self, include_records: bool) {
         let components = fs::read(self.data.join("components.json")).unwrap();
         let mut release: Value = serde_json::from_slice(&self.release).unwrap();
         release["payload"]["platforms"][crate::update::detect_release_platform()]["components"] =
             descriptor(&components);
-        self.release = signed(release["payload"].take(), "elastos.release.v1", 71);
+        let mut payload = release["payload"].take();
+        if include_records {
+            let records = crate::capsule_record::records_matching_components(&components, &key(71));
+            payload = crate::capsule_record::with_record_fields(payload, records);
+        }
+        self.release = signed(payload, "elastos.release.v1", 71);
         let mut head: Value = serde_json::from_slice(&self.head).unwrap();
         head["payload"]["latest_release_cid"] = json!(raw_cid(&self.release));
         head["payload"]["release_sha256"] = json!(hex::encode(Sha256::digest(&self.release)));

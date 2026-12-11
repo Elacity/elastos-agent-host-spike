@@ -607,7 +607,7 @@ Escape, or picking an item closes it. It is bound by markup alone
 | Capsule | Phone layout |
 | --- | --- |
 | Marketplace | sidebar is the push drawer; the page title leads with its toggle; row actions keep their 28 px pill inside a 44 px target |
-| Documents | the editor takes the full width; the document list is the push drawer; no Split view; Write/Read and Save in one row, the other actions in a More menu |
+| Documents | Home renders the selected text file as typed blocks with Outline and Document buttons; the web editor is retired |
 | Library | one header block: navigation row with the folder as title, Favorites as a sliding chip row; Search takes the navigation row; the icons/details toggle is two 44 px segments; status floats as a pill |
 | System | menu button on the leading edge, on the page title's line, leads the push drawer at every phone width |
 | Inbox | the filters (the phone bar has no app menu) return as a two-segment row above the list; the request list is as tall as its requests (capped at 40 dvh); the detail follows directly |

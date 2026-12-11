@@ -72,6 +72,9 @@ fn take_planted_host_panic() -> bool {
 /// The status of an activation that answered `starting` and whose worker has
 /// not yet reported that the guest entered `run`.
 pub const CAPSULE_STARTING: &str = "starting";
+/// Dock and Launcher name the Documents capsule. A document open names a file.
+pub(crate) const DOCUMENTS_LAUNCH_REQUIRES_DOCUMENT: &str =
+    "documents launch requires a selected document";
 /// The status of an activation whose guest entered `run`.
 pub const CAPSULE_RUNNING: &str = "running";
 /// The status of an activation that ended.
@@ -489,6 +492,12 @@ pub struct Runtime {
     /// a turn.
     live_runs: Arc<StdMutex<AgentLiveRuns>>,
     launch_turns: Arc<StdMutex<HashMap<String, LaunchTurn>>>,
+    /// One Documents open at a time for each person. Held from the replacement
+    /// of that person's live Documents residents through registration of the
+    /// new one, so two opens cannot both observe the old set and both stay.
+    /// Lock order: this turn, then `agent_launches` when a replaced resident
+    /// is stopped. Nothing takes this turn while `agent_launches` is held.
+    documents_turns: Arc<StdMutex<HashMap<[u8; 32], LaunchTurn>>>,
     /// Off takes this gate, raises the plane or one agent's generation and
     /// marks new Starts refused, then lets the gate go before it stops. A
     /// Start reads the generation under the gate, loads outside it, and
@@ -1187,6 +1196,12 @@ impl ActivationStop {
     fn any_open(&self) -> bool {
         let calls = self.calls.lock().unwrap_or_else(|err| err.into_inner());
         !calls.open.is_empty()
+    }
+
+    /// A stop is staged while a ticket is open, and committed once the flag
+    /// is raised. The watcher may still be writing `ended_at`.
+    fn is_stopping(&self) -> bool {
+        self.flag.requested.load(Ordering::Acquire) || self.any_open()
     }
 
     fn withdraw(&self, id: u64) {
@@ -2354,6 +2369,7 @@ impl Runtime {
             plan_book: new_plan_book(),
             live_runs: Arc::new(StdMutex::new(AgentLiveRuns::default())),
             launch_turns: Arc::new(StdMutex::new(HashMap::new())),
+            documents_turns: Arc::new(StdMutex::new(HashMap::new())),
             start_epoch: Arc::new(tokio::sync::Mutex::new(StartEpoch::default())),
             admitted_loads: StdMutex::new(HashMap::new()),
             component_provider: None,
@@ -2391,6 +2407,7 @@ impl Runtime {
             plan_book: new_plan_book(),
             live_runs: Arc::new(StdMutex::new(AgentLiveRuns::default())),
             launch_turns: Arc::new(StdMutex::new(HashMap::new())),
+            documents_turns: Arc::new(StdMutex::new(HashMap::new())),
             start_epoch: Arc::new(tokio::sync::Mutex::new(StartEpoch::default())),
             admitted_loads: StdMutex::new(HashMap::new()),
             host_state: component_provider
@@ -2592,16 +2609,24 @@ impl Runtime {
                 host_state: Some(self.host_state()),
                 plan_book: Arc::clone(&self.plan_book),
             };
+            // The provider owns the hostcall. A weak reference lets it release the closure.
+            let launch_provider = Arc::downgrade(component);
             let host_handle = tokio::runtime::Handle::current();
             let bridge_call: BridgeHostcallAsync =
                 Arc::new(move |line, capsule_id, principal_id| {
                     let ctx = Self::component_bridge_context(&tables, capsule_id, principal_id);
                     let line = line.to_string();
+                    let launch_provider = launch_provider.clone();
                     Box::pin(async move {
+                        let component = launch_provider.upgrade();
                         let response =
-                            crate::resource_bridge::handle_component_resource_request(&line, ctx)
-                                .await
-                                .map_err(|err| err.to_string())?;
+                            crate::resource_bridge::handle_component_resource_request_with_launch(
+                                &line,
+                                ctx,
+                                component.as_deref(),
+                            )
+                            .await
+                            .map_err(|err| err.to_string())?;
                         serde_json::to_string(&response).map_err(|err| err.to_string())
                     })
                         as std::pin::Pin<
@@ -2699,8 +2724,39 @@ impl Runtime {
         trusted_keys: &[String],
         dev_mode: bool,
     ) -> Result<()> {
+        self.configure_capsule_admission_at(data_dir, None, trusted_keys, dev_mode)
+            .await
+    }
+
+    pub async fn configure_home_capsule_admission(
+        &self,
+        data_dir: &Path,
+        trusted_keys: &[String],
+        dev_mode: bool,
+    ) -> Result<()> {
+        #[cfg(unix)]
+        let parent = crate::installed_release::verified_managed_home_capsule_parent(data_dir)
+            .map_err(|e| ElastosError::InvalidManifest(e.to_string()))?;
+        #[cfg(not(unix))]
+        let parent: Option<PathBuf> = None;
+        self.configure_capsule_admission_at(data_dir, parent.as_deref(), trusted_keys, dev_mode)
+            .await
+    }
+
+    async fn configure_capsule_admission_at(
+        &self,
+        data_dir: &Path,
+        verified_parent: Option<&Path>,
+        trusted_keys: &[String],
+        dev_mode: bool,
+    ) -> Result<()> {
         let installed = crate::setup::installed_release_source(data_dir)
             .map_err(|e| ElastosError::InvalidManifest(e.to_string()))?;
+        if verified_parent.is_some() && installed.is_none() {
+            return Err(ElastosError::InvalidManifest(
+                "managed Home child lost its projected release".into(),
+            ));
+        }
         let mut verifier = SignatureVerifier::new();
         for key in trusted_keys {
             verifier.add_trusted_key_hex(key)?;
@@ -2720,7 +2776,9 @@ impl Runtime {
         }
         let trusted_key_count = verifier.trusted_key_count();
         let unsigned = match (installed, dev_mode) {
-            (Some(_), _) => UnsignedCapsules::InstalledRelease(data_dir.to_path_buf()),
+            (Some(_), _) => UnsignedCapsules::InstalledRelease(
+                verified_parent.unwrap_or(data_dir).to_path_buf(),
+            ),
             (None, true) => UnsignedCapsules::Allowed,
             (None, false) => UnsignedCapsules::Refused(Some(data_dir.to_path_buf())),
         };
@@ -4262,6 +4320,14 @@ impl Runtime {
                 "document launch requires the Documents Bus v2 capsule".into(),
             ));
         }
+        if document_uri.is_none()
+            && manifest.name == "documents"
+            && manifest.bus_contract.as_deref() == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
+        {
+            return Err(ElastosError::InvalidManifest(
+                DOCUMENTS_LAUNCH_REQUIRES_DOCUMENT.into(),
+            ));
+        }
         if grant_name.is_some_and(|name| manifest.name != name) {
             return Err(ElastosError::InvalidManifest(
                 "launch grant mismatch".into(),
@@ -5155,6 +5221,168 @@ impl Runtime {
         Ok(())
     }
 
+    async fn live_documents(&self, principal: &str) -> Vec<RunningCapsuleInfo> {
+        self.live_documents_matching(|id| id == principal).await
+    }
+
+    async fn live_documents_matching<F>(&self, matches_principal: F) -> Vec<RunningCapsuleInfo>
+    where
+        F: Fn(&str) -> bool,
+    {
+        self.list_capsules()
+            .await
+            .into_iter()
+            .filter(|capsule| {
+                capsule.name == "documents"
+                    && capsule.principal.as_deref().is_some_and(&matches_principal)
+                    && capsule.ended_at.is_none()
+                    && matches!(capsule.status.as_str(), "starting" | "running")
+            })
+            .collect()
+    }
+
+    async fn stop_documents_residents(&self, principal: &str) -> Result<()> {
+        let live = self.live_documents(principal).await;
+        for info in live {
+            self.stop_capsule_with_reason(&info.id, "replaced").await?;
+        }
+        Ok(())
+    }
+
+    /// The turn this person's Documents opens share. A turn that only the map
+    /// still holds is dropped, except the principal being asked for.
+    fn documents_turn_for_principal(&self, key: [u8; 32]) -> LaunchTurn {
+        let mut turns = self
+            .documents_turns
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        turns.retain(|id, turn| *id == key || Arc::strong_count(turn) > 1);
+        turns
+            .entry(key)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    /// The turn for this person's Documents opens, when this start is one.
+    /// Other capsules do not take it. The caller holds it across replacement
+    /// and registration, then drops it.
+    fn documents_resident_turn(
+        &self,
+        handle: &CapsuleHandle,
+        principal: Option<&str>,
+    ) -> Option<LaunchTurn> {
+        if handle.manifest.name != "documents"
+            || handle.manifest.bus_contract.as_deref()
+                != Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
+        {
+            return None;
+        }
+        let principal = principal?;
+        Some(self.documents_turn_for_principal(BridgePrincipal::turn_key_for_id(principal)))
+    }
+
+    /// A document open replaces every live Documents resident for this person.
+    /// The activation being started is not registered yet, so it is not stopped.
+    async fn replace_documents_resident(
+        &self,
+        handle: &CapsuleHandle,
+        principal: Option<&str>,
+    ) -> Result<()> {
+        if handle.manifest.name != "documents"
+            || handle.manifest.bus_contract.as_deref()
+                != Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
+        {
+            return Ok(());
+        }
+        let Some(component) = &self.component_provider else {
+            return Ok(());
+        };
+        if component.launch_document(&handle.id).await.is_none() {
+            return Ok(());
+        }
+        let Some(principal) = principal else {
+            return Ok(());
+        };
+        self.stop_documents_residents(principal).await
+    }
+
+    fn activation_is_stopping(&self, id: &str) -> bool {
+        self.activation_stops
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(id)
+            .is_some_and(|stop| stop.is_stopping())
+    }
+
+    /// A resident that is still starting or running, and whose stop is neither
+    /// open nor committed. An ended row stays listed for retention, so a
+    /// launch must not treat that row as live.
+    async fn live_unstopping_capsule(&self, id: &str) -> Option<RunningCapsuleInfo> {
+        if let Some(component) = &self.component_provider {
+            component.reap_joined_residents().await;
+        }
+        let (info, removed, stopping) = {
+            let mut capsules = self.running_capsules.write().await;
+            let removed = prune_ended(&mut capsules, std::time::Instant::now());
+            let info = capsules.get(id).cloned();
+            let stopping = self
+                .activation_stops
+                .read()
+                .unwrap_or_else(|err| err.into_inner())
+                .get(id)
+                .is_some_and(|stop| stop.is_stopping());
+            (info, removed, stopping)
+        };
+        self.purge_unknown_sessions(&removed);
+        info.filter(|info| {
+            info.ended_at.is_none()
+                && matches!(info.status.as_str(), CAPSULE_STARTING | CAPSULE_RUNNING)
+                && !stopping
+        })
+    }
+
+    /// Dock and Launcher name the capsule, not a file. Keep one live resident
+    /// when the person already has one. Keep the one whose frame is showing.
+    /// This holds the person's Documents turn, the same turn a file open holds
+    /// while it replaces that resident, and it will not return a resident
+    /// whose stop is open or committed.
+    pub(crate) async fn reuse_documents_resident(
+        &self,
+        principal: &crate::resource_bridge::BridgePrincipal,
+    ) -> Result<Option<RunningCapsuleInfo>> {
+        let turn = self.documents_turn_for_principal(principal.turn_key());
+        let _documents_guard = turn.lock().await;
+        let live = self
+            .live_documents_matching(|id| principal.same_id(id))
+            .await;
+        let running: Vec<_> = live
+            .into_iter()
+            .filter(|info| !self.activation_is_stopping(&info.id))
+            .collect();
+        if running.is_empty() {
+            return Ok(None);
+        }
+        let mut keep = running[running.len() - 1].clone();
+        if let Some(component) = &self.component_provider {
+            for info in running.iter().rev() {
+                if component
+                    .read_v2_frame(info.principal.as_deref(), &info.id)
+                    .await
+                    .is_some()
+                {
+                    keep = info.clone();
+                    break;
+                }
+            }
+        }
+        for info in &running {
+            if info.id != keep.id {
+                self.stop_capsule_with_reason(&info.id, "replaced").await?;
+            }
+        }
+        Ok(self.live_unstopping_capsule(&keep.id).await)
+    }
+
     /// The end of every start, and the one place in this file that fills a
     /// capsule's ceiling: from the one bounds function, for a start from a
     /// folder and for a start by CID alike. While the activation runs, that
@@ -5224,6 +5452,19 @@ impl Runtime {
         handle.args = args;
 
         if let Some(component) = detached_component {
+            let documents_turn = self.documents_resident_turn(handle, principal_id.as_deref());
+            let _documents_guard = match documents_turn.as_ref() {
+                Some(turn) => Some(turn.lock().await),
+                None => None,
+            };
+            self.replace_documents_resident(handle, principal_id.as_deref())
+                .await?;
+            // The concurrent-open test yields here. The person's turn is still
+            // held, so the other open cannot pass the resident check yet.
+            #[cfg(test)]
+            if tests::documents_register_should_yield() {
+                tokio::task::yield_now().await;
+            }
             let id = handle.id.clone();
             self.register_capsule(RunningCapsuleInfo {
                 id: id.0.clone(),
@@ -5249,6 +5490,7 @@ impl Runtime {
                 component,
                 held.expect("detached context"),
             );
+            drop(_documents_guard);
             return Ok(());
         }
 
@@ -5267,11 +5509,19 @@ impl Runtime {
         principal_id: Option<String>,
         model_admission: Option<AgentModelCeiling>,
     ) {
+        let mut ceiling = handle.manifest.resource_authority_bounds();
+        if let Some(component) = &self.component_provider {
+            if let Some(uri) = component.launch_document(&handle.id).await {
+                // The verified launch owns exactly one read, independently of
+                // the package ceiling. It grants neither siblings nor writes.
+                ceiling.push(AuthorityBound {
+                    resource: uri,
+                    actions: Some(vec![elastos_common::AskAction::Read]),
+                });
+            }
+        }
         if let Ok(mut bounds) = self.bridge_manifest_capabilities.write() {
-            bounds.insert(
-                handle.id.0.clone(),
-                handle.manifest.resource_authority_bounds(),
-            );
+            bounds.insert(handle.id.0.clone(), ceiling);
         }
         if let Some(admission) = model_admission {
             self.bridge_model_token_ceilings
@@ -6229,12 +6479,37 @@ pub(crate) mod tests {
         Provider, ProviderError, ProviderRegistry, ResourceRequest, ResourceResponse,
     };
     use elastos_storage::providers::LocalFSProvider;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::sync::Mutex;
     use wasm_encoder::{
         Component, ComponentImportSection, ComponentTypeRef as EncodedComponentTypeRef,
         ComponentTypeSection, InstanceType,
     };
+
+    pub(super) fn documents_register_should_yield() -> bool {
+        DOCUMENTS_REGISTER_YIELD.load(Ordering::SeqCst)
+    }
+
+    static DOCUMENTS_REGISTER_YIELD: AtomicBool = AtomicBool::new(false);
+
+    // Its only caller, documents_concurrent_opens_keep_one_resident_and_a_frame, is Unix-only.
+    #[cfg(unix)]
+    struct DocumentsRegisterYieldGuard;
+
+    #[cfg(unix)]
+    impl Drop for DocumentsRegisterYieldGuard {
+        fn drop(&mut self) {
+            DOCUMENTS_REGISTER_YIELD.store(false, Ordering::SeqCst);
+        }
+    }
+
+    #[cfg(unix)]
+    impl DocumentsRegisterYieldGuard {
+        fn arm() -> Self {
+            DOCUMENTS_REGISTER_YIELD.store(true, Ordering::SeqCst);
+            Self
+        }
+    }
 
     #[test]
     fn the_host_panic_plant_starts_clear() {
@@ -10855,6 +11130,969 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
         }
+    }
+
+    /// Lima's host toolchain compiles these tests and does not install the
+    /// guest target. A Mac toolchain already has it. The build uses that
+    /// same sysroot, in its own directories, so the host test compile is left
+    /// alone.
+    #[cfg(unix)]
+    fn build_documents_component(source: &Path, out_dir: &Path) {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let sysroot = std::process::Command::new("rustc")
+            .args(["--print", "sysroot"])
+            .current_dir(&repo)
+            .output()
+            .expect("rustc prints its sysroot");
+        assert!(
+            sysroot.status.success(),
+            "rustc --print sysroot failed: {}",
+            String::from_utf8_lossy(&sysroot.stderr)
+        );
+        let root = String::from_utf8_lossy(&sysroot.stdout);
+        let root = root.trim();
+        let installed = Path::new(root)
+            .join("lib/rustlib/wasm32-unknown-unknown")
+            .is_dir();
+        if !installed {
+            let added = std::process::Command::new("rustup")
+                .args(["target", "add", "wasm32-unknown-unknown"])
+                .current_dir(&repo)
+                .output()
+                .expect("rustup target add");
+            assert!(
+                added.status.success(),
+                "wasm32-unknown-unknown is missing from {root} and rustup could not add it\n{}",
+                String::from_utf8_lossy(&added.stderr)
+            );
+        }
+        let output = std::process::Command::new("bash")
+            .arg(source.join("../../scripts/build-component-capsule.sh"))
+            .arg(source)
+            .current_dir(&repo)
+            .env("COMPONENT_CAPSULE_OUT_DIR", out_dir)
+            .env("CARGO_TARGET_DIR", out_dir.join("cargo-target"))
+            .env("CARGO_BUILD_BUILD_DIR", out_dir.join("cargo-build"))
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env_remove("RUSTC")
+            .output()
+            .expect("start the Documents component build");
+        assert!(
+            output.status.success(),
+            "Documents component build failed\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// Exercise the shipped guest against the real bridge and protected object
+    /// storage, with the same per-document launch binding as Home.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn documents_launch_reads_selected_text_and_refuses_other_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let principal = "person:local:documents-reader";
+        crate::auth::store_test_human_principal(temp.path(), principal);
+        let root = crate::auth::store_test_principal_root_protection(temp.path(), principal)
+            .localhost_root;
+        let uri = format!("{root}/Documents/selected.md");
+        let other = format!("{root}/Documents/other.md");
+        let pattern = format!("{root}/Documents/selected*.md");
+        for (name, body) in [
+            (&uri, "# Real launched document\n\nThe selected body."),
+            (&other, "Private sibling"),
+            (&pattern, "A literal wildcard filename"),
+        ] {
+            let path = elastos_common::localhost::rooted_localhost_fs_path(
+                temp.path(),
+                name.strip_prefix("localhost://").unwrap(),
+            )
+            .unwrap();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            crate::auth::write_principal_root_object(
+                temp.path(),
+                principal,
+                &root,
+                name,
+                &path,
+                body.as_bytes(),
+            )
+            .unwrap();
+        }
+        assert!(crate::documents::authorize_launch_uri(temp.path(), principal, &uri).is_ok());
+        assert!(crate::documents::authorize_launch_uri(temp.path(), principal, &pattern).is_err());
+        let storage = Arc::new(
+            LocalFSProvider::new(temp.path().join("storage"))
+                .await
+                .unwrap(),
+        );
+        let component = Arc::new(ComponentProvider::new());
+        let runtime =
+            Runtime::with_providers_and_component(storage, Vec::new(), Some(component.clone()));
+        let audit = Arc::new(AuditLog::new());
+        let capabilities = Arc::new(CapabilityManager::new(
+            Arc::new(CapabilityStore::new()),
+            audit.clone(),
+            Arc::new(MetricsManager::new()),
+        ));
+        let pending =
+            Arc::new(elastos_runtime::capability::pending::PendingRequestStore::new(audit));
+        let registry = Arc::new(ProviderRegistry::new());
+        runtime
+            .set_provider_registry(
+                registry.clone(),
+                capabilities.clone(),
+                pending.clone(),
+                temp.path().into(),
+            )
+            .await;
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capsules/documents");
+        // The component is generated, so a clean checkout has only its source.
+        // Build the real guest into this test's directory. The source tree stays
+        // as it was, including when the wasm file is absent.
+        let source_wasm = source.join("documents.component.wasm");
+        let before = std::fs::read(&source_wasm).ok();
+        let built = temp.path().join("component-build");
+        std::fs::create_dir_all(&built).unwrap();
+        build_documents_component(&source, &built);
+        assert_eq!(
+            std::fs::read(&source_wasm).ok(),
+            before,
+            "cargo test rewrote the source component"
+        );
+        let manifest: CapsuleManifest =
+            serde_json::from_slice(&std::fs::read(source.join("capsule.json")).unwrap()).unwrap();
+        assert!(manifest.resource_authority_bounds().is_empty());
+        let bytes = std::fs::read(built.join(&manifest.entrypoint)).unwrap();
+        let probe = component
+            .load_admitted(bytes.clone(), manifest.clone())
+            .await
+            .unwrap();
+        component
+            .set_launch_document(&probe.id, uri.clone())
+            .await
+            .unwrap();
+        let probe_ctx = crate::resource_bridge::BridgeContext {
+            provider_registry: registry.clone(),
+            capability_manager: capabilities.clone(),
+            pending_store: pending.clone(),
+            capsule_id: probe.id.0.clone(),
+            session_id: probe.id.0.clone(),
+            principal_id: Some(principal.into()),
+            manifest_capabilities: vec![elastos_common::AuthorityBound {
+                resource: uri.clone(),
+                actions: Some(vec![elastos_common::AskAction::Read]),
+            }],
+            data_dir: Some(temp.path().into()),
+            launch: None,
+            model_token_ceiling: None,
+            model_budget: None,
+            stop: None,
+            host_state: Some(component.host_state()),
+            plan_book: None,
+        };
+        let first_grant = crate::resource_bridge::handle_component_resource_request_with_launch(
+            &serde_json::json!({
+                "id": 1,
+                "request": {
+                    "type": "request_capability",
+                    "resource": &uri,
+                    "action": "read",
+                    "reason": "show this document"
+                }
+            })
+            .to_string(),
+            probe_ctx.clone(),
+            Some(&component),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            first_grant["response"]["type"], "capability_token",
+            "{first_grant}"
+        );
+        assert_eq!(first_grant["response"]["max_uses"], 1, "{first_grant}");
+        assert!(component.launch_document(&probe.id).await.is_none());
+        let second_grant = crate::resource_bridge::handle_component_resource_request_with_launch(
+            &serde_json::json!({
+                "id": 2,
+                "request": {
+                    "type": "request_capability",
+                    "resource": &uri,
+                    "action": "read",
+                    "reason": "read it again"
+                }
+            })
+            .to_string(),
+            probe_ctx,
+            Some(&component),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            second_grant["response"]["code"], "document_read_spent",
+            "{second_grant}"
+        );
+        component.stop(&probe).await.unwrap();
+        let mut handle = component
+            .load_admitted(bytes.clone(), manifest.clone())
+            .await
+            .unwrap();
+        component
+            .set_launch_document(&handle.id, uri.clone())
+            .await
+            .unwrap();
+        runtime
+            .start_loaded(
+                component.clone(),
+                &mut handle,
+                Vec::new(),
+                Some(principal.into()),
+                None,
+                LaunchMode::Detached,
+            )
+            .await
+            .unwrap();
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(frame) = component
+                    .read_v2_frame(Some(principal), handle.id.as_str())
+                    .await
+                {
+                    break frame;
+                }
+                if let Some(entry) = runtime.get_capsule(handle.id.as_str()).await {
+                    assert!(
+                        entry.ended_at.is_none(),
+                        "guest ended before present: {entry:?}"
+                    );
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let shown = format!("{frame:?}");
+        assert!(shown.contains("Real launched document"), "{shown}");
+        assert!(shown.contains("The selected body."), "{shown}");
+        assert!(!shown.contains("Private sibling"));
+        for (resource, action) in [(&other, "read"), (&uri, "write")] {
+            let ctx = crate::resource_bridge::BridgeContext {
+                provider_registry: registry.clone(),
+                capability_manager: capabilities.clone(),
+                pending_store: pending.clone(),
+                capsule_id: handle.id.0.clone(),
+                session_id: handle.id.0.clone(),
+                principal_id: Some(principal.into()),
+                manifest_capabilities: runtime
+                    .bridge_bounds_for_capsule(handle.id.as_str())
+                    .unwrap(),
+                data_dir: Some(temp.path().into()),
+                launch: None,
+                model_token_ceiling: None,
+                model_budget: None,
+                stop: None,
+                host_state: Some(component.host_state()),
+                plan_book: None,
+            };
+            let answer = crate::resource_bridge::handle_component_resource_request_with_launch(
+                &serde_json::json!({"id": 1, "request": {"type": "request_capability", "resource": resource, "action": action}}).to_string(), ctx, Some(&component),
+            ).await.unwrap();
+            assert_eq!(
+                answer["response"]["code"], "manifest_capability_denied",
+                "{answer}"
+            );
+        }
+        let again = crate::resource_bridge::BridgeContext {
+            provider_registry: registry.clone(),
+            capability_manager: capabilities.clone(),
+            pending_store: pending.clone(),
+            capsule_id: handle.id.0.clone(),
+            session_id: handle.id.0.clone(),
+            principal_id: Some(principal.into()),
+            manifest_capabilities: runtime
+                .bridge_bounds_for_capsule(handle.id.as_str())
+                .unwrap(),
+            data_dir: Some(temp.path().into()),
+            launch: None,
+            model_token_ceiling: None,
+            model_budget: None,
+            stop: None,
+            host_state: Some(component.host_state()),
+            plan_book: None,
+        };
+        let spent = crate::resource_bridge::handle_component_resource_request_with_launch(
+            &serde_json::json!({
+                "id": 3,
+                "request": {
+                    "type": "request_capability",
+                    "resource": &uri,
+                    "action": "read"
+                }
+            })
+            .to_string(),
+            again,
+            Some(&component),
+        )
+        .await
+        .unwrap();
+        assert_eq!(spent["response"]["code"], "document_read_spent", "{spent}");
+        let write_doc = |name: &str, body: &str| {
+            let object = format!("{root}/Documents/{name}");
+            let path = elastos_common::localhost::rooted_localhost_fs_path(
+                temp.path(),
+                object.strip_prefix("localhost://").unwrap(),
+            )
+            .unwrap();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            crate::auth::write_principal_root_object(
+                temp.path(),
+                principal,
+                &root,
+                &object,
+                &path,
+                body.as_bytes(),
+            )
+            .unwrap();
+            object
+        };
+        // Span bytes sit on the old 16,345 present limit. Paragraphs stay
+        // under the 1,000-byte span cap, and the file stays inside the
+        // 16,384-byte read, so the host delivers it and the guest must
+        // truncate it into a frame.
+        let marker = "LARGE DOCUMENT MARKER";
+        let mut fitted = String::new();
+        let mut span = 0usize;
+        let target = 16_345usize;
+        while span < target {
+            let take = (target - span).min(962);
+            if !fitted.is_empty() {
+                fitted.push_str("\n\n");
+            }
+            if span == 0 {
+                fitted.push_str(marker);
+                fitted.push_str(&"b".repeat(take - marker.len()));
+            } else {
+                fitted.push_str(&"b".repeat(take));
+            }
+            span += take;
+        }
+        assert!(fitted.len() <= 16_384, "{}", fitted.len());
+        let large_uri = write_doc("large.txt", &fitted);
+        let mut second = component
+            .load_admitted(bytes.clone(), manifest.clone())
+            .await
+            .unwrap();
+        component
+            .set_launch_document(&second.id, large_uri)
+            .await
+            .unwrap();
+        runtime
+            .start_loaded(
+                component.clone(),
+                &mut second,
+                Vec::new(),
+                Some(principal.into()),
+                None,
+                LaunchMode::Detached,
+            )
+            .await
+            .unwrap();
+        let large = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(frame) = component
+                    .read_v2_frame(Some(principal), second.id.as_str())
+                    .await
+                {
+                    break frame;
+                }
+                if let Some(entry) = runtime.get_capsule(second.id.as_str()).await {
+                    assert!(
+                        entry.ended_at.is_none(),
+                        "guest ended before present: {entry:?}"
+                    );
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let large_shown = format!("{large:?}");
+        assert!(
+            large_shown.contains("LARGE DOCUMENT MARKER"),
+            "{large_shown}"
+        );
+        assert!(
+            large_shown.contains("more content is not shown"),
+            "{large_shown}"
+        );
+        let running: Vec<_> = runtime
+            .list_capsules()
+            .await
+            .into_iter()
+            .filter(|capsule| {
+                capsule.name == "documents"
+                    && capsule.principal.as_deref() == Some(principal)
+                    && capsule.ended_at.is_none()
+                    && matches!(capsule.status.as_str(), "starting" | "running")
+            })
+            .collect();
+        assert_eq!(running.len(), 1, "{running:?}");
+        assert_eq!(running[0].id, second.id.0);
+        assert!(runtime
+            .get_capsule(handle.id.as_str())
+            .await
+            .unwrap()
+            .ended_at
+            .is_some());
+        component
+            .press_v2_frame(
+                Some(principal),
+                second.id.as_str(),
+                large.revision,
+                "view.outline",
+            )
+            .await
+            .unwrap();
+        let outline = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(frame) = component
+                    .read_v2_frame(Some(principal), second.id.as_str())
+                    .await
+                {
+                    let shown = format!("{frame:?}");
+                    if shown.contains("Document outline") {
+                        break shown;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(outline.contains("Document outline"), "{outline}");
+        let mut over_body = String::new();
+        while over_body.len() < 20 * 1024 {
+            let room = (20 * 1024 - over_body.len()).min(900);
+            over_body.push_str(&"c".repeat(room));
+            if over_body.len() < 20 * 1024 {
+                over_body.push_str("\n\n");
+            }
+        }
+        assert!(over_body.len() > 16_384, "{}", over_body.len());
+        let over_uri = write_doc("over.txt", &over_body);
+        let mut third = component.load_admitted(bytes, manifest).await.unwrap();
+        component
+            .set_launch_document(&third.id, over_uri)
+            .await
+            .unwrap();
+        runtime
+            .start_loaded(
+                component.clone(),
+                &mut third,
+                Vec::new(),
+                Some(principal.into()),
+                None,
+                LaunchMode::Detached,
+            )
+            .await
+            .unwrap();
+        let refused = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(frame) = component
+                    .read_v2_frame(Some(principal), third.id.as_str())
+                    .await
+                {
+                    let shown = format!("{frame:?}");
+                    if shown.contains("over the read cap") {
+                        break shown;
+                    }
+                }
+                if let Some(entry) = runtime.get_capsule(third.id.as_str()).await {
+                    assert!(
+                        entry.ended_at.is_none(),
+                        "guest ended on an over-cap read: {entry:?}"
+                    );
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(refused.contains("over the read cap"), "{refused}");
+        let still: Vec<_> = runtime
+            .list_capsules()
+            .await
+            .into_iter()
+            .filter(|capsule| {
+                capsule.name == "documents"
+                    && capsule.principal.as_deref() == Some(principal)
+                    && capsule.ended_at.is_none()
+                    && matches!(capsule.status.as_str(), "starting" | "running")
+            })
+            .collect();
+        assert_eq!(still.len(), 1, "{still:?}");
+        assert_eq!(still[0].id, third.id.0);
+        assert!(runtime
+            .get_capsule(second.id.as_str())
+            .await
+            .unwrap()
+            .ended_at
+            .is_some());
+        let refused_frame = component
+            .read_v2_frame(Some(principal), third.id.as_str())
+            .await
+            .unwrap();
+        component
+            .press_v2_frame(
+                Some(principal),
+                third.id.as_str(),
+                refused_frame.revision,
+                "view.outline",
+            )
+            .await
+            .unwrap();
+        runtime.stop_capsule_by_id(third.id.as_str()).await.unwrap();
+        runtime
+            .stop_capsule_by_id(second.id.as_str())
+            .await
+            .unwrap();
+        runtime
+            .stop_capsule_by_id(handle.id.as_str())
+            .await
+            .unwrap();
+    }
+
+    /// Two Documents opens at once keep one resident and a frame that presses.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn documents_concurrent_opens_keep_one_resident_and_a_frame() {
+        let temp = tempfile::tempdir().unwrap();
+        let principal = "person:local:documents-concurrent";
+        crate::auth::store_test_human_principal(temp.path(), principal);
+        let root = crate::auth::store_test_principal_root_protection(temp.path(), principal)
+            .localhost_root;
+        let storage = Arc::new(
+            LocalFSProvider::new(temp.path().join("storage"))
+                .await
+                .unwrap(),
+        );
+        let component = Arc::new(ComponentProvider::new());
+        let runtime =
+            Runtime::with_providers_and_component(storage, Vec::new(), Some(component.clone()));
+        let audit = Arc::new(AuditLog::new());
+        let capabilities = Arc::new(CapabilityManager::new(
+            Arc::new(CapabilityStore::new()),
+            audit.clone(),
+            Arc::new(MetricsManager::new()),
+        ));
+        let pending =
+            Arc::new(elastos_runtime::capability::pending::PendingRequestStore::new(audit));
+        runtime
+            .set_provider_registry(
+                Arc::new(ProviderRegistry::new()),
+                capabilities,
+                pending,
+                temp.path().into(),
+            )
+            .await;
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capsules/documents");
+        let source_wasm = source.join("documents.component.wasm");
+        let before = std::fs::read(&source_wasm).ok();
+        let built = temp.path().join("component-build");
+        std::fs::create_dir_all(&built).unwrap();
+        build_documents_component(&source, &built);
+        assert_eq!(
+            std::fs::read(&source_wasm).ok(),
+            before,
+            "cargo test rewrote the source component"
+        );
+        let manifest: CapsuleManifest =
+            serde_json::from_slice(&std::fs::read(source.join("capsule.json")).unwrap()).unwrap();
+        let bytes = std::fs::read(built.join(&manifest.entrypoint)).unwrap();
+        let write_doc = |name: &str, body: &str| {
+            let object = format!("{root}/Documents/{name}");
+            let path = elastos_common::localhost::rooted_localhost_fs_path(
+                temp.path(),
+                object.strip_prefix("localhost://").unwrap(),
+            )
+            .unwrap();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            crate::auth::write_principal_root_object(
+                temp.path(),
+                principal,
+                &root,
+                &object,
+                &path,
+                body.as_bytes(),
+            )
+            .unwrap();
+            object
+        };
+        let left_uri = write_doc("left.md", "# Left concurrent\n\nLeft body.\n");
+        let right_uri = write_doc("right.md", "# Right concurrent\n\nRight body.\n");
+        let mut left = component
+            .load_admitted(bytes.clone(), manifest.clone())
+            .await
+            .unwrap();
+        let mut right = component.load_admitted(bytes, manifest).await.unwrap();
+        component
+            .set_launch_document(&left.id, left_uri)
+            .await
+            .unwrap();
+        component
+            .set_launch_document(&right.id, right_uri)
+            .await
+            .unwrap();
+        let _yield = DocumentsRegisterYieldGuard::arm();
+        let (left_end, right_end) = tokio::join!(
+            runtime.start_loaded(
+                component.clone(),
+                &mut left,
+                Vec::new(),
+                Some(principal.into()),
+                None,
+                LaunchMode::Detached,
+            ),
+            runtime.start_loaded(
+                component.clone(),
+                &mut right,
+                Vec::new(),
+                Some(principal.into()),
+                None,
+                LaunchMode::Detached,
+            ),
+        );
+        left_end.unwrap();
+        right_end.unwrap();
+        let live = runtime.live_documents(principal).await;
+        assert_eq!(live.len(), 1, "{live:?}");
+        let survivor = live[0].id.clone();
+        let left_id = left.id.0.clone();
+        let right_id = right.id.0.clone();
+        let (present, absent) = if survivor == left_id {
+            ("Left concurrent", "Right concurrent")
+        } else if survivor == right_id {
+            ("Right concurrent", "Left concurrent")
+        } else {
+            panic!("survivor {survivor} is neither open");
+        };
+        let other = if survivor == left_id {
+            right_id.as_str()
+        } else {
+            left_id.as_str()
+        };
+        let ended = runtime.get_capsule(other).await.unwrap();
+        assert!(ended.ended_at.is_some(), "{ended:?}");
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(frame) = component.read_v2_frame(Some(principal), &survivor).await {
+                    let shown = format!("{frame:?}");
+                    if shown.contains(present) {
+                        break frame;
+                    }
+                }
+                if let Some(entry) = runtime.get_capsule(&survivor).await {
+                    assert!(
+                        entry.ended_at.is_none(),
+                        "survivor ended before present: {entry:?}"
+                    );
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let shown = format!("{frame:?}");
+        assert!(shown.contains(present), "{shown}");
+        assert!(!shown.contains(absent), "{shown}");
+        component
+            .press_v2_frame(Some(principal), &survivor, frame.revision, "view.outline")
+            .await
+            .unwrap();
+        let outline = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(next) = component.read_v2_frame(Some(principal), &survivor).await {
+                    let text = format!("{next:?}");
+                    if text.contains("Document outline") {
+                        break text;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(outline.contains("Document outline"), "{outline}");
+        runtime.stop_capsule_by_id(&survivor).await.unwrap();
+        runtime.stop_capsule_by_id(other).await.unwrap();
+    }
+
+    /// A Documents resident whose watcher is held before it records the end.
+    /// The pause is armed before the watcher starts, so `ended_at` stays empty
+    /// through a stop that is staged and then committed.
+    #[cfg(unix)]
+    async fn start_documents_resident_paused_at_outcome(
+    ) -> (Arc<Runtime>, CapsuleHandle, tempfile::TempDir, WatchHold) {
+        let temp = tempfile::tempdir().unwrap();
+        let storage = Arc::new(
+            LocalFSProvider::new(temp.path().to_path_buf())
+                .await
+                .unwrap(),
+        );
+        let component = Arc::new(ComponentProvider::new());
+        let runtime =
+            Runtime::with_providers_and_component(storage, Vec::new(), Some(component.clone()));
+        let pause = runtime.arm_watch_pause_for_test("outcome");
+        let mut manifest: CapsuleManifest =
+            serde_json::from_str(&component_manifest_json("documents")).unwrap();
+        manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
+        manifest.wit_world_sha256 = Some(elastos_bus_v2_wit_sha256());
+        let handle = component
+            .load_admitted(v2_home_bytes("stay"), manifest)
+            .await
+            .unwrap();
+        let id = handle.id.0.clone();
+        runtime
+            .hold_launch_context(&handle, Some("person:local:resident".into()), None)
+            .await;
+        runtime
+            .register_capsule(RunningCapsuleInfo {
+                id: id.clone(),
+                name: "documents".into(),
+                status: CAPSULE_STARTING.to_string(),
+                capsule_type: handle.manifest.capsule_type.clone(),
+                handle: Some(handle.clone()),
+                session_id: id,
+                principal: Some("person:local:resident".into()),
+                cause: None,
+                ended_at: None,
+            })
+            .await;
+        let held = ActivationContextHeld::new(&runtime, &handle, component.clone(), None);
+        runtime.watch_activation(handle.id.clone(), handle.clone(), component, held);
+        (Arc::new(runtime), handle, temp, pause)
+    }
+
+    /// A direct stop, staged and then committed, is not a resident Dock can
+    /// launch. The row is still `running` with no `ended_at` in both windows.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reuse_documents_resident_refuses_a_stop_in_progress() {
+        let principal = "person:local:resident";
+        let (runtime, handle, _temp, pause) = start_documents_resident_paused_at_outcome().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), pause.entered.notified())
+            .await
+            .expect("the watcher did not reach the outcome");
+        let id = handle.id.0.clone();
+        let running = runtime.get_capsule(&id).await.unwrap();
+        assert_eq!(running.status, CAPSULE_RUNNING);
+        assert!(running.ended_at.is_none());
+        let person = BridgePrincipal::for_test(principal);
+        let hold = runtime.arm_provider_stop_hold(&id);
+        let gate = runtime.arm_committed_stop_gate(&id);
+        let stopping = Arc::clone(&runtime);
+        let stop_id = id.clone();
+        let task =
+            tokio::spawn(async move { stopping.stop_capsule_with_reason(&stop_id, "user").await });
+        tokio::time::timeout(std::time::Duration::from_secs(5), hold.entered())
+            .await
+            .expect("the stop did not reach the provider");
+        let staged = runtime.get_capsule(&id).await.unwrap();
+        assert_eq!(staged.status, CAPSULE_RUNNING);
+        assert!(staged.ended_at.is_none(), "{staged:?}");
+        assert!(!runtime.activation_stop_requested_for_test(&id));
+        let reused = runtime.reuse_documents_resident(&person).await.unwrap();
+        assert!(reused.is_none(), "a staged stop was launched: {reused:?}");
+        hold.release_one();
+        tokio::time::timeout(std::time::Duration::from_secs(5), gate.entered())
+            .await
+            .expect("the stop did not commit");
+        let committed = runtime.get_capsule(&id).await.unwrap();
+        assert_eq!(committed.status, CAPSULE_RUNNING);
+        assert!(committed.ended_at.is_none(), "{committed:?}");
+        assert!(runtime.activation_stop_requested_for_test(&id));
+        let reused = runtime.reuse_documents_resident(&person).await.unwrap();
+        assert!(
+            reused.is_none(),
+            "a committed stop was launched: {reused:?}"
+        );
+        gate.release();
+        pause.release.notify_one();
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("the stop did not finish")
+            .expect("the stop task")
+            .expect("the stop")
+            .expect("the entry");
+        assert!(ended.ended_at.is_some(), "{ended:?}");
+    }
+
+    /// The showing frame belongs to a stopping resident. Reuse keeps the
+    /// other running resident through both the staged and committed stop.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reuse_documents_resident_skips_stopping_frame_owner() {
+        let principal = "person:local:resident";
+        let (runtime, stopping, _temp, pause) = start_documents_resident_paused_at_outcome().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), pause.entered.notified())
+            .await
+            .expect("the watcher did not reach the outcome");
+        let component = runtime.component_provider.as_ref().unwrap().clone();
+        let mut healthy = component
+            .load_admitted(v2_home_bytes("stay"), stopping.manifest.clone())
+            .await
+            .unwrap();
+        runtime
+            .start_loaded(
+                component.clone(),
+                &mut healthy,
+                Vec::new(),
+                Some(principal.into()),
+                None,
+                LaunchMode::Detached,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            wait_v2_status(&runtime, healthy.id.as_str(), true)
+                .await
+                .status,
+            CAPSULE_RUNNING
+        );
+        component.testing_store_v2_frame(
+            stopping.id.as_str(),
+            Some(principal),
+            vec![elastos_compute::providers::bus2_ui::Block::text(
+                "Stopping frame",
+            )],
+        );
+        let hold = runtime.arm_provider_stop_hold(stopping.id.as_str());
+        let gate = runtime.arm_committed_stop_gate(stopping.id.as_str());
+        let stopping_runtime = runtime.clone();
+        let stop_id = stopping.id.0.clone();
+        let task = tokio::spawn(async move {
+            stopping_runtime
+                .stop_capsule_with_reason(&stop_id, "user")
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), hold.entered())
+            .await
+            .expect("the stop did not reach the provider");
+        let person = BridgePrincipal::for_test(principal);
+        let reused = runtime
+            .reuse_documents_resident(&person)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reused.id, healthy.id.0);
+        assert_eq!(reused.status, CAPSULE_RUNNING);
+        hold.release_one();
+        tokio::time::timeout(std::time::Duration::from_secs(5), gate.entered())
+            .await
+            .expect("the stop did not commit");
+        let reused = runtime
+            .reuse_documents_resident(&person)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reused.id, healthy.id.0);
+        assert_eq!(reused.status, CAPSULE_RUNNING);
+        gate.release();
+        pause.release.notify_one();
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .expect("the stopped resident");
+        assert!(ended.ended_at.is_some(), "{ended:?}");
+        runtime
+            .stop_capsule_by_id(healthy.id.as_str())
+            .await
+            .unwrap();
+    }
+
+    /// A file open that is replacing resident A holds the Documents turn.
+    /// Dock reuse waits for that turn and then returns the new resident.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reuse_documents_resident_waits_for_the_replacement() {
+        let principal = "person:local:resident";
+        let (runtime, component, first, _temp) =
+            start_v2_home(v2_home_bytes("stay"), "documents", false).await;
+        let running = wait_v2_status(&runtime, first.id.as_str(), true).await;
+        assert_eq!(running.status, CAPSULE_RUNNING);
+        let hold = runtime.arm_provider_stop_hold(first.id.as_str());
+        let runtime = Arc::new(runtime);
+        let mut manifest: CapsuleManifest =
+            serde_json::from_str(&component_manifest_json("documents")).unwrap();
+        manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
+        manifest.wit_world_sha256 = Some(elastos_bus_v2_wit_sha256());
+        let mut second = component
+            .load_admitted(v2_home_bytes("stay"), manifest)
+            .await
+            .unwrap();
+        let second_id = second.id.0.clone();
+        component
+            .set_launch_document(&second.id, "localhost://documents/next.md".into())
+            .await
+            .unwrap();
+        let replacing = Arc::clone(&runtime);
+        let start = tokio::spawn(async move {
+            replacing
+                .start_loaded(
+                    component,
+                    &mut second,
+                    Vec::new(),
+                    Some(principal.to_string()),
+                    None,
+                    LaunchMode::Detached,
+                )
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), hold.entered())
+            .await
+            .expect("the replacement did not stop the resident");
+        let during = runtime.get_capsule(first.id.as_str()).await.unwrap();
+        assert_eq!(during.status, CAPSULE_RUNNING);
+        assert!(during.ended_at.is_none(), "{during:?}");
+        let reusing = Arc::clone(&runtime);
+        let reuse_task = tokio::spawn(async move {
+            reusing
+                .reuse_documents_resident(&BridgePrincipal::for_test(principal))
+                .await
+        });
+        let answered = tokio::time::timeout(std::time::Duration::from_millis(300), async {
+            while !reuse_task.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        if answered.is_ok() {
+            let early = reuse_task.await;
+            panic!("reuse returned while the replacement held the Documents turn: {early:?}");
+        }
+        hold.release_one();
+        start
+            .await
+            .expect("the replacement task")
+            .expect("the replacement");
+        let reused = reuse_task
+            .await
+            .expect("the reuse task")
+            .expect("the reuse");
+        let kept = reused.expect("the replacement stays live");
+        assert_eq!(kept.id, second_id);
+        assert_ne!(kept.id, first.id.0);
+        assert!(kept.ended_at.is_none(), "{kept:?}");
+        assert!(matches!(
+            kept.status.as_str(),
+            CAPSULE_STARTING | CAPSULE_RUNNING
+        ));
+        let ended = runtime.get_capsule(first.id.as_str()).await.unwrap();
+        assert!(ended.ended_at.is_some(), "{ended:?}");
+        runtime.stop_capsule_by_id(&second_id).await.unwrap();
     }
 
     /// Loads a v2 guest, registers it, and lets the watcher start it.
