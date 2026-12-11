@@ -406,7 +406,7 @@ async fn stale_stream_timeout_releases_exact_claim_for_retry_without_restart() {
         let engine_close_calls = Arc::new(TokioMutex::new(Vec::new()));
         let exit_close_calls = BrowserCloseCallRecorder::new();
         let exit_close_started = Arc::new(tokio::sync::Notify::new());
-        let state = browser_engine_retrying_close_test_state(
+        let state = browser_engine_cleanup_test_state(
             dir.path(),
             engine_close_calls,
             MockBrowserEngineCloseFailure::Adapter,
@@ -421,15 +421,16 @@ async fn stale_stream_timeout_releases_exact_claim_for_retry_without_restart() {
         )
         .await;
         let principal_id = "person:local:stale-stream-timeout";
+        let stream_cleanup = BrowserStreamCleanup {
+            stream_id: "stream:launch:stale-stream-timeout".to_string(),
+            principal_id: principal_id.to_string(),
+        };
         record_active_page(
             &state,
             principal_id,
             "launch:stale-stream-timeout",
             "page:stale-stream-timeout",
-            Some(BrowserStreamCleanup {
-                stream_id: "stream:launch:stale-stream-timeout".to_string(),
-                principal_id: principal_id.to_string(),
-            }),
+            Some(stream_cleanup.clone()),
         )
         .await;
         let reconciler = start_controlled_browser_lifecycle_reconciler(state.clone())
@@ -461,18 +462,15 @@ async fn stale_stream_timeout_releases_exact_claim_for_retry_without_restart() {
             1
         );
 
-        let mut completed_sweeps = 2;
-        for _ in 0..64 {
-            if browser_engine_cleanup_obligation_count(&state.data_dir).await == 0
-                && browser_stream_cleanup_obligation_count(&state.data_dir).await == 0
-            {
-                break;
-            }
-            notify_browser_lifecycle_reconciler(&state.data_dir);
-            reconciler.resume_sweeps();
-            completed_sweeps += 1;
-            settle_sweep_without_virtual_time_autoadvance(&reconciler, completed_sweeps).await;
-        }
+        // The sweep is parked after the timeout. Check the exact claim before
+        // engine cleanup can close the stream through its separate retry path.
+        assert!(
+            browser_stream_cleanup_is_retryable(&state.data_dir, &stream_cleanup).await,
+            "stale stream timeout must release the exact cleanup claim for retry"
+        );
+        notify_browser_lifecycle_reconciler(&state.data_dir);
+        reconciler.resume_sweeps();
+        reconciler.wait_for_completed_sweeps(3).await;
         assert_eq!(
             browser_engine_cleanup_obligation_count(&state.data_dir).await,
             0,
@@ -520,7 +518,7 @@ async fn hanging_stream_timeout_releases_exact_claim_for_retry_without_restart()
     let engine_close_calls = Arc::new(TokioMutex::new(Vec::new()));
     let exit_close_calls = BrowserCloseCallRecorder::new();
     let exit_close_started = Arc::new(tokio::sync::Notify::new());
-    let state = browser_engine_retrying_close_test_state(
+    let state = browser_engine_cleanup_test_state(
         dir.path(),
         engine_close_calls,
         MockBrowserEngineCloseFailure::Adapter,

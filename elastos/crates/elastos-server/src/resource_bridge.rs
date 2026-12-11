@@ -11340,13 +11340,14 @@ pub(crate) mod tests {
                 serde_json::from_str(&journal_read_line(91, JOURNAL_SELF_URI, token)).unwrap();
             line["request"]["body"] =
                 serde_json::json!({"ranged":true,"check_revision":checked,"offset":4,"length":3});
+            crate::object_store::take_protected_read_bytes();
             let read = handle_request(&line.to_string(), &Some(ctx.clone()))
                 .await
                 .unwrap();
             assert_eq!(read["response"]["result"]["code"], "invalid", "{read}");
             assert_eq!(read["response"]["result"]["message"],
                 "ranged read of a whole-object store is limited to 16 MiB until a chunked format exists");
-            assert!(crate::auth::principal_root_object_opens(temp.path()).is_empty());
+            assert_eq!(crate::object_store::take_protected_read_bytes(), 0);
             assert!(crate::auth::principal_object_io::reads(temp.path()).is_empty());
         }
     }
@@ -11381,12 +11382,13 @@ pub(crate) mod tests {
             let mut line: serde_json::Value =
                 serde_json::from_str(&journal_read_line(92, JOURNAL_SELF_URI, token)).unwrap();
             line["request"]["body"] = body;
+            crate::object_store::take_protected_read_bytes();
             let read = handle_request(&line.to_string(), &Some(ctx.clone()))
                 .await
                 .unwrap();
             assert_eq!(read["response"]["result"]["code"], "invalid", "{read}");
             assert_eq!(read["response"]["result"]["message"], message);
-            assert!(crate::auth::principal_root_object_opens(temp.path()).is_empty());
+            assert_eq!(crate::object_store::take_protected_read_bytes(), 0);
             assert!(crate::auth::principal_object_io::reads(temp.path()).is_empty());
         }
     }
@@ -11624,6 +11626,38 @@ pub(crate) mod tests {
                 "the object changed during the read"
             );
         }
+
+        // Changing the file to an oversized object must stop the second read
+        // at preflight, rather than hitting the body cap after opening it.
+        let data_dir = temp.path().to_path_buf();
+        let gap_uri = object_uri.clone();
+        let gap_path = path.clone();
+        super::set_read_revision_gap(Some((
+            data_dir.clone(),
+            Box::new(move || {
+                crate::auth::write_principal_root_object(
+                    &data_dir,
+                    "person:local:journal-owner",
+                    &crate::auth::principal_localhost_root("person:local:journal-owner"),
+                    &gap_uri,
+                    &gap_path,
+                    &vec![b'x'; super::WHOLE_OBJECT_RANGED_MAX_BYTES as usize + 1],
+                )
+                .unwrap();
+            }),
+        )));
+        let before = journal_reads(&path);
+        let mut line: serde_json::Value =
+            serde_json::from_str(&journal_checked_read_line(73, JOURNAL_SELF_URI, token)).unwrap();
+        line["request"]["body"] =
+            serde_json::json!({"ranged":true,"check_revision":true,"offset":4,"length":3});
+        let read = handle_request(&line.to_string(), &Some(ctx)).await.unwrap();
+        assert_eq!(read["response"]["result"]["code"], "invalid", "{read}");
+        assert_eq!(
+            read["response"]["result"]["message"],
+            super::WHOLE_OBJECT_RANGED_LIMIT_MSG
+        );
+        assert_eq!(journal_reads(&path) - before, 1);
     }
 
     /// Bytes cross the bridge as a JSON number array: up to four characters per
@@ -13700,9 +13734,9 @@ fn after() {
                 ("elastos-server/src/api/auth_gateway.rs", 3),
                 ("elastos-server/src/api/gateway_home_external_link.rs", 1),
                 ("elastos-server/src/api/gateway_home_shared_content.rs", 2),
-                // /api/apps/home/frame is the third caller. /api/residents/frame
-                // admits an attach shell and does not call this gate.
-                ("elastos-server/src/api/gateway_home_system.rs", 3),
+                // The Home frame read and press routes both require the Home
+                // token context. The resident frame routes admit an attach shell.
+                ("elastos-server/src/api/gateway_home_system.rs", 4),
                 ("elastos-server/src/api/gateway_home_token.rs", 3),
                 ("elastos-server/src/api/gateway_home_cli_mint.rs", 1),
                 ("elastos-server/src/api/gateway_passkey_step_up.rs", 3),

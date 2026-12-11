@@ -551,7 +551,8 @@ mod tests {
                     .without_time()
                     .with_writer(move || writer.clone())
                     .finish();
-                let _guard = tracing::subscriber::set_default(subscriber);
+                let _guard =
+                    crate::isolated_test_subscriber::with_isolated_test_subscriber(subscriber);
 
                 rustls::crypto::ring::default_provider()
                     .install_default()

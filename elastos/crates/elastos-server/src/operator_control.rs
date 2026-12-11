@@ -3982,7 +3982,8 @@ pub(crate) mod tests {
                 move || LogWriter(log.clone())
             })
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = crate::isolated_test_subscriber::with_isolated_test_subscriber(subscriber);
+        tracing::error!("subscriber recorded the endpoint close check");
 
         // Answered.
         match request_remote_custody_node_card(owner_home.path(), &node.peer)
@@ -4028,6 +4029,10 @@ pub(crate) mod tests {
         tokio::time::sleep(OPERATOR_ENDPOINT_CLOSE_WAIT + Duration::from_millis(500)).await;
 
         let output = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+        assert!(
+            output.contains("subscriber recorded the endpoint close check"),
+            "{output}"
+        );
         assert!(!output.contains("Endpoint dropped"), "{output}");
     }
 

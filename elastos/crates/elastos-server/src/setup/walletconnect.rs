@@ -353,9 +353,9 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("unknown field"));
-        tracing::subscriber::with_default(subscriber, || {
-            assert_eq!(exit_config(existing.clone(), Some(&bad), false), existing);
-        });
+        let _subscriber =
+            crate::isolated_test_subscriber::with_isolated_test_subscriber(subscriber);
+        assert_eq!(exit_config(existing.clone(), Some(&bad), false), existing);
         let output = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
         assert!(output.contains(&error), "parser refusal is logged");
         assert!(

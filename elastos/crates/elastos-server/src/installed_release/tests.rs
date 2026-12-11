@@ -1,5 +1,6 @@
 use super::*;
 use std::cell::RefCell;
+use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::fs::{symlink, PermissionsExt};
 
 thread_local! {
