@@ -181,8 +181,8 @@ pub(super) fn start_generic_child(
     ))]
     {
         let _ = &spec.args;
-        if let Some((_, _, staged)) = spec.engine {
-            let _ = (&staged.files, &staged.entries);
+        if let Some((_, _, staged, weight_fd)) = spec.engine {
+            let _ = (&staged.files, &staged.entries, weight_fd);
         }
         refuse_unsupported_os(
             spec.provider,

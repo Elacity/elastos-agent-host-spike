@@ -92,6 +92,26 @@ fn columns() -> Vec<TrustColumn> {
             evidence: ["libc::fexecve", "(executable_fd"].concat(),
             os_path: "",
         },
+        TrustColumn {
+            file: "elastos-server/src/api/gateway_home_terminal.rs",
+            function: "attach_home_terminal_shell_identity",
+            call: "libc::fexecve",
+            class: "other",
+            trust_root: "OS-owned /etc/shells class",
+            verified_when: "at-every-start",
+            evidence: ["libc::", "fexecve("].concat(),
+            os_path: "",
+        },
+        TrustColumn {
+            file: "elastos-server/src/api/gateway_home_terminal.rs",
+            function: "attach_home_terminal_shell_identity",
+            call: "libc::execve",
+            class: "other",
+            trust_root: "OS-owned /etc/shells class",
+            verified_when: "at-every-start",
+            evidence: ["libc::", "execve("].concat(),
+            os_path: "",
+        },
         // Installed-component start (slice 2): the held descriptor matched the
         // signed release digest in VerifiedExecutable::prepare.
         TrustColumn {
@@ -252,9 +272,9 @@ fn columns() -> Vec<TrustColumn> {
             function: "start_home_terminal_session",
             call: "command",
             class: "other",
-            trust_root: "none",
-            verified_when: "never",
-            evidence: ["Command::new(&com", "mand_spec.program)"].concat(),
+            trust_root: "release-signature or OS-owned /etc/shells class",
+            verified_when: "at-every-start",
+            evidence: ["attach_home_terminal_", "shell(program, &mut command)"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -262,9 +282,9 @@ fn columns() -> Vec<TrustColumn> {
             function: "start_home_terminal_session",
             call: "spawn()",
             class: "other",
-            trust_root: "none",
-            verified_when: "never",
-            evidence: ["Command::new(&com", "mand_spec.program)"].concat(),
+            trust_root: "release-signature or OS-owned /etc/shells class",
+            verified_when: "at-every-start",
+            evidence: ["attach_home_terminal_", "shell(program, &mut command)"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -2026,12 +2046,14 @@ fn trust_column_counts_and_chokepoint_queue() {
     // `elastos build-capsule` adds one unchecked PATH row invoking cargo and
     // one invoking rustc for the sysroot used in path remapping.
     // Total: 131 + 2 = 133; none, never, other, and to_gate each gain two on both OSes.
-    assert_eq!(columns.len(), 133);
+    // Terminal adds two exec rows and checks the existing command/spawn rows.
+    // All four are checked at each start; the existing two leave the gate queue.
+    assert_eq!(columns.len(), 135);
     assert_eq!(roots.get("fixed-os-tool"), Some(&5));
     assert_eq!(times.get("fixed-absolute-path"), Some(&5));
     assert_eq!(classes.get("n/a"), Some(&64));
     assert_eq!(classes.get("os-tool"), Some(&7));
-    assert_eq!(classes.get("other"), Some(&49));
+    assert_eq!(classes.get("other"), Some(&51));
     assert_eq!(classes.get("own-binary"), Some(&5));
     assert_eq!(classes.get("release-component"), Some(&8));
     assert_eq!(roots.get("components-json-in-data-dir"), Some(&12));
@@ -2043,12 +2065,12 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     #[cfg(not(windows))]
     {
-        assert_eq!(roots.get("none"), Some(&55));
+        assert_eq!(roots.get("none"), Some(&53));
         assert_eq!(roots.get("release-signature"), Some(&46));
     }
     #[cfg(windows)]
     {
-        assert_eq!(roots.get("none"), Some(&65));
+        assert_eq!(roots.get("none"), Some(&63));
         assert_eq!(roots.get("release-signature"), Some(&36));
     }
     assert_eq!(
@@ -2056,23 +2078,28 @@ fn trust_column_counts_and_chokepoint_queue() {
         Some(&1)
     );
     assert_eq!(roots.get("staged-cid"), Some(&8));
+    assert_eq!(roots.get("OS-owned /etc/shells class"), Some(&2));
+    assert_eq!(
+        roots.get("release-signature or OS-owned /etc/shells class"),
+        Some(&2)
+    );
     assert_eq!(roots.get("running-runtime-sha256"), None);
     #[cfg(not(windows))]
-    assert_eq!(times.get("at-every-start"), Some(&57));
+    assert_eq!(times.get("at-every-start"), Some(&61));
     #[cfg(windows)]
     {
-        assert_eq!(times.get("at-every-start"), Some(&47));
+        assert_eq!(times.get("at-every-start"), Some(&51));
         assert_eq!(times.get(own_command_verified_when()), Some(&3));
         assert_eq!(times.get(managed_runtime_verified_when()), Some(&2));
         assert_eq!(times.get(update_runtime_verified_when()), Some(&5));
     }
     assert_eq!(times.get("at-install-only"), Some(&7));
     assert_eq!(times.get("at-stage-and-start"), Some(&9));
-    assert_eq!(times.get("never"), Some(&55));
+    assert_eq!(times.get("never"), Some(&53));
     #[cfg(not(windows))]
-    assert_eq!(to_gate, 32);
+    assert_eq!(to_gate, 30);
     #[cfg(windows)]
-    assert_eq!(to_gate, 37);
+    assert_eq!(to_gate, 35);
 }
 
 #[test]
@@ -2242,6 +2269,10 @@ fn own_runtime_starts_admit_the_running_binary_before_exec() {
             "elastos-server/src/chat_cmd.rs",
             "return_to_home_if_requested",
         ),
+        (
+            "elastos-server/src/api/gateway_home_terminal.rs",
+            "start_home_terminal_session",
+        ),
         ("elastos-server/src/home_cmd.rs", "run_action"),
         ("elastos-server/src/home_cmd.rs", "run_capsule_action"),
         (
@@ -2257,8 +2288,18 @@ fn own_runtime_starts_admit_the_running_binary_before_exec() {
                 .map(|(at, _)| at)
                 .unwrap_or_else(|| panic!("{file}::{function} lost {needle}"))
         };
+        if function == "start_home_terminal_session" {
+            assert!(at(door) < at(".prepare()"));
+            assert!(at(".prepare()") < at(".attach_tokio("));
+            assert!(at(".attach_tokio(") < at("command.spawn()"));
+        }
         assert!(
-            at(door) < at(&exec),
+            at(door)
+                < at(if function == "start_home_terminal_session" {
+                    ".exec_path()"
+                } else {
+                    &exec
+                }),
             "{file}::{function} execs before the release door"
         );
     }

@@ -2761,6 +2761,25 @@ impl Runtime {
         bundle_admission::check_bundle_signature(file, cid, &verifier)
     }
 
+    /// Verify the root and its pinned dependencies with the same trusted keys.
+    pub(crate) async fn admit_staged_bundle(
+        &self,
+        signature: &Path,
+        bundle: &CheckedBundle,
+        report: &elastos_bundle_identity::WalkReport,
+        budget: Budget,
+        store: &Path,
+    ) -> std::result::Result<
+        (AcceptedSignature, Option<bundle_admission::AdmittedBundle>),
+        BundleRefusal,
+    > {
+        let trust = self.signature_verifier.read().await;
+        let accepted = bundle_admission::check_bundle_signature(signature, &bundle.cid(), &trust)?;
+        let provider = bundle_admission::admit_staged_provider(bundle)?;
+        bundle_admission::close_staged_bundle(bundle, report, &trust, budget, store).await?;
+        Ok((accepted, provider))
+    }
+
     /// Load and run a capsule from a local directory
     pub async fn run_local(&self, path: &Path, args: Vec<String>) -> Result<CapsuleHandle> {
         self.run_local_with_principal(path, args, None).await
@@ -4936,58 +4955,7 @@ impl Runtime {
         left: &mut Budget,
         after_walk: &mut impl FnMut(&LabCid),
     ) -> std::result::Result<(VerifiedBundle, AcceptedSignature), BundleRefusal> {
-        // Windows only: Unix already reports ENOTDIR (store IO) for a file where a
-        // store directory must be, so its "missing" answer must not change.
-        #[cfg(windows)]
-        fn bundle_store_ancestor_blocks_lookup(data_dir: &Path, slot: &Path) -> Option<String> {
-            let mut cursor = slot.parent();
-            while let Some(path) = cursor {
-                if !path.starts_with(data_dir) {
-                    break;
-                }
-                match std::fs::symlink_metadata(path) {
-                    Ok(metadata) if metadata.is_dir() => {}
-                    Ok(_) => {
-                        return Some(format!(
-                            "could not look into the bundle store at {}: not a directory",
-                            path.display()
-                        ));
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => {
-                        return Some(format!(
-                            "could not look into the bundle store at {}: {error}",
-                            path.display()
-                        ));
-                    }
-                }
-                if path == data_dir {
-                    break;
-                }
-                cursor = path.parent();
-            }
-            None
-        }
-
-        let slot = bundle_admission::bundle_slot(data_dir, asked);
-        match std::fs::symlink_metadata(&slot) {
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                // A missing slot is "no such bundle" only when the store can be
-                // looked into. On Windows, a file where a store directory must
-                // be reports NotFound for the child path. That is still store IO.
-                #[cfg(windows)]
-                if let Some(why) = bundle_store_ancestor_blocks_lookup(data_dir, &slot) {
-                    return Err(BundleRefusal::Store(why));
-                }
-                return Err(BundleRefusal::Missing(asked.to_string()));
-            }
-            Err(error) => {
-                return Err(BundleRefusal::Store(format!(
-                    "could not look at the slot for {asked}: {error}"
-                )));
-            }
-        }
+        let slot = bundle_admission::locate_bundle_slot(data_dir, asked)?;
         // The one walk of the slot, shared with install. The manifest and
         // the component below come from this value; the slot is not read
         // again. A start walks this folder only and admits each pin itself.
@@ -11565,6 +11533,19 @@ pub(crate) mod tests {
                     .await,
                 "the loading entry was already gone"
             );
+            let v1_cleanup_hold = if matches!(kind, StopGuest::V1) {
+                Some(
+                    runtime
+                        .component_provider
+                        .as_ref()
+                        .expect("component provider")
+                        .hold_v1_cleanup_for_test(&CapsuleId(id.clone()))
+                        .await
+                        .expect("the v1 entry must exist before the worker starts"),
+                )
+            } else {
+                None
+            };
             drop(early);
             tokio::time::timeout(
                 std::time::Duration::from_secs(60),
@@ -11583,7 +11564,17 @@ pub(crate) mod tests {
                     "the running entry was already gone"
                 );
             }
-            stop_parked(runtime, dir, id, agent, outcome).await
+            let parked = stop_parked(runtime, dir, id, agent, outcome).await;
+            if let Some(hold) = v1_cleanup_hold {
+                // The Runtime has committed the stop. Only the stop call
+                // could have removed the entry while the worker is held.
+                assert!(
+                    component_entry_is_loaded(&parked.0, &parked.2).await,
+                    "the v1 stop removed the running entry"
+                );
+                drop(hold);
+            }
+            parked
         } else {
             stop_parked(runtime, dir, id, agent, early).await
         }
@@ -11682,10 +11673,6 @@ pub(crate) mod tests {
     async fn a_running_v1_guest_the_owner_stops_is_recorded_stopped_owner() {
         let (runtime, _dir, id, _agent, gate, task, watch) =
             owner_stop_at_the_old_await(StopGuest::V1).await;
-        assert!(
-            component_entry_is_loaded(&runtime, &id).await,
-            "the v1 stop removed the running entry"
-        );
         release_and_read_owner_stop(&runtime, &id, watch, gate).await;
         task.await.expect("the stop task").expect("the stop");
     }

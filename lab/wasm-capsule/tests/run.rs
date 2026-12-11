@@ -24,6 +24,8 @@
 //! none changes process-wide state (env, working folder, limits).
 
 mod common;
+#[path = "../../lsof.rs"]
+mod lsof;
 
 use capsule::{FIXED_INPUT, FIXED_OUTPUT};
 use capsule_identity::{sign_bundle, LabCid, NameSignature};
@@ -3982,7 +3984,6 @@ fn real_engines(test: &str) -> Option<[PathBuf; 2]> {
 /// Task 040: the census tools, each started by its absolute path. A tool that
 /// does not start fails the test with its path; the census never skips.
 const PGREP: &str = "/usr/bin/pgrep";
-const LSOF: &str = "/usr/sbin/lsof";
 const PS: &str = "/bin/ps";
 const KILL: &str = "/bin/kill";
 const SLEEP: &str = "/bin/sleep";
@@ -4060,7 +4061,10 @@ fn census(work_root: &Path) -> Vec<String> {
     // This Mac's lsof exits 1 even when it lists an open file under `+D`
     // (measured, LOG task 040), so a listing with exit 0 or 1 is read; exit 1
     // with nothing printed is still the only "none".
-    match census_tool(LSOF, &["+D".as_ref(), work_root.as_os_str()], &[0, 1]) {
+    let open_files = lsof::path_for(std::env::consts::OS)
+        .map_err(str::to_owned)
+        .and_then(|tool| census_tool(tool, &["+D".as_ref(), work_root.as_os_str()], &[0, 1]));
+    match open_files {
         // lsof's first line is its column header.
         Ok(lines) => leftovers.extend(
             lines

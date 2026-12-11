@@ -101,6 +101,24 @@ fn rows() -> Vec<Row> {
             1,
         ),
         row(
+            "elastos-server/src/api/gateway_home_terminal.rs",
+            "attach_home_terminal_shell_identity",
+            "libc::fexecve",
+            "host process",
+            "protected resolved path+held descriptor",
+            "P2-8",
+            1,
+        ),
+        row(
+            "elastos-server/src/api/gateway_home_terminal.rs",
+            "attach_home_terminal_shell_identity",
+            "libc::execve",
+            "host process",
+            "protected resolved path+held descriptor",
+            "P2-8",
+            1,
+        ),
+        row(
             "elastos-server/src/setup/verified_executable.rs",
             "attach_std",
             "libc::fexecve",
@@ -235,7 +253,7 @@ fn rows() -> Vec<Row> {
             "start_home_terminal_session",
             "command",
             "host process",
-            "none",
+            "admitted Runtime or OS-owned shell",
             "P2-8",
             1,
         ),
@@ -244,7 +262,7 @@ fn rows() -> Vec<Row> {
             "start_home_terminal_session",
             "spawn()",
             "host process",
-            "none",
+            "admitted Runtime or OS-owned shell",
             "P2-8",
             1,
         ),
@@ -1027,7 +1045,7 @@ fn rows() -> Vec<Row> {
             "stage_bundle",
             "signed stage",
             "bundle stage",
-            "CID+DID",
+            "CID+DID+closure",
             "P2-2",
             1,
         ),
@@ -1260,6 +1278,8 @@ fn every_executable_loader_has_an_authority_row() {
                 | "admitted binary+OS gate+confined storage"
                 | "checked storage+Seatbelt profile"
                 | "none"
+                | "admitted Runtime or OS-owned shell"
+                | "protected resolved path+held descriptor"
                 | "admitted rights+checked directory+bound executable"
                 | "signed bundle+closure+exact signed install grant+bound executable"
         ));
@@ -1694,6 +1714,8 @@ fn binds() -> Vec<Bind> {
             ];
             let needle = if row.function == "verify_capsule_signature" {
                 "verify_installed_release_capsule("
+            } else if row.function == "stage_bundle" {
+                "close_staged_bundle("
             } else if agent_host.contains(&row.function) {
                 "verify_bundle_closure("
             } else if release_artifact.contains(&row.function) {
@@ -1846,10 +1868,11 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
         ) || bind.needle == start_pin
             || bind.needle == install_pin
             || bind.needle == release_pin
+            || bind.needle == "close_staged_bundle("
     };
     let binds = binds();
     let closure = binds.iter().filter(|bind| is_closure(bind)).count();
-    assert_eq!(closure, 21, "a closure row was added or dropped");
+    assert_eq!(closure, 22, "a closure row was added or dropped");
     let closure_calls: BTreeSet<_> = binds
         .iter()
         .filter(|bind| is_closure(bind))
@@ -1857,7 +1880,7 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
         .collect();
     assert_eq!(
         closure_calls.len(),
-        21,
+        22,
         "a closure bind dropped its call key: {closure_calls:?}"
     );
     assert_eq!(
@@ -1870,7 +1893,7 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
     assert_eq!(
         rows()
             .iter()
-            .filter(|row| row.function == "stage_bundle" && row.checks == "CID+DID")
+            .filter(|row| row.function == "stage_bundle" && row.checks == "CID+DID+closure")
             .count(),
         1
     );
@@ -1917,7 +1940,7 @@ fn each_bound_needle_stripped_from_a_copy_makes_the_binder_refuse() {
     let binds = binds();
     assert_eq!(
         binds.len(),
-        31,
+        32,
         "a bound row or needle was added or dropped"
     );
     for bind in &binds {
