@@ -872,6 +872,16 @@ fn recheck_first_start_controller_lease(data: &Path) -> Result<()> {
     Ok(())
 }
 
+/// When `ELASTOS_HOME_LOW_SPACE_FAULT` names this step, the step returns ENOSPC.
+/// Any other value leaves the step on its normal path.
+fn injected_home_low_space_fault(step: &str) -> Result<()> {
+    if std::env::var("ELASTOS_HOME_LOW_SPACE_FAULT").as_deref() == Ok(step) {
+        Err(storage_full_error().into())
+    } else {
+        Ok(())
+    }
+}
+
 /// Used by the existing Home browser entry. Source Homes keep their current launcher.
 pub async fn enter_browser_home(no_open: bool) -> Result<()> {
     if std::env::var(HOST_ENV).as_deref() == Ok("1") {
@@ -898,17 +908,24 @@ pub async fn enter_browser_home(no_open: bool) -> Result<()> {
                 &data,
                 &binary,
                 &source,
-                controller_directory,
+                |root| {
+                    injected_home_low_space_fault("bootstrap")?;
+                    controller_directory(root)
+                },
                 acquire_lease,
                 crate::install_transaction::InstallationGuard::acquire,
             )
         },
         |directory, binary, expected| {
             prepare_controller(directory, binary, expected, |path, needed| {
+                injected_home_low_space_fault("prepare")?;
                 crate::install_transaction::require_controller_update_space(path, needed)
             })
         },
-        write_private,
+        |path, receipt| {
+            injected_home_low_space_fault("receipt")?;
+            write_private(path, receipt)
+        },
     )
 }
 
