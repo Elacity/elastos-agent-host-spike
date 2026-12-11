@@ -1861,7 +1861,43 @@ pub(crate) fn claimed_host_start_with_generation(
     generation: Option<&str>,
     process_id: u32,
 ) -> anyhow::Result<bool> {
-    let Some(journal) = read_host_start_journal(data_dir, binary)? else {
+    let installed = installed_binary(
+        data_dir,
+        crate::update_controller::installed_host_binary(data_dir)?,
+    )?;
+    claim_host_start_journal(
+        read_host_start_journal(data_dir, binary, installed.as_deref())?,
+        binary,
+        generation,
+        process_id,
+    )
+}
+
+/// The catalogue already selected and reread its source. Use its Runtime only
+/// when no retained controller owns the installation's recovery fence.
+#[cfg(unix)]
+pub(crate) fn authorize_catalogue_probe(data_dir: &Path, binary: &Path) -> anyhow::Result<()> {
+    let retained = crate::update_controller::installed_host_binary(data_dir)?;
+    claim_host_start_journal(
+        read_host_start_journal(
+            data_dir,
+            binary,
+            Some(retained.as_deref().unwrap_or(binary)),
+        )?,
+        binary,
+        std::env::var("ELASTOS_UPDATE_GENERATION").ok().as_deref(),
+        std::process::id(),
+    )
+    .map(drop)
+}
+
+fn claim_host_start_journal(
+    journal: Option<Journal>,
+    binary: &Path,
+    generation: Option<&str>,
+    process_id: u32,
+) -> anyhow::Result<bool> {
+    let Some(journal) = journal else {
         return Ok(false);
     };
     if journal.restart.is_none() {
@@ -1951,23 +1987,18 @@ fn pending_home_recovery_hint(journal: &Journal) -> &'static str {
     }
 }
 
-fn read_host_start_journal(data_dir: &Path, binary: &Path) -> anyhow::Result<Option<Journal>> {
-    let installed = installed_binary(
-        data_dir,
-        crate::update_controller::installed_host_binary(data_dir)?,
-    )?;
+fn read_host_start_journal(
+    data_dir: &Path,
+    binary: &Path,
+    installed: Option<&Path>,
+) -> anyhow::Result<Option<Journal>> {
     // Installation ownership precedes the invoking binary's own recovery fence.
-    for journal_binary in installed
-        .as_deref()
-        .into_iter()
-        .chain(std::iter::once(binary))
-    {
+    for journal_binary in installed.into_iter().chain(std::iter::once(binary)) {
         let Some(journal) = read_host_start_journal_at(data_dir, journal_binary)? else {
             continue;
         };
-        let owner = installed.as_deref().unwrap_or(binary);
-        let held_install_copy =
-            installed.as_deref() == Some(journal_binary) && private_host_exec_copy(binary);
+        let owner = installed.unwrap_or(binary);
+        let held_install_copy = installed == Some(journal_binary) && private_host_exec_copy(binary);
         if !held_install_copy
             && (fs::canonicalize(binary.parent().context("host binary parent missing")?)?
                 != fs::canonicalize(owner.parent().context("installed binary parent missing")?)?

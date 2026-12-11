@@ -1075,7 +1075,13 @@ pub(crate) fn missing_trusted_source_error() -> anyhow::Error {
 pub(crate) fn installed_release_source(
     data_dir: &Path,
 ) -> anyhow::Result<Option<crate::sources::TrustedSource>> {
-    let sources = crate::sources::load_trusted_sources(data_dir)?;
+    installed_release_source_from(data_dir, crate::sources::load_trusted_sources(data_dir)?)
+}
+
+fn installed_release_source_from(
+    data_dir: &Path,
+    sources: crate::sources::TrustedSourcesConfig,
+) -> anyhow::Result<Option<crate::sources::TrustedSource>> {
     let source = sources.default_source();
     let has_consumed = match fs::symlink_metadata(data_dir.join("installation")) {
         Ok(_) => true,
@@ -1290,7 +1296,9 @@ pub(crate) fn verify_installed_component_catalogue(
     name: &str,
     path: &Path,
 ) -> anyhow::Result<verified_executable::VerifiedExecutable> {
-    let Some(source) = installed_release_source(data_dir)? else {
+    let Some(source) =
+        installed_release_source_from(data_dir, crate::sources::load_catalogue_sources(data_dir)?)?
+    else {
         return verify_installed_component_start(data_dir, name, path);
     };
     let runtime = fs::canonicalize(&source.install_path)?;

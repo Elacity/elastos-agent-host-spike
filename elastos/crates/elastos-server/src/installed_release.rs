@@ -181,8 +181,25 @@ pub(crate) fn read_signed_release(
     } else {
         require_no_pending(binary)?;
     }
+    require_current_source(data, source)?;
     read_signed_release_after_gate(data, binary, source, repair_version, for_host_start)
         .map(|(installed, components, _)| (installed.release, components))
+}
+
+#[cfg(unix)]
+pub(crate) fn read_catalogue_components(
+    data: &Path,
+    binary: &Path,
+    source: &TrustedSource,
+) -> Result<Vec<u8>> {
+    require_source_match(&crate::sources::load_catalogue_sources(data)?, source)?;
+    anyhow::ensure!(
+        Path::new(&source.install_path).is_absolute(),
+        "installed writer binary path must be absolute"
+    );
+    crate::install_transaction::authorize_catalogue_probe(data, binary)?;
+    read_signed_release_after_gate(data, binary, source, false, true)
+        .map(|(_, components, _)| components)
 }
 
 /// Tests drive the host-start gate with an explicit update generation and
@@ -199,6 +216,7 @@ pub(crate) fn read_signed_release_for_host_start_with_generation(
     crate::install_transaction::authorize_host_start_with_generation(
         data, binary, generation, process_id,
     )?;
+    require_current_source(data, source)?;
     let (installed, components, _) =
         read_signed_release_after_gate(data, binary, source, repair_version, true)?;
     Ok((installed.release, components))
@@ -211,7 +229,6 @@ fn read_signed_release_after_gate(
     repair_version: bool,
     for_host_start: bool,
 ) -> Result<(InstalledRelease, Vec<u8>, bool)> {
-    require_current_source(data, source)?;
     let private = consumed_present(
         data,
         for_host_start && InstallTransaction::has_pending_recovery(binary),
@@ -300,7 +317,13 @@ pub(crate) fn read_for_transaction(
 }
 
 fn require_current_source(data: &Path, source: &TrustedSource) -> Result<()> {
-    let current = crate::sources::load_trusted_sources(data)?;
+    require_source_match(&crate::sources::load_trusted_sources(data)?, source)
+}
+
+fn require_source_match(
+    current: &crate::sources::TrustedSourcesConfig,
+    source: &TrustedSource,
+) -> Result<()> {
     anyhow::ensure!(
         current
             .source_named(Some(&source.name))
@@ -772,6 +795,7 @@ pub(crate) fn project_verified_release(
 ) -> Result<()> {
     let runtime = fs::canonicalize(Path::new(&source.install_path))?;
     crate::install_transaction::authorize_host_start(parent, &runtime)?;
+    require_current_source(parent, source)?;
     let (installed, _, private) =
         read_signed_release_after_gate(parent, &runtime, source, false, true)?;
     let sources = read_bounded(&parent.join("sources.json"), MAX_METADATA)?;

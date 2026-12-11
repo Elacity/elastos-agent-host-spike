@@ -47,7 +47,7 @@ pub fn checked_host_executable(data: &Path, name: &str, path: &Path) -> Result<C
         path.is_absolute(),
         "VM helper executable requires an absolute path"
     );
-    let sources = read_sources(data)?;
+    let sources = read_sources(&data.join("sources.json"))?;
     let rows = sources["sources"]
         .as_array()
         .context("VM helper publisher pins are missing")?;

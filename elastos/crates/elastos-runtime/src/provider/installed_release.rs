@@ -100,8 +100,8 @@ pub fn consumed_present(data: &Path, allow_update_scratch: bool) -> Result<bool>
 
 /// Legacy sources may omit schema and retain owner-group write from umask 002.
 /// The owner, no-follow, single-link and byte-bound checks still apply.
-pub fn read_sources(data: &Path) -> Result<Value> {
-    let file = open_input(&data.join("sources.json"), false, 0o7002)?;
+pub fn read_sources(path: &Path) -> Result<Value> {
+    let file = open_input(path, false, 0o7002)?;
     let mut bytes = Vec::new();
     file.take(4 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
     ensure!(
