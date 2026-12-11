@@ -6949,6 +6949,27 @@ fn linked_workspace_shape() -> bool {
     std::env::var("ELASTOS_LINKED_JOURNEYS_SHAPE").as_deref() == Ok("workspace")
 }
 
+// The example binary is placed in an artifact directory this test owns, under
+// the build directory that produced this test executable. Lab jobs inherit one
+// shared CARGO_TARGET_DIR. Cargo locks that directory for the whole nested
+// build, and a dependency output refreshed by another job makes serde_json
+// stale. The freshness check then fails; the rerun finds the new output and
+// passes. The build directory stays the one that already holds the dependency
+// artifacts, so a fresh dependency is still that reused artifact.
+fn linked_example_build_dirs() -> (PathBuf, PathBuf) {
+    let executable = std::env::current_exe().expect("linked example build has a test executable");
+    let build_dir = executable
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .expect("test executable is <build>/<profile>/deps/<bin>")
+        .to_path_buf();
+    let build_dir = fs::canonicalize(&build_dir).unwrap_or(build_dir);
+    let target_dir = build_dir.join("linked-journey-target");
+    fs::create_dir_all(&target_dir).expect("linked example artifact directory");
+    (build_dir, target_dir)
+}
+
 // Use the compiled lane's features: CARGO_FEATURE_* is only set for build scripts.
 fn linked_cargo_command(
     ready_binary: bool,
@@ -6982,7 +7003,16 @@ fn linked_cargo_command(
             "--jobs",
             "1",
         ])
-        .env_remove("CARGO_MAKEFLAGS");
+        .env_remove("CARGO_MAKEFLAGS")
+        .env_remove("MAKEFLAGS")
+        .env_remove("MFLAGS");
+    if !ready_binary {
+        let (build_dir, target_dir) = linked_example_build_dirs();
+        command
+            .env("CARGO_BUILD_BUILD_DIR", &build_dir)
+            .env("CARGO_TARGET_DIR", &target_dir)
+            .env_remove("CARGO_BUILD_TARGET_DIR");
+    }
     // Cargo's package/build-script context describes this test, not the next
     // build. ring tracks these variables and otherwise flips its fingerprint
     // between outer and nested Cargo even when features and flags are equal.
@@ -7034,7 +7064,14 @@ fn linked_cargo_command(
         "CARGO_INCREMENTAL",
         "RUSTC_WRAPPER",
     ] {
-        eprintln!("{key}={:?}", std::env::var_os(key));
+        let pinned = command
+            .get_envs()
+            .find(|(name, _)| *name == key)
+            .map(|(_, value)| value.map(OsString::from));
+        match pinned {
+            Some(value) => eprintln!("{key}={value:?} (command)"),
+            None => eprintln!("{key}={:?}", std::env::var_os(key)),
+        }
     }
     command
 }
@@ -7075,6 +7112,37 @@ fn linked_cargo_commands_match_workspace_lane() {
             !args.windows(2).any(|pair| pair == ["--profile", "test"]),
             "{args:?}"
         );
+        let env_value = |command: &std::process::Command, name| {
+            command
+                .get_envs()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.map(PathBuf::from))
+        };
+        assert!(command
+            .get_envs()
+            .any(|(key, value)| key == "MAKEFLAGS" && value.is_none()));
+        if ready_binary {
+            for name in ["CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"] {
+                assert_eq!(env_value(&command, name), None, "{name}");
+            }
+        } else {
+            let (build_dir, target_dir) = linked_example_build_dirs();
+            assert_eq!(
+                env_value(&command, "CARGO_BUILD_BUILD_DIR"),
+                Some(Some(build_dir.clone()))
+            );
+            assert_eq!(
+                env_value(&command, "CARGO_TARGET_DIR"),
+                Some(Some(target_dir.clone()))
+            );
+            assert_eq!(target_dir, build_dir.join("linked-journey-target"));
+            assert!(command
+                .get_envs()
+                .any(|(key, value)| key == "CARGO_BUILD_TARGET_DIR" && value.is_none()));
+            for name in ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTC_WRAPPER"] {
+                assert_eq!(env_value(&command, name), None, "{name}");
+            }
+        }
         let custom = linked_cargo_command(ready_binary, workspace, OsStr::new("release"));
         let args: Vec<_> = custom.get_args().collect();
         assert!(args
