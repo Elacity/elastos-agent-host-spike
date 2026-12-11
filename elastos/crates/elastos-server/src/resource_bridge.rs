@@ -7701,8 +7701,10 @@ pub(crate) mod tests {
                     ("elastos-server/src/run_cmd.rs", 1),
                 ][..],
             ),
+            // The wrapper without a launch provider is test-only.
+            ("handle_component_resource_request", &[][..]),
             (
-                "handle_component_resource_request",
+                "handle_component_resource_request_with_launch",
                 &[("elastos-server/src/runtime.rs", 1)][..],
             ),
         ] {

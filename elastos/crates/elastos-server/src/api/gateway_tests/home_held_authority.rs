@@ -1421,17 +1421,17 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-server/src/resource_bridge.rs",
-        "handle_request",
+        "handle_request_with_launch",
         "capability_manager.grant",
         2,
-        mark("runtime-own", "launch capability", "capsule", "The bridge grants a launch-bound capability"),
+        mark("runtime-own", "launch capability", "capsule", "The bridge grants access to bound launch content or output, or grants a single-use read after the component provider approves the document claim"),
     ),
     row(
         "elastos-server/src/resource_bridge.rs",
-        "handle_request",
+        "handle_request_with_launch",
         "encode_bridge_capability_token",
         3,
-        mark("runtime-own", "bridge capability", "capsule", "The bridge encodes launch-bound capabilities"),
+        mark("runtime-own", "bridge capability", "capsule", "The bridge encodes launch content or output grants, single-use document read grants, and shell-approved grants"),
     ),
     row(
         "elastos-server/src/resource_bridge.rs",
