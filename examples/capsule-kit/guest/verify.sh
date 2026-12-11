@@ -28,6 +28,7 @@ python3 -I -B "${KIT_DIR}/../scripts/build_input_test.py"
 python3 -I -B "${KIT_DIR}/../scripts/build_run_test.py"
 cargo build --locked --manifest-path "${KIT_DIR}/../../photo-viewer/bundle/Cargo.toml" --bin capsule-bundle
 python3 -I -B "${KIT_DIR}/../scripts/release_test.py"
+python3 -I -B "${KIT_DIR}/../scripts/parity_test.py"
 # The runner's own rules, each broken in a temporary copy: its test must fail.
 python3 -I "${KIT_DIR}/../falsify/plant_falsify_kit.py"
 python3 -I "${KIT_DIR}/falsify.py"

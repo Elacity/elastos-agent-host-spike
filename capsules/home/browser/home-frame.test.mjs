@@ -79,6 +79,71 @@ test("each kind is an element and its text is text", () => {
   assert.equal(panel.children[7].textContent, "a cat");
 });
 
+test("a typed button sends its app, revision and action once", async () => {
+  const panel = root();
+  panel.dataset.app = "notes";
+  const presses = [];
+  const send = async (press) => { presses.push(press); };
+  const nodes = [
+    { kind: "button", action: "save", spans: [{ text: "<Save>" }], disabled: false },
+    { kind: "button", action: "remove", spans: [{ text: "Remove" }], disabled: true },
+  ];
+  paintFrame(panel, { revision: 7, nodes }, undefined, send);
+  const [save, remove] = panel.children[1].children.map((row) => row.children[0]);
+  assert.equal(save.tag, "button");
+  assert.equal(save.type, "button");
+  assert.deepEqual(texts(save), ["<Save>"]);
+  assert.equal(remove.disabled, true);
+  await remove.onclick();
+  await save.onclick();
+  await save.onclick();
+  assert.deepEqual(presses, [{ app: "notes", revision: 7, action: "save" }]);
+  paintFrame(panel, { revision: 8, nodes }, undefined, send);
+  const next = panel.children[1].children[0].children[0];
+  assert.equal(next.disabled, false);
+  await next.onclick();
+  assert.equal(presses[1].revision, 8);
+});
+
+test("a button from an earlier paint or sign-in cannot send a press", async () => {
+  const panel = root();
+  panel.dataset.app = "notes";
+  const nodes = [{ kind: "button", action: "save", spans: [{ text: "Save" }], disabled: false }];
+  const send = async () => { assert.fail("an old button sent a press"); };
+  let authorized = true;
+  paintFrame(panel, { revision: 7, nodes }, undefined, send, () => authorized);
+  const first = panel.children[1].children[0].children[0];
+  paintFrame(panel, { revision: 8, nodes }, undefined, send, () => authorized);
+  const current = panel.children[1].children[0].children[0];
+  await first.onclick();
+  authorized = false;
+  await current.onclick();
+});
+
+test("an uncertain press can be retried only by the user on the same revision", async () => {
+  const panel = root();
+  panel.dataset.app = "notes";
+  const presses = [];
+  paintFrame(panel, {
+    revision: 7,
+    nodes: [{ kind: "button", action: "save", spans: [{ text: "Save" }], disabled: false }],
+  }, undefined, async (press) => {
+    presses.push(press);
+    if (presses.length === 1) throw new Error("connection lost");
+  });
+  const [button, status] = panel.children[1].children[0].children;
+  await button.onclick();
+  assert.equal(presses.length, 1);
+  assert.equal(button.disabled, false);
+  assert.match(status.textContent, /Try again/);
+  await button.onclick();
+  assert.equal(button.disabled, true);
+  assert.deepEqual(presses, [
+    { app: "notes", revision: 7, action: "save" },
+    { app: "notes", revision: 7, action: "save" },
+  ]);
+});
+
 test("the worst legal text round-trips to the page", () => {
   const panel = root();
   const slash = "\\".repeat(1000);
@@ -419,4 +484,96 @@ test("a frame that answers after an app switch is dropped", async () => {
   } finally {
     clearInterval(timer);
   }
+});
+
+test("typed display blocks preserve headers, labels, and state as literal text", () => {
+  const panel = root();
+  const markup = "<img src=x onerror=alert(1)>";
+  panel.ownerDocument.createElement = (tag) => {
+    const node = element(tag);
+    Object.defineProperty(node, "innerHTML", {
+      set() { assert.fail("display blocks use textContent"); },
+    });
+    return node;
+  };
+  paintFrame(panel, { nodes: [
+    { kind: "table", headers: ["Name", "State"], rows: [[markup, "Ready"]] },
+    { kind: "list", ordered: true, items: [{ spans: [{ style: "plain", text: markup }] }] },
+    { kind: "card", title: "Booking", body: markup },
+    { kind: "status_badge", label: markup, state: "Ready" },
+  ] });
+  const [region, list, card, badge] = panel.children;
+  const [table] = region.children;
+  assert.equal(table.tag, "table");
+  const [head, body] = table.children;
+  assert.equal(head.tag, "thead");
+  assert.deepEqual(head.children[0].children.map((cell) => [cell.tag, cell.scope, cell.textContent]),
+    [["th", "col", "Name"], ["th", "col", "State"]]);
+  assert.equal(body.tag, "tbody");
+  assert.deepEqual(texts(body), [markup, "Ready"]);
+  assert.equal(list.tag, "ol");
+  assert.deepEqual(texts(list), [markup]);
+  assert.deepEqual(texts(card), ["Booking", markup]);
+  assert.deepEqual(texts(badge), [markup, "Ready"]);
+});
+
+test("display blocks cap rows, columns, items and UTF-8 text with a visible note", () => {
+  const panel = root();
+  const long = "😀".repeat(251);
+  paintFrame(panel, { nodes: [
+    { kind: "table", headers: Array(9).fill(long), rows: Array(33).fill(Array(9).fill(long)) },
+    { kind: "list", items: Array(33).fill({ spans: [{ style: "plain", text: long }] }) },
+    { kind: "card", title: long, body: long },
+    { kind: "status_badge", label: long, state: long },
+  ] });
+  const [region, listBlock, card, badge] = panel.children;
+  const [head, body] = region.children[0].children;
+  assert.equal(head.children[0].children.length, 8);
+  assert.equal(body.children.length, 32);
+  assert.equal(body.children[0].children.length, 8);
+  assert.equal(listBlock.children[0].children.length, 32);
+  for (const block of [region, listBlock, card, badge]) {
+    const content = texts(block);
+    assert.equal(content.at(-1), "Some content was shortened.");
+    for (const value of content.slice(0, -1)) assert.equal(value, "😀".repeat(250));
+  }
+});
+
+test("wide tables keep a bounded scroll area and wrap long headers", () => {
+  const panel = root();
+  panel.style.width = "375px";
+  paintFrame(panel, { nodes: [
+    { kind: "table", headers: Array(8).fill("LongUnbrokenHeader"), rows: [] },
+  ] });
+  const [region] = panel.children;
+  const [table] = region.children;
+  assert.equal(region.style.maxWidth, "100%");
+  assert.equal(region.style.overflowX, "auto");
+  assert.equal(region.tabindex, "0");
+  assert.equal(table.style.minWidth, "48rem");
+  assert.equal(table.style.tableLayout, "fixed");
+  assert.equal(table.children[0].children[0].children[0].style.overflowWrap, "anywhere");
+});
+
+test("a card renders its title and body", () => {
+  const panel = root();
+  paintFrame(panel, { nodes: [{ kind: "card", title: "Booking", body: "Two guests" }] });
+  assert.equal(panel.children[0].tag, "article");
+  assert.deepEqual(texts(panel.children[0]), ["Booking", "Two guests"]);
+});
+
+test("a status badge renders its label and state without a color cue", () => {
+  const panel = root();
+  paintFrame(panel, { nodes: [{ kind: "status_badge", label: "Booking", state: "Pending" }] });
+  assert.deepEqual(texts(panel.children[0]), ["Booking", "Pending"]);
+});
+
+test("a list keeps the first 32 ordered items and reports the omitted item", () => {
+  const panel = root();
+  const items = Array.from({ length: 33 }, (_, index) => ({ spans: [{ text: String(index) }] }));
+  paintFrame(panel, { nodes: [{ kind: "list", ordered: true, items }] });
+  const [list, note] = panel.children[0].children;
+  assert.equal(list.tag, "ol");
+  assert.deepEqual(texts(list), items.slice(0, 32).map((item) => item.spans[0].text));
+  assert.equal(note.textContent, "Some content was shortened.");
 });

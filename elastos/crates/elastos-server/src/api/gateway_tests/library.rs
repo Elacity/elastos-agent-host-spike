@@ -20336,8 +20336,7 @@ async fn add_listing_imports_a_composition_mint_on_an_independent_known_pool_hom
         .with_max_level(tracing::Level::INFO)
         .with_writer(move || writer.clone())
         .finish();
-    let _subscriber = tracing::subscriber::set_default(subscriber);
-    tracing::callsite::rebuild_interest_cache();
+    let _subscriber = crate::isolated_test_subscriber::with_isolated_test_subscriber(subscriber);
     let response = buyer
         .app
         .clone()

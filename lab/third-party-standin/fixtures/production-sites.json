@@ -318,6 +318,12 @@
     },
     {
       "count": 1,
+      "file": "elastos/crates/elastos-server/src/custody_consent.rs",
+      "function": "set_offer",
+      "label": ".provides"
+    },
+    {
+      "count": 1,
       "file": "elastos/crates/elastos-server/src/custody_consent_protocol.rs",
       "function": "validate",
       "label": ".provides"
