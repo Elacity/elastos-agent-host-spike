@@ -45,12 +45,13 @@ GPU_CLIENTS = (
     ' (iokit-user-client-class "IOSurfaceRootUserClient"))'
 )
 # Live engine line. The retired plant above stays the two-class provider form.
-# MacCloud's Metal device is the third class; a second iokit-open line is a
-# widening the family check still refuses.
+# The third class is IOGPUDeviceUserClient, the IOGPUFamily device client the
+# 15.6.1 VZ probe found open. A second iokit-open line is a widening the
+# family check still refuses.
 ENGINE_GPU_CLIENTS = (
     '(allow iokit-open-user-client (iokit-user-client-class "AGXDeviceUserClient")'
     ' (iokit-user-client-class "IOSurfaceRootUserClient")'
-    ' (iokit-user-client-class "AppleParavirtDeviceUserClient"))'
+    ' (iokit-user-client-class "IOGPUDeviceUserClient"))'
 )
 
 

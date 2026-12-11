@@ -211,7 +211,7 @@ fn one_authority_owns_distinct_provider_and_engine_plans() {
         "ENGINE_SOCKET_",
         "AGXDeviceUserClient",
         "MTLCompilerService",
-        "AppleParavirtDeviceUserClient",
+        "IOGPUDeviceUserClient",
         "AppleParavirtGPUMetalIOGPUFamily",
         "signal",
     ] {
@@ -222,7 +222,7 @@ fn one_authority_owns_distinct_provider_and_engine_plans() {
         "AGXDeviceUserClient",
         "IOSurfaceRootUserClient",
         "MTLCompilerService",
-        "AppleParavirtDeviceUserClient",
+        "IOGPUDeviceUserClient",
         "AppleParavirtGPUMetalIOGPUFamily",
     ] {
         assert!(engine.contains(name), "engine lost {name}");
@@ -257,26 +257,30 @@ fn one_authority_owns_distinct_provider_and_engine_plans() {
     assert!(!engine.contains("signal"));
 }
 
-/// MacCloud's Metal device is AppleParavirtDeviceUserClient. The AGX user
-/// client does not match it, so `ggml_metal_init` cannot create a command
-/// queue and the pinned llama-server exits. Main's engine profile lacked
-/// this grant. The bundle read is that one plugin, not every extension.
+/// 15.6.1 VZ probe: the window server holds IOGPUDeviceUserClient and no
+/// AppleParavirtDeviceUserClient. IOGPUFamily's device user client is
+/// IOGPUDeviceUserClient. The GL drawable client, the memory-info client,
+/// and AppleParavirtGPUMetal.bundle stay closed. The bundle read is the one
+/// Metal plugin, not every extension.
 #[test]
 fn engine_profile_grants_paravirt_metal_device_without_widening_extensions() {
     let (_temp, inputs) = fixture();
     let engine = render_macos(&authority(), &inputs, &inputs.weight).unwrap();
     let provider = provider_profile(&authority());
     assert!(engine.contains(
-        "(allow iokit-open-user-client (iokit-user-client-class \"AGXDeviceUserClient\") (iokit-user-client-class \"IOSurfaceRootUserClient\") (iokit-user-client-class \"AppleParavirtDeviceUserClient\"))"
+        "(allow iokit-open-user-client (iokit-user-client-class \"AGXDeviceUserClient\") (iokit-user-client-class \"IOSurfaceRootUserClient\") (iokit-user-client-class \"IOGPUDeviceUserClient\"))"
     ));
     assert_eq!(engine.matches("(allow iokit-open").count(), 1);
     assert!(engine.contains(
         "(allow file-read* (subpath \"/System/Library/Extensions/AppleParavirtGPUMetalIOGPUFamily.bundle\"))"
     ));
     assert!(engine.contains("AGXDeviceUserClient"));
-    assert!(!engine.contains("IOGPUDeviceUserClient"));
+    assert!(!engine.contains("AppleParavirtDeviceUserClient"));
+    assert!(!engine.contains("IOGPUGLDrawableUserClient"));
+    assert!(!engine.contains("IOGPUMemoryInfoUserClient"));
+    assert!(!engine.contains("AppleParavirtGPUMetal.bundle"));
     assert!(!engine.contains("(subpath \"/System/Library/Extensions\")"));
-    assert!(!provider.contains("AppleParavirtDeviceUserClient"));
+    assert!(!provider.contains("IOGPUDeviceUserClient"));
     assert!(!provider.contains("AppleParavirtGPUMetalIOGPUFamily"));
 }
 
@@ -710,7 +714,7 @@ fn engine_gpu_rules_require_admitted_signed_model_gpu_right() {
         "AGXDeviceUserClient",
         "IOSurfaceRootUserClient",
         "MTLCompilerService",
-        "AppleParavirtDeviceUserClient",
+        "IOGPUDeviceUserClient",
         "AppleParavirtGPUMetalIOGPUFamily",
     ] {
         assert!(!profile.contains(rule), "ungranted GPU rule: {rule}");
