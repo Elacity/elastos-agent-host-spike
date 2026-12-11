@@ -7557,6 +7557,19 @@ int main(int argc, char **argv) {
         }
     }
 
+    /// An empty coord on the current layout is not the fence's inode.
+    /// Temp-and-rename never leaves one, so start still refuses.
+    #[test]
+    #[cfg(unix)]
+    fn empty_current_coord_still_refuses_start() {
+        let root = tempfile::tempdir().unwrap();
+        let coord = root.path().join(PUBLIC_COORD_FILE);
+        fs::create_dir_all(coord.parent().unwrap()).unwrap();
+        fs::write(&coord, b"").unwrap();
+        assert_public_start_refused(root.path(), "unreadable");
+        assert_eq!(fs::read(&coord).unwrap(), b"");
+    }
+
     #[test]
     #[cfg(unix)]
     fn public_lock_stamped_otherwise_is_refused() {

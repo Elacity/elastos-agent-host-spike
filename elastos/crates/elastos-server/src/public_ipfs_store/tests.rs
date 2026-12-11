@@ -1038,6 +1038,96 @@ async fn public_start_on_settling_is_not_ready() {
     );
 }
 
+/// A graceful provider stop leaves the legacy coord empty. `read_public_coord`
+/// sees that file on stop and on the next start. The inode stays: the
+/// provider cannot unlink it.
+#[tokio::test]
+async fn public_legacy_empty_coord_stops_and_starts_again() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let home = home();
+    let store = FakeStore::install(&home.data_dir, no_configure());
+    std::fs::create_dir_all(home.data_dir.join(PUBLIC_REPO_DIR)).unwrap();
+    let guard = guard(&home.data_dir).await;
+    PublicIpfsStore::start(&home.registry, &home.data_dir, &guard)
+        .await
+        .unwrap();
+    assert_eq!(store.launches(), 1);
+
+    // The real provider truncates this inode in its shutdown. The fake bridge
+    // does not, so the test leaves the same bytes.
+    let coord = home.data_dir.join(PUBLIC_COORD_FILE);
+    std::fs::write(&coord, b"").unwrap();
+    let ino = coord.metadata().unwrap().ino();
+    assert_eq!(
+        PublicIpfsStore::stop(&home.registry, &home.data_dir, &guard).await,
+        StopOutcome::Stopped
+    );
+    assert_eq!(std::fs::read(&coord).unwrap(), b"");
+    assert_eq!(coord.metadata().unwrap().ino(), ino);
+    assert!(store.signals().is_empty(), "an empty coord names no Kubo");
+    assert!(!registered(&home.registry).await);
+
+    PublicIpfsStore::start(&home.registry, &home.data_dir, &guard)
+        .await
+        .unwrap();
+    assert_eq!(store.launches(), 2);
+    assert_eq!(std::fs::read(&coord).unwrap(), b"");
+    assert_eq!(coord.metadata().unwrap().ino(), ino);
+    assert!(store.signals().is_empty());
+}
+
+/// Only a zero-length legacy coord, with no current-layout coord beside it,
+/// is absent. Whitespace, non-JSON, an empty current coord, and an empty
+/// legacy coord that hides a current coord all stay refused.
+#[tokio::test]
+async fn public_empty_coord_refusal_stays_closed() {
+    async fn refused(label: &str, relative: &str, bytes: &[u8], sibling: bool) {
+        let home = home();
+        let store = FakeStore::install(&home.data_dir, no_configure());
+        let path = home.data_dir.join(relative);
+        if path.parent() != Some(home.data_dir.as_path()) {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        }
+        std::fs::write(&path, bytes).unwrap();
+        if sibling {
+            let current = home.data_dir.join(CURRENT_PUBLIC_COORD_FILE);
+            std::fs::create_dir_all(current.parent().unwrap()).unwrap();
+            std::fs::write(&current, br#"{"mode":"public","pid":1,"identity":"kept"}"#).unwrap();
+        }
+        let guard = guard(&home.data_dir).await;
+        let error = PublicIpfsStore::start(&home.registry, &home.data_dir, &guard)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), PublicMetadataErrorCode::NotReady, "{label}");
+        assert!(
+            error.detail().contains("malformed"),
+            "{label}: {}",
+            error.detail()
+        );
+        match PublicIpfsStore::stop(&home.registry, &home.data_dir, &guard).await {
+            StopOutcome::Pending(reason) => {
+                assert!(reason.contains("malformed"), "{label}: {reason}");
+            }
+            StopOutcome::Stopped => panic!("{label}: stop completed on a bad coord"),
+        }
+        assert_eq!(store.launches(), 0, "{label}");
+        assert!(store.signals().is_empty(), "{label}");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "{label}");
+        if sibling {
+            assert_eq!(
+                std::fs::read(home.data_dir.join(CURRENT_PUBLIC_COORD_FILE)).unwrap(),
+                br#"{"mode":"public","pid":1,"identity":"kept"}"#
+            );
+        }
+    }
+
+    refused("spaces", PUBLIC_COORD_FILE, b"   ", false).await;
+    refused("not-json", PUBLIC_COORD_FILE, b"not-json", false).await;
+    refused("current empty", CURRENT_PUBLIC_COORD_FILE, b"", false).await;
+    refused("legacy empty beside current", PUBLIC_COORD_FILE, b"", true).await;
+}
+
 #[tokio::test]
 async fn public_supervisor_starts_when_enabled() {
     let home = home();

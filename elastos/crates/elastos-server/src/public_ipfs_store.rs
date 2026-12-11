@@ -1012,6 +1012,16 @@ fn read_public_coord(data_dir: &Path) -> Result<Option<PublicCoord>, String> {
     file.take(MAX_COORD_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| format!("the public Kubo coord is unreadable: {error}"))?;
+    // The legacy coord is one inode in the Home root. Shutdown truncates it:
+    // unlink needs a directory write, and that write would cover the device
+    // key. A zero-length file there names no Kubo. An empty file on any other
+    // layout is corruption. A current coord beside this inode is still
+    // evidence, so that pair stays malformed.
+    let current_absent = std::fs::symlink_metadata(data_dir.join(CURRENT_PUBLIC_COORD_FILE))
+        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
+    if bytes.is_empty() && path.parent() == Some(data_dir) && current_absent {
+        return Ok(None);
+    }
     let coord: PublicCoord = serde_json::from_slice(&bytes)
         .ok()
         .filter(|_| bytes.len() as u64 <= MAX_COORD_BYTES)
@@ -1145,8 +1155,11 @@ pub(crate) fn send_signal(_pid: i32, _signal: i32) -> io::Result<()> {
 /// it takes the lock. Each is sent SIGTERM, then SIGKILL after 10 s, and the
 /// rule succeeds only once every candidate's generation is gone and the lock
 /// is free. A coord pid alive with another identity is pid reuse: never
-/// signalled, and its stale coord is removed. Anything unproven fails closed
-/// with the evidence kept. The private repo is never inspected.
+/// signalled, and its stale coord is removed. A zero-length legacy coord
+/// names no Kubo and stays on its inode: the provider cannot unlink a file
+/// in the Home root without a directory write, and that write would cover
+/// the device key. Anything unproven fails closed with the evidence kept.
+/// The private repo is never inspected.
 ///
 /// Async, so its waits never block a Tokio worker.
 #[cfg(unix)]

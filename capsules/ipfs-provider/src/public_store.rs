@@ -1132,9 +1132,10 @@ fn init_public_repo(binary: &Path, repo: &Path, deadline: Instant) -> Result<(),
 /// the provider never adopts or signals it, and Runtime's cleanup rule
 /// removes it. A coord whose process is gone is stale. The legacy file sits
 /// in the Home root, which is not writable, so a stale legacy coord is
-/// emptied in place and a zero-length coord is absent. Any other layout
-/// still removes a stale coord. A coord without the `public` marker, or one
-/// that cannot be checked, refuses start.
+/// emptied in place and a zero-length legacy coord is absent. An empty file
+/// on any other layout still refuses start. Any other layout still removes
+/// a stale coord. A coord without the `public` marker, or one that cannot
+/// be checked, refuses start.
 fn clear_stale_public_coord(data_dir: &Path) -> Result<(), String> {
     let path = public_coord_path(data_dir);
     let bytes = match fs::read(&path) {
@@ -1142,9 +1143,11 @@ fn clear_stale_public_coord(data_dir: &Path) -> Result<(), String> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(format!("Failed to read the public coord: {error}")),
     };
-    // Runtime deletes this file before launch. The fence creates the granted
-    // inode again, empty. It names no Kubo.
-    if bytes.is_empty() {
+    // Shutdown leaves this legacy inode empty. Unlink needs a Home-directory
+    // write, and that write would cover the device key, so the file stays.
+    // Runtime reads a zero-length legacy coord as no Kubo. An empty file on
+    // any other layout is not that inode.
+    if bytes.is_empty() && legacy_home_coord(&path, data_dir) {
         return Ok(());
     }
     let coord: Value = serde_json::from_slice(&bytes)
