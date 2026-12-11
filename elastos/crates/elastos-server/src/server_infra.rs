@@ -14898,6 +14898,13 @@ fn main() {
     /// provider starts admit their executable against this release.
     #[cfg(unix)]
     fn sign_test_home(data_dir: &Path) {
+        sign_test_home_except(data_dir, &[]);
+    }
+
+    /// Sign the Home as [`sign_test_home`] does, and leave each name in `omit`
+    /// without a signed capsule record.
+    #[cfg(unix)]
+    fn sign_test_home_except(data_dir: &Path, omit: &[&str]) {
         use elastos_common::localhost::{
             publisher_release_head_path, publisher_release_manifest_path,
         };
@@ -14933,11 +14940,21 @@ fn main() {
         let runtime_bytes = b"fixture runtime";
         fs::write(&runtime, runtime_bytes).unwrap();
         // These native rows use fixture bytes in place of published artifacts.
-        // Sign their exact release descriptions without requiring capsule roots
-        // in the Home before startup.
+        // A real signed release carries a signed capsule record for each
+        // native provider the Home starts. Sign that row without requiring a
+        // capsule root in the Home before startup.
         let platform = elastos_server::setup::detect_platform();
         let (mut v1, mut v2) = (Vec::new(), Vec::new());
-        for name in ["object-provider", "did-provider", "wallet-provider"] {
+        for name in [
+            "object-provider",
+            "did-provider",
+            "wallet-provider",
+            "ipfs-provider",
+            "custody-provider",
+        ] {
+            if omit.contains(&name) {
+                continue;
+            }
             let Some(component) = components
                 .get_mut("external")
                 .and_then(|rows| rows.get_mut(name))
@@ -15202,6 +15219,71 @@ fn main() {
                 });
             }
         }
+    }
+
+    /// The provider host admits each native provider against the signed
+    /// release. A release that lists records and omits this provider's record
+    /// is refused, and the refusal names that provider.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn provider_host_without_its_signed_capsule_record_is_refused_by_name() {
+        use sha2::{Digest as _, Sha256};
+        let permit = crate::test_support::enter_heavy_test().await;
+        let temp = Arc::new(TempDir::new().unwrap());
+        let data_dir = fs::canonicalize(temp.path()).unwrap().join("data");
+        owner_only_test_dir(&data_dir);
+        let source = write_mock_ipfs_provider(temp.path());
+        let bytes = fs::read(&source).unwrap();
+        let binary = data_dir.join("bin/ipfs-provider");
+        fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        crate::test_support::write_from_child(&binary, &bytes, 0o700);
+        let checksum = format!("sha256:{}", hex::encode(Sha256::digest(&bytes)));
+        let components = serde_json::json!({
+            "external": {
+                "ipfs-provider": {
+                    "install_path": "bin/ipfs-provider",
+                    "provider_runtime": {
+                        "role": "provider",
+                        "substrate": "native",
+                        "runtime_abi": "elastos.provider-stdio/v1",
+                        "execution": "native-provider",
+                        "provides": "elastos://ipfs/*"
+                    },
+                    "platforms": {
+                        (elastos_server::setup::detect_platform()): {
+                            "install_path": "bin/ipfs-provider",
+                            "checksum": checksum
+                        }
+                    }
+                }
+            },
+            "capsules": {},
+            "profiles": {}
+        });
+        fs::write(
+            data_dir.join("components.json"),
+            serde_json::to_vec(&components).unwrap(),
+        )
+        .unwrap();
+        // The lists are present, so this is a records release. It has no
+        // record for the provider the host starts.
+        sign_test_home_except(&data_dir, &["ipfs-provider"]);
+        let plan = crate::provider_host::ProviderHostPlan::resolve(
+            data_dir,
+            binary.to_str().unwrap(),
+            &[],
+            Some("127.0.0.1:0"),
+        )
+        .unwrap();
+        let error = match TestProviderHost::compose(&permit, &temp, &plan).await {
+            Ok(_) => panic!("a provider host without the provider's record must be refused"),
+            Err(error) => error,
+        };
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("no signed capsule record for ipfs-provider"),
+            "{message}"
+        );
     }
 
     #[cfg(unix)]

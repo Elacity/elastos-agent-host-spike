@@ -741,17 +741,25 @@ for line in sys.stdin:
             ),
             0o700,
         );
+        let bytes = std::fs::read(&path).unwrap();
         let checksum = format!(
             "sha256:{}",
-            hex::encode(elastos_runtime::signature::hash_content(
-                &std::fs::read(&path).unwrap()
-            ))
+            hex::encode(elastos_runtime::signature::hash_content(&bytes))
         );
+        let platform = setup::detect_platform();
+        // A real signed release names this provider's bytes: release path,
+        // size and CID, then a signed capsule record over that row.
         let manifest = serde_json::json!({"external":{"ipfs-provider":{
             "install_path":"bin/ipfs-provider",
             "provider_runtime":{"role":"provider", "substrate":"native", "execution":"native-provider",
                 "runtime_abi":"elastos.provider-stdio/v1", "provides":"elastos://ipfs/*"},
-            "platforms":{setup::detect_platform():{"install_path":"bin/ipfs-provider", "checksum":checksum}}
+            "platforms":{platform:{
+                "install_path":"bin/ipfs-provider",
+                "checksum":checksum,
+                "release_path":"ipfs-provider",
+                "size":bytes.len(),
+                "cid":crate::installed_release::tests::raw_cid(&bytes)
+            }}
         }}, "profiles":{}, "capsules":{}});
         std::fs::write(
             root.path().join("components.json"),
@@ -759,8 +767,8 @@ for line in sys.stdin:
         )
         .unwrap();
         // The gateway start admits ipfs-provider against this Home's signed
-        // release, so the fixture Home carries one over its components.json.
-        crate::installed_release::tests::sign_test_install(root.path());
+        // release. The release carries that provider's signed capsule record.
+        crate::installed_release::tests::sign_native_test_install(root.path());
         root
     }
 
