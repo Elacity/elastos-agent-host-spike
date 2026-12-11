@@ -213,6 +213,19 @@ fn worker_argument_rules(arch: AuditArch) -> Vec<Instruction> {
         stmt(6, ALLOW),
         stmt(6, DENY),
     ]);
+    // The Load reader can set only O_NONBLOCK on its own stdin pipe.
+    // Check both halves of each argument, including the descriptor.
+    let mut stdin_nonblocking = Vec::new();
+    for (word, expected) in [0, 0, 4, 0, 0x800, 0].into_iter().enumerate() {
+        stdin_nonblocking.extend([
+            stmt(0x20, 16 + word as u32 * 4),
+            jump(0x15, expected, 1, 0),
+            stmt(6, DENY),
+        ]);
+    }
+    stdin_nonblocking.push(stmt(6, ALLOW));
+    code.push(jump(0x15, nr("fcntl"), 0, stdin_nonblocking.len() as u32));
+    code.extend(stdin_nonblocking);
     let mut prctl = Vec::new();
     for word in 0..10 {
         prctl.extend([
@@ -522,6 +535,13 @@ mod tests {
             for provider in [RuntimeProviderId::Did, RuntimeProviderId::Wallet, RuntimeProviderId::Model, RuntimeProviderId::Localhost, RuntimeProviderId::Object, RuntimeProviderId::Chain] {
                 let other = program(provider, &admit_committed(provider), arch);
                 assert_eq!(interpret(&other, number("sigaltstack", arch).unwrap(), [0, 0x10000, 0, 0, 0, 0], audit), DENY);
+            }
+            let nonblocking = [0, 4, 0x800, 0, 0, 0];
+            assert_eq!(check("fcntl", nonblocking), ALLOW);
+            for (index, value) in [(0, 1), (0, 1 << 32), (1, 3), (1, 4 | (1 << 32)), (2, 0), (2, 0xc00), (2, 0x800 | (1 << 32))] {
+                let mut args = nonblocking;
+                args[index] = value;
+                assert_eq!(check("fcntl", args), DENY, "{arch:?} {args:?}");
             }
             assert_eq!(check("prctl", [4, 0, 0, 0, 0, 0]), ALLOW);
             for args in [[1, 0, 0, 0, 0, 0], [4, 1, 0, 0, 0, 0], [4 | (1 << 32), 0, 0, 0, 0, 0], [4, 1 << 32, 0, 0, 0, 0]] {

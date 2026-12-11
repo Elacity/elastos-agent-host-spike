@@ -158,4 +158,5 @@
 # restart checks. Measured 6 Dec 2026: 14,916 -> 14,957 (84 below round 1).
 # +422: P2-13 S1 confined key-free worker launch and supervision, measured on the merged tree.
 # +431: P2-13 S3a worker pipe channel and Linux launcher recovery, #1961's 15,379 plus this branch's own measured growth. Measured 10 Dec 2026.
-15810
+# +11: CORE-3 admitted Load lets the Linux worker set only O_NONBLOCK on stdin.
+15821
