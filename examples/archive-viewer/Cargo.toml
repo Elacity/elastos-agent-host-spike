@@ -10,8 +10,9 @@ crate-type = ["cdylib", "rlib"]
 
 [features]
 default = ["wit", "preview"]
+parser = []
 wit = ["preview", "capsule-kit-guest/wit"]
-preview = ["dep:docs-model", "dep:miniz_oxide"]
+preview = ["parser", "dep:docs-model", "dep:miniz_oxide"]
 
 [dependencies]
 # The capsule kit's guest crate: the Bus calls, refusals, reads, URI check and

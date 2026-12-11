@@ -8,8 +8,10 @@
 //! produces the same shape and gets the same ruling, so there is no second
 //! copy of a rule to drift.
 
+#[cfg(feature = "parser")]
 use std::collections::HashMap;
 
+#[cfg(feature = "parser")]
 use crate::{MAX_NAME_BYTES, MAX_SEGMENTS};
 
 /// A whole-archive refusal: the view names it and lists no entry.
@@ -119,8 +121,39 @@ pub struct Listing {
     pub stopped: Option<Refused>,
 }
 
+impl Entry {
+    /// One entry the Bus v2 frame can draw. Record fields the page does not
+    /// read stay empty.
+    pub fn frame(
+        index: usize,
+        path: impl Into<String>,
+        kind: Kind,
+        size: u64,
+        status: Status,
+    ) -> Self {
+        Entry {
+            index,
+            path: path.into(),
+            kind,
+            method: 0,
+            compressed_size: size,
+            uncompressed_size: size,
+            status,
+            local_offset: 0,
+            data_start: 0,
+            local_end: 0,
+            name_len: 0,
+            extra_len: 0,
+            flags: 0,
+            crc: None,
+            name: Vec::new(),
+        }
+    }
+}
+
 /// The suffixes that name a nested archive (N1). The entry is listed as
 /// `archive` and never opened.
+#[cfg(feature = "parser")]
 pub(crate) fn archive_name(name: &[u8]) -> bool {
     let lower = name.to_ascii_lowercase();
     [".zip", ".tar", ".gz", ".tgz", ".xz", ".bz2", ".zst"]
@@ -129,6 +162,7 @@ pub(crate) fn archive_name(name: &[u8]) -> bool {
 }
 
 /// P4: a marked name is UTF-8; an unmarked one must be printable ASCII.
+#[cfg(feature = "parser")]
 pub(crate) fn name_text(name: &[u8], flags: u16) -> Result<String, Reason> {
     if flags & (1 << 11) != 0 {
         std::str::from_utf8(name)
@@ -143,6 +177,7 @@ pub(crate) fn name_text(name: &[u8], flags: u16) -> Result<String, Reason> {
 
 /// The status of one decoded entry: its name rules (P1 to P4, P8), its kind
 /// (P9), a directory's declared data (L9), encryption and method.
+#[cfg(feature = "parser")]
 pub(crate) fn entry_status(
     path: &str,
     kind: Kind,
@@ -171,6 +206,7 @@ pub(crate) fn entry_status(
 
 /// The name rules P1 to P4 and P8. The name is text for the page; it is never
 /// a path here.
+#[cfg(feature = "parser")]
 fn path_rules(path: &str, kind: Kind) -> Result<(), Reason> {
     let bytes = path.as_bytes();
     if bytes.first() == Some(&b'/') {
@@ -225,6 +261,7 @@ pub(crate) fn shown_status(status: Status) -> Result<(), Reason> {
 }
 
 /// P5: two entries with one name are both blocked, whichever comes first.
+#[cfg(feature = "parser")]
 pub(crate) fn block_duplicates(entries: &mut [Entry]) {
     let mut seen: HashMap<Vec<u8>, usize> = HashMap::new();
     for entry in entries.iter() {

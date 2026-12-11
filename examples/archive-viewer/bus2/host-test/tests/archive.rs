@@ -28,6 +28,10 @@ const APPDATA_URI: &str = "localhost://Users/self/.AppData/App/archive-viewer/vi
 const BAD_NAME_URI: &str = "localhost://Users/self/Documents/a\u{0001}.zip";
 const GUEST_CAP: usize = 1024 * 1024;
 
+fn parse_archive(bytes: &[u8]) -> Result<Vec<u8>, BusError> {
+    Ok(archive_parser::codec_of(bytes))
+}
+
 fn state_with(objects: &[(&str, Vec<u8>)]) -> HostState {
     let mut state = HostState::default();
     for (uri, bytes) in objects {
@@ -38,7 +42,23 @@ fn state_with(objects: &[(&str, Vec<u8>)]) -> HostState {
             .objects
             .insert((*uri).to_string(), StubObject::new(bytes.clone()));
     }
+    state.policy.push((
+        "elastos://archive-parser/bus2-proof-guest".to_string(),
+        vec!["execute".to_string()],
+    ));
+    state.parser = Some(parse_archive);
     state
+}
+
+fn assert_read_then_execute(outcome: &Outcome, uri: &str) {
+    assert_eq!(outcome.state.grants.len(), 2);
+    assert_eq!(outcome.state.grants[0].resource, uri);
+    assert_eq!(outcome.state.grants[0].actions, ["read"]);
+    assert_eq!(
+        outcome.state.grants[1].resource,
+        "elastos://archive-parser/bus2-proof-guest"
+    );
+    assert_eq!(outcome.state.grants[1].actions, ["execute"]);
 }
 
 fn run_guest(state: HostState, uris: Vec<&'static str>, hold: Duration) -> Outcome {
@@ -353,7 +373,7 @@ fn the_guest_core_module_has_no_bus_v1_or_foreign_imports() {
         std::fs::read(&core_path).unwrap_or_else(|err| panic!("{}: {err}", core_path.display()));
     let core_imports = check_sealed_core_module(&core)
         .unwrap_or_else(|err| panic!("{}: {err}", core_path.display()));
-    for used in ["capabilities", "providers", "ui"] {
+    for used in ["capabilities", "providers", "ui", "identity"] {
         let module = format!("elastos:bus/{used}@2.0.0");
         assert!(
             core_imports.iter().any(|(m, _)| *m == module),
@@ -389,7 +409,7 @@ fn the_guest_imports_only_the_bus_v2_interfaces_it_uses() {
     assert!(imports
         .iter()
         .all(|name| name.starts_with("elastos:bus/") && name.ends_with("@2.0.0")));
-    for used in ["capabilities", "providers", "ui"] {
+    for used in ["capabilities", "providers", "ui", "identity"] {
         assert!(
             imports.contains(&format!("elastos:bus/{used}@2.0.0")),
             "missing expected import {used}: {imports:?}"
@@ -524,9 +544,7 @@ fn a_granted_zip_archive_renders_its_heading_and_entries() {
         "{rows:?}"
     );
 
-    assert_eq!(outcome.state.grants.len(), 1);
-    assert_eq!(outcome.state.grants[0].resource, ZIP_URI);
-    assert_eq!(outcome.state.grants[0].actions, ["read"]);
+    assert_read_then_execute(&outcome, ZIP_URI);
 }
 
 #[test]
@@ -567,9 +585,7 @@ fn a_granted_tar_archive_renders_its_heading_and_entries() {
         "{rows:?}"
     );
 
-    assert_eq!(outcome.state.grants.len(), 1);
-    assert_eq!(outcome.state.grants[0].resource, TAR_URI);
-    assert_eq!(outcome.state.grants[0].actions, ["read"]);
+    assert_read_then_execute(&outcome, TAR_URI);
 }
 
 #[test]
@@ -802,8 +818,7 @@ fn appdata_and_control_character_uris_are_refused_without_a_grant() {
     assert!(bad_text.contains("control character"), "{bad_text}");
     assert!(!bad_text.contains('\u{0001}'), "{bad_text}");
     assert!(list_items(&outcome.state.frames[2].nodes)[0].contains("kept.txt"));
-    assert_eq!(outcome.state.grants.len(), 1);
-    assert_eq!(outcome.state.grants[0].resource, ZIP_URI);
+    assert_read_then_execute(&outcome, ZIP_URI);
 }
 
 #[test]
@@ -843,6 +858,113 @@ fn malformed_object_uris_are_refused_without_a_grant() {
     }
     let last = &outcome.state.frames[bad_uris.len()].nodes;
     assert!(list_items(last)[0].contains("kept.txt"));
-    assert_eq!(outcome.state.grants.len(), 1);
-    assert_eq!(outcome.state.grants[0].resource, ZIP_URI);
+    assert_read_then_execute(&outcome, ZIP_URI);
+}
+
+#[test]
+fn a_missing_parser_names_archive_parser_and_lists_nothing() {
+    let zip = build_zip(&[("notes.txt", b"pack boots\n", 0)]);
+    let mut state = state_with(&[(ZIP_URI, zip)]);
+    state.parser = None;
+    let outcome = run_guest(state, vec![ZIP_URI], Duration::from_millis(100));
+    assert_eq!(outcome.ending, Ending::Stopped);
+    assert_eq!(outcome.state.frames.len(), 1);
+    let text = all_text(&outcome.state.frames[0].nodes).join("\n");
+    assert!(text.contains("archive-parser"), "{text}");
+    assert!(!text.contains("notes.txt"), "{text}");
+    assert!(
+        list_items(&outcome.state.frames[0].nodes).is_empty(),
+        "{text}"
+    );
+    assert_read_then_execute(&outcome, ZIP_URI);
+}
+
+#[test]
+fn the_parser_module_lists_a_zip_above_its_initial_pages() {
+    let path = common::root()
+        .join("target/wasm32-unknown-unknown/release")
+        .join("archive_parser.wasm");
+    let bytes = std::fs::read(&path).unwrap_or_else(|err| {
+        panic!(
+            "build archive-parser first (cargo build --release --target wasm32-unknown-unknown -p archive-parser): {}: {err}",
+            path.display()
+        )
+    });
+    let mut saw_import = false;
+    let mut saw_start = false;
+    for payload in Parser::new(0).parse_all(&bytes) {
+        match payload.unwrap() {
+            Payload::ImportSection(section) => {
+                saw_import = section.into_imports().next().is_some();
+            }
+            Payload::StartSection { .. } => saw_start = true,
+            _ => {}
+        }
+    }
+    assert!(!saw_import, "archive-parser imports a host function");
+    assert!(!saw_start, "archive-parser has a start section");
+
+    let mut config = wasmtime::Config::new();
+    config.wasm_component_model(false).consume_fuel(true);
+    let engine = wasmtime::Engine::new(&config).unwrap();
+    let module = wasmtime::Module::new(&engine, &bytes).unwrap();
+    assert!(module.imports().next().is_none());
+    let wasmtime::ExternType::Memory(memory_ty) = module.get_export("memory").unwrap() else {
+        panic!("memory export is missing");
+    };
+    assert!(!memory_ty.is_shared());
+    assert!(!memory_ty.is_64());
+    assert_eq!(memory_ty.page_size(), 65_536);
+
+    let zip = build_zip(&[("notes.txt", b"pack boots\n", 0)]);
+    let expected = archive_parser::codec_of(&zip);
+    let mut store = wasmtime::Store::new(&engine, ());
+    store.set_fuel(50_000_000).unwrap();
+    let instance = wasmtime::Instance::new(&mut store, &module, &[]).unwrap();
+    let memory = instance.get_memory(&mut store, "memory").unwrap();
+    let page = 65_536usize;
+    let initial = usize::try_from(memory.size(&store)).unwrap() * page;
+    let in_ptr = initial;
+    let out_ptr = (in_ptr + zip.len() + 7) & !7;
+    let result_cap = 256 * 1024;
+    let end = out_ptr + result_cap;
+    let need = end.div_ceil(page);
+    let have = usize::try_from(memory.size(&store)).unwrap();
+    if need > have {
+        memory
+            .grow(&mut store, u64::try_from(need - have).unwrap())
+            .unwrap();
+    }
+    memory.write(&mut store, in_ptr, &zip).unwrap();
+    let parse = instance
+        .get_typed_func::<(i32, i32, i32, i32), i32>(&mut store, "parse")
+        .unwrap();
+    let written = parse
+        .call(
+            &mut store,
+            (
+                i32::try_from(in_ptr).unwrap(),
+                i32::try_from(zip.len()).unwrap(),
+                i32::try_from(out_ptr).unwrap(),
+                i32::try_from(result_cap).unwrap(),
+            ),
+        )
+        .unwrap();
+    assert!(written >= 0, "{written}");
+    let mut out = vec![0u8; usize::try_from(written).unwrap()];
+    memory.read(&mut store, out_ptr, &mut out).unwrap();
+    assert_eq!(out, expected);
+
+    let overlap = parse
+        .call(
+            &mut store,
+            (
+                i32::try_from(in_ptr).unwrap(),
+                i32::try_from(zip.len()).unwrap(),
+                i32::try_from(in_ptr).unwrap(),
+                8,
+            ),
+        )
+        .unwrap();
+    assert_eq!(overlap, -1);
 }

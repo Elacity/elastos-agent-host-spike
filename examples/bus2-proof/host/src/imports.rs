@@ -103,13 +103,27 @@ impl providers::HostWithStore<HostState> for HasSelf<HostState> {
             // Nothing here takes a body; close it so it is not left open.
             let _ = accessor.with(|mut access| body.close(&mut access));
         }
-        let read =
-            accessor.with(|mut access| objects::start_read(access.get(), request, has_body))?;
+        let execute = request.operation == "execute";
+        let (read, status) = if execute {
+            let read = accessor
+                .with(|mut access| objects::start_execute(access.get(), request, has_body))?;
+            (read, "ok".to_string())
+        } else {
+            let read =
+                accessor.with(|mut access| objects::start_read(access.get(), request, has_body))?;
+            let handoff = accessor.with(|mut access| {
+                objects::mint_handoff(access.get(), &read.resource, &read.object.bytes)
+            });
+            let status = if let Some(id) = handoff {
+                format!("ok;handoff={id}")
+            } else {
+                read.revision
+                    .as_ref()
+                    .map_or_else(|| "ok".to_string(), |rev| format!("ok;revision={rev}"))
+            };
+            (read, status)
+        };
         let audit = read.audit.clone();
-        let status = read
-            .revision
-            .as_ref()
-            .map_or_else(|| "ok".into(), |rev| format!("ok;revision={rev}"));
         let (done, result) = oneshot::channel();
         accessor
             .with(|mut access| {
