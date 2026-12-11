@@ -336,7 +336,7 @@ pub(crate) struct Admission {
     rows: Option<ManifestRows>,
     #[cfg(unix)]
     pub(crate) pins: Option<std::sync::Arc<ReleasePins>>,
-    #[cfg(unix)]
+    #[cfg(all(unix, test))]
     pre_records_rollback: bool,
 }
 
@@ -390,7 +390,7 @@ pub(crate) struct AdmittedRow {
     info: PlatformInfo,
     #[cfg(unix)]
     pub(crate) pins: Option<std::sync::Arc<ReleasePins>>,
-    #[cfg(unix)]
+    #[cfg(all(unix, test))]
     pre_records_rollback: bool,
 }
 
@@ -404,7 +404,7 @@ impl AdmittedRow {
     }
 
     /// Only explicit pre-v2 rollback admission permits unpinned archive requirements.
-    #[cfg(unix)]
+    #[cfg(all(unix, test))]
     pub(crate) fn is_pre_records_rollback(&self) -> bool {
         self.pre_records_rollback
     }
@@ -442,7 +442,7 @@ impl AdmittedRow {
             info: info.clone(),
             #[cfg(unix)]
             pins: None,
-            #[cfg(unix)]
+            #[cfg(all(unix, test))]
             pre_records_rollback: false,
             #[cfg(unix)]
             publisher: None,
@@ -469,7 +469,7 @@ impl Admission {
             rows: Some(ManifestRows::of(manifest)?),
             #[cfg(unix)]
             pins: None,
-            #[cfg(unix)]
+            #[cfg(all(unix, test))]
             pre_records_rollback: false,
             #[cfg(unix)]
             publisher: None,
@@ -488,7 +488,7 @@ impl Admission {
             rows: Some(ManifestRows::of(manifest)?),
             #[cfg(unix)]
             pins: None,
-            #[cfg(unix)]
+            #[cfg(all(unix, test))]
             pre_records_rollback: false,
             #[cfg(unix)]
             publisher: None,
@@ -506,7 +506,7 @@ impl Admission {
             rows: None,
             #[cfg(unix)]
             pins: None,
-            #[cfg(unix)]
+            #[cfg(all(unix, test))]
             pre_records_rollback: false,
             #[cfg(unix)]
             publisher: None,
@@ -547,7 +547,7 @@ impl Admission {
             info: info.clone(),
             #[cfg(unix)]
             pins: self.pins.clone(),
-            #[cfg(unix)]
+            #[cfg(all(unix, test))]
             pre_records_rollback: self.pre_records_rollback,
             #[cfg(unix)]
             publisher: self.publisher.clone(),
@@ -594,7 +594,7 @@ impl Admission {
             info,
             #[cfg(unix)]
             pins: None,
-            #[cfg(unix)]
+            #[cfg(all(unix, test))]
             pre_records_rollback: self.pre_records_rollback,
             #[cfg(unix)]
             publisher: None,
@@ -605,8 +605,8 @@ impl Admission {
 /// Admit a signed release's components for acquisition. The release envelope
 /// must verify against an accepted publisher DID, `components` must be the exact
 /// bytes its `release_platform` descriptor binds, and every row the release can
-/// serve must have exactly its signed record. Install and launch use this gate;
-/// explicit pre-v2 CLI rollback verifies its archive records separately.
+/// serve must have exactly its signed record. Install, launch and rollback
+/// use this gate.
 pub(crate) fn admit_release(
     release: &[u8],
     publisher_dids: &[String],
@@ -626,9 +626,8 @@ pub(crate) fn admit_release(
     Ok((manifest, admission))
 }
 
-/// The updater calls this only for explicit CLI rollback to a strictly older
-/// release. Present archive records bind every admitted row; releases that
-/// predate records use only the signed components descriptor and manifest rows.
+/// Historical archive binding fixture. The updater requires v2 pins.
+#[cfg(test)]
 pub(crate) fn admit_pre_records_rollback(
     release: &[u8],
     publisher_dids: &[String],
@@ -656,7 +655,7 @@ pub(crate) fn admit_pre_records_rollback(
         rows: Some(ManifestRows::of(&manifest)?),
         #[cfg(unix)]
         pins: None,
-        #[cfg(unix)]
+        #[cfg(all(unix, test))]
         pre_records_rollback: true,
         #[cfg(unix)]
         publisher: Some(
@@ -708,7 +707,7 @@ fn admit_components(
         None => {}
     }
     Ok(Admission {
-        #[cfg(unix)]
+        #[cfg(all(unix, test))]
         pre_records_rollback: false,
         #[cfg(unix)]
         publisher: Some(publisher.to_owned()),
@@ -725,6 +724,31 @@ fn admit_components(
         image_only: false,
         rows: Some(ManifestRows::of(manifest)?),
     })
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn test_admit_components(
+    records: Option<CapsuleRecords>,
+    manifest: &crate::setup::ComponentsManifest,
+    publisher: &str,
+) -> Result<Admission> {
+    admit_components(records, manifest, publisher)
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn test_release_admission(components: &[u8], release_seed: u8) -> Admission {
+    let key = elastos_runtime::signature::SigningKey::from_bytes(&[71; 32]);
+    let release_key = elastos_runtime::signature::SigningKey::from_bytes(&[release_seed; 32]);
+    let did = crate::crypto::encode_signing_key_did(&key);
+    let release_did = crate::crypto::encode_signing_key_did(&release_key);
+    let fields = records_matching_components(components, &key);
+    let records = CapsuleRecords::from_release(&fields, &[did, release_did.clone()]).unwrap();
+    admit_components(
+        records,
+        &serde_json::from_slice(components).unwrap(),
+        &release_did,
+    )
+    .unwrap()
 }
 
 /// Names and destinations from an admitted release, never from a capsule's own name.
@@ -744,20 +768,28 @@ impl ReleasePins {
     }
 
     pub(crate) fn resolve(&self, name: &str, external: bool) -> Result<AdmittedRow> {
+        self.resolve_for_platform(name, external, &crate::setup::detect_platform())
+    }
+
+    pub(crate) fn resolve_for_platform(
+        &self,
+        name: &str,
+        external: bool,
+        platform: &str,
+    ) -> Result<AdmittedRow> {
         let component = self
             .manifest
             .external
             .get(name)
             .with_context(|| format!("{name} is not in the signed release"))?;
-        let platform = crate::setup::detect_platform();
         let info =
             if let Some(metadata) = component.capsule_metadata.as_ref().filter(|_| !external) {
                 metadata
                     .platforms
-                    .get(&platform)
+                    .get(platform)
                     .or_else(|| metadata.platforms.get("*"))
             } else {
-                crate::setup::resolve_platform_info(component, &platform)
+                crate::setup::resolve_platform_info(component, platform)
             }
             .with_context(|| format!("{name} is not in the signed release"))?;
         self.records.admit(name, info)?;
@@ -785,7 +817,7 @@ impl ReleasePins {
             info,
             #[cfg(unix)]
             pins: None,
-            #[cfg(unix)]
+            #[cfg(all(unix, test))]
             pre_records_rollback: false,
             #[cfg(unix)]
             publisher: Some(self.publisher.clone()),
@@ -911,6 +943,10 @@ pub(crate) enum ReleasePins {}
 
 #[cfg(not(unix))]
 impl ReleasePins {
+    pub(crate) fn component(&self, _: &str) -> Option<&crate::setup::Component> {
+        match *self {}
+    }
+
     pub(crate) fn resolve(&self, _: &str, _: bool) -> Result<AdmittedRow> {
         match *self {}
     }

@@ -3313,7 +3313,7 @@ mod tests {
             .with_max_level(tracing::Level::WARN)
             .with_writer(move || writer.clone())
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = crate::isolated_test_subscriber::with_isolated_test_subscriber(subscriber);
 
         for name in ["custody-provider", "object-provider", "webspace-provider"] {
             report_missing_home_provider(temp.path(), name, "unavailable");
@@ -10240,7 +10240,9 @@ fn main() {
             .without_time()
             .with_writer(move || writer.clone())
             .finish();
-        tracing::subscriber::with_default(subscriber, body);
+        let _subscriber =
+            crate::isolated_test_subscriber::with_isolated_test_subscriber(subscriber);
+        body();
         let text = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
         text
     }
@@ -14912,7 +14914,9 @@ fn main() {
             publisher_release_head_path, publisher_release_manifest_path,
         };
         use sha2::{Digest as _, Sha256};
-        let components = fs::read(data_dir.join("components.json")).unwrap();
+        let components_path = data_dir.join("components.json");
+        let mut components: serde_json::Value =
+            serde_json::from_slice(&fs::read(&components_path).unwrap()).unwrap();
         let cid = |bytes: &[u8]| {
             cid::Cid::new_v1(
                 0x55,
@@ -14940,9 +14944,55 @@ fn main() {
         let runtime = data_dir.join("runtime");
         let runtime_bytes = b"fixture runtime";
         fs::write(&runtime, runtime_bytes).unwrap();
+        // These native rows use fixture bytes in place of published artifacts.
+        // Sign their exact release descriptions without requiring capsule roots
+        // in the Home before startup.
+        let platform = elastos_server::setup::detect_platform();
+        let (mut v1, mut v2) = (Vec::new(), Vec::new());
+        for name in ["object-provider", "did-provider", "wallet-provider"] {
+            let Some(component) = components
+                .get_mut("external")
+                .and_then(|rows| rows.get_mut(name))
+            else {
+                continue;
+            };
+            let version = component["version"].clone();
+            let row = &mut component["platforms"][&platform];
+            let bytes = fs::read(data_dir.join("bin").join(name)).unwrap();
+            row["release_path"] = serde_json::json!(format!("{name}-{platform}"));
+            row["cid"] = serde_json::json!(cid(&bytes));
+            row["size"] = serde_json::json!(bytes.len());
+            let payload = serde_json::json!({
+                "schema": "elastos.capsule.record/v1",
+                "name": name, "platform": platform, "capsule_version": version,
+                "sha256": row["checksum"].as_str().unwrap().strip_prefix("sha256:").unwrap(),
+                "cid": row["cid"], "size": row["size"], "release_path": row["release_path"],
+                "signer_did": elastos_server::crypto::encode_signing_key_did(&key)
+            });
+            v1.push(
+                serde_json::from_slice::<serde_json::Value>(&signed(
+                    payload.clone(),
+                    "elastos.capsule.record.v1",
+                ))
+                .unwrap(),
+            );
+            let mut payload = payload;
+            payload["schema"] = serde_json::json!("elastos.capsule.record/v2");
+            payload["bundle_cid"] = row["cid"].clone();
+            v2.push(
+                serde_json::from_slice::<serde_json::Value>(&signed(
+                    payload,
+                    "elastos.capsule.record.v2",
+                ))
+                .unwrap(),
+            );
+        }
+        let components = serde_json::to_vec(&components).unwrap();
+        fs::write(components_path, &components).unwrap();
         let release = signed(
             serde_json::json!({
                 "schema": "elastos.release/v1", "version": "0.7.0", "channel": "stable",
+                "capsule_records": v1, "capsule_records_v2": v2,
                 "platforms": {(elastos_server::update::detect_release_platform()): {
                     "binary": descriptor(runtime_bytes), "components": descriptor(&components)
                 }}

@@ -147,7 +147,11 @@ pub(crate) fn read_cap(params: &[u8]) -> Result<usize, String> {
 }
 
 pub(crate) fn parse_read_params(params: &[u8]) -> Result<ReadParams, String> {
-    let bad = |why: &str| format!("read params {why}; expected {{\"max_bytes\": N}}");
+    let bad = |why: &str| {
+        format!(
+            "read params {why}; expected {{\"offset\": O, \"length\": L}} or {{\"max_bytes\": N}}"
+        )
+    };
     if params.len() > READ_PARAMS_MAX {
         return Err(bad("are over 256 bytes"));
     }
@@ -551,6 +555,17 @@ mod tests {
 #[cfg(test)]
 mod range_tests {
     use super::*;
+
+    #[test]
+    fn ranged_parameter_shape_hint_names_both_forms() {
+        let long = serde_json::json!({"offset": 0, "length": 1, "if_revision": "x".repeat(256)});
+        for params in [long.to_string(), "[]".to_string()] {
+            let error = parse_read_params(params.as_bytes()).unwrap_err();
+            for field in ["offset", "length", "max_bytes"] {
+                assert!(error.contains(field), "{error}");
+            }
+        }
+    }
 
     #[test]
     fn ranged_params_and_named_bounds() {

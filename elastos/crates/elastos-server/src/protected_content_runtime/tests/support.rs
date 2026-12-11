@@ -2495,6 +2495,21 @@ pub(super) fn chain_evidence_for_request_at(
     evidence_now: u64,
     has_access: bool,
 ) -> Value {
+    // This mock reads its clock one second behind `evidence_now`.
+    chain_evidence_with_window_at(
+        request,
+        now_unix_seconds,
+        has_access,
+        evidence_now.saturating_sub(1),
+    )
+}
+
+fn chain_evidence_with_window_at(
+    request: &RightsProviderRequestV1,
+    now_unix_seconds: u64,
+    has_access: bool,
+    observation_time: u64,
+) -> Value {
     let validated = ValidatedRightsProviderRequestV1::decode_and_validate_at(
         &request.to_json_vec().unwrap(),
         now_unix_seconds,
@@ -2517,11 +2532,10 @@ pub(super) fn chain_evidence_for_request_at(
             operation.statement().issued_at(),
         ),
     };
-    // The mock reads its clock one second behind `evidence_now`.
     let (evidence_issued_at, evidence_expires_at) = chain_rights_evidence_window(
         operation_issued_at,
         authenticated.expires_at(),
-        evidence_now.saturating_sub(1),
+        observation_time,
     )
     .expect("the chain provider refuses evidence with an empty window");
     let evidence = RightsEvaluationEvidenceV1::new(
@@ -5228,6 +5242,15 @@ impl ProviderCarrierInvoker for LoopbackCustodyCarrierInvoker {
 
 pub(super) struct AllowingProcessChainEvidenceProvider;
 
+impl AllowingProcessChainEvidenceProvider {
+    fn evidence_at(request: &RightsProviderRequestV1, now: u64) -> Value {
+        // Observe the release on the real clock, like the chain provider.
+        // A request accepted within skew can start ahead of that reading.
+        // Put the stamp inside its parent without extending its lifetime.
+        chain_evidence_with_window_at(request, now, true, now)
+    }
+}
+
 #[async_trait::async_trait]
 impl Provider for AllowingProcessChainEvidenceProvider {
     async fn handle(&self, _request: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
@@ -5290,12 +5313,9 @@ impl Provider for AllowingProcessChainEvidenceProvider {
             .node_public_key();
         let expected = RightsProviderRequestV1::new_evaluate(selected, &operation)
             .map_err(|error| ProviderError::Provider(error.to_string()))?;
-        let evidence_now = crate::auth::now_ts();
-        Ok(ok_provider_response(chain_evidence_for_request_at(
+        Ok(ok_provider_response(Self::evidence_at(
             &expected,
-            evidence_now,
-            evidence_now,
-            true,
+            crate::auth::now_ts(),
         )))
     }
 }
@@ -8544,6 +8564,43 @@ fn chain_test_evidence_expiry_under_skew_matches_the_chain_provider() {
         chain_rights_evidence_window(issued_at, issued_at + 1, reading),
         Some((issued_at, issued_at + 1))
     );
+}
+
+#[test]
+fn route_17_chain_evidence_observes_a_just_issued_operation() {
+    let envelope = custody_envelope_for_media(0x42);
+    let operation = make_signed_runtime_release_operation_for_envelope_and_seed(0x21, &envelope);
+    let node = operation.statement().custody_epoch().statement().nodes()[0].node_public_key();
+    let request = RightsProviderRequestV1::new_evaluate(node, &operation).unwrap();
+    let issued_at = operation.statement().issued_at();
+    let expires_at = operation.statement().expires_at();
+
+    for now in [issued_at - 1, issued_at, expires_at - 1] {
+        let data = AllowingProcessChainEvidenceProvider::evidence_at(&request, now);
+        let evidence =
+            elastos_protected_content_rights::parse_chain_rights_evidence_data(&data).unwrap();
+        let accepted = ValidatedRightsProviderRequestV1::decode_and_validate_at(
+            &request.to_json_vec().unwrap(),
+            now,
+        )
+        .unwrap();
+        assert_eq!(evidence.acquired_at(), now.max(issued_at));
+        assert_eq!(
+            evidence.expires_at(),
+            (now + MAX_RIGHTS_EVIDENCE_LIFETIME_SECS).min(expires_at)
+        );
+        assert_eq!(
+            evidence.validate_against_runtime_release_any_at(
+                accepted.authenticated_runtime_release_operation(),
+                now,
+            ),
+            Ok(())
+        );
+    }
+    assert!(std::panic::catch_unwind(|| {
+        AllowingProcessChainEvidenceProvider::evidence_at(&request, expires_at)
+    })
+    .is_err());
 }
 
 #[test]

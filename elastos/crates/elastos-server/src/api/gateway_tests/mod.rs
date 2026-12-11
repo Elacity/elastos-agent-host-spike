@@ -978,6 +978,29 @@ async fn browser_engine_retrying_close_test_state(
     } else {
         None
     };
+    let mut state = browser_engine_cleanup_test_state(
+        cache_dir,
+        engine_close_calls,
+        failure,
+        engine_close_failures,
+        exit_close,
+        ownership,
+    )
+    .await;
+    state.carrier_endpoint = carrier_endpoint;
+    state
+}
+
+// Cleanup calls the mock Exit directly. Only route tests that open a Browser
+// through Carrier need a bound endpoint.
+async fn browser_engine_cleanup_test_state(
+    cache_dir: &std::path::Path,
+    engine_close_calls: Arc<TokioMutex<Vec<serde_json::Value>>>,
+    failure: MockBrowserEngineCloseFailure,
+    engine_close_failures: usize,
+    exit_close: Option<MockExitClosePlan>,
+    ownership: Option<Arc<MockBrowserOwnershipCounts>>,
+) -> GatewayState {
     seed_test_browser_capsules(cache_dir);
     install_browser_home_fixture(cache_dir);
     let registry = Arc::new(ProviderRegistry::new());
@@ -1026,7 +1049,7 @@ async fn browser_engine_retrying_close_test_state(
         provider_registry: Some(registry),
         collaboration_chat_product_port: None,
         collaboration_presence_product_port: None,
-        carrier_endpoint,
+        carrier_endpoint: None,
         collaboration_discovery_service: None,
         browser_internet: granted_browser_internet(cache_dir),
         walletconnect: Default::default(),
@@ -1422,7 +1445,7 @@ mod gba;
 mod home_agent;
 mod home_authority_inventory;
 mod home_held_authority;
-mod home_system;
+pub(in crate::api) mod home_system;
 mod inbox_audit_rows;
 mod inspect;
 mod launch_open;

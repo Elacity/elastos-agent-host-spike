@@ -1439,12 +1439,67 @@ pub(super) async fn home_v2_frame(
         return (StatusCode::FORBIDDEN, "guest session").into_response();
     }
     let app = query.app.unwrap_or_default();
-    let nodes = if app.is_empty() || app.len() > 128 {
-        Vec::new()
-    } else {
-        managed_frame_nodes(&state.data_dir, &context, &app).await
+    if !app.is_empty() && app.len() <= 128 {
+        if let Some(frame) = managed_frame(&state.data_dir, &context, &app).await {
+            return Json(serde_json::json!({ "revision": frame.revision, "nodes": frame.nodes }))
+                .into_response();
+        }
+    }
+    Json(serde_json::json!({ "nodes": [] })).into_response()
+}
+
+pub(super) async fn home_v2_frame_press(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Json(press): Json<crate::api::routes::ResidentFramePress>,
+) -> Response {
+    let context = match require_home_token_context(&state.data_dir, &headers) {
+        Ok(context) => context,
+        Err(err) => return home_error_response(err),
     };
-    Json(serde_json::json!({ "nodes": nodes })).into_response()
+    if home_frame_guest(&state.data_dir, &context) {
+        return (StatusCode::FORBIDDEN, "guest session").into_response();
+    }
+    let unavailable = || {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the app Runtime is unavailable",
+        )
+            .into_response()
+    };
+    let Some(coords) = frame_coords(&state.data_dir) else {
+        return unavailable();
+    };
+    let Some((client, shell)) = frame_shell(&coords.api_url, &coords.attach_secret, &context).await
+    else {
+        return unavailable();
+    };
+    // Only reads renew and retry. A lost press reply can follow a delivered event.
+    let Ok(response) = client
+        .post(format!(
+            "{}/api/residents/frame/press",
+            coords.api_url.trim_end_matches('/')
+        ))
+        .bearer_auth(shell)
+        .json(&press)
+        .send()
+        .await
+    else {
+        return unavailable();
+    };
+    let status = response.status();
+    if status == StatusCode::OK {
+        return Json(serde_json::json!({ "pressed": true })).into_response();
+    }
+    if status == StatusCode::UNAUTHORIZED {
+        drop_frame_shell(
+            &coords.api_url,
+            &coords.attach_secret,
+            context.principal_id(),
+        )
+        .await;
+    }
+    (status, frame_bytes(response).await).into_response()
 }
 
 /// A token with no proof binding is the device owner. The launch-token
@@ -1846,8 +1901,10 @@ fn frame_coords(data_dir: &std::path::Path) -> Option<crate::runtime_control::Ru
     Some(coords)
 }
 
+use elastos_compute::providers::bus2_ui::{accept_frame, AcceptedFrame};
+
 enum FrameAnswer {
-    Nodes(Vec<serde_json::Value>),
+    Frame(Option<AcceptedFrame>),
     Unauthorized,
     Other,
 }
@@ -1877,7 +1934,10 @@ async fn ask_resident_frame(
     if !response.status().is_success() {
         return FrameAnswer::Other;
     }
-    FrameAnswer::Nodes(accepted_frame_nodes(&frame_bytes(response).await))
+    FrameAnswer::Frame(accept_frame(
+        &frame_bytes(response).await,
+        crate::component::V2_FRAME_ANSWER_MAX,
+    ))
 }
 
 /// The managed Runtime's stored nodes for this session's principal. A down
@@ -1885,45 +1945,31 @@ async fn ask_resident_frame(
 /// reuses the shell it already holds. A 401 attaches once more. A connection
 /// error does not attach. A dead pid or a coords file that fails the private
 /// read sends nothing.
-async fn managed_frame_nodes(
+async fn managed_frame(
     data_dir: &std::path::Path,
     context: &HomeLaunchTokenContext,
     app: &str,
-) -> Vec<serde_json::Value> {
-    let Some(coords) = frame_coords(data_dir) else {
-        return Vec::new();
-    };
+) -> Option<AcceptedFrame> {
+    let coords = frame_coords(data_dir)?;
     let principal = context.principal_id();
-    let Some((client, shell)) = frame_shell(&coords.api_url, &coords.attach_secret, context).await
-    else {
-        return Vec::new();
-    };
+    let (client, shell) = frame_shell(&coords.api_url, &coords.attach_secret, context).await?;
     match ask_resident_frame(&client, &coords.api_url, &shell, principal, app).await {
-        FrameAnswer::Nodes(nodes) => nodes,
-        FrameAnswer::Other => Vec::new(),
+        FrameAnswer::Frame(frame) => frame,
+        FrameAnswer::Other => None,
         FrameAnswer::Unauthorized => {
             drop_frame_shell(&coords.api_url, &coords.attach_secret, principal).await;
-            let Some((client, shell)) =
-                frame_shell(&coords.api_url, &coords.attach_secret, context).await
-            else {
-                return Vec::new();
-            };
+            let (client, shell) =
+                frame_shell(&coords.api_url, &coords.attach_secret, context).await?;
             match ask_resident_frame(&client, &coords.api_url, &shell, principal, app).await {
-                FrameAnswer::Nodes(nodes) => nodes,
+                FrameAnswer::Frame(frame) => frame,
                 FrameAnswer::Unauthorized => {
                     drop_frame_shell(&coords.api_url, &coords.attach_secret, principal).await;
-                    Vec::new()
+                    None
                 }
-                FrameAnswer::Other => Vec::new(),
+                FrameAnswer::Other => None,
             }
         }
     }
-}
-
-fn accepted_frame_nodes(bytes: &[u8]) -> Vec<serde_json::Value> {
-    elastos_compute::providers::bus2_ui::accept_frame(bytes, crate::component::V2_FRAME_ANSWER_MAX)
-        .map(|frame| frame.nodes)
-        .unwrap_or_default()
 }
 
 #[cfg(unix)]

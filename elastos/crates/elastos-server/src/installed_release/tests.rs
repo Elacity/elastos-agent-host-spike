@@ -1,5 +1,6 @@
 use super::*;
 use std::cell::RefCell;
+use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::fs::{symlink, PermissionsExt};
 
 thread_local! {
@@ -352,9 +353,13 @@ fn installed_component_start_admits_claimed_update_restart_only_with_signed_byte
     assert!(launch_closure().is_err());
     std::env::set_var("ELASTOS_UPDATE_GENERATION", &generation);
     std::env::set_var("ELASTOS_UPDATE_RESTART", "1");
-    // CI's releases predate capsule records. Even that empty closure must
-    // admit the claimed host start before readiness retires the journal.
-    launch_closure().unwrap();
+    assert!(launch_closure()
+        .unwrap_err()
+        .is::<crate::capsule_record::UpdateRequired>());
+    assert!(crate::setup::installed_release_signers(&fixture.data)
+        .unwrap_err()
+        .is::<crate::capsule_record::UpdateRequired>());
+    assert_eq!(fs::read(&fixture.binary).unwrap(), candidate_binary);
     assert!(crate::setup::installed_release_pins(&fixture.data).is_err());
     start_shell(&fixture, &path, &marker).unwrap();
     assert_eq!(fs::read(&marker).unwrap(), b"ran");

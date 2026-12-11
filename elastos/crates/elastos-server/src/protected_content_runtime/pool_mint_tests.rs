@@ -609,9 +609,12 @@ async fn resume_after_the_used_pool_is_removed_still_finishes_on_the_recorded_po
 // S7I-F2: the item's pool path travels with it, signed.
 // ---------------------------------------------------------------------------
 
+// Member validity windows are part of the pool identity, so fix the fixture time.
+const FIXTURE_NOW: u64 = 2_000_000_000;
+
 fn envelope(seed: u8) -> KeyEnvelopeIdentityV1 {
     key_envelope_for(
-        &pool_bundle(xwing, crate::auth::now_ts()),
+        &pool_bundle(xwing, FIXTURE_NOW),
         &EncryptedContentIdentityV1::new(Digest32::new([seed; 32]), 4096).unwrap(),
     )
 }
@@ -626,13 +629,14 @@ fn b64(value: &impl CanonicalContract) -> String {
 
 #[test]
 fn a_pool_minted_listing_is_pool_bound_on_every_home() {
-    let share = pool_mint_share(pool_did(), &envelope(0x11), kid(), MINTER);
+    let item_envelope = envelope(0x11);
+    let share = pool_mint_share(pool_did(), &item_envelope, kid(), MINTER);
     assert_eq!(
-        verify_pool_mint_share(Some(&b64(&share)), &envelope(0x11), kid()).unwrap(),
+        verify_pool_mint_share(Some(&b64(&share)), &item_envelope, kid()).unwrap(),
         Some(share.statement().minter_runtime_issuer())
     );
     assert_eq!(
-        verify_pool_mint_share(None, &envelope(0x11), kid()).unwrap(),
+        verify_pool_mint_share(None, &item_envelope, kid()).unwrap(),
         None
     );
     // The owner (who holds the ciphertext) and a third Home take one path.
@@ -646,16 +650,17 @@ fn a_pool_minted_listing_is_pool_bound_on_every_home() {
 
 #[test]
 fn guard_a_tampered_or_swapped_pool_mint_share_is_refused() {
-    let share = pool_mint_share(pool_did(), &envelope(0x11), kid(), MINTER);
+    let item_envelope = envelope(0x11);
+    let share = pool_mint_share(pool_did(), &item_envelope, kid(), MINTER);
     let mut signature = share.runtime_signature().to_vec();
     signature[3] ^= 1;
     let tampered = SignedPoolMintShareV1::new(share.statement().clone(), signature).unwrap();
-    assert!(verify_pool_mint_share(Some(&b64(&tampered)), &envelope(0x11), kid()).is_err());
+    assert!(verify_pool_mint_share(Some(&b64(&tampered)), &item_envelope, kid()).is_err());
     // Another item's statement, or another KID.
     assert!(verify_pool_mint_share(Some(&b64(&share)), &envelope(0x12), kid()).is_err());
     assert!(verify_pool_mint_share(
         Some(&b64(&share)),
-        &envelope(0x11),
+        &item_envelope,
         ContentAccessIdV1::new([0x42; 16]).unwrap()
     )
     .is_err());

@@ -232,9 +232,11 @@ pub(super) fn prepare(
 pub(super) fn prepare_engine(
     authority: &elastos_common::ProviderAuthority,
     inputs: &super::super::engine_plan::EngineInputs,
+    weight_fd: std::os::fd::BorrowedFd<'_>,
 ) -> Result<Prepared, String> {
     let admitted = super::super::rights::admit_engine(authority)?;
-    let plan = landlock_plan::build_engine(authority, inputs, landlock_plan::kernel_abi()?)?;
+    let plan =
+        landlock_plan::build_engine(authority, inputs, weight_fd, landlock_plan::kernel_abi()?)?;
     let mut prepared = assemble_filter(
         plan,
         seccomp_program::engine_program(&admitted, host_audit_arch()),
@@ -599,7 +601,8 @@ mod tests {
             if unsafe { install(prepared, report.as_raw_fd(), -1) }.is_err() {
                 unsafe { libc::_exit(91) };
             }
-            let opened = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY) };
+            // Use the same syscall on glibc and musl.
+            let opened = unsafe { libc::openat(libc::AT_FDCWD, path.as_ptr(), libc::O_RDONLY) };
             let code = if opened >= 0 {
                 unsafe { libc::close(opened) };
                 0
@@ -674,8 +677,55 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn engine_weight_rule_allows_only_the_verified_inode() {
+        use super::super::super::engine_plan::EngineInputs;
+        use elastos_common::local_engine::Artifact;
+        use sha2::{Digest, Sha256};
+        use std::os::fd::AsFd;
+
+        let manifest: elastos_common::CapsuleManifest =
+            serde_json::from_str(include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../../capsules/model-provider/capsule.json"
+            )))
+            .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(temp.path()).unwrap();
+        let inputs = EngineInputs {
+            copy: base.join("engine"),
+            lib_dir: base.join("libs"),
+            weight: base.join("weights.gguf"),
+            bind_dir: base.join("bind"),
+            netns: Default::default(),
+        };
+        std::fs::create_dir(&inputs.lib_dir).unwrap();
+        std::fs::write(&inputs.copy, b"engine fixture").unwrap();
+        std::fs::write(&inputs.weight, b"verified weight").unwrap();
+        let weight = Artifact {
+            path: inputs.weight.clone(),
+            digest: format!("sha256:{:x}", Sha256::digest(b"verified weight")),
+        }
+        .held()
+        .unwrap();
+        let aside = base.join("verified.gguf");
+        std::fs::rename(&inputs.weight, &aside).unwrap();
+        std::fs::write(&inputs.weight, b"replacement weight").unwrap();
+
+        let prepared =
+            prepare_engine(&manifest.authority.unwrap(), &inputs, weight.as_fd()).unwrap();
+        let path = |path: &Path| CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(
+            install_then_open(&prepared, &path(&inputs.weight)),
+            libc::EACCES
+        );
+        assert_eq!(install_then_open(&prepared, &path(&aside)), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn r9_model_and_engine_directory_replacement_is_refused_before_fork() {
         use super::super::super::{engine_plan::EngineInputs, model_plan::ModelInputs};
+        use std::os::fd::AsFd;
         use std::os::unix::fs::MetadataExt;
         let manifest: elastos_common::CapsuleManifest =
             serde_json::from_str(include_str!(concat!(
@@ -699,6 +749,7 @@ mod tests {
                 std::fs::create_dir(&libs).unwrap();
                 let weight = base.join("weights.gguf");
                 std::fs::write(&weight, b"held weight").unwrap();
+                let weight_file = std::fs::File::open(&weight).unwrap();
                 landlock_plan::build_engine(
                     &authority,
                     &EngineInputs {
@@ -708,6 +759,7 @@ mod tests {
                         bind_dir: base.join("bind"),
                         netns: Default::default(),
                     },
+                    weight_file.as_fd(),
                     3,
                 )
                 .unwrap()
