@@ -182,37 +182,29 @@ fn filter(writes: bool, role: &Role, supervisor: Option<i32>) -> Vec<libc::sock_
     if writes {
         // create_dir_all needs EEXIST for the preflighted root. Landlock
         // still handles and denies MAKE_DIR for paths that do not exist.
-        let mut calls = vec![
-            libc::SYS_renameat2 as i64,
-            libc::SYS_unlinkat as i64,
-            libc::SYS_mkdirat as i64,
-        ];
+        let mut calls = vec![libc::SYS_renameat2, libc::SYS_unlinkat, libc::SYS_mkdirat];
         if let Some(number) = super::linux_syscall_number("renameat", std::env::consts::ARCH) {
             calls.push(number);
         }
         #[cfg(target_arch = "x86_64")]
         calls.extend([
-            libc::SYS_rename as i64,
-            libc::SYS_unlink as i64,
-            libc::SYS_mkdir as i64,
-            libc::SYS_stat as i64,
-            libc::SYS_lstat as i64,
+            libc::SYS_rename,
+            libc::SYS_unlink,
+            libc::SYS_mkdir,
+            libc::SYS_stat,
+            libc::SYS_lstat,
         ]);
         for call in calls {
             program.extend([bpf(0x15, 0, 1, call as u32), allow]);
         }
     }
     if role.children {
-        let mut calls = vec![
-            libc::SYS_clone as i64,
-            libc::SYS_wait4 as i64,
-            libc::SYS_waitid as i64,
-        ];
+        let mut calls = vec![libc::SYS_clone, libc::SYS_wait4, libc::SYS_waitid];
         if let Some(number) = super::linux_syscall_number("vfork", std::env::consts::ARCH) {
             calls.push(number);
         }
         #[cfg(target_arch = "x86_64")]
-        calls.push(libc::SYS_fork as i64);
+        calls.push(libc::SYS_fork);
         for call in calls {
             program.extend([bpf(0x15, 0, 1, call as u32), allow]);
         }
@@ -345,7 +337,7 @@ fn syscall_nr(name: &str) -> Option<i64> {
         "pipe" => libc::SYS_pipe,
         _ => return None,
     };
-    Some(number as i64)
+    Some(number)
 }
 
 fn push_clone_thread(
@@ -688,8 +680,8 @@ fn send_listener(socket: i32, listener: i32) -> std::io::Result<()> {
     };
     let mut control = [0u8; 24];
     control[..8].copy_from_slice(&20usize.to_ne_bytes());
-    control[8..12].copy_from_slice(&(libc::SOL_SOCKET as i32).to_ne_bytes());
-    control[12..16].copy_from_slice(&(libc::SCM_RIGHTS as i32).to_ne_bytes());
+    control[8..12].copy_from_slice(&libc::SOL_SOCKET.to_ne_bytes());
+    control[12..16].copy_from_slice(&libc::SCM_RIGHTS.to_ne_bytes());
     control[16..20].copy_from_slice(&listener.to_ne_bytes());
     let mut header: libc::msghdr = unsafe { std::mem::zeroed() };
     header.msg_iov = &mut iov;
@@ -782,13 +774,13 @@ fn recv_listener(socket: i32) -> Option<OwnedFd> {
 }
 
 fn loopback_action(notif: &SeccompNotif) -> super::LoopbackAction {
-    let sendto = notif.data.nr as i64 == libc::SYS_sendto as i64;
+    let sendto = notif.data.nr as i64 == libc::SYS_sendto;
     super::loopback_notification_action(super::LoopbackCall {
         number: notif.data.nr as i64,
-        connect: libc::SYS_connect as i64,
-        bind: libc::SYS_bind as i64,
-        sendto: libc::SYS_sendto as i64,
-        sendmsg: libc::SYS_sendmsg as i64,
+        connect: libc::SYS_connect,
+        bind: libc::SYS_bind,
+        sendto: libc::SYS_sendto,
+        sendmsg: libc::SYS_sendmsg,
         address: if sendto {
             notif.data.args[4]
         } else {
@@ -852,16 +844,16 @@ fn provider_socket(pid: u32, fd: i32) -> Option<OwnedFd> {
 
 fn emulate_loopback(notif: &SeccompNotif) -> i64 {
     let nr = notif.data.nr as i64;
-    if nr == libc::SYS_connect as i64 {
+    if nr == libc::SYS_connect {
         return emulate_address(notif, AddressCall::Connect);
     }
-    if nr == libc::SYS_bind as i64 {
+    if nr == libc::SYS_bind {
         return emulate_address(notif, AddressCall::Bind);
     }
-    if nr == libc::SYS_sendto as i64 {
+    if nr == libc::SYS_sendto {
         return emulate_sendto(notif);
     }
-    if nr == libc::SYS_sendmsg as i64 {
+    if nr == libc::SYS_sendmsg {
         return emulate_sendmsg(notif);
     }
     loopback_denied()
@@ -1046,7 +1038,7 @@ fn read_remote_limited(pid: u32, address: u64, len: usize, max: usize) -> Option
         return None;
     }
     let mut bytes = vec![0u8; len];
-    let mut local = libc::iovec {
+    let local = libc::iovec {
         iov_base: bytes.as_mut_ptr().cast(),
         iov_len: len,
     };
@@ -1054,7 +1046,7 @@ fn read_remote_limited(pid: u32, address: u64, len: usize, max: usize) -> Option
         iov_base: address as usize as *mut libc::c_void,
         iov_len: len,
     };
-    let read = unsafe { libc::process_vm_readv(pid as libc::pid_t, &mut local, 1, &remote, 1, 0) };
+    let read = unsafe { libc::process_vm_readv(pid as libc::pid_t, &local, 1, &remote, 1, 0) };
     if read == len as isize {
         Some(bytes)
     } else {
@@ -1127,11 +1119,11 @@ mod tests {
             }
             let next = index + 1;
             assert!(
-                next + instruction.jt as usize < program.len(),
+                next + (instruction.jt as usize) < program.len(),
                 "jt leaves the program at {index}"
             );
             assert!(
-                next + instruction.jf as usize < program.len(),
+                next + (instruction.jf as usize) < program.len(),
                 "jf leaves the program at {index}"
             );
         }
@@ -1223,18 +1215,18 @@ mod tests {
             Some(dup2) => {
                 assert!(program.iter().any(|insn| insn.k == dup2 as u32));
                 #[cfg(target_arch = "x86_64")]
-                assert_eq!(dup2, libc::SYS_dup2 as i64);
+                assert_eq!(dup2, libc::SYS_dup2);
             }
             None => assert!(program.iter().all(|insn| insn.k != 33)),
         }
         let renameat = super::linux_syscall_number("renameat", std::env::consts::ARCH).unwrap();
         assert!(program.iter().any(|insn| insn.k == renameat as u32));
         #[cfg(target_arch = "x86_64")]
-        assert_eq!(renameat, libc::SYS_renameat as i64);
+        assert_eq!(renameat, libc::SYS_renameat);
         if let Some(vfork) = super::linux_syscall_number("vfork", std::env::consts::ARCH) {
             assert!(program.iter().any(|insn| insn.k == vfork as u32));
             #[cfg(target_arch = "x86_64")]
-            assert_eq!(vfork, libc::SYS_vfork as i64);
+            assert_eq!(vfork, libc::SYS_vfork);
         }
         assert!(program.iter().any(|insn| insn.k == libc::SYS_dup3 as u32));
         let enosys = libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32;
