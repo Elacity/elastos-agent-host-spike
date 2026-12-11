@@ -14810,7 +14810,8 @@ pub(crate) mod tests {
             .with_max_level(tracing::Level::WARN)
             .with_writer(std::sync::Mutex::new(warning.reopen().unwrap()))
             .finish();
-        let _subscriber = tracing::subscriber::set_default(subscriber);
+        let _subscriber =
+            crate::isolated_test_subscriber::with_isolated_test_subscriber(subscriber);
         let (started, starting) = tokio::sync::oneshot::channel();
         let (dropped, stopped) = tokio::sync::oneshot::channel::<()>();
         let drain = Arc::new(CarrierEndpointDrain::new(async move {
