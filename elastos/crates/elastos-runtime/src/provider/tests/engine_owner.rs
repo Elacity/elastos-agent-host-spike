@@ -640,9 +640,16 @@ fn start_witness_child(
     let (stdin, to_child) = pipe().unwrap();
     let (from_child, stdout) = pipe().unwrap();
     let observer = from_child.try_clone().unwrap();
+    // #2076 (merged into main) passes the verified weight file's open descriptor to the engine start.
+    let weight = fs::File::open(&offer.weight.path).unwrap();
     let result = child::start(child::ChildSpec {
         model: None,
-        engine: Some((&authority, &inputs, &staged)),
+        engine: Some((
+            &authority,
+            &inputs,
+            &staged,
+            std::os::fd::AsFd::as_fd(&weight),
+        )),
         root: os_entry::CheckedDirectory {
             path: bind,
             dev: meta.dev(),
