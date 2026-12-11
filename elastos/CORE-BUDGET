@@ -125,6 +125,25 @@
 # +25: copy recovery keeps its liveness lock until content removal succeeds,
 # and explicitly unlocks a recovery descriptor before the next retry.
 # Measured 3 Dec 2026.
+# +174: P2-8 slice 4: crosvm, debugfs and the TURN binary start as checked executables
+# against digests pinned in the publisher-signed release (checked_executable.rs and
+# the crosvm launch path). Measured 4 Dec 2026.
+# +111: round 3 shares installed file, channel, CID and signed-head admission,
+# supports legacy pairs, and retains verified copies through child reap.
+# Measured 4 Dec 2026 with scripts/core-size.py.
+# +12: round 4 reads legacy pairs from ElastOS/SystemServices/Publisher and
+# checks every ancestor with the installed-release directory admission rules.
+# Measured 4 Dec 2026 with scripts/core-size.py (14082 -> 14094).
+# Round 5 keeps the core at 14094; fixes and regressions are in crosvm,
+# VZ and server tests. Measured 4 Dec 2026 with scripts/core-size.py.
+# Round 6 keeps the core at 14094; standalone lockfile repairs and signed VM
+# test fixtures add no Runtime production code. Measured 4 Dec 2026.
+# +81: round 7 moves installed pair reads, source compatibility, ancestor checks,
+# update scratch admission and pair verification into one Runtime reader used
+# by the server and VM helpers. The server retains its binary, support closure,
+# update-generation and version-repair gates. Measured 4 Dec 2026 with
+# scripts/core-size.py (14094 -> 14175).
+# measured on that side before this merge: 14175
 # Merging main (ab9742ce5: #1947 approved provider bundles start confined, #1958, #1962)
 # into the sync: base 13,537 + sync 424 + main 260 = 14,221, and +4 keeps upstream
 # 2.0.2's retired drm, rights, key and decrypt names in the Runtime's reserved schemes
@@ -256,11 +275,23 @@
 # separate locked library staging directory until the child is reaped.
 # #2044 fix d: 16911 -> 16921 (+10) from explicit platform and architecture
 # cfg gates on checked-executable helpers. Measured with scripts/core-size.py --check.
+# measured on that side before this merge: 16921
+# Merge of P2-8 slice 4 onto main 853667228. Main's budget was 16921.
+# This PR's measured Runtime growth is 378 (14175 on its side, from the
+# 13797 baseline those notes start at: +174 +111 +12 +81). 16921 + 378
+# = 17299, which is the count on this merged tree.
 # +19: forward the verified engine weight descriptor and pin its regular inode
 # in Linux Landlock. Measured with scripts/core-size.py (16921 -> 16940).
+# Merge of P2-8 slice 4 with main 1423f3746: core-size.py --check
+# measured 17299 + 19 = 17318 code lines on the merged tree.
 # SEC-CON slice 4 (#2068) refresh onto main d38c0a1fe: keep #2044 confinement
 # (AppArmor and user-namespace refusals, verified engine inode, library
 # directory) and the Linux AI engine's private network namespace. Measured
 # 16921 -> 16958 with python3 scripts/core-size.py --report on the merged tree.
-# Merge of main into #2068 (11 Dec): both changes together measure 16962 with scripts/core-size.py --check.
-16962
+# Merge of main into #2068 (11 Dec): both changes together measure 16962 with
+# scripts/core-size.py --check.
+# Merge of origin/spike/agent-host 11a2a3c9c into this branch. Both reasons stay.
+# The shared Landlock pin is 16940. This side measured 17318. The other side
+# measured 16962, 22 lines after that pin. 17318 + 22 = 17340. python3
+# scripts/core-size.py measured 17340 code lines on this merged tree, 11 Dec 2026.
+17340

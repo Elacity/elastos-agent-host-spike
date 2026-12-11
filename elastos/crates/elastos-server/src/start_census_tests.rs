@@ -511,8 +511,10 @@ fn places() -> Vec<Place> {
             command.function,
             command.label.into(),
             1,
-            if command.os_path.is_empty() {
-                "P2-8 slice 4: checked digest owed"
+            if command.function == "backend_command" {
+                "unchecked vhost-device-vsock payload inside fixed /usr/bin/bwrap"
+            } else if command.os_path.is_empty() {
+                "publisher-signed release executable checksum at spawn"
             } else {
                 "fixed OS-tool: absolute path, no search"
             },
@@ -530,14 +532,14 @@ fn places() -> Vec<Place> {
         "start",
         "spawn()".into(),
         1,
-        "P2-8 slice 4: checked digest owed",
+        "publisher-signed release executable checksum at spawn",
     ));
     listed.push(place(
         "elastos-vz/src/bin/browser-vz-engine-supervisor/unix.rs",
         "spawn_gated",
         "spawn()".into(),
         1,
-        "P2-8 slice 4: checked digest owed",
+        "checked helpers or fixed OS tools; fork serialization",
     ));
     listed.push(place(
         "elastos-vz/src/bin/browser-vz-engine-supervisor/unix.rs",
@@ -554,6 +556,19 @@ fn places() -> Vec<Place> {
         "P2-2",
     ));
     listed
+}
+
+#[test]
+fn backend_command_names_its_unchecked_payload_gate() {
+    let rows = places();
+    let row = rows
+        .iter()
+        .find(|row| row.function == "backend_command")
+        .unwrap();
+    assert_eq!(
+        row.gate,
+        "unchecked vhost-device-vsock payload inside fixed /usr/bin/bwrap"
+    );
 }
 
 /// One row: every found call is listed, and every listed place still has its
