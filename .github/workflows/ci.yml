@@ -568,7 +568,7 @@ jobs:
 
   lab-gates:
     name: lab-gates
-    runs-on: macos-15
+    runs-on: ${{ (github.event_name == 'merge_group' && github.repository == 'Elacity/elastos-agent-host-spike' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/spike/agent-host/pr-')) && fromJSON('["self-hosted","macOS","ARM64","studio-macos"]') || 'macos-15' }}
     timeout-minutes: 120
     needs: fork-gate
     steps:
@@ -707,7 +707,7 @@ jobs:
 
   lab-operator-effects-macos:
     name: lab-operator-effects-macos
-    runs-on: macos-15
+    runs-on: ${{ (github.event_name == 'merge_group' && github.repository == 'Elacity/elastos-agent-host-spike' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/spike/agent-host/pr-')) && fromJSON('["self-hosted","macOS","ARM64","studio-macos"]') || 'macos-15' }}
     timeout-minutes: 45
     needs: fork-gate
     steps:
@@ -743,7 +743,7 @@ jobs:
   lab-wasm-capsule:
     name: lab-wasm-capsule
     # The byte pin is for an arm64 Mac with this lane's Rust 1.91 toolchain.
-    runs-on: macos-15
+    runs-on: ${{ (github.event_name == 'merge_group' && github.repository == 'Elacity/elastos-agent-host-spike' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/spike/agent-host/pr-')) && fromJSON('["self-hosted","macOS","ARM64","studio-macos"]') || 'macos-15' }}
     timeout-minutes: 60
     needs: fork-gate
     env:

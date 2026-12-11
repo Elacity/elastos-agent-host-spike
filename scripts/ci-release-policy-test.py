@@ -97,6 +97,8 @@ STUDIO_REFUSED_QUEUE_REFS = ("refs/heads/gh-readonly-queue/main/pr-1-abc",
                              "refs/heads/gh-readonly-queue/spike/agent-host/other/pr-1-abc",
                              "refs/heads/spike/agent-host")
 TEST_ELASTOS_RUNS_ON = '(github.event_name == \'merge_group\' && github.repository == \'Elacity/elastos-agent-host-spike\' && startsWith(github.ref, \'refs/heads/gh-readonly-queue/spike/agent-host/pr-\')) && fromJSON(\'["self-hosted","linux","arm64","elastos-mq"]\') || \'ubuntu-24.04\''
+LAB_MACOS_RUNS_ON = '(github.event_name == \'merge_group\' && github.repository == \'Elacity/elastos-agent-host-spike\' && startsWith(github.ref, \'refs/heads/gh-readonly-queue/spike/agent-host/pr-\')) && fromJSON(\'["self-hosted","macOS","ARM64","studio-macos"]\') || \'macos-15\''
+LAB_MACOS_JOBS = ("lab-gates", "lab-operator-effects-macos", "lab-wasm-capsule")
 CACHE_RE = re.compile(
     r"uses: (?:Swatinem/rust-cache|actions/cache(?:/restore|/save)?)@"
     r"|uses: \./\.github/actions/rust-compile-cache\b"
@@ -1645,7 +1647,7 @@ class ReleasePolicyTests(unittest.TestCase):
         lab = steps("lab-gates", workflow_jobs)
         redteam = [step for step in lab if step.startswith('name: hosted red-team suite\n')]
         self.assertEqual(len(redteam), 1)
-        self.assertEqual(field(workflow_jobs["lab-gates"], "runs-on"), "macos-15")
+        self.assertEqual(field(workflow_jobs["lab-gates"], "runs-on"), "${{ " + LAB_MACOS_RUNS_ON + " }}")
         checkout, = [step for step in lab if step.startswith('uses: actions/checkout@')]
         self.assertEqual(field(checkout, "fetch-depth"), "0")
         step_lines = redteam[0].splitlines()
@@ -2722,7 +2724,26 @@ class ReleasePolicyTests(unittest.TestCase):
                 if path == WORKFLOW and job == "test-elastos":
                     continue
                 self.assertNotIn("elastos-mq", text, (path.name, job))
+                if path == WORKFLOW and job in LAB_MACOS_JOBS:
+                    continue
                 self.assertNotIn("self-hosted", text, (path.name, job))
+
+    def test_only_the_fork_merge_queue_uses_the_studio_macos_runner(self):
+        fork = "Elacity/elastos-agent-host-spike"
+        queue = STUDIO_QUEUE_PREFIX + "1-abc"
+        studio = ["self-hosted", "macOS", "ARM64", "studio-macos"]
+        for job in LAB_MACOS_JOBS:
+            runs_on = field(JOBS[job], "runs-on")
+            for repo in (fork, "elastos/elastos-runtime", "other/elastos-agent-host-spike"):
+                for event in ("merge_group", "pull_request", "pull_request_target", "push",
+                              "schedule", "workflow_dispatch", "workflow_run"):
+                    for ref in (queue, "refs/heads/spike/agent-host", "refs/pull/1/merge",
+                                *STUDIO_REFUSED_QUEUE_REFS):
+                        with self.subTest(job=job, repo=repo, event=event, ref=ref):
+                            context = event_context(event, ref, **{"github.repository": repo})
+                            expected = studio if (repo, event, ref) == (fork, "merge_group", queue) else "macos-15"
+                            actual = evaluate(runs_on, context) if runs_on.startswith("${{") else runs_on
+                            self.assertEqual(actual, expected)
 
     def test_studio_hook_accepts_only_the_fork_merge_queue(self):
         """Run the committed job-started hook: it admits only this fork's spike/agent-host queue ref."""
@@ -2895,11 +2916,11 @@ class ReleasePolicyTests(unittest.TestCase):
             "musl-check-linux-arm64": ("musl-check-linux-arm64", "ubuntu-22.04-arm"),
             # Anders decides whether this becomes a required check (#311 D2).
             "cargo-audit": ("cargo-audit", "ubuntu-24.04"),
-            "lab-gates": ("lab-gates", "macos-15"),
+            "lab-gates": ("lab-gates", "${{ " + LAB_MACOS_RUNS_ON + " }}"),
             # Sash decides whether this becomes a required check (lab stand-in contract).
             "lab-standin": ("lab-standin", "ubuntu-24.04"),
-            "lab-operator-effects-macos": ("lab-operator-effects-macos", "macos-15"),
-            "lab-wasm-capsule": ("lab-wasm-capsule", "macos-15"),
+            "lab-operator-effects-macos": ("lab-operator-effects-macos", "${{ " + LAB_MACOS_RUNS_ON + " }}"),
+            "lab-wasm-capsule": ("lab-wasm-capsule", "${{ " + LAB_MACOS_RUNS_ON + " }}"),
             # Sash decides whether this becomes a required check (Runtime core size budget).
             "core-size": ("core-size", "ubuntu-24.04"),
         }
