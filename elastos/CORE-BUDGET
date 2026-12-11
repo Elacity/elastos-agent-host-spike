@@ -269,6 +269,12 @@
 # separate locked library staging directory until the child is reaped.
 # #2044 fix d: 16911 -> 16921 (+10) from explicit platform and architecture
 # cfg gates on checked-executable helpers. Measured with scripts/core-size.py --check.
-# Merge of main (361a4546d): measured 17339 core code lines on the merged tree.
-# #1961 round c: assemble_filter takes the worker flag, and worker isolation follows the private namespace. Measured 17339 -> 17345 (+6).
-17345
+# +19: forward the verified engine weight descriptor and pin its regular inode
+# in Linux Landlock. Measured with scripts/core-size.py (16921 -> 16940).
+# SEC-CON slice 4 (#2068) refresh onto main d38c0a1fe: keep #2044 confinement
+# (AppArmor and user-namespace refusals, verified engine inode, library
+# directory) and the Linux AI engine's private network namespace. Measured
+# 16921 -> 16958 with python3 scripts/core-size.py --report on the merged tree.
+# Merge of main into #2068 (11 Dec): both changes together measure 16962 with scripts/core-size.py --check.
+# #1961: P2-13 S1 confined key-free worker launch, supervision, and the worker flag in the Linux filter. Measured 16962 -> 17386 (+424) with python3 scripts/core-size.py.
+17386

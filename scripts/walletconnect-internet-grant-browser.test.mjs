@@ -41,6 +41,11 @@ for(const engine of ['chromium','webkit'])test(`${baseline?'baseline':'one-grant
   await page.waitForFunction(()=>window.fixtureOpenedTarget?.target==='inbox');
   assert.deepEqual(await page.evaluate(()=>window.fixtureOpenedTarget),{target:'inbox',query:{notification_id:'walletconnect-internet:permission'}});
   assert.equal(await dialog.evaluate(el=>el.open),false,'Show request frees Home to use Inbox');
+  await page.locator('#show-system').evaluate(el=>el.click());
+  const pendingAdd=system.locator('#wallet-signin-add[aria-busy="true"]');
+  await pendingAdd.click();
+  await page.locator('.signin-dialog[data-state=internet-pending][open]').waitFor();
+  assert.equal(f.state.calls.filter(c=>c.path.endsWith('/internet')&&c.body?.action==='request').length,1,'the second Add brings back the same Inbox request');
   f.state.internetStatus='granted';await page.locator('.signin-dialog[data-state=pairing]').waitFor();await shot('system-allowed');
   assert.equal(f.state.calls.filter(c=>c.path==='/api/auth/wallet-methods/begin'&&c.status===200).length,1);
  }

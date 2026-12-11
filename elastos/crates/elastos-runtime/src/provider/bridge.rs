@@ -4234,7 +4234,10 @@ mod tests {
         use tracing::{instrument::WithSubscriber, Instrument};
         use tracing_subscriber::prelude::*;
         let capture = BridgeTraceCapture::default();
-        let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(capture.clone()));
+        let isolated = crate::isolated_test_subscriber::IsolatedTestSubscriber::carried(
+            tracing_subscriber::registry().with(capture.clone()),
+        );
+        let dispatch = isolated.dispatch();
         let (span, sibling) = tracing::dispatcher::with_default(&dispatch, || {
             let root = tracing::info_span!(
                 "action_trace",
@@ -4388,7 +4391,10 @@ mod tests {
         use tracing::instrument::WithSubscriber;
         use tracing_subscriber::prelude::*;
         let capture = BridgeTraceCapture::default();
-        let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(capture.clone()));
+        let isolated = crate::isolated_test_subscriber::IsolatedTestSubscriber::carried(
+            tracing_subscriber::registry().with(capture.clone()),
+        );
+        let dispatch = isolated.dispatch();
         let (read, mut provider_write) = tokio::io::duplex(4096);
         let (provider_read, write) = tokio::io::duplex(4096);
         let bridge = ProviderBridge::from_io(tokio::io::BufReader::new(read), write);
@@ -4408,11 +4414,17 @@ mod tests {
             .await
             .unwrap();
         provider.await.unwrap();
+        let events = capture.0.lock().unwrap().clone();
         assert!(
-            !capture
-                .0
-                .lock()
-                .unwrap()
+            events.iter().any(|event| {
+                event.get("message").is_some_and(|message| {
+                    message == "provider request sent" || message == "provider request settled"
+                })
+            }),
+            "an untraced call must still record its trace line: {events:?}"
+        );
+        assert!(
+            !events
                 .iter()
                 .any(|event| { event.get("level").is_some_and(|level| level == "INFO") }),
             "background and playback calls must not gain per-call INFO noise"
