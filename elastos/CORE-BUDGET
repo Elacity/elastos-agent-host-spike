@@ -284,4 +284,14 @@
 # in Linux Landlock. Measured with scripts/core-size.py (16921 -> 16940).
 # Merge of P2-8 slice 4 with main 1423f3746: core-size.py --check
 # measured 17299 + 19 = 17318 code lines on the merged tree.
-17318
+# SEC-CON slice 4 (#2068) refresh onto main d38c0a1fe: keep #2044 confinement
+# (AppArmor and user-namespace refusals, verified engine inode, library
+# directory) and the Linux AI engine's private network namespace. Measured
+# 16921 -> 16958 with python3 scripts/core-size.py --report on the merged tree.
+# Merge of main into #2068 (11 Dec): both changes together measure 16962 with
+# scripts/core-size.py --check.
+# Merge of origin/spike/agent-host 11a2a3c9c into this branch. Both reasons stay.
+# The shared Landlock pin is 16940. This side measured 17318. The other side
+# measured 16962, 22 lines after that pin. 17318 + 22 = 17340. python3
+# scripts/core-size.py measured 17340 code lines on this merged tree, 11 Dec 2026.
+17340
