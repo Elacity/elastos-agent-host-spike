@@ -106,6 +106,29 @@ test('a transaction consumed elsewhere retains unknown-result recovery',()=>asse
 for(const phase of ['starting','signature','idle'])test(`Home failure in ${phase} never claims the wallet failed to sign`,()=>assert.equal(errorStage(new Error('Runtime returned an invalid signature request.'),{kind:'approve'},phase),'request-unavailable'));
 test('an unsent expired request is not offered a connection-and-resend recovery',()=>assert.equal(windowPresentation({...initial,selectedId:'request-1',connection:{expired:true},requests:[{...request,expires_at:now-1}]},now).input.stage,'request-expired'));
 
+test('a running link keeps its Cancel when an unresolved payment is already listed',()=>{
+  const row={...request,intent:'transaction_intent',status:'approved'};
+  const running={...initial,busy:true,phase:'starting',action:{kind:'link'},activeRequest:row,requests:[row],paymentPending:true};
+  const during=walletConnectView(windowPresentation(running,now));
+  assert.equal(during.stage,'preparing-qr');
+  assert.ok(during.actions.some(action=>action.id==='cancel'));
+  const filtered=windowPresentation(running,now);
+  filtered.input.supportedActions=filtered.input.supportedActions.filter(id=>['cancel','stop-waiting','copy-link'].includes(id));
+  const held=walletConnectView(filtered);
+  assert.equal(held.stage,'preparing-qr');
+  assert.deepEqual(held.actions.map(action=>action.id),['cancel']);
+  const pairing=walletConnectView(windowPresentation({...running,phase:'pairing',qrData:'data:image/png;base64,AAAA'},now));
+  assert.equal(pairing.stage,'qr-shown');
+  assert.equal(pairing.qrData,'data:image/png;base64,AAAA');
+  assert.ok(pairing.actions.some(action=>action.id==='cancel'));
+  assert.equal(windowPresentation({...running,phase:'disconnecting'},now).input.stage,'disconnecting');
+  const afterwards=walletConnectView(windowPresentation({...running,busy:false,phase:'idle'},now));
+  assert.equal(afterwards.stage,'transaction-reopened');
+  assert.ok(afterwards.actions.some(action=>action.id==='close-window'));
+  assert.equal(afterwards.actions.some(action=>action.id==='cancel'),false);
+  assert.equal(walletConnectView(windowPresentation({...running,action:{kind:'approve'}},now)).stage,'transaction-reopened');
+});
+
 for(const [ending,extra,expected] of [
  ['deadline',{},'transaction-reopened'],
  ['wallet removal',{connection:{removed:true}},'transaction-wallet-removed'],

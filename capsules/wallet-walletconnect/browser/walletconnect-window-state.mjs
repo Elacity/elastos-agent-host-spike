@@ -21,9 +21,14 @@ export function windowPresentation(state, nowSeconds) {
   const linked = sessionLinked(session, accounts) || Boolean(outcome === 'linked' && session && state.proofAccount && sameAccount(session.address,state.proofAccount.address) && session.chain === state.proofAccount.chain);
   // Once dispatched, a payment owns this window until its answer is known.
   // QR, launch, access and connection changes cannot turn it into a new send.
+  // A link that is still running keeps its Cancel. The payment owns recovery after that link ends.
+  const linkStillRunning = Boolean(
+    busy && !outcome && state.action?.kind === 'link' &&
+    (qrData || phase === 'starting' || phase === 'pairing' || phase === 'disconnecting'),
+  );
   const unresolvedPayment = request?.intent === 'transaction_intent' && sent && !answered;
   let stage;
-  if (unresolvedPayment) {
+  if (unresolvedPayment && !linkStillRunning) {
     if (['transaction-cancelled','transaction-timeout','transaction-wallet-error'].includes(outcome)) stage=outcome;
     else if (state.checking || busy && phase === 'checking') stage='checking-response';
     else if (connection?.removed) stage='transaction-wallet-removed';

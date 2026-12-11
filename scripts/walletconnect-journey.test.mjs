@@ -5,6 +5,7 @@ import {execFileSync} from 'node:child_process';
 import {readFileSync,mkdirSync} from 'node:fs';
 import {extname,resolve,relative} from 'node:path';
 import {importProductSmokePlaywright,productSmokeLaunchOptions} from './product-smoke-browser.mjs';
+import {afterBrowserSignal} from './lib/browser-smoke-ready.mjs';
 import {walletConnectRelayFixture} from './lib/walletconnect-relay-fixture.mjs';
 import {walletConnectMessages as messages} from '../capsules/wallet-walletconnect/browser/walletconnect-client.mjs';
 const permissionText = 'Allow WalletConnect to use the internet?';
@@ -416,22 +417,12 @@ for (const ending of ['decline','expiry','cancel','disconnect']) for (const retu
         const provider={chainId:20,connected:true,session:{expiry:Date.now()/1000+3600,namespaces:{eip155:{accounts:['eip155:20:0x'+'12'.repeat(20)]}}},signer:{client:{core:{relayer:{connected:true}}}},on(){},async request({method}){return method==='eth_accounts'?['0x'+'12'.repeat(20)]:method==='eth_chainId'?20:'0x'+'ab'.repeat(65);}};
         export async function connectWalletConnectEvm(options){
           if(window.holdLink){
-            const dialog=document.createElement('dialog');
-            const cancel=document.createElement('button');
-            cancel.type='button';
-            cancel.textContent='Cancel';
-            dialog.textContent='Fixture pairing in progress';
-            dialog.append(cancel);
-            document.body.append(dialog);
-            dialog.setAttribute('open','');
-            dialog.setAttribute('role','dialog');
-            try{
-              await new Promise((resolve,reject)=>{
-                window.endLink=reject;
-                cancel.addEventListener('click',()=>reject(new Error('Wallet connection cancelled.')),{once:true});
-                options.signal?.addEventListener('abort',()=>reject(options.signal.reason),{once:true});
-              });
-            }finally{dialog.remove();}
+            await new Promise((resolve,reject)=>{
+              window.endLink=reject;
+              const abort=()=>reject(options.signal.reason);
+              if(options.signal?.aborted)abort();
+              else options.signal?.addEventListener('abort',abort,{once:true});
+            });
           }
           return provider;
         }
@@ -441,29 +432,30 @@ for (const ending of ['decline','expiry','cancel','disconnect']) for (const retu
       await page.goto(origin);const frame=page.frames().find(frame=>frame.url().includes('/apps/wallet-walletconnect/'));const wallet=page.frameLocator('#wallet');
       const connect=async()=>{for(let i=0;i<2&&!await wallet.locator('[data-action=connect]').count();i++)await wallet.getByRole('button',{name:'Back to connection',exact:true}).click();await wallet.getByRole('button',{name:'Connect wallet',exact:true}).click();};
       await wallet.locator('[data-wallet-request-sign="first"]:enabled').waitFor();
-      let pairingCancel;
       if(ending==='disconnect'){
         await connect();await wallet.locator('[data-wallet-request-sign=first]:enabled').waitFor();
         await frame.evaluate(()=>window.holdDisconnect=true);await wallet.getByRole('button',{name:'Back to connection',exact:true}).click();await wallet.getByRole('button',{name:'Disconnect',exact:true}).click();await frame.waitForFunction(()=>!!window.endDisconnect);
       }else{
         await frame.evaluate(()=>window.holdLink=true);await connect();
-        pairingCancel=wallet.locator('dialog',{hasText:'Fixture pairing in progress'}).getByRole('button',{name:'Cancel',exact:true});
-        await pairingCancel.waitFor({state:'visible'});
+        await frame.waitForFunction(()=>typeof window.endLink==='function');
       }
-      await frame.evaluate(returning=>{if(returning==='focus')window.dispatchEvent(new Event('focus'));else window.dispatchEvent(new MessageEvent('message',{source:window.parent,origin:'null',data:{type:'elastos:shell-layout',layout:{visible:true}}}));},returning);
+      await afterBrowserSignal(frame,'elastos-walletconnect-connection-settled',null,()=>frame.evaluate(returning=>{
+        if(returning==='focus')window.dispatchEvent(new Event('focus'));
+        else window.dispatchEvent(new MessageEvent('message',{source:window.parent,origin:'null',data:{type:'elastos:shell-layout',layout:{visible:true}}}));
+      },returning),{detail:{applied:true}});
       assert.equal(await wallet.locator('[data-action=send-request]:enabled').count(),0);
-      // The fixture dialog owns this Cancel. A Home return can refresh approvals
-      // and replace the connection screen before the list below changes.
-      if(pairingCancel)await frame.waitForFunction(()=>{
-        const dialog=[...document.querySelectorAll('dialog')].find(node=>node.hasAttribute('open')&&node.textContent.includes('Fixture pairing in progress'));
-        const button=dialog?.querySelector('button');
-        if(!button||button.disabled||button.textContent!=='Cancel')return false;
-        const box=button.getBoundingClientRect();
-        const style=getComputedStyle(button);
-        return box.width>0&&box.height>0&&style.visibility!=='hidden'&&style.display!=='none';
-      });
+      // The Home-return refresh has settled. The wallet's own Cancel is visible and enabled.
+      const pairingCancel=ending==='cancel'?wallet.locator('main').getByRole('button',{name:'Cancel',exact:true,disabled:false}):undefined;
+      if(pairingCancel)await pairingCancel.waitFor({state:'visible'});
       // Runtime may change the list while the window is waiting. Ending the action must fetch it again.
       requests=[pending('next'),{...pending('unsupported'),chain_namespace:'eip155:137'},{...pending('sent'),intent:'transaction_intent',status:'approved'}];
+      if(ending==='cancel'){
+        await afterBrowserSignal(frame,'elastos-walletconnect-connection-settled',null,()=>frame.evaluate(returning=>{
+          if(returning==='focus')window.dispatchEvent(new Event('focus'));
+          else window.dispatchEvent(new MessageEvent('message',{source:window.parent,origin:'null',data:{type:'elastos:shell-layout',layout:{visible:true}}}));
+        },returning),{detail:{applied:true}});
+        await pairingCancel.waitFor({state:'visible'});
+      }
       if(ending==='disconnect')await frame.evaluate(()=>window.endDisconnect());
       else if(ending==='cancel')await pairingCancel.click();
       else await frame.evaluate(ending=>window.endLink(ending==='decline'?{code:4001,message:'User rejected.'}:new Error('The QR code expired. Select Connect wallet for a new one.')),ending);
