@@ -74,7 +74,7 @@ fn columns() -> Vec<TrustColumn> {
     let mut listed = vec![
         TrustColumn {
             file: "elastos-server/src/provider_install.rs",
-            function: "start_approved_provider_bundle",
+            function: "start_approved_provider_bundle_within",
             call: concat!("ProviderBridge::spawn", "_confined"),
             class: "n/a",
             trust_root: "publisher-did-signature+home-device-approval",
