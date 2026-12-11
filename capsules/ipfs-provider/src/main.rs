@@ -6385,8 +6385,9 @@ mod tests {
 
     use public_store::{
         apply_public_store_config, car_header_roots, public_coord_path, public_daemon_args,
-        PublicCoord, MAX_PUBLIC_CAR_BYTES, PUBLIC_COORD_FILE, PUBLIC_LOCK_FILE, PUBLIC_REPO_DIR,
-        PUBLIC_SHUTDOWN_BOUND, PUBLIC_START_DEADLINE, PUBLIC_TERM_WAIT, STORE_MODE_MARKER,
+        PublicCoord, MAX_PUBLIC_CAR_BYTES, PUBLIC_COORD_FILE, PUBLIC_LOCK_FILE, PUBLIC_MARKER,
+        PUBLIC_REPO_DIR, PUBLIC_SHUTDOWN_BOUND, PUBLIC_START_DEADLINE, PUBLIC_TERM_WAIT,
+        STORE_MODE_MARKER,
     };
 
     const PUBLIC_TEST_BOOTSTRAP: &str =
@@ -7287,6 +7288,273 @@ mod tests {
         api.finish();
         started.unwrap();
         assert_eq!(Some(coord.pid), child_pid);
+    }
+
+    /// Kubo stand-in that only writes inside `IPFS_PATH`. A legacy start must
+    /// succeed while the Home directory itself is not writable.
+    #[cfg(unix)]
+    const LEGACY_KUBO_STUB: &str = r#"
+#include <arpa/inet.h>
+#include <errno.h>
+#include <netinet/in.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+static int write_all(int fd, const char *buf, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = write(fd, buf + sent, len - sent);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        sent += (size_t)n;
+    }
+    return 0;
+}
+static int port_of(int argc, char **argv) {
+    for (int i = 1; i + 1 < argc; i++) {
+        if (strcmp(argv[i], "--api") != 0) continue;
+        const char *slash = strrchr(argv[i + 1], '/');
+        if (!slash) return -1;
+        return atoi(slash + 1);
+    }
+    return -1;
+}
+static int serve(int port) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return 1;
+    int yes = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((unsigned short)port);
+    addr.sin_addr.s_addr = htonl(0x7f000001);
+#ifdef __APPLE__
+    addr.sin_len = sizeof(addr);
+#endif
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) return 1;
+    if (listen(fd, 8) != 0) return 1;
+    for (;;) {
+        int client = accept(fd, 0, 0);
+        if (client < 0) {
+            if (errno == EINTR) continue;
+            return 1;
+        }
+        char request[1024];
+        (void)read(client, request, sizeof(request));
+        const char *body = "{\"ID\":\"stub-peer\",\"Addresses\":[]}";
+        char head[160];
+        int n = snprintf(head, sizeof(head),
+            "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+            (int)strlen(body));
+        if (n > 0) (void)write_all(client, head, (size_t)n);
+        (void)write_all(client, body, strlen(body));
+        close(client);
+    }
+}
+int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "init") == 0) {
+        const char *root = getenv("IPFS_PATH");
+        if (!root) return 1;
+        char path[4096];
+        if (snprintf(path, sizeof(path), "%s/config", root) >= (int)sizeof(path)) return 1;
+        FILE *file = fopen(path, "w");
+        if (!file) return 1;
+        if (fputs("{}", file) < 0) return 1;
+        if (fclose(file) != 0) return 1;
+        return 0;
+    }
+    int port = port_of(argc, argv);
+    if (port <= 0) return 1;
+    return serve(port);
+}
+"#;
+
+    #[cfg(unix)]
+    struct RestoreMode {
+        path: PathBuf,
+        mode: u32,
+    }
+
+    #[cfg(unix)]
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode));
+        }
+    }
+
+    #[cfg(unix)]
+    fn compile_legacy_kubo(home: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::create_dir_all(home.join("bin")).unwrap();
+        let source = home.join("kubo-stub.c");
+        fs::write(&source, LEGACY_KUBO_STUB).unwrap();
+        let binary = home.join("bin/kubo");
+        let compiled = Command::new("cc")
+            .arg(&source)
+            .arg("-o")
+            .arg(&binary)
+            .output()
+            .unwrap();
+        assert!(
+            compiled.status.success(),
+            "legacy kubo stub failed to compile: {}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn legacy_home_names(home: &Path) -> Vec<String> {
+        let mut names = fs::read_dir(home)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    }
+
+    /// A marked legacy repo, an empty startup lock, and the in-repo Kubo stub.
+    #[cfg(unix)]
+    fn prepare_legacy_public_home(home: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = home.join("ipfs-public-repo");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(repo.join(STORE_MODE_MARKER), PUBLIC_MARKER).unwrap();
+        let lock = home.join("ipfs-public-startup.lock");
+        fs::write(&lock, b"").unwrap();
+        fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).unwrap();
+        compile_legacy_kubo(home);
+    }
+
+    #[cfg(unix)]
+    fn legacy_provider(home: &Path) -> IpfsProvider {
+        let mut provider = IpfsProvider::new();
+        let response = provider.init(public_config(home, free_swarm_port()));
+        assert!(matches!(response, Response::Ok { .. }), "{response:?}");
+        provider.kubo_binary = Some(home.join("bin/kubo"));
+        provider
+    }
+
+    #[cfg(unix)]
+    fn seal_home(home: &Path) -> RestoreMode {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mode = home.metadata().unwrap().mode() & 0o777;
+        fs::set_permissions(home, fs::Permissions::from_mode(0o555)).unwrap();
+        RestoreMode {
+            path: home.to_path_buf(),
+            mode,
+        }
+    }
+
+    /// The fence's empty coord is not a Kubo. Start rewrites that inode, and
+    /// a later start does it again, without a write on the Home directory.
+    #[test]
+    #[cfg(unix)]
+    fn legacy_empty_coord_starts_and_restarts_without_a_home_write() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path();
+        prepare_legacy_public_home(home);
+        let coord = home.join("ipfs-public-coords.json");
+        fs::write(&coord, b"").unwrap();
+        fs::set_permissions(&coord, fs::Permissions::from_mode(0o600)).unwrap();
+        let ino = coord.metadata().unwrap().ino();
+        let names = legacy_home_names(home);
+        let _restore = seal_home(home);
+        let mut provider = legacy_provider(home);
+        let started = provider.public_start(Instant::now() + Duration::from_secs(15));
+        let text = fs::read_to_string(&coord).unwrap();
+        let started_ino = coord.metadata().unwrap().ino();
+        provider.handle(Request::Shutdown);
+        let cleared = fs::read(&coord).unwrap();
+        started.unwrap();
+        assert_eq!(started_ino, ino);
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["mode"], "public");
+        assert!(value["pid"].as_u64().unwrap() > 0, "{text}");
+        assert_eq!(cleared, b"");
+        assert_eq!(coord.metadata().unwrap().ino(), ino);
+        assert_eq!(legacy_home_names(home), names);
+        assert!(!home.join("ipfs-public-coords.tmp").exists());
+        assert_eq!(
+            fs::read_to_string(home.join("ipfs-public-startup.lock")).unwrap(),
+            "public"
+        );
+        let again = provider.public_start(Instant::now() + Duration::from_secs(15));
+        let rewritten = fs::read_to_string(&coord).unwrap();
+        provider.handle(Request::Shutdown);
+        again.unwrap();
+        assert_eq!(coord.metadata().unwrap().ino(), ino);
+        assert!(rewritten.contains("\"mode\": \"public\""), "{rewritten}");
+        assert_eq!(legacy_home_names(home), names);
+        assert!(!home.join("ipfs-repo").exists());
+        assert!(!home.join("ipfs-startup.lock").exists());
+    }
+
+    /// A dead legacy coord is emptied on its own inode. Unlink needs a write
+    /// on the Home directory, which this start does not have.
+    #[test]
+    #[cfg(unix)]
+    fn legacy_stale_coord_is_cleared_without_unlinking() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path();
+        prepare_legacy_public_home(home);
+        let mut gone = Command::new("true").spawn().unwrap();
+        let gone_pid = gone.id();
+        let identity = elastos_common::process_identity::process_identity(gone_pid)
+            .unwrap()
+            .unwrap();
+        gone.wait().unwrap();
+        let coord = home.join("ipfs-public-coords.json");
+        fs::write(
+            &coord,
+            serde_json::to_vec(&serde_json::json!({
+                "mode": "public",
+                "pid": gone_pid,
+                "identity": identity,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::set_permissions(&coord, fs::Permissions::from_mode(0o600)).unwrap();
+        let ino = coord.metadata().unwrap().ino();
+        let names = legacy_home_names(home);
+        let _restore = seal_home(home);
+        let mut provider = legacy_provider(home);
+        let started = provider.public_start(Instant::now() + Duration::from_secs(15));
+        let value: serde_json::Value = serde_json::from_slice(&fs::read(&coord).unwrap()).unwrap();
+        provider.handle(Request::Shutdown);
+        started.unwrap();
+        assert_eq!(coord.metadata().unwrap().ino(), ino);
+        assert_eq!(value["mode"], "public");
+        assert_ne!(value["pid"].as_u64(), Some(u64::from(gone_pid)));
+        assert_eq!(legacy_home_names(home), names);
+        assert!(!home.join("ipfs-public-coords.tmp").exists());
+    }
+
+    /// A non-empty coord that is not JSON still refuses. Only a zero-length
+    /// file is the fence's empty inode.
+    #[test]
+    #[cfg(unix)]
+    fn legacy_unreadable_coord_still_refuses_start() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path();
+        let repo = home.join("ipfs-public-repo");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(repo.join(STORE_MODE_MARKER), PUBLIC_MARKER).unwrap();
+        let coord = home.join("ipfs-public-coords.json");
+        for bytes in [b"not-json".as_slice(), b"   "] {
+            fs::write(&coord, bytes).unwrap();
+            assert_public_start_refused(home, "unreadable");
+            assert_eq!(fs::read(&coord).unwrap(), bytes);
+        }
     }
 
     #[test]

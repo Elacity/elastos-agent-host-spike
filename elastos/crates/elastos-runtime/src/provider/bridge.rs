@@ -5702,7 +5702,7 @@ int main(void) {
     #[tokio::test]
     async fn real_stdio_and_webspace_provider_journeys() {
         use serde_json::json;
-        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 
         let Some(bin_dir) = std::env::var_os("ELASTOS_TEST_NATIVE_PROVIDER_BIN_DIR") else {
             assert!(
@@ -5978,6 +5978,322 @@ int main(int argc, char **argv) {
         assert!(home.join("ipfs-startup.lock").is_file());
         assert!(home.join("ipfs-coord/coords.json").is_file());
         ipfs_bridge.shutdown().await.unwrap();
+
+        // Legacy public store: Runtime has deleted the coord, the fence
+        // creates that inode empty, and ensure_started must rewrite it
+        // without a Home-directory write. The Kubo child then proves the
+        // same profile still denies the device key and a new Home file.
+        let public_root = tempfile::tempdir().unwrap();
+        let public_home = std::fs::canonicalize(public_root.path()).unwrap();
+        std::fs::create_dir_all(public_home.join("identity")).unwrap();
+        let device_key = public_home.join("identity/device.key");
+        std::fs::write(&device_key, b"device-key").unwrap();
+        let key_bytes = std::fs::read(&device_key).unwrap();
+        let repo = public_home.join("ipfs-public-repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("elastos-store-mode"), b"public").unwrap();
+        std::fs::create_dir_all(public_home.join("bin")).unwrap();
+        let public_stub = r#"
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+static int write_all(int fd, const char *buf, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = write(fd, buf + sent, len - sent);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        sent += (size_t)n;
+    }
+    return 0;
+}
+static int port_of(int argc, char **argv) {
+    for (int i = 1; i + 1 < argc; i++) {
+        if (strcmp(argv[i], "--api") != 0) continue;
+        const char *slash = strrchr(argv[i + 1], '/');
+        if (!slash) return -1;
+        return atoi(slash + 1);
+    }
+    return -1;
+}
+static int note_confinement(const char *repo_path) {
+    if (!repo_path || !repo_path[0]) return 1;
+    char home[4096];
+    if (snprintf(home, sizeof(home), "%s", repo_path) >= (int)sizeof(home)) return 1;
+    char *slash = strrchr(home, '/');
+    if (!slash || slash == home) return 1;
+    *slash = 0;
+    char key[4096];
+    char sibling[4096];
+    char note[4096];
+    if (snprintf(key, sizeof(key), "%s/identity/device.key", home) >= (int)sizeof(key)) return 1;
+    if (snprintf(sibling, sizeof(sibling), "%s/new-sibling.txt", home) >= (int)sizeof(sibling))
+        return 1;
+    if (snprintf(note, sizeof(note), "%s/confinement.txt", repo_path) >= (int)sizeof(note))
+        return 1;
+    int key_fd = open(key, O_RDONLY);
+    int key_err = key_fd < 0 ? errno : 0;
+    if (key_fd >= 0) close(key_fd);
+    int sibling_fd = open(sibling, O_CREAT | O_WRONLY | O_EXCL, 0600);
+    int sibling_err = sibling_fd < 0 ? errno : 0;
+    if (sibling_fd >= 0) close(sibling_fd);
+    FILE *file = fopen(note, "w");
+    if (!file) return 1;
+    if (fprintf(file, "key %d\nsibling %d\n", key_err, sibling_err) < 0) return 1;
+    if (fclose(file) != 0) return 1;
+    return 0;
+}
+static int serve(int port) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return 1;
+    int yes = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((unsigned short)port);
+    addr.sin_addr.s_addr = htonl(0x7f000001);
+#ifdef __APPLE__
+    addr.sin_len = sizeof(addr);
+#endif
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) return 1;
+    if (listen(fd, 8) != 0) return 1;
+    for (;;) {
+        int client = accept(fd, 0, 0);
+        if (client < 0) {
+            if (errno == EINTR) continue;
+            return 1;
+        }
+        char request[1024];
+        (void)read(client, request, sizeof(request));
+        const char *body = "{\"ID\":\"stub-peer\",\"Addresses\":[]}";
+        char head[160];
+        int n = snprintf(head, sizeof(head),
+            "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+            (int)strlen(body));
+        if (n > 0) (void)write_all(client, head, (size_t)n);
+        (void)write_all(client, body, strlen(body));
+        close(client);
+    }
+}
+int main(int argc, char **argv) {
+    const char *root = getenv("IPFS_PATH");
+    if (argc > 1 && strcmp(argv[1], "init") == 0) {
+        if (!root) return 1;
+        char path[4096];
+        if (snprintf(path, sizeof(path), "%s/config", root) >= (int)sizeof(path)) return 1;
+        FILE *file = fopen(path, "w");
+        if (!file) return 1;
+        if (fputs("{}", file) < 0) return 1;
+        if (fclose(file) != 0) return 1;
+        return 0;
+    }
+    if (note_confinement(root) != 0) return 1;
+    int port = port_of(argc, argv);
+    if (port <= 0) return 1;
+    return serve(port);
+}
+"#;
+        let stub_path = public_home.join("kubo-stub.c");
+        std::fs::write(&stub_path, public_stub).unwrap();
+        let public_kubo = public_home.join("bin/kubo");
+        let compiled = std::process::Command::new("cc")
+            .arg(&stub_path)
+            .arg("-o")
+            .arg(&public_kubo)
+            .output()
+            .unwrap();
+        assert!(
+            compiled.status.success(),
+            "legacy public kubo stub failed to compile: {}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        let names = |dir: &std::path::Path| {
+            let mut found = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect::<Vec<_>>();
+            found.sort();
+            found
+        };
+        let before = names(&public_home);
+        let mut swarm_port = None;
+        for _ in 0..8 {
+            let tcp = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+            let port = tcp.local_addr().unwrap().port();
+            if std::net::UdpSocket::bind(("0.0.0.0", port)).is_ok() {
+                swarm_port = Some(port);
+                break;
+            }
+        }
+        let swarm_port = swarm_port.expect("no free public swarm port");
+        let public_config = ProviderConfig {
+            extra: json!({
+                "runtime_store_mode": "public",
+                "public_swarm_port": swarm_port,
+                "public_bootstrap": [
+                    "/dnsaddr/bootstrap.libp2p.io/p2p/QmNnooDu7bfjPFoTZYxMNLWUQJyrVwtbZg5gBMjTezGAJN"
+                ],
+            }),
+            ..Default::default()
+        };
+        let public_bridge =
+            ProviderBridge::spawn_ipfs(&ipfs_binary, public_config.clone(), &public_home)
+                .await
+                .unwrap_or_else(|error| {
+                    panic!("legacy public ipfs did not complete Init: {error}")
+                });
+        let coord_path = public_home.join("ipfs-public-coords.json");
+        let lock_path = public_home.join("ipfs-public-startup.lock");
+        assert_eq!(
+            std::fs::read(&coord_path).unwrap(),
+            b"",
+            "the fence coord was not the empty inode"
+        );
+        assert_eq!(std::fs::read(&lock_path).unwrap(), b"");
+        assert_eq!(coord_path.metadata().unwrap().mode() & 0o777, 0o600);
+        let coord_ino = coord_path.metadata().unwrap().ino();
+        let mut granted = before.clone();
+        granted.extend([
+            "ipfs-public".to_string(),
+            "ipfs-public-coords.json".to_string(),
+            "ipfs-public-startup.lock".to_string(),
+        ]);
+        granted.sort();
+        assert_eq!(
+            names(&public_home),
+            granted,
+            "materialize wrote outside the plan"
+        );
+        struct ReapPublic(std::path::PathBuf);
+        impl Drop for ReapPublic {
+            fn drop(&mut self) {
+                let Ok(text) = std::fs::read_to_string(&self.0) else {
+                    return;
+                };
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+                    return;
+                };
+                let Some(pid) = value.get("pid").and_then(|item| item.as_u64()) else {
+                    return;
+                };
+                unsafe {
+                    libc::kill(pid as i32, libc::SIGKILL);
+                }
+            }
+        }
+        let _reap_public = ReapPublic(coord_path.clone());
+        let assert_confined = |pid: u64| {
+            let note = std::fs::read_to_string(repo.join("confinement.txt"))
+                .unwrap_or_else(|error| panic!("legacy kubo wrote no confinement note: {error}"));
+            let mut key_errno = None;
+            let mut sibling_errno = None;
+            for line in note.lines() {
+                let mut parts = line.split_whitespace();
+                match (parts.next(), parts.next()) {
+                    (Some("key"), Some(value)) => key_errno = value.parse::<i32>().ok(),
+                    (Some("sibling"), Some(value)) => sibling_errno = value.parse::<i32>().ok(),
+                    _ => {}
+                }
+            }
+            let denied = |errno: Option<i32>| matches!(errno, Some(value) if value == libc::EPERM || value == libc::EACCES);
+            assert!(denied(key_errno), "device key was not denied: {note}");
+            assert!(
+                denied(sibling_errno),
+                "a new Home file was not denied: {note}"
+            );
+            assert!(!public_home.join("new-sibling.txt").exists(), "{note}");
+            assert_eq!(std::fs::read(&device_key).unwrap(), key_bytes);
+            #[cfg(target_os = "macos")]
+            {
+                unsafe extern "C" {
+                    fn sandbox_check(
+                        pid: libc::pid_t,
+                        operation: *const libc::c_char,
+                        filter: libc::c_int,
+                        ...
+                    ) -> libc::c_int;
+                }
+                let sandboxed = unsafe { sandbox_check(pid as libc::pid_t, std::ptr::null(), 0) };
+                assert_eq!(sandboxed, 1, "public kubo pid {pid} is not confined");
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+                assert!(
+                    status.lines().any(|line| line == "NoNewPrivs:\t1"),
+                    "public kubo pid {pid}: {status}"
+                );
+                assert!(
+                    status.lines().any(|line| line == "Seccomp:\t2"),
+                    "public kubo pid {pid}: {status}"
+                );
+            }
+        };
+        let started = public_bridge
+            .send_raw(&json!({"op": "ensure_started"}))
+            .await
+            .unwrap();
+        assert_eq!(started["status"], "ok", "{started}");
+        assert_eq!(started["data"]["peer_id"], "stub-peer", "{started}");
+        assert_eq!(started["data"]["runtime_store_mode"], "public", "{started}");
+        assert_eq!(started["data"]["state"], "ready", "{started}");
+        let coord: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&coord_path).unwrap()).unwrap();
+        assert_eq!(coord["mode"], "public", "{coord}");
+        let pid = coord["pid"].as_u64().unwrap();
+        #[cfg(target_os = "macos")]
+        assert!(
+            coord["identity"].as_str().unwrap().starts_with("macos:"),
+            "{coord}"
+        );
+        #[cfg(target_os = "linux")]
+        assert!(
+            coord["identity"].as_str().unwrap().starts_with("linux:"),
+            "{coord}"
+        );
+        assert_eq!(coord_path.metadata().unwrap().ino(), coord_ino);
+        assert_eq!(std::fs::read_to_string(&lock_path).unwrap(), "public");
+        assert!(repo.join("config").is_file());
+        assert!(!repo.join("config.elastos-tmp").exists());
+        assert!(!public_home.join("ipfs-public/coords.json").exists());
+        assert!(!public_home.join("ipfs-public/repo").exists());
+        assert!(!public_home.join("ipfs-public-coords.tmp").exists());
+        assert_eq!(names(&public_home), granted);
+        assert_eq!(unsafe { libc::kill(pid as i32, 0) }, 0);
+        assert_confined(pid);
+        // A protocol shutdown ends the provider process. The next start is a
+        // new process on the same Home, against the emptied coord inode.
+        public_bridge.shutdown().await.unwrap();
+        assert_eq!(std::fs::read(&coord_path).unwrap(), b"");
+        assert_eq!(coord_path.metadata().unwrap().ino(), coord_ino);
+        assert_ne!(unsafe { libc::kill(pid as i32, 0) }, 0);
+        assert_eq!(names(&public_home), granted);
+        let public_bridge = ProviderBridge::spawn_ipfs(&ipfs_binary, public_config, &public_home)
+            .await
+            .unwrap_or_else(|error| panic!("legacy public ipfs did not restart: {error}"));
+        let restarted = public_bridge
+            .send_raw(&json!({"op": "ensure_started"}))
+            .await
+            .unwrap();
+        assert_eq!(restarted["status"], "ok", "{restarted}");
+        assert_eq!(restarted["data"]["peer_id"], "stub-peer", "{restarted}");
+        let again: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&coord_path).unwrap()).unwrap();
+        assert_eq!(again["mode"], "public", "{again}");
+        assert_eq!(coord_path.metadata().unwrap().ino(), coord_ino);
+        assert_eq!(names(&public_home), granted);
+        assert_eq!(std::fs::read(&device_key).unwrap(), key_bytes);
+        assert_confined(again["pid"].as_u64().unwrap());
+        public_bridge.shutdown().await.unwrap();
     }
 
     async fn check_spawn_progress(route: &str) {

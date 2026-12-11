@@ -611,8 +611,8 @@ impl IpfsProvider {
         }
     }
 
-    /// Forgets a reaped child: its coord goes when it still names that child,
-    /// and the startup lock is released.
+    /// Forgets a reaped child. A legacy coord is emptied in place; any other
+    /// coord that still names this child is removed. The startup lock is released.
     fn public_child_reaped(&mut self, pid: u32) {
         self.kubo_child = None;
         let path = public_coord_path(&self.data_dir);
@@ -621,7 +621,13 @@ impl IpfsProvider {
             .and_then(|bytes| serde_json::from_slice::<PublicCoord>(&bytes).ok())
             .is_some_and(|coord| coord.pid == pid);
         if ours {
-            let _ = fs::remove_file(&path);
+            // The legacy coord is one inode in the Home root. Unlink needs a
+            // directory write, and that write would cover the device key.
+            if legacy_home_coord(&path, &self.data_dir) {
+                let _ = empty_legacy_coord(&path);
+            } else {
+                let _ = fs::remove_file(&path);
+            }
         }
         self.public_store().lock = None;
     }
@@ -1124,8 +1130,11 @@ fn init_public_repo(binary: &Path, repo: &Path, deadline: Instant) -> Result<(),
 
 /// A coord at the public path that names a live public Kubo blocks the start:
 /// the provider never adopts or signals it, and Runtime's cleanup rule
-/// removes it. A coord whose process is gone is stale and removed. A coord
-/// without the `public` marker, or one that cannot be checked, refuses start.
+/// removes it. A coord whose process is gone is stale. The legacy file sits
+/// in the Home root, which is not writable, so a stale legacy coord is
+/// emptied in place and a zero-length coord is absent. Any other layout
+/// still removes a stale coord. A coord without the `public` marker, or one
+/// that cannot be checked, refuses start.
 fn clear_stale_public_coord(data_dir: &Path) -> Result<(), String> {
     let path = public_coord_path(data_dir);
     let bytes = match fs::read(&path) {
@@ -1133,6 +1142,11 @@ fn clear_stale_public_coord(data_dir: &Path) -> Result<(), String> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(format!("Failed to read the public coord: {error}")),
     };
+    // Runtime deletes this file before launch. The fence creates the granted
+    // inode again, empty. It names no Kubo.
+    if bytes.is_empty() {
+        return Ok(());
+    }
     let coord: Value = serde_json::from_slice(&bytes)
         .map_err(|_| "The public coord is unreadable; start refused".to_string())?;
     if coord["mode"] != PUBLIC_MARKER {
@@ -1146,15 +1160,35 @@ fn clear_stale_public_coord(data_dir: &Path) -> Result<(), String> {
             coord.pid
         )),
         Ok(_) => {
-            tracing::debug!(pid = coord.pid, "removing a stale public coord");
-            fs::remove_file(&path)
-                .map_err(|e| format!("Failed to remove the stale public coord: {e}"))
+            tracing::debug!(pid = coord.pid, "clearing a stale public coord");
+            if legacy_home_coord(&path, data_dir) {
+                empty_legacy_coord(&path)
+            } else {
+                fs::remove_file(&path)
+                    .map_err(|error| format!("Failed to remove the stale public coord: {error}"))
+            }
         }
         Err(error) => Err(format!(
             "The public coord pid {} cannot be checked ({error}); start refused",
             coord.pid
         )),
     }
+}
+
+fn legacy_home_coord(path: &Path, data_dir: &Path) -> bool {
+    path.parent() == Some(data_dir)
+}
+
+/// Truncate a legacy coord. The Home directory is not granted, so the inode
+/// has to stay: unlink and create both need a directory write.
+fn empty_legacy_coord(path: &Path) -> Result<(), String> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).truncate(true);
+    let file = options
+        .open(path)
+        .map_err(|error| format!("Failed to clear the stale public coord: {error}"))?;
+    file.sync_all()
+        .map_err(|error| format!("Failed to clear the stale public coord: {error}"))
 }
 
 fn write_public_coord(data_dir: &Path, coord: &PublicCoord) -> Result<(), String> {
