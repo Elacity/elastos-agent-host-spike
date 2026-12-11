@@ -244,6 +244,49 @@ class TrialFailures(unittest.TestCase):
         self.assertNotIn("startup", receipt)
         self.assertFalse(root.exists())
 
+    def test_startup_receipt_keeps_only_selected_generation_markers(self):
+        with tempfile.TemporaryDirectory() as folder:
+            data = Path(folder)
+            log = data / "update-controller/runtime.log"
+            log.parent.mkdir()
+            log.write_text(
+                "=== Home; generation earlier; unix time 1 ===\n"
+                "walletconnect-local-exit helper from /private/earlier\n"
+                "=== Home; generation trial; unix time 2 ===\n"
+                "[gateway] ElastOS 2.0.1 starting on 127.0.0.1:1234\n"
+                "chain-provider capsule from /private/chain\n"
+                "browser-local-exit helper from /private/browser\n"
+                "Skipping media-provider due to private config\n"
+                "collaboration startup: starting Carrier\n"
+                "Carrier node online (P2P + gossip)\n"
+                "=== Home; generation later; unix time 3 ===\n"
+                "Failed to spawn chain-provider: private error\n",
+                encoding="utf-8")
+
+            def startup(generation):
+                return trial.startup_evidence(
+                    data, {"processes": []}, {}, "aarch64", set(), 32, generation=generation)
+
+            evidence = startup("trial")
+            self.assertEqual(evidence["log_section"], {
+                "generation": "trial",
+                "markers": [
+                    {"event": "gateway_started"},
+                    {"event": "provider_started", "role": "chain-provider"},
+                    {"event": "local_exit_started", "role": "browser-local-exit"},
+                    {"event": "provider_skipped", "role": "media-provider"},
+                    {"event": "carrier_starting_in_host"},
+                    {"event": "carrier_online_in_host"},
+                ],
+            })
+            self.assertEqual(evidence["local_exit_log_order"], ["browser-local-exit"])
+            self.assertEqual(evidence["provider_results"]["chain-provider"]["state"], "failed")
+            for marker in ("gateway_started", "carrier_starting_in_host", "carrier_online_in_host"):
+                self.assertIs(evidence[marker], True)
+                self.assertIs(startup("earlier")[marker], False)
+            self.assertIsNone(startup("missing")["log_section"])
+            self.assertIsNone(startup(None)["log_section"])
+
     def test_provider_exit_after_spawn(self):
         with tempfile.TemporaryDirectory() as folder, \
                 subprocess.Popen(["/bin/cat"], stdin=subprocess.PIPE,
