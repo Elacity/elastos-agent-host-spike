@@ -676,6 +676,10 @@ fn a_denied_read_trailer_stops_the_run_and_renders_nothing() {
         "nothing may be rendered when the read trailer is denied: {:?}",
         outcome.state.frames
     );
+    assert!(
+        outcome.state.handoffs.is_empty(),
+        "a denied trailer must not leave a handoff execute can use"
+    );
 }
 
 #[test]
@@ -962,9 +966,13 @@ fn the_parser_module_lists_a_zip_above_its_initial_pages() {
                 i32::try_from(in_ptr).unwrap(),
                 i32::try_from(zip.len()).unwrap(),
                 i32::try_from(in_ptr).unwrap(),
-                8,
+                i32::try_from(result_cap).unwrap(),
             ),
         )
         .unwrap();
+    assert!(
+        expected.len() > 8 && expected.len() <= result_cap,
+        "overlap must be refused by the region guard, not by a short buffer"
+    );
     assert_eq!(overlap, -1);
 }

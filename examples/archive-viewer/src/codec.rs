@@ -5,7 +5,7 @@
 //! version other than 1 is `bad_codec` and no list. Names are at most 255
 //! bytes, messages at most 256, and the whole codec at most 256 KiB.
 
-use crate::{Entry, Kind, Listing, Refused, Status, MAX_ENTRIES, MAX_NAME_BYTES};
+use crate::{Entry, Kind, Listing, Refused, Status, MAX_ENTRIES, MAX_NAME_BYTES, MAX_SEGMENTS};
 
 /// Codec version this module writes and accepts.
 pub const CODEC_VERSION: u8 = 1;
@@ -161,6 +161,9 @@ impl Cursor<'_> {
             return None;
         }
         let path = std::str::from_utf8(self.take(path_len)?).ok()?.to_string();
+        if segment_count(&path) > MAX_SEGMENTS {
+            return None;
+        }
         let kind = kind_of(self.u8()?)?;
         let method = self.u16()?;
         let uncompressed_size = self.u64()?;
@@ -183,6 +186,12 @@ impl Cursor<'_> {
             name: Vec::new(),
         })
     }
+}
+
+/// A directory's trailing slash is not another segment, matching the lister.
+fn segment_count(path: &str) -> usize {
+    let trimmed = path.strip_suffix('/').unwrap_or(path);
+    trimmed.split('/').count()
 }
 
 fn kind_of(code: u8) -> Option<Kind> {
@@ -401,5 +410,53 @@ mod tests {
             assert_eq!(listing.refused.unwrap().code, BAD_CODEC);
             assert!(listing.entries.is_empty(), "{bytes:?}");
         }
+    }
+
+    #[test]
+    fn a_valid_body_whose_version_is_2_is_bad_codec() {
+        let mut bytes = listing_bytes(CODE_NONE, &[], &[]);
+        let listed = decode_listing(&bytes);
+        assert!(listed.refused.is_none());
+        assert!(listed.entries.is_empty());
+        bytes[0] = 2;
+        let listing = decode_listing(&bytes);
+        assert_eq!(listing.refused.unwrap().code, BAD_CODEC);
+        assert!(listing.entries.is_empty());
+    }
+
+    fn one_entry(path: &str) -> Vec<u8> {
+        let mut bytes = vec![CODEC_VERSION];
+        bytes.extend(1u64.to_le_bytes());
+        bytes.extend(CODE_NONE.to_le_bytes());
+        bytes.extend(CODE_NONE.to_le_bytes());
+        bytes.extend(1u16.to_le_bytes());
+        bytes.extend(0u16.to_le_bytes());
+        bytes.push(u8::try_from(path.len()).unwrap());
+        bytes.extend(path.as_bytes());
+        bytes.push(0);
+        bytes.extend(0u16.to_le_bytes());
+        bytes.extend(1u64.to_le_bytes());
+        bytes.push(0);
+        bytes.extend(CODE_NONE.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn more_than_32_path_segments_is_bad_codec() {
+        let thirty_two = ["d"; 32].join("/");
+        let listed = decode_listing(&one_entry(&thirty_two));
+        assert!(listed.refused.is_none(), "{listed:?}");
+        assert_eq!(listed.entries.len(), 1);
+        assert_eq!(listed.entries[0].path, thirty_two);
+
+        let directory = format!("{thirty_two}/");
+        let dir = decode_listing(&one_entry(&directory));
+        assert!(dir.refused.is_none(), "{dir:?}");
+        assert_eq!(dir.entries[0].path, directory);
+
+        let thirty_three = ["d"; 33].join("/");
+        let listing = decode_listing(&one_entry(&thirty_three));
+        assert_eq!(listing.refused.unwrap().code, BAD_CODEC);
+        assert!(listing.entries.is_empty());
     }
 }

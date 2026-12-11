@@ -86,9 +86,22 @@ fn reason(error: &BusError) -> String {
     }
 }
 
-/// The 32 lowercase hex digits after `ok;handoff=`.
+/// The 32 lowercase hex digits in `ok;handoff=` or `ok;revision=...;handoff=`.
 fn handoff_from_status(status: &str) -> Option<String> {
-    let id = status.strip_prefix("ok;handoff=")?;
+    let rest = status.strip_prefix("ok;")?;
+    let id = if let Some(id) = rest.strip_prefix("handoff=") {
+        if id.contains(';') {
+            return None;
+        }
+        id
+    } else {
+        let (revision, id) = rest.split_once(";handoff=")?;
+        let revision = revision.strip_prefix("revision=")?;
+        if revision.is_empty() || id.contains(';') {
+            return None;
+        }
+        id
+    };
     if id.len() == 32
         && id
             .bytes()
@@ -497,7 +510,7 @@ impl exports::elastos::bus::lifecycle::Guest for ArchiveReader {
 export!(ArchiveReader);
 
 // Compile the host's actual validator against the guest's identical WIT types.
-#[cfg(test)]
+#[cfg(any(test, feature = "host-render-check"))]
 #[derive(Default)]
 struct HostState {
     grants: Vec<TestGrant>,
@@ -506,16 +519,37 @@ struct HostState {
     dropped: Vec<String>,
     now_ms: u64,
 }
-#[cfg(test)]
+#[cfg(any(test, feature = "host-render-check"))]
 struct TestGrant {
     id: String,
     resource: String,
     actions: Vec<String>,
     expires_at_ms: Option<u64>,
 }
-#[cfg(test)]
+#[cfg(any(test, feature = "host-render-check"))]
 #[path = "../../../../../bus2-proof/host/src/ui/document.rs"]
 mod host_validator;
+
+/// Runs `render_listing` and `host_validator::check_document` on one listing.
+#[cfg(any(test, feature = "host-render-check"))]
+pub fn check_rendered_listing(uri: &str, listing: &Listing) -> Result<(), String> {
+    let blocks = render_listing(uri, listing);
+    host_validator::check_document(&render_check_state(), &blocks)
+        .map(|_| ())
+        .map_err(|err| format!("{err:?}"))
+}
+
+#[cfg(any(test, feature = "host-render-check"))]
+fn render_check_state() -> HostState {
+    let mut state = HostState::default();
+    state.grants.push(TestGrant {
+        id: "grant:1".into(),
+        resource: "localhost://Users/self/Documents/trip.zip".into(),
+        actions: vec!["read".into()],
+        expires_at_ms: None,
+    });
+    state
+}
 
 #[cfg(test)]
 mod tests {
@@ -527,14 +561,23 @@ mod tests {
     }
 
     fn test_host_state() -> HostState {
-        let mut state = HostState::default();
-        state.grants.push(TestGrant {
-            id: "grant:1".into(),
-            resource: "localhost://Users/self/Documents/trip.zip".into(),
-            actions: vec!["read".into()],
-            expires_at_ms: None,
-        });
-        state
+        super::render_check_state()
+    }
+
+    #[test]
+    fn handoff_status_keeps_a_revision_prefix() {
+        let id = "0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            handoff_from_status(&format!("ok;handoff={id}")).as_deref(),
+            Some(id)
+        );
+        let revision = "ab".repeat(32);
+        assert_eq!(
+            handoff_from_status(&format!("ok;revision={revision};handoff={id}")).as_deref(),
+            Some(id)
+        );
+        assert!(handoff_from_status(&format!("ok;revision={revision}")).is_none());
+        assert!(handoff_from_status("ok").is_none());
     }
 
     #[test]

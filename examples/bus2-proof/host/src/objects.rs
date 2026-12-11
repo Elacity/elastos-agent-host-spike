@@ -9,6 +9,11 @@
 //! the host's hard cap. An object over the cap is refused before any byte is
 //! sent. An object that grows past the cap while it is read ends with an error
 //! on the trailing future; the stream is never ended short with `ok`.
+//!
+//! A handoff id may appear in the read status as soon as the read opens.
+//! The bytes are stored only when that read's trailer is ok, and only one
+//! handoff is kept. Execute removes it, so the same id works once. When the
+//! read has a revision, the status keeps it: `ok;revision=...;handoff=...`.
 
 use sha2::Digest;
 use std::pin::Pin;
@@ -177,6 +182,9 @@ pub struct Read {
     pub revision: Option<String>,
     /// A completed read with no revision is marked as an image. Execute is not.
     pub note_image: bool,
+    /// Present when an ok trailer may store this read. The map does not hold
+    /// it until that trailer.
+    pub handoff_id: Option<String>,
 }
 
 /// Checks a `read` and returns what to stream, or the refusal.
@@ -267,14 +275,17 @@ pub fn start_read(
         object.clone()
     };
     state.next_id += 1;
+    let audit_id = state.next_id;
+    let handoff_id = reserve_handoff(state);
     Ok(Read {
         resource: request.resource,
         grant_id,
         object,
         revision,
         cap,
-        audit: format!("read:{}", state.next_id),
+        audit: format!("read:{audit_id}"),
         note_image: true,
+        handoff_id,
     })
 }
 
@@ -286,18 +297,29 @@ pub fn parser_policy(state: &HostState) -> bool {
         .any(|(resource, actions)| resource == PARSER_RESOURCE && actions.as_slice() == ["execute"])
 }
 
-/// Stores the bytes a successful read may stream and returns their id.
-/// Nothing is stored unless [`parser_policy`] is set.
-pub fn mint_handoff(state: &mut HostState, uri: &str, bytes: &[u8]) -> Option<String> {
+/// Allocates an id when [`parser_policy`] is set. Does not store the bytes.
+fn reserve_handoff(state: &mut HostState) -> Option<String> {
     if !parser_policy(state) {
         return None;
     }
     state.next_id += 1;
-    let id = format!("{:032x}", state.next_id);
-    state
-        .handoffs
-        .insert(id.clone(), (uri.to_string(), bytes.to_vec()));
-    Some(id)
+    Some(format!("{:032x}", state.next_id))
+}
+
+/// The status a read returns. A handoff does not drop a revision.
+pub fn read_status(read: &Read) -> String {
+    match (read.revision.as_deref(), read.handoff_id.as_deref()) {
+        (Some(revision), Some(id)) => format!("ok;revision={revision};handoff={id}"),
+        (None, Some(id)) => format!("ok;handoff={id}"),
+        (Some(revision), None) => format!("ok;revision={revision}"),
+        (None, None) => "ok".to_string(),
+    }
+}
+
+/// Stores one handoff. A later ok read replaces it.
+fn store_handoff(state: &mut HostState, id: String, uri: String, bytes: Vec<u8>) {
+    state.handoffs.clear();
+    state.handoffs.insert(id, (uri, bytes));
 }
 
 /// `handoff` and `uri`, both strings, with no other key.
@@ -412,6 +434,8 @@ pub fn start_execute(
         return Err(BusError::Invalid("handoff uri does not match".into()));
     }
     let bytes = bytes.clone();
+    // The id was accepted. A second execute does not see it.
+    state.handoffs.remove(&handoff);
     let parser = state
         .parser
         .ok_or_else(|| BusError::Unavailable("archive-parser is not available".into()))?;
@@ -432,6 +456,7 @@ pub fn start_execute(
         audit: format!("execute:{}", state.next_id),
         revision: None,
         note_image: false,
+        handoff_id: None,
     })
 }
 
@@ -453,9 +478,28 @@ impl ObjectStream {
         }
     }
 
+    /// Applies the trailer, then [`Self::finish`]. An ok trailer stores one handoff.
+    fn settle(&mut self, state: &mut HostState) {
+        let result = match state.deny_next_read_trailer.take() {
+            Some(why) => Err(BusError::Denied(why)),
+            None => Ok(()),
+        };
+        self.finish(state, result);
+    }
+
     fn finish(&mut self, state: &mut HostState, result: Result<(), BusError>) {
-        if result.is_ok() && self.read.note_image && self.read.revision.is_none() {
-            crate::ui::note_read(state, &self.read.grant_id, &self.read.object.bytes);
+        if result.is_ok() {
+            if let Some(id) = self.read.handoff_id.clone() {
+                store_handoff(
+                    state,
+                    id,
+                    self.read.resource.clone(),
+                    self.read.object.bytes.clone(),
+                );
+            }
+            if self.read.note_image && self.read.revision.is_none() {
+                crate::ui::note_read(state, &self.read.grant_id, &self.read.object.bytes);
+            }
         }
         state.reads.push(ReadRecord {
             resource: self.read.resource.clone(),
@@ -483,12 +527,7 @@ impl StreamProducer<HostState> for ObjectStream {
         let this = &mut *self;
         let total = this.read.object.bytes.len() + this.read.object.grows_by;
         if this.sent >= total {
-            let state = store.data_mut();
-            let result = match state.deny_next_read_trailer.take() {
-                Some(why) => Err(BusError::Denied(why)),
-                None => Ok(()),
-            };
-            this.finish(state, result);
+            this.settle(store.data_mut());
             return Poll::Ready(Ok(StreamResult::Dropped));
         }
         let want = READ_CHUNK.min(total - this.sent).min(
@@ -804,29 +843,233 @@ mod tests {
             InvokeRequest {
                 resource: uri.to_string(),
                 operation: "read".to_string(),
-                grant: Some(grant.id),
+                grant: Some(grant.id.clone()),
                 params: br#"{"max_bytes":8}"#.to_vec(),
             },
             false,
         )
         .unwrap();
         assert!(read.note_image);
-        assert!(state.handoffs.is_empty());
-        let id = mint_handoff(&mut state, &read.resource, &read.object.bytes).unwrap();
+        assert!(
+            state.handoffs.is_empty(),
+            "opening a read does not store a handoff"
+        );
+        let id = read.handoff_id.clone().expect("policy reserves an id");
+        assert_eq!(read_status(&read), format!("ok;handoff={id}"));
         assert_eq!(id.len(), 32);
         assert!(id
             .bytes()
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')));
+        let (done, _waiting) = oneshot::channel();
+        let mut stream = ObjectStream::new(read, done);
+        stream.settle(&mut state);
         assert_eq!(
             state.handoffs.get(&id).map(|saved| saved.0.as_str()),
             Some(uri)
         );
+        assert_eq!(state.handoffs.len(), 1);
         state.policy.clear();
         state.policy.push((
             PARSER_RESOURCE.to_string(),
             vec!["read".to_string(), "execute".to_string()],
         ));
-        assert!(mint_handoff(&mut state, uri, b"abc").is_none());
+        let again = start_read(
+            &mut state,
+            InvokeRequest {
+                resource: uri.to_string(),
+                operation: "read".to_string(),
+                grant: Some(grant.id),
+                params: br#"{"max_bytes":8}"#.to_vec(),
+            },
+            false,
+        )
+        .unwrap();
+        assert!(again.handoff_id.is_none());
+    }
+
+    fn open_read(state: &mut HostState, uri: &str, grant_id: &str) -> Read {
+        let read = start_read(
+            state,
+            InvokeRequest {
+                resource: uri.to_string(),
+                operation: "read".to_string(),
+                grant: Some(grant_id.to_string()),
+                params: br#"{"max_bytes":64}"#.to_vec(),
+            },
+            false,
+        )
+        .unwrap();
+        if let Some(id) = &read.handoff_id {
+            assert!(
+                !state.handoffs.contains_key(id),
+                "opening a read does not store {id}"
+            );
+        }
+        read
+    }
+
+    #[test]
+    fn a_denied_trailer_leaves_no_handoff_execute_can_use() {
+        let mut state = HostState::default();
+        state
+            .policy
+            .push((ARCHIVE_URI.to_string(), vec!["read".to_string()]));
+        state
+            .policy
+            .push((PARSER_RESOURCE.to_string(), vec!["execute".to_string()]));
+        state
+            .objects
+            .insert(ARCHIVE_URI.to_string(), StubObject::new(b"zip".to_vec()));
+        state.parser = Some(copy_parser);
+        let read_grant = request_grant(
+            &mut state,
+            ARCHIVE_URI.to_string(),
+            vec!["read".to_string()],
+        )
+        .unwrap();
+        let execute_grant = request_grant(
+            &mut state,
+            PARSER_RESOURCE.to_string(),
+            vec!["execute".to_string()],
+        )
+        .unwrap();
+        let read = open_read(&mut state, ARCHIVE_URI, &read_grant.id);
+        let id = read.handoff_id.clone().unwrap();
+        assert!(state.handoffs.is_empty());
+        state.deny_next_read_trailer = Some("grant:1 was revoked during read".to_string());
+        let (done, _waiting) = oneshot::channel();
+        let mut stream = ObjectStream::new(read, done);
+        stream.settle(&mut state);
+        assert!(state.handoffs.is_empty());
+        assert!(matches!(
+            &state.reads.last().unwrap().result,
+            Err(BusError::Denied(why)) if why.contains("revoked")
+        ));
+        assert!(matches!(
+            start_execute(
+                &mut state,
+                execute_on(
+                    PARSER_RESOURCE,
+                    &execute_grant.id,
+                    &parser_params(&id, ARCHIVE_URI)
+                ),
+                false
+            ),
+            Err(BusError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn one_handoff_is_stored_and_execute_uses_it_once() {
+        let mut state = HostState::default();
+        state
+            .policy
+            .push((ARCHIVE_URI.to_string(), vec!["read".to_string()]));
+        state
+            .policy
+            .push((PARSER_RESOURCE.to_string(), vec!["execute".to_string()]));
+        state
+            .objects
+            .insert(ARCHIVE_URI.to_string(), StubObject::new(b"one".to_vec()));
+        state.parser = Some(copy_parser);
+        let read_grant = request_grant(
+            &mut state,
+            ARCHIVE_URI.to_string(),
+            vec!["read".to_string()],
+        )
+        .unwrap();
+        let execute_grant = request_grant(
+            &mut state,
+            PARSER_RESOURCE.to_string(),
+            vec!["execute".to_string()],
+        )
+        .unwrap();
+        let first = open_read(&mut state, ARCHIVE_URI, &read_grant.id);
+        let first_id = first.handoff_id.clone().unwrap();
+        let (done, _waiting) = oneshot::channel();
+        ObjectStream::new(first, done).settle(&mut state);
+        assert_eq!(state.handoffs.len(), 1);
+
+        state
+            .objects
+            .insert(ARCHIVE_URI.to_string(), StubObject::new(b"two".to_vec()));
+        let second = open_read(&mut state, ARCHIVE_URI, &read_grant.id);
+        let second_id = second.handoff_id.clone().unwrap();
+        assert_ne!(first_id, second_id);
+        assert!(
+            state.handoffs.contains_key(&first_id),
+            "the first handoff stays until the next read finishes ok"
+        );
+        let (done, _waiting) = oneshot::channel();
+        ObjectStream::new(second, done).settle(&mut state);
+        assert_eq!(state.handoffs.len(), 1);
+        assert!(!state.handoffs.contains_key(&first_id));
+        assert_eq!(state.handoffs[&second_id].1, b"two");
+
+        let params = parser_params(&second_id, ARCHIVE_URI);
+        let read = start_execute(
+            &mut state,
+            execute_on(PARSER_RESOURCE, &execute_grant.id, &params),
+            false,
+        )
+        .unwrap();
+        assert_eq!(read.object.bytes, b"two");
+        assert!(state.handoffs.is_empty());
+        assert!(matches!(
+            start_execute(
+                &mut state,
+                execute_on(PARSER_RESOURCE, &execute_grant.id, &params),
+                false
+            ),
+            Err(BusError::Invalid(_))
+        ));
+        assert!(matches!(
+            start_execute(
+                &mut state,
+                execute_on(
+                    PARSER_RESOURCE,
+                    &execute_grant.id,
+                    &parser_params(&first_id, ARCHIVE_URI)
+                ),
+                false
+            ),
+            Err(BusError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn a_ranged_read_keeps_its_revision_beside_the_handoff() {
+        let mut state = HostState::default();
+        let uri = ARCHIVE_URI;
+        state
+            .policy
+            .push((uri.to_string(), vec!["read".to_string()]));
+        state
+            .policy
+            .push((PARSER_RESOURCE.to_string(), vec!["execute".to_string()]));
+        state.objects.insert(
+            uri.to_string(),
+            StubObject::new(b"0123456789abcdef".to_vec()),
+        );
+        let grant = request_grant(&mut state, uri.to_string(), vec!["read".to_string()]).unwrap();
+        let read = start_read(
+            &mut state,
+            InvokeRequest {
+                resource: uri.to_string(),
+                operation: "read".to_string(),
+                grant: Some(grant.id),
+                params: br#"{"offset":4,"length":3}"#.to_vec(),
+            },
+            false,
+        )
+        .unwrap();
+        let revision = read.revision.clone().unwrap();
+        let id = read.handoff_id.clone().unwrap();
+        assert_eq!(
+            read_status(&read),
+            format!("ok;revision={revision};handoff={id}")
+        );
+        assert!(state.handoffs.is_empty());
     }
 
     #[test]

@@ -59,6 +59,7 @@ dependencies = [
 name = "archive-parser"
 version = "0.1.0"
 dependencies = [
+ "archive-bus2-guest",
  "archive-viewer",
  "serde_json",
 ]

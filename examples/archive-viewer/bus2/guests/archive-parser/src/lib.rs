@@ -36,6 +36,29 @@ pub fn parse_into(input: &[u8], output: &mut [u8]) -> i32 {
     len
 }
 
+/// [`parse_into`] when the caller's regions do not overlap. Overlap returns
+/// `-1` and writes nothing, including when `output` is large enough for the codec.
+#[cfg(any(test, target_arch = "wasm32"))]
+pub fn parse_into_disjoint(
+    in_ptr: i32,
+    in_len: i32,
+    out_ptr: i32,
+    out_cap: i32,
+    input: &[u8],
+    output: &mut [u8],
+) -> i32 {
+    if !regions_disjoint(in_ptr, in_len, out_ptr, out_cap) {
+        return -1;
+    }
+    let Ok(cap) = usize::try_from(out_cap) else {
+        return -1;
+    };
+    if output.len() != cap {
+        return -1;
+    }
+    parse_into(input, output)
+}
+
 /// `true` when both spans fit in `i32` and do not overlap. A zero length is
 /// an empty span and is disjoint from a neighbour.
 pub fn regions_disjoint(in_ptr: i32, in_len: i32, out_ptr: i32, out_cap: i32) -> bool {
@@ -75,9 +98,6 @@ fn wasm_bytes_mut(ptr: i32, len: i32) -> Option<&'static mut [u8]> {
 #[cfg(target_arch = "wasm32")]
 #[no_mangle]
 pub extern "C" fn parse(in_ptr: i32, in_len: i32, out_ptr: i32, out_cap: i32) -> i32 {
-    if !regions_disjoint(in_ptr, in_len, out_ptr, out_cap) {
-        return -1;
-    }
     let owned = match wasm_bytes(in_ptr, in_len) {
         Some(input) => input.to_vec(),
         None => return -1,
@@ -85,7 +105,7 @@ pub extern "C" fn parse(in_ptr: i32, in_len: i32, out_ptr: i32, out_cap: i32) ->
     let Some(output) = wasm_bytes_mut(out_ptr, out_cap) else {
         return -1;
     };
-    parse_into(&owned, output)
+    parse_into_disjoint(in_ptr, in_len, out_ptr, out_cap, &owned, output)
 }
 
 /// Offset/length read window over the archive bytes the host placed.
@@ -208,6 +228,7 @@ mod tests {
 
     #[test]
     fn window_bus_lists_tar_through_the_shared_archive_viewer_core() {
+        let uri = "localhost://Users/self/Documents/trip.tar";
         let bytes = build_tar(&[("readme.txt", b"hello"), ("notes.md", b"# hi")]);
         let listing = decode_listing(&codec_of(&bytes));
         assert!(listing.refused.is_none());
@@ -215,6 +236,7 @@ mod tests {
         assert_eq!(listing.entries[0].path, "readme.txt");
         assert_eq!(listing.entries[0].kind, Kind::File);
         assert_eq!(listing.entries[1].path, "notes.md");
+        archive_bus2_guest::check_rendered_listing(uri, &listing).unwrap();
     }
 
     #[test]
@@ -232,5 +254,28 @@ mod tests {
         assert!(!regions_disjoint(0, 5, 4, 4));
         assert!(!regions_disjoint(-1, 4, 8, 4));
         assert!(!regions_disjoint(0, -1, 8, 4));
+    }
+
+    #[test]
+    fn overlapping_regions_with_room_for_the_codec_are_refused() {
+        let bytes = build_tar(&[("readme.txt", b"hello")]);
+        let codec = codec_of(&bytes);
+        let cap = i32::try_from(codec.len()).unwrap();
+        assert!(
+            codec.len() > 8,
+            "a short buffer must not be what refuses the overlap"
+        );
+        let in_len = i32::try_from(bytes.len()).unwrap();
+        let mut overlapped = vec![0xA5u8; codec.len()];
+        assert_eq!(
+            parse_into_disjoint(0, in_len, 0, cap, &bytes, &mut overlapped),
+            -1
+        );
+        assert_eq!(overlapped, vec![0xA5u8; codec.len()]);
+
+        let mut apart = vec![0u8; codec.len()];
+        let written = parse_into_disjoint(0, in_len, in_len, cap, &bytes, &mut apart);
+        assert_eq!(written, cap);
+        assert_eq!(apart, codec);
     }
 }
