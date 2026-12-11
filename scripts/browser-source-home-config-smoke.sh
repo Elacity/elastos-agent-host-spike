@@ -487,7 +487,7 @@ if (
 }
 const defaultMacAdapter = defaultMacVmAdapter.adapters?.[0];
 const defaultMacControlSocket = defaultMacAdapter?.supervisor?.control_socket_path;
-if (!/^\/tmp\/elastos-browser-darwin-arm64-[0-9a-f]{16}-vm-control\.sock$/.test(defaultMacControlSocket)) {
+if (!/^\/tmp\/elastos-ipc-[0-9a-f]{16}\/elastos-browser-darwin-arm64-vm-control\.sock$/.test(defaultMacControlSocket)) {
   throw new Error("Mac source-home Browser config must declare a Runtime-scoped default VM control socket");
 }
 if (defaultMacAdapter?.supervisor?.env?.ELASTOS_BROWSER_VM_CONTROL_SOCKET !== defaultMacControlSocket) {

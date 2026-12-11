@@ -89,6 +89,18 @@ fn place(file: &str, function: &str, label: String, calls: usize, gate: &str) ->
 /// gate that holds it. A row is stale the moment its call moves or the
 /// function it names goes away.
 fn places() -> Vec<Place> {
+    let stdio_spawn = [joined(SPAWN).as_str(), "_stdio"].concat();
+    let webspace_spawn = [joined(SPAWN).as_str(), "_webspace"].concat();
+    let exit_spawn = [joined(SPAWN).as_str(), "_exit"].concat();
+    let ipfs_spawn = [joined(SPAWN).as_str(), "_ipfs"].concat();
+    let browser_spawn = [joined(SPAWN).as_str(), "_browser_engine"].concat();
+    let graph_spawn = [joined(SPAWN).as_str(), "_content_block_graph"].concat();
+    let media_spawn = [joined(SPAWN).as_str(), "_media"].concat();
+    let availability_spawn = [joined(SPAWN).as_str(), "_availability"].concat();
+    let custody_spawn = [joined(SPAWN).as_str(), "_custody"].concat();
+    let protect_spawn = [joined(SPAWN).as_str(), "_protect"].concat();
+    let tunnel_spawn = [joined(SPAWN).as_str(), "_tunnel"].concat();
+    let site_spawn = [joined(SPAWN).as_str(), "_site"].concat();
     let load = joined(LOAD);
     let start = joined(START);
     let resident = joined(START_RESIDENT);
@@ -173,7 +185,7 @@ fn places() -> Vec<Place> {
             "spawn_command",
             "spawn()".to_string(),
             1,
-            P2_2,
+            "checked executable and required OS confinement plan",
         ),
         place(
             "elastos-runtime/src/provider/os_entry.rs",
@@ -372,10 +384,52 @@ fn places() -> Vec<Place> {
             "elastos-server/src/server_infra.rs",
             "setup_server_infrastructure_impl",
             spawn.clone(),
-            // Upstream 2.0.2 removed the four legacy drm, rights, key and
-            // decrypt starts here.
-            8,
-            P2_2,
+            // The two model starts use spawn_confined_model. The scanner
+            // still labels that prefix as the plain spawn.
+            2,
+            "model: confined macOS and Linux starts",
+        ),
+        place(
+            "elastos-server/src/server_infra.rs",
+            "setup_server_infrastructure_impl",
+            graph_spawn,
+            1,
+            "content-block-graph: coord file read and loopback HTTP",
+        ),
+        place(
+            "elastos-server/src/server_infra.rs",
+            "setup_server_infrastructure_impl",
+            media_spawn,
+            1,
+            "media: staging root, ffprobe and ffmpeg, no network",
+        ),
+        place(
+            "elastos-server/src/server_infra.rs",
+            "setup_server_infrastructure_impl",
+            exit_spawn,
+            1,
+            "Exit: named unix sockets plus TCP, UDP and DNS egress",
+        ),
+        place(
+            "elastos-server/src/server_infra.rs",
+            "setup_server_infrastructure_impl",
+            browser_spawn,
+            1,
+            "Browser engine: helper tree, VM roots and IPC sockets",
+        ),
+        place(
+            "elastos-server/src/server_infra.rs",
+            "setup_server_infrastructure_impl",
+            webspace_spawn.clone(),
+            1,
+            "WebSpace: prepare guard, private state directory and protocol pipes",
+        ),
+        place(
+            "elastos-server/src/server_infra.rs",
+            "setup_server_infrastructure_impl",
+            stdio_spawn.clone(),
+            1,
+            "net provider: stdio-only OS confinement plan",
         ),
         place(
             "elastos-server/src/server_infra.rs",
@@ -394,16 +448,16 @@ fn places() -> Vec<Place> {
         place(
             "elastos-server/src/server_infra.rs",
             "register_ipfs_provider_plane_with_role",
-            spawn.clone(),
+            ipfs_spawn.clone(),
             1,
-            P2_2,
+            "IPFS: repos, kubo exec, loopback and swarm TCP/UDP",
         ),
         place(
             "elastos-server/src/server_infra.rs",
             "register_availability_provider_plane",
-            spawn.clone(),
+            availability_spawn,
             1,
-            P2_2,
+            "availability: outbound HTTP/HTTPS and DNS, no Home writes",
         ),
         place(
             "elastos-server/src/server_infra.rs",
@@ -430,79 +484,79 @@ fn places() -> Vec<Place> {
         place(
             "elastos-server/src/protected_content_runtime/custody.rs",
             "spawn_custody_provider",
-            spawn.clone(),
+            custody_spawn,
             1,
-            P2_2,
+            "custody: named pool roots, no network",
         ),
         place(
             "elastos-server/src/protected_content_runtime/custody.rs",
             "register_protect_provider",
-            spawn.clone(),
+            protect_spawn,
             1,
-            P2_2,
+            "protect: protocol pipes, no path and no network",
         ),
         place(
             "elastos-server/src/protected_content_runtime/custody.rs",
             "register_protected_content_decrypt_provider",
-            spawn.clone(),
+            stdio_spawn,
             1,
-            P2_2,
+            "decrypt provider: stdio-only OS confinement plan",
         ),
         place(
             "elastos-server/src/public_ipfs_store.rs",
             "launch_public_provider",
-            spawn.clone(),
+            ipfs_spawn.clone(),
             1,
-            P2_2,
+            "IPFS: repos, kubo exec, loopback and swarm TCP/UDP",
         ),
         place(
             "elastos-server/src/main.rs",
             "get_operator_ipfs_bridge",
-            spawn.clone(),
+            ipfs_spawn.clone(),
             1,
-            P2_2,
+            "IPFS: repos, kubo exec, loopback and swarm TCP/UDP",
         ),
         place(
             "elastos-server/src/main.rs",
             "get_content_registry_with_local_ipfs_backend",
-            spawn.clone(),
+            ipfs_spawn.clone(),
             1,
-            P2_2,
+            "IPFS: repos, kubo exec, loopback and swarm TCP/UDP",
         ),
         place(
             "elastos-server/src/main.rs",
             "get_tunnel_bridge",
-            spawn.clone(),
+            tunnel_spawn.clone(),
             1,
-            P2_2,
+            "tunnel: cloudflared exec plus outbound TCP/UDP/QUIC and DNS",
         ),
         place(
             "elastos-server/src/gateway_cmd.rs",
             "register_installed_ipfs_provider",
-            spawn.clone(),
+            ipfs_spawn,
             1,
-            P2_2,
+            "IPFS: repos, kubo exec, loopback and swarm TCP/UDP",
         ),
         place(
             "elastos-server/src/site_cmd.rs",
             "get_site_bridge",
-            spawn.clone(),
+            site_spawn,
             1,
-            P2_2,
+            "site: read-only site root and loopback TCP bind",
         ),
         place(
             "elastos-server/src/site_cmd.rs",
             "get_tunnel_bridge",
-            spawn.clone(),
+            tunnel_spawn,
             1,
-            P2_2,
+            "tunnel: cloudflared exec plus outbound TCP/UDP/QUIC and DNS",
         ),
         place(
             "elastos-server/src/webspace_cmd.rs",
             "spawn_webspace_bridge",
-            spawn.clone(),
+            webspace_spawn,
             1,
-            P2_2,
+            "WebSpace: private state directory and protocol pipes",
         ),
     ];
     for command in vm_host_tools::COMMANDS {
@@ -701,17 +755,31 @@ pub(super) fn sites(file: &str, text: &str) -> Vec<Site> {
         }
     }
     let spawn = joined(SPAWN);
-    let confined_spawn = [spawn.as_str(), "_confined"].concat();
     for (at, _) in code.match_indices(&spawn) {
         let suffix = &code[at + spawn.len()..];
-        let label = if suffix
-            .strip_prefix("_confined")
-            .is_some_and(|tail| tail.trim_start().starts_with('('))
-        {
-            confined_spawn.clone()
-        } else {
-            spawn.clone()
-        };
+        let label = [
+            "_content_block_graph",
+            "_browser_engine",
+            "_availability",
+            "_webspace",
+            "_custody",
+            "_protect",
+            "_tunnel",
+            "_stdio",
+            "_confined",
+            "_media",
+            "_ipfs",
+            "_exit",
+            "_site",
+        ]
+        .iter()
+        .find_map(|name| {
+            suffix
+                .strip_prefix(name)
+                .filter(|tail| tail.trim_start().starts_with('('))
+                .map(|_| [spawn.as_str(), name].concat())
+        })
+        .unwrap_or_else(|| spawn.clone());
         sites.push(Site {
             file: file.to_string(),
             function: enclosing_fn(&code, at),
@@ -920,6 +988,7 @@ pub(super) fn production_sources() -> BTreeMap<String, String> {
         crates.join("elastos-server/src/lib.rs"),
         crates.join("elastos-server/src/main.rs"),
         crates.join("elastos-runtime/src/lib.rs"),
+        crates.join("elastos-provider-fence/src/lib.rs"),
         crates.join("elastos-vz/src/lib.rs"),
         crates.join("elastos-vz/src/bin/browser-vz-engine-supervisor.rs"),
         crates.join("elastos-crosvm/src/lib.rs"),

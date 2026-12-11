@@ -99,6 +99,37 @@ pub struct ProviderConfig {
     pub extra: serde_json::Value,
 }
 
+/// The data directory ipfs-provider would choose from this process environment
+/// before a confined start clears that environment.
+pub(crate) fn inherited_data_dir() -> std::path::PathBuf {
+    if let Ok(dir) = std::env::var("ELASTOS_DATA_DIR") {
+        let dir = dir.trim();
+        if !dir.is_empty() {
+            return std::path::PathBuf::from(dir);
+        }
+    }
+    if let Ok(parent) = std::env::var("ELASTOS_HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR") {
+        let parent = std::path::PathBuf::from(parent);
+        if parent.is_absolute() && parent.join("ipfs-repo").join("config").is_file() {
+            return parent;
+        }
+    }
+    if let Ok(dir) = std::env::var("XDG_DATA_HOME") {
+        let dir = dir.trim();
+        if !dir.is_empty() {
+            return std::path::PathBuf::from(dir).join("elastos");
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = std::path::PathBuf::from(home);
+        if cfg!(target_os = "macos") {
+            return home.join("Library/Application Support/elastos");
+        }
+        return home.join(".local/share/elastos");
+    }
+    std::path::PathBuf::from("/tmp/elastos")
+}
+
 // === Bridge errors ===
 
 /// Errors from provider bridge operations

@@ -73,6 +73,26 @@ fn managed_runtime_trust_root() -> &'static str {
 fn columns() -> Vec<TrustColumn> {
     let mut listed = vec![
         TrustColumn {
+            file: "elastos-provider-fence/src/stdio/linux.rs",
+            function: "build",
+            call: "command",
+            class: "n/a",
+            trust_root: "bridge-prepared-executable",
+            verified_when: "at-every-start",
+            evidence: ["Command", "::new(executable)"].concat(),
+            os_path: "",
+        },
+        TrustColumn {
+            file: "elastos-provider-fence/src/stdio/macos.rs",
+            function: "build",
+            call: "command",
+            class: "os-tool",
+            trust_root: "fixed-os-tool",
+            verified_when: "fixed-absolute-path",
+            evidence: r#"Path::new("/usr/bin/sandbox-exec")"#.into(),
+            os_path: "/usr/bin/sandbox-exec",
+        },
+        TrustColumn {
             file: "elastos-server/src/provider_install.rs",
             function: "start_approved_provider_bundle_within",
             call: concat!("ProviderBridge::spawn", "_confined"),
@@ -168,7 +188,7 @@ fn columns() -> Vec<TrustColumn> {
             class: "other",
             trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["Command::new", "(prepared.exec_path())"].concat(),
+            evidence: ["BridgeCommand::", "Provider(None)"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -178,7 +198,7 @@ fn columns() -> Vec<TrustColumn> {
             class: "other",
             trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["Command::new", "(prepared.exec_path())"].concat(),
+            evidence: ["BridgeCommand::", "Provider(None)"].concat(),
             os_path: "",
         },
         // C2 round 2 (6448d2257) moved Command::new(launcher) into
@@ -380,11 +400,11 @@ fn columns() -> Vec<TrustColumn> {
         TrustColumn {
             file: "elastos-server/src/gateway_cmd.rs",
             function: "register_installed_ipfs_provider",
-            call: "ProviderBridge::spawn",
+            call: "ProviderBridge::spawn_ipfs",
             class: "n/a",
             trust_root: "components-json-in-data-dir",
             verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn"].concat(),
+            evidence: ["ProviderBr", "idge::spawn_ipfs"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -420,31 +440,31 @@ fn columns() -> Vec<TrustColumn> {
         TrustColumn {
             file: "elastos-server/src/main.rs",
             function: "get_content_registry_with_local_ipfs_backend",
-            call: "ProviderBridge::spawn",
+            call: "ProviderBridge::spawn_ipfs",
             class: "n/a",
             trust_root: "components-json-in-data-dir",
             verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn"].concat(),
+            evidence: ["ProviderBr", "idge::spawn_ipfs"].concat(),
             os_path: "",
         },
         TrustColumn {
             file: "elastos-server/src/main.rs",
             function: "get_operator_ipfs_bridge",
-            call: "ProviderBridge::spawn",
+            call: "ProviderBridge::spawn_ipfs",
             class: "n/a",
             trust_root: "components-json-in-data-dir",
             verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn"].concat(),
+            evidence: ["ProviderBr", "idge::spawn_ipfs"].concat(),
             os_path: "",
         },
         TrustColumn {
             file: "elastos-server/src/main.rs",
             function: "get_tunnel_bridge",
-            call: "ProviderBridge::spawn",
+            call: "ProviderBridge::spawn_tunnel",
             class: "n/a",
             trust_root: "components-json-in-data-dir",
             verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn"].concat(),
+            evidence: ["ProviderBr", "idge::spawn_tunnel"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -516,31 +536,31 @@ fn columns() -> Vec<TrustColumn> {
         TrustColumn {
             file: "elastos-server/src/protected_content_runtime/custody.rs",
             function: "spawn_custody_provider",
-            call: "ProviderBridge::spawn",
+            call: "ProviderBridge::spawn_custody",
             class: "n/a",
             trust_root: "none",
             verified_when: "never",
-            evidence: ["ProviderBr", "idge::spawn; verified via setup_server_infrastructure_impl through start_custody_provider_at_boot; not verified via ProviderPlane::register through register_custody_host_provider"].concat(),
+            evidence: ["ProviderBr", "idge::spawn_custody; verified via setup_server_infrastructure_impl through start_custody_provider_at_boot; not verified via ProviderPlane::register through register_custody_host_provider"].concat(),
             os_path: "",
         },
         TrustColumn {
             file: "elastos-server/src/protected_content_runtime/custody.rs",
             function: "register_protect_provider",
-            call: "ProviderBridge::spawn",
+            call: "ProviderBridge::spawn_protect",
             class: "n/a",
             trust_root: "components-json-in-data-dir",
             verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn"].concat(),
+            evidence: ["ProviderBr", "idge::spawn_protect"].concat(),
             os_path: "",
         },
         TrustColumn {
             file: "elastos-server/src/protected_content_runtime/custody.rs",
             function: "register_protected_content_decrypt_provider",
-            call: "ProviderBridge::spawn",
+            call: "ProviderBridge::spawn_stdio",
             class: "n/a",
             trust_root: "components-json-in-data-dir",
             verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn"].concat(),
+            evidence: ["ProviderBr", "idge::spawn_stdio"].concat(),
             os_path: "",
         },
         // The public metadata store resolves the verified ipfs-provider for
@@ -548,11 +568,11 @@ fn columns() -> Vec<TrustColumn> {
         TrustColumn {
             file: "elastos-server/src/public_ipfs_store.rs",
             function: "launch_public_provider",
-            call: "ProviderBridge::spawn",
+            call: "ProviderBridge::spawn_ipfs",
             class: "n/a",
             trust_root: "components-json-in-data-dir",
             verified_when: "at-every-start",
-            evidence: ["provider::ProviderBr", "idge::spawn"].concat(),
+            evidence: ["provider::ProviderBr", "idge::spawn_ipfs"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -848,11 +868,11 @@ fn columns() -> Vec<TrustColumn> {
         TrustColumn {
             file: "elastos-server/src/server_infra.rs",
             function: "register_availability_provider_plane",
-            call: "ProviderBridge::spawn",
+            call: "ProviderBridge::spawn_availability",
             class: "n/a",
             trust_root: "none",
             verified_when: "never",
-            evidence: ["ProviderBr", "idge::spawn; verified via setup_server_infrastructure_impl; not verified via ProviderPlane::register"].concat(),
+            evidence: ["ProviderBr", "idge::spawn_availability; verified via setup_server_infrastructure_impl; not verified via ProviderPlane::register"].concat(),
             os_path: "",
         },
         // Unix is spawn_path_allow. Windows is ProviderBridge::spawn.
@@ -896,11 +916,11 @@ fn columns() -> Vec<TrustColumn> {
         TrustColumn {
             file: "elastos-server/src/server_infra.rs",
             function: "register_ipfs_provider_plane_with_role",
-            call: "ProviderBridge::spawn",
+            call: "ProviderBridge::spawn_ipfs",
             class: "n/a",
             trust_root: "none",
             verified_when: "never",
-            evidence: ["ProviderBr", "idge::spawn; verified via setup_server_infrastructure_impl; not verified via register_ipfs_provider_plane through ProviderPlane::register"].concat(),
+            evidence: ["ProviderBr", "idge::spawn_ipfs; verified via setup_server_infrastructure_impl; not verified via register_ipfs_provider_plane through ProviderPlane::register"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -911,6 +931,66 @@ fn columns() -> Vec<TrustColumn> {
             trust_root: "components-json-in-data-dir",
             verified_when: "at-every-start",
             evidence: ["ProviderBr", "idge::spawn"].concat(),
+            os_path: "",
+        },
+        TrustColumn {
+            file: "elastos-server/src/server_infra.rs",
+            function: "setup_server_infrastructure_impl",
+            call: "ProviderBridge::spawn_exit",
+            class: "n/a",
+            trust_root: "components-json-in-data-dir",
+            verified_when: "at-every-start",
+            evidence: ["ProviderBr", "idge::spawn_exit"].concat(),
+            os_path: "",
+        },
+        TrustColumn {
+            file: "elastos-server/src/server_infra.rs",
+            function: "setup_server_infrastructure_impl",
+            call: "ProviderBridge::spawn_browser_engine",
+            class: "n/a",
+            trust_root: "components-json-in-data-dir",
+            verified_when: "at-every-start",
+            evidence: ["ProviderBr", "idge::spawn_browser_engine"].concat(),
+            os_path: "",
+        },
+        TrustColumn {
+            file: "elastos-server/src/server_infra.rs",
+            function: "setup_server_infrastructure_impl",
+            call: "ProviderBridge::spawn_stdio",
+            class: "n/a",
+            trust_root: "components-json-in-data-dir",
+            verified_when: "at-every-start",
+            evidence: ["ProviderBr", "idge::spawn_stdio"].concat(),
+            os_path: "",
+        },
+        TrustColumn {
+            file: "elastos-server/src/server_infra.rs",
+            function: "setup_server_infrastructure_impl",
+            call: "ProviderBridge::spawn_webspace",
+            class: "n/a",
+            trust_root: "components-json-in-data-dir",
+            verified_when: "at-every-start",
+            evidence: ["ProviderBr", "idge::spawn_webspace"].concat(),
+            os_path: "",
+        },
+        TrustColumn {
+            file: "elastos-server/src/server_infra.rs",
+            function: "setup_server_infrastructure_impl",
+            call: "ProviderBridge::spawn_content_block_graph",
+            class: "n/a",
+            trust_root: "components-json-in-data-dir",
+            verified_when: "at-every-start",
+            evidence: ["ProviderBr", "idge::spawn_content_block_graph"].concat(),
+            os_path: "",
+        },
+        TrustColumn {
+            file: "elastos-server/src/server_infra.rs",
+            function: "setup_server_infrastructure_impl",
+            call: "ProviderBridge::spawn_media",
+            class: "n/a",
+            trust_root: "components-json-in-data-dir",
+            verified_when: "at-every-start",
+            evidence: ["ProviderBr", "idge::spawn_media"].concat(),
             os_path: "",
         },
         // start_did_provider admits the exact binary through
@@ -1132,21 +1212,21 @@ fn columns() -> Vec<TrustColumn> {
         TrustColumn {
             file: "elastos-server/src/site_cmd.rs",
             function: "get_site_bridge",
-            call: "ProviderBridge::spawn",
+            call: "ProviderBridge::spawn_site",
             class: "n/a",
             trust_root: "components-json-in-data-dir",
             verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn"].concat(),
+            evidence: ["ProviderBr", "idge::spawn_site"].concat(),
             os_path: "",
         },
         TrustColumn {
             file: "elastos-server/src/site_cmd.rs",
             function: "get_tunnel_bridge",
-            call: "ProviderBridge::spawn",
+            call: "ProviderBridge::spawn_tunnel",
             class: "n/a",
             trust_root: "components-json-in-data-dir",
             verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn"].concat(),
+            evidence: ["ProviderBr", "idge::spawn_tunnel"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -1242,11 +1322,11 @@ fn columns() -> Vec<TrustColumn> {
         TrustColumn {
             file: "elastos-server/src/webspace_cmd.rs",
             function: "spawn_webspace_bridge",
-            call: "ProviderBridge::spawn",
+            call: "ProviderBridge::spawn_webspace",
             class: "n/a",
             trust_root: "components-json-in-data-dir",
             verified_when: "at-every-start",
-            evidence: ["ProviderBr", "idge::spawn"].concat(),
+            evidence: ["ProviderBr", "idge::spawn_webspace"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -1889,7 +1969,11 @@ fn trust_columns_cover_each_loader_and_bind_to_source() {
         (
             "elastos-server/src/server_infra.rs",
             "setup_server_infrastructure_impl",
-            ["ProviderBridge::", "spawn(&path, block_graph_config)"].concat(),
+            [
+                "ProviderBridge::",
+                "spawn_content_block_graph(&path, block_graph_config)",
+            ]
+            .concat(),
             1,
         ),
         (
@@ -1908,13 +1992,13 @@ fn trust_columns_cover_each_loader_and_bind_to_source() {
         (
             "elastos-server/src/server_infra.rs",
             "setup_server_infrastructure_impl",
-            ["ProviderBridge::", "spawn(&path, webspace_config)"].concat(),
+            ["ProviderBridge::", "spawn_webspace(&path, webspace_config)"].concat(),
             1,
         ),
         (
             "elastos-server/src/server_infra.rs",
             "setup_server_infrastructure_impl",
-            ["ProviderBridge::", "spawn(&path, media_config)"].concat(),
+            ["ProviderBridge::", "spawn_media(&path, media_config)"].concat(),
             1,
         ),
         (
@@ -1930,7 +2014,7 @@ fn trust_columns_cover_each_loader_and_bind_to_source() {
         (
             "elastos-server/src/server_infra.rs",
             "setup_server_infrastructure_impl",
-            ["ProviderBridge::", "spawn(&path, Default::default())"].concat(),
+            ["ProviderBridge::", "spawn_stdio(&path, Default::default())"].concat(),
             1,
         ),
         (
@@ -1944,7 +2028,17 @@ fn trust_columns_cover_each_loader_and_bind_to_source() {
         (
             "elastos-server/src/server_infra.rs",
             "setup_server_infrastructure_impl",
-            ["ProviderBridge::", "spawn(&path, exit_config)"].concat(),
+            ["ProviderBridge::", "spawn_exit(&path, exit_config)"].concat(),
+            1,
+        ),
+        (
+            "elastos-server/src/server_infra.rs",
+            "setup_server_infrastructure_impl",
+            [
+                "ProviderBridge::",
+                "spawn_browser_engine(&path, browser_engine_config)",
+            ]
+            .concat(),
             1,
         ),
         (
@@ -2066,23 +2160,26 @@ fn trust_column_counts_and_chokepoint_queue() {
     // Windows keeps those roots at none and records unsupported custody.
     // `elastos build-capsule` adds one unchecked PATH row invoking cargo and
     // one invoking rustc for the sysroot used in path remapping.
+    // Total: 131 + 2 = 133; none, never, other, and to_gate each gain two on both OSes.
+    // Net's stdio-only route now has its own checksum-at-start row.
     // Terminal adds two exec rows and checks the existing command/spawn rows.
     // All four are checked at each start; the existing two leave the gate queue.
-    // Slice 4 pins the VM helper executables. The numbers below are the merged
-    // columns() list: main's rows plus this PR's signed helper rows.
+    // Slice 4 pins the VM helper executables.
     // Windows moves the ten signed-start rows
     // (three own-command, two managed-runtime, five update-runtime) from
     // release-signature and at-every-start to trust root none. Only the five
     // class "other" update rows join to_gate.
-    assert_eq!(columns.len(), 135);
-    assert_eq!(roots.get("fixed-os-tool"), Some(&6));
-    assert_eq!(times.get("fixed-absolute-path"), Some(&6));
-    assert_eq!(classes.get("n/a"), Some(&64));
-    assert_eq!(classes.get("os-tool"), Some(&8));
+    // The numbers below are columns() on this merged tree: main's rows, this
+    // branch's provider rows, and main's fixed python3 path.
+    assert_eq!(columns.len(), 143);
+    assert_eq!(roots.get("fixed-os-tool"), Some(&7));
+    assert_eq!(times.get("fixed-absolute-path"), Some(&7));
+    assert_eq!(classes.get("n/a"), Some(&71));
+    assert_eq!(classes.get("os-tool"), Some(&9));
     assert_eq!(classes.get("other"), Some(&40));
     assert_eq!(classes.get("own-binary"), Some(&5));
     assert_eq!(classes.get("release-component"), Some(&18));
-    assert_eq!(roots.get("components-json-in-data-dir"), Some(&12));
+    assert_eq!(roots.get("components-json-in-data-dir"), Some(&18));
     assert_eq!(roots.get("content-cid"), Some(&3));
     assert_eq!(roots.get("publisher-did-signature"), Some(&13));
     assert_eq!(
@@ -2111,10 +2208,10 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     assert_eq!(roots.get("running-runtime-sha256"), None);
     #[cfg(not(windows))]
-    assert_eq!(times.get("at-every-start"), Some(&72));
+    assert_eq!(times.get("at-every-start"), Some(&79));
     #[cfg(windows)]
     {
-        assert_eq!(times.get("at-every-start"), Some(&62));
+        assert_eq!(times.get("at-every-start"), Some(&69));
         assert_eq!(times.get(own_command_verified_when()), Some(&3));
         assert_eq!(times.get(managed_runtime_verified_when()), Some(&2));
         assert_eq!(times.get(update_runtime_verified_when()), Some(&5));

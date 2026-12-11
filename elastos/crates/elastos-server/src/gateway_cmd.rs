@@ -487,9 +487,10 @@ async fn register_installed_ipfs_provider(
         .await
         .map_err(|error| anyhow::anyhow!("Failed to retire existing IPFS provider: {error}"))?;
     let config = crate::ipfs::ipfs_provider_config(crate::ipfs::IpfsHostRole::Gateway);
-    let bridge = provider::ProviderBridge::spawn(
+    let bridge = provider::ProviderBridge::spawn_ipfs(
         &checked_native_provider_with_data_dir(data_dir, &ipfs_binary),
         config,
+        data_dir,
     )
     .await
     .map_err(|e| anyhow::anyhow!("Failed to spawn ipfs-provider: {}", e))?;

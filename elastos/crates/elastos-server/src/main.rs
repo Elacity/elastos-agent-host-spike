@@ -1965,7 +1965,8 @@ impl TunnelBridge {
 /// mechanics, such as microVM packaging and immediate public-share tunneling.
 pub(crate) async fn get_operator_ipfs_bridge() -> anyhow::Result<IpfsBridge> {
     let binary = verified_ipfs_provider_binary()?;
-    let bridge = provider::ProviderBridge::spawn(&binary, Default::default())
+    let home = provider::ProviderBridge::inherited_data_dir();
+    let bridge = provider::ProviderBridge::spawn_ipfs(&binary, Default::default(), &home)
         .await
         .map_err(|e| anyhow::anyhow!("Failed to spawn ipfs-provider: {}", e))?;
     Ok(IpfsBridge::new(Arc::new(bridge)))
@@ -1979,8 +1980,9 @@ pub(crate) async fn get_content_registry() -> anyhow::Result<Arc<provider::Provi
 async fn get_content_registry_with_local_ipfs_backend(
 ) -> anyhow::Result<(Arc<provider::ProviderRegistry>, IpfsBridge)> {
     let binary = verified_ipfs_provider_binary()?;
+    let home = provider::ProviderBridge::inherited_data_dir();
     let bridge = Arc::new(
-        provider::ProviderBridge::spawn(&binary, Default::default())
+        provider::ProviderBridge::spawn_ipfs(&binary, Default::default(), &home)
             .await
             .map_err(|e| anyhow::anyhow!("Failed to spawn ipfs-provider: {}", e))?,
     );
@@ -2017,7 +2019,7 @@ async fn get_tunnel_bridge() -> anyhow::Result<TunnelBridge> {
     verify_component_binary("tunnel-provider", &binary)?;
     // tunnel-provider finds the installed cloudflared beside its own path.
     let checked = checked_native_provider(&binary).with_sibling("cloudflared");
-    let bridge = provider::ProviderBridge::spawn(&checked, Default::default())
+    let bridge = provider::ProviderBridge::spawn_tunnel(&checked, Default::default())
         .await
         .map_err(|e| anyhow::anyhow!("Failed to spawn tunnel-provider: {}", e))?;
     Ok(TunnelBridge::new(Arc::new(bridge)))

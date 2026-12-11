@@ -49,11 +49,101 @@ impl ProviderBridge {
         Err(refuse_checked(binary_path))
     }
 
+    pub async fn spawn_stdio(
+        binary_path: &CheckedExecutable,
+        config: ProviderConfig,
+    ) -> Result<Self, BridgeError> {
+        Self::spawn(binary_path, config).await
+    }
+
+    pub async fn spawn_webspace(
+        binary_path: &CheckedExecutable,
+        config: ProviderConfig,
+    ) -> Result<Self, BridgeError> {
+        Self::spawn(binary_path, config).await
+    }
+
     pub async fn spawn_with_owned_helpers(
         binary_path: &CheckedExecutable,
         _config: ProviderConfig,
     ) -> Result<Self, BridgeError> {
         Err(refuse_checked(binary_path))
+    }
+
+    pub async fn spawn_exit(
+        binary_path: &CheckedExecutable,
+        config: ProviderConfig,
+    ) -> Result<Self, BridgeError> {
+        Self::spawn(binary_path, config).await
+    }
+
+    pub async fn spawn_ipfs(
+        binary_path: &CheckedExecutable,
+        config: ProviderConfig,
+        _home: &Path,
+    ) -> Result<Self, BridgeError> {
+        Self::spawn(binary_path, config).await
+    }
+
+    pub async fn spawn_browser_engine(
+        binary_path: &CheckedExecutable,
+        config: ProviderConfig,
+    ) -> Result<Self, BridgeError> {
+        Self::spawn(binary_path, config).await
+    }
+
+    pub async fn spawn_content_block_graph(
+        binary_path: &CheckedExecutable,
+        config: ProviderConfig,
+    ) -> Result<Self, BridgeError> {
+        Self::spawn(binary_path, config).await
+    }
+
+    pub async fn spawn_media(
+        binary_path: &CheckedExecutable,
+        config: ProviderConfig,
+    ) -> Result<Self, BridgeError> {
+        Self::spawn(binary_path, config).await
+    }
+
+    pub async fn spawn_availability(
+        binary_path: &CheckedExecutable,
+        config: ProviderConfig,
+    ) -> Result<Self, BridgeError> {
+        Self::spawn(binary_path, config).await
+    }
+
+    pub async fn spawn_custody(
+        binary_path: &CheckedExecutable,
+        config: ProviderConfig,
+        _home: &Path,
+    ) -> Result<Self, BridgeError> {
+        Self::spawn(binary_path, config).await
+    }
+
+    pub async fn spawn_protect(
+        binary_path: &CheckedExecutable,
+        config: ProviderConfig,
+    ) -> Result<Self, BridgeError> {
+        Self::spawn(binary_path, config).await
+    }
+
+    pub async fn spawn_tunnel(
+        binary_path: &CheckedExecutable,
+        config: ProviderConfig,
+    ) -> Result<Self, BridgeError> {
+        Self::spawn(binary_path, config).await
+    }
+
+    pub async fn spawn_site(
+        binary_path: &CheckedExecutable,
+        config: ProviderConfig,
+    ) -> Result<Self, BridgeError> {
+        Self::spawn(binary_path, config).await
+    }
+
+    pub fn inherited_data_dir() -> std::path::PathBuf {
+        super::bridge_protocol::inherited_data_dir()
     }
 
     pub async fn spawn_confined(

@@ -1213,9 +1213,10 @@ async fn register_ipfs_provider_plane_with_role(
         );
         config.extra["peering"] = serde_json::json!(peering);
     }
-    let bridge = provider::ProviderBridge::spawn(
+    let bridge = provider::ProviderBridge::spawn_ipfs(
         &checked_native_provider_with_data_dir(data_dir, binary_path),
         config,
+        data_dir,
     )
     .await
     .map_err(|err| anyhow::anyhow!("failed to spawn ipfs-provider: {err}"))?;
@@ -1325,7 +1326,7 @@ pub(crate) async fn register_availability_provider_plane(
     config: serde_json::Value,
     data_dir: &Path,
 ) -> anyhow::Result<()> {
-    let bridge = provider::ProviderBridge::spawn(
+    let bridge = provider::ProviderBridge::spawn_availability(
         &checked_native_provider_with_data_dir(data_dir, binary_path),
         provider::BridgeProviderConfig {
             extra: config,
@@ -1774,7 +1775,9 @@ async fn setup_server_infrastructure_impl(
                 }),
                 ..Default::default()
             };
-            match provider::ProviderBridge::spawn(&path, block_graph_config).await {
+            match provider::ProviderBridge::spawn_content_block_graph(&path, block_graph_config)
+                .await
+            {
                 Ok(bridge) => {
                     let block_graph_provider: Arc<dyn provider::Provider> = Arc::new(
                         provider::CapsuleProvider::with_scheme(Arc::new(bridge), "block-graph"),
@@ -1859,44 +1862,50 @@ async fn setup_server_infrastructure_impl(
         }
     }
 
-    match binaries::resolve_verified_native_provider_binary("webspace-provider") {
-        Ok(Some(path)) => {
-            let webspace_config = provider::BridgeProviderConfig {
-                base_path: data_dir.to_string_lossy().to_string(),
-                read_only: false,
-                ..Default::default()
-            };
-            match provider::ProviderBridge::spawn(&path, webspace_config).await {
-                Ok(bridge) => {
-                    let provider: Arc<dyn provider::Provider> = Arc::new(
-                        provider::CapsuleProvider::with_scheme(Arc::new(bridge), "webspace"),
-                    );
-                    claims::register_builtin(&provider_registry, "webspace", provider)
-                        .await
-                        .expect("built-in provider claim");
-                    tracing::info!("webspace-provider capsule from {}", path.display());
+    if elastos_server::local_apps::refusal_leaves_elastos_unmade(&data_dir) {
+        tracing::info!(
+            "webspace-provider stays stopped while a refused prepare left ElastOS unmade"
+        );
+    } else {
+        match binaries::resolve_verified_native_provider_binary("webspace-provider") {
+            Ok(Some(path)) => {
+                let webspace_config = provider::BridgeProviderConfig {
+                    base_path: data_dir.to_string_lossy().to_string(),
+                    read_only: false,
+                    ..Default::default()
+                };
+                match provider::ProviderBridge::spawn_webspace(&path, webspace_config).await {
+                    Ok(bridge) => {
+                        let provider: Arc<dyn provider::Provider> = Arc::new(
+                            provider::CapsuleProvider::with_scheme(Arc::new(bridge), "webspace"),
+                        );
+                        claims::register_builtin(&provider_registry, "webspace", provider)
+                            .await
+                            .expect("built-in provider claim");
+                        tracing::info!("webspace-provider capsule from {}", path.display());
+                    }
+                    Err(e) => tracing::warn!("Failed to spawn webspace-provider: {}", e),
                 }
-                Err(e) => tracing::warn!("Failed to spawn webspace-provider: {}", e),
             }
+            Ok(None) => {
+                report_missing_home_provider(
+                    &data_dir,
+                    "webspace-provider",
+                    "WebSpace roots will fail closed",
+                );
+            }
+            Err(e) => tracing::warn!(
+                "Skipping webspace-provider due to verification failure: {}",
+                e
+            ),
         }
-        Ok(None) => {
-            report_missing_home_provider(
-                &data_dir,
-                "webspace-provider",
-                "WebSpace roots will fail closed",
-            );
-        }
-        Err(e) => tracing::warn!(
-            "Skipping webspace-provider due to verification failure: {}",
-            e
-        ),
     }
 
     if elastos_server::protected_content_runtime::protected_content_enabled(&data_dir) {
         match binaries::resolve_verified_native_provider_binary(MEDIA_PROVIDER_ID) {
         Ok(Some(path)) => match media_provider_bridge_config(&data_dir) {
             Ok(Some(media_config)) => {
-                match provider::ProviderBridge::spawn(&path, media_config).await {
+                match provider::ProviderBridge::spawn_media(&path, media_config).await {
                     Ok(bridge) => {
                         let bridge = Arc::new(bridge);
                         match start_media_provider(
@@ -2204,21 +2213,23 @@ async fn setup_server_infrastructure_impl(
     }
 
     match binaries::resolve_verified_native_provider_binary("net-provider") {
-        Ok(Some(path)) => match provider::ProviderBridge::spawn(&path, Default::default()).await {
-            Ok(bridge) => {
-                let net_provider: Arc<dyn provider::Provider> = Arc::new(
-                    provider::CapsuleProvider::with_scheme(Arc::new(bridge), "net"),
-                );
-                if let Err(e) = provider_registry
-                    .register_sub_provider("net", net_provider)
-                    .await
-                {
-                    tracing::warn!("Failed to register elastos://net sub-provider: {}", e);
+        Ok(Some(path)) => {
+            match provider::ProviderBridge::spawn_stdio(&path, Default::default()).await {
+                Ok(bridge) => {
+                    let net_provider: Arc<dyn provider::Provider> = Arc::new(
+                        provider::CapsuleProvider::with_scheme(Arc::new(bridge), "net"),
+                    );
+                    if let Err(e) = provider_registry
+                        .register_sub_provider("net", net_provider)
+                        .await
+                    {
+                        tracing::warn!("Failed to register elastos://net sub-provider: {}", e);
+                    }
+                    tracing::info!("net-provider capsule from {}", path.display());
                 }
-                tracing::info!("net-provider capsule from {}", path.display());
+                Err(e) => tracing::warn!("Failed to spawn net-provider: {}", e),
             }
-            Err(e) => tracing::warn!("Failed to spawn net-provider: {}", e),
-        },
+        }
         Ok(None) => {}
         Err(e) => tracing::warn!("Skipping net-provider due to verification failure: {}", e),
     }
@@ -2291,7 +2302,7 @@ async fn setup_server_infrastructure_impl(
                 extra,
                 ..Default::default()
             };
-            match provider::ProviderBridge::spawn(&path, exit_config).await {
+            match provider::ProviderBridge::spawn_exit(&path, exit_config).await {
                 Ok(bridge) => {
                     let exit_provider: Arc<dyn provider::Provider> = Arc::new(
                         provider::CapsuleProvider::with_scheme(Arc::new(bridge), "exit"),
@@ -2323,8 +2334,7 @@ async fn setup_server_infrastructure_impl(
                     .unwrap_or(serde_json::Value::Null),
                 ..Default::default()
             };
-            match provider::ProviderBridge::spawn_with_owned_helpers(&path, browser_engine_config)
-                .await
+            match provider::ProviderBridge::spawn_browser_engine(&path, browser_engine_config).await
             {
                 Ok(bridge) => {
                     let bridge = Arc::new(bridge);
@@ -16316,6 +16326,7 @@ fn main() {
         for (name, provides) in [
             ("localhost-provider", "localhost://*"),
             ("object-provider", "elastos://object/*"),
+            ("webspace-provider", "localhost://WebSpaces/*"),
         ] {
             let source = scratch.path().join(format!("{name}.rs"));
             fs::write(
@@ -16375,7 +16386,7 @@ fn main() {
             serde_json::to_vec(&serde_json::json!({
                 "external": external,
                 "capsules": {},
-                "profiles": {"home": {"components": ["localhost-provider", "object-provider"]}},
+                "profiles": {"home": {"components": ["localhost-provider", "object-provider", "webspace-provider"]}},
             }))
             .unwrap(),
         )
@@ -16477,6 +16488,12 @@ fn main() {
         );
         assert!(
             log.contains(
+                "webspace-provider stays stopped while a refused prepare left ElastOS unmade"
+            ),
+            "webspace-provider was not skipped: {log}"
+        );
+        assert!(
+            log.contains(
                 "published CID reconcile stays stopped while a refused prepare left ElastOS unmade"
             ),
             "published CID reconcile was not skipped: {log}"
@@ -16508,6 +16525,12 @@ fn main() {
                 .expect("object admission")
                 .is_some(),
             "object-provider was not admitted, so a missing skip would not create ElastOS"
+        );
+        assert!(
+            elastos_server::binaries::resolve_verified_native_provider_binary("webspace-provider")
+                .expect("WebSpace binary verification")
+                .is_some(),
+            "The startup guard test requires a verified WebSpace binary"
         );
         let mut infrastructure =
             setup_server_infrastructure_impl(true, elastos_server::ipfs::IpfsHostRole::User, None)

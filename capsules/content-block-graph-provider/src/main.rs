@@ -446,13 +446,27 @@ fn default_data_dir() -> PathBuf {
 }
 
 fn coord_file_path(data_dir: &Path) -> PathBuf {
-    data_dir.join("ipfs-coords.json")
+    let current = data_dir.join("ipfs-coord/coords.json");
+    if current.is_file() {
+        current
+    } else {
+        data_dir.join("ipfs-coords.json")
+    }
 }
 
 fn read_coord_file(data_dir: &Path) -> Option<CoordFile> {
-    let path = coord_file_path(data_dir);
-    let content = fs::read_to_string(path).ok()?;
-    serde_json::from_str(&content).ok()
+    for path in [
+        data_dir.join("ipfs-coord/coords.json"),
+        data_dir.join("ipfs-coords.json"),
+    ] {
+        let Ok(content) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if let Ok(coord) = serde_json::from_str(&content) {
+            return Some(coord);
+        }
+    }
+    None
 }
 
 /// Refreshes `last_used` and keeps every other field ipfs-provider wrote,

@@ -1,0 +1,2322 @@
+//! Plain bridge policies. Each plan grants only the resources its role needs.
+
+use crate::{check_test_confinement_available, CONFINEMENT_REFUSAL};
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Network {
+    #[default]
+    None,
+    /// TCP and UDP egress, plus the host resolver. No listening socket.
+    Exit,
+    /// TCP to loopback only. No DNS, no bind, and no other hosts.
+    Loopback,
+    /// TCP bind, accept, and loopback traffic. No DNS, no UDP, and no other hosts.
+    LoopbackBind,
+    /// Loopback and swarm TCP/UDP, including QUIC. No Unix sockets.
+    Ipfs,
+}
+
+/// Paths a role may use. Directory creation happens only after the host
+/// confinement check has succeeded.
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+#[derive(Debug, Default)]
+pub(super) struct Role {
+    pub network: Network,
+    pub children: bool,
+    /// Thread creation (`clone` with `CLONE_THREAD`) without process children.
+    pub threads: bool,
+    pub sockets: Vec<PathBuf>,
+    pub socket_dirs: Vec<PathBuf>,
+    pub executables: Vec<PathBuf>,
+    pub executable_trees: Vec<PathBuf>,
+    pub writable_dirs: Vec<PathBuf>,
+    /// Directories that already exist. The plan grants write and does not
+    /// create them or change their mode.
+    pub existing_writes: Vec<PathBuf>,
+    pub read_dirs: Vec<PathBuf>,
+    /// Ancestors the role may traverse. Metadata and directory open only:
+    /// file bytes under these directories stay denied.
+    pub metadata_dirs: Vec<PathBuf>,
+    /// Directories that already exist. The plan grants read and refuses to
+    /// start when one is missing.
+    pub required_read_dirs: Vec<PathBuf>,
+    pub files: Vec<PathBuf>,
+    /// Regular files the role may read and may not create or replace.
+    pub read_files: Vec<PathBuf>,
+    pub denies: Vec<PathBuf>,
+    pub deny_trees: Vec<PathBuf>,
+    /// Directories created for the role and not granted as writable trees.
+    pub private_dirs: Vec<PathBuf>,
+    /// Values set after the profile clears the process environment.
+    pub preserved_env: Vec<(&'static str, PathBuf)>,
+}
+
+#[derive(Debug)]
+pub struct ExitPlan;
+
+#[derive(Debug)]
+pub struct IpfsPlan {
+    home: PathBuf,
+    kubo: Option<PathBuf>,
+    public: bool,
+}
+
+#[derive(Debug)]
+pub struct BrowserEnginePlan {
+    helpers: Vec<PathBuf>,
+    sockets: Vec<PathBuf>,
+    roots: Vec<PathBuf>,
+}
+
+#[derive(Debug)]
+pub struct ContentBlockGraphPlan {
+    home: PathBuf,
+    coord: PathBuf,
+}
+
+#[derive(Debug)]
+pub struct MediaPlan {
+    staging: PathBuf,
+    ffmpeg: PathBuf,
+    ffprobe: PathBuf,
+}
+
+#[derive(Debug)]
+pub struct CustodyPlan {
+    home: PathBuf,
+    roots: Vec<PathBuf>,
+}
+
+#[derive(Debug)]
+pub struct TunnelPlan {
+    cloudflared: Option<PathBuf>,
+}
+
+#[derive(Debug)]
+pub struct SitePlan {
+    root: PathBuf,
+}
+
+#[derive(Debug)]
+pub enum FencePlan {
+    StdioOnly,
+    /// The canonical Home path also sent to the provider in Init.
+    WebSpace(PathBuf),
+    Exit(ExitPlan),
+    Ipfs(IpfsPlan),
+    BrowserEngine(BrowserEnginePlan),
+    ContentBlockGraph(ContentBlockGraphPlan),
+    Media(MediaPlan),
+    /// Outbound HTTP, HTTPS and DNS. No Home path is granted.
+    Availability,
+    /// Owner-only custody roots. The Home itself is not a grant.
+    Custody(CustodyPlan),
+    /// Protocol pipes only. Source bytes and staging stay in the runtime.
+    Protect,
+    /// One cloudflared binary plus outbound TCP, UDP and DNS.
+    Tunnel(TunnelPlan),
+    /// Read-only site root and loopback TCP.
+    Site(SitePlan),
+}
+
+impl FencePlan {
+    /// Unix socket paths named by the Exit configuration. Exit echoes those
+    /// paths and does not bind them, so the plan checks their shape and
+    /// grants no socket and no socket directory.
+    pub fn exit(sockets: Vec<PathBuf>) -> Result<Self, &'static str> {
+        for socket in &sockets {
+            accept_socket_shape(socket)?;
+        }
+        Ok(Self::Exit(ExitPlan))
+    }
+
+    /// The canonical Home. The private plan grants the private repository,
+    /// the coord directory, the startup lock, kubo when it is installed
+    /// there, and loopback plus swarm. It does not create the public
+    /// repository or a coord file.
+    pub fn ipfs(home: PathBuf) -> Result<Self, &'static str> {
+        Self::ipfs_role(home, false)
+    }
+
+    /// The public store. The plan grants `ipfs-public/` so the provider can
+    /// create the repo and the coord file itself. A legacy public repo that
+    /// already exists keeps that directory. Its coord and lock are files in
+    /// the Home root, granted on their own inodes even after Runtime has
+    /// deleted them. The Home directory itself is not writable.
+    pub fn ipfs_public(home: PathBuf) -> Result<Self, &'static str> {
+        Self::ipfs_role(home, true)
+    }
+
+    fn ipfs_role(home: PathBuf, public: bool) -> Result<Self, &'static str> {
+        let home = canonical_home(&home)?;
+        if !public {
+            migrate_private_coord(&home)?;
+        }
+        let kubo = installed_kubo(&home)?;
+        Ok(Self::Ipfs(IpfsPlan { home, kubo, public }))
+    }
+
+    /// Helper programs, IPC and VM sockets, and the session or VM roots named
+    /// by the adapter configuration.
+    pub fn browser_engine(
+        helpers: Vec<PathBuf>,
+        sockets: Vec<PathBuf>,
+        roots: Vec<PathBuf>,
+    ) -> Result<Self, &'static str> {
+        let mut accepted_helpers = Vec::with_capacity(helpers.len());
+        for helper in helpers {
+            accepted_helpers.push(accept_helper(&helper)?);
+        }
+        let mut accepted_sockets = Vec::with_capacity(sockets.len());
+        for socket in sockets {
+            accepted_sockets.push(accept_socket(&socket)?);
+        }
+        let mut accepted_roots = Vec::with_capacity(roots.len());
+        for root in roots {
+            let root = resolve_root_once(&root)?;
+            accept_writable_root(&root)?;
+            accepted_roots.push(root);
+        }
+        Ok(Self::BrowserEngine(BrowserEnginePlan {
+            helpers: accepted_helpers,
+            sockets: accepted_sockets,
+            roots: accepted_roots,
+        }))
+    }
+
+    /// The canonical Home. The plan reads the Kubo coord file and its
+    /// replacement inode, and it may open TCP only to loopback.
+    pub fn content_block_graph(home: PathBuf) -> Result<Self, &'static str> {
+        if home
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.file_type().is_symlink())
+            || !home.exists()
+        {
+            return Err(CONFINEMENT_REFUSAL);
+        }
+        let home = home.canonicalize().map_err(|_| CONFINEMENT_REFUSAL)?;
+        accept_directory(&home)?;
+        let coord_dir = home.join("ipfs-coord");
+        reject_symlink(&coord_dir)?;
+        if coord_dir.exists() && !is_real_dir(&coord_dir)? {
+            return Err(CONFINEMENT_REFUSAL);
+        }
+        let coord = coord_dir.join("coords.json");
+        reject_symlink(&coord)?;
+        Ok(Self::ContentBlockGraph(ContentBlockGraphPlan {
+            home,
+            coord,
+        }))
+    }
+
+    /// The staging directory plus the two named media tools. The tools stay
+    /// outside the staging tree, and the plan grants no network.
+    pub fn media(
+        staging: PathBuf,
+        ffmpeg: PathBuf,
+        ffprobe: PathBuf,
+    ) -> Result<Self, &'static str> {
+        accept_writable_root(&staging)?;
+        if !is_real_dir(&staging)? {
+            return Err(CONFINEMENT_REFUSAL);
+        }
+        let staging = staging.canonicalize().map_err(|_| CONFINEMENT_REFUSAL)?;
+        let ffmpeg = existing_helper(&ffmpeg)?;
+        let ffprobe = existing_helper(&ffprobe)?;
+        if ffmpeg.starts_with(&staging) || ffprobe.starts_with(&staging) {
+            return Err(CONFINEMENT_REFUSAL);
+        }
+        Ok(Self::Media(MediaPlan {
+            staging,
+            ffmpeg,
+            ffprobe,
+        }))
+    }
+
+    /// Outbound HTTP and HTTPS, including the host resolver. No path is named,
+    /// so the Home and its device key stay outside the grant.
+    pub fn availability() -> Self {
+        Self::Availability
+    }
+
+    /// The Home and the roots named by custody init. `names` is `None` for the
+    /// legacy root, where `base` is that root. Otherwise each name is `inactive`
+    /// or `pools/` plus 64 lowercase hex digits, joined under `base`.
+    /// A missing root or a root that is not mode `0700` is not granted. A
+    /// symlink root refuses the start. The Home is only the deny anchor.
+    pub fn custody(
+        home: PathBuf,
+        base: PathBuf,
+        names: Option<Vec<String>>,
+    ) -> Result<Self, &'static str> {
+        let home = canonical_directory(&home)?;
+        reject_symlink(&base)?;
+        plain_absolute(&base)?;
+        let mut pending = Vec::new();
+        match names {
+            None => pending.push(base),
+            Some(names) => {
+                if names.is_empty() || names.len() > 8 {
+                    return Err(CONFINEMENT_REFUSAL);
+                }
+                let mut seen = Vec::new();
+                for name in names {
+                    if !custody_root_name(&name) || seen.iter().any(|seen| seen == &name) {
+                        return Err(CONFINEMENT_REFUSAL);
+                    }
+                    seen.push(name.clone());
+                    pending.push(base.join(name));
+                }
+            }
+        }
+        let mut roots = Vec::new();
+        for path in pending {
+            reject_symlink(&path)?;
+            let Some(root) = owner_only_directory(&path)? else {
+                continue;
+            };
+            if root == home || !root.starts_with(&home) {
+                return Err(CONFINEMENT_REFUSAL);
+            }
+            accept_writable_root(&root)?;
+            roots.push(root);
+        }
+        Ok(Self::Custody(CustodyPlan { home, roots }))
+    }
+
+    /// The protect process has no path and no network. Its init refuses a
+    /// base path, and the runtime keeps the source and the staging files.
+    pub fn protect() -> Self {
+        Self::Protect
+    }
+
+    /// The cloudflared binary this provider will exec. A configured path that
+    /// is not a file refuses the start. With no configured path, the plan uses
+    /// the same lookup order as tunnel-provider and grants nothing when that
+    /// lookup finds no file, so the provider can still answer init.
+    pub fn tunnel(provider: &Path, configured: Option<&Path>) -> Result<Self, &'static str> {
+        let cloudflared = resolve_cloudflared(provider, configured)?;
+        Ok(Self::Tunnel(TunnelPlan { cloudflared }))
+    }
+
+    /// The canonical site root. It is read-only. A Home is refused: the
+    /// device key, the Wallet tree, or `runtime-coords.json` marks one.
+    pub fn site(root: PathBuf) -> Result<Self, &'static str> {
+        let root = canonical_directory(&root)?;
+        accept_writable_root(&root)?;
+        if root.join("runtime-coords.json").exists() {
+            return Err(CONFINEMENT_REFUSAL);
+        }
+        Ok(Self::Site(SitePlan { root }))
+    }
+
+    /// The canonical site root, so Init names the directory the profile grants.
+    pub fn site_root(&self) -> Option<&Path> {
+        match self {
+            Self::Site(plan) => Some(&plan.root),
+            _ => None,
+        }
+    }
+
+    /// Build a fresh command around the checked executable. The caller adds
+    /// only stdio and process-group ownership after this step.
+    pub fn command(self, executable: &Path) -> Result<Command, &'static str> {
+        check_test_confinement_available()?;
+        if !executable.is_absolute() {
+            return Err(CONFINEMENT_REFUSAL);
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )))]
+        {
+            let _ = self;
+            Err(CONFINEMENT_REFUSAL)
+        }
+        #[cfg(any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        ))]
+        {
+            let home = match &self {
+                Self::WebSpace(home) => Some(home.as_path()),
+                _ => None,
+            };
+            let role = self.role()?;
+            self::platform::build(executable, home, &role)
+        }
+    }
+
+    #[cfg(any(
+        test,
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
+    fn role(&self) -> Result<Role, &'static str> {
+        let mut role = Role::default();
+        match self {
+            Self::StdioOnly | Self::WebSpace(_) => {}
+            Self::Exit(_) => {
+                role.network = Network::Exit;
+            }
+            Self::Ipfs(plan) => {
+                role.network = Network::Ipfs;
+                role.children = plan.kubo.is_some();
+                if let Some(kubo) = &plan.kubo {
+                    role.executables.push(kubo.clone());
+                }
+                if plan.public {
+                    role.writable_dirs = vec![plan.home.join("ipfs-public")];
+                    let legacy_repo = plan.home.join("ipfs-public-repo");
+                    if legacy_repo.is_dir() {
+                        role.existing_writes.push(legacy_repo);
+                        // clear_public_kubo deletes these before the plan is
+                        // built. A directory grant on the Home would cover the
+                        // device key, so each file is created on its own inode.
+                        role.files.push(plan.home.join("ipfs-public-coords.json"));
+                        role.files.push(plan.home.join("ipfs-public-startup.lock"));
+                    }
+                } else {
+                    role.writable_dirs =
+                        vec![plan.home.join("ipfs-repo"), plan.home.join("ipfs-coord")];
+                    role.files.push(plan.home.join("ipfs-startup.lock"));
+                    // Traverse the Home to reach Users. File bytes in the Home
+                    // stay denied; Users is the object tree.
+                    role.metadata_dirs.push(plan.home.clone());
+                    role.read_dirs.push(plan.home.join("Users"));
+                    // A Home under the temp directory cannot also receive a temp
+                    // read grant: that grant would cover the Home's secrets, and
+                    // Linux cannot exclude a child of an allowed directory.
+                    if let Some(temp) = import_temp(&plan.home) {
+                        role.read_dirs.push(temp);
+                    }
+                }
+                push_home_denies(&mut role, &plan.home);
+            }
+            Self::BrowserEngine(plan) => {
+                role.children = !plan.helpers.is_empty();
+                let (trees, literals) = helper_grants(&plan.helpers)?;
+                role.executable_trees = trees;
+                role.executables = literals;
+                role.sockets = plan.sockets.clone();
+                role.socket_dirs = parent_dirs(&plan.sockets)?;
+                role.writable_dirs = plan.roots.clone();
+            }
+            Self::ContentBlockGraph(plan) => {
+                role.network = Network::Loopback;
+                let dir = plan
+                    .coord
+                    .parent()
+                    .ok_or(CONFINEMENT_REFUSAL)?
+                    .to_path_buf();
+                role.private_dirs.push(dir.clone());
+                role.read_dirs.push(dir);
+                push_home_denies(&mut role, &plan.home);
+            }
+            Self::Media(plan) => {
+                role.children = true;
+                role.executables = vec![plan.ffmpeg.clone(), plan.ffprobe.clone()];
+                role.writable_dirs = vec![plan.staging.clone()];
+            }
+            Self::Availability => {
+                role.network = Network::Exit;
+            }
+            Self::Custody(plan) => {
+                role.existing_writes = plan.roots.clone();
+                role.denies
+                    .push(plan.home.join("identity").join("device.key"));
+                role.deny_trees
+                    .push(plan.home.join("ElastOS/SystemServices/Wallet"));
+            }
+            Self::Protect => {}
+            Self::Tunnel(plan) => {
+                if let Some(cloudflared) = &plan.cloudflared {
+                    role.children = true;
+                    role.network = Network::Exit;
+                    role.executables.push(cloudflared.clone());
+                    role.preserved_env
+                        .push(("ELASTOS_CLOUDFLARED_BIN", cloudflared.clone()));
+                }
+            }
+            Self::Site(plan) => {
+                role.network = Network::LoopbackBind;
+                role.threads = true;
+                role.required_read_dirs.push(plan.root.clone());
+            }
+        }
+        Ok(role)
+    }
+}
+
+fn nonempty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+fn safe_text(path: &Path) -> Result<&str, &'static str> {
+    path.to_str()
+        .filter(|text| {
+            !text.is_empty()
+                && !text
+                    .bytes()
+                    .any(|byte| matches!(byte, b'"' | b'\\' | b'\n' | b'\r' | b'\0'))
+        })
+        .ok_or(CONFINEMENT_REFUSAL)
+}
+
+fn plain_absolute(path: &Path) -> Result<(), &'static str> {
+    if !path.is_absolute() {
+        return Err(CONFINEMENT_REFUSAL);
+    }
+    safe_text(path)?;
+    if path.components().any(|component| {
+        matches!(
+            component,
+            std::path::Component::ParentDir | std::path::Component::CurDir
+        )
+    }) {
+        return Err(CONFINEMENT_REFUSAL);
+    }
+    Ok(())
+}
+
+fn accept_socket_shape(path: &Path) -> Result<(), &'static str> {
+    plain_absolute(path)?;
+    reject_symlink(path)?;
+    let parent = path.parent().ok_or(CONFINEMENT_REFUSAL)?;
+    if parent.as_os_str().is_empty() || path.file_name().is_none() {
+        return Err(CONFINEMENT_REFUSAL);
+    }
+    if parent.exists() && !dir_or_dir_link(parent)? {
+        return Err(CONFINEMENT_REFUSAL);
+    }
+    Ok(())
+}
+
+/// Resolve ancestor symlinks once and refuse a socket whose directory is the
+/// temp root. The profile then names the private directory, not `/tmp`.
+fn accept_socket(path: &Path) -> Result<PathBuf, &'static str> {
+    accept_socket_shape(path)?;
+    let parent = path.parent().ok_or(CONFINEMENT_REFUSAL)?;
+    let name = path.file_name().ok_or(CONFINEMENT_REFUSAL)?;
+    let parent = resolve_root_once(parent)?;
+    if is_temp_root(&parent) {
+        return Err(CONFINEMENT_REFUSAL);
+    }
+    #[cfg(any(
+        test,
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
+    if parent.exists() {
+        require_private_socket_parent(&parent)?;
+    }
+    Ok(parent.join(name))
+}
+
+fn canonical_home(home: &Path) -> Result<PathBuf, &'static str> {
+    if home
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.file_type().is_symlink())
+    {
+        return Err(CONFINEMENT_REFUSAL);
+    }
+    let home = if home.exists() {
+        home.canonicalize().map_err(|_| CONFINEMENT_REFUSAL)?
+    } else {
+        home.to_path_buf()
+    };
+    accept_directory(&home)?;
+    Ok(home)
+}
+
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn push_home_denies(role: &mut Role, home: &Path) {
+    role.denies.push(home.join("identity").join("device.key"));
+    role.deny_trees
+        .push(home.join("ElastOS/SystemServices/Wallet"));
+    role.deny_trees.push(home.join("ElastOS/System/Auth"));
+    role.deny_trees.push(home.join("providers"));
+    role.deny_trees.push(home.join("did"));
+    role.deny_trees.push(home.join("identity"));
+}
+
+/// Move a legacy coord file into `ipfs-coord/` before either provider is
+/// confined. Later renames stay inside that directory.
+fn migrate_private_coord(home: &Path) -> Result<(), &'static str> {
+    let old = home.join("ipfs-coords.json");
+    reject_symlink(&old)?;
+    let dir = home.join("ipfs-coord");
+    reject_symlink(&dir)?;
+    let new = dir.join("coords.json");
+    if old.is_file() && !new.exists() {
+        std::fs::create_dir_all(&dir).map_err(|_| CONFINEMENT_REFUSAL)?;
+        std::fs::rename(&old, &new).map_err(|_| CONFINEMENT_REFUSAL)?;
+    }
+    Ok(())
+}
+
+fn is_temp_root(path: &Path) -> bool {
+    matches!(
+        path.to_str(),
+        Some("/tmp" | "/private/tmp" | "/var/tmp" | "/private/var/tmp")
+    )
+}
+
+fn path_names(path: &Path) -> Result<Vec<std::ffi::OsString>, &'static str> {
+    let mut names = Vec::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::RootDir => {}
+            std::path::Component::Normal(name) => names.push(name.to_os_string()),
+            _ => return Err(CONFINEMENT_REFUSAL),
+        }
+    }
+    if names.is_empty() {
+        return Err(CONFINEMENT_REFUSAL);
+    }
+    Ok(names)
+}
+
+/// Resolve one leading symlink chain (the `/tmp` -> `/private/tmp` case).
+/// After the first real directory, a symlink component is below that
+/// directory and is refused. The final component must not be a symlink.
+fn resolve_root_once(path: &Path) -> Result<PathBuf, &'static str> {
+    plain_absolute(path)?;
+    let names = path_names(path)?;
+    let mut real = PathBuf::from("/");
+    let mut index = 0;
+    let mut seen_real_dir = false;
+    while index < names.len() {
+        let candidate = real.join(&names[index]);
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                if seen_real_dir || index + 1 == names.len() {
+                    return Err(CONFINEMENT_REFUSAL);
+                }
+                let target = candidate.canonicalize().map_err(|_| CONFINEMENT_REFUSAL)?;
+                if !is_real_dir(&target)? {
+                    return Err(CONFINEMENT_REFUSAL);
+                }
+                real = target;
+                seen_real_dir = true;
+                index += 1;
+            }
+            Ok(meta) if meta.is_dir() => {
+                real = candidate;
+                seen_real_dir = true;
+                index += 1;
+            }
+            Ok(_) => return Err(CONFINEMENT_REFUSAL),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                for pending in &names[index..] {
+                    real.push(pending);
+                }
+                return Ok(real);
+            }
+            Err(_) => return Err(CONFINEMENT_REFUSAL),
+        }
+    }
+    Ok(real)
+}
+
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+pub(super) fn network_listens(network: Network) -> bool {
+    matches!(network, Network::Ipfs | Network::LoopbackBind)
+}
+
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+pub(super) fn network_is_tcp_only(network: Network) -> bool {
+    matches!(network, Network::Loopback | Network::LoopbackBind)
+}
+
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+pub(super) fn network_needs_address_check(network: Network) -> bool {
+    network_is_tcp_only(network)
+}
+
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+pub(super) fn helper_stdio_syscalls() -> &'static [&'static str] {
+    &["pipe", "pipe2", "dup", "dup2", "dup3"]
+}
+
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+pub(super) fn thread_event_syscalls() -> &'static [&'static str] {
+    &[
+        "clone",
+        "epoll_create1",
+        "epoll_ctl",
+        "epoll_wait",
+        "epoll_pwait",
+        "epoll_pwait2",
+        "eventfd2",
+        "sched_yield",
+        "timerfd_create",
+        "timerfd_settime",
+    ]
+}
+
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+pub(super) fn provider_runtime_syscalls() -> &'static [&'static str] {
+    &[
+        "fsync",
+        "fdatasync",
+        "flock",
+        "getdents64",
+        "fstatfs",
+        "statfs",
+        "clock_nanosleep",
+        "nanosleep",
+    ]
+}
+
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+pub(super) fn allowed_fcntl_commands() -> &'static [&'static str] {
+    &[
+        "F_GETFD", "F_SETFD", "F_GETFL", "F_SETFL", "F_GETLK", "F_SETLK", "F_SETLKW",
+    ]
+}
+
+fn accept_helper(path: &Path) -> Result<PathBuf, &'static str> {
+    plain_absolute(path)?;
+    if path.exists() && !is_real_file(path)? {
+        return Err(CONFINEMENT_REFUSAL);
+    }
+    Ok(path.to_path_buf())
+}
+
+fn existing_helper(path: &Path) -> Result<PathBuf, &'static str> {
+    let path = accept_helper(path)?;
+    if !is_real_file(&path)? {
+        return Err(CONFINEMENT_REFUSAL);
+    }
+    path.canonicalize().map_err(|_| CONFINEMENT_REFUSAL)
+}
+
+fn accept_directory(path: &Path) -> Result<(), &'static str> {
+    plain_absolute(path)?;
+    if path.exists() && !is_real_dir(path)? {
+        return Err(CONFINEMENT_REFUSAL);
+    }
+    Ok(())
+}
+
+fn accept_writable_root(path: &Path) -> Result<(), &'static str> {
+    accept_directory(path)?;
+    if matches!(
+        path.to_str(),
+        Some("/" | "/tmp" | "/private/tmp" | "/var/tmp" | "/private/var/tmp")
+    ) {
+        return Err(CONFINEMENT_REFUSAL);
+    }
+    if path.join("identity").join("device.key").exists()
+        || path.join("ElastOS/SystemServices/Wallet").exists()
+    {
+        return Err(CONFINEMENT_REFUSAL);
+    }
+    Ok(())
+}
+
+fn reject_symlink(path: &Path) -> Result<(), &'static str> {
+    if path
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.file_type().is_symlink())
+    {
+        return Err(CONFINEMENT_REFUSAL);
+    }
+    Ok(())
+}
+
+fn canonical_directory(path: &Path) -> Result<PathBuf, &'static str> {
+    reject_symlink(path)?;
+    if !path.exists() {
+        return Err(CONFINEMENT_REFUSAL);
+    }
+    let path = path.canonicalize().map_err(|_| CONFINEMENT_REFUSAL)?;
+    accept_directory(&path)?;
+    if !is_real_dir(&path)? {
+        return Err(CONFINEMENT_REFUSAL);
+    }
+    Ok(path)
+}
+
+/// `Ok(None)` when the directory is absent or is not mode `0700` owned by
+/// this user. A symlink or a non-directory refuses the start.
+fn owner_only_directory(path: &Path) -> Result<Option<PathBuf>, &'static str> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(CONFINEMENT_REFUSAL),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(CONFINEMENT_REFUSAL);
+    }
+    use std::os::unix::fs::MetadataExt;
+    if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o777 != 0o700 {
+        return Ok(None);
+    }
+    path.canonicalize()
+        .map_err(|_| CONFINEMENT_REFUSAL)
+        .map(Some)
+}
+
+fn custody_root_name(name: &str) -> bool {
+    name == "inactive"
+        || name.strip_prefix("pools/").is_some_and(|hex| {
+            hex.len() == 64
+                && hex
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        })
+}
+
+fn resolved_executable(path: &Path) -> Result<PathBuf, &'static str> {
+    plain_absolute(path)?;
+    let metadata = std::fs::symlink_metadata(path).map_err(|_| CONFINEMENT_REFUSAL)?;
+    let file = if metadata.file_type().is_symlink() || metadata.is_file() {
+        let file = path.canonicalize().map_err(|_| CONFINEMENT_REFUSAL)?;
+        if !file.is_file() {
+            return Err(CONFINEMENT_REFUSAL);
+        }
+        file
+    } else {
+        return Err(CONFINEMENT_REFUSAL);
+    };
+    plain_absolute(&file)?;
+    Ok(file)
+}
+
+fn resolve_cloudflared(
+    provider: &Path,
+    configured: Option<&Path>,
+) -> Result<Option<PathBuf>, &'static str> {
+    resolve_cloudflared_from(provider, configured, nonempty_env, std::env::var_os("PATH"))
+}
+
+fn resolve_cloudflared_from(
+    provider: &Path,
+    configured: Option<&Path>,
+    env: impl Fn(&str) -> Option<String>,
+    path_var: Option<std::ffi::OsString>,
+) -> Result<Option<PathBuf>, &'static str> {
+    if let Some(path) = configured {
+        return Ok(Some(resolved_executable(path)?));
+    }
+    let mut candidates = Vec::new();
+    if let Some(path) = env("ELASTOS_CLOUDFLARED_BIN") {
+        candidates.push(PathBuf::from(path));
+    }
+    if let Some(dir) = provider.parent() {
+        candidates.push(dir.join("cloudflared"));
+        if let Some(capsule_root) = dir.parent().and_then(|parent| parent.parent()) {
+            candidates.push(
+                capsule_root
+                    .join("bin")
+                    .join(cloudflared_platform_dir())
+                    .join("cloudflared"),
+            );
+        }
+    }
+    if let Some(home) = env("HOME") {
+        candidates.push(PathBuf::from(home).join(".local/share/elastos/bin/cloudflared"));
+    }
+    if let Some(data) = env("ELASTOS_DATA_DIR") {
+        candidates.push(PathBuf::from(data).join("bin/cloudflared"));
+    }
+    if let Some(path_var) = path_var {
+        for dir in std::env::split_paths(&path_var) {
+            candidates.push(dir.join("cloudflared"));
+        }
+    }
+    for candidate in candidates {
+        if let Ok(path) = resolved_executable(&candidate) {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
+}
+
+fn cloudflared_platform_dir() -> &'static str {
+    match (std::env::consts::ARCH, std::env::consts::OS) {
+        ("x86_64", "linux") => "x86_64-linux",
+        ("aarch64", "linux") => "aarch64-linux",
+        ("x86_64", "macos") => "x86_64-darwin",
+        ("aarch64", "macos") => "aarch64-darwin",
+        _ => "unknown",
+    }
+}
+
+fn dir_or_dir_link(path: &Path) -> Result<bool, &'static str> {
+    let meta = std::fs::symlink_metadata(path).map_err(|_| CONFINEMENT_REFUSAL)?;
+    if meta.is_dir() {
+        return Ok(true);
+    }
+    if meta.file_type().is_symlink() {
+        let target = path.canonicalize().map_err(|_| CONFINEMENT_REFUSAL)?;
+        return Ok(target.is_dir());
+    }
+    Ok(false)
+}
+
+fn is_real_dir(path: &Path) -> Result<bool, &'static str> {
+    let metadata = std::fs::symlink_metadata(path).map_err(|_| CONFINEMENT_REFUSAL)?;
+    Ok(metadata.is_dir())
+}
+
+fn is_real_file(path: &Path) -> Result<bool, &'static str> {
+    let metadata = std::fs::symlink_metadata(path).map_err(|_| CONFINEMENT_REFUSAL)?;
+    Ok(metadata.is_file())
+}
+
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn parent_dirs(paths: &[PathBuf]) -> Result<Vec<PathBuf>, &'static str> {
+    let mut dirs = Vec::new();
+    for path in paths {
+        let parent = path.parent().ok_or(CONFINEMENT_REFUSAL)?;
+        let dir = if parent.exists() {
+            parent.canonicalize().map_err(|_| CONFINEMENT_REFUSAL)?
+        } else {
+            parent.to_path_buf()
+        };
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    Ok(dirs)
+}
+
+fn installed_kubo(home: &Path) -> Result<Option<PathBuf>, &'static str> {
+    let candidates = [
+        nonempty_env("ELASTOS_IPFS_KUBO_PATH").map(PathBuf::from),
+        Some(home.join("bin").join("kubo")),
+        std::env::var_os("ELASTOS_CAPSULE_BIN_DIR").map(|dir| PathBuf::from(dir).join("kubo")),
+    ];
+    for candidate in candidates.into_iter().flatten() {
+        if candidate.is_file() {
+            return Ok(Some(accept_helper(&candidate)?));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn import_temp(home: &Path) -> Option<PathBuf> {
+    let temp = std::env::temp_dir();
+    let temp = temp.canonicalize().ok()?;
+    if home.starts_with(&temp) {
+        None
+    } else {
+        Some(temp)
+    }
+}
+
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn helper_grants(helpers: &[PathBuf]) -> Result<(Vec<PathBuf>, Vec<PathBuf>), &'static str> {
+    let mut trees = Vec::new();
+    let mut literals = Vec::new();
+    for helper in helpers {
+        let parent = helper.parent().ok_or(CONFINEMENT_REFUSAL)?;
+        if parent.file_name() == Some(std::ffi::OsStr::new("bin")) {
+            match std::fs::symlink_metadata(parent) {
+                Ok(meta) if meta.file_type().is_symlink() => return Err(CONFINEMENT_REFUSAL),
+                Ok(meta) if meta.is_dir() => {
+                    let tree = parent.to_path_buf();
+                    if !trees.contains(&tree) {
+                        trees.push(tree);
+                    }
+                    continue;
+                }
+                Ok(_) => return Err(CONFINEMENT_REFUSAL),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(CONFINEMENT_REFUSAL),
+            }
+        }
+        literals.push(helper.clone());
+    }
+    Ok((trees, literals))
+}
+
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+pub(super) fn materialize(role: &Role) -> Result<(), &'static str> {
+    for dir in &role.private_dirs {
+        ensure_private_dir(dir)?;
+    }
+    for dir in &role.writable_dirs {
+        ensure_private_dir(dir)?;
+    }
+    for dir in &role.socket_dirs {
+        prepare_socket_dir(dir)?;
+    }
+    for dir in &role.executable_trees {
+        if role.writable_dirs.contains(dir) || role.private_dirs.contains(dir) {
+            continue;
+        }
+        if !dir.exists() {
+            ensure_private_dir(dir)?;
+        } else if !is_real_dir(dir)? {
+            return Err(CONFINEMENT_REFUSAL);
+        }
+    }
+    for file in role.files.iter().chain(role.read_files.iter()) {
+        ensure_private_file(file)?;
+    }
+    Ok(())
+}
+
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn open_root_dir() -> Result<std::fs::File, &'static str> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open("/")
+        .map_err(|_| CONFINEMENT_REFUSAL)
+}
+
+/// Walk every component with `O_NOFOLLOW`. Missing components are created
+/// only when `create` is set. A symlink anywhere on the walk is refused.
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn open_dir_nofollow(path: &Path, create: bool) -> Result<std::fs::File, &'static str> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    let names = path_names(path)?;
+    let mut current = open_root_dir()?;
+    const FLAGS: libc::c_int =
+        libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_RDONLY;
+    for name in &names {
+        let c_name = std::ffi::CString::new(name.as_bytes()).map_err(|_| CONFINEMENT_REFUSAL)?;
+        let fd = unsafe { libc::openat(current.as_raw_fd(), c_name.as_ptr(), FLAGS) };
+        if fd >= 0 {
+            current = unsafe { std::fs::File::from_raw_fd(fd) };
+            continue;
+        }
+        let error = std::io::Error::last_os_error();
+        let missing = error.kind() == std::io::ErrorKind::NotFound;
+        if !create || !missing {
+            return Err(CONFINEMENT_REFUSAL);
+        }
+        if unsafe { libc::mkdirat(current.as_raw_fd(), c_name.as_ptr(), 0o700) } < 0 {
+            let again = std::io::Error::last_os_error();
+            if again.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(CONFINEMENT_REFUSAL);
+            }
+        }
+        let fd = unsafe { libc::openat(current.as_raw_fd(), c_name.as_ptr(), FLAGS) };
+        if fd < 0 {
+            return Err(CONFINEMENT_REFUSAL);
+        }
+        current = unsafe { std::fs::File::from_raw_fd(fd) };
+    }
+    Ok(current)
+}
+
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn ensure_private_dir(dir: &Path) -> Result<(), &'static str> {
+    let directory = open_dir_nofollow(dir, true)?;
+    tighten(&directory, 0o700)
+}
+
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn prepare_socket_dir(dir: &Path) -> Result<(), &'static str> {
+    if !dir.exists() {
+        ensure_private_dir(dir)?;
+    }
+    require_private_socket_parent(dir)
+}
+
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn require_private_socket_parent(dir: &Path) -> Result<(), &'static str> {
+    let directory = open_dir_nofollow(dir, false)?;
+    require_owner_mode(&directory, 0o700)
+}
+
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn require_owner_mode(file: &std::fs::File, mode: u32) -> Result<(), &'static str> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = file.metadata().map_err(|_| CONFINEMENT_REFUSAL)?;
+    if metadata.uid() != unsafe { libc::geteuid() } {
+        return Err(CONFINEMENT_REFUSAL);
+    }
+    if metadata.mode() & 0o777 != mode {
+        return Err(CONFINEMENT_REFUSAL);
+    }
+    Ok(())
+}
+
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn ensure_private_file(path: &Path) -> Result<(), &'static str> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    let name = path.file_name().ok_or(CONFINEMENT_REFUSAL)?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or(CONFINEMENT_REFUSAL)?;
+    let c_name = std::ffi::CString::new(name.as_bytes()).map_err(|_| CONFINEMENT_REFUSAL)?;
+    const FLAGS: libc::c_int = libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let parent_file = open_dir_nofollow(parent, false)?;
+    let fd = unsafe { libc::openat(parent_file.as_raw_fd(), c_name.as_ptr(), FLAGS, 0o600) };
+    if fd < 0 {
+        return Err(CONFINEMENT_REFUSAL);
+    }
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let metadata = file.metadata().map_err(|_| CONFINEMENT_REFUSAL)?;
+    if !metadata.is_file() {
+        return Err(CONFINEMENT_REFUSAL);
+    }
+    tighten(&file, 0o600)
+}
+
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn tighten(file: &std::fs::File, mode: u32) -> Result<(), &'static str> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
+    let metadata = file.metadata().map_err(|_| CONFINEMENT_REFUSAL)?;
+    if metadata.uid() != unsafe { libc::geteuid() } {
+        return Err(CONFINEMENT_REFUSAL);
+    }
+    let current = metadata.mode() & 0o7777;
+    if current != mode && unsafe { libc::fchmod(file.as_raw_fd(), mode as libc::mode_t) } < 0 {
+        return Err(CONFINEMENT_REFUSAL);
+    }
+    Ok(())
+}
+
+/// Numbers for calls whose libc constant is missing on some Linux targets.
+/// aarch64 glibc has no `SYS_dup2`, `SYS_vfork`, or `SYS_epoll_wait`, and
+/// no `SYS_renameat` (the kernel number is 38). `None` means the call is
+/// not installed.
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+pub(super) fn linux_syscall_number(name: &str, arch: &str) -> Option<i64> {
+    match (name, arch) {
+        ("dup2", "x86_64") => Some(33),
+        ("vfork", "x86_64") => Some(58),
+        ("epoll_wait", "x86_64") => Some(232),
+        ("renameat", "x86_64") => Some(264),
+        ("renameat", "aarch64") => Some(38),
+        _ => None,
+    }
+}
+
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+const LINUX_AF_INET: u16 = 2;
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+const LINUX_AF_INET6: u16 = 10;
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+pub(super) const LOOPBACK_CONTINUE: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+pub(super) enum LoopbackAction {
+    ContinueConnected,
+    Emulate,
+    Deny,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+pub(super) struct LoopbackReply {
+    pub error: i32,
+    pub val: i64,
+    pub flags: u32,
+}
+
+/// The syscall numbers are the caller's. Only `sendto` with a null address
+/// and a zero length is continued: those registers are the whole request.
+/// `connect`, `bind`, and `sendmsg` always emulate, because the address or
+/// the header lives in provider memory.
+#[derive(Debug, Clone, Copy)]
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+pub(super) struct LoopbackCall {
+    pub number: i64,
+    pub connect: i64,
+    pub bind: i64,
+    pub sendto: i64,
+    pub sendmsg: i64,
+    pub address: u64,
+    pub length: u64,
+}
+
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+pub(super) fn loopback_notification_action(call: LoopbackCall) -> LoopbackAction {
+    if call.number == call.sendto {
+        return loopback_sendto_action(call.address, call.length);
+    }
+    if call.number == call.connect || call.number == call.bind || call.number == call.sendmsg {
+        return LoopbackAction::Emulate;
+    }
+    LoopbackAction::Deny
+}
+
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+pub(super) fn loopback_sendto_action(address: u64, length: u64) -> LoopbackAction {
+    if address == 0 && length == 0 {
+        LoopbackAction::ContinueConnected
+    } else if address == 0 || !(2..=128).contains(&length) {
+        LoopbackAction::Deny
+    } else {
+        LoopbackAction::Emulate
+    }
+}
+
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+pub(super) fn loopback_reply(action: LoopbackAction, result: i64) -> LoopbackReply {
+    match action {
+        LoopbackAction::Deny => LoopbackReply {
+            error: -libc::EACCES,
+            val: 0,
+            flags: 0,
+        },
+        LoopbackAction::ContinueConnected => LoopbackReply {
+            error: 0,
+            val: 0,
+            flags: LOOPBACK_CONTINUE,
+        },
+        LoopbackAction::Emulate => {
+            if result < 0 {
+                LoopbackReply {
+                    error: result as i32,
+                    val: 0,
+                    flags: 0,
+                }
+            } else {
+                LoopbackReply {
+                    error: 0,
+                    val: result,
+                    flags: 0,
+                }
+            }
+        }
+    }
+}
+
+/// Linux `sockaddr` layout. The first address octet of IPv4 is byte 4.
+/// IPv6 `::1` is bytes 8 through 23. These numbers are Linux's, not the
+/// host libc's.
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+pub(super) fn sockaddr_bytes_are_loopback(bytes: &[u8]) -> bool {
+    if bytes.len() < 2 {
+        return false;
+    }
+    let family = u16::from_ne_bytes([bytes[0], bytes[1]]);
+    if family == LINUX_AF_INET {
+        return bytes.len() >= 8 && bytes[4] == 127;
+    }
+    family == LINUX_AF_INET6
+        && bytes.len() >= 24
+        && bytes[8..24] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+use linux as platform;
+#[cfg(target_os = "macos")]
+use macos as platform;
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn prepare_storage<T>(
+    home: Option<&Path>,
+    preflight: impl FnOnce() -> Result<T, &'static str>,
+) -> Result<(T, Option<WebSpaceRoot>), &'static str> {
+    let ready = preflight()?;
+    let root = home
+        .map(WebSpaceRoot::open)
+        .transpose()
+        .map_err(|_| CONFINEMENT_REFUSAL)?;
+    Ok((ready, root))
+}
+
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+struct WebSpaceRoot {
+    #[cfg(target_os = "macos")]
+    path: PathBuf,
+    #[cfg(target_os = "linux")]
+    directory: std::fs::File,
+}
+
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+impl WebSpaceRoot {
+    /// Walk from the canonical Home using directory descriptors. The Linux
+    /// ruleset uses the same descriptor that passed the ownership check.
+    fn open(home: &Path) -> std::io::Result<Self> {
+        use std::{
+            fs::{File, OpenOptions},
+            os::{
+                fd::{AsRawFd, FromRawFd},
+                unix::fs::{MetadataExt, OpenOptionsExt},
+            },
+        };
+        const FLAGS: libc::c_int = libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // Refuse a changed path instead of resolving it separately from Init.
+        if home.canonicalize()? != home {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        let mut directory = OpenOptions::new()
+            .read(true)
+            .custom_flags(FLAGS)
+            .open(home)?;
+        for (component, private) in [
+            (c"ElastOS", false),
+            (c"SystemServices", false),
+            (c"WebSpaces", true),
+        ] {
+            let parent = directory.as_raw_fd();
+            if unsafe { libc::mkdirat(parent, component.as_ptr(), 0o700) } < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(error);
+                }
+            }
+            let fd = unsafe { libc::openat(parent, component.as_ptr(), FLAGS | libc::O_RDONLY) };
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            directory = unsafe { File::from_raw_fd(fd) };
+            let metadata = directory.metadata()?;
+            // Landlock uses this inode. Check ownership and reject world
+            // writes. Seatbelt uses paths, so it also rejects group writes.
+            let forbidden = if cfg!(target_os = "linux") {
+                0o002
+            } else {
+                0o022
+            };
+            if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & forbidden != 0 {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            if cfg!(target_os = "linux") && private && metadata.mode() & 0o7777 != 0o700 {
+                // Older Homes created this leaf with the user's umask.
+                if unsafe { libc::fchmod(directory.as_raw_fd(), 0o700) } < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                directory.sync_all()?;
+            }
+        }
+        Ok(Self {
+            #[cfg(target_os = "macos")]
+            path: home.join("ElastOS/SystemServices/WebSpaces"),
+            #[cfg(target_os = "linux")]
+            directory,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::{MetadataExt, PermissionsExt},
+    };
+
+    struct TestHome(PathBuf);
+
+    impl TestHome {
+        fn new() -> Self {
+            let template = std::env::temp_dir().join("elastos-webspace-XXXXXX");
+            let mut template = std::ffi::CString::new(template.as_os_str().as_bytes())
+                .unwrap()
+                .into_bytes_with_nul();
+            assert!(!unsafe { libc::mkdtemp(template.as_mut_ptr().cast()) }.is_null());
+            template.pop();
+            let path = PathBuf::from(std::ffi::OsString::from_vec(template));
+            Self(path.canonicalize().unwrap())
+        }
+    }
+
+    impl Drop for TestHome {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn webspace_preflight_refusal_leaves_home_unchanged() {
+        let home = TestHome::new();
+        let result = prepare_storage(Some(&home.0), || Err::<(), _>(CONFINEMENT_REFUSAL));
+        assert!(matches!(result, Err(CONFINEMENT_REFUSAL)));
+        assert!(!home.0.join("ElastOS").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn webspace_tightens_the_legacy_leaf_in_place() {
+        let home = TestHome::new();
+        let root = WebSpaceRoot::open(&home.0).unwrap();
+        let leaf = home.0.join("ElastOS/SystemServices/WebSpaces");
+        let table = leaf.join("mounts.json");
+        std::fs::write(&table, b"[]").unwrap();
+        let inode = root.directory.metadata().unwrap().ino();
+        for mode in [0o755, 0o775, 0o2775] {
+            std::fs::set_permissions(&leaf, std::fs::Permissions::from_mode(mode)).unwrap();
+            let upgraded = WebSpaceRoot::open(&home.0).unwrap();
+            let metadata = upgraded.directory.metadata().unwrap();
+            assert_eq!(metadata.mode() & 0o7777, 0o700, "legacy mode {mode:o}");
+            assert_eq!(metadata.ino(), inode);
+            assert_eq!(std::fs::read(&table).unwrap(), b"[]");
+        }
+    }
+
+    #[test]
+    fn webspace_keeps_shared_parent_modes_and_creates_private_leaf() {
+        let home = TestHome::new();
+        let shared = home.0.join("ElastOS/SystemServices");
+        std::fs::create_dir_all(&shared).unwrap();
+        let shared_mode = if cfg!(target_os = "linux") {
+            0o775
+        } else {
+            0o755
+        };
+        for dir in [shared.as_path(), shared.parent().unwrap()] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(shared_mode)).unwrap();
+        }
+        let _root = WebSpaceRoot::open(&home.0).unwrap();
+        assert_eq!(shared.metadata().unwrap().mode() & 0o777, shared_mode);
+        let leaf = shared.join("WebSpaces");
+        assert_eq!(leaf.metadata().unwrap().mode() & 0o077, 0);
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            _root.directory.metadata().unwrap().ino(),
+            leaf.metadata().unwrap().ino()
+        );
+        let forbidden_mode = if cfg!(target_os = "linux") {
+            0o777
+        } else {
+            0o770
+        };
+        std::fs::set_permissions(&leaf, std::fs::Permissions::from_mode(forbidden_mode)).unwrap();
+        assert!(WebSpaceRoot::open(&home.0).is_err());
+    }
+
+    #[test]
+    fn exit_plan_rejects_a_relative_or_quoted_socket() {
+        let refusal = |path: &str| {
+            assert_eq!(
+                FencePlan::exit(vec![PathBuf::from(path)]).err(),
+                Some(CONFINEMENT_REFUSAL),
+                "{path}"
+            );
+        };
+        refusal("run/adapter.sock");
+        refusal("/tmp/quote\".sock");
+        refusal("/tmp/back\\slash.sock");
+        refusal("/tmp/new\nline.sock");
+    }
+
+    #[test]
+    fn browser_root_rejects_tmp_and_a_home_that_holds_the_device_key() {
+        let home = TestHome::new();
+        std::fs::create_dir_all(home.0.join("identity")).unwrap();
+        std::fs::write(home.0.join("identity/device.key"), b"private").unwrap();
+        assert_eq!(
+            FencePlan::browser_engine(Vec::new(), Vec::new(), vec![home.0.clone()]).err(),
+            Some(CONFINEMENT_REFUSAL)
+        );
+        for root in ["/", "/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp"] {
+            assert_eq!(
+                FencePlan::browser_engine(Vec::new(), Vec::new(), vec![PathBuf::from(root)]).err(),
+                Some(CONFINEMENT_REFUSAL),
+                "{root}"
+            );
+        }
+    }
+
+    #[test]
+    fn ipfs_plan_rejects_a_symlinked_home_and_keeps_secrets_out_of_the_grant() {
+        let home = TestHome::new();
+        let link = home.0.join("link");
+        std::os::unix::fs::symlink(&home.0, &link).unwrap();
+        assert_eq!(FencePlan::ipfs(link).err(), Some(CONFINEMENT_REFUSAL));
+        let plan = FencePlan::ipfs(home.0.clone()).unwrap();
+        let role = plan.role().unwrap();
+        assert!(role.writable_dirs.contains(&home.0.join("ipfs-repo")));
+        assert!(role.writable_dirs.contains(&home.0.join("ipfs-coord")));
+        assert!(!role
+            .writable_dirs
+            .contains(&home.0.join("ipfs-public-repo")));
+        assert!(!role.writable_dirs.contains(&home.0.join("ipfs-public")));
+        assert!(!role.writable_dirs.contains(&home.0));
+        assert!(!role.read_dirs.contains(&home.0));
+        assert!(role.read_dirs.contains(&home.0.join("Users")));
+        assert!(role.metadata_dirs.contains(&home.0));
+        assert!(role.files.contains(&home.0.join("ipfs-startup.lock")));
+        assert!(!role.files.contains(&home.0.join("ipfs-coords.json")));
+        assert!(!role.files.contains(&home.0.join("ipfs-public-coords.json")));
+        assert!(role.denies.contains(&home.0.join("identity/device.key")));
+        assert!(role
+            .deny_trees
+            .contains(&home.0.join("ElastOS/System/Auth")));
+        assert!(role.deny_trees.contains(&home.0.join("providers")));
+        assert!(role.deny_trees.contains(&home.0.join("did")));
+        materialize(&role).unwrap();
+        assert!(home.0.join("ipfs-repo").is_dir());
+        assert!(home.0.join("ipfs-coord").is_dir());
+        assert!(!home.0.join("ipfs-public-repo").exists());
+        assert!(!home.0.join("ipfs-public").exists());
+        assert!(!home.0.join("ipfs-coords.json").exists());
+        assert!(!home.0.join("ipfs-public-coords.json").exists());
+        assert!(!home.0.join("ipfs-coord/coords.json").exists());
+        let lock = home.0.join("ipfs-startup.lock");
+        assert!(lock.is_file());
+        assert_eq!(lock.metadata().unwrap().mode() & 0o777, 0o600);
+        assert!(!home.0.join("ipfs-public-startup.lock").exists());
+    }
+
+    #[test]
+    fn public_ipfs_plan_does_not_precreate_the_repo_or_a_coord_file() {
+        let home = TestHome::new();
+        let plan = FencePlan::ipfs_public(home.0.clone()).unwrap();
+        let role = plan.role().unwrap();
+        assert!(role.writable_dirs.contains(&home.0.join("ipfs-public")));
+        assert!(!role
+            .writable_dirs
+            .contains(&home.0.join("ipfs-public-repo")));
+        assert!(role.files.is_empty());
+        assert!(!role.read_dirs.contains(&home.0));
+        materialize(&role).unwrap();
+        assert!(home.0.join("ipfs-public").is_dir());
+        assert!(!home.0.join("ipfs-public/repo").exists());
+        assert!(!home.0.join("ipfs-public/coords.json").exists());
+        assert!(!home.0.join("ipfs-public-repo").exists());
+        assert!(!home.0.join("ipfs-public-coords.json").exists());
+    }
+
+    #[test]
+    fn legacy_public_repo_is_granted_without_being_recreated() {
+        let home = TestHome::new();
+        let legacy = home.0.join("ipfs-public-repo");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(
+            home.0.join("ipfs-public-coords.json"),
+            b"{\"mode\":\"public\"}",
+        )
+        .unwrap();
+        std::fs::write(home.0.join("ipfs-public-startup.lock"), b"public").unwrap();
+        let role = FencePlan::ipfs_public(home.0.clone())
+            .unwrap()
+            .role()
+            .unwrap();
+        assert!(role.existing_writes.contains(&legacy));
+        assert!(role.files.contains(&home.0.join("ipfs-public-coords.json")));
+        assert!(role
+            .files
+            .contains(&home.0.join("ipfs-public-startup.lock")));
+        assert!(!role.writable_dirs.contains(&home.0));
+        let before = std::fs::read(home.0.join("ipfs-public-coords.json")).unwrap();
+        let lock_before = std::fs::read(home.0.join("ipfs-public-startup.lock")).unwrap();
+        materialize(&role).unwrap();
+        assert_eq!(
+            std::fs::read(home.0.join("ipfs-public-coords.json")).unwrap(),
+            before
+        );
+        assert_eq!(
+            std::fs::read(home.0.join("ipfs-public-startup.lock")).unwrap(),
+            lock_before
+        );
+    }
+
+    #[test]
+    fn legacy_public_files_are_granted_after_runtime_deletes_them() {
+        let home = TestHome::new();
+        std::fs::create_dir_all(home.0.join("ipfs-public-repo")).unwrap();
+        let coord = home.0.join("ipfs-public-coords.json");
+        let lock = home.0.join("ipfs-public-startup.lock");
+        assert!(!coord.exists());
+        assert!(!lock.exists());
+        let role = FencePlan::ipfs_public(home.0.clone())
+            .unwrap()
+            .role()
+            .unwrap();
+        assert!(role.files.contains(&coord));
+        assert!(role.files.contains(&lock));
+        assert!(!role.writable_dirs.contains(&home.0));
+        assert!(!role.existing_writes.contains(&home.0));
+        assert!(role.files.iter().all(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_none_or(|name| !name.ends_with(".tmp"))
+        }));
+        materialize(&role).unwrap();
+        assert!(coord.is_file());
+        assert!(lock.is_file());
+        assert_eq!(coord.metadata().unwrap().mode() & 0o777, 0o600);
+        assert_eq!(lock.metadata().unwrap().mode() & 0o777, 0o600);
+        assert!(!home.0.join("ipfs-public-coords.tmp").exists());
+    }
+
+    #[test]
+    fn content_block_graph_reads_only_the_coord_inodes_and_loopback() {
+        let home = TestHome::new();
+        let link = home.0.join("link");
+        std::os::unix::fs::symlink(&home.0, &link).unwrap();
+        assert_eq!(
+            FencePlan::content_block_graph(link).err(),
+            Some(CONFINEMENT_REFUSAL)
+        );
+        assert_eq!(
+            FencePlan::content_block_graph(home.0.join("missing")).err(),
+            Some(CONFINEMENT_REFUSAL)
+        );
+        let coord_dir = home.0.join("ipfs-coord");
+        std::fs::create_dir_all(&coord_dir).unwrap();
+        std::os::unix::fs::symlink("elsewhere", coord_dir.join("coords.json")).unwrap();
+        assert_eq!(
+            FencePlan::content_block_graph(home.0.clone()).err(),
+            Some(CONFINEMENT_REFUSAL)
+        );
+        std::fs::remove_file(coord_dir.join("coords.json")).unwrap();
+        let plan = FencePlan::content_block_graph(home.0.clone()).unwrap();
+        let role = plan.role().unwrap();
+        assert_eq!(role.network, Network::Loopback);
+        assert!(role.read_dirs.contains(&coord_dir));
+        assert!(role.read_files.is_empty());
+        assert!(!role.files.contains(&home.0.join("ipfs-coords.json")));
+        assert!(!role.writable_dirs.contains(&home.0));
+        assert!(!role.read_dirs.contains(&home.0));
+        assert!(role.denies.contains(&home.0.join("identity/device.key")));
+        assert!(role
+            .deny_trees
+            .contains(&home.0.join("ElastOS/SystemServices/Wallet")));
+    }
+
+    #[test]
+    fn media_plan_keeps_the_tools_outside_staging_and_off_the_network() {
+        let home = TestHome::new();
+        let staging = home.0.join("staging");
+        let tools = home.0.join("tools");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::create_dir_all(&tools).unwrap();
+        let ffmpeg = tools.join("ffmpeg");
+        let ffprobe = tools.join("ffprobe");
+        std::fs::write(&ffmpeg, b"tool").unwrap();
+        std::fs::write(&ffprobe, b"tool").unwrap();
+        assert_eq!(
+            FencePlan::media(PathBuf::from("staging"), ffmpeg.clone(), ffprobe.clone()).err(),
+            Some(CONFINEMENT_REFUSAL)
+        );
+        for root in ["/", "/tmp", "/private/tmp"] {
+            assert_eq!(
+                FencePlan::media(PathBuf::from(root), ffmpeg.clone(), ffprobe.clone()).err(),
+                Some(CONFINEMENT_REFUSAL),
+                "{root}"
+            );
+        }
+        std::fs::create_dir_all(home.0.join("identity")).unwrap();
+        std::fs::write(home.0.join("identity/device.key"), b"private").unwrap();
+        assert_eq!(
+            FencePlan::media(home.0.clone(), ffmpeg.clone(), ffprobe.clone()).err(),
+            Some(CONFINEMENT_REFUSAL)
+        );
+        let inside = staging.join("ffmpeg");
+        std::fs::write(&inside, b"tool").unwrap();
+        assert_eq!(
+            FencePlan::media(staging.clone(), inside, ffprobe.clone()).err(),
+            Some(CONFINEMENT_REFUSAL)
+        );
+        assert_eq!(
+            FencePlan::media(staging.clone(), ffmpeg.clone(), tools.join("missing")).err(),
+            Some(CONFINEMENT_REFUSAL)
+        );
+        let plan = FencePlan::media(staging.clone(), ffmpeg.clone(), ffprobe.clone()).unwrap();
+        let role = plan.role().unwrap();
+        assert_eq!(role.network, Network::None);
+        assert!(role.children);
+        assert!(role.executables.contains(&ffmpeg.canonicalize().unwrap()));
+        assert!(role.executables.contains(&ffprobe.canonicalize().unwrap()));
+        assert_eq!(role.writable_dirs, vec![staging.canonicalize().unwrap()]);
+        assert!(role.read_files.is_empty());
+        assert!(role.sockets.is_empty());
+    }
+
+    #[test]
+    fn availability_plan_is_outbound_network_without_a_home_path() {
+        let plan = FencePlan::availability();
+        let role = plan.role().unwrap();
+        assert_eq!(role.network, Network::Exit);
+        assert!(!role.children);
+        assert!(role.writable_dirs.is_empty());
+        assert!(role.read_dirs.is_empty());
+        assert!(role.files.is_empty());
+        assert!(role.read_files.is_empty());
+        assert!(role.sockets.is_empty());
+        assert!(role.executables.is_empty());
+    }
+
+    fn owner_only(path: &Path) {
+        std::fs::create_dir_all(path).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn custody_plan_grants_only_owner_only_roots_inside_the_home() {
+        let home = TestHome::new();
+        let base = home.0.join("pool-roots");
+        let inactive = base.join("inactive");
+        let pool = base.join(format!("pools/{}", "ab".repeat(32)));
+        let loose_name = format!("pools/{}", "cd".repeat(32));
+        let loose = base.join(&loose_name);
+        owner_only(&inactive);
+        owner_only(&pool);
+        owner_only(&loose);
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let names = vec![
+            "inactive".to_string(),
+            format!("pools/{}", "ab".repeat(32)),
+            loose_name,
+        ];
+        let plan = FencePlan::custody(home.0.clone(), base.clone(), Some(names)).unwrap();
+        let role = plan.role().unwrap();
+        assert_eq!(role.network, Network::None);
+        assert!(!role.children);
+        assert!(role
+            .existing_writes
+            .contains(&inactive.canonicalize().unwrap()));
+        assert!(role.existing_writes.contains(&pool.canonicalize().unwrap()));
+        assert!(!role
+            .existing_writes
+            .iter()
+            .any(|path| path.ends_with(format!("pools/{}", "cd".repeat(32)))));
+        assert!(!role.existing_writes.contains(&base));
+        assert!(!role.existing_writes.contains(&home.0));
+        assert!(role.writable_dirs.is_empty());
+        assert!(role.denies.contains(&home.0.join("identity/device.key")));
+        assert!(role
+            .deny_trees
+            .contains(&home.0.join("ElastOS/SystemServices/Wallet")));
+        let legacy = FencePlan::custody(home.0.clone(), inactive.clone(), None).unwrap();
+        assert_eq!(
+            legacy.role().unwrap().existing_writes,
+            vec![inactive.canonicalize().unwrap()]
+        );
+        std::os::unix::fs::symlink(&inactive, base.join("linked")).unwrap();
+        assert_eq!(
+            FencePlan::custody(home.0.clone(), base.join("linked"), None).err(),
+            Some(CONFINEMENT_REFUSAL)
+        );
+        assert_eq!(
+            FencePlan::custody(home.0.clone(), home.0.clone(), None).err(),
+            Some(CONFINEMENT_REFUSAL)
+        );
+        assert_eq!(
+            FencePlan::custody(
+                home.0.clone(),
+                base.clone(),
+                Some(vec!["../inactive".to_string()])
+            )
+            .err(),
+            Some(CONFINEMENT_REFUSAL)
+        );
+    }
+
+    #[test]
+    fn protect_plan_has_no_path_and_no_network() {
+        let plan = FencePlan::protect();
+        let role = plan.role().unwrap();
+        assert_eq!(role.network, Network::None);
+        assert!(!role.children);
+        assert!(role.existing_writes.is_empty());
+        assert!(role.writable_dirs.is_empty());
+        assert!(role.read_dirs.is_empty());
+        assert!(role.required_read_dirs.is_empty());
+        assert!(role.files.is_empty());
+        assert!(role.read_files.is_empty());
+        assert!(role.executables.is_empty());
+        assert!(role.sockets.is_empty());
+        assert!(role.preserved_env.is_empty());
+    }
+
+    #[test]
+    fn tunnel_plan_grants_one_cloudflared_and_outbound_network() {
+        let home = TestHome::new();
+        let tool = home.0.join("cloudflared");
+        std::fs::write(&tool, b"tool").unwrap();
+        let missing = home.0.join("missing");
+        assert_eq!(
+            FencePlan::tunnel(&home.0.join("tunnel-provider"), Some(missing.as_path())).err(),
+            Some(CONFINEMENT_REFUSAL)
+        );
+        assert_eq!(
+            FencePlan::tunnel(
+                &home.0.join("tunnel-provider"),
+                Some(Path::new("cloudflared"))
+            )
+            .err(),
+            Some(CONFINEMENT_REFUSAL)
+        );
+        let plan =
+            FencePlan::tunnel(&home.0.join("tunnel-provider"), Some(tool.as_path())).unwrap();
+        let role = plan.role().unwrap();
+        let canonical = tool.canonicalize().unwrap();
+        assert_eq!(role.network, Network::Exit);
+        assert!(role.children);
+        assert_eq!(role.executables, vec![canonical.clone()]);
+        assert_eq!(
+            role.preserved_env,
+            vec![("ELASTOS_CLOUDFLARED_BIN", canonical)]
+        );
+        assert!(role.existing_writes.is_empty());
+        assert!(role.read_dirs.is_empty());
+        assert!(role.sockets.is_empty());
+        let absent = resolve_cloudflared_from(
+            &home.0.join("empty-dir/empty-provider"),
+            None,
+            |_| None,
+            Some(home.0.join("empty-path").into()),
+        )
+        .unwrap();
+        assert!(absent.is_none());
+        // No resolved binary: the provider still answers init, with no exec
+        // and no network. Building this role from the struct is the case the
+        // environment lookup does not reach when a binary exists on the host.
+        let unresolved = FencePlan::Tunnel(TunnelPlan { cloudflared: None });
+        let unresolved_role = unresolved.role().unwrap();
+        assert_eq!(unresolved_role.network, Network::None);
+        assert!(!unresolved_role.children);
+        assert!(unresolved_role.executables.is_empty());
+        assert!(unresolved_role.preserved_env.is_empty());
+        let sibling = home.0.join("bin-dir/cloudflared");
+        std::fs::create_dir_all(sibling.parent().unwrap()).unwrap();
+        std::fs::write(&sibling, b"tool").unwrap();
+        let found = resolve_cloudflared_from(
+            &home.0.join("bin-dir/tunnel-provider"),
+            None,
+            |_| None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(found, Some(sibling.canonicalize().unwrap()));
+    }
+
+    #[test]
+    fn site_plan_reads_only_the_site_root_and_binds_loopback() {
+        let home = TestHome::new();
+        std::fs::create_dir_all(home.0.join("identity")).unwrap();
+        std::fs::write(home.0.join("identity/device.key"), b"private").unwrap();
+        assert_eq!(
+            FencePlan::site(home.0.clone()).err(),
+            Some(CONFINEMENT_REFUSAL)
+        );
+        for root in ["/", "/tmp", "/private/tmp"] {
+            assert_eq!(
+                FencePlan::site(PathBuf::from(root)).err(),
+                Some(CONFINEMENT_REFUSAL),
+                "{root}"
+            );
+        }
+        let marked = home.0.join("marked-home");
+        std::fs::create_dir_all(&marked).unwrap();
+        std::fs::write(marked.join("runtime-coords.json"), b"{}").unwrap();
+        assert_eq!(FencePlan::site(marked).err(), Some(CONFINEMENT_REFUSAL));
+        let site = home.0.join("site");
+        std::fs::create_dir_all(&site).unwrap();
+        std::os::unix::fs::symlink(&site, home.0.join("link")).unwrap();
+        assert_eq!(
+            FencePlan::site(home.0.join("link")).err(),
+            Some(CONFINEMENT_REFUSAL)
+        );
+        let plan = FencePlan::site(site.clone()).unwrap();
+        let role = plan.role().unwrap();
+        assert_eq!(role.network, Network::LoopbackBind);
+        assert!(role.threads);
+        assert!(!role.children);
+        assert_eq!(role.required_read_dirs, vec![site.canonicalize().unwrap()]);
+        assert!(role.read_dirs.is_empty());
+        assert!(role.existing_writes.is_empty());
+        assert!(role.writable_dirs.is_empty());
+        assert!(!role.children);
+        assert!(role.executables.is_empty());
+        assert_eq!(
+            plan.site_root(),
+            Some(site.canonicalize().unwrap().as_path())
+        );
+    }
+
+    #[test]
+    fn browser_root_under_tmp_resolves_once_and_materializes() {
+        let name = format!("elastos-evzs-j-{}", std::process::id());
+        let configured = PathBuf::from("/tmp").join(&name);
+        let _ = std::fs::remove_dir_all(Path::new("/tmp").join(&name));
+        let _ = std::fs::remove_dir_all(Path::new("/private/tmp").join(&name));
+        let plan =
+            FencePlan::browser_engine(Vec::new(), Vec::new(), vec![configured.clone()]).unwrap();
+        let role = plan.role().unwrap();
+        let expected = Path::new("/tmp").canonicalize().unwrap().join(&name);
+        assert_eq!(role.writable_dirs, vec![expected.clone()]);
+        materialize(&role).unwrap();
+        assert!(expected.is_dir());
+        let mode = expected.metadata().unwrap().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        std::fs::remove_dir_all(&expected).unwrap();
+    }
+
+    #[test]
+    fn browser_root_refuses_a_symlink_below_the_resolved_root() {
+        let name = format!("elastos-evzs-link-{}", std::process::id());
+        let parent = Path::new("/tmp").join(&name);
+        let _ = std::fs::remove_dir_all(&parent);
+        std::fs::create_dir_all(&parent).unwrap();
+        std::os::unix::fs::symlink("/usr", parent.join("link")).unwrap();
+        let configured = parent.join("link").join("child");
+        assert_eq!(
+            FencePlan::browser_engine(Vec::new(), Vec::new(), vec![configured]).err(),
+            Some(CONFINEMENT_REFUSAL)
+        );
+        std::fs::remove_dir_all(Path::new("/tmp").canonicalize().unwrap().join(&name)).unwrap();
+    }
+
+    #[test]
+    fn socket_parent_cannot_be_the_temp_root() {
+        assert_eq!(
+            FencePlan::browser_engine(
+                Vec::new(),
+                vec![PathBuf::from("/tmp/elastos-browser-test.sock")],
+                Vec::new()
+            )
+            .err(),
+            Some(CONFINEMENT_REFUSAL)
+        );
+        let name = format!("elastos-ipc-{}", std::process::id());
+        let dir = PathBuf::from("/tmp").join(&name);
+        let _ = std::fs::remove_dir_all(&dir);
+        let socket = dir.join("control.sock");
+        let plan = FencePlan::browser_engine(Vec::new(), vec![socket], Vec::new()).unwrap();
+        let role = plan.role().unwrap();
+        let expected = Path::new("/tmp").canonicalize().unwrap().join(&name);
+        assert_eq!(role.socket_dirs, vec![expected]);
+        assert!(role
+            .sockets
+            .iter()
+            .all(|path| !is_temp_root(path.parent().unwrap())));
+        std::fs::remove_dir_all(Path::new("/tmp").canonicalize().unwrap().join(&name)).ok();
+    }
+
+    #[test]
+    fn exit_plan_keeps_no_unix_socket_grant() {
+        let socket = PathBuf::from("/tmp/elastos-exit-test.sock");
+        let plan = FencePlan::exit(vec![socket]).unwrap();
+        let role = plan.role().unwrap();
+        assert_eq!(role.network, Network::Exit);
+        assert!(role.sockets.is_empty());
+        assert!(role.socket_dirs.is_empty());
+        assert!(!network_listens(role.network));
+    }
+
+    #[test]
+    fn loopback_and_egress_policies_stay_distinct() {
+        assert!(network_is_tcp_only(Network::Loopback));
+        assert!(network_is_tcp_only(Network::LoopbackBind));
+        assert!(!network_is_tcp_only(Network::Exit));
+        assert!(!network_is_tcp_only(Network::Ipfs));
+        assert!(network_needs_address_check(Network::Loopback));
+        assert!(network_needs_address_check(Network::LoopbackBind));
+        assert!(!network_needs_address_check(Network::Exit));
+        assert!(!network_listens(Network::Exit));
+        assert!(!network_listens(Network::Loopback));
+        assert!(network_listens(Network::LoopbackBind));
+        assert!(network_listens(Network::Ipfs));
+        assert!(helper_stdio_syscalls().contains(&"pipe2"));
+        assert!(helper_stdio_syscalls().contains(&"dup2"));
+        assert!(helper_stdio_syscalls().contains(&"dup3"));
+        assert_eq!(linux_syscall_number("dup2", "x86_64"), Some(33));
+        assert_eq!(linux_syscall_number("dup2", "aarch64"), None);
+        assert_eq!(linux_syscall_number("vfork", "x86_64"), Some(58));
+        assert_eq!(linux_syscall_number("vfork", "aarch64"), None);
+        assert_eq!(linux_syscall_number("epoll_wait", "x86_64"), Some(232));
+        assert_eq!(linux_syscall_number("epoll_wait", "aarch64"), None);
+        assert_eq!(linux_syscall_number("renameat", "x86_64"), Some(264));
+        assert_eq!(linux_syscall_number("renameat", "aarch64"), Some(38));
+        assert!(thread_event_syscalls().contains(&"clone"));
+        assert!(!thread_event_syscalls().contains(&"fork"));
+        assert!(!helper_stdio_syscalls().contains(&"fork"));
+        assert!(thread_event_syscalls().contains(&"epoll_create1"));
+        assert!(thread_event_syscalls().contains(&"eventfd2"));
+        assert!(provider_runtime_syscalls().contains(&"flock"));
+        assert!(provider_runtime_syscalls().contains(&"fsync"));
+        assert!(provider_runtime_syscalls().contains(&"getdents64"));
+        assert!(allowed_fcntl_commands().contains(&"F_SETFD"));
+        assert!(allowed_fcntl_commands().contains(&"F_SETFL"));
+        assert!(allowed_fcntl_commands().contains(&"F_SETLK"));
+    }
+
+    #[test]
+    fn loopback_notification_denies_with_a_negative_errno_and_copies_addresses() {
+        let denied = loopback_reply(LoopbackAction::Deny, 0);
+        assert!(denied.error < 0);
+        assert_eq!(denied.error, -libc::EACCES);
+        assert_eq!(denied.flags, 0);
+        assert_eq!(denied.val, 0);
+        let connected = loopback_sendto_action(0, 0);
+        assert_eq!(connected, LoopbackAction::ContinueConnected);
+        assert_eq!(loopback_reply(connected, 0).flags, LOOPBACK_CONTINUE);
+        assert_eq!(loopback_reply(connected, 0).error, 0);
+        let addressed = loopback_sendto_action(0x1000, 16);
+        assert_eq!(addressed, LoopbackAction::Emulate);
+        let wrote = loopback_reply(addressed, 4);
+        assert_eq!(wrote.flags, 0);
+        assert_eq!(wrote.val, 4);
+        assert_eq!(wrote.error, 0);
+        let refused = loopback_reply(addressed, -(libc::ECONNREFUSED as i64));
+        assert_eq!(refused.error, -libc::ECONNREFUSED);
+        assert_eq!(refused.flags, 0);
+        assert_eq!(loopback_sendto_action(0, 16), LoopbackAction::Deny);
+        assert_eq!(loopback_sendto_action(0x1000, 0), LoopbackAction::Deny);
+        let connect = LoopbackCall {
+            number: 2,
+            connect: 2,
+            bind: 3,
+            sendto: 4,
+            sendmsg: 5,
+            address: 0x1000,
+            length: 16,
+        };
+        assert_eq!(
+            loopback_notification_action(connect),
+            LoopbackAction::Emulate
+        );
+        let bind = LoopbackCall {
+            number: 3,
+            ..connect
+        };
+        assert_eq!(loopback_notification_action(bind), LoopbackAction::Emulate);
+        let sendmsg = LoopbackCall {
+            number: 5,
+            address: 0,
+            length: 0,
+            ..connect
+        };
+        assert_eq!(
+            loopback_notification_action(sendmsg),
+            LoopbackAction::Emulate
+        );
+        assert_eq!(
+            loopback_reply(loopback_notification_action(sendmsg), 4).flags,
+            0
+        );
+        let sendto = LoopbackCall {
+            number: 4,
+            address: 0,
+            length: 0,
+            ..connect
+        };
+        assert_eq!(
+            loopback_notification_action(sendto),
+            LoopbackAction::ContinueConnected
+        );
+        assert!(!sockaddr_bytes_are_loopback(&[2, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(sockaddr_bytes_are_loopback(&[2, 0, 0, 0, 127, 0, 0, 1]));
+        assert!(sockaddr_bytes_are_loopback(&[2, 0, 0, 0, 127, 1, 2, 3]));
+        assert!(!sockaddr_bytes_are_loopback(&[2, 0, 0, 0, 203, 0, 113, 1]));
+        let mut v6 = [0u8; 28];
+        v6[0] = 10;
+        v6[23] = 1;
+        assert!(sockaddr_bytes_are_loopback(&v6));
+        v6[23] = 2;
+        assert!(!sockaddr_bytes_are_loopback(&v6));
+    }
+
+    #[test]
+    fn socket_dir_must_already_be_private_when_it_exists() {
+        struct RemoveDir(PathBuf);
+        impl Drop for RemoveDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let base = Path::new("/tmp").canonicalize().unwrap();
+        let name = format!("elastos-ipc-mode-{}", std::process::id());
+        let dir = base.join(&name);
+        let _remove = RemoveDir(dir.clone());
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let socket = dir.join("control.sock");
+        assert_eq!(
+            FencePlan::browser_engine(Vec::new(), vec![socket.clone()], Vec::new()).err(),
+            Some(CONFINEMENT_REFUSAL)
+        );
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let plan = FencePlan::browser_engine(Vec::new(), vec![socket], Vec::new()).unwrap();
+        let role = plan.role().unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(materialize(&role).err(), Some(CONFINEMENT_REFUSAL));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        materialize(&role).unwrap();
+        assert_eq!(dir.metadata().unwrap().mode() & 0o777, 0o700);
+        std::fs::remove_dir_all(&dir).unwrap();
+        materialize(&role).unwrap();
+        assert_eq!(dir.metadata().unwrap().mode() & 0o777, 0o700);
+    }
+
+    #[test]
+    fn executable_tree_keeps_an_existing_directory_mode() {
+        let home = TestHome::new();
+        let bin = home.0.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut role = Role::default();
+        role.executable_trees.push(bin.clone());
+        materialize(&role).unwrap();
+        assert_eq!(bin.metadata().unwrap().mode() & 0o777, 0o755);
+    }
+}

@@ -294,4 +294,30 @@
 # The shared Landlock pin is 16940. This side measured 17318. The other side
 # measured 16962, 22 lines after that pin. 17318 + 22 = 17340. python3
 # scripts/core-size.py measured 17340 code lines on this merged tree, 11 Dec 2026.
-17340
+# SEC-CON-2 S1a: 16921 -> 16978 (+57) for the checked bridge launch seam,
+# explicit stdio plans, common confinement refusal and Windows refusal stubs.
+# SEC-CON-2 S1b: 16978 -> 16998 (+20) for the WebSpace storage plan route.
+# SEC-CON-2 review fixes: 16998 -> 17001 (+3) to use one canonical WebSpace Home
+# for provider Init and the OS fence, after the forced-refusal check.
+# SEC-CON-2 S1g: 17001 -> 17213 (+212) for the Exit, IPFS and Browser engine
+# plans. The runtime keeps path extraction, the three spawn wrappers and the
+# Windows refusal stubs. The fence profiles stay outside this budget.
+# Measured with python3 scripts/core-size.py --report, 10 Dec 2026.
+# SEC-CON-2 S1h: 17213 -> 17287 (+74) for the content-block-graph, media and
+# availability plans. The runtime keeps path extraction, the three spawn
+# wrappers and the Windows refusal stubs. The fence profiles stay outside
+# this budget.
+# Measured with python3 scripts/core-size.py --report, 11 Dec 2026.
+# SEC-CON-2 S1i: 17287 -> 17411 (+124) for the custody, protect, tunnel and
+# site plans. The runtime keeps path extraction, the four spawn wrappers
+# and the Windows refusal stubs. The fence profiles stay outside this budget.
+# Measured with python3 scripts/core-size.py --report, 11 Dec 2026.
+# SEC-CON-2 S1j: 17411 -> 17421 (+10). spawn_ipfs selects the public plan
+# when runtime_store_mode is public. The fence profiles, path moves and
+# probes stay outside this budget.
+# Measured with python3 scripts/core-size.py --report, 11 Dec 2026.
+# Merge of origin/spike/agent-host c9dfc10c4 into SEC-CON-2 slice 1.
+# Main measured 17340. This branch's growth from 16921 to 17421 is the
+# SEC-CON-2 lines above. python3 scripts/core-size.py --report measured
+# 17840 code lines on this merged tree, 12 Dec 2026.
+17840

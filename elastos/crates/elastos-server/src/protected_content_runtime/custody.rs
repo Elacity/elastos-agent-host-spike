@@ -1725,9 +1725,10 @@ async fn spawn_custody_provider(
     let bridge = Arc::new(
         // Admit against the signed release of the Home whose custody state
         // this provider serves, not whichever Home the default path names.
-        elastos_runtime::provider::ProviderBridge::spawn(
+        elastos_runtime::provider::ProviderBridge::spawn_custody(
             &checked_native_provider_with_data_dir(data_dir, binary_path),
             bridge_config,
+            data_dir,
         )
         .await
         .map_err(|error| anyhow::anyhow!("failed to spawn inactive custody provider: {error}"))?,
@@ -1774,7 +1775,7 @@ pub async fn register_protect_provider(
     binary_path: &Path,
 ) -> anyhow::Result<()> {
     let bridge = Arc::new(
-        elastos_runtime::provider::ProviderBridge::spawn(
+        elastos_runtime::provider::ProviderBridge::spawn_protect(
             &checked_native_provider(binary_path),
             ProviderConfig {
                 extra: json!({}),
@@ -1810,7 +1811,7 @@ pub async fn register_protected_content_decrypt_provider(
     require_isolated_provider("decrypt")?;
 
     let bridge = Arc::new(
-        ProviderBridge::spawn(
+        ProviderBridge::spawn_stdio(
             &checked_native_provider(binary_path),
             ProviderConfig {
                 extra: json!({

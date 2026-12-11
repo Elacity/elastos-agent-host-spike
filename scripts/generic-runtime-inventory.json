@@ -230,6 +230,26 @@
       "slice": 3
     },
     {
+      "file": "elastos/crates/elastos-runtime/src/provider/bridge.rs",
+      "name": "decrypt-provider",
+      "slice": 3
+    },
+    {
+      "file": "elastos/crates/elastos-runtime/src/provider/bridge.rs",
+      "name": "literal:protected-content-decrypt",
+      "slice": 3
+    },
+    {
+      "file": "elastos/crates/elastos-runtime/src/provider/bridge.rs",
+      "name": "literal:protected-content-decrypt-provider",
+      "slice": 3
+    },
+    {
+      "file": "elastos/crates/elastos-runtime/src/provider/bridge.rs",
+      "name": "protected-content",
+      "slice": 3
+    },
+    {
       "file": "elastos/crates/elastos-runtime/src/provider/registry.rs",
       "name": "literal:protected-content-decrypt",
       "slice": 3

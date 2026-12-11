@@ -1382,7 +1382,7 @@ fn rows() -> Vec<HeldRow> {
         "spawn_custody_provider",
         "require_isolated_provider",
         1,
-        mark("dkm", "custody spawn", "custody provider", "The custody provider is spawned through the generic bridge"),
+        mark("dkm", "custody spawn", "custody provider", "The custody provider starts under its pool-root fence"),
     ),
     row(
         "elastos-server/src/protected_content_runtime/custody.rs",
@@ -2400,7 +2400,12 @@ fn localhost_object_and_chain_start_on_the_path_allow_list() {
         !plane[0].contains("ProviderBridge::spawn("),
         "the chain plane has an unconfined spawn"
     );
-    assert!(setup[0].contains("ProviderBridge::spawn("));
+    assert!(setup[0].contains("ProviderBridge::spawn_content_block_graph("));
+    assert!(setup[0].contains("ProviderBridge::spawn_media("));
+    assert!(
+        !setup[0].contains("ProviderBridge::spawn("),
+        "setup still has an unplanned provider spawn"
+    );
     let spawn = "ProviderBridge::spawn(";
     let mut from = 0;
     while let Some(at) = raw[from..].find(spawn) {

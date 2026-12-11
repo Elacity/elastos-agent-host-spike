@@ -1389,13 +1389,17 @@ class ReleasePolicyTests(unittest.TestCase):
                          "        # capped lib-test compile.\n"
                          "        timeout-minutes: 40\n        run: |\n"
                          + join + "          bash scripts/musl-helper-fence.sh x86_64-unknown-linux-musl\n")
+        self.assertEqual(named("musl-check-linux", "exercise plain provider confinement with musl binaries"),
+                         "name: exercise plain provider confinement with musl binaries\n        run: |\n"
+                         + join + "          bash scripts/plain-provider-fence-tests.sh x86_64-unknown-linux-musl\n")
         # The cap goes on after the toolchain install and before the first compile; the job
         # ends with the report and then the swap removal.
         order = [re.match(r"name: ([^\n]+)\n", step)[1] for step in steps("musl-check-linux")
                  if step.startswith("name: ")]
         self.assertEqual(order[order.index("install the musl toolchain"):],
                          ["install the musl toolchain", cap, "check native musl release crates",
-                          "start musl helpers under the fence", report, remove])
+                          "start musl helpers under the fence",
+                          "exercise plain provider confinement with musl binaries", report, remove])
 
     def test_source_home_missing_linux_engine_bundle_refuses_before_tools_or_writes(self):
         for arch, platform, variable in (("x86_64", "linux-amd64", "ELASTOS_LLAMA_AMD64_BUNDLE"),
@@ -3348,7 +3352,34 @@ class ReleasePolicyTests(unittest.TestCase):
                          '--exact "$test_id"'),
                         ("scripts/musl-helper-fence.sh",
                          "cargo test --locked -p elastos-server --lib -- --exact --nocapture "
-                         "confine_helper_tests::musl_release_helpers_start_under_the_fence")}
+                         "confine_helper_tests::musl_release_helpers_start_under_the_fence"),
+                        ("scripts/plain-provider-fence-tests.sh",
+                         "cargo test --locked -p elastos-provider-fence --features test-hooks webspace_"),
+                        ("scripts/plain-provider-fence-tests.sh",
+                         "cargo test --locked -p elastos-runtime --lib -- "
+                         "stdio_provider_plans_confine_the_native_child "
+                         "webspace_provider_plan_confines_the_native_child "
+                         "exit_plan_refusal_creates_no_child "
+                         "ipfs_plan_refusal_creates_no_child "
+                         "browser_engine_plan_refusal_creates_no_child "
+                         "exit_provider_plan_confines_the_native_child "
+                         "ipfs_provider_plan_confines_the_native_child "
+                         "browser_engine_plan_confines_the_native_child "
+                         "content_block_graph_plan_refusal_creates_no_child "
+                         "media_plan_refusal_creates_no_child "
+                         "availability_plan_refusal_creates_no_child "
+                         "custody_plan_refusal_creates_no_child "
+                         "protect_plan_refusal_creates_no_child "
+                         "tunnel_plan_refusal_creates_no_child "
+                         "site_plan_refusal_creates_no_child "
+                         "content_block_graph_plan_confines_the_native_child "
+                         "media_plan_confines_the_native_child "
+                         "availability_plan_confines_the_native_child "
+                         "custody_plan_confines_the_native_child "
+                         "protect_plan_confines_the_native_child "
+                         "tunnel_plan_confines_the_native_child "
+                         "site_plan_confines_the_native_child "
+                         "real_stdio_and_webspace_provider_journeys | tee \"$fixture/journeys.log\"")}
 
         def seen(source=SOURCE, texts=None):
             lines = installed_app_lines(source, texts)

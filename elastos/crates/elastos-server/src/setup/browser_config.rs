@@ -25,7 +25,7 @@ pub(super) fn runtime_socket_path(data: &Path, platform: &str, role: &str) -> Pa
     }
     let scope = hex::encode(Sha256::digest(absolute.to_string_lossy().as_bytes()));
     PathBuf::from(format!(
-        "/tmp/elastos-browser-{platform}-{}-{role}.sock",
+        "/tmp/elastos-ipc-{}/elastos-browser-{platform}-{role}.sock",
         &scope[..16]
     ))
 }
