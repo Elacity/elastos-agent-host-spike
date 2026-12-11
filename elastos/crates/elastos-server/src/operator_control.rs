@@ -2211,7 +2211,7 @@ struct OperatorClient {
 impl OperatorClient {
     async fn connect_endpoint_addr(addr: iroh::EndpointAddr, timeout_secs: u64) -> Result<Self> {
         let (endpoint, addr) = crate::carrier::bind_short_lived_carrier_dial(addr).await?;
-        let endpoint_drain = operator_endpoint_drain(&endpoint, addr.id);
+        let endpoint_drain = operator_endpoint_drain(&endpoint);
 
         let connected = match tokio::time::timeout(
             Duration::from_secs(timeout_secs),
@@ -2333,35 +2333,31 @@ impl OperatorClient {
     }
 }
 
-/// iroh logs an error for an endpoint dropped open. The close is bounded so
-/// a hung one cannot hold its task.
-fn operator_endpoint_drain(endpoint: &Endpoint, dialed: iroh::EndpointId) -> OperatorCarrierDrain {
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_OPERATOR_CLOSE_GATE: tokio::sync::watch::Receiver<()>;
+}
+
+/// iroh logs an error for an endpoint dropped open. Bound the close so
+/// a hung endpoint cannot hold its task.
+fn operator_endpoint_drain(endpoint: &Endpoint) -> OperatorCarrierDrain {
     let closing = endpoint.clone();
+    #[cfg(test)]
+    let gate = TEST_OPERATOR_CLOSE_GATE.try_with(Clone::clone).ok();
     OperatorCarrierDrain::new(async move {
-        let close = async {
-            if close_stalls(&dialed) {
-                tokio::time::sleep(2 * OPERATOR_ENDPOINT_CLOSE_WAIT).await;
-            }
-            closing.close().await;
-        };
-        if tokio::time::timeout(OPERATOR_ENDPOINT_CLOSE_WAIT, close)
+        // Hold the test close outside the production close bound. The test
+        // releases it after checking the answer, even on unwinding.
+        #[cfg(test)]
+        if let Some(mut gate) = gate {
+            let _ = gate.changed().await;
+        }
+        if tokio::time::timeout(OPERATOR_ENDPOINT_CLOSE_WAIT, closing.close())
             .await
             .is_err()
         {
             tracing::debug!("operator Carrier endpoint did not close in time");
         }
     })
-}
-
-/// A close as slow as a bad link makes it, for tests that dial these nodes.
-#[cfg(test)]
-fn close_stalls(dialed: &iroh::EndpointId) -> bool {
-    tests::STALLED_CLOSE_NODES.lock().unwrap().contains(dialed)
-}
-
-#[cfg(not(test))]
-fn close_stalls(_dialed: &iroh::EndpointId) -> bool {
-    false
 }
 
 async fn finish_operator_endpoint(drain: OperatorCarrierDrain) {
@@ -3891,12 +3887,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// Nodes whose endpoint close stalls for its whole bound.
-    pub(super) static STALLED_CLOSE_NODES: std::sync::Mutex<Vec<iroh::EndpointId>> =
-        std::sync::Mutex::new(Vec::new());
-
-    /// An answer in hand is an answer, however long the close after it takes,
-    /// and a failed ticket endpoint does not hold the next one.
+    /// Neither the answered endpoint nor a failed ticket endpoint can hold
+    /// the request while its close is pending.
     #[cfg(unix)]
     #[tokio::test]
     async fn slow_close_never_turns_an_answer_into_a_timeout() {
@@ -3906,29 +3898,12 @@ pub(crate) mod tests {
         let (owner_sk, _) = elastos_identity::derive_did(&[47; 32]);
         let node = start_custody_test_node(48, &owner_sk.verifying_key()).await;
         let live = decode_ticket_endpoints(&node.peer.connect_ticket).remove(0);
-        STALLED_CLOSE_NODES.lock().unwrap().push(live.id);
-        let answered = |answer: Result<OperatorAnswer>| match answer {
-            Ok(OperatorAnswer::Refused(reason)) => assert_eq!(reason, CUSTODY_NODE_HAS_NO_CARD),
-            other => panic!("the node answered within the wait: {other:?}"),
-        };
 
-        // A loopback answer takes milliseconds; the stalled close takes its
-        // whole bound.
-        answered(
-            request_remote_custody_node_card_within(
-                owner_home.path(),
-                &node.peer,
-                1,
-                Duration::from_millis(900),
-            )
-            .await,
-        );
-
-        // First a ticket endpoint with nothing bound, then the live one.
-        let gone = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let gone_addr = gone.local_addr().unwrap().to_string();
-        drop(gone);
-        let dead = decode_ticket_endpoints(&ticket_at(&node.device, &gone_addr)).remove(0);
+        // Keep a silent UDP socket bound so another process cannot take its
+        // address. The failed dial must give way to the live ticket endpoint.
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let silent_addr = silent.local_addr().unwrap().to_string();
+        let dead = decode_ticket_endpoints(&ticket_at(&node.device, &silent_addr)).remove(0);
         let ticket = serde_json::json!({ "topic": null, "endpoints": [dead, live] });
         let two_endpoints = OperatorPeer {
             connect_ticket: data_encoding::BASE32_NOPAD
@@ -3936,17 +3911,31 @@ pub(crate) mod tests {
                 .to_ascii_lowercase(),
             ..node.peer.clone()
         };
-        // The dead endpoint spends its 1 s connect timeout; its close must
-        // not add another second before the live one is tried.
-        answered(
-            request_remote_custody_node_card_within(
-                owner_home.path(),
-                &two_endpoints,
-                1,
-                Duration::from_millis(1700),
-            )
-            .await,
-        );
+
+        let (release_close, hold_close) = tokio::sync::watch::channel(());
+        // The deadline guards against a hung request. The gate, not the
+        // deadline, keeps all closes pending until both answers arrive.
+        TEST_OPERATOR_CLOSE_GATE
+            .scope(hold_close, async {
+                for peer in [&node.peer, &two_endpoints] {
+                    match request_remote_custody_node_card_within(
+                        owner_home.path(),
+                        peer,
+                        5,
+                        Duration::from_secs(20),
+                    )
+                    .await
+                    {
+                        Ok(OperatorAnswer::Refused(reason)) => {
+                            assert_eq!(reason, CUSTODY_NODE_HAS_NO_CARD);
+                        }
+                        other => panic!("the node answered within the wait: {other:?}"),
+                    }
+                }
+            })
+            .await;
+        drop(release_close);
+        node.node.shutdown().await;
     }
 
     /// iroh logs an ERROR for every endpoint dropped open, which every health
