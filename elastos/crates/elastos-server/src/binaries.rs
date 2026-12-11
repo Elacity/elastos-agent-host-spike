@@ -1141,7 +1141,7 @@ ns['main']()
             .with_max_level(tracing::Level::WARN)
             .with_writer(move || writer.clone())
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = crate::isolated_test_subscriber::with_isolated_test_subscriber(subscriber);
         let value = body();
         let text = String::from_utf8(log.lock().unwrap().clone()).unwrap();
         (value, text)

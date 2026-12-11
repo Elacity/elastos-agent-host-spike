@@ -1757,6 +1757,46 @@ fn binds() -> Vec<Bind> {
             needle: needle.to_string(),
         });
     }
+    // Explicit Undo uses the release gate and the same capsule closure
+    // check as refresh, before activating the rollback.
+    for (file, function, needle) in [
+        (
+            "update.rs",
+            "run_upgrade_with_restart",
+            "CapsuleRecords::from_release(",
+        ),
+        (
+            "update.rs",
+            "run_upgrade_with_restart",
+            "capsule_record::admit_release(",
+        ),
+        (
+            "update.rs",
+            "run_upgrade_with_restart",
+            "setup::verify_rollback_support(",
+        ),
+        (
+            "setup.rs",
+            "verify_rollback_support",
+            "verify_kept_closures_before_refresh(",
+        ),
+        (
+            "setup.rs",
+            "verify_kept_closures_before_refresh",
+            "verify_kept_release_closures(",
+        ),
+    ] {
+        binds.push(Bind {
+            file: if file == "update.rs" {
+                "elastos-server/src/update.rs"
+            } else {
+                "elastos-server/src/setup.rs"
+            },
+            function,
+            call: String::new(),
+            needle: needle.to_string(),
+        });
+    }
     // Folder walk, the unpinned-requirement name, the publisher DID check,
     // and the slot-accept check. The refusal text is a string, so code-only
     // blanks it; `requirement.name` is the value that refusal formats.
@@ -1940,7 +1980,7 @@ fn each_bound_needle_stripped_from_a_copy_makes_the_binder_refuse() {
     let binds = binds();
     assert_eq!(
         binds.len(),
-        32,
+        37,
         "a bound row or needle was added or dropped"
     );
     for bind in &binds {
