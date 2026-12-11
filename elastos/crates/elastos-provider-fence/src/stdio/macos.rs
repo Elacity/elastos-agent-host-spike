@@ -17,7 +17,8 @@ const PROFILE: &str = "\
 (allow process-exec (literal (param \"EXECUTABLE\")))
 (allow file-read* (literal (param \"EXECUTABLE\")) (subpath \"/usr/lib\") (subpath \"/System/Library\"))
 (allow file-read* (literal \"/\"))
-(allow file-read-metadata (literal \"/dev/null\"))
+(allow file-read* file-write-data (literal \"/dev/null\"))
+(allow file-read* (literal \"/dev/urandom\"))
 (allow sysctl-read)
 ";
 
@@ -181,6 +182,10 @@ fn extend_profile(profile: &mut String, role: &Role) -> Result<(), &'static str>
         let path = quote(path)?;
         profile.push_str(&format!("(allow file-read* (literal {path}))\n"));
     }
+    for path in &role.metadata_dirs {
+        let path = quote(path)?;
+        profile.push_str(&format!("(allow file-read-metadata (subpath {path}))\n"));
+    }
     for path in &role.sockets {
         let path = quote(path)?;
         profile.push_str(&format!(
@@ -188,6 +193,9 @@ fn extend_profile(profile: &mut String, role: &Role) -> Result<(), &'static str>
         ));
         profile.push_str(&format!(
             "(allow network-outbound (remote unix-socket (literal {path})))\n"
+        ));
+        profile.push_str(&format!(
+            "(allow network-inbound (local unix-socket (literal {path})))\n"
         ));
         profile.push_str(&format!(
             "(allow file-read* file-write-data file-write-create file-write-unlink (literal {path}))\n"
@@ -236,7 +244,8 @@ mod tests {
         assert!(!profile.contains("mDNSResponder"));
         assert!(!profile.contains("(remote ip))"));
         assert!(!profile.contains("network-bind"));
-        assert!(!profile.contains("file-write"));
+        assert!(!profile.contains("file-write*"));
+        assert!(profile.contains("(allow file-read* file-write-data (literal \"/dev/null\"))"));
     }
 
     #[test]
@@ -251,7 +260,8 @@ mod tests {
             "(allow network-outbound (remote unix-socket (literal \"/private/var/run/mDNSResponder\")) (remote ip))"
         ));
         assert!(!profile.contains("network-bind"));
-        assert!(!profile.contains("file-write"));
+        assert!(!profile.contains("file-write*"));
+        assert!(profile.contains("(allow file-read* file-write-data (literal \"/dev/null\"))"));
         assert!(!profile.contains("localhost:*"));
     }
 
@@ -270,6 +280,7 @@ mod tests {
         assert!(profile.contains("(deny network-outbound (remote udp \"*:*\"))"));
         assert!(!profile.contains("mDNSResponder"));
         assert!(!profile.contains("(remote ip))"));
-        assert!(!profile.contains("file-write"));
+        assert!(!profile.contains("file-write*"));
+        assert!(profile.contains("(allow file-read* (literal \"/dev/urandom\"))"));
     }
 }

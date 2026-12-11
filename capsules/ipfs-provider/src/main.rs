@@ -1070,7 +1070,7 @@ impl IpfsProvider {
         if !self.initialized {
             self.host_role = host_role;
             self.data_dir = selected_root;
-            self.repo_dir = self.data_dir.join(public_store::PUBLIC_REPO_DIR);
+            self.repo_dir = public_store::public_repo_dir(&self.data_dir);
             tracing::info!(
                 swarm_port = settings.swarm_port,
                 peers = settings.peers.len(),
@@ -2347,20 +2347,32 @@ fn parse_add_response(body: &str) -> Result<String, String> {
 // ── Coord file operations ───────────────────────────────────────────
 
 fn coord_file_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("ipfs-coord/coords.json")
+}
+
+fn legacy_coord_file_path(data_dir: &Path) -> PathBuf {
     data_dir.join("ipfs-coords.json")
 }
 
 fn read_coord_file(data_dir: &Path) -> Option<CoordFile> {
-    let path = coord_file_path(data_dir);
-    let content = fs::read_to_string(&path).ok()?;
-    serde_json::from_str(&content).ok()
+    for path in [coord_file_path(data_dir), legacy_coord_file_path(data_dir)] {
+        let Ok(content) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if let Ok(coord) = serde_json::from_str(&content) {
+            return Some(coord);
+        }
+    }
+    None
 }
 
 fn write_coord_file(data_dir: &Path, coord: &CoordFile) {
     let path = coord_file_path(data_dir);
-    let _ = fs::create_dir_all(data_dir);
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
     let json = serde_json::to_string_pretty(coord).unwrap_or_default();
-    // Atomic write: tmp + rename
+    // Atomic write: tmp + rename, both inside ipfs-coord/.
     let tmp = path.with_extension("tmp");
     if fs::write(&tmp, &json).is_ok() {
         let _ = fs::rename(&tmp, &path);
@@ -2369,6 +2381,7 @@ fn write_coord_file(data_dir: &Path, coord: &CoordFile) {
 
 fn remove_coord_file(data_dir: &Path) {
     let _ = fs::remove_file(coord_file_path(data_dir));
+    let _ = fs::remove_file(legacy_coord_file_path(data_dir));
 }
 
 fn update_coord_last_used(data_dir: &Path) {
@@ -6805,7 +6818,12 @@ mod tests {
             "public"
         );
         assert!(repo.join("config").is_file());
-        for private in ["ipfs-repo", "ipfs-coords.json", "ipfs-startup.lock"] {
+        for private in [
+            "ipfs-repo",
+            "ipfs-coords.json",
+            "ipfs-coord",
+            "ipfs-startup.lock",
+        ] {
             assert!(!root.path().join(private).exists(), "{private}");
         }
         assert!(matches!(shutdown, Response::Ok { .. }));
@@ -7189,7 +7207,9 @@ mod tests {
         let coord =
             serde_json::to_vec(&serde_json::json!({"pid": other.id(), "identity": identity}))
                 .unwrap();
-        fs::write(root.path().join(PUBLIC_COORD_FILE), &coord).unwrap();
+        let coord_path = root.path().join(PUBLIC_COORD_FILE);
+        fs::create_dir_all(coord_path.parent().unwrap()).unwrap();
+        fs::write(&coord_path, &coord).unwrap();
         assert_public_start_refused(root.path(), "not a public store coord");
         let running = other.try_wait().unwrap().is_none();
         let _ = other.kill();
@@ -7222,7 +7242,9 @@ mod tests {
             "identity": public_store_process_identity(other.id()),
         }))
         .unwrap();
-        fs::write(root.path().join(PUBLIC_COORD_FILE), &coord).unwrap();
+        let coord_path = root.path().join(PUBLIC_COORD_FILE);
+        fs::create_dir_all(coord_path.parent().unwrap()).unwrap();
+        fs::write(&coord_path, &coord).unwrap();
         assert_public_start_refused(root.path(), "still runs");
         let running = other.try_wait().unwrap().is_none();
         let _ = other.kill();
@@ -7244,8 +7266,10 @@ mod tests {
         let gone_pid = gone.id();
         let identity = public_store_process_identity(gone_pid);
         gone.wait().unwrap();
+        let stale = root.path().join(PUBLIC_COORD_FILE);
+        fs::create_dir_all(stale.parent().unwrap()).unwrap();
         fs::write(
-            root.path().join(PUBLIC_COORD_FILE),
+            &stale,
             serde_json::to_vec(&serde_json::json!({
                 "mode": "public", "pid": gone_pid, "identity": identity,
             }))
@@ -7271,7 +7295,9 @@ mod tests {
         // Any non-empty lock without exactly the `public` marker.
         for marker in ["private", "public\n", " ", "publicx"] {
             let root = tempfile::tempdir().unwrap();
-            fs::write(root.path().join(PUBLIC_LOCK_FILE), marker).unwrap();
+            let lock_path = root.path().join(PUBLIC_LOCK_FILE);
+            fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+            fs::write(&lock_path, marker).unwrap();
             assert_public_start_refused(root.path(), "lock belongs to another store");
             assert_eq!(
                 fs::read_to_string(root.path().join(PUBLIC_LOCK_FILE)).unwrap(),
@@ -7287,7 +7313,9 @@ mod tests {
     #[cfg(unix)]
     fn public_empty_startup_lock_is_stamped() {
         let root = tempfile::tempdir().unwrap();
-        fs::write(root.path().join(PUBLIC_LOCK_FILE), b"").unwrap();
+        let lock_path = root.path().join(PUBLIC_LOCK_FILE);
+        fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+        fs::write(&lock_path, b"").unwrap();
         let mut provider = public_fixture_provider(root.path());
         let api = serve_fixture_api(root.path().join(PUBLIC_REPO_DIR), false);
         let started = provider.public_start(Instant::now() + Duration::from_secs(15));

@@ -2,8 +2,9 @@
 //! store, that keeps and announces only the public metadata Runtime gives it.
 //!
 //! Runtime selects this mode with `extra.runtime_store_mode = "public"` at
-//! Init. The instance then owns `ipfs-public-repo/`, `ipfs-public-coords.json`
-//! and `ipfs-public-startup.lock`, each marked `public`, and never reads the
+//! Init. The instance then owns `ipfs-public/repo`, `ipfs-public/coords.json`
+//! and `ipfs-public/startup.lock`, each marked `public`. An existing
+//! `ipfs-public-repo/` directory keeps the older layout. It never reads the
 //! private store's files. Kubo runs online as a DHT client with no gateway. The
 //! provider spawns it as its own child, proves that ownership in the coord from
 //! spawn on, and stops and reaps only that child.
@@ -22,9 +23,9 @@ use std::process::{Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-pub(crate) const PUBLIC_REPO_DIR: &str = "ipfs-public-repo";
-pub(crate) const PUBLIC_COORD_FILE: &str = "ipfs-public-coords.json";
-pub(crate) const PUBLIC_LOCK_FILE: &str = "ipfs-public-startup.lock";
+pub(crate) const PUBLIC_REPO_DIR: &str = "ipfs-public/repo";
+pub(crate) const PUBLIC_COORD_FILE: &str = "ipfs-public/coords.json";
+pub(crate) const PUBLIC_LOCK_FILE: &str = "ipfs-public/startup.lock";
 /// The repo's store-mode marker file, beside Kubo's own files.
 pub(crate) const STORE_MODE_MARKER: &str = "elastos-store-mode";
 /// The identity of every public repo, coord and lock.
@@ -493,8 +494,29 @@ impl PublicStore {
     }
 }
 
+pub(crate) fn public_repo_dir(data_dir: &Path) -> PathBuf {
+    let legacy = data_dir.join("ipfs-public-repo");
+    if legacy.is_dir() {
+        legacy
+    } else {
+        data_dir.join(PUBLIC_REPO_DIR)
+    }
+}
+
 pub(crate) fn public_coord_path(data_dir: &Path) -> PathBuf {
-    data_dir.join(PUBLIC_COORD_FILE)
+    if data_dir.join("ipfs-public-repo").is_dir() {
+        data_dir.join("ipfs-public-coords.json")
+    } else {
+        data_dir.join(PUBLIC_COORD_FILE)
+    }
+}
+
+pub(crate) fn public_lock_path(data_dir: &Path) -> PathBuf {
+    if data_dir.join("ipfs-public-repo").is_dir() {
+        data_dir.join("ipfs-public-startup.lock")
+    } else {
+        data_dir.join(PUBLIC_LOCK_FILE)
+    }
 }
 
 #[cfg(unix)]
@@ -700,7 +722,7 @@ impl IpfsProvider {
             .clone()
             .ok_or("kubo not found. Run: elastos setup --with kubo")?;
         let lock = open_public_lock(&self.data_dir)?;
-        let repo = self.data_dir.join(PUBLIC_REPO_DIR);
+        let repo = public_repo_dir(&self.data_dir);
         let repo_exists = public_repo_marked(&repo)?;
         clear_stale_public_coord(&self.data_dir)?;
         if !repo_lock_is_free(&repo) {
@@ -995,12 +1017,16 @@ impl IpfsProvider {
 /// `public` marker; a lock marked otherwise is refused.
 fn open_public_lock(data_dir: &Path) -> Result<fs::File, String> {
     fs::create_dir_all(data_dir).map_err(|e| format!("Failed to create data dir: {e}"))?;
+    let lock_path = public_lock_path(data_dir);
+    if let Some(parent) = lock_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Failed to create data dir: {e}"))?;
+    }
     let mut file = fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(data_dir.join(PUBLIC_LOCK_FILE))
+        .open(&lock_path)
         .map_err(|e| format!("Failed to open the public startup lock: {e}"))?;
     let mut marker = Vec::new();
     (&mut file)
@@ -1051,6 +1077,7 @@ fn create_public_repo(repo: &Path) -> Result<(), String> {
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
     }
+    builder.recursive(true);
     builder
         .create(repo)
         .map_err(|e| format!("Failed to create the public IPFS repo: {e}"))?;
@@ -1127,6 +1154,9 @@ fn clear_stale_public_coord(data_dir: &Path) -> Result<(), String> {
 
 fn write_public_coord(data_dir: &Path, coord: &PublicCoord) -> Result<(), String> {
     let path = public_coord_path(data_dir);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Failed to write the public coord: {e}"))?;
+    }
     let tmp = path.with_extension("tmp");
     let body = serde_json::to_vec_pretty(coord).map_err(|e| format!("public coord: {e}"))?;
     fs::write(&tmp, body)

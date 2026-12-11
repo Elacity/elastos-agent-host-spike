@@ -1,6 +1,10 @@
-use super::{materialize, prepare_storage, Command, Network, Path, Role, CONFINEMENT_REFUSAL};
+use super::{
+    allowed_fcntl_commands, helper_stdio_syscalls, materialize, network_is_tcp_only,
+    network_listens, network_needs_address_check, prepare_storage, provider_runtime_syscalls,
+    thread_event_syscalls, Command, Network, Path, Role, CONFINEMENT_REFUSAL,
+};
 use std::os::{
-    fd::{AsRawFd, FromRawFd, OwnedFd},
+    fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd},
     unix::{ffi::OsStrExt, process::CommandExt},
 };
 
@@ -98,10 +102,12 @@ fn ruleset(executable: &Path) -> std::io::Result<OwnedFd> {
             Err(error) => return Err(error),
         }
     }
+    add_rule(&set, Path::new("/dev/null"), READ_FILE | WRITE_FILE)?;
+    add_rule(&set, Path::new("/dev/urandom"), READ_FILE)?;
     Ok(set)
 }
 
-fn filter(writes: bool, role: &Role) -> Vec<libc::sock_filter> {
+fn filter(writes: bool, role: &Role, supervisor: Option<i32>) -> Vec<libc::sock_filter> {
     #[cfg(target_arch = "x86_64")]
     const ARCH: u32 = 0xc000_003e;
     #[cfg(target_arch = "aarch64")]
@@ -109,6 +115,8 @@ fn filter(writes: bool, role: &Role) -> Vec<libc::sock_filter> {
     let bpf = |code, jt, jf, k| libc::sock_filter { code, jt, jf, k };
     let deny = bpf(6, 0, 0, libc::SECCOMP_RET_ERRNO | libc::EACCES as u32);
     let allow = bpf(6, 0, 0, libc::SECCOMP_RET_ALLOW);
+    let notify = bpf(6, 0, 0, 0x7fc0_0000);
+    let enosys = bpf(6, 0, 0, libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32);
     let mut program = vec![
         bpf(0x20, 0, 0, 4),
         bpf(0x15, 1, 0, ARCH),
@@ -168,6 +176,9 @@ fn filter(writes: bool, role: &Role) -> Vec<libc::sock_filter> {
     for call in calls {
         program.extend([bpf(0x15, 0, 1, call as u32), allow]);
     }
+    // clone3 must be ENOSYS. EACCES stops glibc from falling back to clone.
+    program.extend([bpf(0x15, 0, 1, libc::SYS_clone3 as u32), enosys]);
+    allow_named(&mut program, provider_runtime_syscalls(), allow);
     if writes {
         // create_dir_all needs EEXIST for the preflighted root. Landlock
         // still handles and denies MAKE_DIR for paths that do not exist.
@@ -201,48 +212,60 @@ fn filter(writes: bool, role: &Role) -> Vec<libc::sock_filter> {
         for call in calls {
             program.extend([bpf(0x15, 0, 1, call as u32), allow]);
         }
+        allow_named(&mut program, helper_stdio_syscalls(), allow);
+    } else if role.threads {
+        // A thread sets CLONE_THREAD. fork and vfork stay denied.
+        push_clone_thread(&mut program, deny, allow);
     }
+    // epoll and eventfd are not a privilege boundary. clone in this list is
+    // skipped: children allow it above, and threads allow only CLONE_THREAD.
+    allow_named(&mut program, thread_event_syscalls(), allow);
     let domains = socket_domains(role);
     if !domains.is_empty() {
+        let check_address = network_needs_address_check(role.network);
         let mut calls = vec![
-            libc::SYS_connect,
-            libc::SYS_sendto,
             libc::SYS_recvfrom,
-            libc::SYS_sendmsg,
             libc::SYS_recvmsg,
             libc::SYS_getsockname,
             libc::SYS_getpeername,
             libc::SYS_shutdown,
             libc::SYS_setsockopt,
             libc::SYS_getsockopt,
+            libc::SYS_recvmmsg,
         ];
-        // Loopback HTTP connects. It does not listen. Classic BPF still
-        // cannot see the destination address, so other hosts stay possible
-        // on Linux until a later network ABI.
-        if role.network != Network::Loopback {
+        if !check_address {
             calls.extend([
-                libc::SYS_bind,
-                libc::SYS_listen,
-                libc::SYS_accept,
-                libc::SYS_accept4,
+                libc::SYS_connect,
+                libc::SYS_sendto,
+                libc::SYS_sendmsg,
+                libc::SYS_sendmmsg,
             ]);
+            // Unix sockets bind and accept. IP listen is only Ipfs and
+            // LoopbackBind. Exit and Availability do not listen.
+            if network_listens(role.network) || !role.sockets.is_empty() {
+                calls.extend([
+                    libc::SYS_bind,
+                    libc::SYS_listen,
+                    libc::SYS_accept,
+                    libc::SYS_accept4,
+                ]);
+            }
+        } else {
+            push_checked_syscall(&mut program, libc::SYS_connect, notify);
+            push_checked_syscall(&mut program, libc::SYS_sendto, notify);
+            push_sendmsg(&mut program, supervisor, allow, notify);
+            if network_listens(role.network) {
+                push_checked_syscall(&mut program, libc::SYS_bind, notify);
+                calls.extend([libc::SYS_listen, libc::SYS_accept, libc::SYS_accept4]);
+            }
         }
         for call in calls {
             program.extend([bpf(0x15, 0, 1, call as u32), allow]);
         }
-        for call in [libc::SYS_sendmmsg, libc::SYS_recvmmsg] {
-            program.extend([bpf(0x15, 0, 1, call as u32), allow]);
-        }
     }
-    // Descriptor inspection suffices for stdio startup.
-    program.extend([
-        bpf(0x15, 0, 5, libc::SYS_fcntl as u32),
-        bpf(0x20, 0, 0, 24),
-        bpf(0x15, 2, 0, libc::F_GETFD as u32),
-        bpf(0x15, 1, 0, libc::F_GETFL as u32),
-        deny,
-        allow,
-    ]);
+    push_fcntl(&mut program, deny, allow);
+    // kill(pid, 0) is an existence check. Any other signal is denied.
+    push_when_arg_is(&mut program, libc::SYS_kill, 24, &[0], deny, allow);
     // Permit reading limits only. The provider cannot change another process's
     // resource limits, even when it runs under the same uid.
     program.extend([
@@ -253,7 +276,7 @@ fn filter(writes: bool, role: &Role) -> Vec<libc::sock_filter> {
         bpf(0x15, 0, 1, 0),
         allow,
     ]);
-    push_socket_domain(&mut program, &domains, deny, allow);
+    push_socket_domain(&mut program, role, &domains, deny, allow);
     program.push(deny);
     program
 }
@@ -270,10 +293,170 @@ fn socket_domains(role: &Role) -> Vec<i32> {
     domains
 }
 
-/// `socket` is allowed only for the role's address families. A non-socket
-/// syscall falls through to the instruction after this block.
+fn allow_named(program: &mut Vec<libc::sock_filter>, names: &[&str], allow: libc::sock_filter) {
+    for name in names {
+        // clone is installed by the children block or by push_clone_thread.
+        if *name == "clone" {
+            continue;
+        }
+        let Some(number) = syscall_nr(name) else {
+            continue;
+        };
+        program.extend([
+            libc::sock_filter {
+                code: 0x15,
+                jt: 0,
+                jf: 1,
+                k: number as u32,
+            },
+            allow,
+        ]);
+    }
+}
+
+fn syscall_nr(name: &str) -> Option<i64> {
+    let number = match name {
+        "pipe2" => libc::SYS_pipe2,
+        "dup" => libc::SYS_dup,
+        "dup2" => libc::SYS_dup2,
+        "dup3" => libc::SYS_dup3,
+        "fsync" => libc::SYS_fsync,
+        "fdatasync" => libc::SYS_fdatasync,
+        "flock" => libc::SYS_flock,
+        "getdents64" => libc::SYS_getdents64,
+        "fstatfs" => libc::SYS_fstatfs,
+        "statfs" => libc::SYS_statfs,
+        "clock_nanosleep" => libc::SYS_clock_nanosleep,
+        "nanosleep" => libc::SYS_nanosleep,
+        "epoll_create1" => libc::SYS_epoll_create1,
+        "epoll_ctl" => libc::SYS_epoll_ctl,
+        "epoll_wait" => libc::SYS_epoll_wait,
+        "epoll_pwait" => libc::SYS_epoll_pwait,
+        "eventfd2" => libc::SYS_eventfd2,
+        "sched_yield" => libc::SYS_sched_yield,
+        "timerfd_create" => libc::SYS_timerfd_create,
+        "timerfd_settime" => libc::SYS_timerfd_settime,
+        "epoll_pwait2" => libc::SYS_epoll_pwait2,
+        #[cfg(target_arch = "x86_64")]
+        "pipe" => libc::SYS_pipe,
+        _ => return None,
+    };
+    Some(number as i64)
+}
+
+fn push_clone_thread(
+    program: &mut Vec<libc::sock_filter>,
+    deny: libc::sock_filter,
+    allow: libc::sock_filter,
+) {
+    let bpf = |code, jt, jf, k| libc::sock_filter { code, jt, jf, k };
+    const CLONE_THREAD: u32 = 0x0001_0000;
+    // Not clone: skip the block, including its deny. Clone without the bit
+    // is denied here so it cannot fall through to a later allow.
+    program.extend([
+        bpf(0x15, 0, 5, libc::SYS_clone as u32),
+        bpf(0x20, 0, 0, 16),
+        bpf(0x54, 0, 0, CLONE_THREAD),
+        bpf(0x15, 0, 1, CLONE_THREAD),
+        allow,
+        deny,
+    ]);
+}
+
+fn push_checked_syscall(
+    program: &mut Vec<libc::sock_filter>,
+    call: i64,
+    notify: libc::sock_filter,
+) {
+    program.extend([
+        libc::sock_filter {
+            code: 0x15,
+            jt: 0,
+            jf: 1,
+            k: call as u32,
+        },
+        notify,
+    ]);
+}
+
+fn push_sendmsg(
+    program: &mut Vec<libc::sock_filter>,
+    supervisor: Option<i32>,
+    allow: libc::sock_filter,
+    notify: libc::sock_filter,
+) {
+    let bpf = |code, jt, jf, k| libc::sock_filter { code, jt, jf, k };
+    let Some(fd) = supervisor else {
+        push_checked_syscall(program, libc::SYS_sendmsg, notify);
+        return;
+    };
+    // The supervisor socket is allowed. Every other sendmsg is checked.
+    program.extend([
+        bpf(0x15, 0, 4, libc::SYS_sendmsg as u32),
+        bpf(0x20, 0, 0, 16),
+        bpf(0x15, 0, 1, fd as u32),
+        allow,
+        notify,
+    ]);
+}
+
+fn push_fcntl(
+    program: &mut Vec<libc::sock_filter>,
+    deny: libc::sock_filter,
+    allow: libc::sock_filter,
+) {
+    let mut values = Vec::new();
+    for name in allowed_fcntl_commands() {
+        if let Some(value) = fcntl_command(name) {
+            values.push(value);
+        }
+    }
+    push_when_arg_is(program, libc::SYS_fcntl, 24, &values, deny, allow);
+}
+
+fn fcntl_command(name: &str) -> Option<u32> {
+    let value = match name {
+        "F_GETFD" => libc::F_GETFD,
+        "F_SETFD" => libc::F_SETFD,
+        "F_GETFL" => libc::F_GETFL,
+        "F_SETFL" => libc::F_SETFL,
+        "F_GETLK" => libc::F_GETLK,
+        "F_SETLK" => libc::F_SETLK,
+        "F_SETLKW" => libc::F_SETLKW,
+        _ => return None,
+    };
+    Some(value as u32)
+}
+
+fn push_when_arg_is(
+    program: &mut Vec<libc::sock_filter>,
+    call: i64,
+    offset: u32,
+    values: &[u32],
+    deny: libc::sock_filter,
+    allow: libc::sock_filter,
+) {
+    let bpf = |code, jt, jf, k| libc::sock_filter { code, jt, jf, k };
+    let Ok(skip) = u8::try_from(values.len() + 3) else {
+        return;
+    };
+    program.push(bpf(0x15, 0, skip, call as u32));
+    program.push(bpf(0x20, 0, 0, offset));
+    for (index, value) in values.iter().enumerate() {
+        let Ok(jt) = u8::try_from(values.len() - index) else {
+            return;
+        };
+        program.push(bpf(0x15, jt, 0, *value));
+    }
+    program.push(deny);
+    program.push(allow);
+}
+
+/// `socket` is allowed only for the role's address families and socket type.
+/// A non-socket syscall falls through to the instruction after this block.
 fn push_socket_domain(
     program: &mut Vec<libc::sock_filter>,
+    role: &Role,
     domains: &[i32],
     deny: libc::sock_filter,
     allow: libc::sock_filter,
@@ -282,25 +465,37 @@ fn push_socket_domain(
         return;
     }
     let bpf = |code, jt, jf, k| libc::sock_filter { code, jt, jf, k };
-    let count = domains.len();
-    // A jump that does not fit stays out of the program, so `socket` hits the
-    // final deny. The three address families this crate names always fit.
-    let Ok(skip) = u8::try_from(count + 3) else {
+    let types: &[u32] = if network_is_tcp_only(role.network) {
+        &[libc::SOCK_STREAM as u32]
+    } else {
+        &[libc::SOCK_STREAM as u32, libc::SOCK_DGRAM as u32]
+    };
+    let domain_count = domains.len();
+    let type_count = types.len();
+    // ld, domain checks, deny, ld, and, type checks, deny, allow.
+    let tail = 1 + domain_count + 1 + 1 + 1 + type_count + 1 + 1;
+    let Ok(skip) = u8::try_from(tail) else {
         return;
     };
-    let mut block = vec![
-        bpf(0x15, 0, skip, libc::SYS_socket as u32),
-        bpf(0x20, 0, 0, 16),
-    ];
+    program.push(bpf(0x15, 0, skip, libc::SYS_socket as u32));
+    program.push(bpf(0x20, 0, 0, 16));
     for (index, domain) in domains.iter().enumerate() {
-        let Ok(jt) = u8::try_from(count - index) else {
+        let Ok(jt) = u8::try_from(domain_count - index) else {
             return;
         };
-        block.push(bpf(0x15, jt, 0, *domain as u32));
+        program.push(bpf(0x15, jt, 0, *domain as u32));
     }
-    block.push(deny);
-    block.push(allow);
-    program.extend(block);
+    program.push(deny);
+    program.push(bpf(0x20, 0, 0, 24));
+    program.push(bpf(0x54, 0, 0, 0xf));
+    for (index, sock_type) in types.iter().enumerate() {
+        let Ok(jt) = u8::try_from(type_count - index) else {
+            return;
+        };
+        program.push(bpf(0x15, jt, 0, *sock_type));
+    }
+    program.push(deny);
+    program.push(allow);
 }
 
 pub(super) fn build(
@@ -326,7 +521,12 @@ pub(super) fn build(
         || !role.existing_writes.is_empty()
         || !role.files.is_empty()
         || !role.socket_dirs.is_empty();
-    let filters = filter(writes, role);
+    let supervisor = if network_needs_address_check(role.network) {
+        Some(AddressSupervisor::start()?)
+    } else {
+        None
+    };
+    let filters = filter(writes, role, supervisor.as_ref().map(|_| SUPERVISOR_FD));
     if filters.len() > u16::MAX as usize {
         return Err(CONFINEMENT_REFUSAL);
     }
@@ -342,12 +542,17 @@ pub(super) fn build(
     }
     // Install only after stdio is mapped. CLOEXEC preserves Rust's private
     // error pipe until exec; a failed install cannot turn into a live provider.
+    let parent_read = supervisor.as_ref().map(|item| item.parent_read);
+    let mut supervisor_write = supervisor.map(|item| item.write_fd);
     unsafe {
         command.pre_exec(move || {
             let program = libc::sock_fprog {
                 len: filters.len() as u16,
                 filter: filters.as_ptr().cast_mut(),
             };
+            if let Some(read_fd) = parent_read {
+                libc::close(read_fd);
+            }
             if libc::syscall(
                 libc::SYS_close_range,
                 3u32,
@@ -356,14 +561,275 @@ pub(super) fn build(
             ) < 0
                 || libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0
                 || libc::syscall(libc::SYS_landlock_restrict_self, set.as_raw_fd(), 0) < 0
-                || libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &program) < 0
             {
+                return Err(std::io::Error::last_os_error());
+            }
+            if let Some(write_fd) = supervisor_write.take() {
+                let raw = write_fd.into_raw_fd();
+                // A fixed high descriptor keeps the one allowed sendmsg away
+                // from the low numbers a provider opens after exec.
+                if raw != SUPERVISOR_FD && libc::dup2(raw, SUPERVISOR_FD) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if raw != SUPERVISOR_FD {
+                    libc::close(raw);
+                }
+                install_notifying_filter(&program, SUPERVISOR_FD)?;
+                libc::close(SUPERVISOR_FD);
+            } else if libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &program) < 0 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
         });
     }
     Ok(command)
+}
+
+/// sendmsg on this descriptor hands the notification listener to the parent.
+/// Every other sendmsg is checked. 1023 stays above the descriptors a
+/// provider normally opens, so the one allowed sendmsg is not reused.
+const SUPERVISOR_FD: i32 = 1023;
+
+struct AddressSupervisor {
+    parent_read: i32,
+    write_fd: OwnedFd,
+}
+
+impl AddressSupervisor {
+    fn start() -> Result<Self, &'static str> {
+        if !notif_sizes_match() {
+            return Err(CONFINEMENT_REFUSAL);
+        }
+        let mut pair = [0; 2];
+        if unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                0,
+                pair.as_mut_ptr(),
+            )
+        } < 0
+        {
+            return Err(CONFINEMENT_REFUSAL);
+        }
+        let read_fd = unsafe { OwnedFd::from_raw_fd(pair[0]) };
+        let write_fd = unsafe { OwnedFd::from_raw_fd(pair[1]) };
+        let parent_read = read_fd.as_raw_fd();
+        std::thread::spawn(move || supervise_addresses(read_fd));
+        Ok(Self {
+            parent_read,
+            write_fd,
+        })
+    }
+}
+
+fn notif_sizes_match() -> bool {
+    #[repr(C)]
+    struct Sizes {
+        seccomp_notif: u16,
+        seccomp_notif_resp: u16,
+        seccomp_data: u16,
+    }
+    let mut sizes = Sizes {
+        seccomp_notif: 0,
+        seccomp_notif_resp: 0,
+        seccomp_data: 0,
+    };
+    let rc = unsafe { libc::syscall(libc::SYS_seccomp, 3, 0, &mut sizes) };
+    rc == 0
+        && sizes.seccomp_notif == std::mem::size_of::<SeccompNotif>() as u16
+        && sizes.seccomp_notif_resp == std::mem::size_of::<SeccompNotifResp>() as u16
+        && sizes.seccomp_data == std::mem::size_of::<SeccompData>() as u16
+}
+
+#[repr(C)]
+struct SeccompData {
+    nr: libc::c_int,
+    arch: u32,
+    instruction_pointer: u64,
+    args: [u64; 6],
+}
+
+#[repr(C)]
+struct SeccompNotif {
+    id: u64,
+    pid: u32,
+    flags: u32,
+    data: SeccompData,
+}
+
+#[repr(C)]
+struct SeccompNotifResp {
+    id: u64,
+    val: i64,
+    error: u32,
+    flags: u32,
+}
+
+fn install_notifying_filter(program: &libc::sock_fprog, write_fd: i32) -> std::io::Result<()> {
+    let listener = unsafe { libc::syscall(libc::SYS_seccomp, 1, 8, program) };
+    if listener < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let sent = send_listener(write_fd, listener as i32);
+    unsafe { libc::close(listener as i32) };
+    sent
+}
+
+fn send_listener(socket: i32, listener: i32) -> std::io::Result<()> {
+    let mut dummy = [0u8; 1];
+    let mut iov = libc::iovec {
+        iov_base: dummy.as_mut_ptr().cast(),
+        iov_len: 1,
+    };
+    let mut control = [0u8; 24];
+    control[..8].copy_from_slice(&20usize.to_ne_bytes());
+    control[8..12].copy_from_slice(&(libc::SOL_SOCKET as i32).to_ne_bytes());
+    control[12..16].copy_from_slice(&(libc::SCM_RIGHTS as i32).to_ne_bytes());
+    control[16..20].copy_from_slice(&listener.to_ne_bytes());
+    let mut header: libc::msghdr = unsafe { std::mem::zeroed() };
+    header.msg_iov = &mut iov;
+    header.msg_iovlen = 1;
+    header.msg_control = control.as_mut_ptr().cast();
+    header.msg_controllen = control.len() as _;
+    if unsafe { libc::sendmsg(socket, &header, libc::MSG_NOSIGNAL) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn supervise_addresses(read_fd: OwnedFd) {
+    let Some(listener) = recv_listener(read_fd.as_raw_fd()) else {
+        return;
+    };
+    let recv = seccomp_ioctl(0, std::mem::size_of::<SeccompNotif>());
+    let send = seccomp_ioctl(1, std::mem::size_of::<SeccompNotifResp>());
+    loop {
+        let mut notif = SeccompNotif {
+            id: 0,
+            pid: 0,
+            flags: 0,
+            data: SeccompData {
+                nr: 0,
+                arch: 0,
+                instruction_pointer: 0,
+                args: [0; 6],
+            },
+        };
+        let rc = unsafe { libc::ioctl(listener.as_raw_fd(), recv, &mut notif) };
+        if rc < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break;
+        }
+        let allow = destination_is_loopback(&notif);
+        let mut response = SeccompNotifResp {
+            id: notif.id,
+            val: 0,
+            error: if allow { 0 } else { libc::EACCES as u32 },
+            flags: if allow { 1 } else { 0 },
+        };
+        if unsafe { libc::ioctl(listener.as_raw_fd(), send, &mut response) } < 0 && allow {
+            response.flags = 0;
+            response.error = libc::EACCES as u32;
+            unsafe { libc::ioctl(listener.as_raw_fd(), send, &mut response) };
+        }
+    }
+}
+
+fn seccomp_ioctl(number: u64, size: usize) -> libc::Ioctl {
+    let request = (3u64 << 30) | ((size as u64) << 16) | ((b'!' as u64) << 8) | number;
+    request as libc::Ioctl
+}
+
+fn recv_listener(socket: i32) -> Option<OwnedFd> {
+    let mut dummy = [0u8; 1];
+    let mut iov = libc::iovec {
+        iov_base: dummy.as_mut_ptr().cast(),
+        iov_len: 1,
+    };
+    let mut control = [0u8; 64];
+    let mut header: libc::msghdr = unsafe { std::mem::zeroed() };
+    header.msg_iov = &mut iov;
+    header.msg_iovlen = 1;
+    header.msg_control = control.as_mut_ptr().cast();
+    header.msg_controllen = control.len() as _;
+    let received = unsafe { libc::recvmsg(socket, &mut header, 0) };
+    if received <= 0 {
+        return None;
+    }
+    let raw = i32::from_ne_bytes(control[16..20].try_into().ok()?);
+    if raw < 0 {
+        return None;
+    }
+    Some(unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
+fn destination_is_loopback(notif: &SeccompNotif) -> bool {
+    let nr = notif.data.nr as i64;
+    if nr == libc::SYS_sendmsg as i64 {
+        return sendmsg_is_loopback(notif);
+    }
+    if nr == libc::SYS_connect as i64 || nr == libc::SYS_bind as i64 {
+        return sockaddr_is_loopback(notif.pid, notif.data.args[1], notif.data.args[2]);
+    }
+    if nr == libc::SYS_sendto as i64 {
+        return sockaddr_is_loopback(notif.pid, notif.data.args[4], notif.data.args[5]);
+    }
+    false
+}
+
+fn sendmsg_is_loopback(notif: &SeccompNotif) -> bool {
+    let Some(header) = read_remote(notif.pid, notif.data.args[1], 16) else {
+        return false;
+    };
+    let name = u64::from_ne_bytes(header[0..8].try_into().unwrap_or([0; 8]));
+    let len = u32::from_ne_bytes(header[8..12].try_into().unwrap_or([0; 4])) as u64;
+    if name == 0 {
+        // No destination: the socket is already connected through a checked call.
+        return true;
+    }
+    sockaddr_is_loopback(notif.pid, name, len)
+}
+
+fn sockaddr_is_loopback(pid: u32, address: u64, len: u64) -> bool {
+    if len < 2 || len > 128 {
+        return false;
+    }
+    let Some(bytes) = read_remote(pid, address, len as usize) else {
+        return false;
+    };
+    let family = u16::from_ne_bytes([bytes[0], bytes[1]]);
+    if family == libc::AF_INET as u16 {
+        return bytes.len() >= 8 && bytes[4] == 127;
+    }
+    if family == libc::AF_INET6 as u16 && bytes.len() >= 24 {
+        return bytes[8..24] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    }
+    false
+}
+
+fn read_remote(pid: u32, address: u64, len: usize) -> Option<Vec<u8>> {
+    if address == 0 || len == 0 || len > 128 {
+        return None;
+    }
+    let mut bytes = vec![0u8; len];
+    let mut local = libc::iovec {
+        iov_base: bytes.as_mut_ptr().cast(),
+        iov_len: len,
+    };
+    let remote = libc::iovec {
+        iov_base: address as usize as *mut libc::c_void,
+        iov_len: len,
+    };
+    let read = unsafe { libc::process_vm_readv(pid as libc::pid_t, &mut local, 1, &remote, 1, 0) };
+    if read == len as isize {
+        Some(bytes)
+    } else {
+        None
+    }
 }
 
 fn grant_role(set: &OwnedFd, role: &Role) -> Result<(), &'static str> {
@@ -384,6 +850,10 @@ fn grant_role(set: &OwnedFd, role: &Role) -> Result<(), &'static str> {
     }
     for dir in &role.read_dirs {
         grant(set, dir, READ_FILE | READ_DIR, false)?;
+    }
+    for dir in &role.metadata_dirs {
+        // Directory open only. File bytes under the Home stay denied.
+        grant(set, dir, READ_DIR, true)?;
     }
     for dir in &role.required_read_dirs {
         grant(set, dir, READ_FILE | READ_DIR, true)?;
@@ -417,7 +887,7 @@ fn grant(set: &OwnedFd, path: &Path, access: u64, required: bool) -> Result<(), 
 
 #[cfg(test)]
 mod tests {
-    use super::{filter, Network, Path, Role};
+    use super::{filter, Network, Path, Role, SUPERVISOR_FD};
 
     fn jumps_stay_inside(program: &[libc::sock_filter]) {
         assert!(program.len() <= u16::MAX as usize);
@@ -440,21 +910,21 @@ mod tests {
     #[test]
     fn role_filters_keep_every_jump_inside_the_program() {
         let empty = Role::default();
-        jumps_stay_inside(&filter(false, &empty));
-        jumps_stay_inside(&filter(true, &empty));
+        jumps_stay_inside(&filter(false, &empty, None));
+        jumps_stay_inside(&filter(true, &empty, None));
         let mut exit = Role {
             network: Network::Exit,
             ..Role::default()
         };
         exit.sockets.push(Path::new("/tmp/exit.sock").to_path_buf());
         exit.socket_dirs.push(Path::new("/tmp").to_path_buf());
-        jumps_stay_inside(&filter(true, &exit));
+        jumps_stay_inside(&filter(true, &exit, None));
         let ipfs = Role {
             network: Network::Ipfs,
             children: true,
             ..Role::default()
         };
-        jumps_stay_inside(&filter(true, &ipfs));
+        jumps_stay_inside(&filter(true, &ipfs, None));
         let mut browser = Role {
             children: true,
             ..Role::default()
@@ -462,32 +932,80 @@ mod tests {
         browser
             .sockets
             .push(Path::new("/tmp/browser.sock").to_path_buf());
-        jumps_stay_inside(&filter(true, &browser));
+        jumps_stay_inside(&filter(true, &browser, None));
         let loopback = Role {
             network: Network::Loopback,
             ..Role::default()
         };
-        jumps_stay_inside(&filter(false, &loopback));
+        jumps_stay_inside(&filter(false, &loopback, Some(7)));
         let media = Role {
             children: true,
             ..Role::default()
         };
-        jumps_stay_inside(&filter(true, &media));
+        jumps_stay_inside(&filter(true, &media, None));
         let availability = Role {
             network: Network::Exit,
             ..Role::default()
         };
-        jumps_stay_inside(&filter(false, &availability));
+        jumps_stay_inside(&filter(false, &availability, None));
         let site = Role {
             network: Network::LoopbackBind,
+            threads: true,
             ..Role::default()
         };
-        jumps_stay_inside(&filter(false, &site));
+        jumps_stay_inside(&filter(false, &site, Some(8)));
         let tunnel = Role {
             network: Network::Exit,
             children: true,
             ..Role::default()
         };
-        jumps_stay_inside(&filter(false, &tunnel));
+        jumps_stay_inside(&filter(false, &tunnel, None));
+    }
+
+    #[test]
+    fn exit_filter_does_not_allow_bind_and_loopback_checks_the_address() {
+        let exit = Role {
+            network: Network::Exit,
+            ..Role::default()
+        };
+        let program = filter(false, &exit, None);
+        assert!(program.iter().all(|insn| insn.k != libc::SYS_bind as u32));
+        assert!(program.iter().all(|insn| insn.k != libc::SYS_listen as u32));
+        assert!(program.iter().all(|insn| insn.k != libc::SYS_accept as u32));
+        let loopback = Role {
+            network: Network::Loopback,
+            ..Role::default()
+        };
+        let program = filter(false, &loopback, Some(SUPERVISOR_FD));
+        assert!(program
+            .iter()
+            .any(|insn| insn.code == 0x54 && insn.k == 0xf));
+        assert!(program.iter().any(|insn| insn.k == 0x7fc0_0000));
+        assert!(program.iter().any(|insn| insn.k == SUPERVISOR_FD as u32));
+        assert!(SUPERVISOR_FD > 256);
+        let media = Role {
+            children: true,
+            ..Role::default()
+        };
+        let program = filter(true, &media, None);
+        assert!(program.iter().any(|insn| insn.k == libc::SYS_pipe2 as u32));
+        assert!(program.iter().any(|insn| insn.k == libc::SYS_dup2 as u32));
+        let enosys = libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32;
+        assert!(program.iter().any(|insn| insn.k == enosys));
+        let site = Role {
+            network: Network::LoopbackBind,
+            threads: true,
+            ..Role::default()
+        };
+        let program = filter(false, &site, Some(8));
+        assert!(program
+            .iter()
+            .any(|insn| insn.k == libc::SYS_epoll_create1 as u32));
+        assert!(program.iter().any(|insn| insn.k == libc::F_SETFD as u32));
+        assert!(program
+            .iter()
+            .any(|insn| insn.code == 0x54 && insn.k == 0x0001_0000));
+        #[cfg(target_arch = "x86_64")]
+        assert!(program.iter().all(|insn| insn.k != libc::SYS_fork as u32));
     }
 }

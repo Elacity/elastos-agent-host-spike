@@ -44,5 +44,19 @@ cargo test --locked -p elastos-runtime --lib -- \
   exit_provider_plan_confines_the_native_child \
   ipfs_provider_plan_confines_the_native_child \
   browser_engine_plan_confines_the_native_child \
+  content_block_graph_plan_refusal_creates_no_child \
+  media_plan_refusal_creates_no_child \
+  availability_plan_refusal_creates_no_child \
+  custody_plan_refusal_creates_no_child \
+  protect_plan_refusal_creates_no_child \
+  tunnel_plan_refusal_creates_no_child \
+  site_plan_refusal_creates_no_child \
+  content_block_graph_plan_confines_the_native_child \
+  media_plan_confines_the_native_child \
+  availability_plan_confines_the_native_child \
+  custody_plan_confines_the_native_child \
+  protect_plan_confines_the_native_child \
+  tunnel_plan_confines_the_native_child \
+  site_plan_confines_the_native_child \
   real_stdio_and_webspace_provider_journeys | tee "$fixture/journeys.log"
-grep -Eq '^test result: ok\. 9 passed; 0 failed;' "$fixture/journeys.log"
+grep -Eq '^test result: ok\. 23 passed; 0 failed;' "$fixture/journeys.log"

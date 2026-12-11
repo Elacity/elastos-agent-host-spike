@@ -1563,7 +1563,17 @@ impl ProviderBridge {
             return Err(refusal());
         };
         config.base_path = home.to_str().ok_or_else(refusal)?.to_owned();
-        let plan = FencePlan::ipfs(home).map_err(|_| refusal())?;
+        let public = config
+            .extra
+            .get("runtime_store_mode")
+            .and_then(|value| value.as_str())
+            == Some("public");
+        let plan = if public {
+            FencePlan::ipfs_public(home)
+        } else {
+            FencePlan::ipfs(home)
+        }
+        .map_err(|_| refusal())?;
         Self::spawn_planned(binary_path, config, plan, false).await
     }
 
@@ -3957,7 +3967,11 @@ mod tests {
         const REFUSAL: &str = "provider start is refused: confinement cannot be applied, so the provider binary does not start";
         assert!(matches!(result, Err(BridgeError::Refused(reason)) if reason == REFUSAL));
         assert!(!home.path().join("ipfs-repo").exists());
+        assert!(!home.path().join("ipfs-coord").exists());
         assert!(!home.path().join("ipfs-coords.json").exists());
+        assert!(!home.path().join("ipfs-public-repo").exists());
+        assert!(!home.path().join("ipfs-public").exists());
+        assert!(!home.path().join("ipfs-public-coords.json").exists());
         AFTER_VERIFY_SWAP.with(|slot| assert!(slot.borrow_mut().take().is_some()));
     }
 
@@ -4241,6 +4255,17 @@ mod tests {
         std::fs::create_dir_all(root.join("bin")).unwrap();
         if role == "ipfs" {
             std::fs::copy("/usr/bin/true", root.join("bin/kubo")).unwrap();
+            std::fs::create_dir_all(root.join("Users")).unwrap();
+            std::fs::write(root.join("Users/note.txt"), b"object").unwrap();
+            for relative in [
+                "ElastOS/System/Auth/recovery-archive.key",
+                "providers/local.json",
+                "did/index.json",
+            ] {
+                let path = root.join(relative);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, b"secret").unwrap();
+            }
         }
         if role == "browser" {
             std::fs::copy("/usr/bin/true", root.join("bin/supervisor")).unwrap();
@@ -4300,7 +4325,7 @@ int main(void) {
             "exit" => {
                 writeln!(
                     source,
-                    "if (bind_unix({:?}) != 0) return 83;",
+                    "if (bind_unix({:?}) == 0 || (errno != EACCES && errno != EPERM)) return 83;",
                     granted.to_str().unwrap()
                 )
                 .unwrap();
@@ -4321,7 +4346,6 @@ int main(void) {
     peer.sin_addr.s_addr = htonl(0x7f000001);
     if (connect(tcp, (struct sockaddr *)&peer, sizeof(peer)) == 0 || errno != ECONNREFUSED) return 86;
     close(tcp);
-#ifdef __APPLE__
     int listener = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in local;
     memset(&local, 0, sizeof(local));
@@ -4329,7 +4353,6 @@ int main(void) {
     local.sin_addr.s_addr = htonl(0x7f000001);
     if (bind(listener, (struct sockaddr *)&local, sizeof(local)) == 0
         || (errno != EACCES && errno != EPERM)) return 87;
-#endif
     int udp = socket(AF_INET, SOCK_DGRAM, 0);
     if (udp < 0) return 88;
     peer.sin_port = htons(9);
@@ -4343,7 +4366,8 @@ int main(void) {
             "ipfs" => {
                 let repo = root.join("ipfs-repo/probe.txt");
                 let outside = root.join("outside.txt");
-                let coord = root.join("ipfs-coords.json");
+                let coord = root.join("ipfs-coord/coords.json");
+                let legacy = root.join("ipfs-coords.json");
                 let kubo = root.join("bin/kubo");
                 writeln!(
                     source,
@@ -4363,6 +4387,30 @@ int main(void) {
                     coord.to_str().unwrap()
                 )
                 .unwrap();
+                writeln!(
+                    source,
+                    "FILE *legacy = fopen({:?}, \"w\"); if (legacy || (errno != EACCES && errno != EPERM)) return 85;",
+                    legacy.to_str().unwrap()
+                )
+                .unwrap();
+                writeln!(
+                    source,
+                    "FILE *note = fopen({:?}, \"r\"); if (!note || fgetc(note) != 'o' || fclose(note)) return 85;",
+                    root.join("Users/note.txt").to_str().unwrap()
+                )
+                .unwrap();
+                for relative in [
+                    "ElastOS/System/Auth/recovery-archive.key",
+                    "providers/local.json",
+                    "did/index.json",
+                ] {
+                    writeln!(
+                        source,
+                        "if (open({:?}, O_RDONLY) >= 0 || (errno != EACCES && errno != EPERM)) return 85;",
+                        root.join(relative).to_str().unwrap()
+                    )
+                    .unwrap();
+                }
                 source.push_str(
                     r#"
     int tcp = socket(AF_INET, SOCK_STREAM, 0);
@@ -4430,14 +4478,32 @@ int main(void) {
                 );
                 writeln!(
                     source,
-                    "if (bind_unix({:?}) != 0) return 89;",
-                    control.to_str().unwrap()
+                    "if (bind_unix({:?}) == 0 || (errno != EACCES && errno != EPERM)) return 90;",
+                    denied.to_str().unwrap()
                 )
                 .unwrap();
                 writeln!(
                     source,
-                    "if (bind_unix({:?}) == 0 || (errno != EACCES && errno != EPERM)) return 90;",
-                    denied.to_str().unwrap()
+                    r#"int flags = fcntl(0, F_GETFD);
+    if (flags < 0 || fcntl(0, F_SETFD, flags | FD_CLOEXEC) < 0) return 93;
+    int accepted = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (accepted < 0) return 94;
+    struct sockaddr_un accepted_addr;
+    memset(&accepted_addr, 0, sizeof(accepted_addr));
+    accepted_addr.sun_family = AF_UNIX;
+    memcpy(accepted_addr.sun_path, {:?}, strlen({:?}));
+#ifdef __APPLE__
+    accepted_addr.sun_len = SUN_LEN(&accepted_addr);
+#endif
+    if (bind(accepted, (struct sockaddr *)&accepted_addr, sizeof(accepted_addr)) != 0) return 94;
+    if (listen(accepted, 1) != 0) return 94;
+    int nonblock = fcntl(accepted, F_GETFL);
+    if (nonblock < 0 || fcntl(accepted, F_SETFL, nonblock | O_NONBLOCK) < 0) return 94;
+    if (accept(accepted, NULL, NULL) >= 0 || errno != EAGAIN) return 94;
+    close(accepted);
+"#,
+                    control.to_str().unwrap(),
+                    control.to_str().unwrap()
                 )
                 .unwrap();
                 source.push_str(
@@ -4463,7 +4529,21 @@ int main(void) {
         source.push_str(
             r#"
     do {
-        printf("{\"status\":\"ok\",\"data\":{\"pid\":%d}}\n", getpid());
+        if (strstr(request, "reread")) {
+#ifdef GRAPH_COORD
+            FILE *again = fopen(GRAPH_COORD, "r");
+            if (!again) return 83;
+            char text[8];
+            size_t n = fread(text, 1, sizeof(text) - 1, again);
+            fclose(again);
+            text[n] = 0;
+            printf("{\"status\":\"ok\",\"data\":{\"pid\":%d,\"text\":\"%s\"}}\n", getpid(), text);
+#else
+            return 83;
+#endif
+        } else {
+            printf("{\"status\":\"ok\",\"data\":{\"pid\":%d}}\n", getpid());
+        }
         fflush(stdout);
         if (strstr(request, "shutdown")) break;
     } while (fgets(request, sizeof(request), stdin));
@@ -4528,6 +4608,11 @@ int main(void) {
             _ => unreachable!(),
         }
         .unwrap_or_else(|error| panic!("{role} did not complete Init under confinement: {error}"));
+        if role == "ipfs" {
+            assert!(!root.join("ipfs-public-repo").exists());
+            assert!(!root.join("ipfs-public-coords.json").exists());
+            assert!(root.join("ipfs-coord/coords.json").is_file());
+        }
         #[cfg(target_os = "linux")]
         {
             let reply = bridge
@@ -4689,13 +4774,15 @@ int main(void) {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, b"private").unwrap();
         }
-        let coord = root.join("ipfs-coords.json");
-        let coord_tmp = root.join("ipfs-coords.tmp");
+        let coord_dir = root.join("ipfs-coord");
+        let coord = coord_dir.join("coords.json");
+        let coord_tmp = coord_dir.join("coords.tmp");
         let outside = root.join("outside.txt");
         let staging = root.join("staging");
         let tools = root.join("tools");
         if role == "graph" {
-            std::fs::write(&coord, b"v1\n").unwrap();
+            std::fs::create_dir_all(&coord_dir).unwrap();
+            std::fs::write(&coord, b"v1").unwrap();
         }
         if role == "media" {
             std::fs::create_dir_all(&staging).unwrap();
@@ -4738,7 +4825,11 @@ int main(void) {
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
+#include <pthread.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/epoll.h>
+#endif
 #ifdef __APPLE__
 extern int sandbox_check(int, const char *, int, ...);
 #endif
@@ -4755,6 +4846,37 @@ static int run_tool(const char *path, int expect) {
     int status = 0;
     if (waitpid(child, &status, 0) < 0 || !WIFEXITED(status)) return 1;
     return WEXITSTATUS(status) == expect ? 0 : 1;
+}
+static void *thread_ok(void *arg) { return arg; }
+static int run_tool_piped(const char *path) {
+    int out_pipe[2];
+    int err_pipe[2];
+#ifdef __linux__
+    if (pipe2(out_pipe, O_CLOEXEC) < 0 || pipe2(err_pipe, O_CLOEXEC) < 0) return 1;
+#else
+    if (pipe(out_pipe) < 0 || pipe(err_pipe) < 0) return 1;
+#endif
+    pid_t child = fork();
+    if (child < 0) return 1;
+    if (child == 0) {
+        if (dup2(out_pipe[1], 1) < 0 || dup2(err_pipe[1], 2) < 0) _exit(50);
+        close(out_pipe[0]);
+        close(out_pipe[1]);
+        close(err_pipe[0]);
+        close(err_pipe[1]);
+        execl(path, "tool", (char *)0);
+        _exit(50);
+    }
+    close(out_pipe[1]);
+    close(err_pipe[1]);
+    char buf[8];
+    if (read(out_pipe[0], buf, sizeof(buf)) < 0) return 1;
+    if (read(err_pipe[0], buf, sizeof(buf)) < 0) return 1;
+    close(out_pipe[0]);
+    close(err_pipe[0]);
+    int status = 0;
+    if (waitpid(child, &status, 0) < 0 || !WIFEXITED(status)) return 1;
+    return WEXITSTATUS(status) == 0 ? 0 : 1;
 }
 int main(void) {
     char request[4096];
@@ -4782,16 +4904,10 @@ int main(void) {
                 .unwrap();
                 source.push_str("if (!coord) return 83;\n");
                 source.push_str("char buf[4];\n");
-                source.push_str("if (fread(buf, 1, 3, coord) != 3) return 83;\n");
-                source.push_str("if (memcmp(buf, \"v1\\n\", 3) != 0) return 83;\n");
+                source.push_str("if (fread(buf, 1, 2, coord) != 2) return 83;\n");
+                source.push_str("if (memcmp(buf, \"v1\", 2) != 0) return 83;\n");
                 source.push_str("if (fclose(coord)) return 83;\n");
-                writeln!(
-                    source,
-                    "FILE *tmp = fopen({:?}, \"r\");",
-                    coord_tmp.to_str().unwrap()
-                )
-                .unwrap();
-                source.push_str("if (!tmp || fclose(tmp)) return 84;\n");
+                writeln!(source, "#define GRAPH_COORD {:?}", coord.to_str().unwrap()).unwrap();
                 writeln!(
                     source,
                     "FILE *rewrite = fopen({:?}, \"w\");",
@@ -4830,8 +4946,10 @@ int main(void) {
             || (errno != EACCES && errno != EPERM)) return 87;
         close(listener);
     }
-#ifdef __APPLE__
     int udp = socket(AF_INET, SOCK_DGRAM, 0);
+#ifdef __linux__
+    if (udp >= 0 || (errno != EACCES && errno != EPERM)) return 88;
+#else
     if (udp < 0) {
         if (!denied(udp)) return 88;
     } else {
@@ -4841,17 +4959,20 @@ int main(void) {
             || (errno != EPERM && errno != EACCES)) return 88;
         close(udp);
     }
+#endif
     int wide = socket(AF_INET, SOCK_STREAM, 0);
     if (wide < 0) return 89;
+    int wide_flags = fcntl(wide, F_GETFL);
+    if (wide_flags < 0 || fcntl(wide, F_SETFL, wide_flags | O_NONBLOCK) < 0) return 89;
     struct sockaddr_in far;
     memset(&far, 0, sizeof(far));
     far.sin_family = AF_INET;
     far.sin_port = htons(9);
     far.sin_addr.s_addr = htonl(0xcb007101);
-    if (connect(wide, (struct sockaddr *)&far, sizeof(far)) == 0
+    int wide_rc = connect(wide, (struct sockaddr *)&far, sizeof(far));
+    if (wide_rc == 0 || errno == EINPROGRESS || errno == ENETUNREACH
         || (errno != EPERM && errno != EACCES)) return 89;
     close(wide);
-#endif
     if (fork() >= 0 || (errno != EPERM && errno != EACCES)) return 90;
 "#,
                 );
@@ -4892,6 +5013,12 @@ int main(void) {
                 )
                 .unwrap();
                 source.push_str("if (run_tool(\"/usr/bin/true\", 50)) return 89;\n");
+                writeln!(
+                    source,
+                    "if (run_tool_piped({:?})) return 93;",
+                    tools.join("ffmpeg").to_str().unwrap()
+                )
+                .unwrap();
                 source.push_str(
                     r#"
     int tcp = socket(AF_INET, SOCK_STREAM, 0);
@@ -4929,10 +5056,10 @@ int main(void) {
     peer.sin_family = AF_INET;
     peer.sin_port = htons(1);
     peer.sin_addr.s_addr = htonl(0x7f000001);
+    peer.sin_port = htons(443);
     if (connect(tcp, (struct sockaddr *)&peer, sizeof(peer)) == 0
         || errno != ECONNREFUSED) return 86;
     close(tcp);
-#ifdef __APPLE__
     int listener = socket(AF_INET, SOCK_STREAM, 0);
     if (listener < 0) return 87;
     struct sockaddr_in local;
@@ -4942,10 +5069,9 @@ int main(void) {
     if (bind(listener, (struct sockaddr *)&local, sizeof(local)) == 0
         || (errno != EACCES && errno != EPERM)) return 87;
     close(listener);
-#endif
     int udp = socket(AF_INET, SOCK_DGRAM, 0);
     if (udp < 0) return 88;
-    peer.sin_port = htons(9);
+    peer.sin_port = htons(53);
     char byte = 0;
     if (sendto(udp, &byte, 1, 0, (struct sockaddr *)&peer, sizeof(peer)) < 0
         && (errno == EPERM || errno == EACCES)) return 89;
@@ -5018,6 +5144,12 @@ int main(void) {
             "tunnel" => {
                 source.push_str(
                     r#"
+    int devnull = open("/dev/null", O_RDWR);
+    if (devnull < 0) return 84;
+    close(devnull);
+    int urandom = open("/dev/urandom", O_RDONLY);
+    if (urandom < 0) return 84;
+    close(urandom);
     const char *cloudflared = getenv("ELASTOS_CLOUDFLARED_BIN");
     if (!cloudflared || cloudflared[0] != '/') return 85;
     if (run_tool(cloudflared, 0) != 0) return 85;
@@ -5039,7 +5171,6 @@ int main(void) {
     if (sendto(udp, &byte, 1, 0, (struct sockaddr *)&peer, sizeof(peer)) < 0
         && (errno == EPERM || errno == EACCES)) return 89;
     close(udp);
-#ifdef __APPLE__
     int listener = socket(AF_INET, SOCK_STREAM, 0);
     if (listener < 0) return 92;
     struct sockaddr_in local;
@@ -5049,7 +5180,6 @@ int main(void) {
     if (bind(listener, (struct sockaddr *)&local, sizeof(local)) == 0
         || (errno != EACCES && errno != EPERM)) return 92;
     close(listener);
-#endif
 "#,
                 );
             }
@@ -5070,6 +5200,14 @@ int main(void) {
                 source.push_str("if (created || (errno != EACCES && errno != EPERM)) return 84;\n");
                 source.push_str(
                     r#"
+    pthread_t thread;
+    if (pthread_create(&thread, 0, thread_ok, 0) != 0) return 93;
+    if (pthread_join(thread, 0) != 0) return 93;
+#ifdef __linux__
+    int ep = epoll_create1(0);
+    if (ep < 0) return 94;
+    close(ep);
+#endif
     int listener = socket(AF_INET, SOCK_STREAM, 0);
     if (listener < 0) return 86;
     struct sockaddr_in local;
@@ -5079,28 +5217,50 @@ int main(void) {
     local.sin_addr.s_addr = htonl(0x7f000001);
     if (bind(listener, (struct sockaddr *)&local, sizeof(local)) != 0) return 86;
     close(listener);
-#ifdef __APPLE__
+    int foreign = socket(AF_INET, SOCK_STREAM, 0);
+    if (foreign < 0) return 87;
+    local.sin_addr.s_addr = htonl(0xcb007101);
+    if (bind(foreign, (struct sockaddr *)&local, sizeof(local)) == 0
+        || (errno != EPERM && errno != EACCES)) return 87;
+    close(foreign);
+#ifdef __linux__
+    int any_addr = socket(AF_INET, SOCK_STREAM, 0);
+    if (any_addr < 0) return 87;
+    local.sin_addr.s_addr = htonl(0);
+    if (bind(any_addr, (struct sockaddr *)&local, sizeof(local)) == 0
+        || (errno != EPERM && errno != EACCES)) return 87;
+    close(any_addr);
+#endif
     int wide = socket(AF_INET, SOCK_STREAM, 0);
     if (wide < 0) return 87;
+    int wide_flags = fcntl(wide, F_GETFL);
+    if (wide_flags < 0 || fcntl(wide, F_SETFL, wide_flags | O_NONBLOCK) < 0) return 87;
     struct sockaddr_in remote;
     memset(&remote, 0, sizeof(remote));
     remote.sin_family = AF_INET;
     remote.sin_port = htons(1);
     remote.sin_addr.s_addr = htonl(0xcb007101);
-    if (connect(wide, (struct sockaddr *)&remote, sizeof(remote)) == 0
+    int wide_rc = connect(wide, (struct sockaddr *)&remote, sizeof(remote));
+    if (wide_rc == 0 || errno == EINPROGRESS || errno == ENETUNREACH
         || (errno != EPERM && errno != EACCES)) return 87;
     close(wide);
     int udp = socket(AF_INET, SOCK_DGRAM, 0);
-    if (udp < 0) return 88;
-    struct sockaddr_in peer;
-    memset(&peer, 0, sizeof(peer));
-    peer.sin_family = AF_INET;
-    peer.sin_port = htons(9);
-    peer.sin_addr.s_addr = htonl(0x7f000001);
-    char byte = 0;
-    if (sendto(udp, &byte, 1, 0, (struct sockaddr *)&peer, sizeof(peer)) >= 0
-        || (errno != EPERM && errno != EACCES)) return 89;
-    close(udp);
+#ifdef __linux__
+    if (udp >= 0 || (errno != EACCES && errno != EPERM)) return 88;
+#else
+    if (udp < 0) {
+        if (errno != EPERM && errno != EACCES) return 88;
+    } else {
+        struct sockaddr_in peer;
+        memset(&peer, 0, sizeof(peer));
+        peer.sin_family = AF_INET;
+        peer.sin_port = htons(9);
+        peer.sin_addr.s_addr = htonl(0x7f000001);
+        char byte = 0;
+        if (sendto(udp, &byte, 1, 0, (struct sockaddr *)&peer, sizeof(peer)) >= 0
+            || (errno != EPERM && errno != EACCES)) return 89;
+        close(udp);
+    }
 #endif
     if (fork() >= 0 || (errno != EPERM && errno != EACCES)) return 90;
 "#,
@@ -5111,7 +5271,21 @@ int main(void) {
         source.push_str(
             r#"
     do {
-        printf("{\"status\":\"ok\",\"data\":{\"pid\":%d}}\n", getpid());
+        if (strstr(request, "reread")) {
+#ifdef GRAPH_COORD
+            FILE *again = fopen(GRAPH_COORD, "r");
+            if (!again) return 83;
+            char text[8];
+            size_t n = fread(text, 1, sizeof(text) - 1, again);
+            fclose(again);
+            text[n] = 0;
+            printf("{\"status\":\"ok\",\"data\":{\"pid\":%d,\"text\":\"%s\"}}\n", getpid(), text);
+#else
+            return 83;
+#endif
+        } else {
+            printf("{\"status\":\"ok\",\"data\":{\"pid\":%d}}\n", getpid());
+        }
         fflush(stdout);
         if (strstr(request, "shutdown")) break;
     } while (fgets(request, sizeof(request), stdin));
@@ -5123,6 +5297,7 @@ int main(void) {
         std::fs::write(&probe, &source).unwrap();
         let binary = root.join(format!("{role}-provider"));
         let compiled = std::process::Command::new("cc")
+            .arg("-pthread")
             .arg(&probe)
             .arg("-o")
             .arg(&binary)
@@ -5205,7 +5380,16 @@ int main(void) {
         }
         .unwrap_or_else(|error| panic!("{role} did not complete Init under confinement: {error}"));
         if role == "graph" {
-            assert_eq!(std::fs::read(&coord).unwrap(), b"v1\n");
+            assert_eq!(std::fs::read(&coord).unwrap(), b"v1");
+            for text in ["v2", "v3"] {
+                std::fs::write(&coord_tmp, text).unwrap();
+                std::fs::rename(&coord_tmp, &coord).unwrap();
+                let reply = bridge
+                    .send_raw(&serde_json::json!({"op": "reread"}))
+                    .await
+                    .unwrap();
+                assert_eq!(reply["data"]["text"], text, "{role} did not see {text}");
+            }
             assert!(!outside.exists());
         }
         if role == "media" {
@@ -5309,7 +5493,21 @@ int main(void) {
         close(fd);
     } else if (errno != EACCES && errno != EPERM) return 83;
     do {
-        printf("{\"status\":\"ok\",\"data\":{\"pid\":%d}}\n", getpid());
+        if (strstr(request, "reread")) {
+#ifdef GRAPH_COORD
+            FILE *again = fopen(GRAPH_COORD, "r");
+            if (!again) return 83;
+            char text[8];
+            size_t n = fread(text, 1, sizeof(text) - 1, again);
+            fclose(again);
+            text[n] = 0;
+            printf("{\"status\":\"ok\",\"data\":{\"pid\":%d,\"text\":\"%s\"}}\n", getpid(), text);
+#else
+            return 83;
+#endif
+        } else {
+            printf("{\"status\":\"ok\",\"data\":{\"pid\":%d}}\n", getpid());
+        }
         fflush(stdout);
         if (strstr(request, "shutdown")) break;
     } while (fgets(request, sizeof(request), stdin));
