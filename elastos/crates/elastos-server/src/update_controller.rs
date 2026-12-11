@@ -135,13 +135,48 @@ fn installed_runtime(install_path: &str, current: std::io::Result<PathBuf>) -> O
     (installed == current).then_some(current)
 }
 
+// The installer owns this marker. The trusted source and the device key may
+// both be missing, so neither can determine whether a root is managed.
+#[cfg(unix)]
+fn managed_install(data: &Path) -> Result<bool> {
+    path_present(&data.join("managed-install")).context(
+        "Cannot check the managed installation marker. Check the data directory and retry setup.",
+    )
+}
+
+#[cfg(unix)]
+fn require_legacy_home_launch(data: &Path) -> Result<()> {
+    if !managed_install(data)? {
+        return Ok(());
+    }
+    let setup = "Managed Home needs its trusted source. Ask your administrator to restore it and retry setup.";
+    let sources = load_trusted_sources(data).context(setup)?;
+    sources.default_source().context(setup)?;
+
+    // The managed service client is introduced separately. A legacy controller
+    // child flag cannot grant access to a managed root.
+    bail!("Managed Home requires the ElastOS system service. Ask your administrator to set up the service before opening Home.");
+}
+
+/// Standalone Runtime commands use a separate root and identity.
+#[cfg(unix)]
+pub fn refuse_standalone_on_managed_install(data: &Path) -> Result<()> {
+    anyhow::ensure!(
+        !managed_install(data)?,
+        "This data directory belongs to managed Home. Use a separate data root for standalone serve or gateway."
+    );
+    Ok(())
+}
+
 /// `elastos home --browser` hands a pending Home restart recovery to the retained
 /// update controller, which proves the old generation gone before starting Home.
 pub fn resume_restart_recovery() -> Result<()> {
+    let data = crate::sources::default_data_dir();
+    #[cfg(unix)]
+    require_legacy_home_launch(&data)?;
     if std::env::var(HOST_ENV).as_deref() == Ok("1") {
         return Ok(());
     }
-    let data = crate::sources::default_data_dir();
     let Some(source) = load_trusted_sources(&data)?.default_source().cloned() else {
         return Ok(());
     };
@@ -874,10 +909,12 @@ fn recheck_first_start_controller_lease(data: &Path) -> Result<()> {
 
 /// Used by the existing Home browser entry. Source Homes keep their current launcher.
 pub async fn enter_browser_home(no_open: bool) -> Result<()> {
+    let data = crate::sources::default_data_dir();
+    #[cfg(unix)]
+    require_legacy_home_launch(&data)?;
     if std::env::var(HOST_ENV).as_deref() == Ok("1") {
         return Ok(());
     }
-    let data = crate::sources::default_data_dir();
     let Some(source) = load_trusted_sources(&data)?.default_source().cloned() else {
         return Ok(());
     };

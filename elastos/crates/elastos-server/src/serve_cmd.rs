@@ -23,11 +23,13 @@ pub async fn run_serve(
     capsule: Option<PathBuf>,
     cid: Option<String>,
 ) -> anyhow::Result<()> {
+    let data_dir = crate::default_data_dir();
+    #[cfg(unix)]
+    elastos_server::update_controller::refuse_standalone_on_managed_install(&data_dir)?;
     // Hold the macOS private copy before readiness, so the spawning parent can
     // return without unlinking the image this process is running.
     let _private_exec = elastos_server::host_lock::hold_running_exec_copy()?;
     crate::runtime_control::watch_gateway_owner()?;
-    let data_dir = crate::default_data_dir();
     let subordinate_host = std::env::var("ELASTOS_ALLOW_SUBORDINATE_RUNTIME_HOST")
         .ok()
         .as_deref()
@@ -680,6 +682,69 @@ mod tests {
     use elastos_runtime::primitives::audit::AuditLog;
     use elastos_server::api::middleware::{auth_middleware, shell_only_middleware, ApiState};
     use tower::ServiceExt;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gateway_entry_serve_refuses_managed_root() {
+        // run_serve reads this process's data directory. The child half proves
+        // the refusal; a suite run must not mark the real home.
+        if std::env::var_os("SERVE_MANAGED_ROOT_FIXTURE").is_some() {
+            gateway_entry_serve_managed_root().await;
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "serve_cmd::tests::gateway_entry_serve_refuses_managed_root",
+                "--nocapture",
+            ])
+            .env("HOME", home.path())
+            .env("XDG_DATA_HOME", home.path())
+            .env("SERVE_MANAGED_ROOT_FIXTURE", "1")
+            .output()
+            .unwrap();
+        let reported = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output.status.success() && reported.contains("1 passed"),
+            "{reported}"
+        );
+    }
+
+    #[cfg(unix)]
+    async fn gateway_entry_serve_managed_root() {
+        let data = crate::default_data_dir();
+        assert!(data.starts_with(PathBuf::from(std::env::var_os("HOME").unwrap())));
+        std::fs::create_dir_all(data.join("managed-install")).unwrap();
+        let key = data.join("identity/device.key");
+        for existing in [false, true] {
+            let before = existing.then(|| {
+                let secret = elastos_identity::load_or_create_device_key(&data).unwrap();
+                (
+                    std::fs::read(&key).unwrap(),
+                    elastos_identity::derive_did(&secret).1,
+                )
+            });
+            let error = run_serve("invalid".into(), data.join("storage"), None, None)
+                .await
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("separate data root"),
+                "{error:#}"
+            );
+            if let Some((bytes, did)) = before {
+                assert_eq!(std::fs::read(&key).unwrap(), bytes);
+                let secret = elastos_identity::load_or_create_device_key(&data).unwrap();
+                assert_eq!(elastos_identity::derive_did(&secret).1, did);
+            } else {
+                assert!(!key.exists());
+            }
+        }
+    }
 
     #[cfg(unix)]
     struct LoadMustNotRun;
