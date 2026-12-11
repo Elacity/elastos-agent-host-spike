@@ -1060,12 +1060,15 @@ fn provides_is_carrier(provides: &str) -> bool {
 
 fn read_manifest(bundle: &CheckedBundle) -> Option<CapsuleManifest> {
     let bytes = bundle.entry(MANIFEST_FILE)?;
-    serde_json::from_slice(bytes).ok()
+    // `ordinary_manifest` is the reader `admit_bundle_manifest` uses. The
+    // plain `CapsuleManifest` parse refuses `requires[].cid`, so a pinned
+    // bundle would look like it had no manifest.
+    ordinary_manifest(bytes).ok()
 }
 
 #[cfg(unix)]
 fn manifest_bytes_are_carrier(bytes: &[u8]) -> bool {
-    serde_json::from_slice::<CapsuleManifest>(bytes)
+    ordinary_manifest(bytes)
         .ok()
         .and_then(|manifest| manifest.provides)
         .is_some_and(|provides| provides_is_carrier(&provides))
@@ -2174,6 +2177,51 @@ pub(crate) mod tests {
         assert!(!runtime.contains("seen.get_mut"));
         let old_walker = ["fn follow", "_pin("].concat();
         assert!(!include_str!("bundle_admission.rs").contains(&old_walker));
+    }
+
+    /// The archive guard sees a Carrier whose manifest pins a dependency.
+    /// The plain `CapsuleManifest` parse refuses that pin, so this assert
+    /// fails when `manifest_bytes_are_carrier` uses it.
+    #[cfg(unix)]
+    #[test]
+    fn a_pinned_carrier_manifest_is_still_a_carrier() {
+        let mut manifest = serde_json::json!({
+            "schema": "elastos.capsule/v1",
+            "name": "carrier",
+            "version": "0.1.0",
+            "role": "provider",
+            "type": "native-provider",
+            "execution": "native-provider",
+            "runtime_abi": "elastos.provider-stdio/v1",
+            "entrypoint": "app.component.wasm",
+            "provides": "elastos://carrier",
+            "asks": [{"resource": "elastos://test/bus/probe", "actions": ["read"]}],
+            "authority": {
+                "reason": "Serve the Carrier",
+                "capabilities": [{
+                    "resource": "elastos://carrier/*",
+                    "actions": ["read"],
+                    "operations": ["get"]
+                }],
+                "audit_events": ["carrier.read"]
+            }
+        });
+        let plain = serde_json::to_vec(&manifest).unwrap();
+        assert!(manifest_bytes_are_carrier(&plain));
+        manifest["requires"] = serde_json::json!([{
+            "name": "needed",
+            "kind": "capsule",
+            "cid": CID_A
+        }]);
+        let pinned = serde_json::to_vec(&manifest).unwrap();
+        assert!(
+            serde_json::from_slice::<CapsuleManifest>(&pinned).is_err(),
+            "the plain parse refuses a pin"
+        );
+        assert!(
+            manifest_bytes_are_carrier(&pinned),
+            "a pin must not hide a Carrier from the archive record guard"
+        );
     }
 
     #[test]

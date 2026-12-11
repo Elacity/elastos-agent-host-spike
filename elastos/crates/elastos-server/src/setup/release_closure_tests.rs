@@ -462,6 +462,82 @@ async fn admit_capsule_refuses_unsigned_changed_unpinned_and_wrong_publisher_slo
     }
 }
 
+/// A Carrier admitted through `admit_capsule`'s local slot, with no
+/// `record.json`, is refused. Removing that `admit_module_record` call
+/// makes this return `Ok`, so the assertion fails.
+#[tokio::test]
+async fn admit_capsule_refuses_a_carrier_with_no_record() {
+    use crate::bundle_admission::{
+        admit_capsule, bundle_signature_path, bundle_slot, BUNDLE_WALK_BUDGET,
+    };
+
+    let data = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let manifest = serde_json::json!({
+        "schema": "elastos.capsule/v1",
+        "name": "carrier",
+        "version": "0.1.0",
+        "role": "provider",
+        "type": "native-provider",
+        "execution": "native-provider",
+        "runtime_abi": "elastos.provider-stdio/v1",
+        "entrypoint": "payload.bin",
+        "provides": "elastos://carrier",
+        "asks": [{"resource": "elastos://test/bus/probe", "actions": ["read"]}],
+        "authority": {
+            "reason": "Serve the Carrier",
+            "capabilities": [{
+                "resource": "elastos://carrier/*",
+                "actions": ["read"],
+                "operations": ["get"]
+            }],
+            "audit_events": ["carrier.read"]
+        }
+    });
+    fs::write(
+        root.path().join("capsule.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    fs::write(root.path().join("payload.bin"), b"original").unwrap();
+    let cid: elastos_bundle_identity::LabCid = crate::stage_cmd::bundle_cid(root.path())
+        .unwrap()
+        .parse()
+        .unwrap();
+    let slot = bundle_slot(data.path(), &cid);
+    copy_dir_recursive(root.path(), &slot).unwrap();
+    let archive = pack_manifest(&manifest, &[("payload.bin", b"original")]);
+    let checksum = format!("sha256:{:x}", sha2::Sha256::digest(&archive));
+    let components = serde_json::to_vec(&serde_json::json!({
+        "external": {"root": {"platforms": {(detect_platform()): {
+            "release_path": "root.tar.gz",
+            "install_path": "capsules/root",
+            "extract_path": "pkg",
+            "checksum": checksum,
+            "size": archive.len(),
+            "cid": catalog_head_cid(&archive).unwrap(),
+            "bundle_cid": cid.to_string()
+        }}}},
+        "profiles": {}, "capsules": {}
+    }))
+    .unwrap();
+    let admission = crate::capsule_record::test_release_admission(&components, 72);
+    let pins = admission.pins.as_deref().unwrap();
+    let row = pins.resolve("root", false).unwrap();
+    fs::write(
+        bundle_signature_path(data.path(), &cid),
+        crate::bundle_admission::tests::signed(
+            &cid.to_string(),
+            &crate::bundle_admission::tests::key(71),
+        ),
+    )
+    .unwrap();
+    let error = admit_capsule((&cid).into(), pins, &row, BUNDLE_WALK_BUDGET, data.path())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "bundle_record_missing", "{error}");
+}
+
 #[tokio::test]
 async fn admit_capsule_folder_shares_one_budget_with_both_pinned_hops() {
     use crate::bundle_admission::{

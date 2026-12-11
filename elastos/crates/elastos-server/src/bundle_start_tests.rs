@@ -5308,6 +5308,25 @@ fn carrier_manifest() -> serde_json::Value {
     manifest
 }
 
+/// [`carrier_manifest`] plus one capsule pin. The plain `CapsuleManifest`
+/// parse refuses `requires[i].cid`, so a reader that uses it sees no manifest.
+fn carrier_manifest_pinning(dependency: &str, cid: &str) -> serde_json::Value {
+    let mut manifest = carrier_manifest();
+    manifest["requires"] = serde_json::json!([{
+        "name": dependency,
+        "kind": "capsule",
+        "cid": cid
+    }]);
+    manifest
+}
+
+/// Stage an unpinned component the pinned Carrier can name. It has no record
+/// and its `provides` is not Carrier, so the record check admits it.
+async fn stage_pin(home: &Home, key: &SigningKey) -> String {
+    home.staged("needed", &manifest("needed"), &quiet_component(), key)
+        .await
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::Digest;
     hex::encode(sha2::Sha256::digest(bytes))
@@ -5398,9 +5417,10 @@ async fn carrier_bundle_record_over_other_bytes_is_refused() {
     );
 }
 
-/// `creator_did` must be the bundle signer. The hash test stays green if
-/// this compare is skipped, because that fixture's `creator_did` is the
-/// signer and its hash still mismatches.
+/// `creator_did` must be the bundle signer. Skipping this compare still
+/// leaves `carrier_bundle_record_over_other_bytes_is_refused` passing,
+/// because that fixture's creator is the signer and its hash still
+/// mismatches. This test is the one that fails when the compare is removed.
 ///
 /// Falsifier: remove the `creator_did` compare. This test asserts `Err`,
 /// so that removal makes the assertion fail.
@@ -5503,6 +5523,100 @@ async fn provider_bundle_record_over_other_bytes_is_refused() {
         refusal_code(&admitted),
         Err("bundle_record_hash_mismatch"),
         "{admitted:?}"
+    );
+}
+
+/// A Carrier that pins a staged dependency and has no `record.json` is
+/// refused. The pin is a bundle this Home has already staged, so the rest of
+/// admission succeeds. On a tree whose manifest read is the plain
+/// `CapsuleManifest` parse, the pin makes that read return none, the
+/// missing-record check is skipped, and this fixture is admitted: the
+/// assertion of `Err` fails.
+///
+/// Falsifier: skip the missing-record refusal for a parsed Carrier. This
+/// test asserts `Err`, so that skip makes the assertion fail.
+#[tokio::test]
+async fn pinned_carrier_bundle_without_a_record_is_refused() {
+    let publisher = key(217);
+    let home = Home::trusting(&[&publisher]).await;
+    let pin = stage_pin(&home, &publisher).await;
+    let folder = write_bundle(
+        &home,
+        "carrier-pinned-none",
+        &carrier_manifest_pinning("needed", &pin),
+        b"carrier-binary-b",
+        None,
+    );
+    let admitted = admit_staged(&home, &folder, &publisher).await;
+    assert_eq!(
+        refusal_code(&admitted),
+        Err("bundle_record_missing"),
+        "a pinned Carrier with no record is admitted when the pin hides the manifest: {admitted:?}"
+    );
+}
+
+/// A pinned bundle whose `record.json` names the bytes it ships is admitted.
+/// On a tree whose manifest read is the plain `CapsuleManifest` parse, the
+/// pin makes that read return none and admission returns
+/// `bundle_record_unparsed` even though `capsule.json` is present: this
+/// `expect` fails.
+///
+/// Removing the hash compare would not turn this success into a failure.
+/// `pinned_bundle_record_over_other_bytes_is_refused` is that falsifier.
+#[tokio::test]
+async fn pinned_bundle_record_over_its_own_bytes_is_admitted() {
+    let publisher = key(218);
+    let home = Home::trusting(&[&publisher]).await;
+    let pin = stage_pin(&home, &publisher).await;
+    let shipped = b"carrier-binary-b";
+    let record = module_record(
+        "carrier",
+        &did(&publisher.verifying_key()),
+        &sha256_hex(shipped),
+    );
+    let folder = write_bundle(
+        &home,
+        "carrier-pinned-own",
+        &carrier_manifest_pinning("needed", &pin),
+        shipped,
+        Some(&record),
+    );
+    admit_staged(&home, &folder, &publisher)
+        .await
+        .expect("a pinned bundle whose record matches its binary is admitted");
+}
+
+/// A pinned bundle whose `record.json` names other bytes is refused with
+/// `bundle_record_hash_mismatch`. On a tree whose manifest read is the plain
+/// `CapsuleManifest` parse, the pin makes that read return none and the code
+/// is `bundle_record_unparsed`: this assertion fails.
+///
+/// Falsifier: remove the `module_sha256` compare. This test asserts `Err`,
+/// so that removal makes the assertion fail.
+#[tokio::test]
+async fn pinned_bundle_record_over_other_bytes_is_refused() {
+    let publisher = key(219);
+    let home = Home::trusting(&[&publisher]).await;
+    let pin = stage_pin(&home, &publisher).await;
+    let named = b"carrier-binary-a";
+    let shipped = b"carrier-binary-b";
+    let record = module_record(
+        "carrier",
+        &did(&publisher.verifying_key()),
+        &sha256_hex(named),
+    );
+    let folder = write_bundle(
+        &home,
+        "carrier-pinned-other",
+        &carrier_manifest_pinning("needed", &pin),
+        shipped,
+        Some(&record),
+    );
+    let admitted = admit_staged(&home, &folder, &publisher).await;
+    assert_eq!(
+        refusal_code(&admitted),
+        Err("bundle_record_hash_mismatch"),
+        "a pinned record over other bytes is unparsed when the pin hides the manifest: {admitted:?}"
     );
 }
 
