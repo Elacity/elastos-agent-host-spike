@@ -280,4 +280,8 @@
 # This PR's measured Runtime growth is 378 (14175 on its side, from the
 # 13797 baseline those notes start at: +174 +111 +12 +81). 16921 + 378
 # = 17299, which is the count on this merged tree.
-17299
+# +19: forward the verified engine weight descriptor and pin its regular inode
+# in Linux Landlock. Measured with scripts/core-size.py (16921 -> 16940).
+# Merge of P2-8 slice 4 with main 1423f3746: core-size.py --check
+# measured 17299 + 19 = 17318 code lines on the merged tree.
+17318

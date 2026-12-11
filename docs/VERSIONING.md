@@ -386,8 +386,8 @@ copy installed from this source.
 The seed only answers requests. It serves three Carrier ops: `release_head`
 (the signed head), `content_fetch` (any object by CID, from its Kubo pins) and
 `file` (a file by name, for older Homes and for parts without a CID). It keeps
-every published release pinned, so Undo and older Homes keep working. It does
-not push or notify anything. How Homes check and install is in
+every published release pinned, so supported Undo targets and upgrades from
+older Homes stay available. For the update procedure, see
 [INSTALL.md](INSTALL.md#how-updates-reach-your-home).
 
 Upgrading the seed Runtime itself is rare. Use the same independent approval and run the workflow with
@@ -450,6 +450,19 @@ with the URL built from the gateway the Home was installed from and quoted as
 one shell word. Older updaters (alpha.15 and earlier) say the publisher's signed
 release is not valid for this Home.
 
+## Verified executable starts
+
+Before a verified start, Runtime checks the executable bytes against the
+expected digest. Linux executes the open file. macOS checks a private copy
+before executing it. For recovery of an older macOS release, Runtime checks
+and uses the installed executable so the older release sees its installed
+path and mode.
+
+The digest check confirms the bytes that Runtime read. It does not make
+those bytes immutable. On Linux and macOS, another process with the same UID
+can change the bytes that exec reads after the check. Verified starts do not
+provide isolation from other processes that run under the same UID.
+
 ## Withdraw a bad release
 
 A published release cannot be taken back: Homes refuse a lower version unless
@@ -473,7 +486,12 @@ newer good one.
    return to the last good release before N+2 is out with
    `elastos update --rollback-to <last good head CID>` (see
    [Undo an update](INSTALL.md#undo-an-update)). It then updates to N+2 normally.
-   Explicit rollback accepts an older signed release that predates capsule records and verifies each capsule record list the release carries.
+   Undo can restore a release that predates v2 capsule records. The current
+   Runtime verifies the signed head and release, the target platform and
+   version, and the artifact digests before it commits the rollback. When you
+   start the restored Runtime, it applies its own capsule admission rules.
+   The current Runtime still requires v2 pins for a capsule launch or a
+   restart claimed by update or recovery.
    Add a comment on #93 when N+2 is published.
 
 The seed keeps N pinned, like every published release; nothing is unpinned.

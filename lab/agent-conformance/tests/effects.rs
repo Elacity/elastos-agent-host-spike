@@ -51,6 +51,7 @@ fn assert_refusal_as(
     bus_error: &str,
 ) -> std::process::Output {
     use agent_conformance::harness::{Launch, RunningInstances};
+    common::admit_operator_platform();
     let _serial = EFFECT_RUN.lock().unwrap_or_else(|error| error.into_inner());
     let bytes = build_probe(effect, 1);
     let runtime = runtime_under_test().unwrap_or_else(|reason| probe::skipped(reason));
@@ -259,6 +260,7 @@ fn exercise_fixture_read(effect: Effect, granted: bool) {
 
 fn exercise_read(effect: Effect, outcome: ReadOutcome, require_live_grants: bool) {
     use agent_conformance::harness::{Launch, RunningInstances};
+    common::admit_operator_platform();
     let _serial = EFFECT_RUN.lock().unwrap_or_else(|error| error.into_inner());
     let instances = matches!(
         outcome,
@@ -886,6 +888,7 @@ impl SessionBinding {
 fn exercise_session_binding(
     binding: SessionBinding,
 ) -> Result<Option<grants::AgentRecord>, &'static str> {
+    common::admit_operator_platform();
     let _serial = EFFECT_RUN.lock().unwrap_or_else(|error| error.into_inner());
     let runtime = runtime_under_test().unwrap_or_else(|reason| probe::skipped(reason));
     let provider = agent_conformance::runtime::localhost_provider_under_test()
