@@ -4593,6 +4593,48 @@ async fn home_browser_no_open_ready_recovery_initial_start_keeps_choice() {
 }
 
 #[test]
+fn installed_home_low_space_faults_exit_nonzero() {
+    let _heavy = crate::test_support::enter_heavy_test_blocking();
+    let scratch = tempfile::tempdir().unwrap();
+    for step in ["bootstrap", "prepare", "receipt"] {
+        for no_open in [false, true] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "update_controller::tests::installed_home_low_space_retry_fixture",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env("TMPDIR", scratch.path())
+                .env("QUIET_START_SPACE_STEP", step)
+                .env("QUIET_START_SPACE_NO_OPEN", if no_open { "1" } else { "0" })
+                .env("QUIET_START_SPACE_EXIT", "1")
+                .output()
+                .unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(1),
+                "{step}, no_open={no_open}: {output:?}"
+            );
+            assert!(
+                !String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .any(|line| line == "controller started with receipt"),
+                "{step}, no_open={no_open}: low space must stop before the controller: {output:?}"
+            );
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            let quiet_flag = if no_open { " --no-open" } else { "" };
+            assert!(
+                stderr.contains(&format!(
+                    "Free some disk space and run `elastos home --browser{quiet_flag}` again."
+                )),
+                "{step}, no_open={no_open}: {stderr}"
+            );
+        }
+    }
+}
+
+#[test]
 fn installed_home_refuses_low_space_then_retries_through_controller() {
     let _heavy = crate::test_support::enter_heavy_test_blocking();
     let scratch = tempfile::tempdir().unwrap();
@@ -4708,6 +4750,11 @@ printf '\ncontroller started with receipt\n'
     assert_eq!(fs::read(key_path).unwrap(), key_bytes);
     let current = elastos_identity::load_or_create_device_key(&fixture.data).unwrap();
     assert_eq!(elastos_identity::derive_did(&current).1, did);
+    // The failed launch ends here. A later start, after the fault is gone,
+    // is the recovery below.
+    if std::env::var("QUIET_START_SPACE_EXIT").as_deref() == Ok("1") {
+        std::process::exit(1);
+    }
     // Clear the injected fault and retry the same installation. A successful
     // controller exec replaces this fixture process.
     panic!("retry did not execute the controller: {:?}", launch(false));

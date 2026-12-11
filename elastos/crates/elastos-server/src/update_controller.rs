@@ -907,6 +907,26 @@ fn recheck_first_start_controller_lease(data: &Path) -> Result<()> {
     Ok(())
 }
 
+/// When `ELASTOS_HOME_LOW_SPACE_FAULT` names this step, the step returns ENOSPC.
+/// Any other value leaves the step on its normal path.
+///
+/// `cargo test` builds this binary with debug assertions, so the real-binary
+/// exit test can inject the fault. A release build does not compile the read.
+#[cfg(debug_assertions)]
+fn injected_home_low_space_fault(step: &str) -> Result<()> {
+    if std::env::var("ELASTOS_HOME_LOW_SPACE_FAULT").as_deref() == Ok(step) {
+        Err(storage_full_error().into())
+    } else {
+        Ok(())
+    }
+}
+
+/// Release builds have no environment fault injection for this step.
+#[cfg(not(debug_assertions))]
+fn injected_home_low_space_fault(_step: &str) -> Result<()> {
+    Ok(())
+}
+
 /// Used by the existing Home browser entry. Source Homes keep their current launcher.
 pub async fn enter_browser_home(no_open: bool) -> Result<()> {
     let data = crate::sources::default_data_dir();
@@ -935,17 +955,24 @@ pub async fn enter_browser_home(no_open: bool) -> Result<()> {
                 &data,
                 &binary,
                 &source,
-                controller_directory,
+                |root| {
+                    injected_home_low_space_fault("bootstrap")?;
+                    controller_directory(root)
+                },
                 acquire_lease,
                 crate::install_transaction::InstallationGuard::acquire,
             )
         },
         |directory, binary, expected| {
             prepare_controller(directory, binary, expected, |path, needed| {
+                injected_home_low_space_fault("prepare")?;
                 crate::install_transaction::require_controller_update_space(path, needed)
             })
         },
-        write_private,
+        |path, receipt| {
+            injected_home_low_space_fault("receipt")?;
+            write_private(path, receipt)
+        },
     )
 }
 
@@ -3179,4 +3206,46 @@ fn windows_refuses_controller_before_creating_state() {
         Some(std::io::ErrorKind::Unsupported)
     );
     assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn release_hook_does_not_read_the_low_space_fault_env() {
+    let source = include_str!("update_controller.rs");
+    let production = source
+        .split("#[cfg(test)]\npub(crate) mod tests;")
+        .next()
+        .expect("production source");
+    let name = "ELASTOS_HOME_LOW_SPACE_FAULT";
+    let debug_at = production
+        .find("#[cfg(debug_assertions)]\nfn injected_home_low_space_fault")
+        .expect("debug fault hook");
+    let release_at = production
+        .find("#[cfg(not(debug_assertions))]\nfn injected_home_low_space_fault")
+        .expect("release fault hook");
+    assert!(debug_at < release_at);
+    let debug_fn = &production[debug_at..release_at];
+    assert_eq!(debug_fn.matches(name).count(), 1);
+    assert_eq!(
+        debug_fn.matches("std::env::var").count(),
+        1,
+        "debug hook must read the fault variable once"
+    );
+    let release = &production[release_at..];
+    let release_end = release.find("\n}\n").expect("release fault hook end");
+    let release_fn = &release[..release_end];
+    assert!(
+        !release_fn.contains(name),
+        "release hook names the fault variable"
+    );
+    assert!(
+        !release_fn.contains("env::"),
+        "release hook reads the environment"
+    );
+    assert!(
+        !release[release_end..].contains(name),
+        "fault variable appears after the release hook"
+    );
+    let read = format!("std::env::var(\"{name}\")");
+    assert_eq!(production.matches(read.as_str()).count(), 1);
 }
