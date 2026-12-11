@@ -231,7 +231,7 @@ pub(super) fn start_generic(
     } = spec;
     let mut env = None;
     let (prepared, verified) = match engine {
-        Some((authority, inputs, staged)) => {
+        Some((authority, inputs, staged, weight_fd)) => {
             let mut verified = executable
                 .verify_at_spawn()
                 .map_err(LaunchError::BeforeFork)?;
@@ -261,7 +261,7 @@ pub(super) fn start_generic(
                 );
             }
             let prepared = landlock_plan::with_interpreter_fd(verified.fd(), || {
-                preexec_installer::prepare_engine(authority, &inputs)
+                preexec_installer::prepare_engine(authority, &inputs, weight_fd)
             })
             .map_err(LaunchError::BeforeFork)?;
             (prepared, verified)

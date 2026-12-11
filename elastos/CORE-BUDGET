@@ -266,4 +266,9 @@
 # +31: a live same-scheme provider update hands the registry claim from the
 # predecessor bundle to the successor in one write. Measured 16928 -> 16959
 # with python3 scripts/core-size.py.
-16959
+# +19: forward the verified engine weight descriptor and pin its regular inode
+# in Linux Landlock. Measured with scripts/core-size.py (16921 -> 16940).
+# Merge of origin/spike/agent-host (1423f3746) into P2-10 S6: measured
+# 16978 production lines with scripts/core-size.py (16940 on main plus
+# 38 from S6: 7 for the owner snapshot and 31 for the claim transfer).
+16978

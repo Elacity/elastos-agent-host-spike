@@ -1,6 +1,6 @@
 //! Tests of the start by CID. Each row goes through `Runtime::run_by_bundle`
 //! (or its observed form, which only adds the moment after each walk and a
-//! budget a test can reach) on a bundle put into the store by `stage_bundle`,
+//! budget a test can reach) on a staged bundle or a planted older slot,
 //! and asserts the exact code of a refusal. The bundles are built here; their CIDs come from the crate,
 //! whose own vectors the lab's suite and the staging tests hold to recorded
 //! values. Signatures are made by hand (`bundle_admission::tests::signed`).
@@ -178,6 +178,30 @@ impl Home {
     ) -> String {
         let folder = self.bundle(folder, manifest, component);
         self.stage(&folder, key).await
+    }
+
+    /// Put an older slot in the store to test refusals at start independently
+    /// of the admission checks that now prevent staging it.
+    fn plant_slot(
+        &self,
+        folder: &str,
+        manifest: &str,
+        component: &[u8],
+        key: &SigningKey,
+    ) -> String {
+        let folder = self.bundle(folder, manifest, component);
+        let cid = bundle_cid(&folder).unwrap();
+        let parsed = cid.parse().unwrap();
+        let slot = bundle_slot(&self.data(), &parsed);
+        fs::create_dir_all(&slot).unwrap();
+        fs::copy(folder.join("capsule.json"), slot.join("capsule.json")).unwrap();
+        fs::copy(folder.join(ENTRYPOINT), slot.join(ENTRYPOINT)).unwrap();
+        fs::write(
+            bundle_signature_path(&self.data(), &parsed),
+            signed(&cid, key),
+        )
+        .unwrap();
+        cid
     }
 
     /// Start by CID under `budget`: the name that ran or the refusal, and
@@ -2227,9 +2251,7 @@ async fn a_pinned_bundle_that_is_not_in_the_store_refuses_the_start() {
     let home = Home::trusting(&[&publisher]).await;
     let absent = "bafybeibc5wcwbtdmjt7qbwbi2rfqvfcfzumivqsoct2ekdqeec2yodqy7q";
     let needs = manifest_pinning("needs", &[("needed", absent)]);
-    let root = home
-        .staged("needs", &needs, &quiet_component(), &publisher)
-        .await;
+    let root = home.plant_slot("needs", &needs, &quiet_component(), &publisher);
 
     let (result, walked) = home.run_watched(&root, None, BUNDLE_WALK_BUDGET).await;
     let refusal = result.unwrap_err();
@@ -2439,6 +2461,35 @@ async fn a_pinned_bundle_is_held_to_every_check_the_asked_one_is() {
     assert_eq!(home.calls(), Vec::new());
 }
 
+#[tokio::test]
+async fn a_valid_closed_bundle_stages_its_slot_and_signature_and_starts() {
+    let publisher = key(66);
+    let home = Home::trusting(&[&publisher]).await;
+    let quiet = quiet_component();
+    let member = home
+        .staged("member", &manifest("member"), &quiet, &publisher)
+        .await;
+    let root_manifest = manifest_pinning("closed", &[("member", &member)]);
+    let root = home
+        .staged("closed", &root_manifest, &quiet, &publisher)
+        .await;
+    let cid = root.parse().unwrap();
+    let slot = bundle_slot(&home.data(), &cid);
+    assert_eq!(
+        fs::read(slot.join("capsule.json")).unwrap(),
+        root_manifest.as_bytes()
+    );
+    assert_eq!(fs::read(slot.join(ENTRYPOINT)).unwrap(), quiet);
+    assert_eq!(
+        fs::read(bundle_signature_path(&home.data(), &cid)).unwrap(),
+        signed(&root, &publisher)
+    );
+    assert_eq!(
+        home.run(&root, None).await.unwrap(),
+        ("closed".to_owned(), did(&publisher.verifying_key()))
+    );
+}
+
 /// C-name. The bundle staged under a pin must be called what the
 /// requirement that pins it is called. The control pins the same bundle
 /// under its own name.
@@ -2451,7 +2502,7 @@ async fn the_bundle_under_a_pin_carries_the_requirements_name() {
         .staged("other", &manifest("other"), &quiet, &publisher)
         .await;
     let wrong = manifest_pinning("wrong", &[("needed", &member)]);
-    let wrong = home.staged("wrong", &wrong, &quiet, &publisher).await;
+    let wrong = home.plant_slot("wrong", &wrong, &quiet, &publisher);
     let refusal = home.run(&wrong, None).await.unwrap_err();
     assert_eq!(
         refusal,
@@ -2497,7 +2548,7 @@ async fn a_requirement_without_a_pin_or_with_an_odd_name_refuses_the_start() {
     ];
     for (name, requires) in rows {
         let unpinned = manifest_with(name, "requires", requires);
-        let root = home.staged(name, &unpinned, &quiet, &publisher).await;
+        let root = home.plant_slot(name, &unpinned, &quiet, &publisher);
         let (result, walked) = home.run_watched(&root, None, BUNDLE_WALK_BUDGET).await;
         let refusal = result.unwrap_err();
         assert_eq!(
@@ -2515,7 +2566,7 @@ async fn a_requirement_without_a_pin_or_with_an_odd_name_refuses_the_start() {
     {
         let name = format!("odd-{row}");
         let root = manifest_pinning(&name, &[(odd, &member)]);
-        let root = home.staged(&name, &root, &quiet, &publisher).await;
+        let root = home.plant_slot(&name, &root, &quiet, &publisher);
         let (result, walked) = home.run_watched(&root, None, BUNDLE_WALK_BUDGET).await;
         let refusal = result.unwrap_err();
         assert_eq!(
@@ -2529,9 +2580,9 @@ async fn a_requirement_without_a_pin_or_with_an_odd_name_refuses_the_start() {
 
     // A pinned bundle's own manifest is held to the same rule.
     let inner = manifest_with("inner", "requires", serde_json::json!([loose]));
-    let inner = home.staged("inner", &inner, &quiet, &publisher).await;
+    let inner = home.plant_slot("inner", &inner, &quiet, &publisher);
     let outer = manifest_pinning("outer", &[("inner", &inner)]);
-    let outer = home.staged("outer", &outer, &quiet, &publisher).await;
+    let outer = home.plant_slot("outer", &outer, &quiet, &publisher);
     assert_eq!(
         home.run(&outer, None).await.unwrap_err(),
         under(
@@ -2822,7 +2873,12 @@ async fn a_closure_is_limited_in_depth_and_in_number() {
     for level in (1..5).rev() {
         let (name, below) = (format!("n{level}"), format!("n{}", level + 1));
         let pinning = manifest_pinning(&name, &[(&below, chain.last().unwrap())]);
-        chain.push(home.staged(&name, &pinning, &quiet, &publisher).await);
+        let cid = if level == 1 {
+            home.plant_slot(&name, &pinning, &quiet, &publisher)
+        } else {
+            home.staged(&name, &pinning, &quiet, &publisher).await
+        };
+        chain.push(cid);
     }
     chain.reverse();
     let (ran, walked) = home.run_watched(&chain[1], None, BUNDLE_WALK_BUDGET).await;
@@ -2855,9 +2911,7 @@ async fn a_closure_is_limited_in_depth_and_in_number() {
     assert_eq!(ran.unwrap(), "sixteen");
     assert_eq!(walked.len(), 16);
     let seventeen = manifest_pinning("seventeen", &pins);
-    let seventeen = home
-        .staged("seventeen", &seventeen, &quiet, &publisher)
-        .await;
+    let seventeen = home.plant_slot("seventeen", &seventeen, &quiet, &publisher);
     let (result, walked) = home.run_watched(&seventeen, None, BUNDLE_WALK_BUDGET).await;
     let refusal = result.unwrap_err();
     assert_eq!(refusal, under("m16", BundleRefusal::ClosureTooMany));
@@ -2950,7 +3004,7 @@ async fn a_bundle_two_pins_reach_is_checked_and_counted_once() {
     // The second reach under another name. `left` reaches the shared bundle
     // first, as `shared`; the root then pins the same bundle as `alias`.
     let alias = manifest_pinning("alias-root", &[("left", &left_cid), ("alias", &shared_cid)]);
-    let alias = home.staged("alias-root", &alias, &quiet, &publisher).await;
+    let alias = home.plant_slot("alias-root", &alias, &quiet, &publisher);
     let (result, walked) = home.run_watched(&alias, None, BUNDLE_WALK_BUDGET).await;
     assert_eq!(
         result.unwrap_err(),
@@ -2980,7 +3034,7 @@ async fn a_bundle_two_pins_reach_is_checked_and_counted_once() {
         [&at_four, &shared_cid, &b, &c]
     );
     let at_five = manifest_pinning("at-five", &[("shared", &shared_cid), ("a", &a)]);
-    let at_five = home.staged("at-five", &at_five, &quiet, &publisher).await;
+    let at_five = home.plant_slot("at-five", &at_five, &quiet, &publisher);
     let (result, walked) = home.run_watched(&at_five, None, BUNDLE_WALK_BUDGET).await;
     assert_eq!(
         result.unwrap_err(),
@@ -2994,9 +3048,7 @@ async fn a_bundle_two_pins_reach_is_checked_and_counted_once() {
     // the long way first, the pin at depth 5 is the first reach of `shared`,
     // and it is refused the same.
     let long_first = manifest_pinning("long-first", &[("a", &a), ("shared", &shared_cid)]);
-    let long_first = home
-        .staged("long-first", &long_first, &quiet, &publisher)
-        .await;
+    let long_first = home.plant_slot("long-first", &long_first, &quiet, &publisher);
     let (result, walked) = home
         .run_watched(&long_first, None, BUNDLE_WALK_BUDGET)
         .await;
@@ -3044,7 +3096,11 @@ async fn a_bundle_two_pins_reach_is_checked_and_counted_once() {
                 .collect();
             let name = format!("{order}-{levels}");
             let root = manifest_pinning(&name, &pins);
-            let root = home.staged(&name, &root, &quiet, &publisher).await;
+            let root = if refused {
+                home.plant_slot(&name, &root, &quiet, &publisher)
+            } else {
+                home.staged(&name, &root, &quiet, &publisher).await
+            };
             let (result, walked) = home.run_watched(&root, None, BUNDLE_WALK_BUDGET).await;
             match refused {
                 true => assert_eq!(
@@ -3134,9 +3190,7 @@ async fn one_reading_of_trust_judges_every_bundle_of_a_start() {
 
     // A start that is refused part-way lets its reading go too.
     let missing = manifest_pinning("lonely", &[("gone", crate::bundle_admission::tests::CID_A)]);
-    let missing = home
-        .staged("lonely", &missing, &quiet_component(), &publisher)
-        .await;
+    let missing = home.plant_slot("lonely", &missing, &quiet_component(), &publisher);
     assert_eq!(code(home.run(&missing, None).await), "bundle_missing");
     assert!(home.runtime.trust_can_change_now());
 }
@@ -3431,10 +3485,15 @@ async fn each_kind_of_bundle_has_its_places_and_no_other() {
         "bundle_member_kind_refused: a page is not started by its own CID"
     );
     // A page: exactly one pin, and it is a program.
-    let over = |page: String| {
-        let (home, staged) = (&home, &staged);
+    let over = |page: String, exceeds_stage_depth: bool| {
+        let (home, staged, bytes, publisher) = (&home, &staged, &bytes, &publisher);
         async move {
-            let cid = staged("over", content_manifest("over", &[("page", &page)])).await;
+            let manifest = content_manifest("over", &[("page", &page)]);
+            let cid = if exceeds_stage_depth {
+                home.plant_slot("over", &manifest.to_string(), bytes, publisher)
+            } else {
+                staged("over", manifest).await
+            };
             home.run(&cid, None).await.unwrap_err().to_string()
         }
     };
@@ -3447,13 +3506,15 @@ async fn each_kind_of_bundle_has_its_places_and_no_other() {
     ] {
         let page = staged("page", page_manifest("page", &pins)).await;
         assert_eq!(
-            over(page).await,
+            over(page, false).await,
             format!("bundle_viewer_core_invalid: the viewer pins {count} bundles, not its one program (requirement page)")
         );
     }
     for (name, pinned, found) in [("pictures", &content, "content"), ("page", &page, "a page")] {
         let outer = staged("page", page_manifest("page", &[(name, pinned)])).await;
-        let refusal = over(outer).await;
+        // The outer page pinning content also puts its core at depth five.
+        // Plant that outer root so start can report the earlier kind error.
+        let refusal = over(outer, name == "pictures").await;
         let expected = format!("bundle_viewer_core_invalid: the viewer pins {found}, not a program (requirement {name})");
         assert!(refusal.starts_with(&expected), "{refusal}");
     }
@@ -3469,7 +3530,7 @@ async fn each_kind_of_bundle_has_its_places_and_no_other() {
     for (key, value) in [("asks", ask), ("interfaces", interface)] {
         let mut asking = page_manifest("page", &[("core", &program)]);
         asking[key] = value;
-        let refusal = over(staged("page", asking).await).await;
+        let refusal = over(staged("page", asking).await, false).await;
         assert_eq!(
             refusal,
             format!("bundle_manifest_field_refused: {key} (requirement page)")
