@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""Exercise the booking runner without a real Home or signed release."""
+import importlib.util
+import json
+from pathlib import Path
+import shutil
+import tempfile
+import unittest
+from unittest.mock import patch
+
+spec = importlib.util.spec_from_file_location(
+    "booking", Path(__file__).with_name("core1-booking-run.py"))
+booking = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(booking)
+
+
+class BookingTest(unittest.TestCase):
+    def test_census_keeps_unmerged_rows_skipped(self):
+        rows = booking.census()
+        self.assertEqual([str(n) for n in range(1, 14)] + ["VM"],
+                         [row["row"] for row in rows])
+        self.assertEqual(["5", "6", "VM"],
+                         [row["row"] for row in rows if row["status"] != "SKIP"])
+        self.assertEqual("#2089", rows[0]["pr"])
+        self.assertEqual("#2085", rows[4]["pr"])
+        self.assertEqual("#2081", rows[5]["pr"])
+
+    def test_refusal_needs_the_right_error_and_unchanged_store(self):
+        for case, expected in booking.REFUSALS.items():
+            for code, line, after, status in (
+                (1, "Error: " + expected + " details", None, "PASS"),
+                (1, "Error: something else", None, "FAIL"),
+                (1, "Error: " + expected + " details", {".": [0, None]}, "FAIL"),
+                (0, expected, None, "FAIL"),
+                (-9, expected, None, "FAIL"),
+                (None, expected, None, "FAIL"),
+            ):
+                with self.subTest(case=case, code=code, line=line, after=after):
+                    observed = dict(returncode=code, stderr=line)
+                    self.assertEqual(status, booking.outcome(
+                        case, observed, None, after, "ba", "")["status"])
+
+    def test_acceptance_needs_files_not_only_success_output(self):
+        accepted = {"returncode": 0, "stdout": '{"cid":"ba","files_written":true}'}
+        store = {".": [0, None], "ba": [0, None],
+                 "ba/index.html": [0, "body"], "ba.sig.json": [0, "sig"]}
+        for state, status in (
+            (store, "PASS"),
+            (None, "FAIL"),
+            ({**store, "ba/index.html": [0, "different"]}, "FAIL"),
+            ({**store, "ba.sig.json": [0, "different"]}, "FAIL"),
+            ({**store, "unrelated": [0, "unexpected"]}, "FAIL"),
+        ):
+            self.assertEqual(status, booking.outcome(
+                "clean", accepted, None, state, "ba", "sig", {"index.html": "body"})["status"])
+
+    def test_staging_order_and_byte_change(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            clean = root / "clean"
+            unpinned = root / "unpinned"
+            (clean / "browser").mkdir(parents=True)
+            original = b"fixture"
+            (clean / "browser/index.html").write_bytes(original)
+            (clean / "capsule.json").write_text('{"type":"web-projection"}')
+            shutil.copytree(clean, unpinned)
+            (unpinned / "capsule.json").write_text(json.dumps({
+                "type": "web-projection", "requires": [{"kind": "capsule", "name": "dep"}],
+            }))
+            for label, cid, publisher in (
+                ("clean", "ba", "a"), ("wrong-publisher", "ba", "b"), ("unpinned", "bc", "a"),
+            ):
+                (root / (label + ".sig.json")).write_text(json.dumps({
+                    "cid": cid, "signer_did": "did:key:" + publisher,
+                }))
+            store = root / "capsules/by-cid"
+            calls = []
+
+            def fake(argv, _env, _home):
+                folder = argv[2]
+                cid = {"clean": "ba", "changed-byte": "bb", "unpinned": "bc"}[folder.name]
+                if len(argv) == 3:
+                    return dict(returncode=0, stdout=json.dumps(dict(cid=cid)))
+                signature = argv[4]
+                calls.append((folder.name, signature.name))
+                self.assertFalse(store.exists())
+                if folder.name == "changed-byte":
+                    self.assertEqual(bytes([original[0] ^ 1]) + original[1:],
+                                     (folder / "browser/index.html").read_bytes())
+                    self.assertEqual(original, (clean / "browser/index.html").read_bytes())
+                    case = "changed-byte"
+                elif signature.name != "clean.sig.json":
+                    case = signature.name.removesuffix(".sig.json")
+                else:
+                    shutil.copytree(folder, store / cid)
+                    shutil.copyfile(signature, store / (cid + ".sig.json"))
+                    return dict(returncode=0, stdout='{"cid":"ba","files_written":true}')
+                return dict(returncode=1, stderr="Error: " + booking.REFUSALS[case])
+
+            row = booking.census()[4]
+            with patch.object(booking, "command", fake):
+                booking.stage("elastos", root, root, root, root, {}, row)
+            self.assertEqual("PASS", row["status"])
+            self.assertEqual(["changed-byte", "wrong-publisher", "unpinned", "clean"],
+                             [case["case"] for case in row["cases"]])
+            self.assertEqual([("changed-byte", "clean.sig.json"), ("clean", "wrong-publisher.sig.json"),
+                              ("unpinned", "unpinned.sig.json"), ("clean", "clean.sig.json")], calls)
+
+    def test_receipts_do_not_turn_skips_into_passes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / "receipt"
+            receipt = {"rows": booking.census()}
+            booking.write_receipts(out, receipt)
+            self.assertEqual(receipt, json.loads((out / "receipt.json").read_text()))
+            self.assertIn("1 | SKIP | #2089", (out / "receipt.txt").read_text())
+            with self.assertRaises(FileExistsError):
+                booking.write_receipts(out, receipt)
+
+
+if __name__ == "__main__":
+    unittest.main()
