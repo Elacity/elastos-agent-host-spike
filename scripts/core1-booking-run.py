@@ -12,7 +12,8 @@ and wrong-publisher.sig.json for clean/ from a different test publisher.
 Keep publisher keys outside the fixture directory. Only test keys are needed.
 
 Rows 6 and VM run pinned Rust tests with isolated fixtures. These tests do not
-prove behavior on the installed Home. Use --dry-run --output DIR to write the
+prove behavior on the installed Home. Omit all installed inputs to run only
+the source fixtures and record row 5 as NOT RUN. Use --dry-run --output DIR to write the
 census without running commands or touching a Home.
 """
 import argparse
@@ -64,10 +65,10 @@ REGRESSIONS = {
     ),
 }
 INSTALLED_GAPS = {
-    "6": "Requires a separate disposable Home and signed release fixtures "
-         "for launch, staging and refresh with and without capsule records.",
-    "VM": "Requires a separate disposable Home and signed Browser VM image "
-          "fixtures for this platform.",
+    "6": "No installed release fixture input: --fixtures only supplies staged bundles. "
+         "This check needs a candidate Home and signed releases with and without capsule records.",
+    "VM": "No installed Browser VM image fixture input: --fixtures only supplies staged bundles. "
+          "This check needs a trusted platform image manifest and matching image bytes.",
 }
 
 
@@ -103,8 +104,12 @@ def command(argv, env, home, timeout=30):
                               text=True, errors="replace", timeout=timeout)
         return dict(command=argv, returncode=proc.returncode,
                     stdout=proc.stdout, stderr=proc.stderr)
-    except (OSError, subprocess.TimeoutExpired) as error:
-        return dict(command=argv, returncode=None, error=type(error).__name__)
+    except subprocess.TimeoutExpired as error:
+        return dict(command=argv, returncode=None, error=f"Timed out after {timeout}s.",
+                    stdout=(error.stdout or b"").decode(errors="replace"),
+                    stderr=(error.stderr or b"").decode(errors="replace"))
+    except OSError as error:
+        return dict(command=argv, returncode=None, start_error=str(error))
 
 
 def json_stdout(observation):
@@ -141,9 +146,12 @@ def outcome(case, observation, before, after, cid, signature_hash, source=None):
                 {f"{cid}/{prefix}" for name in files
                  for prefix in (name, *map(str, Path(name).parents)) if prefix != "."}
             )
-    return dict(case=case, expected_refusal=expected, actual=observation,
-                store_before=before, store_after=after,
-                status="NOT RUN" if code is None else "PASS" if passed else "FAIL")
+    result = dict(case=case, expected_refusal=expected, actual=observation,
+                  store_before=before, store_after=after,
+                  status="PASS" if passed else "FAIL")
+    if "start_error" in observation and before == after:
+        result.update(status="NOT RUN", reason=observation["start_error"])
+    return result
 
 
 def stage(runtime, home, data, fixtures, work, env, row):
@@ -156,6 +164,8 @@ def stage(runtime, home, data, fixtures, work, env, row):
             raise ValueError("both fixture directories are required")
     clean_manifest = json.loads((clean / "capsule.json").read_text())
     unpinned_manifest = json.loads((unpinned / "capsule.json").read_text())
+    if not isinstance(clean_manifest, dict) or not isinstance(unpinned_manifest, dict):
+        raise ValueError("fixture manifests must be JSON objects")
     requires = unpinned_manifest.pop("requires", [])
     if (not isinstance(requires, list) or len(requires) != 1
             or not isinstance(requires[0], dict)
@@ -190,35 +200,52 @@ def stage(runtime, home, data, fixtures, work, env, row):
     row.update(cases=[], fixture_cids={}, cid_commands=[])
     signatures = {}
     signer_dids = {}
-    for case, folder, signature in cases:
-        observation = command([runtime, "stage-bundle", folder], env, home)
-        row["cid_commands"].append(observation)
-        cid = json_stdout(observation).get("cid", "")
-        if not isinstance(cid, str) or not re.fullmatch(r"b[a-z2-7]+", cid):
-            raise ValueError("installed Runtime did not report a fixture CID")
-        row["fixture_cids"][case] = cid
+    signed_cids = {}
+    for case, _, signature in cases:
         path = fixtures / (signature + ".sig.json")
         if path.is_symlink() or not path.is_file():
             raise ValueError(f"missing regular signature file: {path}")
         signing = json.loads(path.read_text())
-        signed_cid = cid if case != "changed-byte" else None
-        if not isinstance(signing, dict) or (
-                signed_cid is not None and signing.get("cid") != signed_cid):
-            raise ValueError("fixture signature does not name its intended CID")
+        signed_cid = signing.get("cid") if isinstance(signing, dict) else None
+        if not isinstance(signed_cid, str) or not re.fullmatch(r"b[a-z2-7]+", signed_cid):
+            raise ValueError("fixture signature must name a CID")
+        signed_cids[case] = signed_cid
         did = signing.get("signer_did")
         if not isinstance(did, str) or not did.startswith("did:key:"):
             raise ValueError("fixture signature must name its test publisher")
         signer_dids[case] = did
         signatures[case] = path
-    cids = row["fixture_cids"]
-    if cids["clean"] != cids["wrong-publisher"] or len(set(cids.values())) != 3:
-        raise ValueError("fixture CID relationships differ from the booking cases")
-
     if (signer_dids["clean"] != signer_dids["unpinned"]
             or signer_dids["clean"] == signer_dids["wrong-publisher"]):
         raise ValueError("expected one trusted fixture publisher and one distinct publisher")
+    if (signed_cids["clean"] != signed_cids["wrong-publisher"]
+            or signed_cids["clean"] == signed_cids["unpinned"]):
+        raise ValueError("fixture signature CIDs do not match the booking cases")
 
+    cids = row["fixture_cids"]
     for case, folder, _ in cases:
+        observation = command([runtime, "stage-bundle", folder], env, home)
+        row["cid_commands"].append(observation)
+        if "start_error" in observation:
+            raise ValueError(observation["start_error"])
+        # The Runtime started. Fail unless the remaining checks prove success.
+        row["status"] = "FAIL"
+        cid = json_stdout(observation).get("cid", "")
+        if not isinstance(cid, str) or not re.fullmatch(r"b[a-z2-7]+", cid):
+            raise ValueError("installed Runtime did not report a fixture CID")
+        cids[case] = cid
+    if cids["clean"] != cids["wrong-publisher"] or len(set(cids.values())) != 3:
+        raise ValueError("fixture CID relationships differ from the booking cases")
+    if any(cids[case] != signed_cids[case] for case in cids if case != "changed-byte"):
+        raise ValueError("Runtime fixture CID differs from its signature")
+
+    store_changed = False
+    for case, folder, _ in cases:
+        if store_changed:
+            row["cases"].append(dict(
+                case=case, status="NOT RUN",
+                reason="A previous refusal check changed the store. A fresh store is required."))
+            continue
         signature = signatures[case]
         before = snapshot(store)
         source = {name: entry[1] for name, entry in snapshot(folder).items()
@@ -228,12 +255,8 @@ def stage(runtime, home, data, fixtures, work, env, row):
         check = outcome(case, observation, before, snapshot(store), cids[case],
                         signature_hash, source)
         row["cases"].append(check)
-        if check["status"] != "PASS":
-            # A partial write could invalidate all subsequent comparisons.
-            break
-    row["status"] = row["cases"][-1]["status"]
-    if row["status"] == "NOT RUN":
-        row["reason"] = "The staging command did not return a result. See cases."
+        store_changed = check["store_after"] != before
+    summarize_cases(row)
 
 
 def regression_status(test, observation):
@@ -242,11 +265,23 @@ def regression_status(test, observation):
         observation.get("stdout", ""), re.MULTILINE,
     )
     code = observation["returncode"]
-    if matches == ["FAILED"] and code is not None and code > 0:
-        return "FAIL"
     if matches == ["ok"] and code == 0:
         return "PASS"
+    if matches or (code != 0 and re.search(r"^running [1-9][0-9]* tests?$",
+                                          observation.get("stdout", ""), re.MULTILINE)):
+        return "FAIL"
     return "NOT RUN"
+
+
+def summarize_cases(row):
+    statuses = {case["status"] for case in row["cases"]}
+    row["status"] = ("FAIL" if "FAIL" in statuses else
+                     "PASS" if statuses == {"PASS"} else "NOT RUN")
+    if row["status"] == "NOT RUN":
+        row["reason"] = next(case["reason"] for case in row["cases"]
+                             if case["status"] == "NOT RUN")
+    else:
+        row.pop("reason", None)
 
 
 def run_regression_rows(rows, workspace, env):
@@ -264,13 +299,12 @@ def run_regression_rows(rows, workspace, env):
             status = regression_status(test, actual)
             case = dict(case=test, status=status, actual=actual)
             if status == "NOT RUN":
-                case["reason"] = "Cargo did not report a completed result for this test."
+                diagnostics = actual.get("stderr", "").splitlines()
+                diagnostic = next((line for line in diagnostics if line.startswith("error")), None)
+                case["reason"] = (actual.get("start_error") or actual.get("error") or diagnostic
+                                  or "Cargo did not select and execute the named test.")
             row["cases"].append(case)
-        statuses = {case["status"] for case in row["cases"]}
-        row["status"] = ("FAIL" if "FAIL" in statuses else
-                         "PASS" if statuses == {"PASS"} else "NOT RUN")
-        if row["status"] == "NOT RUN":
-            row["reason"] = "One or more fixture tests did not report a result. See cases."
+        summarize_cases(row)
 
 
 def source_regressions(rows):
@@ -296,7 +330,9 @@ def source_regressions(rows):
         # Allow 20 GiB for a cold debug build, plus the required 2 GiB reserve.
         if shutil.disk_usage(tempfile.gettempdir()).free < 22 * 1024**3:
             raise ValueError("A cold fixture build needs 22 GiB of free scratch capacity.")
-        with (git_dir / "local-ai-heavy-build.lock").open("a+") as lease:
+        lock = git_dir / "local-ai-heavy-build.lock"
+        # An existing flock needs no write access on the local filesystem.
+        with lock.open("r" if lock.exists() else "a+") as lease:
             try:
                 fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
@@ -319,16 +355,18 @@ def census():
     for number, name, pr in ROWS:
         available = number == "5" or number in REGRESSIONS
         row = dict(row=number, name=name, pr=pr,
-                   status="NOT RUN", in_candidate=available,
+                   status="NOT RUN" if available else "SKIP", in_candidate=available,
                    reason=("Check has not started." if available else
                            "Required change is absent from the pinned booking candidate."))
         if number in REGRESSIONS:
             row.update(scope="source fixtures", installed_proof={
                 "status": "NOT RUN", "reason": INSTALLED_GAPS[number],
             })
-        if number in ("6", "10", "VM"):
-            row["expected_refusal"] = ("BrowserVmImageInvalid" if number == "VM"
-                                       else "UpdateRequired")
+        if number in ("6", "VM"):
+            row["installed_proof"]["expected_refusal"] = (
+                "BrowserVmImageInvalid" if number == "VM" else "UpdateRequired")
+        if number == "10":
+            row["expected_refusal"] = "UpdateRequired"
         rows.append(row)
     return rows
 
@@ -372,8 +410,6 @@ def run(args, receipt):
             stage(runtime, home, data, args.fixtures.resolve(strict=True), Path(folder), env, row)
     except (OSError, ValueError) as error:
         row["reason"] = str(error)
-    if row["status"] != "NOT RUN":
-        row.pop("reason", None)
     if any(sha256(home / path) != digest for path, digest in binaries.items()):
         raise ValueError("installed binary changed during booking")
 
@@ -381,9 +417,10 @@ def run(args, receipt):
 def write_receipts(output, receipt):
     output.mkdir(mode=0o700, parents=False, exist_ok=False)
     (output / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
-    lines = ["Row | Result | PR | Path", "--- | --- | --- | ---"]
+    lines = ["Row | Result | PR | Path | Installed proof", "--- | --- | --- | --- | ---"]
     for row in receipt["rows"]:
-        lines.append("{row} | {status} | {pr} | {name}".format(**row))
+        installed = row.get("installed_proof", {}).get("status", "—")
+        lines.append("{row} | {status} | {pr} | {name}".format(**row) + f" | {installed}")
     for row in receipt["rows"]:
         if "reason" in row:
             lines.append(f'{row["row"]} {row["status"]} — {row["reason"]}')
@@ -418,16 +455,22 @@ def main():
                 row["reason"] = "Dry run. No checks were executed."
         write_receipts(args.output, receipt)
         return 0
-    for name in ("home", "data_dir", "runtime", "fixtures", "runtime_sha256", "disposable_home"):
-        if not getattr(args, name):
-            parser.error("--" + name.replace("_", "-") + " is required outside dry mode")
-    try:
-        run(args, receipt)
-    except (OSError, ValueError) as error:
-        receipt["error"] = str(error)
-        for row in receipt["rows"]:
-            if row["row"] == "5" and row["status"] == "NOT RUN":
+    inputs = ("home", "data_dir", "runtime", "fixtures", "runtime_sha256", "disposable_home")
+    if any(getattr(args, name) for name in inputs):
+        for name in inputs:
+            if not getattr(args, name):
+                parser.error("--" + name.replace("_", "-") + " is required with installed inputs")
+        try:
+            run(args, receipt)
+        except (OSError, ValueError) as error:
+            row = next(row for row in receipt["rows"] if row["row"] == "5")
+            if row["status"] == "NOT RUN":
                 row["reason"] = str(error)
+            else:
+                receipt["error"] = str(error)
+    else:
+        receipt["rows"][4]["reason"] = (
+            "No candidate Runtime, disposable Home or signed staging fixtures supplied.")
     source_regressions(receipt["rows"])
     write_receipts(args.output, receipt)
     if "error" in receipt or any(row["status"] == "FAIL" for row in receipt["rows"]):

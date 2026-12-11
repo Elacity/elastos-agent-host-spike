@@ -4,6 +4,7 @@ import importlib.util
 import json
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -21,6 +22,7 @@ class BookingTest(unittest.TestCase):
                          [row["row"] for row in rows])
         self.assertEqual(["5", "6", "VM"],
                          [row["row"] for row in rows if row["in_candidate"]])
+        self.assertTrue(all(row["status"] == "SKIP" for row in rows if not row["in_candidate"]))
         self.assertEqual("#2089", rows[0]["pr"])
         self.assertEqual("#2085", rows[4]["pr"])
         self.assertEqual("#2081", rows[5]["pr"])
@@ -34,6 +36,9 @@ class BookingTest(unittest.TestCase):
             (0, "test module::test_name ... ignored", "NOT RUN"),
             (101, "test module::test_name ... FAILED", "FAIL"),
             (101, "could not compile", "NOT RUN"),
+            (0, "test module::test_name ... FAILED", "FAIL"),
+            (101, "test module::test_name ... ok", "FAIL"),
+            (None, "running 1 test", "FAIL"),
         )
         for code, stdout, status in cases:
             with self.subTest(stdout=stdout):
@@ -62,12 +67,31 @@ class BookingTest(unittest.TestCase):
                 (1, "Error: " + expected + " details", {".": [0, None]}, "FAIL"),
                 (0, expected, None, "FAIL"),
                 (-9, expected, None, "FAIL"),
-                (None, expected, None, "NOT RUN"),
+                (None, expected, None, "FAIL"),
             ):
                 with self.subTest(case=case, code=code, line=line, after=after):
                     observed = dict(returncode=code, stderr=line)
                     self.assertEqual(status, booking.outcome(
                         case, observed, None, after, "ba", "")["status"])
+
+    def test_command_that_starts_and_times_out_fails(self):
+        observed = booking.command(
+            [sys.executable, "-c", "import time; time.sleep(30)"], None, Path("."), timeout=0.1)
+        self.assertIn("Timed out", observed["error"])
+        self.assertEqual("FAIL", booking.outcome(
+            "clean", observed, None, None, "ba", "")["status"])
+
+    def test_later_pass_does_not_hide_failure(self):
+        row = {"cases": [{"status": "FAIL"}, {"status": "PASS"},
+                         {"status": "NOT RUN", "reason": "missing fixture"}]}
+        booking.summarize_cases(row)
+        self.assertEqual("FAIL", row["status"])
+
+    def test_staging_start_error_is_not_a_product_failure(self):
+        observed = dict(returncode=None, start_error="Runtime file is missing")
+        result = booking.outcome("clean", observed, None, None, "ba", "")
+        self.assertEqual("NOT RUN", result["status"])
+        self.assertEqual("Runtime file is missing", result["reason"])
 
     def test_acceptance_needs_files_not_only_success_output(self):
         accepted = {"returncode": 0, "stdout": '{"cid":"ba","files_written":true}'}
@@ -151,9 +175,11 @@ class BookingTest(unittest.TestCase):
 
             shutil.rmtree(store)
             shutil.rmtree(root / "changed-byte")
+            row = booking.census()[4]
             with patch.object(booking, "command", unchanged_cid):
                 with self.assertRaisesRegex(ValueError, "CID relationships"):
-                    booking.stage("elastos", root, root, root, root, {}, booking.census()[4])
+                    booking.stage("elastos", root, root, root, root, {}, row)
+            self.assertEqual("FAIL", row["status"])
             for label, cid, did in (("wrong-publisher", "ba", "a"), ("unpinned", "bc", "b")):
                 signature = root / (label + ".sig.json")
                 original_signature = signature.read_text()
@@ -172,7 +198,10 @@ class BookingTest(unittest.TestCase):
             receipt = {"rows": booking.census()}
             booking.write_receipts(out, receipt)
             self.assertEqual(receipt, json.loads((out / "receipt.json").read_text()))
-            self.assertIn("1 | NOT RUN | #2089", (out / "receipt.txt").read_text())
+            summary = (out / "receipt.txt").read_text()
+            self.assertIn("1 | SKIP | #2089", summary)
+            self.assertIn("6 | NOT RUN | #2081 | Installed release launch, staging and refresh | NOT RUN",
+                          summary)
             with self.assertRaises(FileExistsError):
                 booking.write_receipts(out, receipt)
 
