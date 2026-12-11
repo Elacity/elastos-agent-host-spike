@@ -6949,14 +6949,15 @@ fn linked_workspace_shape() -> bool {
     std::env::var("ELASTOS_LINKED_JOURNEYS_SHAPE").as_deref() == Ok("workspace")
 }
 
-// The example binary is placed in an artifact directory this test owns, under
-// the build directory that produced this test executable. Lab jobs inherit one
-// shared CARGO_TARGET_DIR. Cargo locks that directory for the whole nested
-// build, and a dependency output refreshed by another job makes serde_json
-// stale. The freshness check then fails; the rerun finds the new output and
-// passes. The build directory stays the one that already holds the dependency
-// artifacts, so a fresh dependency is still that reused artifact.
-fn linked_example_build_dirs() -> (PathBuf, PathBuf) {
+// The workspace locator finishes the `test` profile without compiling, then
+// the example's `dev` profile compiles serde_json and the freshness check
+// fails. The next identical dev build is fresh: that unit was missing from
+// the shared build directory, and the compile wrote it there. Fingerprints
+// and the exclusive `.cargo-lock` live in the build directory (`target-build`
+// when CARGO_BUILD_BUILD_DIR is unset), which is not the inherited
+// CARGO_TARGET_DIR. The example build uses one private directory for both,
+// outside that build directory and outside `target-build`.
+fn linked_outer_build_dir() -> PathBuf {
     let executable = std::env::current_exe().expect("linked example build has a test executable");
     let build_dir = executable
         .parent()
@@ -6964,10 +6965,72 @@ fn linked_example_build_dirs() -> (PathBuf, PathBuf) {
         .and_then(Path::parent)
         .expect("test executable is <build>/<profile>/deps/<bin>")
         .to_path_buf();
-    let build_dir = fs::canonicalize(&build_dir).unwrap_or(build_dir);
-    let target_dir = build_dir.join("linked-journey-target");
-    fs::create_dir_all(&target_dir).expect("linked example artifact directory");
-    (build_dir, target_dir)
+    fs::canonicalize(&build_dir).unwrap_or(build_dir)
+}
+
+fn linked_example_output_dir() -> PathBuf {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(3)
+        .expect("elastos-server is three levels under the repository");
+    let dir = repo.join("target").join("linked-journey");
+    fs::create_dir_all(&dir).expect("linked example output directory");
+    fs::canonicalize(&dir).unwrap_or(dir)
+}
+
+fn assert_linked_example_dir_is_private(dir: &Path) {
+    let outer = linked_outer_build_dir();
+    assert_ne!(
+        dir, outer,
+        "linked example output directory is the outer build directory"
+    );
+    assert!(
+        !dir.starts_with(&outer),
+        "linked example output directory is inside the outer build directory: {dir:?}"
+    );
+    assert!(
+        dir.components()
+            .all(|component| component.as_os_str() != OsStr::new("target-build")),
+        "linked example output directory must not be the repo target-build folder: {dir:?}"
+    );
+    if let Some(inherited) = std::env::var_os("CARGO_TARGET_DIR") {
+        let inherited = PathBuf::from(inherited);
+        let inherited = fs::canonicalize(&inherited).unwrap_or(inherited);
+        assert_ne!(
+            dir, inherited,
+            "linked example output directory is the inherited CARGO_TARGET_DIR"
+        );
+    }
+}
+
+// Copy the outer profile once so the private directory can reuse units that
+// are already fresh. Later writes stay in the copy. Modification times are
+// kept: Cargo treats an output newer than its fingerprint as dirty. Clone
+// when the volume allows it. A failed copy leaves the directory empty and
+// the warm-up build fills it.
+fn seed_linked_example_profile(profile: &OsStr) {
+    let destination = linked_example_output_dir().join(profile);
+    if destination.join(".fingerprint").is_dir() || destination.exists() {
+        return;
+    }
+    let source = linked_outer_build_dir().join(profile);
+    if !source.is_dir() {
+        return;
+    }
+    let mut command = std::process::Command::new("cp");
+    if cfg!(target_os = "macos") {
+        command.args(["-c", "-R", "-p"]);
+    } else {
+        command.args(["-a", "--reflink=auto"]);
+    }
+    let status = command.arg(&source).arg(&destination).status();
+    match status {
+        Ok(status) if status.success() => {}
+        Ok(status) => eprintln!(
+            "linked example profile copy exited {status}; the next build fills the private directory"
+        ),
+        Err(error) => eprintln!("linked example profile copy failed: {error}"),
+    }
 }
 
 // Use the compiled lane's features: CARGO_FEATURE_* is only set for build scripts.
@@ -7007,10 +7070,11 @@ fn linked_cargo_command(
         .env_remove("MAKEFLAGS")
         .env_remove("MFLAGS");
     if !ready_binary {
-        let (build_dir, target_dir) = linked_example_build_dirs();
+        let output_dir = linked_example_output_dir();
+        assert_linked_example_dir_is_private(&output_dir);
         command
-            .env("CARGO_BUILD_BUILD_DIR", &build_dir)
-            .env("CARGO_TARGET_DIR", &target_dir)
+            .env("CARGO_TARGET_DIR", &output_dir)
+            .env("CARGO_BUILD_BUILD_DIR", &output_dir)
             .env_remove("CARGO_BUILD_TARGET_DIR");
     }
     // Cargo's package/build-script context describes this test, not the next
@@ -7126,16 +7190,31 @@ fn linked_cargo_commands_match_workspace_lane() {
                 assert_eq!(env_value(&command, name), None, "{name}");
             }
         } else {
-            let (build_dir, target_dir) = linked_example_build_dirs();
-            assert_eq!(
-                env_value(&command, "CARGO_BUILD_BUILD_DIR"),
-                Some(Some(build_dir.clone()))
+            let outer = linked_outer_build_dir();
+            let target_dir = env_value(&command, "CARGO_TARGET_DIR")
+                .expect("example build sets CARGO_TARGET_DIR")
+                .expect("example build does not clear CARGO_TARGET_DIR");
+            let build_dir = env_value(&command, "CARGO_BUILD_BUILD_DIR")
+                .expect("example build sets CARGO_BUILD_BUILD_DIR")
+                .expect("example build does not clear CARGO_BUILD_BUILD_DIR");
+            assert_eq!(target_dir, build_dir);
+            assert_ne!(build_dir, outer);
+            assert_ne!(target_dir, outer);
+            assert!(!build_dir.starts_with(&outer), "{build_dir:?}");
+            assert!(!target_dir.starts_with(&outer), "{target_dir:?}");
+            assert!(
+                build_dir
+                    .components()
+                    .all(|component| component.as_os_str() != OsStr::new("target-build")),
+                "{build_dir:?}"
             );
-            assert_eq!(
-                env_value(&command, "CARGO_TARGET_DIR"),
-                Some(Some(target_dir.clone()))
-            );
-            assert_eq!(target_dir, build_dir.join("linked-journey-target"));
+            if let Some(inherited) = std::env::var_os("CARGO_TARGET_DIR") {
+                let inherited = PathBuf::from(inherited);
+                let inherited = fs::canonicalize(&inherited).unwrap_or(inherited);
+                assert_ne!(build_dir, inherited);
+                assert_ne!(target_dir, inherited);
+            }
+            assert_eq!(build_dir, linked_example_output_dir());
             assert!(command
                 .get_envs()
                 .any(|(key, value)| key == "CARGO_BUILD_TARGET_DIR" && value.is_none()));
@@ -7149,6 +7228,18 @@ fn linked_cargo_commands_match_workspace_lane() {
             .windows(2)
             .any(|pair| pair == [OsStr::new("--profile"), OsStr::new("release")]));
     }
+}
+
+fn linked_dependencies_are_fresh(output: &std::process::Output) -> bool {
+    !String::from_utf8_lossy(&output.stdout).lines().any(|line| {
+        serde_json::from_str::<Value>(line)
+            .ok()
+            .is_some_and(|message| {
+                message["reason"] == "compiler-artifact"
+                    && message["target"]["name"] != "linked_start_fixture"
+                    && message["fresh"].as_bool() != Some(true)
+            })
+    })
 }
 
 fn assert_linked_dependencies_fresh(output: &std::process::Output) {
@@ -7186,6 +7277,10 @@ fn linked_freshness_check_accepts_example_rebuild_but_rejects_library_rebuild() 
         stderr: Vec::new(),
     };
     assert_linked_dependencies_fresh(&output("linked_start_fixture", false));
+    assert!(linked_dependencies_are_fresh(&output(
+        "linked_start_fixture",
+        false
+    )));
     for name in [
         "elastos_server",
         "elastos_runtime",
@@ -7194,6 +7289,8 @@ fn linked_freshness_check_accepts_example_rebuild_but_rejects_library_rebuild() 
         "rustls",
     ] {
         assert_linked_dependencies_fresh(&output(name, true));
+        assert!(linked_dependencies_are_fresh(&output(name, true)));
+        assert!(!linked_dependencies_are_fresh(&output(name, false)));
         assert!(std::panic::catch_unwind(|| {
             assert_linked_dependencies_fresh(&output(name, false));
         })
@@ -7247,6 +7344,62 @@ fn linked_ready_test_binary(
     })
 }
 
+struct LinkedExampleRequest<'a> {
+    repository: &'a Path,
+    workspace: bool,
+    profile: &'a OsStr,
+    harness: &'a Path,
+    version: &'a str,
+    role: &'a str,
+    controller_test: &'a str,
+    home_test: &'a str,
+}
+
+impl LinkedExampleRequest<'_> {
+    fn output(&self) -> std::process::Output {
+        let ready = linked_ready_test_binary(self.repository, self.workspace, self.profile);
+        let output = linked_cargo_command(false, self.workspace, self.profile)
+            .current_dir(self.repository)
+            .args(["--", "-C", "strip=debuginfo"])
+            .env("ELASTOS_LINKED_FIXTURE_READY_TEST_EXE", ready)
+            .env("ELASTOS_LINKED_FIXTURE_VERSION", self.version)
+            .env("ELASTOS_LINKED_FIXTURE_ROLE", self.role)
+            .env("ELASTOS_LINKED_FIXTURE_TEST_EXE", self.harness)
+            .env(
+                "ELASTOS_LINKED_FIXTURE_CONTROLLER_TEST",
+                self.controller_test,
+            )
+            .env("ELASTOS_LINKED_FIXTURE_HOME_TEST", self.home_test)
+            .output()
+            .unwrap();
+        print!("{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    }
+
+    // The binary we keep comes from a build whose dependencies are fresh.
+    // When the first build compiles a dev-profile unit the outer test graph
+    // did not have, the following build is the one the freshness check judges.
+    fn fresh_output(&self) -> std::process::Output {
+        seed_linked_example_profile(self.profile);
+        if !self.workspace {
+            return self.output();
+        }
+        let first = self.output();
+        if linked_dependencies_are_fresh(&first) {
+            assert_linked_dependencies_fresh(&first);
+            return first;
+        }
+        let second = self.output();
+        assert_linked_dependencies_fresh(&second);
+        second
+    }
+}
+
 /// Cargo reports the candidate native executable. Omit debug information so
 /// its signed payload fits the same Carrier content bound as a release.
 fn linked_start_binary(directory: &Path, version: &str, role: &str) -> Vec<u8> {
@@ -7266,36 +7419,20 @@ fn linked_start_binary(directory: &Path, version: &str, role: &str) -> Vec<u8> {
         .file_name()
         .unwrap();
     let test = |name: &str| format!("{}::{name}", module_path!().split_once("::").unwrap().1);
-    let output = linked_cargo_command(false, workspace, profile)
-        .current_dir(repository)
-        .args(["--", "-C", "strip=debuginfo"])
-        .env(
-            "ELASTOS_LINKED_FIXTURE_READY_TEST_EXE",
-            linked_ready_test_binary(repository, workspace, profile),
-        )
-        .env("ELASTOS_LINKED_FIXTURE_VERSION", version)
-        .env("ELASTOS_LINKED_FIXTURE_ROLE", role)
-        .env("ELASTOS_LINKED_FIXTURE_TEST_EXE", &harness)
-        .env(
-            "ELASTOS_LINKED_FIXTURE_CONTROLLER_TEST",
-            test("linked_start_controller_fixture"),
-        )
-        .env(
-            "ELASTOS_LINKED_FIXTURE_HOME_TEST",
-            test("restart_home_fixture"),
-        )
-        .output()
-        .unwrap();
-    fs::write(directory.join("fixture-cargo.log"), &output.stderr).unwrap();
-    print!("{}", String::from_utf8_lossy(&output.stderr));
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    if workspace {
-        assert_linked_dependencies_fresh(&output);
+    let controller_test = test("linked_start_controller_fixture");
+    let home_test = test("restart_home_fixture");
+    let output = LinkedExampleRequest {
+        repository,
+        workspace,
+        profile,
+        harness: &harness,
+        version,
+        role,
+        controller_test: &controller_test,
+        home_test: &home_test,
     }
+    .fresh_output();
+    fs::write(directory.join("fixture-cargo.log"), &output.stderr).unwrap();
     let executable = String::from_utf8(output.stdout)
         .unwrap()
         .lines()
