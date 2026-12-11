@@ -586,3 +586,103 @@ for (const scope of ["same app and sign-in", "another app", "another sign-in"]) 
     assert.equal(editor().value, scope === "same app and sign-in" ? "keep this draft" : "");
   });
 }
+
+function widgets() {
+  const panel = root();
+  panel.id = "frame";
+  panel.dataset.app = "notes";
+  const doc = panel.ownerDocument;
+  doc.createElement = (tag) => {
+    const node = element(tag);
+    node.focus = () => { doc.activeElement = node; };
+    node.showModal = () => { node.open = true; };
+    node.close = () => { node.open = false; };
+    return node;
+  };
+  const find = (node, match) => match(node) ? node : node.children.map((child) => find(child, match)).find(Boolean);
+  const sent = [];
+  const paint = (revision, nodes) => paintFrame(panel, { revision, nodes }, undefined, async (body) => {
+    sent.push(body);
+  });
+  return { doc, sent, paint, find: (match) => find(panel, match) };
+}
+
+const label = (text) => [{ text }];
+const confirmBlock = {
+  kind: "modal-confirm", spans: label("Remove"), prompt: label("Remove this note?"),
+  action: "remove", disabled: false,
+};
+
+test("tabs switch locally with roving focus and send one declared selection", async () => {
+  const w = widgets();
+  const nodes = [{ kind: "tabs", tabs: [
+    { spans: label("First"), content: label("First panel") },
+    { spans: label("Second"), content: label("Second panel"), action: "second", disabled: false },
+    { spans: label("Third"), content: label("Third panel"), action: "third", disabled: false },
+  ] }];
+  w.paint(7, nodes);
+  const list = w.find((n) => n.role === "tablist");
+  assert.ok(list);
+  const [first, second, third] = list.children;
+  const secondPanel = w.find((n) => n.id === second["aria-controls"]);
+  assert.equal(secondPanel.hidden, true);
+  assert.equal(first.tabIndex, 0);
+  assert.equal(second.tabIndex, -1);
+  await first.onkeydown({ key: "ArrowRight", preventDefault() {} });
+  assert.equal(w.doc.activeElement, second);
+  assert.equal(second.tabIndex, 0);
+  assert.equal(first.tabIndex, -1);
+  assert.equal(secondPanel.hidden, false);
+  assert.equal(secondPanel.tabIndex, 0);
+  await second.onclick();
+  await third.onclick();
+  await third.onclick();
+  w.paint(8, nodes);
+  const [currentFirst, , currentThird] = w.find((n) => n.role === "tablist").children;
+  assert.equal(currentThird["aria-selected"], "true");
+  assert.equal(w.doc.activeElement, currentThird);
+  await currentFirst.onclick();
+  assert.equal(currentFirst["aria-selected"], "true");
+  assert.equal(secondPanel.hidden, true);
+  assert.deepEqual(w.sent, [
+    { app: "notes", revision: 7, action: "second" },
+    { app: "notes", revision: 7, action: "third" },
+  ]);
+});
+
+for (const how of ["confirm", "cancel", "escape", "outside", "stale"]) {
+  test(`modal ${how} only sends a current confirmation and restores focus on close`, async () => {
+    const w = widgets();
+    w.paint(7, [confirmBlock]);
+    const opener = w.find((n) => n.tag === "button");
+    const dialog = w.find((n) => n.tag === "dialog");
+    assert.ok(dialog);
+    const cancel = w.find((n) => n.textContent === "Cancel");
+    const confirm = w.find((n) => n.textContent === "Confirm");
+    opener.focus();
+    opener.onclick();
+    assert.equal(dialog.open, true);
+    assert.equal(w.doc.activeElement, cancel);
+    if (how === "stale") {
+      w.paint(8, [confirmBlock]);
+      await confirm.onclick();
+    } else {
+      if (how === "confirm") {
+        await confirm.onclick();
+        await confirm.onclick();
+      }
+      if (how === "cancel") cancel.onclick();
+      if (how === "escape") dialog.oncancel({ preventDefault() {} });
+      if (how === "outside") {
+        dialog.onpointerdown({ target: cancel });
+        dialog.onclick({ target: dialog });
+        assert.equal(dialog.open, true);
+        dialog.onpointerdown({ target: dialog });
+        dialog.onclick({ target: dialog });
+      }
+      assert.equal(w.doc.activeElement, opener);
+    }
+    assert.equal(dialog.open, false);
+    assert.deepEqual(w.sent, how === "confirm" ? [{ app: "notes", revision: 7, action: "remove" }] : []);
+  });
+}

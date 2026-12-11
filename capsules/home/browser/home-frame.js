@@ -6,6 +6,7 @@
 // What each panel last painted, and the picture URLs that paint showed.
 const painted = new WeakMap();
 const unavailableFrame = { nodes: [] };
+let nextWidgetId = 0;
 
 export function paintFrame(root, frame, readImage, press, authorized, submit) {
   const doc = root.ownerDocument;
@@ -18,10 +19,13 @@ export function paintFrame(root, frame, readImage, press, authorized, submit) {
   const seen = JSON.stringify([app, revision, nodes, unavailable]);
   const last = painted.get(root);
   if (last && last.seen === seen && (!last.authorized || last.authorized())) return;
-  if (last) for (const url of last.urls) forgetUrl(url);
+  if (last) {
+    for (const close of last.modals) close();
+    for (const url of last.urls) forgetUrl(url);
+  }
   const urls = [];
-  const previousDrafts = last?.app === app && (!last.authorized || last.authorized())
-    ? last.drafts : null;
+  const previous = last?.app === app && (!last.authorized || last.authorized()) ? last : null;
+  const previousDrafts = previous?.drafts;
   // A failed read hides the panel but does not replace the app's document.
   const drafts = new Map(unavailable ? previousDrafts : null);
   if (unavailable) {
@@ -33,10 +37,11 @@ export function paintFrame(root, frame, readImage, press, authorized, submit) {
   const focus = !unavailable && previousDrafts && Array.from(previousDrafts).find(([, draft]) =>
     draft.editor && draft.editor === doc.activeElement);
   const selection = focus && [doc.activeElement.selectionStart, doc.activeElement.selectionEnd];
-  const paint = { seen, urls, authorized, app, drafts };
+  const paint = { seen, urls, authorized, app, drafts, modals: [], tabGroups: [] };
   painted.set(root, paint);
   if (app === "") root.removeAttribute("aria-labelledby");
   const target = app === "" ? root : openRegion(root, doc, app);
+  const activeElement = doc.activeElement;
   target.replaceChildren();
   box(target);
   if (target !== root) box(root);
@@ -49,12 +54,15 @@ export function paintFrame(root, frame, readImage, press, authorized, submit) {
     submit: app && Number.isSafeInteger(revision) && revision > 0 && typeof submit === "function"
       ? (action, text) => submit({ app, revision, action, text })
       : null,
-    drafts, previousDrafts, revision,
+    drafts, previousDrafts, revision, modals: paint.modals,
+    tabGroups: paint.tabGroups, previousTabs: previous?.tabGroups,
+    activeElement, restoreTabFocus: null,
     current: () => painted.get(root) === paint && root.dataset.app === app && (!authorized || authorized()),
   };
   for (const block of nodes) {
     target.appendChild(paintBlock(doc, block, read));
   }
+  read.restoreTabFocus?.focus({ preventScroll: true });
   const editor = focus && drafts.get(focus[0])?.editor;
   if (editor && !editor.disabled) {
     editor.focus({ preventScroll: true });
@@ -135,29 +143,20 @@ function paintBlock(doc, block, read) {
   }
   if (kind === "rule") return box(doc.createElement("hr"));
   if (kind === "image") return paintImage(doc, block, read);
+  if (kind === "tabs") return paintTabs(doc, block, read);
+  if (kind === "modal-confirm") return paintConfirm(doc, block, read);
   if (kind === "composer") return paintComposer(doc, block, read);
   if (kind === "button") {
     const button = spans(doc.createElement("button"), block.spans, doc);
     button.type = "button";
-    button.disabled = block.disabled !== false || !read.press || typeof block.action !== "string";
-    const status = doc.createElement("span");
-    status.setAttribute("role", "status");
+    const status = statusLine(doc);
+    const control = pressControl(block, read, status);
+    button.disabled = control.locked;
     button.onclick = async () => {
       if (button.disabled || !read.current()) return;
       button.disabled = true;
-      status.textContent = "";
-      try {
-        await read.press(block.action);
-      } catch (error) {
-        if (!read.current()) return;
-        // A lost reply is ambiguous. A manual retry uses the same revision
-        // and action, so the Runtime can refuse a press it already delivered.
-        const retry = !error?.status || error.status === 503;
-        button.disabled = !retry;
-        status.textContent = retry
-          ? "Home could not confirm this action. Try again."
-          : "This action is no longer available.";
-      }
+      await control.send();
+      button.disabled = control.locked;
     };
     const wrapper = box(doc.createElement("div"));
     wrapper.appendChild(button);
@@ -165,6 +164,165 @@ function paintBlock(doc, block, read) {
     return wrapper;
   }
   return spans(doc.createElement("p"), [], doc);
+}
+
+// The same revision and action gate applies to each declared press control.
+function pressControl(control, read, status) {
+  let retryable = false;
+  let locked = control.disabled !== false || !read.press || typeof control.action !== "string";
+  return {
+    get locked() { return locked; },
+    get retryable() { return retryable; },
+    async send() {
+      if (locked || !read.current()) return;
+      locked = true;
+      retryable = false;
+      status.textContent = "";
+      try {
+        await read.press(control.action);
+      } catch (error) {
+        if (!read.current()) return;
+        locked = !!error?.status && error.status !== 503;
+        retryable = !locked;
+        status.textContent = locked
+          ? "This action is no longer available."
+          : "Home could not confirm this action. Try again.";
+      }
+    },
+  };
+}
+
+function statusLine(doc) {
+  const status = doc.createElement("span");
+  status.setAttribute("role", "status");
+  return status;
+}
+
+function paintTabs(doc, block, read) {
+  const wrap = box(doc.createElement("div"));
+  const list = box(doc.createElement("div"));
+  list.setAttribute("role", "tablist");
+  list.setAttribute("aria-label", "Tabs");
+  list.style.display = "flex";
+  list.style.flexWrap = "wrap";
+  list.style.gap = "0.25rem";
+  wrap.appendChild(list);
+  const id = "home-frame-tabs-" + ++nextWidgetId;
+  const status = statusLine(doc);
+  const items = Array.isArray(block.tabs) ? block.tabs : [];
+  const key = JSON.stringify(items.map(({ spans, action }) => [spans, action]));
+  const prior = read.previousTabs?.[read.tabGroups.length];
+  const previous = prior?.key === key ? prior : null;
+  const group = { key, selected: previous?.selected ?? 0, tabs: [] };
+  read.tabGroups.push(group);
+  const tabs = group.tabs = items.map((item, index) => {
+    const tab = spans(doc.createElement("button"), item.spans, doc);
+    const panel = spans(doc.createElement("div"), item.content, doc);
+    const control = pressControl(item, read, status);
+    tab.type = "button";
+    tab.id = id + "-tab-" + index;
+    panel.id = id + "-panel-" + index;
+    tab.setAttribute("role", "tab");
+    tab.setAttribute("aria-controls", panel.id);
+    panel.setAttribute("role", "tabpanel");
+    panel.setAttribute("aria-labelledby", tab.id);
+    panel.tabIndex = 0;
+    const select = () => {
+      const selected = group.selected === index;
+      tab.tabIndex = selected ? 0 : -1;
+      tab.setAttribute("aria-selected", String(selected));
+      tab.style.textDecoration = selected ? "underline" : "";
+      panel.hidden = !selected;
+    };
+    tab.onclick = () => activate(index, true);
+    tab.onkeydown = (event) => {
+      if (event.altKey || event.ctrlKey || event.metaKey) return;
+      const direction = doc.defaultView?.getComputedStyle(list).direction === "rtl" ? -1 : 1;
+      const step = event.key === "ArrowRight" ? direction : event.key === "ArrowLeft" ? -direction : 0;
+      const next = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1
+        : step ? (index + step + tabs.length) % tabs.length : -1;
+      if (next < 0) return;
+      event.preventDefault();
+      return activate(next);
+    };
+    select();
+    list.appendChild(tab);
+    wrap.appendChild(panel);
+    if (read.activeElement && previous?.tabs[index]?.tab === read.activeElement) read.restoreTabFocus = tab;
+    if (read.activeElement && previous?.tabs[index]?.panel === read.activeElement) read.restoreTabFocus = panel;
+    return { tab, panel, select, control };
+  });
+  wrap.appendChild(status);
+  function activate(index, retry = false) {
+    if (!read.current()) return;
+    tabs[index].tab.focus();
+    if (index === group.selected) return retry && tabs[index].control.retryable ? tabs[index].control.send() : undefined;
+    group.selected = index;
+    for (const entry of tabs) entry.select();
+    return tabs[index].control.send();
+  }
+  return wrap;
+}
+
+function paintConfirm(doc, block, read) {
+  const wrap = box(doc.createElement("div"));
+  const opener = spans(doc.createElement("button"), block.spans, doc);
+  const dialog = box(doc.createElement("dialog"));
+  const content = box(doc.createElement("div"));
+  const prompt = spans(doc.createElement("p"), block.prompt, doc);
+  const status = statusLine(doc);
+  const control = pressControl(block, read, status);
+  prompt.id = "home-frame-confirm-" + ++nextWidgetId;
+  dialog.setAttribute("aria-labelledby", prompt.id);
+  dialog.style.padding = "0";
+  content.style.padding = "1rem";
+  opener.type = "button";
+  opener.disabled = control.locked;
+  opener.setAttribute("aria-haspopup", "dialog");
+  const cancel = box(doc.createElement("button"));
+  const confirm = box(doc.createElement("button"));
+  cancel.type = confirm.type = "button";
+  cancel.textContent = "Cancel";
+  confirm.textContent = "Confirm";
+  content.appendChild(prompt);
+  content.appendChild(cancel);
+  content.appendChild(confirm);
+  dialog.appendChild(content);
+  wrap.appendChild(opener);
+  wrap.appendChild(dialog);
+  wrap.appendChild(status);
+  const close = () => {
+    if (!dialog.open) return;
+    dialog.close();
+    if (read.current()) opener.focus();
+  };
+  read.modals.push(close);
+  let outside = false;
+  opener.onclick = () => {
+    if (!read.current() || control.locked || dialog.open) return;
+    outside = false;
+    dialog.showModal();
+    cancel.focus();
+  };
+  cancel.onclick = close;
+  dialog.oncancel = (event) => {
+    event.preventDefault();
+    close();
+  };
+  dialog.onpointerdown = (event) => { outside = event.target === dialog; };
+  dialog.onclick = (event) => {
+    if (outside && event.target === dialog) close();
+    outside = false;
+  };
+  confirm.onclick = async () => {
+    if (!dialog.open) return;
+    close();
+    const pending = control.send();
+    opener.setAttribute("aria-disabled", "true");
+    await pending;
+    opener.setAttribute("aria-disabled", String(control.locked));
+  };
+  return wrap;
 }
 
 const maxSubmitBytes = 1000;

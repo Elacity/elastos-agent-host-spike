@@ -351,7 +351,10 @@ impl Room {
                 UiBlock::List((*ordered, out))
             }
             UiBlock::CodeBlock(text) => UiBlock::CodeBlock(self.text(text)),
-            UiBlock::Button(_) | UiBlock::Composer(_) => {
+            UiBlock::Button(_)
+            | UiBlock::Composer(_)
+            | UiBlock::Tabs(_)
+            | UiBlock::ModalConfirm(_) => {
                 self.cut = true;
                 return None;
             }
@@ -415,6 +418,9 @@ fn as_nested(block: UiBlock) -> Nested {
         )),
         UiBlock::Button(v) => Nested::Button(v),
         UiBlock::Composer(v) => Nested::Composer(v),
+        UiBlock::Tabs(_) | UiBlock::ModalConfirm(_) => {
+            unreachable!("Docs uses static nested blocks")
+        }
         UiBlock::Rule => Nested::Rule,
         UiBlock::Image(v) => Nested::Image(v),
     }
@@ -663,6 +669,7 @@ mod tests {
             UiBlock::Button(b) | UiBlock::Composer(b) => {
                 b.action.len() + b.label.iter().map(span_len).sum::<usize>()
             }
+            UiBlock::Tabs(_) | UiBlock::ModalConfirm(_) => unreachable!("Docs uses static blocks"),
             Rule => 0,
         }
     }
@@ -756,6 +763,9 @@ mod tests {
                         UiBlock::Image(i) => out.push_str(&i.alt),
                         UiBlock::Button(b) | UiBlock::Composer(b) => {
                             text(&Paragraph(b.label.clone()), out)
+                        }
+                        UiBlock::Tabs(_) | UiBlock::ModalConfirm(_) => {
+                            unreachable!("Docs uses static blocks")
                         }
                         Rule => {}
                     }

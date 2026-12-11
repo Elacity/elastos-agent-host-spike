@@ -245,6 +245,9 @@ fn check_block(
         Block::Composer(_) => Err(BusError::Invalid(
             "the proof renderer has no composer".into(),
         )),
+        Block::Tabs(_) | Block::ModalConfirm(_) => Err(BusError::Invalid(
+            "the proof renderer does not render tabs or confirmation".into(),
+        )),
         Block::Rule => Ok(Node::Rule),
         Block::Image(image) => {
             count_text(&image.alt, counts)?;
