@@ -40,37 +40,62 @@ pub trait ByteStream {
     fn read(&mut self, limit: usize) -> impl std::future::Future<Output = (StreamEnd, Vec<u8>)>;
 }
 
+/// Identifies who refused the read so guests can keep their own display text
+/// for a local limit or cancellation without rewriting a provider's error.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReadFailure {
+    OverLimit,
+    Cancelled,
+    Trailer(BusError),
+}
+
 /// Reads a whole object of at most `cap` bytes in reads of at most `chunk`
 /// bytes, then awaits its trailer. Bytes are returned only after the stream
 /// closed and the trailer succeeded; overflow, cancellation or a failed
 /// trailer return the error, and the bytes that arrived are dropped unused.
 pub async fn read_bounded<S: ByteStream>(
-    mut stream: S,
+    stream: S,
     trailer: impl std::future::Future<Output = Result<(), BusError>>,
     cap: usize,
     chunk: usize,
 ) -> Result<Vec<u8>, BusError> {
+    read_bounded_with_failure(stream, trailer, cap, chunk)
+        .await
+        .map_err(|failure| match failure {
+            ReadFailure::OverLimit => BusError::Invalid(format!(
+                "more than the {cap} bytes asked for arrived; none are used"
+            )),
+            ReadFailure::Cancelled => BusError::Unavailable("the read was cancelled".into()),
+            ReadFailure::Trailer(error) => error,
+        })
+}
+
+/// The same bounded reader, with local failures distinct from trailer errors.
+pub async fn read_bounded_with_failure<S: ByteStream>(
+    mut stream: S,
+    trailer: impl std::future::Future<Output = Result<(), BusError>>,
+    cap: usize,
+    chunk: usize,
+) -> Result<Vec<u8>, ReadFailure> {
     let mut bytes = Vec::new();
     loop {
         // One byte past the cap is enough to see an overflow.
         let limit = chunk.max(1).min((cap - bytes.len()).saturating_add(1));
         let (end, part) = stream.read(limit).await;
         if part.len() > cap - bytes.len() {
-            return Err(BusError::Invalid(format!(
-                "more than the {cap} bytes asked for arrived; none are used"
-            )));
+            return Err(ReadFailure::OverLimit);
         }
         bytes.extend_from_slice(&part);
         match end {
             StreamEnd::More => {}
             StreamEnd::Closed => break,
             StreamEnd::Cancelled => {
-                return Err(BusError::Unavailable("the read was cancelled".into()))
+                return Err(ReadFailure::Cancelled);
             }
         }
     }
     // Only the trailer says whether these bytes are the whole object.
-    trailer.await?;
+    trailer.await.map_err(ReadFailure::Trailer)?;
     Ok(bytes)
 }
 
