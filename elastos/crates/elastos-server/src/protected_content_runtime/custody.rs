@@ -1396,6 +1396,13 @@ pub(crate) fn custody_bridge_known(data_dir: &Path) -> bool {
     running_custody_bridge(data_dir).is_some()
 }
 
+/// Pid of the custody provider this process forked for `data_dir`.
+#[cfg(all(test, unix))]
+pub(crate) async fn custody_provider_launched_pid(data_dir: &Path) -> Option<u32> {
+    let launched = running_custody_bridge(data_dir)?.launched_pid().await?;
+    u32::try_from(launched).ok()
+}
+
 /// One root as the running custody provider lists it (local plane only).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CustodyRootStatus {

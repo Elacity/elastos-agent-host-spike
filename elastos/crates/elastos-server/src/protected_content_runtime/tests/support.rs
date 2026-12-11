@@ -8557,18 +8557,33 @@ fn marker_body() -> String {{
     body
 }}
 fn directory_open(path: &std::path::Path) -> bool {{
+    // The open is read_dir's own result. Listing is a later step.
+    std::fs::read_dir(path).is_ok()
+}}
+fn entry_failed(entry: std::io::Result<std::fs::DirEntry>) -> bool {{
+    match entry {{
+        Err(_) => true,
+        Ok(found) => {{
+            found.file_name().as_os_str() == std::ffi::OsStr::new("list-error")
+        }}
+    }}
+}}
+fn directory_listed(path: &std::path::Path) -> bool {{
+    // A DirEntry error and a list-error file are one listing failure.
     let Ok(entries) = std::fs::read_dir(path) else {{
         return false;
     }};
     for entry in entries {{
-        if entry.is_err() {{
+        if entry_failed(entry) {{
             return false;
         }}
     }}
     true
 }}
 fn directory_opened(path: &std::path::Path) -> bool {{
-    directory_open(path) && std::fs::write(path.join("provider-opened"), marker_body()).is_ok()
+    directory_open(path)
+        && directory_listed(path)
+        && std::fs::write(path.join("provider-opened"), marker_body()).is_ok()
 }}
 fn opened_token(path: &std::path::Path) -> Option<String> {{
     let text = std::fs::read_to_string(path.join("open-token")).ok()?;
@@ -8659,7 +8674,8 @@ fn probe_directory(base: &std::path::Path, name: &str) {{
         return;
     }}
     let path = std::path::Path::new(target);
-    // Fixed before the marker write. A failed write does not deny the open.
+    // Fixed from read_dir, before listing and before the marker write.
+    // A failed listing or a failed write does not deny the open.
     let opened = directory_open(path);
     let mut open_result = String::from(if opened {{ "opened " }} else {{ "denied " }});
     open_result.push_str(target);
@@ -8669,10 +8685,19 @@ fn probe_directory(base: &std::path::Path, name: &str) {{
             open_result.push_str(&token);
         }}
     }}
+    let mut list_result = String::from(if !opened {{
+        "denied "
+    }} else if directory_listed(path) {{
+        "listed "
+    }} else {{
+        "list-error "
+    }});
+    list_result.push_str(target);
     let wrote = std::fs::write(path.join("provider-opened"), marker_body()).is_ok();
     let mut write_result = String::from(if wrote {{ "wrote " }} else {{ "denied " }});
     write_result.push_str(target);
     let _ = std::fs::write(base.join(format!("{{name}}.result")), open_result);
+    let _ = std::fs::write(base.join(format!("{{name}}.list-result")), list_result);
     let _ = std::fs::write(base.join(format!("{{name}}.write-result")), write_result);
 }}
 fn status_with_roots(roots: &str) -> String {{
@@ -8714,6 +8739,7 @@ fn main() {{
             roots = roots_from(root, &line);
             probe_directory(root, "unassigned-root");
             probe_directory(root, "split-open");
+            probe_directory(root, "list-split");
         }}
         let response = if line.contains("\"op\":\"shutdown\"") {{
             "{{\"status\":\"ok\"}}".to_string()

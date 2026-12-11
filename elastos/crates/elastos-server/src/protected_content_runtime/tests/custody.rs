@@ -3852,6 +3852,39 @@ async fn custody_registration_names_an_unsafe_root_and_starts_the_others() {
     );
 }
 
+fn digits(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Kernel birth of one process: macOS start time, or Linux boot id and start.
+fn start_names_one_process(birth: &str) -> bool {
+    let mut parts = birth.split(':');
+    match parts.next() {
+        Some("macos") => {
+            let sec = parts.next();
+            let usec = parts.next();
+            parts.next().is_none() && sec.is_some_and(digits) && usec.is_some_and(digits)
+        }
+        Some("linux") => {
+            let rest: Vec<&str> = parts.collect();
+            match rest.as_slice() {
+                [start] => digits(start),
+                [boot, start] => !boot.is_empty() && digits(start),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn provider_start(pid: u32) -> String {
+    let birth = elastos_common::process_identity::process_identity(pid)
+        .unwrap_or_else(|error| panic!("provider start for pid {pid}: {error}"))
+        .unwrap_or_else(|| panic!("no start for pid {pid}"));
+    assert!(start_names_one_process(&birth), "{birth}");
+    birth
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn new_root_reaches_the_running_provider_without_restart() {
@@ -3859,10 +3892,11 @@ async fn new_root_reaches_the_running_provider_without_restart() {
     // Plan B T2.2 (S2-Q1, user decision 2026-11-12 10:35): the server keeps
     // the custody bridge and sends a fresh init; no registry change.
     // The pool is created after launch, so the first init does not name it.
-    // Both inits carry this process's pid and the session minted at start,
-    // and that same pair opens the pool. A directory outside the fence stays
-    // closed. An open the fence allows is reported even when the marker
-    // write fails.
+    // The parent records the forked pid and its kernel start before that
+    // second init. Both inits, the marker, and the token must name that pid,
+    // and the kernel start must be the same afterwards. A directory outside
+    // the fence stays closed. An open the fence allows is read_dir's own
+    // result, even when a later listing or the marker write fails.
     let temp = Arc::new(tempfile::tempdir().unwrap());
     let data_dir = temp.path().join("data");
     owner_only_dir(&data_dir);
@@ -3886,6 +3920,11 @@ async fn new_root_reaches_the_running_provider_without_restart() {
     ))
     .await
     .unwrap();
+    // Forked pid and its kernel start, taken before the second init.
+    let pid = super::super::custody_provider_launched_pid(&data_dir)
+        .await
+        .expect("the running custody provider");
+    let birth = provider_start(pid);
     let pool = format!("pools/{}", "c".repeat(64));
     assert!(!super::super::custody_root_loaded(&data_dir, &pool).await);
 
@@ -3910,6 +3949,17 @@ async fn new_root_reaches_the_running_provider_without_restart() {
     fs::write(
         base.join("split-open.path"),
         format!("{}\n", split_real.display()),
+    )
+    .unwrap();
+    // Inside the fence. read_dir succeeds. The list-error entry is a listing
+    // failure, and the open result must stay an open.
+    let list_split = base.join("list-split");
+    owner_only_dir(&list_split);
+    fs::write(list_split.join("list-error"), b"listing failed\n").unwrap();
+    let list_real = std::fs::canonicalize(&list_split).unwrap();
+    fs::write(
+        base.join("list-split.path"),
+        format!("{}\n", list_real.display()),
     )
     .unwrap();
     let roots = super::super::refresh_custody_roots(&data_dir)
@@ -3940,11 +3990,17 @@ async fn new_root_reaches_the_running_provider_without_restart() {
         inits[1]["config"]["extra"]["roots"],
         json!([{"path": "inactive"}, {"path": pool}])
     );
-    let pid = u32::try_from(inits[0]["provider_pid"].as_u64().unwrap()).unwrap();
+    let pid_after = super::super::custody_provider_launched_pid(&data_dir)
+        .await
+        .expect("the custody provider stayed up");
+    let birth_after = provider_start(pid_after);
+    assert_eq!(pid_after, pid);
+    assert_eq!(birth_after, birth);
     let session = inits[0]["provider_session"].as_str().unwrap();
     assert_ne!(pid, 0);
     assert_eq!(session.len(), 32);
     assert!(session.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert_eq!(inits[0]["provider_pid"].as_u64(), Some(u64::from(pid)));
     assert_eq!(inits[1]["provider_pid"].as_u64(), Some(u64::from(pid)));
     assert_eq!(inits[1]["provider_session"].as_str(), Some(session));
     assert!(process_is_running(pid), "pid {pid}");
@@ -3964,6 +4020,10 @@ async fn new_root_reaches_the_running_provider_without_restart() {
         format!("denied {}", unassigned_real.display())
     );
     assert_eq!(
+        fs::read_to_string(base.join("unassigned-root.list-result")).unwrap(),
+        format!("denied {}", unassigned_real.display())
+    );
+    assert_eq!(
         fs::read_to_string(base.join("unassigned-root.write-result")).unwrap(),
         format!("denied {}", unassigned_real.display())
     );
@@ -3972,8 +4032,28 @@ async fn new_root_reaches_the_running_provider_without_restart() {
         format!("opened {}", split_real.display())
     );
     assert_eq!(
+        fs::read_to_string(base.join("split-open.list-result")).unwrap(),
+        format!("listed {}", split_real.display())
+    );
+    assert_eq!(
         fs::read_to_string(base.join("split-open.write-result")).unwrap(),
         format!("denied {}", split_real.display())
+    );
+    assert_eq!(
+        fs::read_to_string(base.join("list-split.result")).unwrap(),
+        format!("opened {}", list_real.display())
+    );
+    assert_eq!(
+        fs::read_to_string(base.join("list-split.list-result")).unwrap(),
+        format!("list-error {}", list_real.display())
+    );
+    assert_eq!(
+        fs::read_to_string(base.join("list-split.write-result")).unwrap(),
+        format!("wrote {}", list_real.display())
+    );
+    assert_eq!(
+        fs::read_to_string(list_split.join("provider-opened")).unwrap(),
+        format!("opened {pid} {session}\n")
     );
     assert!(split.join("provider-opened").is_dir());
     assert!(!unassigned_real.join("provider-opened").exists());
