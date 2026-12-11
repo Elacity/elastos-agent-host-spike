@@ -749,3 +749,62 @@ test("the Home picker browses owner folders and pages without settling the reque
   ]);
   assert.deepEqual(w.sent, []);
 });
+
+const pixelPng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+
+test("a live media surface uses a sandbox and clears on revoke or stop", () => {
+  const panel = root();
+  panel.dataset.app = "media-app";
+  const media = { kind: "media-surface", alt: "<script>guest text</script>", mime: "image/png", bytes: pixelPng };
+  const show = () => paintFrame(panel, { revision: 1, nodes: [media] });
+  show();
+  const surface = panel.children[1].children[0];
+  assert.equal(surface.tag, "iframe");
+  assert.equal(surface.sandbox, "");
+  assert.ok(surface.srcdoc.includes("data:image/png;base64," + pixelPng));
+  assert.equal(surface.title, media.alt);
+  assert.ok(!surface.srcdoc.includes(media.alt));
+  paintFrame(panel, { revision: 1, nodes: [{ ...media, mime: null, bytes: null }] });
+  assert.equal(panel.children[1].children[0].tag, "p");
+  show();
+  paintFrame(panel, { revision: 0, nodes: [] });
+  assert.deepEqual(panel.children[1].children, []);
+});
+
+test("Home draws no surface for invalid media type, bytes or size", () => {
+  const panel = root();
+  panel.dataset.app = "media-app";
+  for (const bad of [
+    { mime: "image/svg+xml", bytes: "AAAA" },
+    { mime: "image/png", bytes: 'AAAA" onclick="bad' },
+    { mime: "image/png", bytes: "AAAA".repeat(4097) },
+  ]) {
+    paintFrame(panel, { revision: 1, nodes: [{ kind: "media-surface", alt: "Unavailable", ...bad }] });
+    assert.equal(panel.children[1].children[0].tag, "p");
+    assert.equal(panel.children[1].children[0].srcdoc, undefined);
+  }
+});
+
+test("while media is visible Home watches the revision and clears without waiting for the interval", async () => {
+  const panel = root();
+  panel.dataset.app = "media-app";
+  const media = { kind: "media-surface", alt: "Photo", mime: "image/png", bytes: pixelPng };
+  const ready = [];
+  const asked = [];
+  startHomeFrame(panel, async (_signal, after) => {
+    asked.push(after);
+    return { revision: 7, nodes: [after === undefined ? media : { ...media, mime: null, bytes: null }] };
+  }, 2000, {
+    watchMedia: true,
+    setInterval: () => 0,
+    setTimeout: (callback, delay) => { if (delay === 0) ready.push(callback); },
+    clearTimeout: () => {},
+  });
+  await new Promise(setImmediate);
+  assert.equal(panel.children[1].children[0].tag, "iframe");
+  assert.equal(ready.length, 1);
+  await ready.shift()();
+  assert.deepEqual(asked, [undefined, 7]);
+  assert.equal(panel.children[1].children[0].tag, "p");
+  assert.equal(ready.length, 0);
+});

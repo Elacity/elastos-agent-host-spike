@@ -1,8 +1,7 @@
 //! Typed UI document. The guest sends blocks. The host stores blocks.
 //!
-//! There is no media type and no document JSON, so there is no key scan and
-//! no blocklist. A string is text. An image is a grant id. Script, a URI,
-//! and raw bytes are not values of this type.
+//! Guests send no document JSON, markup, media URLs, or raw media bytes.
+//! A media surface names a grant. The host supplies bytes from its read.
 //!
 //! Bounds: 32 blocks, 64 spans, 32 list items, 32 quote paragraphs, depth 2,
 //! 1000 text bytes in one string, 16 KiB of text and resource names in one
@@ -20,6 +19,8 @@ use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
+
+use super::component::{decode_b64, encode_b64};
 
 pub use elastos_frame_rules::{
     is_image, MAX_ACTION_BYTES, MAX_ANSWER_BYTES, MAX_BLOCKS, MAX_BUTTONS, MAX_DEPTH,
@@ -109,6 +110,12 @@ pub enum Block {
         prompt: Vec<Span>,
         control: FrameControl,
     },
+    MediaSurface {
+        grant: String,
+        alt: String,
+        resource: String,
+        media: Option<Media>,
+    },
     Image {
         grant: String,
         alt: String,
@@ -140,6 +147,43 @@ pub struct Frame {
     pub nodes: Vec<Block>,
 }
 
+// One surface per frame. The largest encoded payload takes 16 KiB of the
+// existing 48 KiB frame answer budget.
+const MAX_MEDIA_BYTES: usize = 12 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Media {
+    mime: &'static str,
+    bytes: std::sync::Arc<str>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MediaRead {
+    TooLarge,
+    Unsupported,
+    Ready(Media),
+}
+
+fn media_type(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+impl Frame {
+    pub(super) fn has_live_media(&self) -> bool {
+        self.nodes
+            .iter()
+            .any(|node| matches!(node, Block::MediaSurface { media: Some(_), .. }))
+    }
+}
+
 /// A guest holds at most this many grants. The oldest leaves. Leaving is not a revoke.
 const MAX_HELD_GRANTS: usize = 32;
 
@@ -165,6 +209,7 @@ struct HeldGrant {
     /// until a read finishes. Only a finished read decides the type, so a
     /// picture needs a read of image bytes first.
     image: Option<bool>,
+    media: Option<MediaRead>,
     picked: bool,
     uses_left: Option<u32>,
     expires_at_ms: Option<u64>,
@@ -227,6 +272,7 @@ impl GrantBook {
             resource: resource.to_string(),
             actions: vec![action.to_string()],
             image: None,
+            media: None,
             picked: false,
             uses_left,
             expires_at_ms,
@@ -259,6 +305,18 @@ impl GrantBook {
     pub fn note_bytes(&mut self, id: &str, bytes: &[u8]) {
         if let Some(grant) = self.grants.iter_mut().find(|grant| grant.id == id) {
             grant.image = Some(is_image(bytes));
+            if grant.actions.iter().any(|action| action == "read") {
+                grant.media = Some(if bytes.len() > MAX_MEDIA_BYTES {
+                    MediaRead::TooLarge
+                } else if let Some(mime) = media_type(bytes) {
+                    MediaRead::Ready(Media {
+                        mime,
+                        bytes: encode_b64(bytes).into(),
+                    })
+                } else {
+                    MediaRead::Unsupported
+                });
+            }
         }
     }
 
@@ -392,6 +450,7 @@ struct Counts {
     paragraphs: usize,
     text: usize,
     actions: HashSet<String>,
+    media: bool,
 }
 
 /// Checks one document and fills each image from a grant this guest holds.
@@ -415,6 +474,7 @@ pub fn present_blocks(
         paragraphs: 0,
         text: 0,
         actions: HashSet::new(),
+        media: false,
     };
     let mut out = Vec::with_capacity(blocks.len());
     for block in blocks {
@@ -623,6 +683,40 @@ fn check_block(
                 control,
             })
         }
+        Block::MediaSurface { grant, alt, .. } => {
+            if depth != 1 || std::mem::replace(&mut counts.media, true) {
+                return Err(PresentError::Invalid(
+                    "one top-level media surface is allowed".into(),
+                ));
+            }
+            count_text(&alt, counts)?;
+            let held = media_grant(&grant, book, now_ms)?;
+            count_text(&held.resource, counts)?;
+            let media = match held.media.as_ref() {
+                Some(MediaRead::Ready(media)) => media.clone(),
+                Some(MediaRead::TooLarge) => {
+                    return Err(PresentError::Invalid(format!(
+                        "{grant} media exceeds {MAX_MEDIA_BYTES} bytes"
+                    )))
+                }
+                Some(MediaRead::Unsupported) => {
+                    return Err(PresentError::Invalid(format!(
+                        "{grant} media type is not allowed"
+                    )))
+                }
+                None => {
+                    return Err(PresentError::Denied(format!(
+                        "{grant} has no completed media read"
+                    )))
+                }
+            };
+            Ok(Block::MediaSurface {
+                grant,
+                alt,
+                resource: held.resource.clone(),
+                media: Some(media),
+            })
+        }
         Block::Image { grant, alt, .. } => {
             count_text(&alt, counts)?;
             let resource = image_grant(&grant, book, now_ms)?;
@@ -672,6 +766,26 @@ fn count_text(text: &str, counts: &mut Counts) -> Result<(), PresentError> {
         )));
     }
     Ok(())
+}
+
+fn media_grant<'a>(
+    id: &str,
+    book: &'a GrantBook,
+    now_ms: u64,
+) -> Result<&'a HeldGrant, PresentError> {
+    button_grant(id, book, now_ms)?;
+    let held = book
+        .grants
+        .iter()
+        .find(|grant| grant.id == id)
+        .expect("grant checked");
+    if held.uses_left == Some(0) {
+        return Err(PresentError::Denied(format!("{id} is spent")));
+    }
+    if !held.actions.iter().any(|action| action == "read") {
+        return Err(PresentError::Denied(format!("{id} does not allow read")));
+    }
+    Ok(held)
 }
 
 fn image_grant(grant: &str, book: &GrantBook, now_ms: u64) -> Result<String, PresentError> {
@@ -819,6 +933,13 @@ fn blank_nodes(nodes: &mut [Block], hit: &mut dyn FnMut(&str, &mut bool)) {
                 }
             }
             Block::Image { grant, empty, .. } => hit(grant, empty),
+            Block::MediaSurface { grant, media, .. } => {
+                let mut empty = media.is_none();
+                hit(grant, &mut empty);
+                if empty {
+                    *media = None;
+                }
+            }
             Block::Button {
                 grant: Some(grant),
                 disabled,
@@ -887,6 +1008,12 @@ pub fn image_grants(frame: &Frame) -> Vec<(String, String)> {
                 }
                 Block::Image {
                     grant, resource, ..
+                }
+                | Block::MediaSurface {
+                    grant,
+                    resource,
+                    media: Some(_),
+                    ..
                 } if grants.iter().all(|(id, _)| id != grant) => {
                     grants.push((grant.clone(), resource.clone()));
                 }
@@ -910,9 +1037,16 @@ pub fn image_grant_ids(frame: &Frame) -> Vec<String> {
                         }
                     }
                 }
-                Block::Image { grant, empty, .. }
-                    if !empty && !grant.is_empty() && ids.iter().all(|id| id != grant) =>
-                {
+                Block::Image {
+                    grant,
+                    empty: false,
+                    ..
+                }
+                | Block::MediaSurface {
+                    grant,
+                    media: Some(_),
+                    ..
+                } if !grant.is_empty() && ids.iter().all(|id| id != grant) => {
                     ids.push(grant.clone());
                 }
                 _ => {}
@@ -923,7 +1057,7 @@ pub fn image_grant_ids(frame: &Frame) -> Vec<String> {
     ids
 }
 
-/// Home's frame. No grant id and no image bytes.
+/// Home's frame. Media bytes carry no grant id or resource path.
 pub fn encode_frame(frame: &Frame) -> Vec<u8> {
     serde_json::to_vec(&json!({ "revision": frame.revision, "nodes": frame.nodes.iter().map(encode_block).collect::<Vec<_>>() }))
         .unwrap_or_default()
@@ -995,6 +1129,11 @@ fn encode_block(block: &Block) -> Value {
             "kind": "modal-confirm", "action": control.action, "disabled": control.disabled,
             "spans": encode_spans(spans), "prompt": encode_spans(prompt),
         }),
+        Block::MediaSurface { alt, media, .. } => json!({
+            "kind": "media-surface", "alt": alt,
+            "mime": media.as_ref().map(|media| media.mime),
+            "bytes": media.as_ref().map(|media| media.bytes.as_ref()),
+        }),
         Block::Image {
             resource,
             alt,
@@ -1040,6 +1179,7 @@ struct Caps {
     paragraphs: usize,
     text: usize,
     actions: HashSet<String>,
+    media: bool,
 }
 
 fn take(used: &mut usize, add: usize, max: usize) -> bool {
@@ -1085,6 +1225,7 @@ pub fn accept_frame(bytes: &[u8], max: usize) -> Option<AcceptedFrame> {
         paragraphs: 0,
         text: 0,
         actions: HashSet::new(),
+        media: false,
     };
     let mut out = Vec::new();
     for node in nodes {
@@ -1182,6 +1323,29 @@ fn clean_block(value: &Value, depth: usize, caps: &mut Caps) -> Option<Value> {
             Some(json!({ "kind": "tabs", "tabs": clean }))
         }
         "rule" if object.len() == 1 => Some(json!({ "kind": "rule" })),
+        "media-surface" if depth == 1 && object.len() == 4 => {
+            if std::mem::replace(&mut caps.media, true) {
+                return None;
+            }
+            let alt = object.get("alt")?.as_str()?;
+            if !take_text(alt, caps) {
+                return None;
+            }
+            match (object.get("mime")?, object.get("bytes")?) {
+                (Value::Null, Value::Null) => {}
+                (Value::String(mime), Value::String(encoded)) => {
+                    if encoded.len() > MAX_MEDIA_BYTES / 3 * 4 {
+                        return None;
+                    }
+                    let bytes = decode_b64(encoded)?;
+                    if media_type(&bytes)? != mime {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+            Some(value.clone())
+        }
         "image" if object.len() == 4 => {
             if !object.get("empty")?.is_boolean() {
                 return None;

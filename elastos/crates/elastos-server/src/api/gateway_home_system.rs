@@ -1424,6 +1424,7 @@ fn unconfigured_people_discovery_summary() -> HomePeopleDiscoverySummary {
 #[derive(Deserialize)]
 pub(super) struct HomeFrameQuery {
     app: Option<String>,
+    after: Option<u64>,
 }
 
 pub(super) async fn home_v2_frame(
@@ -1440,8 +1441,16 @@ pub(super) async fn home_v2_frame(
     }
     let app = query.app.unwrap_or_default();
     if !app.is_empty() && app.len() <= 128 {
-        if let Some(frame) = managed_frame(&state.data_dir, &context, &app).await {
-            return Json(serde_json::json!({ "revision": frame.revision, "nodes": frame.nodes }))
+        if let Some(frame) = managed_frame(&state.data_dir, &context, &app, query.after).await {
+            if query.after.is_some() {
+                if let Err(err) = require_home_token_context(&state.data_dir, &headers) {
+                    return home_error_response(err);
+                }
+            }
+            return (
+                [(axum::http::header::CACHE_CONTROL, "no-store")],
+                Json(serde_json::json!({ "revision": frame.revision, "nodes": frame.nodes })),
+            )
                 .into_response();
         }
     }
@@ -1961,17 +1970,21 @@ async fn ask_resident_frame(
     shell: &str,
     principal: &str,
     app: &str,
+    after: Option<u64>,
 ) -> FrameAnswer {
-    let Ok(response) = client
+    let request = client
         .get(format!(
             "{}/api/residents/frame",
             api_url.trim_end_matches('/')
         ))
         .header(AUTHORIZATION, format!("Bearer {shell}"))
-        .query(&[("app", app), ("principal", principal)])
-        .send()
-        .await
-    else {
+        .query(&[("app", app), ("principal", principal)]);
+    let request = if let Some(after) = after {
+        request.query(&[("after", after)])
+    } else {
+        request
+    };
+    let Ok(response) = request.send().await else {
         return FrameAnswer::Other;
     };
     if response.status() == StatusCode::UNAUTHORIZED {
@@ -1995,18 +2008,20 @@ async fn managed_frame(
     data_dir: &std::path::Path,
     context: &HomeLaunchTokenContext,
     app: &str,
+    after: Option<u64>,
 ) -> Option<AcceptedFrame> {
     let coords = frame_coords(data_dir)?;
     let principal = context.principal_id();
     let (client, shell) = frame_shell(&coords.api_url, &coords.attach_secret, context).await?;
-    match ask_resident_frame(&client, &coords.api_url, &shell, principal, app).await {
+    match ask_resident_frame(&client, &coords.api_url, &shell, principal, app, after).await {
         FrameAnswer::Frame(frame) => frame,
         FrameAnswer::Other => None,
         FrameAnswer::Unauthorized => {
             drop_frame_shell(&coords.api_url, &coords.attach_secret, principal).await;
             let (client, shell) =
                 frame_shell(&coords.api_url, &coords.attach_secret, context).await?;
-            match ask_resident_frame(&client, &coords.api_url, &shell, principal, app).await {
+            match ask_resident_frame(&client, &coords.api_url, &shell, principal, app, after).await
+            {
                 FrameAnswer::Frame(frame) => frame,
                 FrameAnswer::Unauthorized => {
                     drop_frame_shell(&coords.api_url, &coords.attach_secret, principal).await;

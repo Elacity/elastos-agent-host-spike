@@ -27,7 +27,7 @@ import {
   createHomeAuthorityCheck,
   targetById,
 } from "./shell-core.js?v=home-wallpaper-20261030b";
-import { startHomeFrame } from "./home-frame.js?v=home-frame-picker-1";
+import { paintFrame, startHomeFrame } from "./home-frame.js?v=home-frame-media-1";
 import {
   addAccountPasskey,
   bindHomeUnlock,
@@ -286,10 +286,16 @@ function currentSigninConnector(context) {
 let shownV2App = "";
 
 function showV2App(id) {
-  shownV2App = typeof id === "string" ? id : "";
+  const next = typeof id === "string" ? id : "";
+  const changed = next !== shownV2App;
+  shownV2App = next;
   if (!homeV2Frame) return;
   if (shownV2App) homeV2Frame.dataset.app = shownV2App;
   else delete homeV2Frame.dataset.app;
+  if (changed) {
+    homeV2Frame.dataset.frameEpoch = String(Number(homeV2Frame.dataset.frameEpoch || 0) + 1);
+    paintFrame(homeV2Frame, { nodes: [] });
+  }
 }
 
 function retireLaunchedAppContext(homeToken) {
@@ -3195,12 +3201,15 @@ if (homeV2Frame) {
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(3000),
   });
-  startHomeFrame(homeV2Frame, (signal) => {
+  startHomeFrame(homeV2Frame, (signal, after) => {
     const app = homeV2Frame.dataset.app || "";
     if (!app) return Promise.resolve({ nodes: [] });
-    return fetchJson("/api/apps/home/frame?app=" + encodeURIComponent(app), { signal });
+    const query = new URLSearchParams({ app });
+    if (after !== undefined) query.set("after", String(after));
+    return fetchJson("/api/apps/home/frame?" + query, { signal, cache: "no-store" });
   }, 2000, {
     checkAuthority: createHomeAuthorityCheck,
+    watchMedia: true,
     press: (body) => sendFrameInput("press", body),
     submit: (body) => sendFrameInput("submit", body),
     picker: (body) => sendFrameInput("picker", body),
