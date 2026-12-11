@@ -812,6 +812,25 @@ fn syscall_rc(rc: libc::c_int) -> i64 {
     if rc >= 0 {
         return i64::from(rc);
     }
+    negated_errno()
+}
+
+// sendto and sendmsg return ssize_t (isize). On Linux x86_64 and aarch64
+// that is 64 bits, the same width as c_long and wider than c_int. A byte
+// count above i32::MAX stays intact. A value that does not fit in i64 is
+// an error, not a shortened count.
+fn syscall_ssize(rc: libc::ssize_t) -> i64 {
+    let widened = match i64::try_from(rc) {
+        Ok(value) => value,
+        Err(_) => return -i64::from(libc::EOVERFLOW),
+    };
+    if widened >= 0 {
+        return widened;
+    }
+    negated_errno()
+}
+
+fn negated_errno() -> i64 {
     let errno = std::io::Error::last_os_error()
         .raw_os_error()
         .unwrap_or(libc::EACCES);
@@ -905,7 +924,7 @@ fn emulate_sendto(notif: &SeccompNotif) -> i64 {
             address.len() as libc::socklen_t,
         )
     };
-    syscall_rc(rc)
+    syscall_ssize(rc)
 }
 
 fn emulate_sendmsg(notif: &SeccompNotif) -> i64 {
@@ -1005,7 +1024,7 @@ fn emulate_sendmsg(notif: &SeccompNotif) -> i64 {
             notif.data.args[2] as libc::c_int,
         )
     };
-    syscall_rc(rc)
+    syscall_ssize(rc)
 }
 
 fn read_payload(pid: u32, address: u64, len: usize) -> Option<Vec<u8>> {
