@@ -1022,17 +1022,25 @@ async fn stop_held_plane(
     session_id: Option<&str>,
     cause: Option<&str>,
     gone: anyhow::Error,
+    post_dispatch: bool,
 ) -> anyhow::Result<RuntimeAgentStop> {
     let body = serde_json::to_vec(&RuntimeAgentStopRequest {
         agent_id,
         session_id,
         cause,
     })?;
-    let task_ended = gone.to_string() == crate::api::agent_plane::TASK_ENDED;
+    let task_ended = gone.to_string() == crate::api::agent_plane::TASK_ENDED
+        || crate::api::agent_plane::task_fault(data_dir)
+            == Some(crate::api::agent_plane::TASK_ENDED);
     let answer = crate::api::agent_plane::stop_on_retiring(data_dir, body).await;
     let missed = answer
         .as_ref()
         .is_none_or(|response| response.status() == StatusCode::NOT_FOUND);
+    // A dispatched Stop can end the guest before losing its reply. Keep the
+    // transport error when a second lookup finds that session already gone.
+    if post_dispatch && missed {
+        return Err(gone);
+    }
     if task_ended && missed {
         let remembered = panic_ended_for(data_dir, agent_id, session_id).await;
         if !remembered.stopped.is_empty() || !remembered.stopping.is_empty() {
@@ -1043,7 +1051,18 @@ async fn stop_held_plane(
             ..RuntimeAgentStop::default()
         });
     }
-    stop_answer(answer.ok_or(gone)?).await
+    let Some(response) = answer else {
+        return Err(gone);
+    };
+    let outcome = stop_answer(response).await?;
+    if post_dispatch
+        && outcome.stopped.is_empty()
+        && outcome.stopping.is_empty()
+        && outcome.unknown.is_empty()
+    {
+        return Err(gone);
+    }
+    Ok(outcome)
 }
 
 async fn panic_ended_for(
@@ -1074,21 +1093,48 @@ async fn stop_runtime_agent_rows(
 ) -> anyhow::Result<RuntimeAgentStop> {
     let coords = match live_agent_coords(data_dir).await {
         Ok(coords) => coords,
-        Err(error)
-            if error.to_string() == crate::api::agent_plane::TASK_ENDED
-                || error.to_string() == "agent runtime is not running" =>
-        {
-            return stop_held_plane(data_dir, agent_id, session_id, cause, error).await;
+        Err(error) if error.to_string() == "agent runtime is not running" => {
+            if crate::api::agent_plane::listener_is_listening(data_dir) {
+                anyhow::bail!("agent runtime is not reachable");
+            }
+            return stop_held_plane(data_dir, agent_id, session_id, cause, error, false).await;
+        }
+        Err(error) if error.to_string() == crate::api::agent_plane::TASK_ENDED => {
+            return stop_held_plane(data_dir, agent_id, session_id, cause, error, false).await;
         }
         Err(error) => return Err(error),
     };
-    let client = crate::tls_provider::reqwest_client_builder()
-        .timeout(Duration::from_secs(60))
-        .build()?;
-    let shell =
-        gateway_attach_runtime_token(&client, &coords.api_url, &coords.attach_secret, "shell")
-            .await?;
-    let response = client
+    let builder = crate::tls_provider::reqwest_client_builder().timeout(Duration::from_secs(60));
+    // The race fixture dispatches on a fresh connection, so an idle attach
+    // connection cannot keep serving after the listener exits.
+    #[cfg(test)]
+    let builder = if crate::api::gateway::seams::take_grant_kind(data_dir, "stop-new-connection") {
+        builder.pool_max_idle_per_host(0)
+    } else {
+        builder
+    };
+    let client = builder.build()?;
+    #[cfg(all(test, unix))]
+    super::gateway_agents::pause_route(data_dir, "stop-before-attach").await;
+    let shell = match gateway_attach_runtime_token(
+        &client,
+        &coords.api_url,
+        &coords.attach_secret,
+        "shell",
+    )
+    .await
+    {
+        Ok(shell) => shell,
+        Err(error) => {
+            if !crate::api::agent_plane::listener_is_listening(data_dir) {
+                return stop_held_plane(data_dir, agent_id, session_id, cause, error, false).await;
+            }
+            return Err(error);
+        }
+    };
+    #[cfg(all(test, unix))]
+    super::gateway_agents::pause_route(data_dir, "stop-before-send").await;
+    let response = match client
         .post(format!("{}/api/capsules/stop-agent", coords.api_url))
         .header(AUTHORIZATION, format!("Bearer {shell}"))
         .json(&RuntimeAgentStopRequest {
@@ -1097,7 +1143,23 @@ async fn stop_runtime_agent_rows(
             cause,
         })
         .send()
-        .await?;
+        .await
+    {
+        Ok(response) => response,
+        Err(error) => {
+            #[cfg(all(test, unix))]
+            super::gateway_agents::pause_route(data_dir, "stop-send-error").await;
+            if error.is_connect() {
+                return stop_held_plane(data_dir, agent_id, session_id, cause, error.into(), false)
+                    .await;
+            }
+            if !crate::api::agent_plane::listener_is_listening(data_dir) {
+                return stop_held_plane(data_dir, agent_id, session_id, cause, error.into(), true)
+                    .await;
+            }
+            return Err(error.into());
+        }
+    };
     stop_answer(response).await
 }
 
@@ -2460,6 +2522,27 @@ async fn home_list_runtime_capsules(
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agent_plane_post_dispatch_task_ended_keeps_transport_error() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::api::agent_plane::arm_task_fault(dir.path(), crate::api::agent_plane::TASK_ENDED);
+        let result = stop_held_plane(
+            dir.path(),
+            "agent-lost-reply",
+            None,
+            None,
+            anyhow::anyhow!("lost Stop reply"),
+            true,
+        )
+        .await;
+        crate::api::agent_plane::clear_task_fault(dir.path());
+        let Err(error) = result else {
+            panic!("an ended task cannot settle a lost dispatched reply");
+        };
+        assert_eq!(error.to_string(), "lost Stop reply");
+    }
+
     #[test]
     fn a_launch_conflict_passes_only_the_known_sentences() {
         assert_eq!(
@@ -2605,7 +2688,7 @@ mod tests {
     /// Collects the warnings one test emits, on this test's own thread.
     fn capture_launch_warnings() -> (
         std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
-        tracing::subscriber::DefaultGuard,
+        crate::isolated_test_subscriber::IsolatedTestSubscriber,
     ) {
         let output = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let writer = LaunchWarningWriter(output.clone());
@@ -2615,7 +2698,10 @@ mod tests {
             .without_time()
             .with_writer(move || writer.clone())
             .finish();
-        (output, tracing::subscriber::set_default(subscriber))
+        (
+            output,
+            crate::isolated_test_subscriber::with_isolated_test_subscriber(subscriber),
+        )
     }
 
     /// A legacy Services peer-contacts object the migration cannot read is not

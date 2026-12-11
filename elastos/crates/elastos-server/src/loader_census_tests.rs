@@ -66,10 +66,10 @@ fn rows() -> Vec<Row> {
     let mut listed = vec![
         row(
             "elastos-server/src/provider_install.rs",
-            "start_approved_provider_bundle",
+            "start_approved_provider_bundle_within",
             &confined_spawn,
             "confined provider",
-            "signed bundle+exact signed install grant+bound executable",
+            "signed bundle+closure+exact signed install grant+bound executable",
             "P2-10 S4",
             1,
         ),
@@ -97,6 +97,24 @@ fn rows() -> Vec<Row> {
             "ProviderBridge::spawn",
             "native provider",
             "admitted rights+checked directory+bound executable",
+            "P2-8",
+            1,
+        ),
+        row(
+            "elastos-server/src/api/gateway_home_terminal.rs",
+            "attach_home_terminal_shell_identity",
+            "libc::fexecve",
+            "host process",
+            "protected resolved path+held descriptor",
+            "P2-8",
+            1,
+        ),
+        row(
+            "elastos-server/src/api/gateway_home_terminal.rs",
+            "attach_home_terminal_shell_identity",
+            "libc::execve",
+            "host process",
+            "protected resolved path+held descriptor",
             "P2-8",
             1,
         ),
@@ -245,7 +263,7 @@ fn rows() -> Vec<Row> {
             "start_home_terminal_session",
             "command",
             "host process",
-            "none",
+            "admitted Runtime or OS-owned shell",
             "P2-8",
             1,
         ),
@@ -254,7 +272,7 @@ fn rows() -> Vec<Row> {
             "start_home_terminal_session",
             "spawn()",
             "host process",
-            "none",
+            "admitted Runtime or OS-owned shell",
             "P2-8",
             1,
         ),
@@ -1046,7 +1064,7 @@ fn rows() -> Vec<Row> {
             "stage_bundle",
             "signed stage",
             "bundle stage",
-            "CID+DID",
+            "CID+DID+closure",
             "P2-2",
             1,
         ),
@@ -1138,8 +1156,10 @@ fn rows() -> Vec<Row> {
             command.function,
             command.label,
             "host process",
-            if command.os_path.is_empty() {
-                "checked digest owed by P2-8 slice 4"
+            if command.function == "backend_command" {
+                "none"
+            } else if command.os_path.is_empty() {
+                "checksum"
             } else {
                 "fixed OS-tool: absolute path, no search"
             },
@@ -1152,7 +1172,7 @@ fn rows() -> Vec<Row> {
         "start",
         "vm.start",
         "VM host launch",
-        "checked digest owed by P2-8 slice 4",
+        "checksum",
         "P2-8",
         1,
     ));
@@ -1161,7 +1181,7 @@ fn rows() -> Vec<Row> {
         "start",
         "spawn()",
         "host process",
-        "checked digest owed by P2-8 slice 4",
+        "checksum",
         "P2-8",
         1,
     ));
@@ -1170,7 +1190,7 @@ fn rows() -> Vec<Row> {
         "spawn_gated",
         "spawn()",
         "host process",
-        "checked digest owed by P2-8 slice 4",
+        "none",
         "P2-8",
         1,
     ));
@@ -1179,7 +1199,7 @@ fn rows() -> Vec<Row> {
         "run",
         "start_provider.start",
         "VM host launch",
-        "checked digest owed by P2-8 slice 4",
+        "none",
         "P2-8",
         1,
     ));
@@ -1188,7 +1208,7 @@ fn rows() -> Vec<Row> {
         "start",
         "vm.start",
         "VM host launch",
-        "checked digest owed by P2-8 slice 4",
+        "none",
         "P2-8",
         1,
     ));
@@ -1267,8 +1287,7 @@ fn every_executable_loader_has_an_authority_row() {
         ));
         assert!(matches!(
             row.checks,
-            "checked digest owed by P2-8 slice 4"
-                | "fixed OS-tool: absolute path, no search"
+            "fixed OS-tool: absolute path, no search"
                 | "CID+DID+closure"
                 | "CID+DID"
                 | "CID"
@@ -1279,8 +1298,10 @@ fn every_executable_loader_has_an_authority_row() {
                 | "admitted binary+OS gate+confined storage"
                 | "checked storage+Seatbelt profile"
                 | "none"
+                | "admitted Runtime or OS-owned shell"
+                | "protected resolved path+held descriptor"
                 | "admitted rights+checked directory+bound executable"
-                | "signed bundle+exact signed install grant+bound executable"
+                | "signed bundle+closure+exact signed install grant+bound executable"
         ));
         assert!(!row.kind.is_empty());
         let key = (row.file.to_string(), row.function.to_string(), row.call);
@@ -1694,7 +1715,12 @@ struct Bind {
 /// closure starts that admit a pin, `run_signer`'s folder walk plus its
 /// signature and slot-accept checks, the stage walk, and the Windows walk.
 fn binds() -> Vec<Bind> {
-    let mut binds = Vec::new();
+    let mut binds = vec![Bind {
+        file: "elastos-server/src/provider_install.rs",
+        function: "start_approved_provider_bundle_within",
+        call: String::new(),
+        needle: "admit_pinned_closure(".to_owned(),
+    }];
     for row in rows() {
         if row.checks == "CID+DID+closure" && row.function != "run_signer" {
             let agent_host = ["verify_agent_host"];
@@ -1708,6 +1734,8 @@ fn binds() -> Vec<Bind> {
             ];
             let needle = if row.function == "verify_capsule_signature" {
                 "verify_installed_release_capsule("
+            } else if row.function == "stage_bundle" {
+                "close_staged_bundle("
             } else if agent_host.contains(&row.function) {
                 "verify_bundle_closure("
             } else if release_artifact.contains(&row.function) {
@@ -1744,6 +1772,46 @@ fn binds() -> Vec<Bind> {
     ] {
         binds.push(Bind {
             file: "elastos-server/src/setup.rs",
+            function,
+            call: String::new(),
+            needle: needle.to_string(),
+        });
+    }
+    // Explicit Undo uses the release gate and the same capsule closure
+    // check as refresh, before activating the rollback.
+    for (file, function, needle) in [
+        (
+            "update.rs",
+            "run_upgrade_with_restart",
+            "CapsuleRecords::from_release(",
+        ),
+        (
+            "update.rs",
+            "run_upgrade_with_restart",
+            "capsule_record::admit_release(",
+        ),
+        (
+            "update.rs",
+            "run_upgrade_with_restart",
+            "setup::verify_rollback_support(",
+        ),
+        (
+            "setup.rs",
+            "verify_rollback_support",
+            "verify_kept_closures_before_refresh(",
+        ),
+        (
+            "setup.rs",
+            "verify_kept_closures_before_refresh",
+            "verify_kept_release_closures(",
+        ),
+    ] {
+        binds.push(Bind {
+            file: if file == "update.rs" {
+                "elastos-server/src/update.rs"
+            } else {
+                "elastos-server/src/setup.rs"
+            },
             function,
             call: String::new(),
             needle: needle.to_string(),
@@ -1853,14 +1921,21 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
     let is_closure = |bind: &Bind| {
         matches!(
             bind.needle.as_str(),
-            "verify_installed_release_capsule(" | "judge_installed_closure(" | "admit_capsule("
+            "verify_installed_release_capsule("
+                | "judge_installed_closure("
+                | "admit_capsule("
+                | "admit_pinned_closure("
         ) || bind.needle == start_pin
             || bind.needle == install_pin
             || bind.needle == release_pin
+            || bind.needle == "close_staged_bundle("
     };
     let binds = binds();
     let closure = binds.iter().filter(|bind| is_closure(bind)).count();
-    assert_eq!(closure, 21, "a closure row was added or dropped");
+    // Each side added one closure bind on top of the shared 21: the resident
+    // member pin, and the provider `admit_pinned_closure` pin. The merged
+    // list has 23.
+    assert_eq!(closure, 23, "a closure row was added or dropped");
     let closure_calls: BTreeSet<_> = binds
         .iter()
         .filter(|bind| is_closure(bind))
@@ -1868,7 +1943,7 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
         .collect();
     assert_eq!(
         closure_calls.len(),
-        21,
+        23,
         "a closure bind dropped its call key: {closure_calls:?}"
     );
     assert_eq!(
@@ -1881,7 +1956,7 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
     assert_eq!(
         rows()
             .iter()
-            .filter(|row| row.function == "stage_bundle" && row.checks == "CID+DID")
+            .filter(|row| row.function == "stage_bundle" && row.checks == "CID+DID+closure")
             .count(),
         1
     );
@@ -1926,9 +2001,12 @@ fn closure_and_stage_rows_bind_to_their_checks() {
 fn each_bound_needle_stripped_from_a_copy_makes_the_binder_refuse() {
     let sources = binding_sources();
     let binds = binds();
+    // This branch's list had 32 (the resident closure bind on the shared 31).
+    // Main's list had 37 (the provider closure pin and five rollback binds
+    // on that same 31). The merged list has 31 + 1 + 6 = 38.
     assert_eq!(
         binds.len(),
-        31,
+        38,
         "a bound row or needle was added or dropped"
     );
     for bind in &binds {
@@ -2064,6 +2142,22 @@ fn check_vm_host_tools(sources: &BTreeMap<String, String>) {
     let linux = "elastos-vz/src/bin/browser-vz-engine-supervisor/linux.rs";
     let text = &sources[linux];
     let code = source::code_only(text);
+    for (function, path) in [
+        (
+            "setup_check",
+            "let python = trusted_program(Path::new(\"/usr/bin/python3\"))?;",
+        ),
+        (
+            "transport_for_mode",
+            "trusted_program(Path::new(\"/usr/bin/bwrap\"))?",
+        ),
+    ] {
+        assert!(
+            text.match_indices(path)
+                .any(|(at, _)| source::enclosing_fn(&code, at) == function),
+            "fixed OS-tool path changed in {function}: {path}"
+        );
+    }
     let path = "trusted_program(Path::new(\"/usr/bin/bwrap\"))?";
     assert!(
         text.match_indices(path)
@@ -2100,6 +2194,7 @@ fn vm_host_tools_bind_all_sixteen_commands_and_fixed_paths() {
 #[test]
 fn vm_host_tools_refuse_each_bare_name_and_debugfs_fallback_plant() {
     let clean = source::production_sources();
+    check_vm_host_tools(&clean);
     for command in source::vm_host_tools::COMMANDS {
         let mut planted = clean.clone();
         let text = planted.get_mut(command.file).unwrap();
@@ -2117,15 +2212,26 @@ fn vm_host_tools_refuse_each_bare_name_and_debugfs_fallback_plant() {
         );
     }
     let mut planted = clean.clone();
+    let text = planted
+        .get_mut("elastos-vz/src/bin/browser-vz-engine-supervisor/linux.rs")
+        .unwrap();
+    let fixed = "let python = trusted_program(Path::new(\"/usr/bin/python3\"))?;";
+    assert_eq!(text.matches(fixed).count(), 1);
+    *text = text.replace(fixed, "let python = \"python3\";");
+    assert!(
+        std::panic::catch_unwind(|| check_vm_host_tools(&planted)).is_err(),
+        "setup_check Python PATH-lookup plant passed"
+    );
+    let mut planted = clean.clone();
     let text = planted.get_mut("elastos-crosvm/src/vm.rs").unwrap();
-    let needle = "let output = tokio::process::Command::new(crosvm)";
+    let needle = "let mut command = tokio::process::Command::new(crosvm);";
     assert!(
         text.contains(needle),
         "crosvm fallback plant needs its production command"
     );
     *text = text.replace(
         needle,
-        "let crosvm = self.crosvm_bin.as_deref().unwrap_or_else(|| std::path::Path::new(\"crosvm\")); let output = tokio::process::Command::new(crosvm)",
+        "let crosvm = self.crosvm_bin.as_deref().unwrap_or_else(|| std::path::Path::new(\"crosvm\")); let mut command = tokio::process::Command::new(crosvm);",
     );
     assert!(
         std::panic::catch_unwind(|| check_vm_host_tools(&planted)).is_err(),
@@ -2171,6 +2277,84 @@ fn vm_host_tools_refuse_each_bare_name_and_debugfs_fallback_plant() {
             std::panic::catch_unwind(|| check_vm_host_tools(&planted)).is_err(),
             "debugfs fallback plant passed"
         );
+    }
+}
+
+// Each constructor has a local spawn check and an admission entrypoint. Repeated
+// debugfs calls are counted separately, so dropping just one check also fails.
+fn check_vm_helper_admission(sources: &BTreeMap<String, String>) {
+    let index = function_index(sources);
+    let vm = "elastos-crosvm/src/vm.rs";
+    let linux = "elastos-vz/src/bin/browser-vz-engine-supervisor/linux.rs";
+    let unix = "elastos-vz/src/bin/browser-vz-engine-supervisor/unix.rs";
+    for (file, function, admissions, spawns, binds) in [
+        (vm, "start", 1, 1, 1),
+        (vm, "stop", 1, 1, 1),
+        (linux, "create_rootfs_overlay", 1, 1, 1),
+        (linux, "start", 1, 0, 0),
+        (linux, "command", 0, 1, 1),
+        (unix, "start", 1, 0, 0),
+        (unix, "start_checked", 0, 1, 1),
+        (unix, "overlay_guest_selkies_control_service", 2, 2, 2),
+        (unix, "overlay_guest_file", 2, 2, 2),
+    ] {
+        let body = choose(&index, function, file).expect("VM helper function");
+        let code = source::code_only(body);
+        for (needle, count) in [
+            ("checked_host_executable(", admissions),
+            (".verify_at_spawn()", spawns),
+            (".bind_command(", binds),
+        ] {
+            assert_eq!(
+                code.matches(needle).count(),
+                count,
+                "{file}::{function} {needle}"
+            );
+        }
+    }
+    for (file, function, handoff) in [
+        (linux, "start", "self.start_checked("),
+        (unix, "start", "Self::start_checked("),
+        (linux, "run_owned_vm", "command(&vm, binary,"),
+    ] {
+        assert!(
+            source::code_only(choose(&index, function, file).unwrap()).contains(handoff),
+            "{file}::{function} lost checked handoff {handoff}"
+        );
+    }
+}
+
+#[test]
+fn all_nine_vm_helper_commands_bind_admission_and_verified_bytes() {
+    check_vm_helper_admission(&source::production_sources());
+}
+
+#[test]
+fn each_vm_helper_admission_spawn_and_bind_removal_is_refused() {
+    let clean = source::production_sources();
+    for (file, text) in &clean {
+        if !source::vm_host_tools::is_host_file(file) {
+            continue;
+        }
+        let code = source::code_only(text);
+        for needle in [
+            "checked_host_executable(",
+            ".verify_at_spawn()",
+            ".bind_command(",
+        ] {
+            for (at, _) in code.match_indices(needle) {
+                let mut planted = clean.clone();
+                // Keep the needle in a comment; the binder must inspect code.
+                planted
+                    .get_mut(file)
+                    .unwrap()
+                    .replace_range(at..at + needle.len(), &format!("/*{needle}*/"));
+                assert!(
+                    std::panic::catch_unwind(|| check_vm_helper_admission(&planted)).is_err(),
+                    "{file} at {at}: removed {needle} still passed"
+                );
+            }
+        }
     }
 }
 

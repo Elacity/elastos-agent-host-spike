@@ -2305,7 +2305,7 @@ impl Drop for ActivationContextHeld {
 mod verified_bundle {
     use std::path::Path;
 
-    use elastos_bundle_identity::{CheckedBundle, LabCid};
+    use elastos_bundle_identity::{Budget, LabCid, WalkReport};
     use elastos_common::CapsuleManifest;
     use elastos_runtime::signature::SignatureVerifier;
 
@@ -2328,19 +2328,23 @@ mod verified_bundle {
         /// the signature verifies under `trust`, the manifest is admitted,
         /// and a program's imports pass.
         pub(crate) fn check(
-            bundle: &CheckedBundle,
+            folder: &Path,
             asked: &LabCid,
-            signature: &Path,
+            store: &Path,
             trust: &SignatureVerifier,
+            budget: Budget,
+            after_walk: impl FnOnce(&WalkReport),
         ) -> std::result::Result<(Self, AcceptedSignature), BundleRefusal> {
-            if bundle.cid() != *asked {
-                return Err(BundleRefusal::CidMismatch {
-                    asked: asked.to_string(),
-                    computed: bundle.cid().to_string(),
-                });
-            }
-            let accepted = bundle_admission::check_bundle_signature(signature, asked, trust)?;
-            let admitted = bundle_admission::admit_bundle_manifest(bundle)?;
+            let (walked, accepted) = bundle_admission::admit_local_bundle(
+                folder,
+                Some(asked),
+                budget,
+                store,
+                trust,
+                after_walk,
+                |_| Ok(()),
+            )?;
+            let admitted = bundle_admission::admit_bundle_manifest(&walked.bundle)?;
             if admitted.kind == BundleKind::Program {
                 crate::component::validate_component_imports_for_manifest(
                     &admitted.component,
@@ -2910,6 +2914,13 @@ impl Runtime {
         write.downgrade()
     }
 
+    /// Keep one publisher trust view across the root and its dependencies.
+    pub(crate) async fn signature_verifier(
+        &self,
+    ) -> tokio::sync::RwLockReadGuard<'_, SignatureVerifier> {
+        self.trust_now().await
+    }
+
     /// Check a bundle's signature file against the keys this Home trusts:
     /// the same verifier, with the same keys, as every other admission here.
     pub async fn check_bundle_signature(
@@ -2919,6 +2930,25 @@ impl Runtime {
     ) -> std::result::Result<AcceptedSignature, BundleRefusal> {
         let verifier = self.trust_now().await;
         bundle_admission::check_bundle_signature(file, cid, &verifier)
+    }
+
+    /// Verify the root and its pinned dependencies with the same trusted keys.
+    pub(crate) async fn admit_staged_bundle(
+        &self,
+        signature: &Path,
+        bundle: &CheckedBundle,
+        report: &elastos_bundle_identity::WalkReport,
+        budget: Budget,
+        store: &Path,
+    ) -> std::result::Result<
+        (AcceptedSignature, Option<bundle_admission::AdmittedBundle>),
+        BundleRefusal,
+    > {
+        let trust = self.trust_now().await;
+        let accepted = bundle_admission::check_bundle_signature(signature, &bundle.cid(), &trust)?;
+        let provider = bundle_admission::admit_staged_provider(bundle)?;
+        bundle_admission::close_staged_bundle(bundle, report, &trust, budget, store).await?;
+        Ok((accepted, provider))
     }
 
     /// Load and run a capsule from a local directory
@@ -5198,10 +5228,9 @@ impl Runtime {
     }
 
     /// The checks every bundle of a start by CID passes, the one asked for
-    /// and each pinned one alike, in this order: the store has a slot for
-    /// `cid`; one walk of it, inside what is `left` of the closure's budget;
-    /// and then [`VerifiedBundle::check`], which builds the value this start
-    /// keeps. That function requires the files to recompute to `cid`, accepts
+    /// and each pinned one alike: locate the slot, then use
+    /// [`VerifiedBundle::check`] to walk it once and build the value this
+    /// start keeps. That function requires the files to recompute to `cid`, accepts
     /// the signature beside the slot under `trust` (the start's one reading
     /// of who is trusted), and only then judges the manifest and a program's
     /// imports. Its fields are private to the module that defines the struct.
@@ -5221,76 +5250,15 @@ impl Runtime {
         left: &mut Budget,
         after_walk: &mut impl FnMut(&LabCid),
     ) -> std::result::Result<(VerifiedBundle, AcceptedSignature), BundleRefusal> {
-        // Windows only: Unix already reports ENOTDIR (store IO) for a file where a
-        // store directory must be, so its "missing" answer must not change.
-        #[cfg(windows)]
-        fn bundle_store_ancestor_blocks_lookup(data_dir: &Path, slot: &Path) -> Option<String> {
-            let mut cursor = slot.parent();
-            while let Some(path) = cursor {
-                if !path.starts_with(data_dir) {
-                    break;
-                }
-                match std::fs::symlink_metadata(path) {
-                    Ok(metadata) if metadata.is_dir() => {}
-                    Ok(_) => {
-                        return Some(format!(
-                            "could not look into the bundle store at {}: not a directory",
-                            path.display()
-                        ));
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => {
-                        return Some(format!(
-                            "could not look into the bundle store at {}: {error}",
-                            path.display()
-                        ));
-                    }
-                }
-                if path == data_dir {
-                    break;
-                }
-                cursor = path.parent();
-            }
-            None
-        }
-
-        let slot = bundle_admission::bundle_slot(data_dir, asked);
-        match std::fs::symlink_metadata(&slot) {
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                // A missing slot is "no such bundle" only when the store can be
-                // looked into. On Windows, a file where a store directory must
-                // be reports NotFound for the child path. That is still store IO.
-                #[cfg(windows)]
-                if let Some(why) = bundle_store_ancestor_blocks_lookup(data_dir, &slot) {
-                    return Err(BundleRefusal::Store(why));
-                }
-                return Err(BundleRefusal::Missing(asked.to_string()));
-            }
-            Err(error) => {
-                return Err(BundleRefusal::Store(format!(
-                    "could not look at the slot for {asked}: {error}"
-                )));
-            }
-        }
-        // The one walk of the slot, shared with install. The manifest and
-        // the component below come from this value; the slot is not read
-        // again. A start walks this folder only and admits each pin itself.
-        let walked = bundle_admission::verify_bundle_closure(
-            &slot,
-            trust,
-            *left,
-            None,
-            bundle_admission::RequirementRelease::UnpinnedRefused,
-        )?;
-        let bundle = walked.bundle;
-        let report = walked.report;
-        after_walk(asked);
-        let bytes = report.bytes;
-        left.max_entries = left.max_entries.saturating_sub(report.entries);
-        left.max_total_bytes = left.max_total_bytes.saturating_sub(bytes);
-        let signature = bundle_admission::bundle_signature_path(data_dir, asked);
-        VerifiedBundle::check(&bundle, asked, &signature, trust)
+        let slot = bundle_admission::locate_bundle_slot(data_dir, asked)?;
+        // Admission returns the walked bytes. Each pin uses the same trust
+        // guard and spends only what remains of the closure's budget.
+        VerifiedBundle::check(&slot, asked, data_dir, trust, *left, |report| {
+            after_walk(asked);
+            let bytes = report.bytes;
+            left.max_entries = left.max_entries.saturating_sub(report.entries);
+            left.max_total_bytes = left.max_total_bytes.saturating_sub(bytes);
+        })
     }
 
     /// Test only: whether who is trusted could be replaced at this moment.
@@ -5888,7 +5856,10 @@ impl Runtime {
             pause_watch(&held.plant_key, "outcome-ready").await;
             let limit_ending = held.stop.order.ended_by_runtime_limit();
             let stop_related = limit_ending
-                || matches!(&outcome, Ok(ActivationOutcome::Stopped))
+                || matches!(
+                    &outcome,
+                    Ok(ActivationOutcome::Stopped | ActivationOutcome::InterruptedAtStopDeadline)
+                )
                 || outcome.as_ref().is_err_and(start_ended_by_stop);
             held.wait_for_open_stops(stop_related).await;
             let (status, cause) = match outcome {
@@ -5911,6 +5882,10 @@ impl Runtime {
                     CAPSULE_STOPPED,
                     held.requested_stop()
                         .unwrap_or_else(|| "stopped by request".to_string()),
+                ),
+                Ok(ending @ ActivationOutcome::InterruptedAtStopDeadline) => (
+                    CAPSULE_STOPPED,
+                    held.requested_stop().unwrap_or_else(|| ending.to_string()),
                 ),
                 Err(err) => match held.requested_stop() {
                     Some(cause) if start_ended_by_stop(&err) || limit_ending => {
@@ -11850,6 +11825,19 @@ pub(crate) mod tests {
                     .await,
                 "the loading entry was already gone"
             );
+            let v1_cleanup_hold = if matches!(kind, StopGuest::V1) {
+                Some(
+                    runtime
+                        .component_provider
+                        .as_ref()
+                        .expect("component provider")
+                        .hold_v1_cleanup_for_test(&CapsuleId(id.clone()))
+                        .await
+                        .expect("the v1 entry must exist before the worker starts"),
+                )
+            } else {
+                None
+            };
             drop(early);
             tokio::time::timeout(
                 std::time::Duration::from_secs(60),
@@ -11868,7 +11856,17 @@ pub(crate) mod tests {
                     "the running entry was already gone"
                 );
             }
-            stop_parked(runtime, dir, id, agent, outcome).await
+            let parked = stop_parked(runtime, dir, id, agent, outcome).await;
+            if let Some(hold) = v1_cleanup_hold {
+                // The Runtime has committed the stop. Only the stop call
+                // could have removed the entry while the worker is held.
+                assert!(
+                    component_entry_is_loaded(&parked.0, &parked.2).await,
+                    "the v1 stop removed the running entry"
+                );
+                drop(hold);
+            }
+            parked
         } else {
             stop_parked(runtime, dir, id, agent, early).await
         }
@@ -11967,10 +11965,6 @@ pub(crate) mod tests {
     async fn a_running_v1_guest_the_owner_stops_is_recorded_stopped_owner() {
         let (runtime, _dir, id, _agent, gate, task, watch) =
             owner_stop_at_the_old_await(StopGuest::V1).await;
-        assert!(
-            component_entry_is_loaded(&runtime, &id).await,
-            "the v1 stop removed the running entry"
-        );
         release_and_read_owner_stop(&runtime, &id, watch, gate).await;
         task.await.expect("the stop task").expect("the stop");
     }
