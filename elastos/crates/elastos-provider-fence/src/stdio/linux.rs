@@ -1211,7 +1211,7 @@ mod tests {
         };
         let program = filter(true, &media, None);
         assert!(program.iter().any(|insn| insn.k == libc::SYS_pipe2 as u32));
-        match super::linux_syscall_number("dup2", std::env::consts::ARCH) {
+        match super::super::linux_syscall_number("dup2", std::env::consts::ARCH) {
             Some(dup2) => {
                 assert!(program.iter().any(|insn| insn.k == dup2 as u32));
                 #[cfg(target_arch = "x86_64")]
@@ -1219,11 +1219,12 @@ mod tests {
             }
             None => assert!(program.iter().all(|insn| insn.k != 33)),
         }
-        let renameat = super::linux_syscall_number("renameat", std::env::consts::ARCH).unwrap();
+        let renameat =
+            super::super::linux_syscall_number("renameat", std::env::consts::ARCH).unwrap();
         assert!(program.iter().any(|insn| insn.k == renameat as u32));
         #[cfg(target_arch = "x86_64")]
         assert_eq!(renameat, libc::SYS_renameat);
-        if let Some(vfork) = super::linux_syscall_number("vfork", std::env::consts::ARCH) {
+        if let Some(vfork) = super::super::linux_syscall_number("vfork", std::env::consts::ARCH) {
             assert!(program.iter().any(|insn| insn.k == vfork as u32));
             #[cfg(target_arch = "x86_64")]
             assert_eq!(vfork, libc::SYS_vfork);
