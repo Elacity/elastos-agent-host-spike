@@ -20,6 +20,14 @@ ROOT = Path(__file__).resolve().parent.parent
 JOURNEY = runpy.run_path(str(ROOT / 'scripts/ci-installed-journeys.py'))
 
 
+def preserved_file_snapshot(path):
+    # Reads may change access time without modifying or replacing the file.
+    info = path.lstat()
+    metadata = (info.st_ino, info.st_dev, info.st_mode, info.st_size,
+                info.st_mtime_ns, info.st_ctime_ns)
+    return metadata, path.read_bytes()
+
+
 class TwoHomeHandoffTests(unittest.TestCase):
     def test_replaced_open_file_still_fails_ownership_check(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -116,12 +124,11 @@ class TwoHomeHandoffTests(unittest.TestCase):
                 path = control / "request.json"
                 path.write_text(json.dumps(value))
                 path.chmod(0o600)
-                before = path.lstat()
+                before = preserved_file_snapshot(path)
                 action = mock.Mock()
                 with self.assertRaisesRegex(RuntimeError, "^finite journey control must be an object$"):
                     handle(control, 0, {"stop_b": action}, {}, mock.Mock())
-                self.assertEqual(path.lstat(), before)
-                self.assertEqual(path.read_text(), json.dumps(value))
+                self.assertEqual(preserved_file_snapshot(path), before)
                 action.assert_not_called()
                 self.assertFalse((control / "response.json").exists())
 

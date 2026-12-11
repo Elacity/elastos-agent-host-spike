@@ -14,6 +14,7 @@ import re
 import runpy
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tarfile
@@ -4769,6 +4770,17 @@ class ModelRepairJourneyTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError): owner.retry_receipt(ui, digest)
 
 
+def preserved_file_snapshot(path):
+    # Reads may change access time without modifying or replacing the file.
+    info = path.lstat()
+    metadata = (info.st_ino, info.st_dev, info.st_mode, info.st_size,
+                info.st_mtime_ns, info.st_ctime_ns)
+    if stat.S_ISLNK(info.st_mode):
+        return metadata, os.readlink(os.fsencode(path))
+    return metadata, path.read_bytes()
+
+
+
 class FiniteInstalledJourneyTests(unittest.TestCase):
     """Exercise the actual finite owner with explicit kernel/service observations."""
     def setUp(self):
@@ -4935,7 +4947,7 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                              {"id": True if fault == "bool" else 1, "action": "engine_running"})
                     path.write_text(json.dumps(value))
                     path.chmod(0o600)
-                    before = path.lstat()
+                    before = preserved_file_snapshot(path)
                     calls = []
 
                     def stage():
@@ -4971,8 +4983,7 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                     self.assertEqual(owner.failure["type"], "RuntimeError")
                     if fault in non_objects:
                         self.assertEqual(owner.failure["message"], "finite journey control must be an object")
-                        self.assertEqual(path.lstat(), before)
-                        self.assertEqual(path.read_text(), json.dumps(value))
+                        self.assertEqual(preserved_file_snapshot(path), before)
                         self.assertEqual(calls, [])
                     elif fault != "failure":
                         self.assertEqual(owner.failure["message"],
@@ -5001,10 +5012,10 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                         os.link(path, Path(temp) / "other")
                     else:
                         path.write_text("invalid json")
-                before = path.lstat()
+                before = preserved_file_snapshot(path)
                 with self.assertRaises((OSError, RuntimeError, ValueError)):
                     take(path)
-                self.assertEqual(path.lstat(), before)
+                self.assertEqual(preserved_file_snapshot(path), before)
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "request.json"
             self.assertIs(take(path), self.journey["NO_PRIVATE_JSON"])
@@ -5020,11 +5031,10 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                 path = Path(temp) / "request.json"
                 path.write_text(json.dumps(value))
                 path.chmod(0o600)
-                before = path.lstat()
+                before = preserved_file_snapshot(path)
                 with self.assertRaisesRegex(RuntimeError, "^finite journey control must be an object$"):
                     take(path)
-                self.assertEqual(path.lstat(), before)
-                self.assertEqual(path.read_text(), json.dumps(value))
+                self.assertEqual(preserved_file_snapshot(path), before)
         for fault in ("mode", "hardlink", "symlink"):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temp:
                 path = Path(temp) / "request.json"
@@ -5038,7 +5048,7 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                     target = Path(temp) / "target.json"
                     path.rename(target)
                     path.symlink_to(target)
-                before = path.lstat()
+                before = preserved_file_snapshot(path)
                 if fault == "symlink":
                     with self.assertRaises(OSError) as caught:
                         take(path)
@@ -5046,7 +5056,7 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                 else:
                     with self.assertRaisesRegex(RuntimeError, "^finite journey control ownership differs$"):
                         take(path)
-                self.assertEqual(path.lstat(), before)
+                self.assertEqual(preserved_file_snapshot(path), before)
 
     def test_finite_engine_ownership_and_artifact_binding(self):
         for fault, message in (
