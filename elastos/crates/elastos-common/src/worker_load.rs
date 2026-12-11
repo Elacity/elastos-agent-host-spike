@@ -1,0 +1,420 @@
+//! Framed JSON shared by the two ends of the admitted-load stream.
+//! Callers own deadlines, stream state, and the decoded component bytes.
+
+use std::collections::HashSet;
+use std::fmt;
+use std::io::{self, Read, Write};
+
+use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
+use serde_json::{Map, Value};
+use thiserror::Error;
+
+pub const MAX_FRAME_BODY: usize = 64 * 1024;
+pub const MAX_CHUNK_BYTES: usize = 32 * 1024;
+pub const MAX_TOTAL_BYTES: u64 = 8 * 1024 * 1024;
+pub const MAX_ENCODED_CHUNK: usize = MAX_CHUNK_BYTES.div_ceil(3) * 4;
+pub const MAX_METADATA_BYTES: usize = 1024;
+const MAX_DEPTH: usize = 32;
+
+#[derive(Debug, Error)]
+pub enum WireError {
+    #[error("worker load frame is empty")]
+    Empty,
+    #[error("worker load frame exceeds the limit")]
+    Oversize,
+    #[error("invalid worker load JSON: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("invalid worker load field: {0}")]
+    Field(&'static str),
+    #[error("unknown worker load field")]
+    UnknownField,
+    #[error("worker load frame I/O: {0}")]
+    Io(#[from] io::Error),
+}
+
+pub fn body_length(header: [u8; 4]) -> Result<usize, WireError> {
+    let len = u32::from_be_bytes(header) as usize;
+    check_length(len)?;
+    Ok(len)
+}
+
+fn check_length(len: usize) -> Result<(), WireError> {
+    match len {
+        0 => Err(WireError::Empty),
+        1..=MAX_FRAME_BODY => Ok(()),
+        _ => Err(WireError::Oversize),
+    }
+}
+
+/// Read one frame. EOF between frames is distinct from EOF within a frame.
+/// The caller supplies a deadline-aware reader when the stream needs one.
+pub fn read_frame(input: &mut impl Read) -> Result<Option<Vec<u8>>, WireError> {
+    read_frame_with(input, |len| vec![0; len])
+}
+
+fn read_frame_with(
+    input: &mut impl Read,
+    allocate: impl FnOnce(usize) -> Vec<u8>,
+) -> Result<Option<Vec<u8>>, WireError> {
+    let mut header = [0; 4];
+    loop {
+        match input.read(&mut header[..1]) {
+            Ok(0) => return Ok(None),
+            Ok(_) => break,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    input.read_exact(&mut header[1..])?;
+    let mut body = allocate(body_length(header)?);
+    input.read_exact(&mut body)?;
+    Ok(Some(body))
+}
+
+/// Screen the entire outbound record before writing a byte.
+pub fn write_frame(output: &mut impl Write, body: &[u8]) -> Result<(), WireError> {
+    screen_body(body)?;
+    output.write_all(&(body.len() as u32).to_be_bytes())?;
+    output.write_all(body)?;
+    Ok(())
+}
+
+/// Screen JSON before building the value. Duplicate keys are compared after
+/// JSON unescaping, within each object. The root value starts at depth one.
+fn screen_json(body: &[u8]) -> Result<(), WireError> {
+    let mut decoder = serde_json::Deserializer::from_slice(body);
+    Scan(1).deserialize(&mut decoder)?;
+    decoder.end()?;
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct Scan(usize);
+
+impl<'de> DeserializeSeed<'de> for Scan {
+    type Value = ();
+
+    fn deserialize<D: de::Deserializer<'de>>(self, decoder: D) -> Result<(), D::Error> {
+        if self.0 > MAX_DEPTH {
+            return Err(de::Error::custom("worker load JSON exceeds depth 32"));
+        }
+        decoder.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Scan {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+        let mut keys = HashSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if !keys.insert(key) {
+                return Err(de::Error::custom("duplicate worker load JSON key"));
+            }
+            map.next_value_seed(Scan(self.0 + 1))?;
+        }
+        Ok(())
+    }
+
+    fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<(), S::Error> {
+        while seq.next_element_seed(Scan(self.0 + 1))?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+}
+
+const COMMON_FIELDS: &[&str] = &["v", "op", "activation", "generation", "seq", "total"];
+
+/// Return a screened record. Base64 decoding, stream sequencing and custody
+/// belong to the caller, rather than to the framing layer.
+pub fn screen_body(body: &[u8]) -> Result<Value, WireError> {
+    check_length(body.len())?;
+    // serde_json can skip decoding certain strings during a scan. Make the
+    // UTF-8 requirement independent of that implementation detail.
+    std::str::from_utf8(body).map_err(|_| WireError::Field("UTF-8"))?;
+    screen_json(body)?;
+    let value: Value = serde_json::from_slice(body)?;
+    let fields = value.as_object().ok_or(WireError::Field("record"))?;
+    let op = string(fields, "op")?;
+    let specific: &[&str] = match op {
+        "load" => &["index", "chunk", "admitted"],
+        "loaded" => &["digest"],
+        _ => return Err(WireError::Field("op")),
+    };
+    if fields
+        .keys()
+        .any(|key| !COMMON_FIELDS.contains(&key.as_str()) && !specific.contains(&key.as_str()))
+    {
+        return Err(WireError::UnknownField);
+    }
+
+    if number(fields, "v")? != 1 {
+        return Err(WireError::Field("v"));
+    }
+    let activation = string(fields, "activation")?;
+    if !(1..=128).contains(&activation.len())
+        || !activation.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+    {
+        return Err(WireError::Field("activation"));
+    }
+    number(fields, "generation")?;
+    let seq = number(fields, "seq")?;
+    if seq == 0 || (op == "loaded" && seq != 1) {
+        return Err(WireError::Field("seq"));
+    }
+    if !(1..=MAX_TOTAL_BYTES).contains(&number(fields, "total")?) {
+        return Err(WireError::Field("total"));
+    }
+
+    match op {
+        "load" => {
+            let index = number(fields, "index")?;
+            let chunk = string(fields, "chunk")?;
+            if !(1..=MAX_ENCODED_CHUNK).contains(&chunk.len()) {
+                return Err(WireError::Field("chunk"));
+            }
+            if body.len() - chunk.len() > MAX_METADATA_BYTES {
+                return Err(WireError::Oversize);
+            }
+            match (index, fields.get("admitted")) {
+                (0, Some(admitted)) => {
+                    let admitted = admitted.as_object().ok_or(WireError::Field("admitted"))?;
+                    if admitted.keys().any(|key| key != "digest") {
+                        return Err(WireError::UnknownField);
+                    }
+                    check_digest(admitted)?;
+                }
+                (0, None) | (_, Some(_)) => return Err(WireError::Field("admitted")),
+                (_, None) => {}
+            }
+        }
+        _ => {
+            if body.len() > MAX_METADATA_BYTES {
+                return Err(WireError::Oversize);
+            }
+            check_digest(fields)?;
+        }
+    }
+    Ok(value)
+}
+
+fn number(fields: &Map<String, Value>, key: &'static str) -> Result<u64, WireError> {
+    fields
+        .get(key)
+        .and_then(Value::as_u64)
+        .ok_or(WireError::Field(key))
+}
+
+fn string<'a>(fields: &'a Map<String, Value>, key: &'static str) -> Result<&'a str, WireError> {
+    fields
+        .get(key)
+        .and_then(Value::as_str)
+        .ok_or(WireError::Field(key))
+}
+
+fn check_digest(fields: &Map<String, Value>) -> Result<(), WireError> {
+    let digest = string(fields, "digest")?;
+    if digest.len() != 64
+        || !digest
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(WireError::Field("digest"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::cell::Cell;
+
+    fn load() -> Value {
+        json!({
+            "v": 1, "op": "load", "activation": "bootstrap", "generation": 1,
+            "seq": 1, "index": 0, "total": 2, "chunk": "YQ==",
+            "admitted": {"digest": "01".repeat(32)},
+        })
+    }
+
+    fn loaded() -> Value {
+        json!({
+            "v": 1, "op": "loaded", "activation": "bootstrap", "generation": 1,
+            "seq": 1, "total": 2, "digest": "01".repeat(32),
+        })
+    }
+
+    fn screen(value: &Value) -> Result<Value, WireError> {
+        screen_body(&serde_json::to_vec(value).unwrap())
+    }
+
+    #[test]
+    fn oversize_header_is_refused_before_allocation() {
+        let observed = Cell::new(None);
+        let result = read_frame_with(&mut (65_537_u32.to_be_bytes()).as_slice(), |len| {
+            observed.set(Some(len));
+            vec![0; len]
+        });
+        assert_eq!(observed.get(), None, "oversize header reached allocation");
+        assert!(matches!(result, Err(WireError::Oversize)));
+    }
+
+    #[test]
+    fn length_boundaries_and_truncated_frames() {
+        assert_eq!(body_length(1_u32.to_be_bytes()).unwrap(), 1);
+        assert_eq!(body_length(65_536_u32.to_be_bytes()).unwrap(), 65_536);
+        let fail_allocate = |_| panic!("invalid header allocated");
+        assert!(matches!(
+            read_frame_with(&mut [0; 4].as_slice(), fail_allocate),
+            Err(WireError::Empty)
+        ));
+        assert!(matches!(
+            read_frame_with(&mut [255; 4].as_slice(), fail_allocate),
+            Err(WireError::Oversize)
+        ));
+        assert!(read_frame(&mut &[][..]).unwrap().is_none());
+        for mut bytes in [&b"L"[..], &[0, 0, 0, 2, b'a'][..]] {
+            assert!(matches!(
+                read_frame(&mut bytes),
+                Err(WireError::Io(err)) if err.kind() == io::ErrorKind::UnexpectedEof
+            ));
+        }
+    }
+
+    #[test]
+    fn encoder_checks_before_writing_and_keeps_frame_boundaries() {
+        let mut output = Vec::new();
+        let mut invalid = loaded();
+        invalid["digest"] = json!("00");
+        assert!(write_frame(&mut output, &serde_json::to_vec(&invalid).unwrap()).is_err());
+        assert!(output.is_empty());
+        let bodies = [load(), loaded()].map(|value| serde_json::to_vec(&value).unwrap());
+        for body in &bodies {
+            write_frame(&mut output, body).unwrap();
+        }
+        let mut input = output.as_slice();
+        for body in bodies {
+            assert_eq!(read_frame(&mut input).unwrap(), Some(body));
+        }
+        assert!(read_frame(&mut input).unwrap().is_none());
+    }
+
+    #[test]
+    fn closed_records_reject_unknown_missing_and_wrong_type_fields() {
+        for (key, item) in [
+            ("v", json!(2)),
+            ("op", json!("ready")),
+            ("activation", json!("has space")),
+            ("activation", json!("")),
+            ("activation", json!("a".repeat(129))),
+            ("generation", json!("1")),
+            ("seq", json!(0)),
+            ("index", json!(-1)),
+            ("total", json!(8 * 1024 * 1024 + 1)),
+            ("total", json!(0)),
+            ("chunk", json!(["YQ=="])),
+            ("chunk", json!("")),
+            ("admitted", Value::Null),
+            ("admitted", json!({"digest": 1})),
+            ("admitted", json!({"digest": "AB".repeat(32)})),
+            (
+                "admitted",
+                json!({"digest": "01".repeat(32), "extra": true}),
+            ),
+            ("digest", json!("01".repeat(32))),
+        ] {
+            let mut value = load();
+            value[key] = item;
+            assert!(screen(&value).is_err(), "{key}: {value}");
+        }
+        for key in load().as_object().unwrap().keys() {
+            let mut value = load();
+            value.as_object_mut().unwrap().remove(key);
+            assert!(screen(&value).is_err(), "{key}: {value}");
+        }
+        let mut next = load();
+        next["index"] = json!(1);
+        next["seq"] = json!(2);
+        assert!(screen(&next).is_err());
+        next.as_object_mut().unwrap().remove("admitted");
+        assert_eq!(screen(&next).unwrap(), next);
+        assert_eq!(screen(&loaded()).unwrap(), loaded());
+        let mut wrong_ack = loaded();
+        wrong_ack["seq"] = json!(2);
+        assert!(screen(&wrong_ack).is_err());
+        wrong_ack = loaded();
+        wrong_ack["chunk"] = json!("YQ==");
+        assert!(screen(&wrong_ack).is_err());
+    }
+
+    #[test]
+    fn screening_refuses_duplicates_depth_and_invalid_json() {
+        for bytes in [
+            br#"{"v":1,"\u0076":1}"#.as_slice(),
+            br#"{"admitted":{"digest":"a","\u0064igest":"b"}}"#.as_slice(),
+        ] {
+            let error = screen_body(bytes).unwrap_err();
+            assert!(error.to_string().contains("duplicate"), "{error}");
+        }
+        let nesting = |arrays| format!("{}0{}", "[".repeat(arrays), "]".repeat(arrays));
+        assert!(screen_json(nesting(31).as_bytes()).is_ok());
+        let error = screen_json(nesting(32).as_bytes()).unwrap_err();
+        assert!(error.to_string().contains("depth 32"), "{error}");
+        for bytes in [
+            b"{\"v\":1,}".as_slice(),
+            b"{}{}".as_slice(),
+            b"{\"v\":\"\xff\"}",
+        ] {
+            assert!(screen_body(bytes).is_err(), "{bytes:?}");
+        }
+    }
+
+    #[test]
+    fn maximum_index_zero_fits_with_escaped_activation() {
+        let mut record = load();
+        record["activation"] = json!("\\\"".repeat(64));
+        record["generation"] = json!(u64::MAX);
+        record["total"] = json!(MAX_TOTAL_BYTES);
+        record["chunk"] = json!(format!("{}AAA=", "A".repeat(43_688)));
+        let body = serde_json::to_vec(&record).unwrap();
+        assert_eq!(MAX_ENCODED_CHUNK, 43_692);
+        assert!(body.len() - MAX_ENCODED_CHUNK <= MAX_METADATA_BYTES);
+        let mut frame = Vec::new();
+        write_frame(&mut frame, &body).unwrap();
+        assert_eq!(
+            screen_body(&read_frame(&mut frame.as_slice()).unwrap().unwrap()).unwrap(),
+            record
+        );
+        let mut padded = body;
+        padded.extend(std::iter::repeat_n(b' ', MAX_METADATA_BYTES));
+        assert!(matches!(screen_body(&padded), Err(WireError::Oversize)));
+    }
+}

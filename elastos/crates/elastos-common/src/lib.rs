@@ -38,6 +38,7 @@ pub mod resolv;
 pub mod test_fixtures;
 pub mod timestamp;
 mod types;
+pub mod worker_load;
 
 pub use cid_form::cid_form;
 pub use did_shape::{parse_did_shape, DidShape, DidShapeError, MAX_DID_LEN};

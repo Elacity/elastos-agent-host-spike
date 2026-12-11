@@ -62,8 +62,11 @@ async fn checked_worker_replacement_is_refused() {
     .is_err());
 }
 
-#[tokio::test]
-async fn worker_refuses_post_ready_application_data() {
+async fn ready_worker() -> (
+    tokio::process::Child,
+    tokio::process::ChildStdin,
+    tokio::process::ChildStdout,
+) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_elastos-component-worker"))
         .stdin(std::process::Stdio::piped())
@@ -87,13 +90,29 @@ async fn worker_refuses_post_ready_application_data() {
     .unwrap()
     .unwrap();
     assert_eq!(&ready, b"{\"ready\":true}\n");
-    input.write_all(b"L").await.unwrap();
-    let status = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait())
+    (child, input, output)
+}
+
+async fn assert_post_ready_refusal(bytes: &[u8], seconds: u64) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (mut child, mut input, mut output) = ready_worker().await;
+    input.write_all(bytes).await.unwrap();
+    let status = tokio::time::timeout(std::time::Duration::from_secs(seconds), child.wait())
         .await
-        .unwrap()
+        .expect("worker must refuse before the deadline")
         .unwrap();
-    assert!(
-        !status.success(),
-        "S1 must refuse application data after Ready"
-    );
+    assert!(!status.success());
+    // Keep stdin open through the refusal. EOF on stdout proves silence.
+    assert_eq!(output.read(&mut [0]).await.unwrap(), 0);
+    drop(input);
+}
+
+#[tokio::test]
+async fn worker_refuses_zero_length_after_ready() {
+    assert_post_ready_refusal(&[0; 4], 2).await;
+}
+
+#[tokio::test]
+async fn worker_refuses_partial_header_with_stdin_open() {
+    assert_post_ready_refusal(b"L", 7).await;
 }
