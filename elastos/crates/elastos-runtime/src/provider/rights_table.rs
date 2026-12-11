@@ -31,8 +31,13 @@ pub(super) static RIGHTS: &[RightRow] = &[
             // X4 measured AGXMetalG17X on M5. The AGXMetal bundle family is
             // the narrowest rule that also starts the engine on other Apple GPUs.
             r#"(allow file-read* (regex "^/System/Library/Extensions/AGXMetal[A-Za-z0-9_]+\\.bundle(/.*)?$"))"#,
+            // The virtual Mac GPU's Metal plugin. One bundle, not every extension.
+            r#"(allow file-read* (subpath "/System/Library/Extensions/AppleParavirtGPUMetalIOGPUFamily.bundle"))"#,
             // macOS probe X5: the pinned engine initializes Metal at gpu_layers 0.
-            r#"(allow iokit-open-user-client (iokit-user-client-class "AGXDeviceUserClient") (iokit-user-client-class "IOSurfaceRootUserClient"))"#,
+            // MacCloud opens AppleParavirtDeviceUserClient. AGXDeviceUserClient does
+            // not match that class, so Metal cannot create a command queue and the
+            // engine exits. One iokit-open line names all three classes.
+            r#"(allow iokit-open-user-client (iokit-user-client-class "AGXDeviceUserClient") (iokit-user-client-class "IOSurfaceRootUserClient") (iokit-user-client-class "AppleParavirtDeviceUserClient"))"#,
             // macOS probe X6: the only measured compiler service name.
             r#"(allow mach-lookup (global-name "com.apple.MTLCompilerService"))"#,
         ],

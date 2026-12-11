@@ -44,6 +44,14 @@ GPU_CLIENTS = (
     '(allow iokit-open-user-client (iokit-user-client-class "AGXDeviceUserClient")'
     ' (iokit-user-client-class "IOSurfaceRootUserClient"))'
 )
+# Live engine line. The retired plant above stays the two-class provider form.
+# MacCloud's Metal device is the third class; a second iokit-open line is a
+# widening the family check still refuses.
+ENGINE_GPU_CLIENTS = (
+    '(allow iokit-open-user-client (iokit-user-client-class "AGXDeviceUserClient")'
+    ' (iokit-user-client-class "IOSurfaceRootUserClient")'
+    ' (iokit-user-client-class "AppleParavirtDeviceUserClient"))'
+)
 
 
 @dataclass(frozen=True)
@@ -84,7 +92,7 @@ ENGINE_RIGHTS = {
         observed=re.compile(r"(?!)"), decision="owner-approved 9 Dec engine authority",
         measurement="Runtime engine_plan::render_macos and rights_table")
     for fid, name, forms, family in (
-        ("CRITICAL-cc-model-confine-064", "model-gpu", (GPU_CLIENTS,),
+        ("CRITICAL-cc-model-confine-064", "model-gpu", (ENGINE_GPU_CLIENTS,),
          r"^\(allow\b.*\biokit-open"),
         ("CRITICAL-cc-model-confine-059", "model-device-reads",
          (URANDOM_READ, NULL_READ_WRITE_DATA),

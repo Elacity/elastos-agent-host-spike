@@ -19,7 +19,8 @@
       "id": "model-gpu",
       "rules": [
         "(allow file-read* (regex \"^/System/Library/Extensions/AGXMetal[A-Za-z0-9_]+\\\\.bundle(/.*)?$\"))",
-        "(allow iokit-open-user-client (iokit-user-client-class \"AGXDeviceUserClient\") (iokit-user-client-class \"IOSurfaceRootUserClient\"))",
+        "(allow file-read* (subpath \"/System/Library/Extensions/AppleParavirtGPUMetalIOGPUFamily.bundle\"))",
+        "(allow iokit-open-user-client (iokit-user-client-class \"AGXDeviceUserClient\") (iokit-user-client-class \"IOSurfaceRootUserClient\") (iokit-user-client-class \"AppleParavirtDeviceUserClient\"))",
         "(allow mach-lookup (global-name \"com.apple.MTLCompilerService\"))"
       ]
     }

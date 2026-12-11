@@ -258,4 +258,6 @@
 # cfg gates on checked-executable helpers. Measured with scripts/core-size.py --check.
 # +19: forward the verified engine weight descriptor and pin its regular inode
 # in Linux Landlock. Measured with scripts/core-size.py (16921 -> 16940).
-16940
+# +2: the engine's macOS GPU right names the paravirtual Metal client used by
+# macOS virtual machines (GitHub's macos-15). Measured with scripts/core-size.py (16940 -> 16942).
+16942
