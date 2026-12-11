@@ -40,21 +40,6 @@ use super::CheckedExecutable;
 #[cfg(feature = "test-hooks")]
 pub use super::os_entry::{ChildStdio, Launched};
 
-/// The same admission and path-allow launch the product bridge uses.
-/// Custody's process tests hold the pipes and speak the protocol themselves.
-#[cfg(feature = "test-hooks")]
-pub fn start_path_allow(
-    component_key: &str,
-    authority: &ProviderAuthority,
-    executable: &CheckedExecutable,
-    data_dir: &Path,
-    stdio: ChildStdio,
-) -> Result<Launched, String> {
-    let admission = super::os_entry::admit_path_allow(component_key, authority)?;
-    let prepared = executable.verify_at_spawn()?;
-    super::os_entry::start_path_allow(admission, executable, prepared, data_dir, stdio)
-}
-
 #[cfg(test)]
 thread_local! {
     static AFTER_VERIFY_SWAP: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
@@ -3227,6 +3212,21 @@ impl ProviderBridge {
         }
         self._local_ipc_dir.lock().await.take();
     }
+}
+
+/// The same admission and path-allow launch the product bridge uses.
+/// Custody's process tests hold the pipes and speak the protocol themselves.
+#[cfg(feature = "test-hooks")]
+pub fn start_path_allow(
+    component_key: &str,
+    authority: &ProviderAuthority,
+    executable: &CheckedExecutable,
+    data_dir: &Path,
+    stdio: ChildStdio,
+) -> Result<Launched, String> {
+    let admission = super::os_entry::admit_path_allow(component_key, authority)?;
+    let prepared = executable.verify_at_spawn()?;
+    super::os_entry::start_path_allow(admission, executable, prepared, data_dir, stdio)
 }
 
 // === CapsuleProvider (implements Provider trait) ===

@@ -4169,8 +4169,13 @@ fn custody_runtime_grant() -> elastos_common::ProviderAuthority {
 async fn spawn_fenced_custody(
     binary: &Path,
     data_dir: &Path,
-    config: ProviderConfig,
+    mut config: ProviderConfig,
 ) -> Arc<ProviderBridge> {
+    // The fence grants the real directory. A symlink spelling is outside the
+    // Seatbelt profile, so the probe cannot open its root.
+    if let Ok(real) = std::fs::canonicalize(&config.base_path) {
+        config.base_path = real.to_string_lossy().into_owned();
+    }
     let confined = crate::test_support::on_provider_runtime(ProviderBridge::spawn_path_allow(
         "custody-provider",
         &custody_runtime_grant(),
@@ -8499,8 +8504,11 @@ fn roots_from(line: &str) -> String {{
 }}
 fn status_with_roots(roots: &str) -> String {{
     let mut status = STATUS.to_string();
-    if let Some(end) = status.rfind("}}}}") {{
-        status.insert_str(end, &format!(",\"roots\":{{roots}}"));
+    // Object keys are sorted, so the two closing braces are not adjacent.
+    // configured:true is inside data for either key order.
+    let marker = "\"configured\":true";
+    if let Some(at) = status.find(marker) {{
+        status.insert_str(at + marker.len(), &format!(",\"roots\":{{roots}}"));
     }}
     status
 }}

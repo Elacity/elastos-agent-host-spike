@@ -1685,9 +1685,22 @@ pub(crate) fn custody_provider_root_paths(data_dir: &Path) -> anyhow::Result<Vec
 }
 
 fn custody_utf8_path(path: &Path) -> anyhow::Result<String> {
-    path.to_str()
+    // The fence grants the real directory. Init names that directory, so the
+    // helper opens a path the profile allows.
+    canonical_custody_path(path)
+        .to_str()
         .map(str::to_owned)
         .ok_or_else(|| invalid_custody_config("custody provider folder must be valid UTF-8"))
+}
+
+/// The directory the custody fence grants. A path that does not exist yet
+/// keeps the caller's spelling.
+fn canonical_custody_path(path: &Path) -> PathBuf {
+    #[cfg(unix)]
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return real;
+    }
+    path.to_path_buf()
 }
 
 #[cfg(windows)]

@@ -988,7 +988,12 @@ async fn custody_registration_passes_the_root_set_from_disk() {
     // lists the roots found on disk, capped by the node settings.
     assert_eq!(
         init["config"]["base_path"],
-        Value::String(state_root.parent().unwrap().to_string_lossy().to_string())
+        Value::String(
+            std::fs::canonicalize(state_root.parent().unwrap())
+                .unwrap()
+                .to_string_lossy()
+                .to_string()
+        )
     );
     assert_eq!(init["config"]["allowed_paths"], json!([]));
     assert_eq!(init["config"]["read_only"], false);
@@ -3661,7 +3666,12 @@ async fn custody_host_registration_passes_one_legacy_root() {
     assert_eq!(init["op"], "init");
     assert_eq!(
         init["config"]["base_path"],
-        Value::String(state_root.to_string_lossy().to_string())
+        Value::String(
+            std::fs::canonicalize(&state_root)
+                .unwrap()
+                .to_string_lossy()
+                .to_string()
+        )
     );
     assert!(init["config"]["extra"].is_null());
 }
