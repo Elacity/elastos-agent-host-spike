@@ -20,10 +20,39 @@ class BookingTest(unittest.TestCase):
         self.assertEqual([str(n) for n in range(1, 14)] + ["VM"],
                          [row["row"] for row in rows])
         self.assertEqual(["5", "6", "VM"],
-                         [row["row"] for row in rows if row["status"] != "SKIP"])
+                         [row["row"] for row in rows if row["in_candidate"]])
         self.assertEqual("#2089", rows[0]["pr"])
         self.assertEqual("#2085", rows[4]["pr"])
         self.assertEqual("#2081", rows[5]["pr"])
+
+    def test_regressions_require_actual_named_test_results(self):
+        test = "test_name"
+        cases = (
+            (0, "test module::test_name ... ok", "PASS"),
+            (0, "running 0 tests", "NOT RUN"),
+            (0, "test module::other_test_name ... ok", "NOT RUN"),
+            (0, "test module::test_name ... ignored", "NOT RUN"),
+            (101, "test module::test_name ... FAILED", "FAIL"),
+            (101, "could not compile", "NOT RUN"),
+        )
+        for code, stdout, status in cases:
+            with self.subTest(stdout=stdout):
+                self.assertEqual(status, booking.regression_status(
+                    test, dict(returncode=code, stdout=stdout)))
+
+    def test_regression_rows_execute_all_checks(self):
+        rows = booking.census()
+        self.assertTrue(all(row["status"] == "NOT RUN"
+                            for row in rows if row["row"] in {"5", "6", "VM"}))
+        with patch.object(booking, "command", side_effect=lambda argv, *_args, **_kwargs: {
+            "returncode": 0, "stdout": f"test module::{argv[-3]} ... ok",
+        }) as execute:
+            booking.run_regression_rows(rows, Path("."), {})
+        for row in (rows[5], rows[-1]):
+            self.assertEqual("PASS", row["status"])
+            self.assertEqual("source fixtures", row["scope"])
+            self.assertEqual("NOT RUN", row["installed_proof"]["status"])
+        self.assertEqual(sum(map(len, booking.REGRESSIONS.values())), execute.call_count)
 
     def test_refusal_needs_the_right_error_and_unchanged_store(self):
         for case, expected in booking.REFUSALS.items():
@@ -33,7 +62,7 @@ class BookingTest(unittest.TestCase):
                 (1, "Error: " + expected + " details", {".": [0, None]}, "FAIL"),
                 (0, expected, None, "FAIL"),
                 (-9, expected, None, "FAIL"),
-                (None, expected, None, "FAIL"),
+                (None, expected, None, "NOT RUN"),
             ):
                 with self.subTest(case=case, code=code, line=line, after=after):
                     observed = dict(returncode=code, stderr=line)
@@ -53,6 +82,15 @@ class BookingTest(unittest.TestCase):
         ):
             self.assertEqual(status, booking.outcome(
                 "clean", accepted, None, state, "ba", "sig", {"index.html": "body"})["status"])
+
+    def test_acceptance_requires_a_fresh_write_to_empty_store(self):
+        store = {".": [0, None], "ba": [0, None],
+                 "ba/index.html": [0, "body"], "ba.sig.json": [0, "sig"]}
+        for written, before in ((False, None), (True, store)):
+            accepted = dict(returncode=0, stdout=json.dumps(dict(cid="ba", files_written=written)))
+            self.assertEqual("FAIL", booking.outcome(
+                "clean", accepted, before, store, "ba", "sig", {"index.html": "body"},
+            )["status"])
 
     def test_staging_order_and_byte_change(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -106,13 +144,35 @@ class BookingTest(unittest.TestCase):
             self.assertEqual([("changed-byte", "clean.sig.json"), ("clean", "wrong-publisher.sig.json"),
                               ("unpinned", "unpinned.sig.json"), ("clean", "clean.sig.json")], calls)
 
+            def unchanged_cid(argv, env, home):
+                if len(argv) == 3 and argv[2].name == "changed-byte":
+                    return dict(returncode=0, stdout='{"cid":"ba"}')
+                return fake(argv, env, home)
+
+            shutil.rmtree(store)
+            shutil.rmtree(root / "changed-byte")
+            with patch.object(booking, "command", unchanged_cid):
+                with self.assertRaisesRegex(ValueError, "CID relationships"):
+                    booking.stage("elastos", root, root, root, root, {}, booking.census()[4])
+            for label, cid, did in (("wrong-publisher", "ba", "a"), ("unpinned", "bc", "b")):
+                signature = root / (label + ".sig.json")
+                original_signature = signature.read_text()
+                signature.write_text(json.dumps(dict(cid=cid, signer_did="did:key:" + did)))
+                shutil.rmtree(root / "changed-byte")
+                with patch.object(booking, "command", fake):
+                    with self.assertRaisesRegex(ValueError, "distinct publisher"):
+                        booking.stage("elastos", root, root, root, root, {}, booking.census()[4])
+                signature.write_text(original_signature)
+            self.assertEqual(4, len(calls))
+
+
     def test_receipts_do_not_turn_skips_into_passes(self):
         with tempfile.TemporaryDirectory() as directory:
             out = Path(directory) / "receipt"
             receipt = {"rows": booking.census()}
             booking.write_receipts(out, receipt)
             self.assertEqual(receipt, json.loads((out / "receipt.json").read_text()))
-            self.assertIn("1 | SKIP | #2089", (out / "receipt.txt").read_text())
+            self.assertIn("1 | NOT RUN | #2089", (out / "receipt.txt").read_text())
             with self.assertRaises(FileExistsError):
                 booking.write_receipts(out, receipt)
 
