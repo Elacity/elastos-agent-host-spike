@@ -283,6 +283,66 @@ pub fn bundle_slot(data_dir: &Path, cid: &LabCid) -> PathBuf {
     by_cid(data_dir).join(cid.to_string())
 }
 
+/// Locate the slot without hiding a link or store I/O error as a missing bundle.
+pub(crate) fn locate_bundle_slot(
+    data_dir: &Path,
+    asked: &LabCid,
+) -> Result<PathBuf, BundleRefusal> {
+    // Windows only: Unix already reports ENOTDIR (store IO) for a file where a
+    // store directory must be, so its "missing" answer must not change.
+    #[cfg(windows)]
+    fn bundle_store_ancestor_blocks_lookup(data_dir: &Path, slot: &Path) -> Option<String> {
+        let mut cursor = slot.parent();
+        while let Some(path) = cursor {
+            if !path.starts_with(data_dir) {
+                break;
+            }
+            match std::fs::symlink_metadata(path) {
+                Ok(metadata) if metadata.is_dir() => {}
+                Ok(_) => {
+                    return Some(format!(
+                        "could not look into the bundle store at {}: not a directory",
+                        path.display()
+                    ));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Some(format!(
+                        "could not look into the bundle store at {}: {error}",
+                        path.display()
+                    ));
+                }
+            }
+            if path == data_dir {
+                break;
+            }
+            cursor = path.parent();
+        }
+        None
+    }
+
+    let slot = bundle_slot(data_dir, asked);
+    match std::fs::symlink_metadata(&slot) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // A missing slot is "no such bundle" only when the store can be
+            // looked into. On Windows, a file where a store directory must
+            // be reports NotFound for the child path. That is still store IO.
+            #[cfg(windows)]
+            if let Some(why) = bundle_store_ancestor_blocks_lookup(data_dir, &slot) {
+                return Err(BundleRefusal::Store(why));
+            }
+            return Err(BundleRefusal::Missing(asked.to_string()));
+        }
+        Err(error) => {
+            return Err(BundleRefusal::Store(format!(
+                "could not look at the slot for {asked}: {error}"
+            )));
+        }
+    }
+    Ok(slot)
+}
+
 /// Where the Home at `data_dir` keeps the signature over `cid`: beside the
 /// bundle's folder, never inside it.
 pub fn bundle_signature_path(data_dir: &Path, cid: &LabCid) -> PathBuf {
@@ -868,20 +928,18 @@ pub(crate) async fn admit_capsule(
                 }
                 CapsuleSource::ReleaseFolder(_) => unreachable!(),
             };
-            let FolderIdentity::Walked(walked) = walk_folder_or_archive(&folder, None, budget)?
-            else {
-                unreachable!("a local bundle has no release archive")
-            };
-            let cid = walked.bundle.cid();
-            let actual = cid.to_string();
-            if let Some(asked) = asked.filter(|asked| **asked != cid) {
-                return Err(BundleRefusal::CidMismatch {
-                    asked: asked.to_string(),
-                    computed: actual,
-                });
+            let (walked, signature) = admit_local_bundle(
+                &folder,
+                asked,
+                budget,
+                store,
+                &root_trust,
+                |_| {},
+                |cid| compare_cid(&cid.to_string(), "folder"),
+            )?;
+            if &signature.signer_did != publisher {
+                return Err(not_accepted(&walked.bundle.cid().to_string()));
             }
-            compare_cid(&actual, "folder")?;
-            check_signature(&bundle_signature_path(store, &cid), &cid)?;
             let manifest = walked
                 .bundle
                 .entry(MANIFEST_FILE)
@@ -900,6 +958,31 @@ pub(crate) async fn admit_capsule(
         store,
     )
     .await
+}
+
+/// Admit a local bundle for either a release or a live start. The caller
+/// binds any additional identity before checking the detached signature.
+pub(crate) fn admit_local_bundle(
+    folder: &Path,
+    asked: Option<&LabCid>,
+    budget: Budget,
+    store: &Path,
+    trust: &SignatureVerifier,
+    after_walk: impl FnOnce(&WalkReport),
+    bind: impl FnOnce(&LabCid) -> Result<(), BundleRefusal>,
+) -> Result<(WalkedBundle, AcceptedSignature), BundleRefusal> {
+    let walked = walk_folder(folder, budget)?;
+    after_walk(&walked.report);
+    let cid = walked.bundle.cid();
+    if let Some(asked) = asked.filter(|asked| **asked != cid) {
+        return Err(BundleRefusal::CidMismatch {
+            asked: asked.to_string(),
+            computed: cid.to_string(),
+        });
+    }
+    bind(&cid)?;
+    let signature = check_bundle_signature(&bundle_signature_path(store, &cid), &cid, trust)?;
+    Ok((walked, signature))
 }
 
 /// Requirements of a root already walked. `budget` is what the root walk left.
@@ -922,6 +1005,44 @@ pub(crate) fn judge_release_closure(
         None,
         store,
     ))
+}
+
+/// Validate a provider's manifest before judging its pins, preserving the
+/// staging refusal order after signature verification.
+pub(crate) fn admit_staged_provider(
+    bundle: &CheckedBundle,
+) -> Result<Option<AdmittedBundle>, BundleRefusal> {
+    if bundle.manifest_role() != "provider" {
+        return Ok(None);
+    }
+    let admitted = admit_bundle_manifest(bundle)?;
+    if admitted.kind != BundleKind::Provider {
+        return Err(misplaced(admitted.kind, Some(BundleKind::Provider)));
+    }
+    Ok(Some(admitted))
+}
+
+/// Close the pins of an already checked root before staging writes it.
+pub(crate) async fn close_staged_bundle(
+    bundle: &CheckedBundle,
+    report: &WalkReport,
+    trust: &SignatureVerifier,
+    budget: Budget,
+    store: &Path,
+) -> Result<(), BundleRefusal> {
+    let manifest = bundle
+        .entry(MANIFEST_FILE)
+        .ok_or_else(|| walk_refusal(Refusal::NoManifest))?;
+    close_release(
+        (&bundle.cid().to_string(), bundle.manifest_name(), manifest),
+        trust,
+        budget_after(budget, report),
+        store,
+        RequirementRelease::UnpinnedRefused,
+        None,
+        store,
+    )
+    .await
 }
 
 async fn close_release(
@@ -1024,10 +1145,7 @@ async fn close_release(
             } else {
                 let cid = LabCid::from_str(&pin)
                     .map_err(|_| BundleRefusal::CidFormInvalid(pin.clone()))?;
-                let slot = bundle_slot(store, &cid);
-                if !slot.exists() {
-                    return Err(BundleRefusal::Missing(cid.to_string()));
-                }
+                let slot = locate_bundle_slot(store, &cid)?;
                 let walked = walk_folder(&slot, *budget)?;
                 if walked.bundle.cid().to_string() != pin {
                     return Err(BundleRefusal::CidMismatch {
