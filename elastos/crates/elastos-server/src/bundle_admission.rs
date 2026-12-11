@@ -149,6 +149,14 @@ pub enum BundleRefusal {
     /// The listing of a content's files would be longer than a launch
     /// serves. The number is its length in bytes.
     ContentListingTooLong(usize),
+    /// `record.json` names other bytes than the manifest entrypoint.
+    RecordHashMismatch,
+    /// `record.json`'s `creator_did` is not the signer of the bundle.
+    RecordCreatorMismatch,
+    /// A Carrier bundle has no `record.json`.
+    RecordMissing,
+    /// `record.json` is not an `elastos.module.v1` record.
+    RecordUnparsed(String),
     /// A pin sits deeper than [`CLOSURE_MAX_DEPTH`].
     ClosureTooDeep,
     /// A pin reaches one bundle more than [`CLOSURE_MAX_MEMBERS`].
@@ -190,6 +198,10 @@ impl BundleRefusal {
             BundleRefusal::ViewerCoreInvalid(_) => "bundle_viewer_core_invalid",
             BundleRefusal::MemberKindRefused(_) => "bundle_member_kind_refused",
             BundleRefusal::ContentListingTooLong(_) => "bundle_content_listing_too_long",
+            BundleRefusal::RecordHashMismatch => "bundle_record_hash_mismatch",
+            BundleRefusal::RecordCreatorMismatch => "bundle_record_creator_mismatch",
+            BundleRefusal::RecordMissing => "bundle_record_missing",
+            BundleRefusal::RecordUnparsed(_) => "bundle_record_unparsed",
             BundleRefusal::ClosureTooDeep => "bundle_closure_too_deep",
             BundleRefusal::ClosureTooMany => "bundle_closure_too_many",
             BundleRefusal::Requirement { refusal, .. } => refusal.code(),
@@ -259,6 +271,19 @@ impl fmt::Display for BundleRefusal {
                     "{code}: the listing of the content's files is {bytes} bytes"
                 )
             }
+            BundleRefusal::RecordHashMismatch => {
+                write!(
+                    f,
+                    "{code}: record.json names other bytes than the binary it ships"
+                )
+            }
+            BundleRefusal::RecordCreatorMismatch => {
+                write!(f, "{code}: creator_did is not the bundle signer")
+            }
+            BundleRefusal::RecordMissing => {
+                write!(f, "{code}: a Carrier bundle has no record.json")
+            }
+            BundleRefusal::RecordUnparsed(why) => write!(f, "{code}: {why}"),
             BundleRefusal::ClosureTooDeep => {
                 write!(f, "{code}: a pin sits below depth {CLOSURE_MAX_DEPTH}")
             }
@@ -887,6 +912,7 @@ pub(crate) async fn admit_capsule(
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                         _ => check_signature(&file, &cid)?,
                     }
+                    admit_module_record(&walked.bundle, publisher)?;
                     Some(walked.report)
                 }
                 FolderIdentity::Archive(cid) => {
@@ -907,6 +933,11 @@ pub(crate) async fn admit_capsule(
                         )),
                     )
                 })?;
+            if walked.is_none() && manifest_bytes_are_carrier(&manifest) {
+                return Err(BundleRefusal::RecordUnparsed(
+                    "a Carrier bundle was not walked, so its record cannot be checked".into(),
+                ));
+            }
             let report = walked.unwrap_or(WalkReport {
                 entries,
                 bytes: manifest.len() as u64,
@@ -942,6 +973,7 @@ pub(crate) async fn admit_capsule(
             }
             compare_cid(&actual, "folder")?;
             check_signature(&bundle_signature_path(store, &cid), &cid)?;
+            admit_module_record(&walked.bundle, publisher)?;
             let manifest = walked
                 .bundle
                 .entry(MANIFEST_FILE)
@@ -997,6 +1029,94 @@ pub(crate) fn admit_staged_provider(
         return Err(misplaced(admitted.kind, Some(BundleKind::Provider)));
     }
     Ok(Some(admitted))
+}
+
+/// Bundle path of the module record.
+const MODULE_RECORD_FILE: &str = "record.json";
+/// `schema` of that record.
+const MODULE_RECORD_SCHEMA: &str = "elastos.module.v1";
+
+/// P2-12's record shape. S1 checks `creator_did` and `module_sha256` only.
+/// The record's own signature stays unchecked until that work lands.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModuleRecord {
+    schema: String,
+    name: String,
+    creator_did: String,
+    module_sha256: String,
+    dependencies: Vec<serde_json::Value>,
+    signature: String,
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(bytes))
+}
+
+fn provides_is_carrier(provides: &str) -> bool {
+    provides == "elastos://carrier" || provides == "elastos://carrier/*"
+}
+
+fn read_manifest(bundle: &CheckedBundle) -> Option<CapsuleManifest> {
+    let bytes = bundle.entry(MANIFEST_FILE)?;
+    serde_json::from_slice(bytes).ok()
+}
+
+#[cfg(unix)]
+fn manifest_bytes_are_carrier(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<CapsuleManifest>(bytes)
+        .ok()
+        .and_then(|manifest| manifest.provides)
+        .is_some_and(|provides| provides_is_carrier(&provides))
+}
+
+/// When `bundle` holds `record.json`, `module_sha256` must be the SHA-256 of
+/// the manifest entrypoint and `creator_did` must be `signer_did`, the signer
+/// admission already accepted. A Carrier bundle with no record is refused.
+/// `Runtime::admit_staged_bundle` and `admit_capsule` both call this. It
+/// opens no new trust path.
+pub(crate) fn admit_module_record(
+    bundle: &CheckedBundle,
+    signer_did: &str,
+) -> Result<(), BundleRefusal> {
+    let manifest = read_manifest(bundle);
+    let Some(bytes) = bundle.entry(MODULE_RECORD_FILE) else {
+        if manifest
+            .as_ref()
+            .and_then(|manifest| manifest.provides.as_deref())
+            .is_some_and(provides_is_carrier)
+        {
+            return Err(BundleRefusal::RecordMissing);
+        }
+        return Ok(());
+    };
+    let record: ModuleRecord = serde_json::from_slice(bytes)
+        .map_err(|error| BundleRefusal::RecordUnparsed(error.to_string()))?;
+    if record.schema != MODULE_RECORD_SCHEMA {
+        return Err(BundleRefusal::RecordUnparsed(format!(
+            "schema is not {MODULE_RECORD_SCHEMA}"
+        )));
+    }
+    // Name, dependencies and signature ride in the signed bytes. S1 does not
+    // judge them. P2-12 checks the signature.
+    let _carried = (record.name, record.dependencies, record.signature);
+    if record.creator_did != signer_did {
+        return Err(BundleRefusal::RecordCreatorMismatch);
+    }
+    let manifest = manifest.ok_or_else(|| {
+        BundleRefusal::RecordUnparsed(format!("the bundle has no {MANIFEST_FILE}"))
+    })?;
+    let binary = bundle.entry(&manifest.entrypoint).ok_or_else(|| {
+        BundleRefusal::RecordUnparsed(format!(
+            "entrypoint {:?} is not a file of the bundle",
+            manifest.entrypoint
+        ))
+    })?;
+    if record.module_sha256 != sha256_hex(binary) {
+        return Err(BundleRefusal::RecordHashMismatch);
+    }
+    Ok(())
 }
 
 /// Close the pins of an already checked root before staging writes it.

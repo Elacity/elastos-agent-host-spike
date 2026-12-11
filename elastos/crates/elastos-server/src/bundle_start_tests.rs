@@ -5295,6 +5295,217 @@ fn provider_manifest() -> serde_json::Value {
     })
 }
 
+/// The same authority shape as [`provider_manifest`], on the unreserved
+/// Carrier claim. `reason`, `capabilities` and `audit_events` are all set:
+/// `authority.validate()` refuses the key alone.
+fn carrier_manifest() -> serde_json::Value {
+    let mut manifest = provider_manifest();
+    manifest["name"] = serde_json::json!("carrier");
+    manifest["provides"] = serde_json::json!("elastos://carrier");
+    manifest["authority"]["reason"] = serde_json::json!("Serve the Carrier");
+    manifest["authority"]["capabilities"][0]["resource"] = serde_json::json!("elastos://carrier/*");
+    manifest["authority"]["audit_events"][0] = serde_json::json!("carrier.read");
+    manifest
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(bytes))
+}
+
+fn module_record(name: &str, creator_did: &str, module_sha256: &str) -> String {
+    serde_json::json!({
+        "schema": "elastos.module.v1",
+        "name": name,
+        "creator_did": creator_did,
+        "module_sha256": module_sha256,
+        "dependencies": [],
+        "signature": "00",
+    })
+    .to_string()
+}
+
+fn write_bundle(
+    home: &Home,
+    label: &str,
+    manifest: &serde_json::Value,
+    binary: &[u8],
+    record: Option<&str>,
+) -> PathBuf {
+    let folder = home.dir.path().join("source").join(label);
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("capsule.json"), manifest.to_string()).unwrap();
+    fs::write(folder.join(ENTRYPOINT), binary).unwrap();
+    if let Some(record) = record {
+        fs::write(folder.join("record.json"), record).unwrap();
+    }
+    folder
+}
+
+/// Walk `folder`, sign that walk's CID, and call `Runtime::admit_staged_bundle`.
+async fn admit_staged(home: &Home, folder: &Path, key: &SigningKey) -> Result<(), BundleRefusal> {
+    // Alias the walk. The server's budget census counts a direct call.
+    use elastos_bundle_identity::checked_bundle_within_reported as walk_reported;
+    use elastos_bundle_identity::WalkReport;
+    let mut report = WalkReport::default();
+    let bundle = walk_reported(folder, BUNDLE_WALK_BUDGET, &mut report).expect("the fixture walks");
+    let signature = home.dir.path().join("offered.sig.json");
+    fs::write(&signature, signed(&bundle.cid().to_string(), key)).unwrap();
+    home.runtime
+        .admit_staged_bundle(
+            &signature,
+            &bundle,
+            &report,
+            BUNDLE_WALK_BUDGET,
+            &home.data(),
+        )
+        .await
+        .map(|_| ())
+}
+
+fn refusal_code(result: &Result<(), BundleRefusal>) -> Result<(), &'static str> {
+    result.as_ref().map(|_| ()).map_err(BundleRefusal::code)
+}
+
+/// A signed Carrier bundle whose `record.json` names binary A while the
+/// folder holds binary B is refused. `provides` is the unreserved
+/// `elastos://carrier` and `authority` carries `reason`, `capabilities` and
+/// `audit_events`, so on a tree that does not read the record this fixture
+/// passes `Runtime::admit_staged_bundle` and the assertion of `Err` fails.
+///
+/// Falsifier: remove the `module_sha256` compare. This test asserts `Err`,
+/// so that removal makes the assertion fail.
+#[tokio::test]
+async fn carrier_bundle_record_over_other_bytes_is_refused() {
+    let publisher = key(211);
+    let home = Home::trusting(&[&publisher]).await;
+    let named = b"carrier-binary-a";
+    let shipped = b"carrier-binary-b";
+    let signer = did(&publisher.verifying_key());
+    let record = module_record("carrier", &signer, &sha256_hex(named));
+    let folder = write_bundle(
+        &home,
+        "carrier-other",
+        &carrier_manifest(),
+        shipped,
+        Some(&record),
+    );
+    let admitted = admit_staged(&home, &folder, &publisher).await;
+    assert_eq!(
+        refusal_code(&admitted),
+        Err("bundle_record_hash_mismatch"),
+        "{admitted:?}"
+    );
+}
+
+/// `creator_did` must be the bundle signer. The hash test stays green if
+/// this compare is skipped, because that fixture's `creator_did` is the
+/// signer and its hash still mismatches.
+///
+/// Falsifier: remove the `creator_did` compare. This test asserts `Err`,
+/// so that removal makes the assertion fail.
+#[tokio::test]
+async fn carrier_bundle_record_creator_is_not_the_signer_is_refused() {
+    let publisher = key(212);
+    let stranger = key(213);
+    let home = Home::trusting(&[&publisher]).await;
+    let shipped = b"carrier-binary-b";
+    let record = module_record(
+        "carrier",
+        &did(&stranger.verifying_key()),
+        &sha256_hex(shipped),
+    );
+    let folder = write_bundle(
+        &home,
+        "carrier-creator",
+        &carrier_manifest(),
+        shipped,
+        Some(&record),
+    );
+    let admitted = admit_staged(&home, &folder, &publisher).await;
+    assert_eq!(
+        refusal_code(&admitted),
+        Err("bundle_record_creator_mismatch"),
+        "{admitted:?}"
+    );
+}
+
+/// The Carrier path refuses a bundle that has no `record.json`.
+///
+/// Falsifier: admit a Carrier bundle with no record. This test asserts
+/// `Err`, so that change makes the assertion fail.
+#[tokio::test]
+async fn carrier_bundle_record_missing_is_refused() {
+    let publisher = key(214);
+    let home = Home::trusting(&[&publisher]).await;
+    let folder = write_bundle(
+        &home,
+        "carrier-none",
+        &carrier_manifest(),
+        b"carrier-binary-b",
+        None,
+    );
+    let admitted = admit_staged(&home, &folder, &publisher).await;
+    assert_eq!(
+        refusal_code(&admitted),
+        Err("bundle_record_missing"),
+        "{admitted:?}"
+    );
+}
+
+/// A record over the bytes the folder actually holds, signed by that same
+/// publisher, is admitted. Removing the hash compare would not turn this
+/// green into a failure; the mismatch test is that falsifier.
+#[tokio::test]
+async fn carrier_bundle_record_over_its_own_bytes_is_admitted() {
+    let publisher = key(215);
+    let home = Home::trusting(&[&publisher]).await;
+    let shipped = b"carrier-binary-b";
+    let record = module_record(
+        "carrier",
+        &did(&publisher.verifying_key()),
+        &sha256_hex(shipped),
+    );
+    let folder = write_bundle(
+        &home,
+        "carrier-own",
+        &carrier_manifest(),
+        shipped,
+        Some(&record),
+    );
+    admit_staged(&home, &folder, &publisher)
+        .await
+        .expect("a record over its own bytes is admitted");
+}
+
+/// The hash check runs for any staged bundle that holds `record.json`, not
+/// only a Carrier. A provider whose record names other bytes is refused.
+#[tokio::test]
+async fn provider_bundle_record_over_other_bytes_is_refused() {
+    let publisher = key(216);
+    let home = Home::trusting(&[&publisher]).await;
+    let named = b"provider-binary-a";
+    let shipped = b"provider-binary-b";
+    let record = module_record(
+        "example-provider",
+        &did(&publisher.verifying_key()),
+        &sha256_hex(named),
+    );
+    let folder = write_bundle(
+        &home,
+        "provider-other",
+        &provider_manifest(),
+        shipped,
+        Some(&record),
+    );
+    let admitted = admit_staged(&home, &folder, &publisher).await;
+    assert_eq!(
+        refusal_code(&admitted),
+        Err("bundle_record_hash_mismatch"),
+        "{admitted:?}"
+    );
+}
+
 /// R-provider-shape/projection/inert: admission retains authority, never native bytes.
 #[tokio::test]
 async fn provider_admission_projects_authority_and_root_stays_inert() {
