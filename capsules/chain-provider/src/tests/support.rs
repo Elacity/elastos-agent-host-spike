@@ -326,6 +326,27 @@ pub(super) fn assert_json_strings_do_not_contain(value: &Value, needle: &str) {
     }
 }
 
+/// Releases replies only after both sources have received their request.
+#[derive(Default)]
+pub(super) struct ReplyRendezvous {
+    arrivals: std::sync::Mutex<usize>,
+    both_arrived: std::sync::Condvar,
+}
+
+impl ReplyRendezvous {
+    fn await_peer(&self) -> bool {
+        let mut arrivals = self.arrivals.lock().unwrap();
+        *arrivals += 1;
+        self.both_arrived.notify_all();
+        // Bound a broken fixture without sending a reply to a serial reader.
+        let (arrivals, _) = self
+            .both_arrived
+            .wait_timeout_while(arrivals, RIGHTS_READ_REQUEST_TIMEOUT, |count| *count < 2)
+            .unwrap();
+        *arrivals == 2
+    }
+}
+
 /// One scripted HTTP answer from a source that may rate-limit.
 #[derive(Clone)]
 pub(super) enum ScriptedReply {
@@ -337,8 +358,8 @@ pub(super) enum ScriptedReply {
     Rpc(&'static str, Value, RpcReply),
     /// A 200 answer with this exact JSON body, request not inspected (batches).
     Json(Value),
-    /// The inner answer, given only after this wait: a slow source.
-    Delayed(Duration, Box<ScriptedReply>),
+    /// The inner answer, given only after both sources receive their requests.
+    Rendezvous(std::sync::Arc<ReplyRendezvous>, Box<ScriptedReply>),
     /// No answer at all: a stalled source holds the connection open.
     Stall,
 }
@@ -346,10 +367,6 @@ pub(super) enum ScriptedReply {
 impl ScriptedReply {
     pub(super) fn rpc(method: &'static str, params: Value, result: Value) -> Self {
         Self::Rpc(method, params, RpcReply::Result(result))
-    }
-
-    pub(super) fn delayed(self, wait: Duration) -> Self {
-        Self::Delayed(wait, Box::new(self))
     }
 }
 
@@ -381,9 +398,10 @@ fn write_scripted_reply(stream: &mut std::net::TcpStream, body: &[u8], reply: Sc
         ScriptedReply::Json(body) => {
             write_http_reply(stream, "200 OK", "", &body.to_string());
         }
-        ScriptedReply::Delayed(wait, reply) => {
-            thread::sleep(wait);
-            write_scripted_reply(stream, body, *reply);
+        ScriptedReply::Rendezvous(gate, reply) => {
+            if gate.await_peer() {
+                write_scripted_reply(stream, body, *reply);
+            }
         }
         ScriptedReply::Stall => thread::sleep(Duration::from_secs(60)),
     }

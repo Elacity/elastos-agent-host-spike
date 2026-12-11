@@ -14120,8 +14120,8 @@ mod route_17_two_person_purchases {
         p_open: serde_json::Value,
         /// Seam reads consumed by the fixture's P open (0 when unarmed).
         p_open_reads: u64,
-        /// The scripted first reading of the fixture's P open, when armed.
-        p_open_clock: Option<u64>,
+        /// The scripted first and observed release readings of P's open.
+        p_open_clock: Option<(u64, u64)>,
         p_read_init: serde_json::Value,
         p_read_segment: serde_json::Value,
         clear_init: Vec<u8>,
@@ -14369,12 +14369,15 @@ mod route_17_two_person_purchases {
     }
 
     /// How P's open reads the wall clock. Readings are computed at the open.
+    #[derive(Clone, Copy)]
     enum Route17OpenClock {
         Wall,
         BehindStep {
             behind: u64,
             step: i64,
         },
+        /// The open reads 55 s behind the live release clock.
+        DelayedRelease,
         /// Open and the release reading are 12 s behind availability and the
         /// response readings, so a provider stamp at the wall is `release + 12`.
         ResponseStamp,
@@ -14526,6 +14529,9 @@ mod route_17_two_person_purchases {
                 let later = first.saturating_add_signed(step);
                 Some(vec![first, later])
             }
+            Route17OpenClock::DelayedRelease => {
+                Some(vec![crate::auth::now_ts().saturating_sub(55)])
+            }
             Route17OpenClock::ResponseStamp => {
                 let wall = crate::auth::now_ts();
                 let release_at = wall.saturating_sub(12);
@@ -14535,6 +14541,11 @@ mod route_17_two_person_purchases {
         let (p_open, p_open_reads, p_open_clock, p_read_init, p_read_segment) = if open_p {
             let armed = steps.as_ref().map(|steps| {
                 let first = steps[0];
+                if matches!(clock, Route17OpenClock::DelayedRelease) {
+                    use crate::test_clock::Reading::{At, Live};
+                    route_17_fresh_availability_receipt();
+                    return (crate::test_clock::arm_steps(&[At(first), Live]), first);
+                }
                 let verification = steps.iter().copied().max().unwrap_or(first);
                 // The published availability receipt is stamped when the fresh
                 // `ensure` finishes. The open's availability check must read at
@@ -14551,8 +14562,10 @@ mod route_17_two_person_purchases {
             let p_open = player_open(&app, &p_player_token, &mint_a_hex, &p.principal_id).await;
             let p_open_reads = crate::test_clock::reads();
             let p_open_clock = armed.map(|(guard, first)| {
+                let release =
+                    crate::test_clock::observed(2).expect("third reading starts the release");
                 drop(guard);
-                first
+                (first, release)
             });
             assert_eq!(p_open["status"], "ok", "{p_open}");
             let p_handle = p_open["data"]["viewer_session_handle"]
@@ -14889,7 +14902,7 @@ mod route_17_two_person_purchases {
         // receipt and the provider responses are stamped 6 s after the open's
         // reading.
         let fixture = two_person_purchase_fixture(Some((6, 6))).await;
-        let first = fixture.p_open_clock.expect("armed open clock");
+        let (first, _) = fixture.p_open_clock.expect("armed open clock");
 
         assert_eq!(fixture.p_open["status"], "ok", "{}", fixture.p_open);
         // Later reading is 6 s after the open, and the session keeps the 50 s
@@ -14910,7 +14923,7 @@ mod route_17_two_person_purchases {
         );
     }
 
-    /// The open's reading is 55 s behind the reading that starts the release
+    /// The open's reading is at least 55 s behind the reading that starts the release
     /// window. A window anchored at the open is already spent (it lasts 50 s)
     /// and the open returns no contributions. Starting the same 50 s window
     /// at the later reading lets the open complete, and the session expires
@@ -14919,13 +14932,14 @@ mod route_17_two_person_purchases {
     #[tokio::test]
     async fn route_17_open_release_response_reads_the_clock_when_it_validates() {
         let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
-        let fixture = two_person_purchase_fixture(Some((55, 55))).await;
-        let first = fixture.p_open_clock.expect("armed open clock");
+        let fixture = purchase_two_people(Route17OpenClock::DelayedRelease, true).await;
+        let (first, release) = fixture.p_open_clock.expect("armed open clock");
 
         assert_eq!(fixture.p_open["status"], "ok", "{}", fixture.p_open);
+        assert!(release >= first.saturating_add(55));
         assert_eq!(
             fixture.p_open["data"]["expires_at"].as_u64(),
-            Some(first.saturating_add(105)),
+            Some(release.saturating_add(50)),
             "the viewer window must derive from the release reading"
         );
         assert_eq!(
@@ -14934,35 +14948,73 @@ mod route_17_two_person_purchases {
         );
     }
 
-    /// The wall clock steps 70 s backward after the open's reading, for the
-    /// availability check and the release window. Both clamp at the open's
-    /// reading: availability verifies the receipt (stamped at the open's
-    /// reading) at that reading, where the raw stepped value would see it
-    /// 70 s in the future and refuse, and the release window and the session
-    /// expiry start at the open's reading, not 70 s earlier. The later
-    /// decisions read the real clock here (see [`route_17_readings`]), so this
-    /// row does not prove their clamps; those are proven where every party
-    /// reads one scripted clock:
-    /// `response_clock_behind_the_operation_is_clamped_at_its_reading`
-    /// (coordinator), `terminal_receipt_reading_behind_the_open_is_clamped_at_its_reading`
-    /// and `viewer_session_open_reading_is_clamped_at_the_release_reading`.
-    #[cfg(unix)]
+    /// The availability clock steps backward, then the Wallet preamble moves
+    /// the clock at least 55 s forward before the release starts.
+    async fn route_17_backward_step_open(
+        response_clock: crate::test_clock::Reading,
+    ) -> (serde_json::Value, u64, u64, u64) {
+        use crate::test_clock::Reading::{At, Live};
+        let fixture = purchase_two_people(Route17OpenClock::Wall, false).await;
+        let first = crate::auth::now_ts().saturating_sub(55);
+        // The raw availability reading sees this receipt 70 s in the future.
+        // The check must clamp the reading to the open's time.
+        set_mock_published_protected_content_receipt_checked_at(first);
+        let _clock = crate::test_clock::arm_steps(&[
+            At(first),
+            At(first.saturating_sub(70)),
+            Live,
+            response_clock,
+        ]);
+        let open = player_open(
+            &fixture.app,
+            &fixture.p_player_token,
+            &fixture.mint_a_hex,
+            &fixture.p.principal_id,
+        )
+        .await;
+        let release = crate::test_clock::observed(2)
+            .unwrap_or_else(|| panic!("open did not reach the release clock: {open}"));
+        (open, crate::test_clock::reads(), first, release)
+    }
+
+    /// Availability clamps a backward reading. Release uses a live reading
+    /// after the Wallet preamble; the in-process viewer test covers its clamp.
     #[tokio::test]
     async fn route_17_open_never_uses_a_reading_behind_its_own() {
         let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
-        let fixture = two_person_purchase_fixture(Some((0, -70))).await;
-        let first = fixture.p_open_clock.expect("armed open clock");
+        let (open, reads, first, release) =
+            route_17_backward_step_open(crate::test_clock::Reading::Live).await;
 
-        assert_eq!(fixture.p_open["status"], "ok", "{}", fixture.p_open);
+        assert_eq!(open["status"], "ok", "{open}");
+        assert!(release >= first.saturating_add(55));
         assert_eq!(
-            fixture.p_open["data"]["expires_at"].as_u64(),
-            Some(first.saturating_add(50)),
-            "a backward step must not move the release window earlier than the open"
+            open["data"]["expires_at"].as_u64(),
+            Some(release.saturating_add(50)),
+            "the Wallet preamble must not spend the release window"
         );
+        assert_eq!(reads, 11, "each open decision must read once");
+    }
+
+    #[tokio::test]
+    async fn route_17_backward_step_open_rejects_expired_responses() {
+        let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
+        // The first three reads reach release. Five response checks use the
+        // live clock. Advance past expiry for the sixth check (reconcile).
+        let (open, reads, first, release) =
+            route_17_backward_step_open(crate::test_clock::Reading::LiveUntil {
+                reads: 8,
+                offset: 51,
+            })
+            .await;
+
+        assert!(release >= first.saturating_add(55));
+        assert_eq!(open["status"], "error", "{open}");
         assert_eq!(
-            fixture.p_open_reads, 11,
-            "every decision must read once even when the step is backward"
+            open["message"],
+            crate::protected_content_runtime::RUNTIME_CUSTODY_RELEASE_APPROVAL_UNAVAILABLE_MESSAGE,
+            "{open}"
         );
+        assert_eq!(reads, 9, "the release must fail during reconcile: {open}");
     }
 
     /// The release reading is 12 s behind the readings that check provider
@@ -14974,7 +15026,7 @@ mod route_17_two_person_purchases {
     async fn route_17_open_checks_provider_stamps_on_the_response_clock() {
         let _guard = enter_heavy_protected_content_gateway_mock_test_guard().await;
         let fixture = purchase_two_people(Route17OpenClock::ResponseStamp, true).await;
-        let release_at = fixture.p_open_clock.expect("armed open clock");
+        let (release_at, _) = fixture.p_open_clock.expect("armed open clock");
 
         assert_eq!(fixture.p_open["status"], "ok", "{}", fixture.p_open);
         assert_eq!(
@@ -15095,13 +15147,26 @@ mod route_17_two_person_purchases {
         let fixture = purchase_two_people(Route17OpenClock::Wall, false).await;
         fixture.wallet.hold_rights_signatures();
         let latest = crate::protected_content_runtime::latest_custody_resume_offset_secs();
-        let (wall, open_at, closed_at) = route_17_resume_readings(latest.saturating_add(1));
+        let wall = crate::auth::now_ts();
+        // Drive the refused resume on a synthetic clock beyond the nodes'
+        // skew allowance. This reading is only for the refusal, one second
+        // past the last fitting second of the pending open.
+        let closed_at = wall + 12;
+        let open_at = closed_at.saturating_sub(latest + 1);
         let (pending, pending_reads) = route_17_open_on(&fixture, &[open_at, wall]).await;
         assert_eq!(
             pending_reads, 2,
             "a pending open reads the open and the availability check only: {pending}"
         );
         route_17_approval_id(&pending);
+        let record_path = runtime_custody_viewer_record_path_for_test(
+            fixture.dir.path(),
+            &fixture.p.principal_id,
+            fixture.mint_a,
+        );
+        let record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
+        assert_eq!(record["lifecycle_status"], "open_pending", "{record}");
         fixture.wallet.clear_requests().await;
 
         let (refused, _) = route_17_open_on(&fixture, &[closed_at, closed_at]).await;
@@ -15122,12 +15187,34 @@ mod route_17_two_person_purchases {
             "the closed window must be refused before the Wallet is asked"
         );
 
+        let record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
+        assert!(
+            ["closed", "already_absent"].contains(&record["lifecycle_status"].as_str().unwrap()),
+            "the refusal must settle the pending resume before the next open: {record}"
+        );
+
         fixture.wallet.release_rights_signatures();
-        let (opened, _) = route_17_open_on(&fixture, &[closed_at, closed_at]).await;
+        // The refusal above finished the simulated resume. The next request
+        // is a new open: let it start its own window alongside the real
+        // provider clocks, even if the previous steps took time.
+        route_17_fresh_availability_receipt();
+        let _clock = crate::test_clock::arm_steps(&[crate::test_clock::Reading::Live]);
+        let opened = player_open(
+            &fixture.app,
+            &fixture.p_player_token,
+            &fixture.mint_a_hex,
+            &fixture.p.principal_id,
+        )
+        .await;
         assert_eq!(opened["status"], "ok", "{opened}");
+        let open_at = crate::test_clock::observed(0).expect("first reading starts the open");
+        let release_at = crate::test_clock::observed(2)
+            .expect("third reading starts the release")
+            .max(open_at);
         assert_eq!(
             opened["data"]["expires_at"].as_u64(),
-            Some(closed_at.saturating_add(
+            Some(release_at.saturating_add(
                 crate::protected_content_runtime::RELEASE_CONTRIBUTION_WINDOW_SECS
             )),
             "{opened}"

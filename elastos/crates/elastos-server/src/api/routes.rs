@@ -322,13 +322,13 @@ async fn resident_frame_body(
     if app.is_empty() || app.len() > 128 || principal.is_empty() || principal.len() > 256 {
         return Json(serde_json::json!({ "revision": 0, "nodes": [] })).into_response();
     }
-    let Some(provider) = runtime.component_guests() else {
+    if runtime.component_guests().is_none() {
         return Json(serde_json::json!({ "revision": 0, "nodes": [] })).into_response();
-    };
+    }
     let Some(app) = resident_app_id(runtime, app, principal).await else {
         return Json(serde_json::json!({ "revision": 0, "nodes": [] })).into_response();
     };
-    match crate::component::v2_frame_answer(provider.as_ref(), principal, &app).await {
+    match crate::component::v2_frame_answer(runtime.host_state().as_ref(), principal, &app).await {
         Ok(bytes) => (
             StatusCode::OK,
             [(axum::http::header::CONTENT_TYPE, "application/json")],
@@ -2760,6 +2760,7 @@ pub(crate) mod tests {
                     Box::new(ShellPassthroughVerifier),
                     self.audit_log.clone(),
                 )),
+                host_state: None,
                 v2_guests: None,
             }
         }
@@ -6021,7 +6022,7 @@ pub(crate) mod tests {
             model_token_ceiling: tables.model_token_ceiling,
             model_budget: None,
             stop: tables.stop,
-            v2_guests: None,
+            host_state: None,
             plan_book: None,
         };
         let answer = crate::resource_bridge::handle_component_resource_request(&line, ctx)
@@ -7195,7 +7196,7 @@ pub(crate) mod tests {
             model_token_ceiling: None,
             model_budget: None,
             stop: None,
-            v2_guests: None,
+            host_state: None,
             plan_book: None,
         };
         let request = serde_json::json!({"path": foreign, "content": "x"});
@@ -10559,7 +10560,7 @@ pub(crate) mod tests {
             model_token_ceiling: tables.model_token_ceiling,
             model_budget: None,
             stop: tables.stop,
-            v2_guests: None,
+            host_state: None,
             plan_book: None,
         };
         let answer = crate::resource_bridge::handle_component_resource_request(&line, ctx)

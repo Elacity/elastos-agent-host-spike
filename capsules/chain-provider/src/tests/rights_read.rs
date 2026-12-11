@@ -3,6 +3,7 @@
 
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 const BLOCK_HASH: &str = "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
 
@@ -10,12 +11,8 @@ fn requests(counter: &std::sync::Arc<AtomicUsize>) -> usize {
     counter.load(Ordering::SeqCst)
 }
 
-/// One source's full answer to a rights read, the `eth_call` given after
-/// `eth_call_wait`.
-fn rights_script(
-    operation: &SignedRuntimeReleaseOperationV1,
-    eth_call_wait: Duration,
-) -> Vec<ScriptedReply> {
+/// One source's full answer to a rights read.
+fn rights_script(operation: &SignedRuntimeReleaseOperationV1) -> Vec<ScriptedReply> {
     let policy = operation.statement().policy_body();
     let expected_data = encode_has_access_by_content_id_call(
         "0x12345678",
@@ -37,8 +34,7 @@ fn rights_script(
                 { "blockHash": BLOCK_HASH, "requireCanonical": true }
             ]),
             evm_bool_word(true),
-        )
-        .delayed(eth_call_wait),
+        ),
     ]
 }
 
@@ -86,8 +82,8 @@ fn clock_read_takes_five_seconds() -> u64 {
 #[test]
 fn rights_evidence_is_stamped_when_the_read_ends() {
     let operation = protected_content_signed_operation();
-    let (first, _) = spawn_scripted_rpc_server(rights_script(&operation, Duration::ZERO));
-    let (second, _) = spawn_scripted_rpc_server(rights_script(&operation, Duration::ZERO));
+    let (first, _) = spawn_scripted_rpc_server(rights_script(&operation));
+    let (second, _) = spawn_scripted_rpc_server(rights_script(&operation));
     let mut provider = rights_provider(vec![first, second]);
     provider.now_unix_seconds = clock_read_takes_five_seconds;
 
@@ -113,8 +109,8 @@ fn clock_read_outlives_operation() -> u64 {
 fn rights_evidence_that_would_arrive_expired_is_refused_with_its_own_code() {
     let operation = protected_content_signed_operation();
     assert_eq!(operation.statement().expires_at(), 2_000_000_040);
-    let (first, _) = spawn_scripted_rpc_server(rights_script(&operation, Duration::ZERO));
-    let (second, _) = spawn_scripted_rpc_server(rights_script(&operation, Duration::ZERO));
+    let (first, _) = spawn_scripted_rpc_server(rights_script(&operation));
+    let (second, _) = spawn_scripted_rpc_server(rights_script(&operation));
     let mut provider = rights_provider(vec![first, second]);
     provider.now_unix_seconds = clock_read_outlives_operation;
 
@@ -127,18 +123,22 @@ fn rights_evidence_that_would_arrive_expired_is_refused_with_its_own_code() {
 #[test]
 fn rights_read_asks_its_sources_together() {
     let operation = protected_content_signed_operation();
-    let wait = Duration::from_millis(800);
-    let (first, _) = spawn_scripted_rpc_server(rights_script(&operation, wait));
-    let (second, _) = spawn_scripted_rpc_server(rights_script(&operation, wait));
+    let gate = Arc::new(ReplyRendezvous::default());
+    let script = || {
+        let mut replies = rights_script(&operation);
+        let eth_call = replies.pop().unwrap();
+        replies.push(ScriptedReply::Rendezvous(gate.clone(), Box::new(eth_call)));
+        replies
+    };
+    let (first, _) = spawn_scripted_rpc_server(script());
+    let (second, _) = spawn_scripted_rpc_server(script());
     let (third, third_counter) = spawn_scripted_rpc_server(Vec::new());
     let mut provider = rights_provider(vec![first, second, third]);
     provider.now_unix_seconds = rights_evidence_now;
 
-    let started = Instant::now();
+    // Neither source answers eth_call until both have received it. A successful
+    // read therefore proves that the requests overlapped.
     ok_data(read_rights_evidence(&mut provider, &operation));
-    let elapsed = started.elapsed();
-    // One after the other the two slow sources take at least twice the wait.
-    assert!(elapsed < wait * 2, "rights read took {elapsed:?}");
     // Asking together does not ask more: two sources agreed, so the third
     // was never asked.
     assert_eq!(requests(&third_counter), 0);
@@ -148,9 +148,8 @@ fn rights_read_asks_its_sources_together() {
 fn a_stalled_rights_source_drops_out_and_the_next_source_answers() {
     let operation = protected_content_signed_operation();
     let (stalled, _) = spawn_scripted_rpc_server(vec![ScriptedReply::Stall]);
-    let (second, _) = spawn_scripted_rpc_server(rights_script(&operation, Duration::ZERO));
-    let (third, third_counter) =
-        spawn_scripted_rpc_server(rights_script(&operation, Duration::ZERO));
+    let (second, _) = spawn_scripted_rpc_server(rights_script(&operation));
+    let (third, third_counter) = spawn_scripted_rpc_server(rights_script(&operation));
     let mut provider = rights_provider(vec![stalled, second, third]);
     provider.now_unix_seconds = rights_evidence_now;
     provider.rights_read_request_timeout = Duration::from_millis(300);
