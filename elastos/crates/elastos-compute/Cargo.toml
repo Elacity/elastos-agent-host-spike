@@ -9,6 +9,7 @@ description = "Compute abstraction layer for ElastOS"
 elastos-common = { path = "../elastos-common" }
 elastos-frame-rules = { path = "../elastos-frame-rules" }
 elastos-guest = { path = "../elastos-guest" }
+elastos-module-record = { path = "../elastos-module-record" }
 async-trait = "0.1"
 serde_json = "1"
 tokio = { version = "1.0", features = ["macros", "sync", "rt-multi-thread", "time", "fs", "io-util"] }
@@ -24,7 +25,7 @@ wasmtime = { version = "=48.0.11", default-features = false, features = [
     "std",
 ] }
 uuid = { version = "1.0", features = ["v4"] }
-# Our Bus v2 engine logs guest-thread and revoke events (providers/component.rs).
+# Our Bus v2 engine logs guest-thread and revoke events (providers/component/mod.rs).
 tracing = "0.1"
 
 [features]
@@ -36,3 +37,5 @@ tokio = { version = "1.0", features = ["full", "test-util"] }
 tempfile = "3.0"
 # Test fixtures only: turns component text into bytes. The same wasm-tools line as the engine.
 wat = "=1.254.2"
+# Test fixtures only: signs an elastos.module.v1 root. The same crate the record verifier uses.
+ed25519-dalek = { version = "3.0.0", default-features = false }
