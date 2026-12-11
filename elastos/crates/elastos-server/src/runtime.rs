@@ -2834,6 +2834,7 @@ impl Runtime {
         let trust = self.signature_verifier.read().await;
         let accepted = bundle_admission::check_bundle_signature(signature, &bundle.cid(), &trust)?;
         let provider = bundle_admission::admit_staged_provider(bundle)?;
+        bundle_admission::admit_module_record(bundle, &accepted.signer_did)?;
         bundle_admission::close_staged_bundle(bundle, report, &trust, budget, store).await?;
         Ok((accepted, provider))
     }

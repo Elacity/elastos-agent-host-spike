@@ -295,6 +295,18 @@
     {
       "count": 1,
       "file": "elastos/crates/elastos-server/src/bundle_admission.rs",
+      "function": "admit_module_record",
+      "label": ".provides"
+    },
+    {
+      "count": 1,
+      "file": "elastos/crates/elastos-server/src/bundle_admission.rs",
+      "function": "manifest_bytes_are_carrier",
+      "label": ".provides"
+    },
+    {
+      "count": 1,
+      "file": "elastos/crates/elastos-server/src/bundle_admission.rs",
       "function": "provider_scheme",
       "label": ".provides"
     },
