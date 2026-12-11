@@ -1007,10 +1007,26 @@ fn build_for_arch(
 }
 
 /// Hold every engine rule before fork. Provider storage never enters this plan.
+// Keep the descriptor that admission checked, not the current pathname.
+#[cfg(any(target_os = "linux", test))]
+fn hold_regular_fd(fd: std::os::fd::BorrowedFd<'_>) -> Option<OwnedFd> {
+    let duped = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+    if duped < 0 {
+        return None;
+    }
+    let held = unsafe { OwnedFd::from_raw_fd(duped) };
+    let mut info = std::mem::MaybeUninit::<libc::stat>::uninit();
+    if unsafe { libc::fstat(held.as_raw_fd(), info.as_mut_ptr()) } < 0 {
+        return None;
+    }
+    (unsafe { info.assume_init() }.st_mode & libc::S_IFMT == libc::S_IFREG).then_some(held)
+}
+
 #[cfg(any(target_os = "linux", test))]
 pub(super) fn build_engine(
     authority: &elastos_common::ProviderAuthority,
     inputs: &super::engine_plan::EngineInputs,
+    weight_fd: std::os::fd::BorrowedFd<'_>,
     abi: u32,
 ) -> Result<Plan, String> {
     if abi < 3 {
@@ -1023,12 +1039,14 @@ pub(super) fn build_engine(
     let mut held = Vec::new();
     let mut file_pins = Vec::new();
     for rule in mapped {
-        let directory = std::fs::symlink_metadata(&rule.path)
-            .map_err(|error| error.to_string())?
-            .is_dir();
         let fd = if rule.name == "ENGINE_COPY" {
             hold_regular_nofollow(&rule.path)
+        } else if rule.name == "ENGINE_WEIGHT" {
+            hold_regular_fd(weight_fd)
         } else {
+            let directory = std::fs::symlink_metadata(&rule.path)
+                .map_err(|error| error.to_string())?
+                .is_dir();
             // O_PATH (0x200000) exists only on Linux; on macOS that value is
             // O_SYMLINK, so the hold there opens read-only.
             #[cfg(target_os = "linux")]

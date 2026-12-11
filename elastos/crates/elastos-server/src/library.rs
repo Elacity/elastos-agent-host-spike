@@ -14696,9 +14696,9 @@ mod r5a_tests {
             .without_time()
             .with_writer(move || writer.clone())
             .finish();
-        tracing::subscriber::with_default(subscriber, || {
-            assert!(publish_records(absent.path(), r4_fixture::ID).is_empty());
-        });
+        let _subscriber =
+            crate::isolated_test_subscriber::with_isolated_test_subscriber(subscriber);
+        assert!(publish_records(absent.path(), r4_fixture::ID).is_empty());
         // An unresolved principal returns before this directory is read.
         assert!(!runtime_json_dir_reads(absent.path()).contains(&dir_uri));
         let warning = String::from_utf8(warnings.lock().unwrap().clone()).unwrap();

@@ -2743,6 +2743,13 @@ impl Runtime {
         Ok(())
     }
 
+    /// Keep one publisher trust view across the root and its dependencies.
+    pub(crate) async fn signature_verifier(
+        &self,
+    ) -> tokio::sync::RwLockReadGuard<'_, SignatureVerifier> {
+        self.signature_verifier.read().await
+    }
+
     /// Check a bundle's signature file against the keys this Home trusts:
     /// the same verifier, with the same keys, as every other admission here.
     pub async fn check_bundle_signature(
@@ -5564,7 +5571,10 @@ impl Runtime {
             pause_watch(&held.plant_key, "outcome-ready").await;
             let limit_ending = held.stop.order.ended_by_runtime_limit();
             let stop_related = limit_ending
-                || matches!(&outcome, Ok(ActivationOutcome::Stopped))
+                || matches!(
+                    &outcome,
+                    Ok(ActivationOutcome::Stopped | ActivationOutcome::InterruptedAtStopDeadline)
+                )
                 || outcome.as_ref().is_err_and(start_ended_by_stop);
             held.wait_for_open_stops(stop_related).await;
             let (status, cause) = match outcome {
@@ -5587,6 +5597,10 @@ impl Runtime {
                     CAPSULE_STOPPED,
                     held.requested_stop()
                         .unwrap_or_else(|| "stopped by request".to_string()),
+                ),
+                Ok(ending @ ActivationOutcome::InterruptedAtStopDeadline) => (
+                    CAPSULE_STOPPED,
+                    held.requested_stop().unwrap_or_else(|| ending.to_string()),
                 ),
                 Err(err) => match held.requested_stop() {
                     Some(cause) if start_ended_by_stop(&err) || limit_ending => {

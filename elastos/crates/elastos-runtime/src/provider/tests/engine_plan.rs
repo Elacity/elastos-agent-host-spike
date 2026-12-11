@@ -543,8 +543,24 @@ fn symlinked_engine_copy_and_weight_are_refused() {
 ))]
 #[test]
 fn engine_linux_plan_pins_weight_without_provider_storage() {
+    use elastos_common::local_engine::Artifact;
+    use sha2::{Digest, Sha256};
+    use std::os::fd::{AsFd, AsRawFd};
+
     let (_temp, inputs) = fixture();
-    let plan = crate::provider::landlock_plan::build_engine(&authority(), &inputs, 3).unwrap();
+    let artifact = Artifact {
+        path: inputs.weight.clone(),
+        digest: format!("sha256:{:x}", Sha256::digest(b"weight A")),
+    };
+    let weight = artifact.held().unwrap();
+    let original = weight.metadata().unwrap();
+    let aside = inputs.weight.with_extension("verified");
+    fs::rename(&inputs.weight, &aside).unwrap();
+    fs::write(&inputs.weight, b"weight B").unwrap();
+
+    let plan =
+        crate::provider::landlock_plan::build_engine(&authority(), &inputs, weight.as_fd(), 3)
+            .unwrap();
     let index = plan
         .rules
         .iter()
@@ -568,13 +584,38 @@ fn engine_linux_plan_pins_weight_without_provider_storage() {
         .rules
         .iter()
         .any(|rule| rule.0.contains("STORAGE") || rule.0.contains("JOURNAL")));
-    assert_eq!(
-        plan.file_pins[2],
-        Some((
-            fs::metadata(&inputs.weight).unwrap().dev(),
-            fs::metadata(&inputs.weight).unwrap().ino()
-        ))
+    let index = plan
+        .rules
+        .iter()
+        .position(|rule| rule.0 == "ENGINE_WEIGHT")
+        .unwrap();
+    let identity = |meta: &fs::Metadata| (meta.dev(), meta.ino());
+    assert_ne!(
+        identity(&original),
+        identity(&fs::metadata(&inputs.weight).unwrap())
     );
+    assert_eq!(plan.file_pins[index], Some(identity(&original)));
+    let held = plan.held[index].as_ref().unwrap();
+    let actual = fs::File::from(held.try_clone().unwrap())
+        .metadata()
+        .unwrap();
+    assert_eq!(identity(&actual), identity(&original));
+    assert!(held.as_raw_fd() >= 3);
+    let flags = unsafe { libc::fcntl(held.as_raw_fd(), libc::F_GETFD) };
+    assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0);
+
+    let directory = fs::File::open(&inputs.lib_dir).unwrap();
+    let error =
+        crate::provider::landlock_plan::build_engine(&authority(), &inputs, directory.as_fd(), 3)
+            .expect_err("a directory descriptor cannot be used for ENGINE_WEIGHT");
+    assert!(error.contains("cannot hold ENGINE_WEIGHT"), "{error}");
+    assert!(build_landlock(&authority(), &inputs, &aside)
+        .unwrap_err()
+        .contains("differs from the selected offer"));
+    assert!(artifact
+        .held()
+        .unwrap_err()
+        .contains("changed artifact digest"));
 }
 
 #[test]
@@ -603,9 +644,11 @@ fn s3_p_socket_paths_count_bytes_and_reject_nul() {
 #[tokio::test]
 async fn s3_p_long_socket_refuses_before_checked_start_including_restart() {
     use crate::provider::child;
+    use std::os::fd::AsFd;
     let launch_fixture = child::tests::Fixture::new();
     let (_temp, mut inputs) = fixture();
     let authority = authority();
+    let weight = fs::File::open(&inputs.weight).unwrap();
     for prefix in ["/a", "/é"] {
         for length in [104usize, 105] {
             inputs.bind_dir = PathBuf::from(format!(
@@ -619,7 +662,7 @@ async fn s3_p_long_socket_refuses_before_checked_start_including_restart() {
                     files: vec![],
                     entries: vec![],
                 };
-                spec.engine = Some((&authority, &inputs, &staged));
+                spec.engine = Some((&authority, &inputs, &staged, weight.as_fd()));
                 let before = child::CHECKED_STARTS.with(|starts| starts.get());
                 let error = child::start(spec).err().expect("long socket refused");
                 assert!(error.contains("engine socket path too long"), "{error}");

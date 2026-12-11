@@ -984,6 +984,27 @@ pub(crate) fn judge_release_closure(
     ))
 }
 
+/// Close the CID pins of a signed store bundle without release records.
+pub(crate) async fn admit_pinned_closure(
+    root_cid: &LabCid,
+    root_name: &str,
+    manifest: &[u8],
+    trust: &SignatureVerifier,
+    budget: Budget,
+    store: &Path,
+) -> Result<(), BundleRefusal> {
+    close_release(
+        (&root_cid.to_string(), root_name, manifest),
+        trust,
+        budget,
+        store,
+        RequirementRelease::UnpinnedRefused,
+        None,
+        store,
+    )
+    .await
+}
+
 /// Validate a provider's manifest before judging its pins, preserving the
 /// staging refusal order after signature verification.
 pub(crate) fn admit_staged_provider(
@@ -1010,13 +1031,12 @@ pub(crate) async fn close_staged_bundle(
     let manifest = bundle
         .entry(MANIFEST_FILE)
         .ok_or_else(|| walk_refusal(Refusal::NoManifest))?;
-    close_release(
-        (&bundle.cid().to_string(), bundle.manifest_name(), manifest),
+    admit_pinned_closure(
+        &bundle.cid(),
+        bundle.manifest_name(),
+        manifest,
         trust,
         budget_after(budget, report),
-        store,
-        RequirementRelease::UnpinnedRefused,
-        None,
         store,
     )
     .await

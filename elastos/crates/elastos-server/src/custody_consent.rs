@@ -567,7 +567,7 @@ pub(crate) fn set_offer(
         .map_err(|_| CustodyRefusal::new("bad_labels"))?;
     // A removal's tombstone holds no custody state; this only frees its space.
     if let Err(error) = crate::custody_pool_setup::finish_local_node_removal(_write, data_dir) {
-        tracing::warn!(error = %format!("{error:#}"), "a removed custody root is still on disk");
+        tracing::warn!(error = %format!("{error:#}"), "custody removal cleanup did not complete");
     }
     // #388 A1: only a WCI-operated host offers custody; turning it off
     // stays possible. Plan B T2.2 (approved removal): a Home that holds
@@ -575,6 +575,8 @@ pub(crate) fn set_offer(
     if enabled && !crate::host_trust::host_trusted(data_dir) {
         return Err(CustodyRefusal::new(crate::host_trust::HOST_TRUST_REQUIRED).into());
     }
+    // Resolve custody state before replacing an offer.
+    let holds_custody_state = holds_custody_state(data_dir)?;
     let offer = CustodyOfferFileV1 {
         schema: OFFER_SCHEMA_V1.to_string(),
         enabled,
@@ -585,7 +587,14 @@ pub(crate) fn set_offer(
     ensure_owner_only_dir(&protected_content_root(data_dir), "protected-content root")?;
     write_owner_only_bytes(&offer_path(data_dir), &serde_json::to_vec(&offer)?)?;
     tracing::debug!(enabled, "custody offer saved");
-    read_offer(data_dir, profile)
+    Ok(OfferView {
+        enabled: offer.enabled,
+        run_by: offer.run_by,
+        location: offer.location,
+        provides: offer.provides,
+        holds_custody_state,
+        messages_enabled: profile.is_some_and(custody_messages_enabled),
+    })
 }
 
 fn load_offer(data_dir: &Path) -> anyhow::Result<Option<CustodyOfferFileV1>> {
