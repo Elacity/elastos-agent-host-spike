@@ -3465,16 +3465,35 @@ def cli_home_snapshot(manifest, home_path):
                           for key, paths in manifest["preserve"].items()}}
 
 
-def cli_home_disk_snapshot(home_path):
-    """Bind paths, ownership, modes and bytes throughout the disposable Home."""
-    def entry(path):
-        info = path.lstat()
+def cli_rollback_release_snapshot(home_path):
+    """Bind the installed and kept release files, including update recovery files."""
+    data = home_path / CLI_DATA
+    # Match the transaction destinations and support roots in install_transaction.rs
+    # and install_transaction/support.rs. Home writes logs and state outside these roots.
+    roots = (home_path / ".local/bin",
+             *(data / name for name in (
+                 "components.json", "sources.json", "model-catalog.json", "installation", CLI_PUBLISHER, "releases",
+                 "bin", "capsules", "libexec", "tools", "scripts",
+                 ".elastos.update-journal.json", ".elastos.update-journal.tmp",
+                 ".elastos.update-stage", ".elastos.update-rollback", ".elastos.update-support",
+                 "identity/device.key", "update-controller/runtime", "update-controller/receipt.json")))
+    snapshot = {}
+
+    def visit(path, info):
         content = digest(path) if stat.S_ISREG(info.st_mode) else (
             os.readlink(path) if stat.S_ISLNK(info.st_mode) else None)
-        return (info.st_mode, info.st_uid, info.st_gid, content)
+        snapshot[str(path.relative_to(home_path))] = (info.st_mode, info.st_uid, info.st_gid, content)
+        if stat.S_ISDIR(info.st_mode):
+            for child in path.iterdir():
+                visit(child, child.lstat())
 
-    return {str(path.relative_to(home_path)): entry(path)
-            for path in (home_path, *home_path.rglob("*"))}
+    for path in roots:
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        visit(path, info)
+    return snapshot
 
 
 def cli_observe_initial_home(processes, manifest, home_path, process, status, release="old", *, no_open=False):
@@ -3676,13 +3695,13 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
              + cli_ci_stderr_detail(processes, manifest, "home-system", "System"))
         need(cli_home_snapshot(manifest, home_path) == before, "the previous release changed data written after the update")
         publish("old")
-        disk_before = cli_home_disk_snapshot(home_path)
+        release_before = cli_rollback_release_snapshot(home_path)
         legacy = command("undo-pre-records", ["update", "--rollback-to", head("old"), "--yes"])
         need(legacy["exit"] != 0 and not legacy["timed_out"] and CLI_PRE_RECORDS_REFUSAL in
              (processes.text("undo-pre-records", "stderr") + processes.text("undo-pre-records")),
              "pre-records rollback did not report UpdateRequired"
              + cli_ci_stderr_detail(processes, manifest, "undo-pre-records", "Undo"))
-        need(cli_home_disk_snapshot(home_path) == disk_before, "pre-records rollback changed files in the Home")
+        need(cli_rollback_release_snapshot(home_path) == release_before, "pre-records rollback changed installed release or recovery files")
         status = cli_private_json(directory / "update-controller/status.json")
         still_ready = cli_observe_initial_home(processes, manifest, home_path, process, status, "new")
         need(still_ready == ready, "pre-records rollback changed the running Home")
@@ -3690,7 +3709,7 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
                 "version": manifest["new"]["version"], "head_cid": head("new"),
                 "refused_plain_update": {"boundary": "older than installed release", **refused}, "rollback": rollback,
                 "refused_pre_records": {**legacy, "version": manifest["old"]["version"], "head_cid": head("old"),
-                                        "boundary": CLI_PRE_RECORDS_REFUSAL, "disk_unchanged": True, "home_kept": True},
+                                        "boundary": CLI_PRE_RECORDS_REFUSAL, "release_files_unchanged": True, "home_kept": True},
                 "readiness": {key: ready[key] for key in ("generation", "controller_sha256", "authenticated_health")},
                 "user_data": {"before_update": sorted(relative for group in before["preserved"].values() for relative in group),
                               "after_update": ["state/written-after-update"]},
@@ -4321,8 +4340,8 @@ def cli_check_result(result, platform):
     legacy = undo.get("refused_pre_records", {})
     need(type(legacy.get("exit")) is int and legacy["exit"] != 0 and legacy.get("timed_out") is False
          and legacy.get("version") == previous["version"] and legacy.get("boundary") == CLI_PRE_RECORDS_REFUSAL
-         and legacy.get("disk_unchanged") is True and legacy.get("home_kept") is True,
-         "the rollback to the pre-records release was not refused with disk and Home unchanged")
+         and legacy.get("release_files_unchanged") is True and legacy.get("home_kept") is True,
+         "the rollback to the pre-records release was not refused with release files and Home unchanged")
     return {"status": "passed", "from": previous["version"], "to": result["new"]["version"], "next": next_version,
             "system_refused": "tampered-binary", "cli_refused": {name: list(CLI_REFUSALS) for name in result["paths"]},
             "cli_installer_required": CLI_INSTALLER_CASE, "system_installer_required": CLI_INSTALLER_CASE,

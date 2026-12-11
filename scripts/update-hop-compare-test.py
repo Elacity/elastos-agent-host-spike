@@ -2965,19 +2965,41 @@ class CliFixtureTests(unittest.TestCase):
                     observer.cli_url_bytes("https://github.com/asset", 6)
                 self.assertTrue(error.closed)
 
-    def test_home_disk_snapshot_detects_changes_outside_release_files(self):
+    def test_rollback_release_snapshot_ignores_live_writes_but_detects_release_changes(self):
         with tempfile.TemporaryDirectory(dir=self.root) as temporary:
             home = Path(temporary)
-            state = home / "state"
-            state.write_bytes(b"preserved")
-            before = observer.cli_home_disk_snapshot(home)
-            self.assertEqual(observer.cli_home_disk_snapshot(home), before)
-            state.chmod((state.stat().st_mode & 0o777) ^ 0o100)
-            self.assertNotEqual(observer.cli_home_disk_snapshot(home), before)
-            state.chmod(before["state"][0] & 0o777)
-            self.assertEqual(observer.cli_home_disk_snapshot(home), before)
-            (home / "scratch").mkdir()
-            self.assertNotEqual(observer.cli_home_disk_snapshot(home), before)
+            data = home / observer.CLI_DATA
+            release_files = (home / ".local/bin/elastos", data / "components.json", data / "sources.json",
+                             data / "model-catalog.json", data / "installation/release.json",
+                             data / observer.CLI_PUBLISHER / "release-head.json", data / "releases/cids.json",
+                             data / "capsules/system/index.html", data / "bin/localhost-provider",
+                             home / ".local/bin/.elastos.update-rollback/runtime_binary")
+            live_files = (data / "update-controller/runtime.log", data / "state/background.json")
+            for path in (*release_files, *live_files):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"original")
+
+            before = observer.cli_rollback_release_snapshot(home)
+            for path in live_files:
+                path.write_bytes(b"background write")
+            self.assertEqual(observer.cli_rollback_release_snapshot(home), before)
+
+            for path in release_files:
+                with self.subTest(path=path.relative_to(home)):
+                    replacement = path.with_suffix(".replacement")
+                    replacement.write_bytes(b"wrong release")
+                    replacement.replace(path)
+                    try:
+                        self.assertNotEqual(observer.cli_rollback_release_snapshot(home), before)
+                    finally:
+                        path.write_bytes(b"original")
+                    self.assertEqual(observer.cli_rollback_release_snapshot(home), before)
+
+            journal = home / ".local/bin/.elastos.update-journal.json"
+            journal.write_bytes(b"unexpected journal")
+            self.assertNotEqual(observer.cli_rollback_release_snapshot(home), before)
+            journal.unlink()
+            self.assertEqual(observer.cli_rollback_release_snapshot(home), before)
 
     def test_check_result_requires_the_system_updates_refusals_no_new_provider_warnings_and_undo(self):
         installer_status = ("ElastOS 0.8.0-alpha.10 needs the install command once; this Home cannot apply it itself. "
@@ -3000,7 +3022,7 @@ class CliFixtureTests(unittest.TestCase):
                                  "refused_plain_update": {"exit": 1}, "rollback": {"exit": 0},
                                  "refused_pre_records": {"exit": 1, "timed_out": False, "version": pinned,
                                      "boundary": "update required: this Home's release predates signed capsule records",
-                                     "disk_unchanged": True, "home_kept": True}}}}},
+                                     "release_files_unchanged": True, "home_kept": True}}}}},
                               "m2-discovery": {"checks": {**json.loads(json.dumps(refusals)), observer.CLI_INSTALLER_CASE: {"status": "passed"},
                                                           observer.CLI_UBUNTU_CASE: {"status": "passed", "home": {"authenticated_health": True},
                                                                                      "update": {"from": "0.8.0-alpha.9", "to": "0.8.0-alpha.10"}}}}}}
@@ -3056,7 +3078,7 @@ class CliFixtureTests(unittest.TestCase):
                   "pre-records rollback timed out": lambda value: home(value)["undo"]["refused_pre_records"].update(timed_out=True),
                   "wrong refusal target": lambda value: home(value)["undo"]["refused_pre_records"].update(version="0.8.0-alpha.9"),
                   "wrong refusal message": lambda value: home(value)["undo"]["refused_pre_records"].update(boundary="busy"),
-                  "pre-records rollback changed disk": lambda value: home(value)["undo"]["refused_pre_records"].update(disk_unchanged=False),
+                  "pre-records rollback changed release files": lambda value: home(value)["undo"]["refused_pre_records"].update(release_files_unchanged=False),
                   "pre-records rollback restarted Home": lambda value: home(value)["undo"]["refused_pre_records"].update(home_kept=False),
                   "plain downgrade applied": lambda value: home(value)["undo"]["refused_plain_update"].update(exit=0),
                   "tampered offer applied": lambda value: home(value)["system"]["stages"]["refused"].update(current_version="0.8.0-alpha.10"),
