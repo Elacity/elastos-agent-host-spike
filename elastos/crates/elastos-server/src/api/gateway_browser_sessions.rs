@@ -2657,6 +2657,23 @@ pub(in crate::api::gateway) async fn release_browser_stream_cleanup_claim(
 
 #[cfg(unix)]
 #[cfg(test)]
+pub(in crate::api::gateway) async fn browser_stream_cleanup_is_retryable(
+    data_dir: &Path,
+    cleanup: &BrowserStreamCleanup,
+) -> bool {
+    let scope = browser_session_scope(data_dir);
+    let key = browser_stream_cleanup_key(&scope, &cleanup.stream_id);
+    let registry = BROWSER_SESSION_REGISTRY.get_or_init(Default::default);
+    registry
+        .lock()
+        .await
+        .pending_stream_cleanups
+        .get(&key)
+        .is_some_and(|obligation| obligation.cleanup == *cleanup && !obligation.in_flight)
+}
+
+#[cfg(unix)]
+#[cfg(test)]
 pub(in crate::api::gateway) async fn browser_stream_cleanup_obligation_count(
     data_dir: &Path,
 ) -> usize {

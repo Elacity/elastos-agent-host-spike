@@ -79,6 +79,71 @@ test("each kind is an element and its text is text", () => {
   assert.equal(panel.children[7].textContent, "a cat");
 });
 
+test("a typed button sends its app, revision and action once", async () => {
+  const panel = root();
+  panel.dataset.app = "notes";
+  const presses = [];
+  const send = async (press) => { presses.push(press); };
+  const nodes = [
+    { kind: "button", action: "save", spans: [{ text: "<Save>" }], disabled: false },
+    { kind: "button", action: "remove", spans: [{ text: "Remove" }], disabled: true },
+  ];
+  paintFrame(panel, { revision: 7, nodes }, undefined, send);
+  const [save, remove] = panel.children[1].children.map((row) => row.children[0]);
+  assert.equal(save.tag, "button");
+  assert.equal(save.type, "button");
+  assert.deepEqual(texts(save), ["<Save>"]);
+  assert.equal(remove.disabled, true);
+  await remove.onclick();
+  await save.onclick();
+  await save.onclick();
+  assert.deepEqual(presses, [{ app: "notes", revision: 7, action: "save" }]);
+  paintFrame(panel, { revision: 8, nodes }, undefined, send);
+  const next = panel.children[1].children[0].children[0];
+  assert.equal(next.disabled, false);
+  await next.onclick();
+  assert.equal(presses[1].revision, 8);
+});
+
+test("a button from an earlier paint or sign-in cannot send a press", async () => {
+  const panel = root();
+  panel.dataset.app = "notes";
+  const nodes = [{ kind: "button", action: "save", spans: [{ text: "Save" }], disabled: false }];
+  const send = async () => { assert.fail("an old button sent a press"); };
+  let authorized = true;
+  paintFrame(panel, { revision: 7, nodes }, undefined, send, () => authorized);
+  const first = panel.children[1].children[0].children[0];
+  paintFrame(panel, { revision: 8, nodes }, undefined, send, () => authorized);
+  const current = panel.children[1].children[0].children[0];
+  await first.onclick();
+  authorized = false;
+  await current.onclick();
+});
+
+test("an uncertain press can be retried only by the user on the same revision", async () => {
+  const panel = root();
+  panel.dataset.app = "notes";
+  const presses = [];
+  paintFrame(panel, {
+    revision: 7,
+    nodes: [{ kind: "button", action: "save", spans: [{ text: "Save" }], disabled: false }],
+  }, undefined, async (press) => {
+    presses.push(press);
+    if (presses.length === 1) throw new Error("connection lost");
+  });
+  const [button, status] = panel.children[1].children[0].children;
+  await button.onclick();
+  assert.equal(presses.length, 1);
+  assert.equal(button.disabled, false);
+  assert.match(status.textContent, /Try again/);
+  await button.onclick();
+  assert.equal(button.disabled, true);
+  assert.deepEqual(presses, [
+    { app: "notes", revision: 7, action: "save" },
+    { app: "notes", revision: 7, action: "save" },
+  ]);
+});
+
 test("the worst legal text round-trips to the page", () => {
   const panel = root();
   const slash = "\\".repeat(1000);

@@ -2754,6 +2754,25 @@ impl Runtime {
         bundle_admission::check_bundle_signature(file, cid, &verifier)
     }
 
+    /// Verify the root and its pinned dependencies with the same trusted keys.
+    pub(crate) async fn admit_staged_bundle(
+        &self,
+        signature: &Path,
+        bundle: &CheckedBundle,
+        report: &elastos_bundle_identity::WalkReport,
+        budget: Budget,
+        store: &Path,
+    ) -> std::result::Result<
+        (AcceptedSignature, Option<bundle_admission::AdmittedBundle>),
+        BundleRefusal,
+    > {
+        let trust = self.signature_verifier.read().await;
+        let accepted = bundle_admission::check_bundle_signature(signature, &bundle.cid(), &trust)?;
+        let provider = bundle_admission::admit_staged_provider(bundle)?;
+        bundle_admission::close_staged_bundle(bundle, report, &trust, budget, store).await?;
+        Ok((accepted, provider))
+    }
+
     /// Load and run a capsule from a local directory
     pub async fn run_local(&self, path: &Path, args: Vec<String>) -> Result<CapsuleHandle> {
         self.run_local_with_principal(path, args, None).await
@@ -4929,58 +4948,7 @@ impl Runtime {
         left: &mut Budget,
         after_walk: &mut impl FnMut(&LabCid),
     ) -> std::result::Result<(VerifiedBundle, AcceptedSignature), BundleRefusal> {
-        // Windows only: Unix already reports ENOTDIR (store IO) for a file where a
-        // store directory must be, so its "missing" answer must not change.
-        #[cfg(windows)]
-        fn bundle_store_ancestor_blocks_lookup(data_dir: &Path, slot: &Path) -> Option<String> {
-            let mut cursor = slot.parent();
-            while let Some(path) = cursor {
-                if !path.starts_with(data_dir) {
-                    break;
-                }
-                match std::fs::symlink_metadata(path) {
-                    Ok(metadata) if metadata.is_dir() => {}
-                    Ok(_) => {
-                        return Some(format!(
-                            "could not look into the bundle store at {}: not a directory",
-                            path.display()
-                        ));
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => {
-                        return Some(format!(
-                            "could not look into the bundle store at {}: {error}",
-                            path.display()
-                        ));
-                    }
-                }
-                if path == data_dir {
-                    break;
-                }
-                cursor = path.parent();
-            }
-            None
-        }
-
-        let slot = bundle_admission::bundle_slot(data_dir, asked);
-        match std::fs::symlink_metadata(&slot) {
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                // A missing slot is "no such bundle" only when the store can be
-                // looked into. On Windows, a file where a store directory must
-                // be reports NotFound for the child path. That is still store IO.
-                #[cfg(windows)]
-                if let Some(why) = bundle_store_ancestor_blocks_lookup(data_dir, &slot) {
-                    return Err(BundleRefusal::Store(why));
-                }
-                return Err(BundleRefusal::Missing(asked.to_string()));
-            }
-            Err(error) => {
-                return Err(BundleRefusal::Store(format!(
-                    "could not look at the slot for {asked}: {error}"
-                )));
-            }
-        }
+        let slot = bundle_admission::locate_bundle_slot(data_dir, asked)?;
         // The one walk of the slot, shared with install. The manifest and
         // the component below come from this value; the slot is not read
         // again. A start walks this folder only and admits each pin itself.
@@ -5596,7 +5564,10 @@ impl Runtime {
             pause_watch(&held.plant_key, "outcome-ready").await;
             let limit_ending = held.stop.order.ended_by_runtime_limit();
             let stop_related = limit_ending
-                || matches!(&outcome, Ok(ActivationOutcome::Stopped))
+                || matches!(
+                    &outcome,
+                    Ok(ActivationOutcome::Stopped | ActivationOutcome::InterruptedAtStopDeadline)
+                )
                 || outcome.as_ref().is_err_and(start_ended_by_stop);
             held.wait_for_open_stops(stop_related).await;
             let (status, cause) = match outcome {
@@ -5619,6 +5590,10 @@ impl Runtime {
                     CAPSULE_STOPPED,
                     held.requested_stop()
                         .unwrap_or_else(|| "stopped by request".to_string()),
+                ),
+                Ok(ending @ ActivationOutcome::InterruptedAtStopDeadline) => (
+                    CAPSULE_STOPPED,
+                    held.requested_stop().unwrap_or_else(|| ending.to_string()),
                 ),
                 Err(err) => match held.requested_stop() {
                     Some(cause) if start_ended_by_stop(&err) || limit_ending => {
