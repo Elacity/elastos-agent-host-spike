@@ -82,12 +82,14 @@ fn columns() -> Vec<TrustColumn> {
             evidence: "verify_approval(data_dir, &expected)".into(),
             os_path: "",
         },
+        // The shared Linux loader accepts the worker's caller-pinned digest
+        // as well as release-admitted providers. Record its weakest input.
         TrustColumn {
             file: "elastos-runtime/src/provider/failure_record.rs",
             function: "launch",
             call: "libc::fexecve",
             class: "n/a",
-            trust_root: "release-signature",
+            trust_root: "caller-pinned-checksum",
             verified_when: "at-every-start",
             evidence: ["libc::fexecve", "(executable_fd"].concat(),
             os_path: "",
@@ -168,28 +170,25 @@ fn columns() -> Vec<TrustColumn> {
             class: "os-tool",
             trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["Command::new(\"/usr", "/bin/sandbox-exec\")"].concat(),
+            evidence: "retired direct /usr/bin/sandbox-exec route".into(),
             os_path: "/usr/bin/sandbox-exec",
         },
         TrustColumn {
-            file: "elastos-runtime/src/provider/bridge.rs",
-            function: "spawn_with_owned_helpers",
-            call: "command",
-            class: "other",
-            trust_root: "release-signature",
-            verified_when: "at-every-start",
-            evidence: ["Command::new", "(prepared.exec_path())"].concat(),
-            os_path: "",
+            file: "elastos-runtime/src/provider/bridge.rs", function: "spawn_with_owned_helpers", call: "command",
+            class: "other", trust_root: "release-signature", verified_when: "at-every-start",
+            evidence: ["Command::new", "(prepared.exec_path())"].concat(), os_path: "",
         },
         TrustColumn {
-            file: "elastos-runtime/src/provider/bridge.rs",
-            function: "spawn_with_timeouts",
-            call: "command",
-            class: "other",
-            trust_root: "release-signature",
-            verified_when: "at-every-start",
-            evidence: ["Command::new", "(prepared.exec_path())"].concat(),
-            os_path: "",
+            file: "elastos-runtime/src/provider/bridge.rs", function: "spawn_with_timeouts", call: "command",
+            class: "other", trust_root: "release-signature", verified_when: "at-every-start",
+            evidence: ["Command::new", "(prepared.exec_path())"].concat(), os_path: "",
+        },
+        // S1 accepts a CheckedExecutable supplied by Home. Its digest can be
+        // caller-pinned; S1 has no installed release registration yet.
+        TrustColumn {
+            file: "elastos-runtime/src/provider/bridge.rs", function: "spawn_path_allow_with", call: "confined start",
+            class: "n/a", trust_root: "caller-pinned-checksum", verified_when: "at-every-start",
+            evidence: ["super::os_entry::start_", "path_allow("].concat(), os_path: "",
         },
         // C2 round 2 (6448d2257) moved Command::new(launcher) into
         // macos_sandbox_command. That function clears the environment and
@@ -365,6 +364,16 @@ fn columns() -> Vec<TrustColumn> {
             trust_root: "release-signature",
             verified_when: "at-every-start",
             evidence: ["Command::new(prepared", ".exec_path())"].concat(),
+            os_path: "",
+        },
+        TrustColumn {
+            file: "elastos-server/src/carrier_service.rs",
+            function: "spawn",
+            call: "release capsule",
+            class: "release-component",
+            trust_root: "release-signature",
+            verified_when: "at-every-start",
+            evidence: ["verify_installed_release_", "capsule("].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -1194,8 +1203,8 @@ fn columns() -> Vec<TrustColumn> {
             function: "handle_request",
             call: "launch_capsule",
             class: "n/a",
-            trust_root: "none",
-            verified_when: "never",
+            trust_root: "release-signature",
+            verified_when: "at-every-start",
             evidence: ["launch_", "capsule"].concat(),
             os_path: "",
         },
@@ -1204,9 +1213,9 @@ fn columns() -> Vec<TrustColumn> {
             function: "launch_capsule",
             call: "vm.start",
             class: "n/a",
-            trust_root: "none",
-            verified_when: "never",
-            evidence: ["vm.s", "tart"].concat(),
+            trust_root: "release-signature",
+            verified_when: "at-every-start",
+            evidence: ["admit_installed_release_", "capsule("].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -1814,12 +1823,21 @@ fn trust_columns_cover_each_loader_and_bind_to_source() {
             assert!(column.os_path.is_empty(), "unexpected OS path");
         }
         if column.class == "own-binary" {
-            let origin = ["current", "_exe("].concat();
+            // The caller takes its executable from the shared admission door.
+            // The door, not the caller, owns the running image lookup.
+            let key = (column.file, column.function, column.call);
+            let position = |expression: &str| {
+                code.match_indices(expression)
+                    .find(|(at, _)| source::enclosing_fn(&code, *at) == column.function)
+                    .map(|(at, _)| at)
+                    .unwrap_or_else(|| panic!("own binary lost {expression}: {key:?}"))
+            };
+            let admission = position("::checked_running_runtime(");
+            let preparation = position("prepared = admitted.prepare()?");
+            let command = position(&column.evidence);
             assert!(
-                text.match_indices(origin.as_str())
-                    .any(|(at, _)| source::enclosing_fn(&code, at) == column.function),
-                "own binary path is no longer current_exe: {key:?}",
-                key = (column.file, column.function, column.call)
+                admission < preparation && preparation < command,
+                "own binary must admit and prepare the running Runtime before command creation: {key:?}"
             );
         }
     }
@@ -2064,7 +2082,9 @@ fn trust_column_counts_and_chokepoint_queue() {
     // S6's six helper command/spawn rows pin the signed executable digest,
     // re-check at spawn, and retain the held executable through process creation.
     // ARM64's actual engine execution remains host-limited to Linux ARM64.
-    // Counts are the columns() list on this merged tree.
+    // Counts are the columns() list on this merged tree (main merged into
+    // P2-13 S1 on 5 Dec: Unix measured; Windows keeps the Unix offsets of
+    // +5 none, -5 release-signature, -5 at-every-start).
     // The fence rows stay: spawn_allow_listed_provider and restart_once are
     // class n/a, trust root release-signature, verified at-every-start, and
     // register_chain_provider_plane stays on that same pair.
@@ -2095,27 +2115,34 @@ fn trust_column_counts_and_chokepoint_queue() {
     // Windows keeps those roots at none and records unsupported custody.
     // `elastos build-capsule` adds one unchecked PATH row invoking cargo and
     // one invoking rustc for the sysroot used in path remapping.
+    // Total: 131 + 2 = 133; none, never, other, and to_gate each gain two on both OSes.
+    // The worker adds one caller-pinned launch row and reclassifies one signed row.
     // Terminal adds two exec rows and checks the existing command/spawn rows.
     // All four are checked at each start; the existing two leave the gate queue.
     // Resident bundle starts add one staged-cid component.load_admitted row.
-    // Keep the retired macOS model wrapper as one historical trust row.
-    // Slice 4 pins the VM helper executables. The numbers below are the merged
-    // columns() list: main's signed helper rows plus this branch's resident
-    // start and retired model wrapper.
+    // Slice 4 pins the VM helper executables.
     // Windows moves the ten signed-start rows
     // (three own-command, two managed-runtime, five update-runtime) from
     // release-signature and at-every-start to trust root none. Only the five
     // class "other" update rows join to_gate.
-    // Main's list had 135. The two branch rows make 137. The retired wrapper
-    // is one more os-tool on top of main's eight, so os-tool is 9.
-    assert_eq!(columns.len(), 137);
+    // This merge keeps the caller-pinned worker rows and the retired model row
+    // beside slice 4's signed helper rows. The retired model row and slice 4's
+    // fixed Python path are both os-tool, so that class is 9. The path-allow
+    // row and the retired model row are at-every-start on both operating
+    // systems, so that count is main's plus two.
+    // The bridge replacement keeps its classification. The supervisor adds
+    // one release-component row for carrier spawn and moves its two VM rows
+    // from none/never to release-signature/at-every-start on both platforms.
+    // The two VM rows stay class n/a, so the gate queue is unchanged.
+    assert_eq!(roots.get("caller-pinned-checksum"), Some(&2));
+    assert_eq!(columns.len(), 139);
     assert_eq!(roots.get("fixed-os-tool"), Some(&6));
     assert_eq!(times.get("fixed-absolute-path"), Some(&6));
-    assert_eq!(classes.get("n/a"), Some(&65));
+    assert_eq!(classes.get("n/a"), Some(&66));
     assert_eq!(classes.get("os-tool"), Some(&9));
     assert_eq!(classes.get("other"), Some(&40));
     assert_eq!(classes.get("own-binary"), Some(&5));
-    assert_eq!(classes.get("release-component"), Some(&18));
+    assert_eq!(classes.get("release-component"), Some(&19));
     assert_eq!(roots.get("components-json-in-data-dir"), Some(&12));
     assert_eq!(roots.get("content-cid"), Some(&3));
     assert_eq!(roots.get("publisher-did-signature"), Some(&13));
@@ -2125,15 +2152,13 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     #[cfg(not(windows))]
     {
-        // Main's none is 38. The retired wrapper joins release-signature, so
-        // that root is main's 46 plus this branch's wrapper: 47.
-        assert_eq!(roots.get("none"), Some(&38));
-        assert_eq!(roots.get("release-signature"), Some(&47));
+        assert_eq!(roots.get("none"), Some(&36));
+        assert_eq!(roots.get("release-signature"), Some(&49));
     }
     #[cfg(windows)]
     {
-        assert_eq!(roots.get("none"), Some(&48));
-        assert_eq!(roots.get("release-signature"), Some(&37));
+        assert_eq!(roots.get("none"), Some(&46));
+        assert_eq!(roots.get("release-signature"), Some(&39));
     }
     assert_eq!(
         roots.get("release-signature or source Home dev-pinned image"),
@@ -2147,20 +2172,17 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     assert_eq!(roots.get("running-runtime-sha256"), None);
     #[cfg(not(windows))]
-    // Main's at-every-start is 72. The retired wrapper adds one: 73.
-    assert_eq!(times.get("at-every-start"), Some(&73));
+    assert_eq!(times.get("at-every-start"), Some(&77));
     #[cfg(windows)]
     {
-        assert_eq!(times.get("at-every-start"), Some(&63));
+        assert_eq!(times.get("at-every-start"), Some(&67));
         assert_eq!(times.get(own_command_verified_when()), Some(&3));
         assert_eq!(times.get(managed_runtime_verified_when()), Some(&2));
         assert_eq!(times.get(update_runtime_verified_when()), Some(&5));
     }
     assert_eq!(times.get("at-install-only"), Some(&7));
-    // The resident start joins at-stage-and-start (main's 9 plus one).
-    // Main's reclassified helpers leave never at 38; neither branch row is never.
     assert_eq!(times.get("at-stage-and-start"), Some(&10));
-    assert_eq!(times.get("never"), Some(&38));
+    assert_eq!(times.get("never"), Some(&36));
     #[cfg(not(windows))]
     assert_eq!(to_gate, 18);
     #[cfg(windows)]
@@ -2168,10 +2190,10 @@ fn trust_column_counts_and_chokepoint_queue() {
 }
 
 #[test]
-fn slice_4b_vm_image_rows_are_still_unchecked_at_load() {
+fn vm_image_rows_distinguish_admitted_supervisor_launches() {
     let vm_rows: Vec<_> = rows()
         .into_iter()
-        .filter(|row| row.kind == "VM capsule; image check pending 4b-2")
+        .filter(|row| row.kind.starts_with("VM capsule;"))
         .collect();
     assert_eq!(vm_rows.len(), 4);
     let columns = columns();
@@ -2183,8 +2205,14 @@ fn slice_4b_vm_image_rows_are_still_unchecked_at_load() {
                     == (row.file, row.function, row.call.as_str())
             })
             .unwrap();
-        assert_eq!(column.trust_root, "none");
-        assert_eq!(column.verified_when, "never");
+        if row.file == "elastos-server/src/supervisor.rs" {
+            assert_eq!(row.checks, "CID+DID+closure");
+            assert_eq!(column.trust_root, "release-signature");
+            assert_eq!(column.verified_when, "at-every-start");
+        } else {
+            assert_eq!(column.trust_root, "none");
+            assert_eq!(column.verified_when, "never");
+        }
     }
 }
 
@@ -2327,6 +2355,19 @@ fn dev_opt_in_start_is_one_honest_row_behind_the_installed_release() {
 #[test]
 fn own_runtime_starts_admit_the_running_binary_before_exec() {
     let sources = source::production_sources();
+    let admission_source = source::code_only(&sources["elastos-server/src/binaries.rs"]);
+    for expression in [
+        "RunningExecutable::current()?.sha256",
+        "std::env::current_exe()?",
+    ] {
+        assert!(
+            admission_source
+                .match_indices(expression)
+                .any(|(at, _)| source::enclosing_fn(&admission_source, at)
+                    == "checked_running_runtime"),
+            "shared running Runtime admission lost {expression}"
+        );
+    }
     let door = "checked_running_runtime(";
     let exec = ["Command::new(prepared", ".exec_path())"].concat();
     for (file, function) in [
