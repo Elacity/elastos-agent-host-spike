@@ -6820,12 +6820,14 @@ mod tests {
     #[cfg(unix)]
     fn copy_test_auth_root(source: &std::path::Path, destination: &std::path::Path) {
         let state = crate::auth::load_auth_state(source).unwrap();
-        std::fs::create_dir_all(destination.join("identity")).unwrap();
-        std::fs::copy(
-            source.join("identity/device.key"),
-            destination.join("identity/device.key"),
-        )
-        .unwrap();
+        let identity = destination.join("identity");
+        std::fs::create_dir_all(&identity).unwrap();
+        let key = identity.join("device.key");
+        std::fs::copy(source.join("identity/device.key"), &key).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&identity, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        elastos_identity::load_or_create_did(destination).unwrap();
         crate::auth::save_auth_state(destination, &state, None).unwrap();
     }
 

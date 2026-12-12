@@ -20655,12 +20655,10 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&identity).unwrap();
         let path = identity.join("device.key");
         std::fs::write(&path, [0x42u8; 32]).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&identity, std::fs::Permissions::from_mode(0o700)).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&identity, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        elastos_identity::load_or_create_did(data_dir).unwrap();
     }
 
     #[cfg(unix)]
