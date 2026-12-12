@@ -130,10 +130,15 @@ pub(crate) mod principal_object_io {
 }
 
 pub(crate) mod reads;
-pub(crate) use reads::load_owner_principals;
+#[cfg(all(test, unix))]
+use reads::stored_principal_kind;
+use reads::validate_principal_root_object_binding_in_state;
 pub use reads::{
-    active_passkey_principals, guest_registration_enabled, list_passkey_principals,
-    load_principal_for_proof_binding,
+    active_passkey_principals, ensure_recovered_root_reassignable, guest_registration_enabled,
+    list_passkey_principals, load_principal_for_proof_binding, load_principal_root_protection,
+};
+pub(crate) use reads::{
+    load_owner_principals, principal_stored_localhost_root, stored_principal_record,
 };
 pub(crate) mod wallet_signin;
 // The frozen rc.1 wallet sign-in fixture is reached through a test-only child
@@ -6775,24 +6780,6 @@ fn ensure_users_ai_protection_owner(
     Ok(())
 }
 
-pub fn load_principal_root_protection(
-    data_dir: &Path,
-    principal_id: &str,
-    localhost_root: &str,
-) -> anyhow::Result<Option<PrincipalRootProtectionV1>> {
-    let state = load_auth_state(data_dir)?;
-    authorize_principal_protection(&state, principal_id)?;
-    let Some(protection) = state.principal_root_protections.iter().find(|stored| {
-        stored.principal_id == principal_id && stored.localhost_root == localhost_root
-    }) else {
-        // An agent's protection is kept in the agent records file, never here.
-        return crate::agents::stored_protection(data_dir, principal_id, localhost_root);
-    };
-    validate_sign_in_file_protection(protection)?;
-    ensure_users_ai_protection_owner(&state, protection)?;
-    Ok(Some(protection.clone()))
-}
-
 pub(crate) fn mark_recovery_kit_handed_to_person(
     data_dir: &Path,
     kit: &RecoveryKitV1,
@@ -8129,26 +8116,6 @@ pub(crate) fn demote_passkey_to_guest_approved(
     })
 }
 
-pub fn ensure_recovered_root_reassignable(
-    data_dir: &Path,
-    proof_binding_id: &str,
-    recovered_principal_id: &str,
-    recovered_localhost_root: &str,
-    recovered_data_key_id: &str,
-) -> anyhow::Result<()> {
-    let mut state = load_auth_state(data_dir)?;
-    normalize_principal_records(&mut state);
-    authorize_principal_protection(&state, recovered_principal_id)?;
-    ensure_recovered_root_reassignable_in_state(
-        &state,
-        proof_binding_id,
-        recovered_principal_id,
-        recovered_localhost_root,
-        recovered_data_key_id,
-    )?;
-    Ok(())
-}
-
 pub struct RecoveredRootReassignment {
     pub proof_binding_id: String,
     pub recovered_principal_id: String,
@@ -9022,35 +8989,6 @@ fn verified_device_localhost_root(did: &str) -> String {
     format!("localhost://Users/{}", hex::encode(&digest[..12]))
 }
 
-/// The root a principal owns. Human records retain their stored root, including
-/// a migrated root; Agent records use the root of their minted kind (A5-S3,
-/// rong-ruling-a5-s3-0025 C3). A legacy record with no kind field reads as
-/// Human. A missing record or unreadable state refuses.
-pub(crate) fn principal_stored_localhost_root(
-    data_dir: Option<&Path>,
-    principal_id: &str,
-) -> Result<String, String> {
-    let data_dir = data_dir.ok_or("principal roots require a local runtime data directory")?;
-    let state = load_auth_state(data_dir).map_err(|err| err.to_string())?;
-    if let Some(reason) = quarantine_reason(&state, principal_id) {
-        return Err(format!("quarantined agent record: {reason}"));
-    }
-    let record = state
-        .principals
-        .into_iter()
-        .find(|principal| principal.principal_id == principal_id)
-        .ok_or_else(|| {
-            format!("principal '{principal_id}' has no stored record; its root cannot be chosen")
-        })?;
-    match record.kind {
-        PrincipalKind::Human if record.localhost_root.starts_with("localhost://Users/") => {
-            Ok(record.localhost_root)
-        }
-        PrincipalKind::Human => Err("stored human principal root is invalid".to_string()),
-        PrincipalKind::Agent => Ok(principal_kind_localhost_root(principal_id, record.kind)),
-    }
-}
-
 /// A principal's root, resolved once where the principal is bound (C6 P1,
 /// rong-ruling-1455b-s3c1a-1430-1000). Only this module constructs one.
 /// A remote principal's root owns no localhost path.
@@ -9075,57 +9013,6 @@ enum RootArm {
 }
 
 impl ResolvedPrincipalRoot {
-    /// Stored records take their stored kind and root. Without a record, only
-    /// this Runtime's own device DID takes the device arm.
-    pub(crate) fn resolve(
-        data_dir: &Path,
-        auth_data_dir: &Path,
-        principal_id: &str,
-    ) -> anyhow::Result<Self> {
-        let state = load_auth_state(auth_data_dir)?;
-        refuse_named_quarantine(&state, principal_id)?;
-        if let Some(root) = state
-            .principals
-            .into_iter()
-            .find(|principal| principal.principal_id == principal_id)
-        {
-            let kind = root.kind;
-            let root = match kind {
-                PrincipalKind::Human if root.localhost_root.starts_with("localhost://Users/") => {
-                    root.localhost_root
-                }
-                PrincipalKind::Human => anyhow::bail!("stored human principal root is invalid"),
-                PrincipalKind::Agent => principal_kind_localhost_root(principal_id, kind),
-            };
-            return Ok(Self {
-                principal_id: principal_id.to_string(),
-                arm: RootArm::Local(root),
-                kind: Some(kind),
-                record_store: Some(auth_data_dir.to_path_buf()),
-            });
-        }
-        let device = crate::collaboration_profile_authority::load_existing_device_did(data_dir)?;
-        if let Some(did) =
-            device.filter(|did| PrincipalId::device_did(did).as_str() == principal_id)
-        {
-            // Today's device root: the one Users rule, applied to `device:<did>`.
-            // No stored record gave it.
-            return Ok(Self {
-                principal_id: principal_id.to_string(),
-                arm: RootArm::Local(verified_device_localhost_root(&did)),
-                kind: None,
-                record_store: None,
-            });
-        }
-        // The store above was already searched for this principal. A second
-        // lookup here could only answer from a store that changed after that
-        // search; admitting such a record would let a race choose a root the
-        // caller did not verify. Refuse instead.
-        Err(anyhow::anyhow!(
-            "principal '{principal_id}' has no stored record; its root cannot be chosen"
-        ))
-    }
-
     /// The principal this root was resolved for. A launch context carries no
     /// separate id: the root is the one record of whose data it describes.
     pub(crate) fn principal_id(&self) -> &str {
@@ -9176,11 +9063,6 @@ impl ResolvedPrincipalRoot {
             kind: None,
             record_store: None,
         }
-    }
-
-    fn refuse_if_quarantined(&self, data_dir: &Path) -> anyhow::Result<()> {
-        let state = load_auth_state(data_dir)?;
-        refuse_named_quarantine(&state, &self.principal_id)
     }
 
     fn local_binding(&self, object_uri: &str) -> anyhow::Result<(&str, &str)> {
@@ -9411,68 +9293,6 @@ pub(crate) fn object_uri_is_under_root(localhost_root: &str, object_uri: &str) -
     object_uri
         .strip_prefix(localhost_root)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-}
-
-/// The stored record for `principal_id`, or None when none is stored.
-pub(crate) fn stored_principal_record(
-    data_dir: &Path,
-    principal_id: &str,
-) -> anyhow::Result<Option<PrincipalRecord>> {
-    let state = load_auth_state(data_dir)?;
-    Ok(state
-        .principals
-        .into_iter()
-        .find(|principal| principal.principal_id == principal_id))
-}
-
-/// The kind the stored record for `principal_id` was minted with.
-fn stored_principal_kind(data_dir: &Path, principal_id: &str) -> anyhow::Result<PrincipalKind> {
-    stored_principal_record(data_dir, principal_id)?
-        .map(|principal| principal.kind)
-        .ok_or_else(|| anyhow!("principal has no stored record; its kind cannot be chosen"))
-}
-
-/// Binds an object URI to its stored kind and root, or this Runtime's device.
-fn validate_principal_root_object_binding_in_state(
-    data_dir: &Path,
-    principal_id: &str,
-    localhost_root: &str,
-    object_uri: &str,
-) -> anyhow::Result<()> {
-    let state = load_auth_state(data_dir)?;
-    refuse_named_quarantine(&state, principal_id)?;
-    if let Some(record) = state
-        .principals
-        .iter()
-        .find(|principal| principal.principal_id == principal_id)
-    {
-        if record.kind == PrincipalKind::Human {
-            if !record.localhost_root.starts_with("localhost://Users/")
-                || localhost_root != record.localhost_root
-                || !object_uri_is_under_root(localhost_root, object_uri)
-            {
-                anyhow::bail!("principal localhost root must be the stored human root");
-            }
-            return Ok(());
-        }
-        return validate_principal_root_object_binding_for_kind(
-            principal_id,
-            localhost_root,
-            object_uri,
-            record.kind,
-        );
-    }
-    if principal_id.starts_with("device:") {
-        let resolved = ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal_id)?;
-        if localhost_root != resolved.localhost_root()
-            || !object_uri_is_under_root(localhost_root, object_uri)
-        {
-            anyhow::bail!("principal localhost root must be the verified device root");
-        }
-        return Ok(());
-    }
-    let kind = stored_principal_kind(data_dir, principal_id)?;
-    validate_principal_root_object_binding_for_kind(principal_id, localhost_root, object_uri, kind)
 }
 
 pub(crate) fn validate_principal_root_object_path(
