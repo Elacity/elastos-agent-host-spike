@@ -21,9 +21,9 @@ pub struct PreparedExecutable {
     /// after exec, because its interpreter reopens `/proc/self/fd/N`.
     #[cfg(target_os = "linux")]
     script: bool,
-    /// Removing this directory removes the only path to the verified copy.
-    /// The provider bridge owns it until the provider process is reaped, so a
-    /// provider that resolves `current_exe()` after Init still finds itself.
+    /// Owns the private executable copy or the Linux engine library staging.
+    /// The provider bridge keeps these paths until the child is reaped, so a
+    /// running child can still resolve its executable copy and libraries.
     /// The bridge keeps the lock until it reaps the provider. The lock is
     /// close-on-exec so the provider and its descendants receive no access to it.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -50,13 +50,15 @@ fn private_copy_root(data_dir: &Path, create: bool) -> Result<Option<PathBuf>, S
     }
     // A symlinked data directory is the real directory it names. The owner
     // and mode checks apply to that directory, not to the symlink inode.
+    // Like installed-release admission, permit the owner's group on the Home
+    // root (Ubuntu umask 002); provider-copies remains owner-only.
     let data_dir = &std::fs::canonicalize(data_dir)
         .map_err(|e| format!("provider copy Home cannot be inspected: {e}"))?;
     let home = std::fs::symlink_metadata(data_dir)
         .map_err(|e| format!("provider copy Home cannot be inspected: {e}"))?;
     if !home.is_dir()
         || home.uid() != unsafe { libc::geteuid() }
-        || home.permissions().mode() & 0o022 != 0
+        || home.permissions().mode() & 0o7002 != 0
     {
         return Err("provider copy Home has unsafe ownership or permissions".into());
     }
@@ -253,6 +255,57 @@ pub fn recover_verified_copies(data_dir: &Path) -> Result<(), String> {
 }
 
 impl PreparedExecutable {
+    /// Keep the verified file (and private copy) alive with the command through exec.
+    /// Call before adding other pre-exec actions. The command must use exec_path().
+    /// Keep the returned owner alongside the child until it is reaped.
+    pub fn bind_command(
+        self,
+        command: &mut std::process::Command,
+    ) -> Result<std::sync::Arc<Self>, String> {
+        use std::os::unix::process::CommandExt as _;
+        if command.get_program() != self.exec_path().as_os_str() {
+            return Err("checked executable command path differs".into());
+        }
+        let owner = std::sync::Arc::new(self);
+        let held = std::sync::Arc::clone(&owner);
+        unsafe {
+            command.pre_exec(move || {
+                #[cfg(target_os = "linux")]
+                if held.script && libc::fcntl(held.fd(), libc::F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // Capture the owner on every host, including macOS.
+                let _hold = &held;
+                Ok(())
+            });
+        }
+        Ok(owner)
+    }
+
+    /// Hold private library copies while executing the verified installed inode.
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(super) fn attach_private_staging_dir(
+        &mut self,
+        data_dir: &Path,
+    ) -> Result<PathBuf, String> {
+        let root = private_copy_root(data_dir, true)?.unwrap();
+        let private_dir = tempfile::Builder::new()
+            .prefix(COPY_PREFIX)
+            .tempdir_in(&root)
+            .map_err(|error| error.to_string())?;
+        std::fs::set_permissions(private_dir.path(), std::fs::Permissions::from_mode(0o700))
+            .map_err(|error| error.to_string())?;
+        let lock = create_copy_lock(private_dir.path())?;
+        let path = std::fs::canonicalize(private_dir.path()).map_err(|error| error.to_string())?;
+        self._private_dir = Some(private_dir);
+        self._liveness_lock = Some(lock);
+        Ok(path)
+    }
+
     pub fn exec_path(&self) -> &Path {
         &self.exec_path
     }
@@ -327,7 +380,16 @@ impl CheckedExecutable {
         }
     }
 
-    #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
     pub(super) fn home_data_dir(&self) -> Result<&Path, String> {
         self.home_data_dir
             .as_deref()
@@ -382,7 +444,9 @@ impl CheckedExecutable {
         private_dir: Option<tempfile::TempDir>,
         liveness_lock: Option<std::fs::File>,
     ) -> Result<PreparedExecutable, String> {
-        let fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+        // VM commands reserve 3..5 for disk leases. Keep the executable
+        // descriptor above that range when their pre_exec actions install it.
+        let fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 64) };
         if fd < 0 {
             return Err(format!(
                 "provider executable descriptor cannot be held: {}",
@@ -439,7 +503,7 @@ impl CheckedExecutable {
         if (after.dev(), after.ino(), after.len()) != (opened.dev(), opened.ino(), opened.len()) {
             return Err("provider executable changed during verification".into());
         }
-        if hash.finalize().as_slice() != self.digest {
+        if hash.finalize()[..] != self.digest[..] {
             return Err("provider executable differs from verified release checksum".into());
         }
         // An approved bundle asks for a private copy even when its slot is
@@ -488,7 +552,7 @@ impl CheckedExecutable {
             let mut copied_hash = Sha256::new();
             std::io::copy(&mut copy, &mut copied_hash)
                 .map_err(|e| format!("provider executable copy cannot be read: {e}"))?;
-            if copied_hash.finalize().as_slice() != self.digest {
+            if copied_hash.finalize()[..] != self.digest[..] {
                 return Err(
                     "provider executable copy differs from verified release checksum".into(),
                 );

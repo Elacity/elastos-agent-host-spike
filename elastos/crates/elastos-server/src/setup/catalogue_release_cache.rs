@@ -71,6 +71,7 @@ fn coarse_unix_second_is_current(seconds: i64) -> bool {
 pub(super) struct ReleaseKey {
     data: PathBuf,
     runtime: PathBuf,
+    source: serde_json::Value,
     inputs: Vec<(PathBuf, Option<FileState>)>,
 }
 
@@ -163,6 +164,7 @@ pub(super) fn inputs_key(
     Some(ReleaseKey {
         data: data.to_path_buf(),
         runtime: runtime.to_path_buf(),
+        source: serde_json::to_value(source).ok()?,
         inputs,
     })
 }
@@ -185,8 +187,7 @@ pub(super) fn verified_components(
 
     #[cfg(all(test, target_os = "macos"))]
     count_verification(data);
-    let (_, components) =
-        crate::installed_release::read_signed_release(data, runtime, source, false, true)?;
+    let components = crate::installed_release::read_catalogue_components(data, runtime, source)?;
     let after = key(data, runtime, source);
     if before.is_some() && before == after {
         if let Ok(mut guard) = VERIFIED.get_or_init(Default::default).lock() {

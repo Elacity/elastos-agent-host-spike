@@ -32,6 +32,10 @@ fn main() {
             std::env::current_exe().unwrap(),
         );
         std::env::set_var("RESTART_FIXTURE_VERSION", VERSION);
+        std::env::set_var(
+            "RESTART_FIXTURE_ROLE",
+            fixture_setting(option_env!("ELASTOS_LINKED_FIXTURE_ROLE")),
+        );
         // The real binary callback uses a recording opener in its test build.
         // A controller child has home --browser argv; only its owned marker
         // carries suppression, exactly as in the installed product.

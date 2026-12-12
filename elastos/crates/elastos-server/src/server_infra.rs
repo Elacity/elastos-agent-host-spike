@@ -631,6 +631,22 @@ async fn start_model_provider(
     Ok(())
 }
 
+async fn settle_model_startup(
+    bridge: &provider::ProviderBridge,
+    registry: &provider::ProviderRegistry,
+    startup: impl std::future::Future<Output = anyhow::Result<()>>,
+) -> anyhow::Result<()> {
+    let result = startup.await;
+    if result.is_err() {
+        let _ = bridge.shutdown().await;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        registry.clear_local_model_ownership().await;
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let _ = registry;
+    }
+    result
+}
+
 async fn request_media_provider_status(
     bridge: &provider::ProviderBridge,
     status_timeout: Duration,
@@ -995,36 +1011,36 @@ fn startup_data_dir() -> PathBuf {
     default_data_dir()
 }
 
-// The setup future is boxed at each entry so its state machine is not laid
-// out inline inside every caller's future (the gateway's start future nests
-// it; on Linux the combined layout went past rustc's query depth limit).
-pub(crate) async fn setup_server_infrastructure(
+// Each composition exposes a small Send future. The startup implementation,
+// including model refresh settlement, proves Send once at this boundary.
+type InfrastructureSetup<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = anyhow::Result<ServerInfrastructure>> + Send + 'a>,
+>;
+
+pub(crate) fn setup_server_infrastructure(
     runtime: &elastos_server::runtime::Runtime,
-) -> anyhow::Result<ServerInfrastructure> {
+) -> InfrastructureSetup<'_> {
     Box::pin(setup_server_infrastructure_impl(
         true,
         elastos_server::ipfs::IpfsHostRole::User,
         Some(runtime),
     ))
-    .await
 }
 
-pub(crate) async fn setup_control_plane_infrastructure() -> anyhow::Result<ServerInfrastructure> {
+pub(crate) fn setup_control_plane_infrastructure() -> InfrastructureSetup<'static> {
     Box::pin(setup_server_infrastructure_impl(
         false,
         elastos_server::ipfs::IpfsHostRole::User,
         None,
     ))
-    .await
 }
 
-pub(crate) async fn setup_gateway_infrastructure() -> anyhow::Result<ServerInfrastructure> {
+pub(crate) fn setup_gateway_infrastructure() -> InfrastructureSetup<'static> {
     Box::pin(setup_server_infrastructure_impl(
         false,
         elastos_server::ipfs::IpfsHostRole::Gateway,
         None,
     ))
-    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -1940,7 +1956,24 @@ async fn setup_server_infrastructure_impl(
             match model_provider_startup_config(&data_dir, &provider_registry).await {
                 Ok((mut model_config, worker)) => {
                     // Refuse before any spawn when this OS has no confinement backend.
-                    let confinement = model_provider_confinement(std::env::consts::OS);
+                    let confinement =
+                        model_provider_confinement(std::env::consts::OS).and_then(|()| {
+                            let admitted =
+                                binaries::AdmittedProvider::admit(&data_dir, "model-provider")
+                                    .map_err(|error| {
+                                        provider::bridge::BridgeError::Refused(error.to_string())
+                                    })?
+                                    .ok_or_else(|| {
+                                        provider::bridge::BridgeError::Refused(
+                                            "model signed authority unavailable".into(),
+                                        )
+                                    })?;
+                            model_config.extra["runtime_provider_authority"] =
+                                serde_json::to_value(admitted.authority()).map_err(|error| {
+                                    provider::bridge::BridgeError::Refused(error.to_string())
+                                })?;
+                            Ok(())
+                        });
                     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
                     let bridge_result: Result<
                         (provider::ProviderBridge, Option<()>, _, Option<()>),
@@ -1953,26 +1986,16 @@ async fn setup_server_infrastructure_impl(
                     };
                     #[cfg(target_os = "macos")]
                     let bridge_result = match confinement {
-                        Ok(()) => {
-                            let root = Path::new(&model_config.base_path);
-                            let bundle = api::model_provider_engine_bundle(root).map_err(|_| {
-                                provider::bridge::BridgeError::InitFailed(
-                                    "model engine confinement unavailable".into(),
-                                )
-                            });
-                            match bundle {
-                                Ok(bundle) => provider::ProviderBridge::spawn_confined_model_with_engine_bundle(
-                                    &path,
-                                    model_config.clone(),
-                                    bundle.as_deref(),
-                                )
-                                .await
-                                .map(|(bridge, sockets, vacant, config, listener)| {
-                                    (bridge, Some((sockets, vacant)), config, Some(listener))
-                                }),
-                                Err(refusal) => Err(refusal),
-                            }
-                        }
+                        Ok(()) => provider::ProviderBridge::spawn_confined_model(
+                            &path,
+                            model_config.clone(),
+                        )
+                        .await
+                        .map(
+                            |(bridge, sockets, vacant, config, listener)| {
+                                (bridge, Some((sockets, vacant)), config, Some(listener))
+                            },
+                        ),
                         Err(refusal) => Err(refusal),
                     };
                     #[cfg(target_os = "linux")]
@@ -1989,11 +2012,17 @@ async fn setup_server_infrastructure_impl(
                     };
                     match bridge_result {
                         Ok((bridge, local_sockets, confined_config, hosted_listener)) => {
+                            #[cfg(unix)]
+                            let projection_changed =
+                                model_config.extra["offers"] != confined_config.extra["offers"];
                             model_config = confined_config;
                             #[cfg(any(target_os = "macos", target_os = "linux"))]
                             if let Some((sockets, vacant)) = local_sockets {
                                 provider_registry
                                     .set_local_model_sockets(sockets, vacant)
+                                    .await;
+                                bridge
+                                    .register_local_model_ownership(&provider_registry)
                                     .await;
                                 #[cfg(target_os = "macos")]
                                 if let Some(socket) =
@@ -2021,23 +2050,35 @@ async fn setup_server_infrastructure_impl(
                                     tracing::warn!(%error, "model hosted egress broker unavailable");
                                 }
                             }
-                            let startup = async {
-                                #[cfg(unix)]
-                                api::settle_pending_model_startup(
-                                    &data_dir,
-                                    &bridge,
-                                    &model_config,
-                                    worker.as_ref(),
-                                )
-                                .await?;
-                                start_model_provider(
-                                    &provider_registry,
-                                    bridge.clone(),
-                                    MODEL_PROVIDER_STATUS_TIMEOUT,
-                                )
-                                .await
-                            }
-                            .await;
+                            let startup =
+                                settle_model_startup(&bridge, &provider_registry, async {
+                                    #[cfg(unix)]
+                                    if projection_changed {
+                                        api::publish_model_offer_projection(
+                                            &data_dir,
+                                            model_config.extra["offers"].as_array().ok_or_else(
+                                                || anyhow::anyhow!("model offers unavailable"),
+                                            )?,
+                                        )?;
+                                    }
+
+                                    #[cfg(unix)]
+                                    api::settle_pending_model_startup(
+                                        &data_dir,
+                                        &bridge,
+                                        &provider_registry,
+                                        &model_config,
+                                        worker.as_ref(),
+                                    )
+                                    .await?;
+                                    start_model_provider(
+                                        &provider_registry,
+                                        bridge.clone(),
+                                        MODEL_PROVIDER_STATUS_TIMEOUT,
+                                    )
+                                    .await
+                                })
+                                .await;
                             match startup {
                                 Ok(()) => {
                                     #[cfg(unix)]
@@ -2053,7 +2094,6 @@ async fn setup_server_infrastructure_impl(
                                     tracing::info!("model-provider capsule from {}", path.display())
                                 }
                                 Err(_) => {
-                                    let _ = bridge.shutdown().await;
                                     tracing::warn!("Skipping model-provider because startup failed")
                                 }
                             }
@@ -3263,7 +3303,7 @@ mod tests {
             .with_max_level(tracing::Level::WARN)
             .with_writer(move || writer.clone())
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = crate::isolated_test_subscriber::with_isolated_test_subscriber(subscriber);
 
         for name in ["custody-provider", "object-provider", "webspace-provider"] {
             report_missing_home_provider(temp.path(), name, "unavailable");
@@ -5954,6 +5994,60 @@ fn main() {
         }
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn r30_partial_admission_projection_failure_settles_bridge_and_ownership() {
+        let home = tempfile::tempdir().unwrap();
+        fs::write(
+            home.path().join("providers"),
+            b"projection write obstruction",
+        )
+        .unwrap();
+        let registry = provider::ProviderRegistry::new();
+        registry
+            .set_local_model_sockets(
+                std::collections::BTreeMap::from([("accepted".into(), "/engine.sock".into())]),
+                vec![],
+            )
+            .await;
+        let (bridge, process) =
+            test_provider_bridge(serde_json::json!({"status":"ok"}), Duration::ZERO);
+        let result = settle_model_startup(&bridge, &registry, async {
+            api::publish_model_offer_projection(
+                home.path(),
+                &[serde_json::json!({"id":"accepted"})],
+            )?;
+            panic!("provider startup reached after projection write failure");
+        })
+        .await;
+        // Home consumes this provider-local error and continues its setup.
+        assert!(result.is_err());
+        drop(bridge);
+        let requests = tokio::time::timeout(Duration::from_secs(2), process)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["op"], "shutdown");
+        let mut config = provider::BridgeProviderConfig {
+            extra: serde_json::json!({"offers":[{"id":"accepted", "adapter":{"kind":"local_llama_cpp_text"}}]}),
+            ..Default::default()
+        };
+        let original = config.extra.clone();
+        registry
+            .apply_local_model_sockets(&mut config)
+            .await
+            .unwrap();
+        assert_eq!(
+            config.extra, original,
+            "failed startup retained socket ownership"
+        );
+        assert!(registry
+            .registration_for_uri("elastos://model/offers")
+            .await
+            .is_none());
+    }
+
     #[tokio::test]
     async fn model_provider_startup_reaps_failed_or_malformed_status() {
         for status in [
@@ -6440,7 +6534,8 @@ fn main() {
         let tempdir = TempDir::new().unwrap();
         let raw = r#"{"offers":[{"id":"operator-owned","enabled":false}]}"#;
         let path = write_model_provider_operator_config(&tempdir, raw);
-        let expected = model_provider_bridge_config(tempdir.path()).unwrap();
+        let mut expected = model_provider_bridge_config(tempdir.path()).unwrap();
+        expected.extra["runtime_engine_receipts"] = serde_json::json!({});
         let registry = provider::ProviderRegistry::new();
         let (actual, worker) = model_provider_startup_config(tempdir.path(), &registry)
             .await
@@ -6472,13 +6567,15 @@ fn main() {
         assert!(worker.is_none());
         let canonical =
             model_provider_bridge_config(&tempdir.path().canonicalize().unwrap()).unwrap();
+        let mut startup_expected = canonical.clone();
+        startup_expected.extra["runtime_engine_receipts"] = serde_json::json!({});
         assert_eq!(
             serde_json::to_value(initial).unwrap(),
             serde_json::to_value(&canonical).unwrap()
         );
         assert_eq!(
             serde_json::to_value(refreshed).unwrap(),
-            serde_json::to_value(canonical).unwrap()
+            serde_json::to_value(startup_expected).unwrap()
         );
         assert_eq!(fs::read_to_string(operator_path).unwrap(), raw);
         assert!(!model_provider_journal_dir(tempdir.path()).exists());
@@ -10133,7 +10230,9 @@ fn main() {
             .without_time()
             .with_writer(move || writer.clone())
             .finish();
-        tracing::subscriber::with_default(subscriber, body);
+        let _subscriber =
+            crate::isolated_test_subscriber::with_isolated_test_subscriber(subscriber);
+        body();
         let text = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
         text
     }
@@ -15755,7 +15854,7 @@ fn main() {
                 "substrate": "native",
                 "runtime_abi": "elastos.provider-stdio/v1",
                 "execution": "native-provider",
-                "provides": "elastos://model",
+                "provides": "elastos://model/*",
             },
             "platforms": {&elastos_server::setup::detect_platform(): {
                 "checksum": checksum,
@@ -15771,6 +15870,19 @@ fn main() {
         // Startup admits model-provider against this Home's signed release
         // (binaries::resolve_verified_native_provider_binary), as on an
         // installed Home; without one, admission refuses before spawn.
+        let capsule = root.join("capsules/model-provider");
+        fs::create_dir_all(&capsule).unwrap();
+        fs::set_permissions(&capsule, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(
+            capsule.join("capsule.json"),
+            include_str!("../../../../capsules/model-provider/capsule.json"),
+        )
+        .unwrap();
+        fs::set_permissions(
+            capsule.join("capsule.json"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
         sign_test_home(&root);
         // One hosted offer answers status without a local model slot.
         let config_root = root.join("providers/model-provider");
@@ -15793,9 +15905,28 @@ fn main() {
         root: PathBuf,
     }
 
+    #[cfg(target_os = "linux")]
+    async fn model_probe_report(root: &Path) -> String {
+        // The fixture publishes here from Init's journal_dir before its ACK.
+        let path = model_provider_journal_dir(root).join("observed");
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                match fs::read_to_string(&path) {
+                    Ok(report) => return report,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    Err(error) => panic!("model probe report {}: {error}", path.display()),
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("model provider wrote no observations at {}", path.display()))
+    }
+
     /// Prove the real Linux startup path starts the model provider through the
     /// egress-filtered spawn: the child it starts reports NO_NEW_PRIVS=1, SECCOMP
-    /// mode 2, and an AF_INET socket refused with EPERM. Falsifier B swaps the
+    /// mode 2, and an AF_INET socket refused with EACCES. Falsifier B swaps the
     /// call at server_infra.rs:1082 for the plain `spawn`, which installs no
     /// filter, and this test then fails at its `no_new_privs` assertion.
     ///
@@ -15856,25 +15987,23 @@ fn main() {
             "startup did not register the model target\n{stderr}"
         );
         // The child writes one `name=value` line per kernel observation.
-        let report = fs::read_to_string(root.join("bin/model-provider.observed"))
-            .expect("model provider wrote no observations from the startup route");
+        let report = model_probe_report(&root).await;
         let inherited = report
             .lines()
             .filter_map(|line| line.split_once('='))
             .collect::<std::collections::BTreeMap<_, _>>();
-        assert_eq!(
-            inherited.get("no_new_privs"),
-            Some(&"1"),
-            "startup child did not inherit NO_NEW_PRIVS: {report}"
+        let kernel_status = facts["kernel_status"].as_str().unwrap();
+        assert!(
+            kernel_status.lines().any(|line| line == "NoNewPrivs:\t1"),
+            "{kernel_status}"
         );
-        assert_eq!(
-            inherited.get("seccomp"),
-            Some(&"2"),
-            "startup child did not inherit a seccomp filter: {report}"
+        assert!(
+            kernel_status.lines().any(|line| line == "Seccomp:\t2"),
+            "{kernel_status}"
         );
         assert_eq!(
             inherited.get("inet_socket"),
-            Some(&"EPERM"),
+            Some(&"EACCES"),
             "startup child could open an Internet socket: {report}"
         );
     }
@@ -15909,6 +16038,14 @@ fn main() {
             .registration_for_uri("elastos://model/offers")
             .await
             .map(|registration| registration.route);
+        let report = model_probe_report(&data_dir).await;
+        let pid: u32 = report
+            .lines()
+            .find_map(|line| line.strip_prefix("provider_pid="))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let kernel_status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
         // Stopping the model target shuts the recorded child down.
         infrastructure
             .provider_registry
@@ -15921,7 +16058,7 @@ fn main() {
         drop(infrastructure);
         println!(
             "{}",
-            serde_json::json!({"data_root": data_dir, "registered_route": registration})
+            serde_json::json!({"data_root": data_dir, "registered_route": registration, "kernel_status": kernel_status})
         );
     }
 

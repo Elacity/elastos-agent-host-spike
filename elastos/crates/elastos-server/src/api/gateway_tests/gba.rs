@@ -975,6 +975,9 @@ async fn home_launch_refuses_a_tampered_gba_emulator_dependency_before_a_token()
         cache_dir: home.data.clone(),
         data_dir: home.data.clone(),
     };
+    let home_token = granted_home_app_token(&home.data);
+    let signature_calls = super::super::gateway_home_token::home_launch_signature_calls_for_test;
+    let before = signature_calls(&home.data);
     let response = gateway_router(state)
         .oneshot(
             Request::builder()
@@ -984,7 +987,7 @@ async fn home_launch_refuses_a_tampered_gba_emulator_dependency_before_a_token()
                 .header("origin", "http://localhost:61180")
                 .header("sec-fetch-site", "same-origin")
                 .header("referer", "http://localhost:61180/home/")
-                .header("x-elastos-home-token", granted_home_app_token(&home.data))
+                .header("x-elastos-home-token", home_token)
                 .header(CONTENT_TYPE, "application/json")
                 .body(Body::from(r#"{"target":"gba-nonogram"}"#))
                 .unwrap(),
@@ -1005,6 +1008,11 @@ async fn home_launch_refuses_a_tampered_gba_emulator_dependency_before_a_token()
     assert!(
         error.contains("object-provider") && error.contains("installed bytes differ"),
         "{text}"
+    );
+    assert_eq!(
+        signature_calls(&home.data),
+        before,
+        "package refusal must precede launch token issuance"
     );
 }
 

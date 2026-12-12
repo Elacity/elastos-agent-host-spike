@@ -169,6 +169,23 @@ pub(crate) fn shell_capability_routes(
         .with_state(capability_state)
 }
 
+pub(crate) fn resident_frame_routes(
+    runtime: Arc<Runtime>,
+    sessions: Arc<elastos_runtime::session::SessionRegistry>,
+    shells: crate::api::handlers::attach::AttachShells,
+) -> Router {
+    Router::new()
+        .route("/api/residents/frame", get(routes::resident_frame))
+        .route("/api/residents/press", post(routes::resident_press))
+        .route(
+            "/api/residents/frame/press",
+            post(routes::resident_frame_press).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .layer(Extension(runtime))
+        .layer(Extension(sessions))
+        .layer(Extension(shells))
+}
+
 /// Build the full API router with session and capability support
 ///
 /// This is the Phase 5+ server configuration that includes:
@@ -269,6 +286,7 @@ pub(crate) fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
         capability_manager: capability_manager.clone(),
         capability_store,
         policy_evaluator,
+        host_state: Some(runtime.host_state()),
         v2_guests: runtime.component_guests(),
     };
     let capsule_audit_log = audit_log
@@ -548,11 +566,7 @@ pub(crate) fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
         .layer(Extension(routes::AgentsOnly(false)));
 
     // One read of a resident's stored frame. The shell is the attach shell.
-    let frame_routes = Router::new()
-        .route("/api/residents/frame", get(routes::resident_frame))
-        .layer(Extension(runtime))
-        .layer(Extension(session_registry.clone()))
-        .layer(Extension(attach_shells));
+    let frame_routes = resident_frame_routes(runtime, session_registry.clone(), attach_shells);
 
     // Combine all routes
     let mut app = Router::new()
@@ -944,6 +958,24 @@ pub(crate) mod tests {
                 "shell",
                 StatusCode::FORBIDDEN,
             ),
+            (
+                "POST",
+                "/api/residents/press",
+                "nobody",
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                "POST",
+                "/api/residents/press",
+                "client",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "POST",
+                "/api/residents/press",
+                "shell",
+                StatusCode::FORBIDDEN,
+            ),
             ("GET", pending_route, "nobody", StatusCode::UNAUTHORIZED),
             ("GET", pending_route, "client", StatusCode::FORBIDDEN),
             ("GET", pending_route, "shell", StatusCode::OK),
@@ -957,7 +989,8 @@ pub(crate) mod tests {
                 request = request.header(AUTHORIZATION, format!("Bearer {token}"));
             }
             let request = request.header("content-type", "application/json");
-            let response = app.clone().oneshot(request.body(Body::from("{}")).unwrap());
+            let body = "{}";
+            let response = app.clone().oneshot(request.body(Body::from(body)).unwrap());
             let got = response.await.unwrap().status();
             if got != want {
                 wrong.push(format!("{method} {uri} as {who}: {got}, expected {want}"));

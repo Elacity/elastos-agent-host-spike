@@ -31,12 +31,32 @@ pub(super) static RIGHTS: &[RightRow] = &[
             // X4 measured AGXMetalG17X on M5. The AGXMetal bundle family is
             // the narrowest rule that also starts the engine on other Apple GPUs.
             r#"(allow file-read* (regex "^/System/Library/Extensions/AGXMetal[A-Za-z0-9_]+\\.bundle(/.*)?$"))"#,
-            // macOS probe X5: the pinned engine initializes Metal at gpu_layers 0.
-            r#"(allow iokit-open-user-client (iokit-user-client-class "AGXDeviceUserClient") (iokit-user-client-class "IOSurfaceRootUserClient"))"#,
+            // MetalPluginName on the paravirtual GPU. One bundle, not every extension.
+            r#"(allow file-read* (subpath "/System/Library/Extensions/AppleParavirtGPUMetalIOGPUFamily.bundle"))"#,
+            // 15.6.1 VZ probe: the window server holds IOGPUDeviceUserClient.
+            // IOGPUFamily names that class as the device user client. The probe
+            // found no AppleParavirtDeviceUserClient. One iokit-open line names
+            // AGX, IOSurface, and this device client.
+            r#"(allow iokit-open-user-client (iokit-user-client-class "AGXDeviceUserClient") (iokit-user-client-class "IOSurfaceRootUserClient") (iokit-user-client-class "IOGPUDeviceUserClient"))"#,
             // macOS probe X6: the only measured compiler service name.
             r#"(allow mach-lookup (global-name "com.apple.MTLCompilerService"))"#,
         ],
         linux_syscalls: "",
+    },
+];
+
+/// Engine admission owns this row; provider resolution keeps its existing dictionary.
+pub(super) static ENGINE_RIGHTS: &[RightRow] = &[
+    RightRow {
+        id: "engine",
+        rules: &[
+            r#"(allow process-exec (literal (param "ENGINE_COPY")))"#,
+            r#"(allow file-read* (subpath (param "ENGINE_LIB_DIR")))"#,
+            r#"(allow file-read* (literal (param "ENGINE_WEIGHT")))"#,
+            r#"(allow file-read* file-write* (literal (param "ENGINE_SOCKET")))"#,
+            r#"(allow network-bind (literal (param "ENGINE_SOCKET")))"#,
+        ],
+        linux_syscalls: "execve execveat openat2 openat read pread64 fstat newfstatat getdents64 bind listen accept accept4",
     },
 ];
 
@@ -62,6 +82,7 @@ pub(super) enum RuntimeProviderId {
     Localhost,
     Object,
     Chain,
+    Worker,
 }
 
 impl RuntimeProviderId {
@@ -85,12 +106,14 @@ impl RuntimeProviderId {
             "localhost-provider" => Some(Self::Localhost),
             "object-provider" => Some(Self::Object),
             "chain-provider" => Some(Self::Chain),
+            "elastos-component-worker" => Some(Self::Worker),
             _ => None,
         }
     }
 
     pub(super) fn rights(self) -> &'static [&'static str] {
         match self {
+            Self::Worker => &[],
             Self::Did | Self::BundleProvider => DID_RIGHT_IDS,
             Self::Wallet => WALLET_RIGHT_IDS,
             Self::Model => MODEL_RIGHT_IDS,
@@ -135,13 +158,15 @@ impl RuntimeProviderId {
     /// `munmap` lets musl `free` return an mmap group to the kernel. Without
     /// it a helper that stays up keeps every large allocation. The call
     /// unmaps only an address in this process. Both numbers exist on x86_64
-    /// and aarch64. Did, wallet, and model do not gain either name here.
+    /// and aarch64. Model also needs musl startup; DID and Wallet keep their grants.
     pub(super) fn measured_syscalls(self) -> &'static str {
         match self {
+            Self::Worker => "execve execveat exit getcwd munmap set_tid_address rseq rt_sigprocmask",
             Self::Localhost => "munmap readlink rmdir set_tid_address stat lstat",
             Self::Object => "flock getpid munmap readlink rename renameat rmdir set_tid_address stat lstat",
             Self::Chain => "connect recvfrom sendmmsg epoll_create1 epoll_ctl epoll_pwait epoll_wait eventfd2 exit munmap rseq rt_sigprocmask rename renameat set_tid_address stat lstat",
-            Self::Did | Self::BundleProvider | Self::Wallet | Self::Model => "",
+            Self::Model => "set_tid_address stat lstat",
+            Self::Did | Self::BundleProvider | Self::Wallet => "",
         }
     }
 }
@@ -172,8 +197,38 @@ mod tests {
     use elastos_common::{CapsuleManifest, APPROVED_RIGHT_IDS};
 
     #[test]
+    fn signed_engine_row_is_byte_equal_and_separate_from_three_provider_rows() {
+        let manifest: CapsuleManifest = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../capsules/model-provider/capsule.json"
+        )))
+        .unwrap();
+        let authority = manifest.authority.unwrap();
+        assert_eq!(authority.rights.len(), 3);
+        assert_eq!(authority.engine_rights.len(), 1);
+        let row = ENGINE_RIGHTS.iter().find(|row| row.id == "engine").unwrap();
+        assert_eq!(authority.engine_rights[0].id, row.id);
+        assert_eq!(authority.engine_rights[0].rules, row.rules);
+        assert_eq!(row.linux_syscalls, "execve execveat openat2 openat read pread64 fstat newfstatat getdents64 bind listen accept accept4");
+        for provider in [
+            RuntimeProviderId::Did,
+            RuntimeProviderId::Wallet,
+            RuntimeProviderId::Model,
+            RuntimeProviderId::Localhost,
+            RuntimeProviderId::Object,
+            RuntimeProviderId::Chain,
+        ] {
+            assert!(!provider.rights().contains(&"engine"));
+        }
+    }
+
+    #[test]
     fn manifest_ids_and_rules_equal_runtime_table() {
-        let table_ids: Vec<_> = RIGHTS.iter().map(|row| row.id).collect();
+        let table_ids: Vec<_> = RIGHTS
+            .iter()
+            .chain(ENGINE_RIGHTS)
+            .map(|row| row.id)
+            .collect();
         for (name, provider) in [
             ("did-provider", RuntimeProviderId::Did),
             ("wallet-provider", RuntimeProviderId::Wallet),
@@ -226,6 +281,7 @@ mod tests {
             RuntimeProviderId::Localhost,
             RuntimeProviderId::Object,
             RuntimeProviderId::Chain,
+            RuntimeProviderId::Worker,
         ] {
             assert_eq!(
                 resolve(provider, &expanded)

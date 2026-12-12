@@ -2,6 +2,7 @@
 
 use elastos_server::binaries::checked_native_provider;
 
+mod build_cmd;
 mod capsule_cmd;
 mod capsule_publish_cmd;
 mod chat_cmd;
@@ -11,6 +12,9 @@ mod gateway_entry;
 mod home_cmd;
 mod identity_cmd;
 mod init_cmd;
+#[cfg(test)]
+#[path = "../../elastos-runtime/src/isolated_test_subscriber.rs"]
+mod isolated_test_subscriber;
 mod localhost_file_migration;
 mod node_cmd;
 #[cfg(all(test, unix))]
@@ -401,6 +405,13 @@ enum Commands {
         /// Capsule type: wasm (default), bus2 (draft), or content/data object
         #[arg(long, default_value = "wasm")]
         r#type: String,
+    },
+
+    /// Build a Bus v2 capsule in a directory
+    #[command(name = "build-capsule")]
+    BuildCapsule {
+        /// Capsule directory
+        dir: PathBuf,
     },
 
     /// Open a shared capsule by URI through content availability
@@ -1590,6 +1601,10 @@ async fn run() -> anyhow::Result<()> {
             init_cmd::run_init(name, r#type)?;
         }
 
+        Commands::BuildCapsule { dir } => {
+            build_cmd::run(dir)?;
+        }
+
         Commands::Open { uri, browser, port } => {
             return share_cmd::run_open(uri, browser, port).await;
         }
@@ -2531,7 +2546,7 @@ pub(crate) async fn create_runtime(
         Some(Arc::new(ComponentProvider::new())),
     );
     runtime
-        .configure_capsule_admission(
+        .configure_home_capsule_admission(
             &data_dir,
             &runtime_config.trusted_keys,
             runtime_config.dev_mode,

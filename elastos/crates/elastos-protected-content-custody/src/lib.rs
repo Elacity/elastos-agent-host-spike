@@ -76,6 +76,7 @@ pub use remote_object::{RemoteObjectSealerV1, RemoteSealedObjectV1};
 pub use remote_upload::RemoteSealUploadV1;
 pub use replay_store::{
     DurableReplayClaimStoreV1, NodeContributionInputsV1, PoolContributionInputsV1,
+    PoolContributionKeysV1,
 };
 pub use secrets::{
     ContentEncryptionKeyV1, NodeCustodySecretKeyV1, RecipientPublicKeyV1, RecipientSecretKeyV1,

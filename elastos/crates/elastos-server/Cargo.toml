@@ -14,6 +14,7 @@ exit-provider = { path = "../../../capsules/exit-provider", default-features = f
 elastos-runtime = { path = "../elastos-runtime" }
 elastos-bundle-identity = { path = "../elastos-bundle-identity" }
 elastos-common = { path = "../elastos-common" }
+elastos-namespace = { path = "../elastos-namespace" }
 elastos-storage = { path = "../elastos-storage" }
 elastos-compute = { path = "../elastos-compute" }
 elastos-tls = { path = "../elastos-tls" }
@@ -69,6 +70,8 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 semver = "1.0"
 wasmparser = "=0.254.2"
+# Encoder already in elastos/Cargo.lock. A different wit-component version is a new package.
+wit-component = "=0.247.0"
 
 # Async trait support
 async-trait = "0.1"
@@ -164,7 +167,7 @@ wasm-encoder = "=0.254.2"
 # Test fixtures only: turns component text into bytes.
 wat = "=1.254.2"
 elastos-auth = { path = "../elastos-auth" }
-elastos-common = { path = "../elastos-common", features = ["test-fixtures"] }
+elastos-common = { path = "../elastos-common", features = ["test-fixtures", "test-hooks"] }
 elastos-runtime = { path = "../elastos-runtime", features = ["test-hooks"] }
 elastos-protected-content-contracts = { path = "../elastos-protected-content-contracts", features = ["test-fixtures"] }
 x-wing = { version = "=0.1.1", features = ["hazmat", "zeroize"] }
@@ -201,4 +204,6 @@ product-bundle = ["dep:custody-provider"]
 prototype-agents = []
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(elastos_unsupported_os_check)"] }
+unexpected_cfgs = { level = "warn", check-cfg = [
+    "cfg(elastos_unsupported_os_check)",
+] }
