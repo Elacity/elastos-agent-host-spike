@@ -1,11 +1,17 @@
-//! Linux stdio providers own untrusted stderr. Only fixed diagnostic text
-//! from the end of startup output may cross the bridge.
+//! Linux stdio providers own untrusted stderr. Production errors carry only
+//! fixed diagnostic text from the end of startup output.
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 const LIMIT: usize = 2048;
+
+// Scope the opt-in to one launch, even when tests share a Runtime thread.
+#[cfg(any(test, all(target_os = "linux", feature = "test-hooks")))]
+tokio::task_local! {
+    pub(super) static BROWSER_FIXTURE: ();
+}
 
 pub(super) struct Capture {
     tail: Arc<Mutex<Option<VecDeque<u8>>>>,
@@ -47,7 +53,16 @@ impl Capture {
         let mut guard = self.tail.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(tail) = guard.as_mut().filter(|tail| !tail.is_empty()) {
             detail.push_str("; stderr: ");
-            detail.push_str(&safe_summary(tail.make_contiguous()));
+            let bytes = tail.make_contiguous();
+            #[cfg(any(test, all(target_os = "linux", feature = "test-hooks")))]
+            if BROWSER_FIXTURE.try_with(|_| ()).is_ok() {
+                // Invalid bytes can expand to three-byte replacement characters.
+                let text = String::from_utf8_lossy(bytes);
+                let start = text.ceil_char_boundary(text.len().saturating_sub(LIMIT));
+                detail.push_str(&text[start..]);
+                return detail;
+            }
+            detail.push_str(&safe_summary(bytes));
         }
         detail
     }
@@ -103,6 +118,27 @@ fn safe_summary(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
     use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn browser_fixture_keeps_the_last_two_kib_even_after_utf8_repair() {
+        let denial = "node: open /fixture/δ.js failed\n";
+        for padding in [b'x', 0xff] {
+            let mut bytes = vec![padding; LIMIT * 2];
+            bytes.extend_from_slice(denial.as_bytes());
+            let capture = Capture::start(std::io::Cursor::new(bytes));
+            let detail = BROWSER_FIXTURE
+                .scope((), capture.append_to("exit".into()))
+                .await;
+            let tail = detail.strip_prefix("exit; stderr: ").unwrap();
+            assert!(tail.ends_with(denial));
+            assert!(tail.len() <= LIMIT);
+            if padding == b'x' {
+                assert_eq!(tail.len(), LIMIT);
+            } else {
+                assert!(tail.starts_with('\u{fffd}'));
+            }
+        }
+    }
 
     #[tokio::test]
     async fn drains_large_output_and_keeps_only_the_last_two_kib() {

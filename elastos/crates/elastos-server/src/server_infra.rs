@@ -5713,6 +5713,7 @@ fn main() {
         // PATH can name a symlink. Give the fixture the real executable
         // so the interpreter and the fence both resolve the same file.
         let node = fs::canonicalize(node).expect("resolve node executable");
+        #[cfg(not(target_os = "linux"))]
         let node_dir = node.parent().expect("node parent");
         #[cfg(target_os = "linux")]
         let config = {
@@ -5727,10 +5728,19 @@ fn main() {
         };
         #[cfg(not(target_os = "linux"))]
         let config = Default::default();
-        crate::test_support::write_from_child(
-            &binary,
-            format!(
-                "\
+        // Pass the exact executable named in the Linux plan. A second PATH
+        // lookup can select a different system Node. This stdlib-only driver
+        // also needs its own traceback, without distro site exception hooks.
+        #[cfg(target_os = "linux")]
+        let launcher = format!(
+            "#!/bin/sh\nexec /usr/bin/python3 -S '{scripts}/{driver}' --provider '{temp}' '{node}'\n# {scripts}\n",
+            scripts = scripts.display(),
+            temp = temp.path().display(),
+            node = node.display(),
+        );
+        #[cfg(not(target_os = "linux"))]
+        let launcher = format!(
+            "\
 #!/bin/sh
 PATH=\"/bin:/usr/bin:{dir}\"
 export PATH
@@ -5739,20 +5749,21 @@ exec /usr/bin/python3 '{scripts}/{driver}' --provider \"$workdir\"
 # {node}
 # {scripts}
 ",
-                dir = node_dir.display(),
-                temp = temp.path().display(),
-                node = node.display(),
-                scripts = scripts.display(),
-            ),
-            0o700,
+            dir = node_dir.display(),
+            temp = temp.path().display(),
+            node = node.display(),
+            scripts = scripts.display(),
         );
+        crate::test_support::write_from_child(&binary, launcher, 0o700);
+        #[cfg(target_os = "linux")]
+        let spawn = provider::ProviderBridge::spawn_browser_engine_for_test;
+        #[cfg(not(target_os = "linux"))]
+        let spawn = provider::ProviderBridge::spawn_browser_engine;
         let bridge = Arc::new(
-            crate::test_support::on_provider_runtime(
-                provider::ProviderBridge::spawn_browser_engine(
-                    &crate::test_support::fixture_executable(&binary),
-                    config,
-                ),
-            )
+            crate::test_support::on_provider_runtime(spawn(
+                &crate::test_support::fixture_executable(&binary),
+                config,
+            ))
             .await
             .unwrap(),
         );

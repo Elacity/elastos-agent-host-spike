@@ -1600,6 +1600,17 @@ impl ProviderBridge {
         Self::spawn_planned(binary_path, config, plan, true).await
     }
 
+    /// Include the bounded stderr tail only for the Linux Browser lifetime fixture.
+    #[cfg(all(target_os = "linux", feature = "test-hooks"))]
+    pub async fn spawn_browser_engine_for_test(
+        binary_path: &CheckedExecutable,
+        config: ProviderConfig,
+    ) -> Result<Self, BridgeError> {
+        startup_stderr::BROWSER_FIXTURE
+            .scope((), Self::spawn_browser_engine(binary_path, config))
+            .await
+    }
+
     /// The block graph reads the Kubo coord file and opens loopback HTTP.
     pub async fn spawn_content_block_graph(
         binary_path: &CheckedExecutable,
@@ -6668,6 +6679,28 @@ exit 1
         assert!(detail.contains("Permission denied"), "{detail}");
         assert!(detail.contains("/etc/ssl/openssl.cnf"), "{detail}");
         assert!(!detail.contains("private-value"));
+    }
+
+    #[cfg(all(target_os = "linux", feature = "test-hooks"))]
+    #[tokio::test]
+    async fn browser_fixture_reports_early_exit_stderr_in_init_failed() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = write_provider_script(
+            &temp,
+            "browser-early-exit",
+            "#!/bin/sh\nread -r request\necho 'node: open /fixture/module.mjs failed' >&2\nexit 1\n",
+        );
+        let error = ProviderBridge::spawn_browser_engine_for_test(
+            &CheckedExecutable::for_test(&script),
+            ProviderConfig::default(),
+        )
+        .await
+        .err()
+        .expect("helper exited before Init");
+        let BridgeError::InitFailed(detail) = error else {
+            panic!("unexpected error: {error}");
+        };
+        assert!(detail.ends_with("; stderr: node: open /fixture/module.mjs failed\n"));
     }
 
     #[cfg(target_os = "macos")]

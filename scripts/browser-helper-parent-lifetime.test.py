@@ -22,7 +22,7 @@ def alive(pid):
         return False
 
 
-def worker(directory, spawn_only=False, provider=False, inherited=False):
+def worker(directory, spawn_only=False, provider=False, inherited=False, node=None):
     def write_launcher(path, text):
         if provider and sys.platform == "linux":
             # The confined provider can create a private executable in its
@@ -39,7 +39,8 @@ def worker(directory, spawn_only=False, provider=False, inherited=False):
     else:
         reader, writer = os.pipe()  # writer remains with this Runtime stand-in
     stat = os.fstat(reader)
-    node = shutil.which("node")
+    if node is None:
+        node = shutil.which("node")
     service = directory / "service"
     control = directory / "control.sock"
     listen = probe = ""
@@ -139,6 +140,20 @@ startLocalVmControlService({{controlSocket:'{directory}/control.sock', dataDir:'
 
 
 class BrowserHelperLifetime(unittest.TestCase):
+    def test_provider_uses_the_named_node_for_both_launches(self):
+        with tempfile.TemporaryDirectory() as directory:
+            node = Path(directory) / "fixture-node"
+            node.write_text("#!/bin/sh\necho 'fixture node startup error' >&2\nexit 1\n")
+            node.chmod(0o700)
+            result = subprocess.run(
+                [sys.executable, "-S", __file__, "--provider", directory, str(node)],
+                env={**os.environ, "PATH": "", "ELASTOS_UPDATE_PARENT_PIPE": "0"},
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("RuntimeError: fixture node startup error", result.stderr)
+            self.assertIn(f'exec "{node}" ', (Path(directory) / "service").read_text())
+
     def test_real_spawn_stops_after_term_int_and_crash(self):
         self.check_parent_loss(spawn_only=True)
 
@@ -195,7 +210,9 @@ class BrowserHelperLifetime(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] in ("--worker", "--spawn-worker", "--provider", "--owned-worker"):
+    if len(sys.argv) == 4 and sys.argv[1] == "--provider":
+        worker(sys.argv[2], spawn_only=True, provider=True, node=sys.argv[3])
+    elif len(sys.argv) == 3 and sys.argv[1] in ("--worker", "--spawn-worker", "--provider", "--owned-worker"):
         worker(sys.argv[2], spawn_only=sys.argv[1] != "--worker", provider=sys.argv[1] == "--provider", inherited=sys.argv[1] == "--owned-worker")
     else:
         unittest.main()
