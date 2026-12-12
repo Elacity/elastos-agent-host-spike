@@ -57,6 +57,9 @@ pub const INSTALLED_RUNTIME_BINARY_SCOPE: &str =
 pub const RUNTIME_DATA_FOLDER: &str =
     "throwaway: the suite created it for this run; not the installed data folder";
 
+/// A host with no operator-fixture label. The row is not a pass and not a skip.
+pub const DARWIN_ONLY_OPERATOR_FIXTURE: &str = "Darwin-only operator fixture";
+
 fn blocker_ids(reason: &str) -> BTreeSet<&str> {
     reason.split(';').map(str::trim).collect()
 }
@@ -126,6 +129,7 @@ struct Evidence {
     gaps: BTreeMap<String, Vec<GapRow>>,
     gaps_readable: bool,
     skipped: BTreeMap<String, Vec<String>>,
+    not_applicable: BTreeMap<String, Vec<String>>,
     reasons: BTreeMap<String, Vec<String>>,
     identities: Identities,
     failures: Vec<String>,
@@ -214,6 +218,23 @@ impl Evidence {
                     .entry(name.into())
                     .or_default()
                     .push(reason.into());
+            } else if let Some((name, reason)) = line
+                .strip_prefix("NOT_APPLICABLE ")
+                .and_then(|s| s.split_once(": "))
+            {
+                if !test_name(name) {
+                    evidence.duplicate_inventory = true;
+                    continue;
+                }
+                evidence
+                    .rows
+                    .entry(name.into())
+                    .or_insert_with(|| vec!["unlisted".into()]);
+                evidence
+                    .not_applicable
+                    .entry(name.into())
+                    .or_default()
+                    .push(reason.into());
             }
         }
         for (name, values) in &evidence.rows {
@@ -236,7 +257,9 @@ impl Evidence {
     }
 
     fn table(&self, cargo_ok: bool) -> (String, bool) {
-        let mut text = String::from("test | PASS/FAIL/BLOCKED (id)/SKIPPED (reason)\n");
+        let mut text = String::from(
+            "test | PASS/FAIL/BLOCKED (id)/SKIPPED (reason)/NOT_APPLICABLE (reason)\n",
+        );
         if self.duplicate_inventory {
             text.push_str("cargo | FAIL\n");
             return (text, false);
@@ -292,7 +315,21 @@ impl Evidence {
     }
 
     fn result(&self, name: &str, values: &[String]) -> String {
-        if let Some(reasons) = self.skipped.get(name) {
+        let skipped = self.skipped.get(name);
+        let not_applicable = self.not_applicable.get(name);
+        if skipped.is_some() && not_applicable.is_some() {
+            return "FAIL".into();
+        }
+        if let Some(reasons) = not_applicable {
+            if values == ["FAILED"]
+                && reasons.len() == 1
+                && reasons[0] == DARWIN_ONLY_OPERATOR_FIXTURE
+            {
+                return format!("NOT_APPLICABLE ({DARWIN_ONLY_OPERATOR_FIXTURE})");
+            }
+            return "FAIL".into();
+        }
+        if let Some(reasons) = skipped {
             if values == ["FAILED"] && reasons.len() == 1 && !reasons[0].trim().is_empty() {
                 format!("SKIPPED ({})", reasons[0])
             } else {
@@ -323,7 +360,10 @@ impl Evidence {
             // inventory or grader. Cargo still supplies both of those. Failed
             // and missing results require identities too; blocked rows do not run.
             let result = self.result(name, values);
-            if result.starts_with("BLOCKED") || result.starts_with("SKIPPED") {
+            if result.starts_with("BLOCKED")
+                || result.starts_with("SKIPPED")
+                || result.starts_with("NOT_APPLICABLE")
+            {
                 continue;
             }
             let effects = required_effects(name);
