@@ -310,4 +310,6 @@
 # +2: the engine's macOS GPU right names the paravirtual Metal client used by
 # macOS virtual machines (GitHub's macos-15). Measured with scripts/core-size.py (16940 -> 16942).
 # #1961: P2-13 S1 confined key-free worker launch, supervision, and the worker flag in the Linux filter. Measured 17340 -> 17764 (+424) with python3 scripts/core-size.py.
-17766
+# KIT-1 file picker: 16921 -> 16954 (+33) for the one-file read grant a picker choice creates
+# (capability/pending.rs). Measured with scripts/core-size.py --check.
+17799

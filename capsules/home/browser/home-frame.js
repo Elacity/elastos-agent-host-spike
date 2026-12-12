@@ -8,7 +8,7 @@ const painted = new WeakMap();
 const unavailableFrame = { nodes: [] };
 let nextWidgetId = 0;
 
-export function paintFrame(root, frame, readImage, press, authorized, submit) {
+export function paintFrame(root, frame, readImage, press, authorized, submit, picker) {
   const doc = root.ownerDocument;
   const app = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
   const nodes = frame && Array.isArray(frame.nodes) ? frame.nodes : [];
@@ -17,10 +17,10 @@ export function paintFrame(root, frame, readImage, press, authorized, submit) {
       ? frame.revision
       : 0;
   // The same document from the same app is not painted again, so focus and
-  // a screen reader's place stay where they were. Both controls use the
+  // a screen reader's place stay where they were. All controls use the
   // current revision. Only the same app and sign-in can reuse a draft.
   const unavailable = frame === unavailableFrame;
-  const seen = JSON.stringify([app, nodes, unavailable]);
+  const seen = JSON.stringify([app, nodes, unavailable, typeof picker === "function"]);
   const last = painted.get(root);
   const signedIn = typeof authorized !== "function" || authorized();
   const sameSession = last && last.app === app && signedIn &&
@@ -31,6 +31,7 @@ export function paintFrame(root, frame, readImage, press, authorized, submit) {
     last.revision = revision;
     last.press = press;
     last.submit = submit;
+    last.picker = picker;
     last.authorized = authorized;
     if (revisionChanged) {
       reenableConfirmedButtons(last);
@@ -150,6 +151,7 @@ export function paintFrame(root, frame, readImage, press, authorized, submit) {
     revision,
     press,
     submit,
+    picker,
     drafts,
     authorized,
     readImage,
@@ -430,6 +432,7 @@ function paintBlock(doc, block, read, depth = 1) {
   if (kind === "rule") return box(doc.createElement("hr"));
   if (kind === "image") return paintImage(doc, block, read);
   if (kind === "tabs") return paintTabs(doc, block, read);
+  if (kind === "file-picker-intent") return paintPicker(doc, block, read);
   if (kind === "modal-confirm") return paintConfirm(doc, block, read);
   if (kind === "composer") return paintComposer(doc, block, read);
   if (kind === "button") {
@@ -689,6 +692,134 @@ function paintConfirm(doc, block, read) {
     opener.setAttribute("aria-disabled", "true");
     await pending;
     opener.setAttribute("aria-disabled", String(control.locked));
+  };
+  return wrap;
+}
+
+function paintPicker(doc, block, read) {
+  const wrap = box(doc.createElement("div"));
+  const opener = spans(doc.createElement("button"), block.spans, doc);
+  const dialog = box(doc.createElement("dialog"));
+  const title = doc.createElement("h3");
+  const files = box(doc.createElement("div"));
+  const status = statusLine(doc);
+  const feedback = statusLine(doc);
+  const button = (label) => {
+    const node = box(doc.createElement("button"));
+    node.type = "button";
+    node.textContent = label;
+    return node;
+  };
+  const cancel = button("Cancel");
+  const back = button("Up one folder");
+  const retry = button("Reload folder");
+  const more = button("More files");
+  title.id = "home-frame-picker-" + ++nextWidgetId;
+  dialog.setAttribute("aria-labelledby", title.id);
+  dialog.style.maxWidth = "min(32rem, 90vw)";
+  dialog.style.maxHeight = "85vh";
+  title.textContent = "Choose one file";
+  opener.type = "button";
+  opener.setAttribute("aria-haspopup", "dialog");
+  for (const node of [title, cancel, back, retry, status, files, more]) dialog.appendChild(node);
+  for (const node of [opener, dialog, feedback]) wrap.appendChild(node);
+  let directory = "";
+  let offset = 0;
+  let view = 0;
+  let answering = false;
+  const current = () => {
+    const state = painted.get(read.root);
+    if (!state?.modals.includes(modal) || !state.app || read.root.dataset.app !== state.app) return null;
+    if (state.revision <= 0 || typeof state.picker !== "function") return null;
+    if (typeof state.authorized === "function" && !state.authorized()) return null;
+    return state;
+  };
+  const close = (restoreFocus = true) => {
+    if (!dialog.open) return false;
+    view += 1;
+    dialog.close();
+    if (restoreFocus && current()) opener.focus();
+    return true;
+  };
+  const modal = { action: block.action, opener, close };
+  read.modals.push(modal);
+  read.controls.push({
+    rearm() {
+      answering = false;
+      feedback.textContent = "";
+      opener.disabled = block.disabled !== false || typeof block.action !== "string" || !current();
+      opener.setAttribute("aria-disabled", String(opener.disabled));
+    },
+  });
+  const send = ({ app, revision, picker }, choice) => picker({ app, revision, action: block.action, choice });
+  async function answer(choice) {
+    const state = current();
+    if (answering || !dialog.open || !state) return;
+    const turn = view;
+    answering = true;
+    status.textContent = "Sending your choice…";
+    try {
+      await send(state, choice);
+      if (turn !== view || !current()) return;
+      opener.setAttribute("aria-disabled", "true");
+      close();
+    } catch (error) {
+      if (turn !== view || !current()) return;
+      if (error.status === 409 && /app cannot read this file|selected file is not available|capability store is busy/.test(error.message)) {
+        status.textContent = "Home could not share this file. Choose another file or cancel.";
+        answering = false;
+      } else {
+        opener.setAttribute("aria-disabled", "true");
+        feedback.textContent = "Home could not confirm your choice. Open the app again to retry.";
+        close();
+      }
+    }
+  }
+  async function browse(folder, start = 0) {
+    const state = current();
+    if (!dialog.open || !state || answering) return;
+    const turn = ++view;
+    directory = folder;
+    offset = start;
+    back.disabled = !directory;
+    retry.hidden = more.hidden = true;
+    files.replaceChildren();
+    status.textContent = "Loading files…";
+    try {
+      const choice = { kind: "browse" };
+      if (directory) choice.directory = directory;
+      if (start) choice.start = start;
+      const { entries, next } = await send(state, choice);
+      if (turn !== view || !dialog.open || !current() || answering) return;
+      more.hidden = !Number.isSafeInteger(next);
+      more.onclick = () => browse(directory, next);
+      status.textContent = entries.length ? "" : "This page has no files.";
+      for (const entry of entries) {
+        const row = doc.createElement("div");
+        const item = button(entry.directory ? "Open folder " + entry.name : entry.name);
+        item.onclick = () => turn === view && (entry.directory
+          ? browse(entry.uri) : answer({ kind: "selected", uri: entry.uri }));
+        row.appendChild(item);
+        files.appendChild(row);
+      }
+    } catch {
+      if (turn !== view || !dialog.open || !current() || answering) return;
+      status.textContent = "Home could not load files in this folder.";
+      retry.hidden = false;
+    }
+  }
+  opener.onclick = () => {
+    if (!current() || opener.disabled || answering || dialog.open) return;
+    dialog.showModal();
+    cancel.focus();
+    return browse("");
+  };
+  back.onclick = () => browse(directory.split("/").slice(0, -1).join("/"));
+  retry.onclick = () => browse(directory, offset);
+  cancel.onclick = () => answer({ kind: "cancelled" });
+  dialog.oncancel = (event) => {
+    event.preventDefault();
+    return cancel.onclick();
   };
   return wrap;
 }
@@ -1055,7 +1186,7 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
       failures = 0;
       const current = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
       if (current !== app || (typeof authorized === "function" && !authorized())) return;
-      paintFrame(root, frame, options.readImage, handlePress, authorized, options.submit);
+      paintFrame(root, frame, options.readImage, handlePress, authorized, options.submit, options.picker);
       if (retryCurrent && !retryCurrent()) setStatus("");
     } catch {
       failures += 1;

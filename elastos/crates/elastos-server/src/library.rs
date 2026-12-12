@@ -4993,6 +4993,73 @@ pub(crate) fn refuse_linked_library_object(
     refuse_linked_library_object_in_context(data_dir, &context, uri)
 }
 
+fn valid_picker_name(relative: &str) -> bool {
+    relative.len() <= 1024
+        && !relative.contains(['*', '\\', '?', '#'])
+        && !relative.chars().any(char::is_control)
+        && (relative.is_empty()
+            || relative
+                .split('/')
+                .all(|part| !part.is_empty() && !part.starts_with('.') && part.trim() == part))
+}
+
+/// The Home picker sees visible regular files and directories in one person's
+/// Library. The shell supplies a relative name, never a host path.
+pub(crate) fn file_picker_target(
+    data_dir: &Path,
+    principal: &str,
+    relative: &str,
+) -> anyhow::Result<(String, PathBuf)> {
+    if !valid_picker_name(relative) {
+        bail!("invalid file picker name");
+    }
+    let root = crate::auth::principal_stored_localhost_root(Some(data_dir), principal)
+        .map_err(anyhow::Error::msg)?;
+    let uri = if relative.is_empty() {
+        root.clone()
+    } else {
+        format!("{root}/{relative}")
+    };
+    let target = library_target_from_root(data_dir, &root, &uri)?;
+    crate::auth::ensure_no_symlink_components(data_dir, &target.path)?;
+    Ok((target.uri, target.path))
+}
+
+pub(crate) fn file_picker_entries(
+    data_dir: &Path,
+    principal: &str,
+    relative: &str,
+    start: u16,
+) -> anyhow::Result<Value> {
+    let (_, folder) = file_picker_target(data_dir, principal, relative)?;
+    let mut entries = Vec::new();
+    let mut next = None;
+    for (index, entry) in fs::read_dir(folder)?.enumerate().skip(usize::from(start)) {
+        if index - usize::from(start) == 256 || entries.len() == 16 {
+            next = u16::try_from(index).ok();
+            break;
+        }
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let uri = if relative.is_empty() {
+            name.clone()
+        } else {
+            format!("{relative}/{name}")
+        };
+        let kind = entry.file_type()?;
+        if (kind.is_dir() || kind.is_file()) && valid_picker_name(&uri) {
+            entries.push((!kind.is_dir(), name, uri));
+        }
+    }
+    entries.sort();
+    Ok(
+        json!({ "entries": entries.into_iter().map(|(file, name, uri)|
+        json!({ "name": name, "uri": uri, "directory": !file })).collect::<Vec<_>>(), "next": next }),
+    )
+}
+
 /// Documents launch uses Library visible places and raw-file viewer routing.
 /// Metadata and the bounded envelope probe establish eligibility without a read
 /// or migration of the file body, including legacy plaintext.
@@ -10838,6 +10905,46 @@ fn bounded_error_detail(mut detail: String) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn home_file_picker_lists_only_visible_files_in_the_active_principal_root() {
+        use super::{file_picker_entries, file_picker_target};
+        let dir = tempfile::tempdir().unwrap();
+        let owner = "did:key:z6MkPickerOwner";
+        let other = "did:key:z6MkPickerOther";
+        for id in [owner, other] {
+            crate::auth::store_test_human_principal(dir.path(), id);
+        }
+        let (_, owner_root) = file_picker_target(dir.path(), owner, "").unwrap();
+        let (_, other_root) = file_picker_target(dir.path(), other, "").unwrap();
+        std::fs::create_dir_all(owner_root.join("Documents")).unwrap();
+        std::fs::create_dir_all(other_root.join("Documents")).unwrap();
+        let foreign = other_root.join("Documents/private.txt");
+        std::fs::write(&foreign, "private").unwrap();
+        std::fs::write(owner_root.join("Documents/choice.txt"), "choice").unwrap();
+        std::fs::write(owner_root.join("Documents/.hidden"), "hidden").unwrap();
+        std::os::unix::fs::symlink(foreign, owner_root.join("Documents/link.txt")).unwrap();
+
+        let rows = file_picker_entries(dir.path(), owner, "Documents", 0).unwrap();
+        assert_eq!(
+            rows["entries"],
+            serde_json::json!([
+                { "name": "choice.txt", "uri": "Documents/choice.txt", "directory": false }
+            ])
+        );
+        for rejected in [
+            "Documents/../private.txt",
+            "Documents/link.txt",
+            "Documents/*",
+            ".AppData/keys",
+        ] {
+            assert!(
+                file_picker_target(dir.path(), owner, rejected).is_err(),
+                "{rejected}"
+            );
+        }
+    }
+
     /// A minted item must land on the shelf its own kind lives on, and every
     /// shelf named here must be reachable from the sidebar -- an item filed
     /// into a folder that is not a Library root is an item the creator cannot

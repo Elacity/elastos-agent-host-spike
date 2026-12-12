@@ -2354,6 +2354,73 @@ impl Runtime {
         self.component_provider.clone()
     }
 
+    pub(crate) fn browse_frame_files(
+        &self,
+        principal: &str,
+        directory: &str,
+        start: u16,
+    ) -> std::result::Result<serde_json::Value, &'static str> {
+        let authority = self.instance_authority.read().expect("instance authority");
+        let authority = authority.as_ref().ok_or("the file store is unavailable")?;
+        crate::library::file_picker_entries(&authority.data_dir, principal, directory, start)
+            .map_err(|_| "Home could not open this folder")
+    }
+
+    pub(crate) fn grant_frame_file(
+        &self,
+        app: &str,
+        principal: &str,
+        relative: &str,
+    ) -> std::result::Result<(String, String), &'static str> {
+        use elastos_runtime::capability::{Action, ResourceId, TokenConstraints};
+
+        let authority = self.instance_authority.read().expect("instance authority");
+        let authority = authority.as_ref().ok_or("the file store is unavailable")?;
+        let (uri, path) =
+            crate::library::file_picker_target(&authority.data_dir, principal, relative)
+                .map_err(|_| "the selected file is not available")?;
+        if !std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file()) {
+            return Err("the selected file is not available");
+        }
+        let ceilings = self
+            .bridge_manifest_capabilities
+            .read()
+            .expect("bridge capabilities");
+        if !ceilings.get(app).is_some_and(|caps| {
+            crate::resource_bridge::manifest_allows_resource(
+                caps,
+                &uri,
+                "read",
+                Some(principal),
+                Some(&authority.data_dir),
+            )
+        }) {
+            return Err("the app cannot read this file");
+        }
+        let resource = ResourceId::new(uri.clone());
+        let token = authority.pending_store.record_approved_session_grant(
+            elastos_runtime::session::SessionId(app.to_owned()),
+            resource.clone(),
+            Action::Read,
+            "Selected in the Home file picker".into(),
+            || {
+                authority.capability_manager.grant(
+                    app,
+                    resource,
+                    Action::Read,
+                    TokenConstraints::default(),
+                    None,
+                )
+            },
+        )?;
+        Ok((
+            token
+                .to_base64()
+                .map_err(|_| "Home could not issue the grant")?,
+            uri,
+        ))
+    }
+
     /// Create a new runtime with a single compute provider (backward compatible)
     pub fn new(storage: Arc<dyn StorageProvider>, compute: Arc<dyn ComputeProvider>) -> Self {
         Self {

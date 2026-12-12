@@ -1458,6 +1458,14 @@ pub(super) async fn home_v2_frame_press(
     forward_frame_input(&state, &headers, || Ok(press), "press").await
 }
 
+pub(super) async fn home_v2_frame_picker(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Json(pick): Json<crate::api::routes::ResidentFramePicker>,
+) -> Response {
+    forward_frame_input(&state, &headers, || Ok(pick), "picker").await
+}
+
 pub(super) async fn home_v2_frame_submit(
     State(state): State<GatewayState>,
     headers: HeaderMap,
@@ -1518,6 +1526,13 @@ async fn forward_frame_input<T: serde::Serialize>(
     };
     let status = response.status();
     if status == StatusCode::OK {
+        if kind == "picker" {
+            let bytes = frame_bytes(response).await;
+            return match serde_json::from_slice::<serde_json::Value>(&bytes) {
+                Ok(value) => Json(value).into_response(),
+                Err(_) => unavailable(),
+            };
+        }
         return if kind == "submit" {
             Json(serde_json::json!({ "submitted": true })).into_response()
         } else {

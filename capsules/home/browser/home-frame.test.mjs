@@ -1164,10 +1164,10 @@ function widgets(press) {
   };
   const find = (node, match) => match(node) ? node : node.children.map((child) => find(child, match)).find(Boolean);
   const sent = [];
-  const paint = (revision, nodes) => paintFrame(panel, { revision, nodes }, undefined, async (body) => {
+  const paint = (revision, nodes, picker) => paintFrame(panel, { revision, nodes }, undefined, async (body) => {
     sent.push(body);
     return press?.(body);
-  });
+  }, undefined, undefined, picker);
   return { panel, doc, sent, paint, find: (match) => find(panel, match) };
 }
 
@@ -1292,6 +1292,69 @@ for (const how of ["confirm", "cancel", "escape", "outside", "stale"]) {
     assert.deepEqual(w.sent, how === "confirm" ? [{ app: "notes", revision: 7, action: "remove" }] : []);
   });
 }
+
+for (const outcome of ["cancel", "escape", "select", "stale"]) {
+  test(`Home file picker sends one ${outcome} result for a current frame`, async () => {
+    const w = widgets();
+    const sent = [];
+    const picker = async (body) => {
+      sent.push(body);
+      if (body.choice.kind === "browse") {
+        return { entries: [{ name: "Report.txt", uri: "owner/report", directory: false }] };
+      }
+    };
+    const nodes = [{ kind: "file-picker-intent", spans: label("Attach a file"),
+      action: "attach", disabled: false }];
+    w.paint(7, nodes, picker);
+    const opener = w.find((node) => node["aria-haspopup"] === "dialog");
+    assert.ok(opener, "Home paints a picker opener");
+    await opener.onclick();
+    assert.equal(w.find((node) => node.tag === "dialog").open, true);
+    const choose = w.find((node) => node.textContent === "Report.txt");
+    assert.ok(choose);
+    if (outcome === "stale") w.paint(8, nodes, picker);
+    if (outcome === "cancel") await w.find((node) => node.textContent === "Cancel").onclick();
+    if (outcome === "escape") {
+      await w.find((node) => node.tag === "dialog").oncancel({ preventDefault() {} });
+    }
+    if (outcome === "select" || outcome === "stale") {
+      await choose.onclick();
+      await choose.onclick();
+    }
+    const input = { app: "notes", revision: 7, action: "attach" };
+    assert.deepEqual(sent, [
+      { ...input, choice: { kind: "browse" } },
+      ...outcome === "stale" ? [] : [{ ...input, choice: outcome === "select"
+        ? { kind: "selected", uri: "owner/report" } : { kind: "cancelled" } }],
+    ]);
+    assert.deepEqual(w.sent, []);
+  });
+}
+
+test("the Home picker browses owner folders and pages without settling the request", async () => {
+  const w = widgets();
+  const calls = [];
+  w.paint(7, [{ kind: "file-picker-intent", spans: label("Attach a file"),
+    action: "attach", disabled: false }], async ({ choice }) => {
+    calls.push(choice);
+    if (!choice.directory) return { entries: [{ name: "Documents", uri: "Documents", directory: true }] };
+    if (!choice.start) return { entries: [], next: 16 };
+    return { entries: [{ name: "Quarterly.txt", uri: "Documents/Quarterly.txt", directory: false }] };
+  });
+  const opener = w.find((node) => node["aria-haspopup"] === "dialog");
+  await opener.onclick();
+  await w.find((node) => node.textContent === "Open folder Documents").onclick();
+  await w.find((node) => node.textContent === "More files").onclick();
+  assert.ok(w.find((node) => node.textContent === "Quarterly.txt"));
+  await w.find((node) => node.textContent === "Up one folder").onclick();
+  assert.deepEqual(calls, [
+    { kind: "browse" },
+    { kind: "browse", directory: "Documents" },
+    { kind: "browse", directory: "Documents", start: 16 },
+    { kind: "browse" },
+  ]);
+  assert.deepEqual(w.sent, []);
+});
 
 for (const change of ["reorder", "remove earlier"]) {
   test(`a confirmation follows its action when openers change (${change})`, () => {
