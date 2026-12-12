@@ -47,7 +47,7 @@ export function paintFrame(root, frame, readImage, press, authorized, submit) {
   }
   // A repaint retires an open confirmation. Focus moves to the opener that
   // replaces it, after the old opener is gone.
-  const dismissedConfirm = last ? dismissModals(last, false) : -1;
+  const dismissedAction = last ? dismissModals(last, false) : null;
   if ((last && last.app !== app) || app === "") clearStatus(root, doc);
   const activeEl = doc && doc.activeElement ? doc.activeElement : null;
   const drafts = sameSession ? last.drafts : new Map();
@@ -112,8 +112,8 @@ export function paintFrame(root, frame, readImage, press, authorized, submit) {
       if (Array.isArray(oldItem.tabGroups)) {
         for (const group of oldItem.tabGroups) tabGroups.push(group);
       }
-      if (Array.isArray(oldItem.closes)) {
-        for (const close of oldItem.closes) modals.push(close);
+      if (Array.isArray(oldItem.modals)) {
+        for (const modal of oldItem.modals) modals.push(modal);
       }
       if (Array.isArray(oldItem.controls)) {
         for (const control of oldItem.controls) controls.push(control);
@@ -122,12 +122,12 @@ export function paintFrame(root, frame, readImage, press, authorized, submit) {
       const blockUrls = [];
       read.urls = blockUrls;
       const groupsBefore = tabGroups.length;
-      const closesBefore = modals.length;
+      const modalsBefore = modals.length;
       const controlsBefore = controls.length;
       const el = paintBlock(doc, block, read);
       const item = { key, el, urls: blockUrls };
       if (tabGroups.length > groupsBefore) item.tabGroups = tabGroups.slice(groupsBefore);
-      if (modals.length > closesBefore) item.closes = modals.slice(closesBefore);
+      if (modals.length > modalsBefore) item.modals = modals.slice(modalsBefore);
       if (controls.length > controlsBefore) item.controls = controls.slice(controlsBefore);
       nextItems.push(item);
       for (const url of blockUrls) urls.push(url);
@@ -245,7 +245,10 @@ export function paintFrame(root, frame, readImage, press, authorized, submit) {
   // A rebuilt document gets fresh presses. Reused tabs and confirmations
   // keep their elements, so rearm them the way a new control starts.
   rearmControls(paint);
-  if (dismissedConfirm >= 0) focusCurrentOpener(root, dismissedConfirm);
+  if (sameSession && dismissedAction !== null) {
+    const opener = modals.find((modal) => modal.action === dismissedAction)?.opener;
+    if (opener && !opener.disabled) opener.focus({ preventScroll: true });
+  }
 }
 
 function buttonStillShown(state, button) {
@@ -268,32 +271,12 @@ function rearmControls(state) {
   for (const control of state.controls) control.rearm();
 }
 
-function confirmOpenerButtons(node, found = []) {
-  if (!node) return found;
-  const tag = String(node.tagName || node.tag || "").toLowerCase();
-  const popup = typeof node.getAttribute === "function" ? node.getAttribute("aria-haspopup") : null;
-  if (tag === "button" && popup === "dialog") found.push(node);
-  const children = node.children;
-  if (children) {
-    for (let i = 0; i < children.length; i += 1) confirmOpenerButtons(children[i], found);
-  }
-  return found;
-}
-
-function focusCurrentOpener(root, index) {
-  const opener = confirmOpenerButtons(root)[index];
-  if (!opener || opener.disabled === true || typeof opener.focus !== "function") return;
-  if (!containsNode(root, opener)) return;
-  opener.focus({ preventScroll: true });
-}
-
 function dismissModals(state, restoreFocus = true) {
-  if (!state || !Array.isArray(state.modals)) return -1;
-  let opened = -1;
-  for (let i = 0; i < state.modals.length; i += 1) {
-    if (state.modals[i](restoreFocus) === true) opened = i;
+  let action = null;
+  for (const modal of state.modals) {
+    if (modal.close(restoreFocus)) action = modal.action;
   }
-  return opened;
+  return action;
 }
 
 function ensureButtonStatus(button, doc) {
@@ -504,6 +487,7 @@ function paintBlock(doc, block, read, depth = 1) {
 
 // The same revision and action gate applies to each declared press control.
 function pressControl(control, read, status) {
+  let attempt = 0;
   let retryable = false;
   let locked = control.disabled !== false || !read.press || typeof control.action !== "string";
   const api = {
@@ -514,8 +498,10 @@ function pressControl(control, read, status) {
       return retryable;
     },
     rearm() {
+      attempt += 1;
       locked = control.disabled !== false || !read.press || typeof control.action !== "string";
       retryable = false;
+      status.textContent = "";
       if (typeof api.afterRearm === "function") api.afterRearm();
     },
     shown() {
@@ -528,38 +514,26 @@ function pressControl(control, read, status) {
       if (typeof state.authorized === "function" && !state.authorized()) return false;
       return Array.isArray(state.controls) && state.controls.includes(api);
     },
-    invoke(action) {
-      const state = painted.get(read.root);
-      if (!state || typeof state.press !== "function") return undefined;
-      if (!Number.isSafeInteger(state.revision) || state.revision <= 0) return undefined;
-      return state.press({
-        app: state.app,
-        revision: state.revision,
-        action,
-      });
-    },
     async send() {
       if (locked || !api.shown()) return;
+      const { app, revision, press } = painted.get(read.root);
+      if (typeof press !== "function" || revision <= 0) return;
+      // A repaint can rearm this same element while its reply is in flight.
+      const sent = ++attempt;
+      const current = () => sent === attempt && api.shown() && painted.get(read.root).revision === revision;
       locked = true;
       retryable = false;
       status.textContent = "";
       try {
-        const result = await api.invoke(control.action);
-        if (result && result.retry) {
-          locked = false;
-          retryable = true;
-          if (api.shown()) {
-            status.textContent = "Home could not confirm this action. Try again.";
-          }
-        }
-      } catch (error) {
-        locked = !!error?.status && error.status !== 503;
-        retryable = !locked;
-        if (!api.shown()) return;
-        status.textContent = locked
-          ? "This action is no longer available."
-          : "Home could not confirm this action. Try again.";
+        const result = await press({ app, revision, action: control.action }, current);
+        if (!result?.retry) return;
+      } catch {
+        // A rejected press and an explicit retry have the same recovery.
       }
+      if (!current()) return;
+      locked = false;
+      retryable = true;
+      status.textContent = "Home could not confirm this action. Try again.";
     },
   };
   if (Array.isArray(read.controls)) read.controls.push(api);
@@ -688,7 +662,7 @@ function paintConfirm(doc, block, read) {
     if (restoreFocus !== false && control.shown()) opener.focus();
     return true;
   };
-  read.modals.push(close);
+  read.modals.push({ action: block.action, opener, close });
   let outside = false;
   opener.onclick = () => {
     if (!control.shown() || control.locked || dialog.open) return;
@@ -987,7 +961,9 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
     if (typeof options.hidden === "function") return options.hidden();
     return typeof document !== "undefined" && document.hidden;
   };
-  const setStatus = (message) => {
+  let retryCurrent;
+  const setStatus = (message, canRetry) => {
+    retryCurrent = canRetry;
     const el = statusNode(root, root && root.ownerDocument, options.status);
     if (el) el.textContent = message;
   };
@@ -1001,15 +977,16 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
   };
   const handlePress =
     typeof options.press === "function"
-      ? async (payload) => {
+      ? async (payload, isCurrent) => {
           const currentApp = () =>
             root.dataset && root.dataset.app ? String(root.dataset.app) : "";
           const handled = { handled: true };
           const retry = { handled: true, retry: true };
           if (!payload || !payload.app || currentApp() !== payload.app) return retry;
+          const current = () => currentApp() === payload.app && (!isCurrent || isCurrent());
           try {
             const answer = await Promise.resolve(options.press(payload));
-            if (currentApp() !== payload.app) return handled;
+            if (!current()) return handled;
             const status =
               answer && typeof answer.status === "number"
                 ? answer.status
@@ -1022,6 +999,7 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
                 : answer && typeof answer.text === "string"
                   ? answer.text
                   : "";
+            if (!current()) return handled;
             const text = rawText.trim();
             if (status === 204 || (answer && answer.ok)) {
               setStatus("");
@@ -1040,11 +1018,11 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
                 return handled;
               }
             }
-            setStatus(text || "Could not complete that action. Try again.");
+            setStatus(text || "Could not complete that action. Try again.", isCurrent);
             return retry;
           } catch {
-            if (currentApp() !== payload.app) return retry;
-            setStatus("Could not reach Home. Try again.");
+            if (!current()) return handled;
+            setStatus("Could not reach Home. Try again.", isCurrent);
             return retry;
           }
         }
@@ -1078,6 +1056,7 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
       const current = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
       if (current !== app || (typeof authorized === "function" && !authorized())) return;
       paintFrame(root, frame, options.readImage, handlePress, authorized, options.submit);
+      if (retryCurrent && !retryCurrent()) setStatus("");
     } catch {
       failures += 1;
       if (failures >= 2) {

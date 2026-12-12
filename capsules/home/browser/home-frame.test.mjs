@@ -1150,7 +1150,7 @@ for (const scope of ["same app and sign-in", "another app", "another sign-in"]) 
   });
 }
 
-function widgets() {
+function widgets(press) {
   const panel = root();
   panel.id = "frame";
   panel.dataset.app = "notes";
@@ -1166,8 +1166,9 @@ function widgets() {
   const sent = [];
   const paint = (revision, nodes) => paintFrame(panel, { revision, nodes }, undefined, async (body) => {
     sent.push(body);
+    return press?.(body);
   });
-  return { doc, sent, paint, find: (match) => find(panel, match) };
+  return { panel, doc, sent, paint, find: (match) => find(panel, match) };
 }
 
 const label = (text) => [{ text }];
@@ -1292,6 +1293,71 @@ for (const how of ["confirm", "cancel", "escape", "outside", "stale"]) {
   });
 }
 
+for (const change of ["reorder", "remove earlier"]) {
+  test(`a confirmation follows its action when openers change (${change})`, () => {
+    const w = widgets();
+    const archive = { ...confirmBlock, action: "archive", spans: label("Archive") };
+    const opener = (name) => w.find((n) => n["aria-haspopup"] === "dialog" && texts(n).join("") === name);
+    w.paint(7, change === "reorder" ? [confirmBlock, archive] : [archive, confirmBlock]);
+    const old = opener("Remove");
+    old.onclick();
+    assert.equal(w.doc.activeElement.textContent, "Cancel");
+    const renamed = { ...confirmBlock, spans: label("Remove note") };
+    w.paint(8, change === "reorder" ? [archive, renamed] : [renamed]);
+    const current = opener("Remove note");
+    assert.ok(current);
+    assert.notEqual(current, old);
+    assert.equal(w.doc.activeElement, current);
+  });
+}
+
+const retryTabs = { kind: "tabs", tabs: [
+  { spans: label("One"), content: label("One panel") },
+  { spans: label("Two"), content: label("Two panel"), action: "two", disabled: false },
+] };
+
+for (const [kind, action] of [["tab", "two"], ["confirmation", "remove"]]) {
+  const nodes = [kind === "tab" ? retryTabs : confirmBlock];
+  const send = (w) => {
+    if (kind === "tab") return w.find((n) => n.role === "tablist").children[1].onclick();
+    w.find((n) => n["aria-haspopup"] === "dialog").onclick();
+    return w.find((n) => n.textContent === "Confirm").onclick();
+  };
+  for (const failure of ["retry response", "rejection"]) {
+    test(`a late ${failure} cannot unlock a delivered ${kind} press`, async () => {
+      let fail;
+      const pending = new Promise((resolve, reject) => {
+        fail = () => failure === "rejection" ? reject(new Error("lost")) : resolve({ retry: true });
+      });
+      const w = widgets(({ revision }) => revision === 7 ? pending : { handled: true });
+      w.paint(7, nodes);
+      const first = send(w);
+      w.paint(8, nodes);
+      if (kind === "tab") await w.find((n) => n.role === "tablist").children[0].onclick();
+      await send(w);
+      fail();
+      await first;
+      await send(w);
+      assert.deepEqual(w.sent, [7, 8].map((revision) => ({ app: "notes", revision, action })));
+      assert.equal(w.find((n) => n.role === "status").textContent, "");
+    });
+  }
+
+  test(`a rejected ${kind} press can be retried until the revision changes`, async () => {
+    const w = widgets(() => { throw Object.assign(new Error("failed"), { status: 500 }); });
+    w.paint(7, nodes);
+    await send(w);
+    const status = w.find((n) => n.role === "status");
+    assert.match(status.textContent, /Try again/);
+    w.paint(7, nodes);
+    assert.match(status.textContent, /Try again/);
+    await send(w);
+    assert.deepEqual(w.sent.map((body) => body.revision), [7, 7]);
+    w.paint(8, nodes);
+    assert.equal(status.textContent, "");
+  });
+}
+
 function frameStatus(panel) {
   const status = element("p", panel.ownerDocument);
   status.id = "home-v2-frame-status";
@@ -1300,6 +1366,40 @@ function frameStatus(panel) {
   panel.setAttribute("aria-describedby", status.id);
   return status;
 }
+
+test("the frame drops retry messages from earlier revisions, including late replies", async () => {
+  const w = widgets();
+  const status = frameStatus(w.panel);
+  let revision = 7;
+  let poll;
+  let fail;
+  const pending = new Promise((resolve) => { fail = resolve; });
+  startHomeFrame(w.panel, async () => ({ revision, nodes: [retryTabs] }), 60000, {
+    hidden: () => !poll,
+    setInterval(callback) { poll = callback; },
+    press: ({ revision }) => revision === 7 ? { status: 500 } : pending,
+  });
+  await poll();
+  const [one, two] = w.find((n) => n.role === "tablist").children;
+  await two.onclick();
+  assert.match(status.textContent, /Try again/);
+  assert.match(w.find((n) => n.role === "status").textContent, /Try again/);
+  revision = 8;
+  await poll();
+  assert.equal(status.textContent, "");
+  assert.equal(w.find((n) => n.role === "status").textContent, "");
+  await one.onclick();
+  const second = two.onclick();
+  revision = 9;
+  await poll();
+  // A repeated revision number cannot make a retired press current again.
+  revision = 8;
+  await poll();
+  fail({ status: 500 });
+  await second;
+  assert.equal(status.textContent, "");
+  assert.equal(w.find((n) => n.role === "status").textContent, "");
+});
 
 for (const failure of ["throw", "status"]) {
   test(`a ${failure === "throw" ? "lost" : "refused"} tab or confirmation press can be retried`, async () => {
@@ -1347,6 +1447,7 @@ for (const failure of ["throw", "status"]) {
       await two.onclick();
       assert.match(status.textContent, /Try again/);
       await two.onclick();
+      status.textContent = "";
       const opener = find(panel, (n) => n.tag === "button" && n["aria-haspopup"] === "dialog");
       const confirm = find(panel, (n) => n.textContent === "Confirm");
       opener.onclick();
