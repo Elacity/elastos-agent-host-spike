@@ -74,7 +74,7 @@ fn columns() -> Vec<TrustColumn> {
     let mut listed = vec![
         TrustColumn {
             file: "elastos-server/src/provider_install.rs",
-            function: "start_approved_provider_bundle",
+            function: "start_approved_provider_bundle_within",
             call: concat!("ProviderBridge::spawn", "_confined"),
             class: "n/a",
             trust_root: "publisher-did-signature+home-device-approval",
@@ -82,14 +82,36 @@ fn columns() -> Vec<TrustColumn> {
             evidence: "verify_approval(data_dir, &expected)".into(),
             os_path: "",
         },
+        // The shared Linux loader accepts the worker's caller-pinned digest
+        // as well as release-admitted providers. Record its weakest input.
         TrustColumn {
             file: "elastos-runtime/src/provider/failure_record.rs",
             function: "launch",
             call: "libc::fexecve",
             class: "n/a",
-            trust_root: "release-signature",
+            trust_root: "caller-pinned-checksum",
             verified_when: "at-every-start",
             evidence: ["libc::fexecve", "(executable_fd"].concat(),
+            os_path: "",
+        },
+        TrustColumn {
+            file: "elastos-server/src/api/gateway_home_terminal.rs",
+            function: "attach_home_terminal_shell_identity",
+            call: "libc::fexecve",
+            class: "other",
+            trust_root: "OS-owned /etc/shells class",
+            verified_when: "at-every-start",
+            evidence: ["libc::", "fexecve("].concat(),
+            os_path: "",
+        },
+        TrustColumn {
+            file: "elastos-server/src/api/gateway_home_terminal.rs",
+            function: "attach_home_terminal_shell_identity",
+            call: "libc::execve",
+            class: "other",
+            trust_root: "OS-owned /etc/shells class",
+            verified_when: "at-every-start",
+            evidence: ["libc::", "execve("].concat(),
             os_path: "",
         },
         // Installed-component start (slice 2): the held descriptor matched the
@@ -143,23 +165,30 @@ fn columns() -> Vec<TrustColumn> {
         },
         TrustColumn {
             file: "elastos-runtime/src/provider/bridge.rs",
-            function: "spawn_with_owned_helpers",
+            function: "spawn_confined_model_with_engine_bundle",
             call: "command",
-            class: "other",
+            class: "os-tool",
             trust_root: "release-signature",
             verified_when: "at-every-start",
-            evidence: ["Command::new", "(prepared.exec_path())"].concat(),
-            os_path: "",
+            evidence: "retired direct /usr/bin/sandbox-exec route".into(),
+            os_path: "/usr/bin/sandbox-exec",
         },
         TrustColumn {
-            file: "elastos-runtime/src/provider/bridge.rs",
-            function: "spawn_with_timeouts",
-            call: "command",
-            class: "other",
-            trust_root: "release-signature",
-            verified_when: "at-every-start",
-            evidence: ["Command::new", "(prepared.exec_path())"].concat(),
-            os_path: "",
+            file: "elastos-runtime/src/provider/bridge.rs", function: "spawn_with_owned_helpers", call: "command",
+            class: "other", trust_root: "release-signature", verified_when: "at-every-start",
+            evidence: ["Command::new", "(prepared.exec_path())"].concat(), os_path: "",
+        },
+        TrustColumn {
+            file: "elastos-runtime/src/provider/bridge.rs", function: "spawn_with_timeouts", call: "command",
+            class: "other", trust_root: "release-signature", verified_when: "at-every-start",
+            evidence: ["Command::new", "(prepared.exec_path())"].concat(), os_path: "",
+        },
+        // S1 accepts a CheckedExecutable supplied by Home. Its digest can be
+        // caller-pinned; S1 has no installed release registration yet.
+        TrustColumn {
+            file: "elastos-runtime/src/provider/bridge.rs", function: "spawn_path_allow_with", call: "confined start",
+            class: "n/a", trust_root: "caller-pinned-checksum", verified_when: "at-every-start",
+            evidence: ["super::os_entry::start_", "path_allow("].concat(), os_path: "",
         },
         // C2 round 2 (6448d2257) moved Command::new(launcher) into
         // macos_sandbox_command. That function clears the environment and
@@ -252,9 +281,9 @@ fn columns() -> Vec<TrustColumn> {
             function: "start_home_terminal_session",
             call: "command",
             class: "other",
-            trust_root: "none",
-            verified_when: "never",
-            evidence: ["Command::new(&com", "mand_spec.program)"].concat(),
+            trust_root: "release-signature or OS-owned /etc/shells class",
+            verified_when: "at-every-start",
+            evidence: ["attach_home_terminal_", "shell(program, &mut command)"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -262,9 +291,9 @@ fn columns() -> Vec<TrustColumn> {
             function: "start_home_terminal_session",
             call: "spawn()",
             class: "other",
-            trust_root: "none",
-            verified_when: "never",
-            evidence: ["Command::new(&com", "mand_spec.program)"].concat(),
+            trust_root: "release-signature or OS-owned /etc/shells class",
+            verified_when: "at-every-start",
+            evidence: ["attach_home_terminal_", "shell(program, &mut command)"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -1265,29 +1294,46 @@ fn columns() -> Vec<TrustColumn> {
         });
     }
     for command in source::vm_host_tools::COMMANDS {
-        let fixed = !command.os_path.is_empty();
+        let backend = command.function == "backend_command";
+        let fixed = !command.os_path.is_empty() && !backend;
         listed.push(TrustColumn {
             file: command.file,
             function: command.function,
             call: command.label,
-            class: if fixed { "os-tool" } else { "other" },
-            trust_root: if fixed { "fixed-os-tool" } else { "none" },
-            verified_when: if fixed {
+            class: if backend {
+                "other"
+            } else if fixed {
+                "os-tool"
+            } else {
+                "release-component"
+            },
+            trust_root: if backend {
+                "none"
+            } else if fixed {
+                "fixed-os-tool"
+            } else {
+                "publisher-did-signature"
+            },
+            verified_when: if backend {
+                "never"
+            } else if fixed {
                 "fixed-absolute-path"
             } else {
-                "never"
+                "at-every-start"
             },
             evidence: format!(
                 "{}; {}; {}",
                 command.expression,
                 command.os_path,
-                if fixed {
+                if backend {
+                    "fixed /usr/bin/bwrap starts an unchecked vhost-device-vsock release binary"
+                } else if fixed {
                     "fixed OS-tool: absolute path, no search"
                 } else {
-                    "checked digest owed by P2-8 slice 4"
+                    "signed release executable_checksum; verify_at_spawn; bound command"
                 }
             ),
-            os_path: command.os_path,
+            os_path: if fixed { command.os_path } else { "" },
         });
     }
     listed.push(TrustColumn {
@@ -1295,19 +1341,21 @@ fn columns() -> Vec<TrustColumn> {
         function: "start",
         call: "vm.start",
         class: "n/a",
-        trust_root: "none",
-        verified_when: "never",
-        evidence: ".start(; checked digest owed by P2-8 slice 4".into(),
+        trust_root: "publisher-did-signature",
+        verified_when: "at-every-start",
+        evidence: ".start(; signed release executable_checksum; verify_at_spawn; bound command"
+            .into(),
         os_path: "",
     });
     listed.push(TrustColumn {
         file: "elastos-crosvm/src/vm.rs",
         function: "start",
         call: "spawn()",
-        class: "other",
-        trust_root: "none",
-        verified_when: "never",
-        evidence: ".spawn(); checked digest owed by P2-8 slice 4".into(),
+        class: "release-component",
+        trust_root: "publisher-did-signature",
+        verified_when: "at-every-start",
+        evidence: ".spawn(); signed release executable_checksum; verify_at_spawn; bound command"
+            .into(),
         os_path: "",
     });
     listed.push(TrustColumn {
@@ -1315,9 +1363,9 @@ fn columns() -> Vec<TrustColumn> {
         function: "spawn_gated",
         call: "spawn()",
         class: "other",
-        trust_root: "none",
-        verified_when: "never",
-        evidence: ".spawn(); checked digest owed by P2-8 slice 4".into(),
+        trust_root: "per-command-release-or-fixed-os-tool",
+        verified_when: "before-command-spawn",
+        evidence: ".spawn(); checked helper commands and fixed OS tools share the fork gate".into(),
         os_path: "",
     });
     listed.push(TrustColumn {
@@ -1325,9 +1373,10 @@ fn columns() -> Vec<TrustColumn> {
         function: "run",
         call: "start_provider.start",
         class: "n/a",
-        trust_root: "none",
-        verified_when: "never",
-        evidence: ".start(; checked digest owed by P2-8 slice 4".into(),
+        trust_root: "platform-vm-entry",
+        verified_when: "platform-vm-entry",
+        evidence: ".start(; Linux crosvm checked at command construction; macOS enters Virtualization.framework"
+            .into(),
         os_path: "",
     });
     listed.push(TrustColumn {
@@ -1335,9 +1384,10 @@ fn columns() -> Vec<TrustColumn> {
         function: "start",
         call: "vm.start",
         class: "n/a",
-        trust_root: "none",
-        verified_when: "never",
-        evidence: ".start(; checked digest owed by P2-8 slice 4".into(),
+        trust_root: "platform-vm-entry",
+        verified_when: "platform-vm-entry",
+        evidence: ".start(; Linux crosvm checked at command construction; macOS enters Virtualization.framework"
+            .into(),
         os_path: "",
     });
     listed
@@ -1720,6 +1770,11 @@ fn trust_columns_cover_each_loader_and_bind_to_source() {
             "empty source evidence: {:?}",
             (column.file, column.function, column.call)
         );
+        if column.function == "spawn_confined_model_with_engine_bundle" {
+            // This historical loader must stay absent, not just stop spawning.
+            assert!(!code.contains("fn spawn_confined_model_with_engine_bundle("));
+            continue;
+        }
         let expression = column.evidence.split(';').next().unwrap();
         assert!(
             text.match_indices(expression).any(|(at, _)| {
@@ -1760,12 +1815,21 @@ fn trust_columns_cover_each_loader_and_bind_to_source() {
             assert!(column.os_path.is_empty(), "unexpected OS path");
         }
         if column.class == "own-binary" {
-            let origin = ["current", "_exe("].concat();
+            // The caller takes its executable from the shared admission door.
+            // The door, not the caller, owns the running image lookup.
+            let key = (column.file, column.function, column.call);
+            let position = |expression: &str| {
+                code.match_indices(expression)
+                    .find(|(at, _)| source::enclosing_fn(&code, *at) == column.function)
+                    .map(|(at, _)| at)
+                    .unwrap_or_else(|| panic!("own binary lost {expression}: {key:?}"))
+            };
+            let admission = position("::checked_running_runtime(");
+            let preparation = position("prepared = admitted.prepare()?");
+            let command = position(&column.evidence);
             assert!(
-                text.match_indices(origin.as_str())
-                    .any(|(at, _)| source::enclosing_fn(&code, at) == column.function),
-                "own binary path is no longer current_exe: {key:?}",
-                key = (column.file, column.function, column.call)
+                admission < preparation && preparation < command,
+                "own binary must admit and prepare the running Runtime before command creation: {key:?}"
             );
         }
     }
@@ -2004,10 +2068,15 @@ fn trust_column_counts_and_chokepoint_queue() {
                 && matches!(column.trust_root, "none" | "components-json-in-data-dir")
         })
         .count();
+    // Slice 4: nine helper constructors plus crosvm spawn and its caller
+    // name signed executable pins; setup Python joins fixed OS tools.
+    // The shared fork gate and two platform VM entries keep distinct roots.
     // S6's six helper command/spawn rows pin the signed executable digest,
     // re-check at spawn, and retain the held executable through process creation.
     // ARM64's actual engine execution remains host-limited to Linux ARM64.
-    // Counts are the columns() list on this merged tree.
+    // Counts are the columns() list on this merged tree (main merged into
+    // P2-13 S1 on 5 Dec: Unix measured; Windows keeps the Unix offsets of
+    // +5 none, -5 release-signature, -5 at-every-start).
     // The fence rows stay: spawn_allow_listed_provider and restart_once are
     // class n/a, trust root release-signature, verified at-every-start, and
     // register_chain_provider_plane stays on that same pair.
@@ -2026,49 +2095,60 @@ fn trust_column_counts_and_chokepoint_queue() {
     // and is not added into this number.
     // The three carrier-service rows are a signed installed component,
     // checked at every start, so they leave none, never, other, and to_gate.
-    println!("loader trust rows={} classes={classes:?} roots={roots:?} verified_when={times:?} to_gate={to_gate}", columns.len());
+    // Archive extraction now uses the Rust tar reader; its host-process row is gone.
+    // Scaffold hints add one unchecked PATH-probe row covering rustc and rustup.
     // The sync has 110 rows, including launch_public_provider, the Rust tar
     // reader replacement, the scaffold PATH probe, and three unchecked watchers.
     // The VM census adds 21 rows (110 -> 131): five fixed OS tools and sixteen
     // unchecked helpers (three n/a and thirteen other). These add sixteen to
     // none/never and thirteen to the gate queue.
     // The PR moves five update-runtime rows out of never on both OSes. On Unix
-    // they also leave none and to_gate, joining release-signature/at-every-start:
-    // none 58 - 5 = 53, release-signature 41 + 5 = 46, at-every-start 52 + 5 = 57,
-    // never 58 - 5 = 53, and to_gate 35 - 5 = 30.
-    // Windows keeps those five roots at none and in to_gate, but records
-    // unsupported custody instead of never: none 63, release-signature 36,
-    // at-every-start 47, never 53, and to_gate 35.
-    // CORE-1 S7 adds three signed native launch doors. Windows refuses
-    // installed native starts before folder verification. The provider
-    // spawn rows move two none roots and one components-json root to
-    // release-signature, and two never rows to at-every-start.
+    // they also leave none and to_gate, joining release-signature/at-every-start.
+    // Windows keeps those roots at none and records unsupported custody.
     // `elastos build-capsule` adds one unchecked PATH row invoking cargo and
     // one invoking rustc for the sysroot used in path remapping.
-    // The two PATH rows add to none, never, other, and to_gate on both OSes.
-    assert_eq!(columns.len(), 136);
-    assert_eq!(roots.get("fixed-os-tool"), Some(&5));
-    assert_eq!(times.get("fixed-absolute-path"), Some(&5));
-    assert_eq!(classes.get("n/a"), Some(&67));
-    assert_eq!(classes.get("os-tool"), Some(&7));
-    assert_eq!(classes.get("other"), Some(&49));
+    // Total: 131 + 2 = 133; none, never, other, and to_gate each gain two on both OSes.
+    // The worker adds one caller-pinned launch row and reclassifies one signed row.
+    // Terminal adds two exec rows and checks the existing command/spawn rows.
+    // All four are checked at each start; the existing two leave the gate queue.
+    // Slice 4 pins the VM helper executables. The numbers below are the merged
+    // columns() list: main's rows plus this PR's signed helper rows.
+    // Windows moves the ten signed-start rows
+    // (three own-command, two managed-runtime, five update-runtime) from
+    // release-signature and at-every-start to trust root none. Only the five
+    // class "other" update rows join to_gate.
+    // This merge keeps the caller-pinned worker rows and the retired model row
+    // beside slice 4's signed helper rows. The retired model row and slice 4's
+    // fixed Python path are both os-tool, so that class is 9. The path-allow
+    // row and the retired model row are at-every-start on both operating
+    // systems, so that count is main's plus two.
+    // CORE-1 S7 adds three native start rows. On Windows those starts
+    // refuse before folder verification. Eleven manifest-only rows and
+    // three unchecked provider rows now verify the release at each start.
+    assert_eq!(roots.get("caller-pinned-checksum"), Some(&2));
+    assert_eq!(columns.len(), 140);
+    assert_eq!(roots.get("fixed-os-tool"), Some(&6));
+    assert_eq!(times.get("fixed-absolute-path"), Some(&6));
+    assert_eq!(classes.get("n/a"), Some(&68));
+    assert_eq!(classes.get("os-tool"), Some(&9));
+    assert_eq!(classes.get("other"), Some(&40));
     assert_eq!(classes.get("own-binary"), Some(&5));
-    assert_eq!(classes.get("release-component"), Some(&8));
+    assert_eq!(classes.get("release-component"), Some(&18));
     assert_eq!(roots.get("components-json-in-data-dir"), Some(&1));
     assert_eq!(roots.get("content-cid"), Some(&3));
-    assert_eq!(roots.get("publisher-did-signature"), Some(&2));
+    assert_eq!(roots.get("publisher-did-signature"), Some(&13));
     assert_eq!(
         roots.get("publisher-did-signature+home-device-approval"),
         Some(&1)
     );
     #[cfg(not(windows))]
     {
-        assert_eq!(roots.get("none"), Some(&52));
+        assert_eq!(roots.get("none"), Some(&35));
         assert_eq!(roots.get("release-signature"), Some(&63));
     }
     #[cfg(windows)]
     {
-        assert_eq!(roots.get("none"), Some(&65));
+        assert_eq!(roots.get("none"), Some(&48));
         assert_eq!(roots.get("release-signature"), Some(&50));
     }
     assert_eq!(
@@ -2076,12 +2156,17 @@ fn trust_column_counts_and_chokepoint_queue() {
         Some(&1)
     );
     assert_eq!(roots.get("staged-cid"), Some(&8));
+    assert_eq!(roots.get("OS-owned /etc/shells class"), Some(&2));
+    assert_eq!(
+        roots.get("release-signature or OS-owned /etc/shells class"),
+        Some(&2)
+    );
     assert_eq!(roots.get("running-runtime-sha256"), None);
     #[cfg(not(windows))]
-    assert_eq!(times.get("at-every-start"), Some(&63));
+    assert_eq!(times.get("at-every-start"), Some(&80));
     #[cfg(windows)]
     {
-        assert_eq!(times.get("at-every-start"), Some(&50));
+        assert_eq!(times.get("at-every-start"), Some(&67));
         assert_eq!(
             times.get("signed capsule launch verification is unavailable"),
             Some(&3)
@@ -2092,11 +2177,11 @@ fn trust_column_counts_and_chokepoint_queue() {
     }
     assert_eq!(times.get("at-install-only"), Some(&7));
     assert_eq!(times.get("at-stage-and-start"), Some(&9));
-    assert_eq!(times.get("never"), Some(&52));
+    assert_eq!(times.get("never"), Some(&35));
     #[cfg(not(windows))]
-    assert_eq!(to_gate, 32);
+    assert_eq!(to_gate, 18);
     #[cfg(windows)]
-    assert_eq!(to_gate, 37);
+    assert_eq!(to_gate, 23);
 }
 
 #[test]
@@ -2285,12 +2370,29 @@ fn dev_opt_in_start_is_one_honest_row_behind_the_installed_release() {
 #[test]
 fn own_runtime_starts_admit_the_running_binary_before_exec() {
     let sources = source::production_sources();
+    let admission_source = source::code_only(&sources["elastos-server/src/binaries.rs"]);
+    for expression in [
+        "RunningExecutable::current()?.sha256",
+        "std::env::current_exe()?",
+    ] {
+        assert!(
+            admission_source
+                .match_indices(expression)
+                .any(|(at, _)| source::enclosing_fn(&admission_source, at)
+                    == "checked_running_runtime"),
+            "shared running Runtime admission lost {expression}"
+        );
+    }
     let door = "checked_running_runtime(";
     let exec = ["Command::new(prepared", ".exec_path())"].concat();
     for (file, function) in [
         (
             "elastos-server/src/chat_cmd.rs",
             "return_to_home_if_requested",
+        ),
+        (
+            "elastos-server/src/api/gateway_home_terminal.rs",
+            "start_home_terminal_session",
         ),
         ("elastos-server/src/home_cmd.rs", "run_action"),
         ("elastos-server/src/home_cmd.rs", "run_capsule_action"),
@@ -2307,15 +2409,25 @@ fn own_runtime_starts_admit_the_running_binary_before_exec() {
                 .map(|(at, _)| at)
                 .unwrap_or_else(|| panic!("{file}::{function} lost {needle}"))
         };
+        if function == "start_home_terminal_session" {
+            assert!(at(door) < at(".prepare()"));
+            assert!(at(".prepare()") < at(".attach_tokio("));
+            assert!(at(".attach_tokio(") < at("command.spawn()"));
+        }
         assert!(
-            at(door) < at(&exec),
+            at(door)
+                < at(if function == "start_home_terminal_session" {
+                    ".exec_path()"
+                } else {
+                    &exec
+                }),
             "{file}::{function} execs before the release door"
         );
     }
 }
 
 #[test]
-fn vm_host_digest_debt_stays_with_slice_four() {
+fn vm_host_helpers_name_signed_digest_or_fixed_os_tool() {
     let columns = columns();
     for command in source::vm_host_tools::COMMANDS {
         let column = columns
@@ -2325,14 +2437,22 @@ fn vm_host_digest_debt_stays_with_slice_four() {
                     == (command.file, command.function, command.label)
             })
             .unwrap();
-        if command.os_path.is_empty() {
+        if command.function == "backend_command" {
             assert_eq!(
                 (column.class, column.trust_root, column.verified_when),
                 ("other", "none", "never")
             );
-            assert!(column
-                .evidence
-                .contains("checked digest owed by P2-8 slice 4"));
+            assert!(column.evidence.contains("unchecked vhost-device-vsock"));
+        } else if command.os_path.is_empty() {
+            assert_eq!(
+                (column.class, column.trust_root, column.verified_when),
+                (
+                    "release-component",
+                    "publisher-did-signature",
+                    "at-every-start"
+                )
+            );
+            assert!(column.evidence.contains("verify_at_spawn"));
         } else {
             assert_eq!(
                 (column.class, column.trust_root, column.verified_when),

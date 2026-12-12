@@ -1101,6 +1101,12 @@ mod tests {
         assert_eq!(ready_catalogue(), ready);
         let symlink_reads = reads();
         assert!(symlink_reads >= 9);
+        assert!(crate::setup::verify_installed_component_start(
+            data,
+            "browser-vz-engine-supervisor",
+            &supervisor,
+        )
+        .is_err());
         // Each attempt must verify a symlinked source, including host retries.
         // Check one read directly so retries cannot hide a stale cache hit.
         let _ = catalogue();

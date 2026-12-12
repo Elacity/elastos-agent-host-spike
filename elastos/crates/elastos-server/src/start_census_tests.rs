@@ -205,6 +205,20 @@ fn places() -> Vec<Place> {
             "chain path allow-list; same checked binary and inputs",
         ),
         place(
+            "elastos-server/src/api/gateway_home_terminal.rs",
+            "attach_home_terminal_shell_identity",
+            "libc::fexecve".to_string(),
+            1,
+            "P2-8 row 3: OS-owned shell held open through exec",
+        ),
+        place(
+            "elastos-server/src/api/gateway_home_terminal.rs",
+            "attach_home_terminal_shell_identity",
+            "libc::execve".to_string(),
+            1,
+            "P2-8 row 3: OS-owned shell held open through exec",
+        ),
+        place(
             "elastos-server/src/setup/verified_executable.rs",
             "attach_std",
             "libc::fexecve".to_string(),
@@ -399,10 +413,10 @@ fn places() -> Vec<Place> {
         ),
         place(
             "elastos-server/src/provider_install.rs",
-            "start_approved_provider_bundle",
+            "start_approved_provider_bundle_within",
             [spawn.as_str(), "_confined"].concat(),
             1,
-            "P2-10: signed bundle, exact signed owner approval, confined executable",
+            "P2-10: signed bundle+closure, signed approval, confined executable",
         ),
         place(
             "elastos-server/src/server_infra.rs",
@@ -496,8 +510,10 @@ fn places() -> Vec<Place> {
             command.function,
             command.label.into(),
             1,
-            if command.os_path.is_empty() {
-                "P2-8 slice 4: checked digest owed"
+            if command.function == "backend_command" {
+                "unchecked vhost-device-vsock payload inside fixed /usr/bin/bwrap"
+            } else if command.os_path.is_empty() {
+                "publisher-signed release executable checksum at spawn"
             } else {
                 "fixed OS-tool: absolute path, no search"
             },
@@ -515,14 +531,14 @@ fn places() -> Vec<Place> {
         "start",
         "spawn()".into(),
         1,
-        "P2-8 slice 4: checked digest owed",
+        "publisher-signed release executable checksum at spawn",
     ));
     listed.push(place(
         "elastos-vz/src/bin/browser-vz-engine-supervisor/unix.rs",
         "spawn_gated",
         "spawn()".into(),
         1,
-        "P2-8 slice 4: checked digest owed",
+        "checked helpers or fixed OS tools; fork serialization",
     ));
     listed.push(place(
         "elastos-vz/src/bin/browser-vz-engine-supervisor/unix.rs",
@@ -539,6 +555,19 @@ fn places() -> Vec<Place> {
         "P2-2",
     ));
     listed
+}
+
+#[test]
+fn backend_command_names_its_unchecked_payload_gate() {
+    let rows = places();
+    let row = rows
+        .iter()
+        .find(|row| row.function == "backend_command")
+        .unwrap();
+    assert_eq!(
+        row.gate,
+        "unchecked vhost-device-vsock payload inside fixed /usr/bin/bwrap"
+    );
 }
 
 /// One row: every found call is listed, and every listed place still has its
@@ -1008,19 +1037,26 @@ fn resolve_module(from: &Path, name: &str, path_attr: Option<&str>) -> Option<Pa
 /// `text` with every item that carries `#[cfg(test)]` or
 /// `#[cfg(all(test, ...))]` removed.
 pub(super) fn without_test_items(text: &str) -> String {
-    let code = code_only(text);
-    let bytes = code.as_bytes();
     let mut out = String::new();
     let mut cursor = 0;
-    while cursor < bytes.len() {
-        let Some((start, end)) = next_test_attribute(&code, cursor) else {
-            out.push_str(&text[cursor..]);
-            break;
-        };
-        out.push_str(&text[cursor..start]);
-        cursor = item_end(bytes, end);
+    for range in test_item_ranges(text) {
+        out.push_str(&text[cursor..range.start]);
+        cursor = range.end;
     }
+    out.push_str(&text[cursor..]);
     out
+}
+
+/// Byte ranges occupied by test-only items, in source order.
+pub(super) fn test_item_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
+    let code = code_only(text);
+    let mut ranges = Vec::new();
+    let mut cursor = 0;
+    while let Some((start, attribute_end)) = next_test_attribute(&code, cursor) {
+        cursor = item_end(code.as_bytes(), attribute_end);
+        ranges.push(start..cursor);
+    }
+    ranges
 }
 
 /// The range of the next attribute that makes its item test-only.

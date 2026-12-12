@@ -86,10 +86,7 @@ pub fn build_probe(effect: Effect, round: usize) -> Vec<u8> {
         .output()
         .unwrap_or_else(|error| skipped(&format!("start probe clean: {error}")));
     if !cleaned.status.success() {
-        skipped(&format!(
-            "probe clean failed before launch: {}",
-            cleaned.status
-        ));
+        refuse_failed_child("probe clean", &cleaned);
     }
     let output = offline_build("bash", &target)
         .unwrap_or_else(|error| skipped(&format!("prepare probe build: {error}")))
@@ -119,10 +116,7 @@ pub fn build_probe(effect: Effect, round: usize) -> Vec<u8> {
         .output()
         .unwrap_or_else(|error| skipped(&format!("start probe build: {error}")));
     if !output.status.success() {
-        skipped(&format!(
-            "probe build failed before launch: {}",
-            output.status
-        ));
+        refuse_failed_child("probe build", &output);
     }
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("Compiling agent-conformance-probe v"),
@@ -132,6 +126,47 @@ pub fn build_probe(effect: Effect, round: usize) -> Vec<u8> {
         .expect("the build script must produce the component");
     fs::remove_file(lane.join("probe/agent-conformance-probe.component.wasm")).unwrap();
     artifact
+}
+
+/// One-line exit summary, then each stderr and stdout line with a prefix `run.sh` prints.
+fn failed_child_report(step: &str, output: &std::process::Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut report = format!("{step} failed before launch: {}", output.status);
+    append_child_lines(&mut report, step, "stderr", &stderr);
+    append_child_lines(&mut report, step, "stdout", &stdout);
+    report
+}
+
+fn append_child_lines(report: &mut String, step: &str, kind: &str, text: &str) {
+    for line in text.lines() {
+        report.push('\n');
+        report.push_str(step);
+        report.push(' ');
+        report.push_str(kind);
+        report.push_str(": ");
+        report.push_str(line);
+    }
+}
+
+/// Refuse the launch and name the child's stderr and stdout.
+/// The SKIPPED record stays one line. Child lines are printed with the prefix
+/// `run.sh` keeps. The panic repeats that report, indented, so a test sees a
+/// refusal that dropped the child text and the console shows each line once.
+pub(super) fn refuse_failed_child(step: &str, output: &std::process::Output) -> ! {
+    let report = failed_child_report(step, output);
+    let summary = report
+        .lines()
+        .next()
+        .expect("failed child report starts with the exit");
+    for line in report.lines().skip(1) {
+        println!("{line}");
+    }
+    let thread = std::thread::current();
+    let name = thread.name().expect("libtest names each test thread");
+    println!("SKIPPED {name}: {summary}");
+    let shown = report.replace('\n', "\n ");
+    panic!("probe could not run\n {shown}");
 }
 
 /// Only pre-probe setup calls this. Runtime refusals and assertions stay FAIL.

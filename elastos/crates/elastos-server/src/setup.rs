@@ -1075,7 +1075,13 @@ pub(crate) fn missing_trusted_source_error() -> anyhow::Error {
 pub(crate) fn installed_release_source(
     data_dir: &Path,
 ) -> anyhow::Result<Option<crate::sources::TrustedSource>> {
-    let sources = crate::sources::load_trusted_sources(data_dir)?;
+    installed_release_source_from(data_dir, crate::sources::load_trusted_sources(data_dir)?)
+}
+
+fn installed_release_source_from(
+    data_dir: &Path,
+    sources: crate::sources::TrustedSourcesConfig,
+) -> anyhow::Result<Option<crate::sources::TrustedSource>> {
     let source = sources.default_source();
     let has_consumed = match fs::symlink_metadata(data_dir.join("installation")) {
         Ok(_) => true,
@@ -1297,7 +1303,9 @@ pub(crate) fn verify_installed_component_catalogue(
     name: &str,
     path: &Path,
 ) -> anyhow::Result<verified_executable::VerifiedExecutable> {
-    let Some(source) = installed_release_source(data_dir)? else {
+    let Some(source) =
+        installed_release_source_from(data_dir, crate::sources::load_catalogue_sources(data_dir)?)?
+    else {
         return verify_installed_component_start(data_dir, name, path);
     };
     let runtime = fs::canonicalize(&source.install_path)?;
@@ -5322,13 +5330,25 @@ async fn verify_kept_release_closures(
     Ok(())
 }
 
-/// A CLI update and a repair write support in place. When the release has
-/// capsule records (pins), before the first write the support the refresh
-/// would write is fetched into a private stage, and the kept roots are judged
-/// on the installed capsules overlaid by it, as a staged update judges them.
-/// The stage is removed on return, so a refusal leaves the data directory
-/// unchanged. Explicit Undo to an older release uses its signed archive
-/// checks instead of the current Runtime's v2 kept-root checks.
+/// Judge rollback support before replacing the Runtime. The in-place refresh
+/// checks the plan again before it publishes support.
+#[cfg(unix)]
+pub(crate) async fn verify_rollback_support(
+    data_dir: &Path,
+    old_bytes: &[u8],
+    new: &ComponentsManifest,
+    platform: &str,
+    records: &crate::capsule_record::UpdateRecords,
+    context: FirstPartyCarrierContext,
+) -> anyhow::Result<()> {
+    let old = serde_json::from_slice(old_bytes)?;
+    let plan = plan_update_support(data_dir, &old, new, platform, true, records)?;
+    refuse_unwritable_plan(&plan, platform)?;
+    admit_planned_records(&plan, platform, records)?;
+    verify_kept_closures_before_refresh(data_dir, new, platform, &plan, records, context).await
+}
+
+/// Judge kept roots against the staged support before the first write.
 #[cfg(unix)]
 async fn verify_kept_closures_before_refresh(
     data_dir: &Path,
@@ -5338,9 +5358,6 @@ async fn verify_kept_closures_before_refresh(
     records: &crate::capsule_record::UpdateRecords,
     context: FirstPartyCarrierContext,
 ) -> anyhow::Result<()> {
-    if records.next.is_pre_records_rollback() {
-        return Ok(());
-    }
     if records.next.pins.is_none() {
         return Err(crate::capsule_record::UpdateRequired.into());
     }
@@ -6826,7 +6843,7 @@ fn publish_checked_dir(
         folder,
         dest,
         budget,
-        (pins.as_deref(), trust, false),
+        (pins.as_deref(), trust),
         None,
     ))
 }
@@ -6867,12 +6884,11 @@ async fn publish_release_dir(
     authority: (
         Option<&crate::capsule_record::ReleasePins>,
         elastos_runtime::signature::SignatureVerifier,
-        bool,
     ),
     fetch: Option<&crate::update::FetchFn>,
 ) -> anyhow::Result<()> {
-    let (pins, trust, pre_records_rollback) = authority;
-    let records_absent = pre_records_rollback || unsigned_source_home_records_absent(store, pins)?;
+    let (pins, trust) = authority;
+    let records_absent = unsigned_source_home_records_absent(store, pins)?;
     let pins = pins.filter(|pins| pins.member(data_dir, dest));
     match fs::symlink_metadata(folder.join("capsule.json")) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -6960,31 +6976,29 @@ async fn extract_release_tarball(
                 .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
         }
         if legacy && extracted.join("capsule.json").try_exists()? {
-            let (legacy_pins, records_absent) =
-                if row.pins.is_none() && fetch.is_none() && !row.is_pre_records_rollback() {
-                    match installed_release_pins(data_dir) {
-                        Ok(pins) => {
-                            let records_absent =
-                                unsigned_source_home_records_absent(store, pins.as_deref())?;
-                            (pins, records_absent)
-                        }
-                        Err(error) if error.is::<crate::capsule_record::UpdateRequired>() => {
-                            // Same refusal as publish_checked_dir: budget stays a
-                            // budget error, and nothing is copied.
-                            return refuse_pre_records_publication(
-                                data_dir,
-                                &extracted,
-                                crate::bundle_admission::BUNDLE_WALK_BUDGET,
-                            );
-                        }
-                        Err(error) => return Err(error),
+            let (legacy_pins, records_absent) = if row.pins.is_none() && fetch.is_none() {
+                match installed_release_pins(data_dir) {
+                    Ok(pins) => {
+                        let records_absent =
+                            unsigned_source_home_records_absent(store, pins.as_deref())?;
+                        (pins, records_absent)
                     }
-                } else {
-                    let pins = row.pins.clone();
-                    let records_absent = row.is_pre_records_rollback()
-                        || unsigned_source_home_records_absent(store, pins.as_deref())?;
-                    (pins, records_absent)
-                };
+                    Err(error) if error.is::<crate::capsule_record::UpdateRequired>() => {
+                        // Same refusal as publish_checked_dir: budget stays a
+                        // budget error, and nothing is copied.
+                        return refuse_pre_records_publication(
+                            data_dir,
+                            &extracted,
+                            crate::bundle_admission::BUNDLE_WALK_BUDGET,
+                        );
+                    }
+                    Err(error) => return Err(error),
+                }
+            } else {
+                let pins = row.pins.clone();
+                let records_absent = unsigned_source_home_records_absent(store, pins.as_deref())?;
+                (pins, records_absent)
+            };
             let pins = legacy_pins
                 .as_deref()
                 .filter(|pins| pins.member(data_dir, dest));
@@ -7009,7 +7023,7 @@ async fn extract_release_tarball(
             .await
             .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
             atomic_copy_dir(&extracted, dest)?;
-        } else if row.pins.is_none() && fetch.is_none() && !row.is_pre_records_rollback() {
+        } else if row.pins.is_none() && fetch.is_none() {
             publish_checked_dir(
                 data_dir,
                 &extracted,
@@ -7027,7 +7041,7 @@ async fn extract_release_tarball(
                 &extracted,
                 dest,
                 crate::bundle_admission::BUNDLE_WALK_BUDGET,
-                (row.pins.as_deref(), trust, row.is_pre_records_rollback()),
+                (row.pins.as_deref(), trust),
                 fetch,
             )
             .await?;
@@ -7155,15 +7169,58 @@ fn sync_tree(path: &Path) -> std::io::Result<()> {
 
 #[cfg(unix)]
 pub(crate) fn atomic_write_file(dest: &Path, data: &[u8]) -> anyhow::Result<()> {
-    let (parent, tmp) = sibling_scratch(dest)?;
-    {
-        let mut file = fs::File::create(&tmp)?;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    // One scratch name per call, removed on every failure, so a failed save
+    // never leaves a file that makes the next create_new fail with EEXIST.
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let (parent, base) = sibling_scratch(dest)?;
+    let mut name = base.into_os_string();
+    name.push(format!("-{}", SEQ.fetch_add(1, Ordering::Relaxed)));
+    let tmp = PathBuf::from(name);
+    let written = (|| -> anyhow::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
         file.write_all(data)?;
         file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, dest)?;
+        Ok(())
+    })();
+    if let Err(error) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
     }
-    fs::rename(&tmp, dest)?;
     sync_path(&parent)?;
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod atomic_write_file_tests {
+    use super::atomic_write_file;
+    use std::fs;
+
+    #[test]
+    fn a_failed_write_leaves_no_scratch_and_the_retry_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("manifest.json");
+        // A non-empty directory at the destination makes the rename fail.
+        fs::create_dir(&dest).unwrap();
+        fs::write(dest.join("keep"), b"x").unwrap();
+        assert!(atomic_write_file(&dest, b"first").is_err());
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|n| n.to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "scratch left behind: {leftovers:?}");
+        fs::remove_dir_all(&dest).unwrap();
+        atomic_write_file(&dest, b"second").unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"second");
+    }
 }
 
 #[cfg(windows)]
@@ -7467,6 +7524,18 @@ pub(crate) mod tests {
     use elastos_storage::providers::LocalFSProvider;
     use std::collections::BTreeMap;
     use std::sync::Arc;
+
+    #[test]
+    fn atomic_metadata_publication_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("components.json");
+        atomic_write_file(&path, b"{}").unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+            0o600
+        );
+    }
 
     fn replacement_manifest(targets: &[(&str, &str)]) -> ComponentsManifest {
         let external: serde_json::Map<_, _> = targets
@@ -14185,7 +14254,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn terminal_update_selects_home_profile_by_release_records_or_installed_home() {
+    async fn terminal_update_installs_signed_home_profile_support_before_the_first_home_document() {
         let tmp = tempfile::tempdir().unwrap();
         let data_dir = tmp.path();
         let component = |name: &str, platform: &str| {
@@ -14223,32 +14292,7 @@ pub(crate) mod tests {
         );
         // The updater installs the new manifest bytes before support.
         fs::write(data_dir.join("components.json"), &new_bytes).unwrap();
-        // A v2 target always completes the Home profile, even on first setup.
-        // An explicit Undo from v2 to a signed pre-records release still uses
-        // the installed Home document to select that profile.
-        let release = signed_release_envelope(
-            serde_json::json!({
-                "schema": "elastos.release/v1",
-                "platforms": {"x86_64-linux": {"components": {
-                    "cid": catalog_head_cid(&new_bytes).unwrap(),
-                    "sha256": hex::encode(sha2::Sha256::digest(&new_bytes)),
-                    "size": new_bytes.len(),
-                }}}
-            }),
-            "elastos.release.v1",
-        );
-        let publisher = crate::crypto::encode_signing_key_did(&release_publisher());
-        let (_, next) = crate::capsule_record::admit_pre_records_rollback(
-            &release,
-            &[publisher],
-            &new_bytes,
-            "x86_64-linux",
-        )
-        .unwrap();
-        let records = crate::capsule_record::UpdateRecords {
-            installed: pinned_update(&old_bytes).next.records().cloned(),
-            next,
-        };
+        let records = pinned_update(&new_bytes);
         let update = || {
             refresh_installed_components_for_update(
                 data_dir,
@@ -14277,28 +14321,57 @@ pub(crate) mod tests {
         assert!(!data_dir.join("bin/optional-tool").exists());
         assert!(!data_dir.join("bin/other-platform").exists());
 
-        // Explicit Undo without an installed Home leaves the profile absent.
-        assert!(update().await.unwrap().is_empty());
-        assert!(!data_dir.join("bin/chat-room").exists());
-
-        // A records-bearing release selects its Home profile before the Home
-        // document exists. Components outside the profile stay absent.
-        let refreshed = refresh_installed_components_for_update(
+        // Even a signed historical Undo target needs v2 records to write support.
+        let release = signed_release_envelope(
+            serde_json::json!({
+                "schema": "elastos.release/v1",
+                "platforms": {"x86_64-linux": {"components": {
+                    "cid": catalog_head_cid(&new_bytes).unwrap(),
+                    "sha256": hex::encode(sha2::Sha256::digest(&new_bytes)),
+                    "size": new_bytes.len(),
+                }}}
+            }),
+            "elastos.release.v1",
+        );
+        let publisher = crate::crypto::encode_signing_key_did(&release_publisher());
+        let (_, next) = crate::capsule_record::admit_pre_records_rollback(
+            &release,
+            &[publisher],
+            &new_bytes,
+            "x86_64-linux",
+        )
+        .unwrap();
+        let rollback = crate::capsule_record::UpdateRecords {
+            installed: pinned_update(&old_bytes).next.records().cloned(),
+            next,
+        };
+        let refused = refresh_installed_components_for_update(
             data_dir,
             Some(&old_bytes),
             &new_bytes,
             "linux-amd64",
-            &pinned_update(&new_bytes),
+            &rollback,
         )
         .await
-        .unwrap();
-        assert_eq!(refreshed, vec!["chat-room".to_string()]);
-        assert_eq!(
-            fs::read(data_dir.join("bin/chat-room")).unwrap(),
-            b"chat-room-binary"
+        .unwrap_err();
+        assert!(
+            refused.is::<crate::capsule_record::UpdateRequired>(),
+            "{refused:#}"
         );
-        assert!(!data_dir.join("bin/optional-tool").exists());
-        assert!(!data_dir.join("bin/other-platform").exists());
+        assert!(!data_dir.join("bin/chat-room").exists());
+
+        // A records-bearing release selects its Home profile before the Home
+        // document exists. Components outside the profile stay absent.
+        assert_eq!(update().await.unwrap(), vec!["chat-room".to_string()]);
+        let check_profile = || {
+            assert_eq!(
+                fs::read(data_dir.join("bin/chat-room")).unwrap(),
+                b"chat-room-binary"
+            );
+            assert!(!data_dir.join("bin/optional-tool").exists());
+            assert!(!data_dir.join("bin/other-platform").exists());
+        };
+        check_profile();
 
         let home = data_dir.join("capsules/home");
         fs::create_dir_all(&home).unwrap();
@@ -14313,16 +14386,22 @@ pub(crate) mod tests {
         )
         .unwrap();
         fs::write(home.join("index.html"), b"Home").unwrap();
-        // The records-bearing refresh above already installed chat-room.
-        // Removing it proves a Home still installs a missing profile component.
+        assert!(refresh_installed_components_for_update(
+            data_dir,
+            Some(&new_bytes),
+            &new_bytes,
+            "linux-amd64",
+            &records,
+        )
+        .await
+        .unwrap()
+        .is_empty());
+        check_profile();
+
+        // A Home also repairs a missing profile component.
         fs::remove_file(data_dir.join("bin/chat-room")).unwrap();
         assert_eq!(update().await.unwrap(), vec!["chat-room".to_string()]);
-        assert_eq!(
-            fs::read(data_dir.join("bin/chat-room")).unwrap(),
-            b"chat-room-binary"
-        );
-        assert!(!data_dir.join("bin/optional-tool").exists());
-        assert!(!data_dir.join("bin/other-platform").exists());
+        check_profile();
     }
 
     #[test]

@@ -3303,7 +3303,7 @@ mod tests {
             .with_max_level(tracing::Level::WARN)
             .with_writer(move || writer.clone())
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = crate::isolated_test_subscriber::with_isolated_test_subscriber(subscriber);
 
         for name in ["custody-provider", "object-provider", "webspace-provider"] {
             report_missing_home_provider(temp.path(), name, "unavailable");
@@ -10230,7 +10230,9 @@ fn main() {
             .without_time()
             .with_writer(move || writer.clone())
             .finish();
-        tracing::subscriber::with_default(subscriber, body);
+        let _subscriber =
+            crate::isolated_test_subscriber::with_isolated_test_subscriber(subscriber);
+        body();
         let text = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
         text
     }

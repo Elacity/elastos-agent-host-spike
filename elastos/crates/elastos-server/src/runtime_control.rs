@@ -636,6 +636,14 @@ pub(crate) fn managed_native_capsule_owner<'a>(data: &'a Path, name: &str) -> Op
     .then_some(owner)
 }
 
+#[cfg(unix)]
+pub(crate) fn managed_home_child_data_dir(parent: &Path) -> PathBuf {
+    managed_runtime_child_data_dir(&managed_runtime_child_home_dir(
+        parent,
+        RUNTIME_KIND_MANAGED_HOME,
+    ))
+}
+
 #[cfg(any(unix, test))]
 fn sync_managed_runtime_child_components_manifest(
     parent_data_dir: &Path,
@@ -709,11 +717,20 @@ fn sync_managed_runtime_child_components_manifest(
         std::fs::copy(parent_binary, child_bin_dir.join(name))?;
     }
     match crate::setup::installed_release_source(parent_data_dir)? {
-        Some(source) => crate::installed_release::project_verified_release(
-            parent_data_dir,
-            &child_data_dir,
-            &source,
-        )?,
+        Some(source) => {
+            crate::installed_release::project_verified_release(
+                parent_data_dir,
+                &child_data_dir,
+                &source,
+            )?;
+            #[cfg(unix)]
+            if child_data_dir == managed_home_child_data_dir(parent_data_dir) {
+                crate::installed_release::configure_managed_home_capsule_parent(
+                    parent_data_dir,
+                    &child_data_dir,
+                )?;
+            }
+        }
         None => crate::installed_release::clear_projected_release(&child_data_dir)?,
     }
     Ok(())
@@ -1163,9 +1180,7 @@ pub async fn operator_runtime_staleness_reason(
         }
     }
 
-    let self_exe = std::env::current_exe()
-        .map_err(|e| anyhow::anyhow!("Failed to determine runtime binary: {}", e))?;
-    let expected_binary_sha256 = sha256_file(&self_exe)?;
+    let expected_binary_sha256 = crate::running_executable::RunningExecutable::current()?.sha256;
     if coords.binary_sha256.is_empty() {
         return Ok(Some(
             "local operator runtime fingerprint is missing. Restart it with `elastos serve`."
@@ -1299,9 +1314,7 @@ async fn ensure_managed_runtime(
     allow_resources: &[&str],
     surface_name: &str,
 ) -> anyhow::Result<RuntimeCoords> {
-    let self_exe = std::env::current_exe()
-        .map_err(|e| anyhow::anyhow!("Failed to determine runtime binary: {}", e))?;
-    let admitted = crate::binaries::checked_running_runtime(data_dir, &self_exe)?;
+    let admitted = crate::binaries::checked_running_runtime(data_dir)?;
     // Reuse keeps this digest. Holding waits until a spawn.
     let signed_sha = admitted.signed_checksum().ok().map(|checksum| {
         checksum
@@ -1369,7 +1382,9 @@ async fn ensure_managed_runtime(
                         Some(actual) if actual == expected => {
                             let binary_sha256 = match &signed_sha {
                                 Some(sha) => sha.clone(),
-                                None => sha256_file(&self_exe)?,
+                                None => {
+                                    crate::running_executable::RunningExecutable::current()?.sha256
+                                }
                             };
                             if coords.binary_sha256 == binary_sha256
                                 && coords.policy_sha256 == policy_sha256
@@ -1658,7 +1673,7 @@ async fn ensure_managed_runtime_refuses_a_changed_runtime_before_exec() {
         body.find(needle)
             .unwrap_or_else(|| panic!("ensure_managed_runtime lost {needle}"))
     };
-    let door = pos("checked_running_runtime(data_dir, &self_exe)");
+    let door = pos("checked_running_runtime(data_dir)");
     let lock = pos("acquire_managed_runtime_start_lock(data_dir)?");
     let identity = pos("load_or_create_did(data_dir)?");
     let prerequisite = pos("prerequisites not installed");
@@ -2878,6 +2893,36 @@ mod tests {
             message.contains("No trusted source configured"),
             "{message}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_home_capsule_parent_must_own_child_and_match_projection() {
+        let mut parent = sign_managed_provider_home();
+        let child = sync_managed_child(&parent.data);
+        let resolve = crate::installed_release::verified_managed_home_capsule_parent;
+        assert_eq!(resolve(&child).unwrap(), Some(parent.data.clone()));
+
+        let foreign = sign_managed_provider_home();
+        assert!(
+            crate::installed_release::configure_managed_home_capsule_parent(&foreign.data, &child,)
+                .is_err()
+        );
+
+        let components = parent.data.join("components.json");
+        let mut bytes = std::fs::read(&components).unwrap();
+        bytes.push(b' ');
+        std::fs::write(components, bytes).unwrap();
+        parent.bind_components();
+        assert!(
+            resolve(&child).is_err(),
+            "child projects the previous release"
+        );
+        assert_eq!(sync_managed_child(&parent.data), child);
+        assert_eq!(resolve(&child).unwrap(), Some(parent.data.clone()));
+
+        crate::installed_release::clear_projected_release(&child).unwrap();
+        assert_eq!(resolve(&child).unwrap(), None);
     }
 
     #[cfg(unix)]

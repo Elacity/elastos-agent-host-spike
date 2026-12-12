@@ -10,7 +10,7 @@
 //! `[image: alt]`; an autolink `<scheme:...>` is text. HTML is text. Anything
 //! else (tables, nested lists, indented code) is read as paragraph text.
 
-use crate::{push, Block, ModelError, Span, Style, MAX_LIST_ITEMS, MAX_SPANS};
+use super::{push, Block, ModelError, Span, Style, MAX_LIST_ITEMS, MAX_SPANS};
 
 /// Parses a whole document.
 pub fn parse(text: &str) -> Result<Vec<Block>, ModelError> {

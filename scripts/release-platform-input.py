@@ -579,11 +579,20 @@ def check_upstream_archive(path, recipe, receipt, platform):
                       "content_digest": "sha256:" + closure.hexdigest()}
     if metadata["_elastos_object.json"] != expected_index or receipt.get("object_manifest") != expected_index:
         raise ValueError("upstream capsule object closure differs from its actual files")
+    pin_errors = []
+    if "binary_path" in recipe:
+        executable = recipe["extract_path"] + "/" + recipe["binary_path"]
+        short = executable[len(root) + 1:]
+        if (short not in records or not headers[short][1] & 0o111
+                or receipt.get("executable_checksum") != "sha256:" + records[short]["sha256"]):
+            pin_errors.append("upstream executable pin differs from its packaged bytes")
     entrypoint = recipe["entrypoint"]
     if entrypoint not in headers:
         raise ValueError("upstream capsule entrypoint is missing")
     if "binary_path" in recipe and receipt.get("executable_checksum") != "sha256:" + records[recipe["binary_path"]]["sha256"]:
-        raise ValueError("upstream executable digest differs from its actual bytes")
+        pin_errors.append("upstream executable digest differs from its actual bytes")
+    if pin_errors:
+        raise ValueError("; ".join(pin_errors))
     header, mode = headers[entrypoint]
     if recipe.get("model_content"):
         if header[:4] != b"GGUF":

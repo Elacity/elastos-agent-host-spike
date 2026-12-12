@@ -141,7 +141,7 @@ impl GrantBook {
         self.hold_limited(id, resource, action, None, None)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-fixtures"))]
     pub fn testing_expire(&mut self, id: &str) {
         if let Some(held) = self.grants.iter_mut().find(|grant| grant.id == id) {
             held.expires_at_ms = Some(1);
@@ -277,6 +277,13 @@ impl GrantBook {
             return false;
         };
         held.expires_at_ms.is_none_or(|exp| wall_ms() < exp)
+    }
+
+    /// An expired held grant is distinct from a revoked or missing grant.
+    pub(super) fn held_grant_expired(&self, id: &str) -> bool {
+        self.grants
+            .iter()
+            .any(|grant| grant.id == id && grant.expires_at_ms.is_some_and(|exp| wall_ms() >= exp))
     }
 
     /// A presented image stays while [`Self::holds_unexpired`] is true.
@@ -1547,6 +1554,39 @@ mod tests {
     }
 
     /// 16,384 `[`, the same many `{"a":`, and a 16 KiB string. Each ends
+    fn document_paragraphs(total: usize) -> Vec<Block> {
+        let mut blocks = Vec::new();
+        let mut used = 0;
+        while used < total {
+            let take = (total - used).min(962);
+            blocks.push(Block::text("a".repeat(take)));
+            used += take;
+        }
+        blocks.push(Block::Button {
+            action: "view.outline".into(),
+            spans: vec![Span::Plain("Outline".into())],
+            grant: None,
+            disabled: false,
+        });
+        blocks.push(Block::Button {
+            action: "view.document".into(),
+            spans: vec![Span::Plain("Document".into())],
+            grant: None,
+            disabled: false,
+        });
+        blocks
+    }
+
+    #[test]
+    fn document_buttons_count_toward_the_size_cap() {
+        let book = GrantBook::default();
+        assert!(present_blocks(document_paragraphs(16_344), &book, 0).is_ok());
+        let over = present_blocks(document_paragraphs(16_345), &book, 0).unwrap_err();
+        assert!(format!("{over:?}").contains("size cap 16384"), "{over:?}");
+        let large = present_blocks(document_paragraphs(20 * 1024), &book, 0).unwrap_err();
+        assert!(format!("{large:?}").contains("size cap 16384"), "{large:?}");
+    }
+
     /// Invalid. The check runs in a child: a stack overflow there fails this
     /// row, and the suite process stays up.
     #[test]
