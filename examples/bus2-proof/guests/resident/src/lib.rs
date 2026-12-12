@@ -76,6 +76,7 @@ impl resident::Resident for Session {
                 panic!("asked to panic while holding a grant");
             }
             Event::Pressed(_)
+            | Event::TextSubmitted(_)
             | Event::StopRequested
             | Event::GrantRevoked(_)
             | Event::Opened

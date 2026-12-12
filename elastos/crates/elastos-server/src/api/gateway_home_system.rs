@@ -1455,13 +1455,40 @@ pub(super) async fn home_v2_frame_press(
     headers: HeaderMap,
     Json(press): Json<crate::api::routes::ResidentFramePress>,
 ) -> Response {
-    let context = match require_home_token_context(&state.data_dir, &headers) {
+    forward_frame_input(&state, &headers, || Ok(press), "press").await
+}
+
+pub(super) async fn home_v2_frame_submit(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    forward_frame_input(
+        &state,
+        &headers,
+        || crate::api::routes::ResidentFrameSubmit::parse(&body),
+        "submit",
+    )
+    .await
+}
+
+async fn forward_frame_input<T: serde::Serialize>(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    input: impl FnOnce() -> Result<T, (StatusCode, &'static str)>,
+    kind: &str,
+) -> Response {
+    let context = match require_home_token_context(&state.data_dir, headers) {
         Ok(context) => context,
         Err(err) => return home_error_response(err),
     };
     if home_frame_guest(&state.data_dir, &context) {
         return (StatusCode::FORBIDDEN, "guest session").into_response();
     }
+    let input = match input() {
+        Ok(input) => input,
+        Err(refusal) => return refusal.into_response(),
+    };
     let unavailable = || {
         (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1476,14 +1503,14 @@ pub(super) async fn home_v2_frame_press(
     else {
         return unavailable();
     };
-    // Only reads renew and retry. A lost press reply can follow a delivered event.
+    // Only reads renew and retry. A lost input reply can follow a delivered event.
     let Ok(response) = client
         .post(format!(
-            "{}/api/residents/frame/press",
+            "{}/api/residents/frame/{kind}",
             coords.api_url.trim_end_matches('/')
         ))
         .bearer_auth(shell)
-        .json(&press)
+        .json(&input)
         .send()
         .await
     else {
@@ -1491,7 +1518,11 @@ pub(super) async fn home_v2_frame_press(
     };
     let status = response.status();
     if status == StatusCode::OK {
-        return Json(serde_json::json!({ "pressed": true })).into_response();
+        return if kind == "submit" {
+            Json(serde_json::json!({ "submitted": true })).into_response()
+        } else {
+            Json(serde_json::json!({ "pressed": true })).into_response()
+        };
     }
     if status == StatusCode::UNAUTHORIZED {
         drop_frame_shell(
