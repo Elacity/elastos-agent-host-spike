@@ -2850,12 +2850,40 @@ mod tests {
         let output = command.output().unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "{stderr}");
-        assert!(stderr.contains("Operation not permitted"), "{stderr}");
+        let denial = if cfg!(target_os = "linux") {
+            "Permission denied" // EACCES
+        } else {
+            "Operation not permitted" // EPERM
+        };
+        let path = log.to_str().unwrap();
+        assert!(
+            stderr
+                .lines()
+                .any(|line| line.contains(path) && line.contains(denial)),
+            "{stderr}"
+        );
         assert!(!log.exists());
     }
 
     #[test]
     fn a_script_interpreter_outside_bin_refuses_the_start() {
+        let home = TestHome::new();
+        let shell = home.0.join("sh");
+        std::fs::copy("/bin/sh", &shell).unwrap();
+        let shebang = format!("#!{}", shell.display());
+        assert_eq!(shell_interpreter(&shebang), Err(CONFINEMENT_REFUSAL));
+
+        let script = home.0.join("provider.sh");
+        std::fs::write(&script, format!("{shebang}\nprintf ok\n")).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            FencePlan::StdioOnly.command(&script).err(),
+            Some(CONFINEMENT_REFUSAL)
+        );
+    }
+
+    #[test]
+    fn a_script_using_env_as_interpreter_refuses_the_start() {
         let home = TestHome::new();
         let script = home.0.join("provider.sh");
         std::fs::write(&script, "#!/usr/bin/env sh\nprintf ok\n").unwrap();
