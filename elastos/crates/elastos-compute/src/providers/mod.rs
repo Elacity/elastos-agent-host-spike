@@ -10,6 +10,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+pub use component::worker::run_v1;
 #[cfg(test)]
 pub use component::TestGate;
 pub use component::{

@@ -166,7 +166,9 @@ pub fn screen_body(body: &[u8]) -> Result<Value, WireError> {
     let op = string(fields, "op")?;
     let specific: &[&str] = match op {
         "load" => &["index", "chunk", "admitted"],
-        "loaded" => &["digest"],
+        "loaded" | "stop" | "guest_ready" => &["digest"],
+        "run" => &["digest", "bus"],
+        "ended" => &["digest", "outcome"],
         _ => return Err(WireError::Field("op")),
     };
     if fields
@@ -190,7 +192,8 @@ pub fn screen_body(body: &[u8]) -> Result<Value, WireError> {
     if seq == 0 || (op == "loaded" && seq != 1) {
         return Err(WireError::Field("seq"));
     }
-    if !(1..=MAX_TOTAL_BYTES).contains(&number(fields, "total")?) {
+    let total = number(fields, "total")?;
+    if !(1..=MAX_TOTAL_BYTES).contains(&total) {
         return Err(WireError::Field("total"));
     }
 
@@ -221,6 +224,24 @@ pub fn screen_body(body: &[u8]) -> Result<Value, WireError> {
                 return Err(WireError::Oversize);
             }
             check_digest(fields)?;
+            match op {
+                "run" => {
+                    let bus = number(fields, "bus")?;
+                    if !(2..=total + 1).contains(&seq) || !matches!(bus, 1 | 2) {
+                        return Err(WireError::Field("run"));
+                    }
+                }
+                "stop" if !(3..=total + 2).contains(&seq) => return Err(WireError::Field("stop")),
+                "guest_ready" if seq != 2 => return Err(WireError::Field("guest_ready")),
+                "ended" => {
+                    let outcome: Outcome =
+                        serde_json::from_value(Value::from(string(fields, "outcome")?))?;
+                    if !matches!(seq, 2 | 3) || (seq == 2 && outcome == Outcome::Returned) {
+                        return Err(WireError::Field("ended"));
+                    }
+                }
+                _ => {}
+            }
         }
     }
     Ok(value)
@@ -331,11 +352,122 @@ impl Loaded {
     }
 
     pub fn write(&self, output: &mut impl Write) -> Result<(), WireError> {
-        let record = serde_json::json!({
-            "v": 1, "op": "loaded", "activation": self.activation, "generation": self.generation,
-            "seq": 1, "total": self.total, "digest": hex::encode(self.digest),
-        });
-        write_frame(output, &serde_json::to_vec(&record)?)
+        write_frame(output, &serde_json::to_vec(&self.control("loaded", 1))?)
+    }
+
+    fn control(&self, op: &str, seq: u64) -> Value {
+        serde_json::json!({
+            "v": 1, "op": op, "activation": self.activation, "generation": self.generation,
+            "seq": seq, "total": self.total, "digest": hex::encode(self.digest),
+        })
+    }
+
+    fn check(&self, fields: &Map<String, Value>, seq: u64) -> Result<(), WireError> {
+        if number(fields, "seq")? != seq
+            || string(fields, "activation")? != self.activation
+            || number(fields, "generation")? != self.generation
+            || number(fields, "total")? != self.total
+            || parse_digest(fields)? != self.digest
+        {
+            return Err(WireError::Field("lifecycle binding"));
+        }
+        Ok(())
+    }
+
+    pub fn run_bus(&self, body: &[u8], chunks: u64) -> Result<u64, WireError> {
+        let fields = record(body, "run")?;
+        self.check(&fields, chunks.saturating_add(1))?;
+        number(&fields, "bus")
+    }
+
+    /// Home consumes the checked acknowledgement once, after the last Load.
+    pub fn write_run(
+        self,
+        output: &mut impl Write,
+        chunks: u64,
+        manifest: &crate::CapsuleManifest,
+    ) -> Result<HomeRun, WireError> {
+        if !(1..=MAX_TOTAL_BYTES).contains(&chunks) {
+            return Err(WireError::Field("chunks"));
+        }
+        let mut run = self.control("run", chunks + 1);
+        run["bus"] = match manifest.bus_contract.as_deref() {
+            Some(crate::ELASTOS_BUS_V1_CONTRACT) => 1.into(),
+            Some(crate::ELASTOS_BUS_V2_CONTRACT) => 2.into(),
+            _ => return Err(WireError::Field("bus")),
+        };
+        write_frame(output, &serde_json::to_vec(&run)?)?;
+        Ok(HomeRun {
+            loaded: self,
+            stop_seq: Some(chunks + 2),
+            next: Some(2),
+        })
+    }
+
+    pub fn write_event(
+        &self,
+        out: &mut impl Write,
+        seq: u64,
+        event: Event,
+    ) -> Result<(), WireError> {
+        let mut body = self.control("guest_ready", seq);
+        if let Event::Ended(outcome) = event {
+            body["op"] = "ended".into();
+            body["outcome"] = serde_json::to_value(outcome)?;
+        }
+        write_frame(out, &serde_json::to_vec(&body)?)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Returned,
+    Trapped,
+    Limited,
+    Stopped,
+    StopDeadline,
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(tag = "op", content = "outcome", rename_all = "snake_case")]
+pub enum Event {
+    GuestReady,
+    Ended(Outcome),
+}
+
+pub struct HomeRun {
+    loaded: Loaded,
+    stop_seq: Option<u64>,
+    next: Option<u64>,
+}
+
+impl HomeRun {
+    pub fn write_stop(&mut self, output: &mut impl Write) -> Result<(), WireError> {
+        let seq = self.stop_seq.ok_or(WireError::Field("stop"))?;
+        let next = self.next.take().ok_or(WireError::Field("ended"))?;
+        let stop = self.loaded.control("stop", seq);
+        write_frame(output, &serde_json::to_vec(&stop)?)?;
+        self.next = Some(next);
+        self.stop_seq = None;
+        Ok(())
+    }
+
+    /// A malformed reply closes the exchange just as a terminal reply does.
+    pub fn receive(&mut self, body: &[u8]) -> Result<Event, WireError> {
+        let seq = self.next.take().ok_or(WireError::Field("ended"))?;
+        let value = screen_body(body)?;
+        let fields = value.as_object().ok_or(WireError::Field("record"))?;
+        self.loaded.check(fields, seq)?;
+        let event = serde_json::from_value(value)?;
+        match event {
+            Event::GuestReady => self.next = Some(3),
+            Event::Ended(Outcome::Stopped | Outcome::StopDeadline) if self.stop_seq.is_some() => {
+                return Err(WireError::Field("unsolicited stop"))
+            }
+            Event::Ended(_) => {}
+        }
+        Ok(event)
     }
 }
 
@@ -383,6 +515,32 @@ mod tests {
 
     fn screen(value: &Value) -> Result<Value, WireError> {
         screen_body(&serde_json::to_vec(value).unwrap())
+    }
+
+    #[test]
+    fn home_binds_run_stop_and_terminal_replies() {
+        let manifest = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/components/bus-v1/capsule.json"
+        ))
+        .unwrap();
+        let ack = || Loaded::decode(&serde_json::to_vec(&loaded()).unwrap()).unwrap();
+        let mut frames = Vec::new();
+        let mut home = ack().write_run(&mut frames, 2, &manifest).unwrap();
+        home.write_stop(&mut frames).unwrap();
+        assert!(home.write_stop(&mut frames).is_err());
+        let mut input = frames.as_slice();
+        let run = read_frame(&mut input).unwrap().unwrap();
+        assert_eq!(ack().run_bus(&run, 2).unwrap(), 1);
+        assert!(ack().run_bus(&run, 1).is_err());
+        let stop = read_frame(&mut input).unwrap().unwrap();
+        assert_eq!(screen_body(&stop).unwrap(), ack().control("stop", 4));
+        let mut end = ack().control("ended", 2);
+        end["outcome"] = json!("stopped");
+        let body = serde_json::to_vec(&end).unwrap();
+        assert_eq!(home.receive(&body).unwrap(), Event::Ended(Outcome::Stopped));
+        assert!(home.receive(&body).is_err());
+        let mut fresh = ack().write_run(&mut frames, 2, &manifest).unwrap();
+        assert!(fresh.receive(&body).is_err());
     }
 
     #[test]

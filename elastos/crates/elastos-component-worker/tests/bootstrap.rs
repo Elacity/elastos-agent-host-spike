@@ -196,9 +196,7 @@ async fn read_loaded(output: &mut (impl tokio::io::AsyncRead + Unpin)) -> serde_
     .unwrap()
 }
 
-#[tokio::test]
-async fn checked_worker_exchanges_load_through_the_confined_pipe() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+async fn confined_worker() -> (tempfile::TempDir, elastos_runtime::provider::Confined) {
     let binary = std::path::Path::new(env!("CARGO_BIN_EXE_elastos-component-worker"));
     let digest = format!(
         "sha256:{}",
@@ -221,6 +219,13 @@ async fn checked_worker_exchanges_load_through_the_confined_pipe() {
     )
     .await
     .unwrap();
+    (data, worker)
+}
+
+#[tokio::test]
+async fn checked_worker_exchanges_load_through_the_confined_pipe() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (_data, worker) = confined_worker().await;
     let mut channel = worker.into_worker_channel().unwrap();
 
     let digest = hex::encode(Sha256::digest(b"a"));
@@ -330,4 +335,124 @@ async fn worker_refuses_eof_after_an_incomplete_load() {
         .unwrap();
     assert!(!status.success());
     assert_eq!(output.read(&mut [0]).await.unwrap(), 0);
+}
+
+fn v1_bytes(case: &str) -> Vec<u8> {
+    if case == "import" {
+        return include_bytes!(
+            "../../../tests/fixtures/components/bus-v1/bus-v1-conformance.component.wasm"
+        )
+        .to_vec();
+    }
+    let (start, run) = match case {
+        "run_trap" => ("", "unreachable"),
+        "start_trap" => ("(func $fail unreachable) (start $fail)", ""),
+        "replay" | "stop" | "limited" => ("", "(loop $again (br $again))"),
+        _ => ("", ""),
+    };
+    wat::parse_str(format!(
+        r#"(component
+      (import "elastos:bus/types@1.0.0" (instance $types
+        (type $error (variant
+          (case "denied" string) (case "not-found" string) (case "invalid" string)
+          (case "unavailable" string) (case "timeout" string) (case "internal" string)))
+        (export "bus-error" (type (eq $error)))))
+      (alias export $types "bus-error" (type $bus-error))
+      (core module $m
+        (memory (export "memory") 1)
+        (func (export "run") (result i32) {run} (i32.const 0)) {start})
+      (core instance $i (instantiate $m))
+      (func $run (result (result (error $bus-error)))
+        (canon lift (core func $i "run") (memory $i "memory")))
+      (instance $lifecycle (export "run" (func $run)))
+      (export "elastos:bus/lifecycle@1.0.0" (instance $lifecycle)))"#
+    ))
+    .unwrap()
+}
+
+async fn exchange_v1(
+    mut input: impl tokio::io::AsyncWrite + Unpin,
+    mut output: impl tokio::io::AsyncRead + Unpin,
+    case: &str,
+) {
+    use elastos_common::worker_load::{Admitted, Load};
+    use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let chunk = v1_bytes(case);
+    let total = chunk.len() as u64;
+    let digest = Sha256::digest(&chunk).into();
+    let mut frame = Vec::new();
+    Load {
+        activation: "bootstrap".into(),
+        generation: 1,
+        seq: 1,
+        index: 0,
+        total,
+        chunk,
+        admitted: Some(Admitted { digest }),
+    }
+    .write(&mut frame)
+    .unwrap();
+    input.write_all(&frame).await.unwrap();
+    let record = |op: &str, seq: u64| {
+        json!({
+            "v": 1, "op": op, "activation": "bootstrap", "generation": 1,
+            "seq": seq, "total": total, "digest": hex::encode(digest),
+        })
+    };
+    assert_eq!(read_loaded(&mut output).await, record("loaded", 1));
+    let mut run = record("run", 2);
+    run["bus"] = json!(if case == "v2" { 2 } else { 1 });
+    if case == "digest" {
+        run["digest"] = json!("00".repeat(32));
+    }
+    write_load(&mut input, run.clone()).await;
+    let ready = !matches!(case, "start_trap" | "import" | "digest" | "v2");
+    if ready {
+        assert_eq!(read_loaded(&mut output).await, record("guest_ready", 2));
+    }
+    match case {
+        "digest" | "v2" => (),
+        "replay" => write_load(&mut input, run).await,
+        "stop" => write_load(&mut input, record("stop", 3)).await,
+        _ => {
+            let mut end = record("ended", if ready { 3 } else { 2 });
+            end["outcome"] = json!(match case {
+                "returned" | "limited" => case,
+                _ => "trapped",
+            });
+            assert_eq!(read_loaded(&mut output).await, end, "{case}");
+        }
+    }
+    assert_eq!(output.read(&mut [0]).await.unwrap(), 0, "{case}");
+}
+
+#[tokio::test]
+async fn confined_v1() {
+    let (_data, worker) = confined_worker().await;
+    let mut exit = worker.bridge().clone_exit_watch().await.unwrap();
+    let mut channel = worker.into_worker_channel().unwrap();
+    let (output, input) = tokio::io::split(&mut channel);
+    tokio::time::timeout(std::time::Duration::from_secs(7), async {
+        exchange_v1(input, output, "returned").await;
+        assert_eq!(*exit.wait_for(Option::is_some).await.unwrap(), Some(0));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn worker_v1_lifecycle() {
+    let success = ["returned", "run_trap", "start_trap", "import", "limited"];
+    let refusals = ["digest", "replay", "stop", "v2"];
+    for case in success.into_iter().chain(refusals) {
+        let (mut child, mut input, output) = ready_worker().await;
+        tokio::time::timeout(std::time::Duration::from_secs(7), async {
+            exchange_v1(&mut input, output, case).await;
+            let status = child.wait().await.unwrap();
+            assert_eq!(status.success(), success.contains(&case), "{case}");
+        })
+        .await
+        .unwrap();
+    }
 }
