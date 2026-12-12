@@ -51,6 +51,7 @@ pub(super) fn render_macos_profile(
         RuntimeProviderId::Model => "(allow file-read-data (literal \"/\"))",
         RuntimeProviderId::Did
         | RuntimeProviderId::BundleProvider
+        | RuntimeProviderId::Carrier
         | RuntimeProviderId::Wallet
         | RuntimeProviderId::Localhost
         | RuntimeProviderId::Object

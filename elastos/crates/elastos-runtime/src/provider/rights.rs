@@ -61,6 +61,7 @@ fn provider_label(provider: RuntimeProviderId) -> &'static str {
     match provider {
         RuntimeProviderId::Did => "did-provider",
         RuntimeProviderId::BundleProvider => "bundle-provider",
+        RuntimeProviderId::Carrier => "carrier-provider",
         RuntimeProviderId::Wallet => "wallet-provider",
         RuntimeProviderId::Model => "model-provider",
         RuntimeProviderId::Localhost => "localhost-provider",
@@ -127,7 +128,7 @@ pub(super) fn git_show(spec: &str) -> std::process::Output {
 #[cfg(test)]
 #[rustfmt::skip]
 pub(super) fn admit_committed(provider: RuntimeProviderId) -> AdmittedRights {
-    let name = match provider { RuntimeProviderId::BundleProvider => "bundle-provider", RuntimeProviderId::Did => "did-provider", RuntimeProviderId::Wallet => "wallet-provider", RuntimeProviderId::Model => "model-provider", RuntimeProviderId::Localhost => "localhost-provider", RuntimeProviderId::Object => "object-provider", RuntimeProviderId::Chain => "chain-provider", RuntimeProviderId::Worker => return admit_runtime_grant(provider) };
+    let name = match provider { RuntimeProviderId::BundleProvider => "bundle-provider", RuntimeProviderId::Carrier => "carrier-provider", RuntimeProviderId::Did => "did-provider", RuntimeProviderId::Wallet => "wallet-provider", RuntimeProviderId::Model => "model-provider", RuntimeProviderId::Localhost => "localhost-provider", RuntimeProviderId::Object => "object-provider", RuntimeProviderId::Chain => "chain-provider", RuntimeProviderId::Worker => return admit_runtime_grant(provider) };
     let root = if name == "localhost-provider" { "../../capsules" } else { "../../../capsules" }; // localhost-provider lives in elastos/capsules
     let path = format!("{}/{root}/{name}/capsule.json", env!("CARGO_MANIFEST_DIR"));
     let json = std::fs::read_to_string(&path).unwrap_or_else(|err| panic!("{path}: {err}"));
