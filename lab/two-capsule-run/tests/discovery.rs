@@ -1165,7 +1165,9 @@ fn equivalent_hostcall_spellings_stale_the_record() {
             .or_else(|| payload.downcast_ref::<&str>().map(|text| text.to_string()))
             .unwrap_or_default();
         assert!(
-            message.contains("field bridge_entry: record says \"none\", tree says \"bridge\""),
+            message.contains(
+                "field bridge_entry: record says \"bridge_envelope\", tree says \"bridge\""
+            ),
             "{label}: {message}"
         );
         assert!(
@@ -1250,7 +1252,8 @@ fn bridge_entry_requires_direct_method_ownership() {
 
     let repo = repo_root();
     let source = format!(
-        "impl StandIn {{ pub fn unrelated(&self) {{ struct Helper; impl Helper {{ {method} }} }} }}"
+        "{}\nimpl StandIn {{ pub fn unrelated(&self) {{ struct Helper; impl Helper {{ {method} }} }} }}",
+        read(&repo, BRIDGE_PATH).expect("stand-in source")
     );
     let tree = observe_sources(&repo, |path| {
         if path == BRIDGE_PATH {
@@ -1260,7 +1263,7 @@ fn bridge_entry_requires_direct_method_ownership() {
         }
     })
     .expect("observe the helper method fixture");
-    assert_eq!(tree.bridge_entry, "none");
+    assert_eq!(tree.bridge_entry, "bridge_envelope");
     assert_record_matches(&repo, &read_record(&repo), &tree);
 }
 
@@ -1285,7 +1288,7 @@ fn bridge_entry_accepts_token_spacing() {
 
 #[test]
 #[should_panic(
-    expected = "field bridge_entry: record says \"none\", tree says \"bridge\"\nthe record is stale; this task does not start activations."
+    expected = "field bridge_entry: record says \"bridge_envelope\", tree says \"bridge\"\nthe record is stale; this task does not start activations."
 )]
 fn commented_impl_bridge_stales_the_record() {
     let repo = repo_root();
@@ -1304,7 +1307,7 @@ fn commented_impl_bridge_stales_the_record() {
 
 #[test]
 #[should_panic(
-    expected = "field bridge_entry: record says \"none\", tree says \"bridge\"\nthe record is stale; this task does not start activations."
+    expected = "field bridge_entry: record says \"bridge_envelope\", tree says \"bridge\"\nthe record is stale; this task does not start activations."
 )]
 fn inline_bridge_stales_the_record() {
     let repo = repo_root();
@@ -1322,7 +1325,7 @@ fn inline_bridge_stales_the_record() {
 
 #[test]
 #[should_panic(
-    expected = "field bridge_entry: record says \"none\", tree says \"bridge\"\nthe record is stale; this task does not start activations."
+    expected = "field bridge_entry: record says \"bridge_envelope\", tree says \"bridge\"\nthe record is stale; this task does not start activations."
 )]
 fn inline_impl_bridge_stales_the_record() {
     let repo = repo_root();
@@ -1751,10 +1754,14 @@ fn bridge_entry_scans_every_standin_impl() {
 
 #[test]
 #[should_panic(
-    expected = "field bridge_entry: record says \"none\", tree says \"bridge\"\nthe record is stale; this task does not start activations."
+    expected = "field bridge_entry: record says \"bridge_envelope\", tree says \"ambiguous (bridge_envelope, bridge)\"\nthe record is stale; this task does not start activations."
 )]
 fn bridge_in_a_later_impl_stales_the_record() {
     let repo = repo_root();
+    let record = read_record(&repo);
+    let baseline = observe(&repo).expect("observe the unmodified tree");
+    assert_record_matches(&repo, &record, &baseline);
+
     let source = format!(
         "{}\nimpl StandIn {{ pub fn bridge(&self, line: &str, id: &str, principal: Option<&str>) -> Result<String, String> {{ Ok(line.to_owned()) }} }}\n",
         read(&repo, BRIDGE_PATH).expect("stand-in source")
@@ -1767,7 +1774,7 @@ fn bridge_in_a_later_impl_stales_the_record() {
         }
     })
     .expect("observe the later impl fixture");
-    assert_record_matches(&repo, &read_record(&repo), &tree);
+    assert_record_matches(&repo, &record, &tree);
 }
 
 #[test]

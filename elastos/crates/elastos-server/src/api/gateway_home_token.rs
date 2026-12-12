@@ -1129,12 +1129,18 @@ pub(crate) fn require_internal_shell_launch_grant_principal(
             anyhow::bail!("document_launch_actor_mismatch");
         }
         // Admission checks current object eligibility after the single grant verification.
-        crate::documents::authorize_launch_uri(
-            &home_launch_auth_data_dir(data_dir),
+        // The guest receives the readable object, never a managed name it cannot read.
+        let auth_dir = home_launch_auth_data_dir(data_dir);
+        let launch = crate::documents::authorize_launch_uri(
+            &auth_dir,
             required.context.principal_id(),
             &selected,
         )?;
-        Some(selected)
+        Some(
+            launch
+                .selection(&auth_dir, required.context.principal_id())?
+                .to_string(),
+        )
     } else {
         None
     };
@@ -4259,8 +4265,8 @@ mod tests {
 
         let routes = [
             "/api/provider/object/stat",
-            "/api/viewers/documents/storage/documents/save/note.md",
-            "/api/viewers/documents/library-object",
+            "/api/viewers/archive-manager/storage/archive-manager/save/note.md",
+            "/api/viewers/archive-manager/library-object",
             "/api/provider/object/upload",
         ];
         for route in routes {

@@ -31,6 +31,7 @@ fn artifacts() -> &'static [Vec<u8>; 5] {
 }
 
 fn exercise(runaway: bool, require_reason: bool) -> Vec<Completion> {
+    super::common::admit_operator_platform();
     // Share task 003's build lock and Runtime cache, including when two tests run.
     let _serial = EFFECT_RUN.lock().unwrap_or_else(|error| error.into_inner());
     let builds = artifacts();

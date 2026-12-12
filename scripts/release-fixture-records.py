@@ -161,6 +161,14 @@ def installed(data, platform, helper, *, write_manifest=True):
     companions = []
     for name, component in manifest["external"].items():
         metadata = component.get("capsule_metadata")
+        contract_path = f"capsules/{name}"
+        contract = data / contract_path / "capsule.json"
+        if (metadata is None and isinstance(component.get("provider_runtime"), dict)
+                and contract.is_file()):
+            # Source setup installs the provider contract separately from its
+            # executable. Signed capsule dependencies resolve the contract row.
+            metadata = {"install_path": contract_path, "platforms": {platform: {}}}
+            component["capsule_metadata"] = metadata
         for entry in (component, metadata):
             if not isinstance(entry, dict):
                 continue
@@ -174,11 +182,17 @@ def installed(data, platform, helper, *, write_manifest=True):
                     output = io.BytesIO()
                     with tarfile.open(fileobj=output, mode="w:gz") as archive:
                         def keep(member):
-                            return None if Path(member.name).name in (
-                                ".elastos-cid", ".elastos-artifact-sha256", ".elastos-executable-sha256") else member
+                            if Path(member.name).name in (
+                                    ".elastos-cid", ".elastos-artifact-sha256", ".elastos-executable-sha256"):
+                                return None
+                            # The release reader accepts PAX paths, not
+                            # fractional filesystem timestamps.
+                            member.mtime = int(member.mtime)
+                            return member
                         archive.add(folder, arcname="pkg", filter=keep)
                     raw = output.getvalue()
-                    release_path = name + "-fixture-capsule.tar.gz"
+                    kind = "metadata" if entry is metadata else "capsule"
+                    release_path = f"{name}-fixture-{kind}.tar.gz"
                     old_extract = info.get("extract_path", "")
                     old_release = info.get("release_path")
                     if entry is metadata:

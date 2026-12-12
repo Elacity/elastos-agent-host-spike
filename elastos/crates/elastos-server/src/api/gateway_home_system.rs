@@ -1435,17 +1435,19 @@ pub(super) async fn home_v2_frame(
         Ok(context) => context,
         Err(err) => return home_error_response(err),
     };
-    if home_frame_guest(&state.data_dir, &context) {
-        return (StatusCode::FORBIDDEN, "guest session").into_response();
+    // Documents is principal-scoped: a signed-in Guest reads the frame of
+    // the principal on this token. The route does not substitute another
+    // principal from the query. A proof binding that does not load is refused.
+    if let Some(reason) = home_frame_binding_refusal(&state.data_dir, &context) {
+        return (StatusCode::FORBIDDEN, reason).into_response();
     }
     let app = query.app.unwrap_or_default();
-    if !app.is_empty() && app.len() <= 128 {
-        if let Some(frame) = managed_frame(&state.data_dir, &context, &app).await {
-            return Json(serde_json::json!({ "revision": frame.revision, "nodes": frame.nodes }))
-                .into_response();
-        }
-    }
-    Json(serde_json::json!({ "nodes": [] })).into_response()
+    let (revision, nodes) = if app.is_empty() || app.len() > 128 {
+        (0, Vec::new())
+    } else {
+        managed_frame_nodes(&state.data_dir, &context, &app).await
+    };
+    Json(serde_json::json!({ "revision": revision, "nodes": nodes })).into_response()
 }
 
 pub(super) async fn home_v2_frame_press(
@@ -1551,9 +1553,8 @@ async fn forward_frame_input<T: serde::Serialize>(
 /// A token with no proof binding is the device owner. The launch-token
 /// verifier admits `proof_binding_id == None` only for schema
 /// `elastos.home.launch-token/v4`, and only as the device principal for
-/// `home` and `home-cli` (`gateway_home_token` proofless arm). Every other
-/// verified token carries a binding. A missing binding is therefore the
-/// owner, and this function returns false.
+/// `home` and `home-cli`. Every other verified token carries a binding.
+/// A missing binding is therefore the owner, and this function returns false.
 fn home_frame_guest(data_dir: &std::path::Path, context: &HomeLaunchTokenContext) -> bool {
     let Some(id) = context.proof_binding_id() else {
         return false;
@@ -1562,6 +1563,87 @@ fn home_frame_guest(data_dir: &std::path::Path, context: &HomeLaunchTokenContext
         crate::auth::load_principal_for_proof_binding(data_dir, id),
         Ok(principal) if principal.role != crate::auth::RuntimePrincipalRole::Guest
     )
+}
+
+/// Home submits a press as its verified principal through an attach shell.
+/// A signed-in Guest presses that same principal's frame. Only a refused
+/// session is retried: a lost answer can follow a consumed press.
+pub(super) async fn home_v2_press(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    request: axum::extract::Request,
+) -> Response {
+    let context = match require_home_token_context(&state.data_dir, &headers) {
+        Ok(context) => context,
+        Err(err) => return home_error_response(err),
+    };
+    // A loaded Guest presses their own frame. An unreadable proof binding
+    // is refused before the body, as a missing token is.
+    if let Some(reason) = home_frame_binding_refusal(&state.data_dir, &context) {
+        return (StatusCode::FORBIDDEN, reason).into_response();
+    }
+    let request = match crate::api::routes::read_press_request(request).await {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    if request.app.is_empty() || request.app.len() > 128 {
+        return (StatusCode::BAD_REQUEST, "invalid app").into_response();
+    }
+    let Some(coords) = frame_coords(&state.data_dir) else {
+        return (StatusCode::BAD_GATEWAY, "Runtime is unavailable").into_response();
+    };
+    for attempt in 0..2 {
+        let Some((client, shell)) =
+            frame_shell(&coords.api_url, &coords.attach_secret, &context).await
+        else {
+            return (StatusCode::BAD_GATEWAY, "Runtime is unavailable").into_response();
+        };
+        let Ok(response) = client
+            .post(format!(
+                "{}/api/residents/press",
+                coords.api_url.trim_end_matches('/')
+            ))
+            .header(AUTHORIZATION, format!("Bearer {shell}"))
+            .json(&request)
+            .send()
+            .await
+        else {
+            return (StatusCode::BAD_GATEWAY, "Runtime is unavailable").into_response();
+        };
+        let status = response.status();
+        if status == StatusCode::UNAUTHORIZED {
+            drop_frame_shell(
+                &coords.api_url,
+                &coords.attach_secret,
+                context.principal_id(),
+            )
+            .await;
+            if attempt == 0 {
+                continue;
+            }
+        }
+        return (status, frame_bytes(response).await).into_response();
+    }
+    (StatusCode::BAD_GATEWAY, "Runtime is unavailable").into_response()
+}
+
+/// A token with no proof binding is the device owner. Every other verified
+/// token carries a binding. Documents is not owner-only, so a loaded Guest
+/// is admitted. The binding is read from the Home launch auth store. On a
+/// child Runtime that store is the parent named by
+/// `ELASTOS_HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR`. An unreadable binding and a
+/// binding for another principal are different refusals.
+fn home_frame_binding_refusal(
+    data_dir: &std::path::Path,
+    context: &HomeLaunchTokenContext,
+) -> Option<&'static str> {
+    let id = context.proof_binding_id()?;
+    let auth_dir = home_launch_auth_data_dir(data_dir);
+    match crate::auth::load_principal_for_proof_binding(&auth_dir, id) {
+        Ok(record) if record.principal_id == context.principal_id() => None,
+        Ok(_) => Some("mismatched proof binding"),
+        Err(_) => Some("unreadable proof binding"),
+    }
 }
 
 type FrameFlight = (tokio::sync::Notify, Mutex<Option<Option<String>>>);
@@ -1947,10 +2029,8 @@ fn frame_coords(data_dir: &std::path::Path) -> Option<crate::runtime_control::Ru
     Some(coords)
 }
 
-use elastos_compute::providers::bus2_ui::{accept_frame, AcceptedFrame};
-
 enum FrameAnswer {
-    Frame(Option<AcceptedFrame>),
+    Frame(u64, Vec<serde_json::Value>),
     Unauthorized,
     Other,
 }
@@ -1980,42 +2060,54 @@ async fn ask_resident_frame(
     if !response.status().is_success() {
         return FrameAnswer::Other;
     }
-    FrameAnswer::Frame(accept_frame(
-        &frame_bytes(response).await,
-        crate::component::V2_FRAME_ANSWER_MAX,
-    ))
+    let (revision, nodes) = accepted_frame_nodes(&frame_bytes(response).await);
+    FrameAnswer::Frame(revision, nodes)
 }
 
-/// The managed Runtime's stored nodes for this session's principal. A down
-/// Runtime, a stopped app, or a bad answer is an empty node list. A poll
-/// reuses the shell it already holds. A 401 attaches once more. A connection
-/// error does not attach. A dead pid or a coords file that fails the private
-/// read sends nothing.
-async fn managed_frame(
+/// The managed Runtime's stored revision and nodes for this session's
+/// principal. A down Runtime, a stopped app, or a bad answer is revision 0
+/// with an empty node list. A poll reuses the shell it already holds. A 401
+/// attaches once more. A connection error does not attach. A dead pid or a
+/// coords file that fails the private read sends nothing.
+async fn managed_frame_nodes(
     data_dir: &std::path::Path,
     context: &HomeLaunchTokenContext,
     app: &str,
-) -> Option<AcceptedFrame> {
-    let coords = frame_coords(data_dir)?;
+) -> (u64, Vec<serde_json::Value>) {
+    let Some(coords) = frame_coords(data_dir) else {
+        return (0, Vec::new());
+    };
     let principal = context.principal_id();
-    let (client, shell) = frame_shell(&coords.api_url, &coords.attach_secret, context).await?;
+    let Some((client, shell)) = frame_shell(&coords.api_url, &coords.attach_secret, context).await
+    else {
+        return (0, Vec::new());
+    };
     match ask_resident_frame(&client, &coords.api_url, &shell, principal, app).await {
-        FrameAnswer::Frame(frame) => frame,
-        FrameAnswer::Other => None,
+        FrameAnswer::Frame(revision, nodes) => (revision, nodes),
+        FrameAnswer::Other => (0, Vec::new()),
         FrameAnswer::Unauthorized => {
             drop_frame_shell(&coords.api_url, &coords.attach_secret, principal).await;
-            let (client, shell) =
-                frame_shell(&coords.api_url, &coords.attach_secret, context).await?;
+            let Some((client, shell)) =
+                frame_shell(&coords.api_url, &coords.attach_secret, context).await
+            else {
+                return (0, Vec::new());
+            };
             match ask_resident_frame(&client, &coords.api_url, &shell, principal, app).await {
-                FrameAnswer::Frame(frame) => frame,
+                FrameAnswer::Frame(revision, nodes) => (revision, nodes),
                 FrameAnswer::Unauthorized => {
                     drop_frame_shell(&coords.api_url, &coords.attach_secret, principal).await;
-                    None
+                    (0, Vec::new())
                 }
-                FrameAnswer::Other => None,
+                FrameAnswer::Other => (0, Vec::new()),
             }
         }
     }
+}
+
+fn accepted_frame_nodes(bytes: &[u8]) -> (u64, Vec<serde_json::Value>) {
+    elastos_compute::providers::bus2_ui::accept_frame(bytes, crate::component::V2_FRAME_ANSWER_MAX)
+        .map(|frame| (frame.revision, frame.nodes))
+        .unwrap_or_default()
 }
 
 #[cfg(unix)]
@@ -12039,11 +12131,11 @@ mod service_decision_ticket_tests {
 }
 
 #[cfg(test)]
-mod home_frame_guest_tests {
-    use super::{home_frame_guest, HomeLaunchTokenContext};
+mod home_frame_binding_tests {
+    use super::{home_frame_binding_refusal, HomeLaunchTokenContext};
 
     #[test]
-    fn a_principal_load_error_fails_closed() {
+    fn a_principal_load_error_fails_closed_and_an_unbound_owner_is_admitted() {
         let dir = tempfile::tempdir().unwrap();
         let missing = HomeLaunchTokenContext::for_test(
             "owner",
@@ -12052,7 +12144,10 @@ mod home_frame_guest_tests {
             "grant",
             crate::auth::PrincipalKind::Human,
         );
-        assert!(home_frame_guest(dir.path(), &missing));
+        assert_eq!(
+            home_frame_binding_refusal(dir.path(), &missing),
+            Some("unreadable proof binding")
+        );
         let unbound = HomeLaunchTokenContext::for_test(
             "owner",
             "session",
@@ -12060,7 +12155,7 @@ mod home_frame_guest_tests {
             "grant",
             crate::auth::PrincipalKind::Human,
         );
-        assert!(!home_frame_guest(dir.path(), &unbound));
+        assert_eq!(home_frame_binding_refusal(dir.path(), &unbound), None);
     }
 }
 

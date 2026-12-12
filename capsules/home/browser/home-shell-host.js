@@ -1,3 +1,4 @@
+import { refuseDocumentsAttachment } from "./documents-open-refusal.js";
 import {handleWalletAppUse,retireWalletAppUse} from "./wallet-app-use-host.mjs";
 import {openWalletSigninEntry} from './wallet-signin-window.mjs?v=wallet-signin-2';
 import {selectConnectedWalletConnect} from './wallet-signin-connector.mjs?v=wallet-signin-2';
@@ -18,6 +19,7 @@ import {
   HOME_SHELL_HOST_ID,
   SYSTEM_APP_ID,
   homeActiveShellName,
+  homeAuthorityToken,
   hasHomeAuthorityToken,
   getHomeAuthorityToken,
   clearHomeAuthorityToken,
@@ -27,7 +29,7 @@ import {
   createHomeAuthorityCheck,
   targetById,
 } from "./shell-core.js?v=home-wallpaper-20261030b";
-import { startHomeFrame } from "./home-frame.js?v=home-frame-picker-1";
+import { startHomeFrame } from "./home-frame.js?v=home-frame-picker-2";
 import {
   addAccountPasskey,
   bindHomeUnlock,
@@ -127,7 +129,6 @@ const SHELL_MESSAGE_OPEN_TARGET_SOURCES = Object.freeze({
 });
 const SHELL_MESSAGE_DELIVER_TARGET_SOURCES = Object.freeze({
   "chat-room": new Set(["documents"]),
-  documents: new Set(["chat-room"]),
   library: new Set(["archive-manager", "browser", "chat-room"]),
 });
 const PASSKEY_STEP_UP_TARGETS = new Set(["custody", "inbox", SYSTEM_APP_ID, "wallet"]);
@@ -284,13 +285,79 @@ function currentSigninConnector(context) {
 }
 
 let shownV2App = "";
+let refreshV2Frame = null;
+const homeV2Frame = document.getElementById("home-v2-frame");
+const homeV2FrameStatus = document.getElementById("home-v2-frame-status");
 
 function showV2App(id) {
-  shownV2App = typeof id === "string" ? id : "";
+  const next = typeof id === "string" ? id : "";
+  const changed = next !== shownV2App;
+  shownV2App = next;
   if (!homeV2Frame) return;
-  if (shownV2App) homeV2Frame.dataset.app = shownV2App;
-  else delete homeV2Frame.dataset.app;
+  if (changed && homeV2FrameStatus) homeV2FrameStatus.textContent = "";
+  if (shownV2App) {
+    homeV2Frame.dataset.app = shownV2App;
+    homeV2Frame.hidden = false;
+    if (typeof refreshV2Frame === "function") refreshV2Frame();
+    const close = homeV2CloseButton(homeV2Frame);
+    if (changed && close && typeof close.focus === "function") close.focus();
+  } else {
+    delete homeV2Frame.dataset.app;
+    homeV2Frame.hidden = true;
+    if (homeV2FrameStatus) homeV2FrameStatus.textContent = "";
+  }
 }
+
+function homeV2CloseButton(frame) {
+  if (!frame || !frame.children) return null;
+  for (const child of frame.children) {
+    if (child && child.dataset && child.dataset.framePart === "close") return child;
+  }
+  return null;
+}
+
+function dismissHomeV2Frame() {
+  showV2App("");
+}
+
+function acceptDesktopEscape(context, data) {
+  if (!data || data.type !== "home:dismiss-v2-frame") return false;
+  if (!context || context.kind !== "shell-frame" || context.targetId !== "home-gui") {
+    return false;
+  }
+  const keys = Object.keys(data).sort().join(",");
+  if (keys !== "homeToken,type") return false;
+  dismissHomeV2Frame();
+  return true;
+}
+
+function onHomeV2FrameEscape(event) {
+  if (!shownV2App || !homeV2Frame || homeV2Frame.hidden) return;
+  if (!event || event.key !== "Escape") return;
+  // Let the open picker or confirmation receive its native cancel event.
+  if (homeV2Frame.querySelector?.("dialog[open]")) return;
+  if (typeof event.preventDefault === "function") event.preventDefault();
+  dismissHomeV2Frame();
+}
+
+function bindHomeV2FrameDismiss() {
+  if (!homeV2Frame || homeV2Frame.dataset.v2Dismiss === "bound") return;
+  homeV2Frame.dataset.v2Dismiss = "bound";
+  const close = homeV2CloseButton(homeV2Frame);
+  if (close && typeof close.addEventListener === "function") {
+    close.addEventListener("click", () => {
+      dismissHomeV2Frame();
+    });
+  }
+  if (typeof homeV2Frame.addEventListener === "function") {
+    homeV2Frame.addEventListener("keydown", onHomeV2FrameEscape);
+  }
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("keydown", onHomeV2FrameEscape);
+  }
+}
+
+bindHomeV2FrameDismiss();
 
 function retireLaunchedAppContext(homeToken) {
   const context = launchedAppContexts.get(homeToken);
@@ -659,10 +726,16 @@ async function launchHomeTarget(target, query = {}, { renewHomeToken = "" } = {}
       launchedAppContexts.get(token).pickerOwner = pickerOwner;
     }
   }
-  // A component app draws in the v2 frame. An iframe launch, a renewal, and
-  // a launch with no capsule id leave the frame that is already showing.
-  // Closing that app clears it.
-  if (launched?.attach_kind === "component" && capsuleId) showV2App(capsuleId);
+  // A typed-frame app draws in the v2 frame without an iframe window. An
+  // iframe launch, a renewal, and a launch with no capsule id leave the frame
+  // that is already showing.
+  if (
+    launched?.attach_kind === "component" &&
+    capsuleId &&
+    (!launched.launch_status || launched.launch_status === "launched")
+  ) {
+    showV2App(capsuleId);
+  }
   return launched;
 }
 
@@ -997,6 +1070,9 @@ async function deliverMessageToHomeGuiTargetFrame(target, payload, sender = null
 }
 
 async function openHomeGuiTargetWithPayload(target, payload) {
+  if (target === "documents") {
+    return refuseDocumentsAttachment();
+  }
   requireHomeGuiActive("open target with payload");
   if (await deliverMessageToHomeGuiTargetFrame(target, payload)) {
     return true;
@@ -1875,7 +1951,7 @@ window.addEventListener("message", (event) => {
   }
   if (data.type === "home:app-ready") {
     retireWalletAppUse(context);
-    if (context.kind === "app-frame" && ["documents", "library", "archive-manager", "gba-emulator", "chat-room"].includes(context.targetId) &&
+    if (context.kind === "app-frame" && ["library", "archive-manager", "gba-emulator", "chat-room"].includes(context.targetId) &&
         hasExactMessageKeys(data, ["type", "homeToken"])) {
       postToActiveShell({ type: "home:gui-command", command: "navigation-hint",
         homeToken: context.homeToken, navigation: null });
@@ -1966,13 +2042,13 @@ window.addEventListener("message", (event) => {
   if (data.type === "home:launch-target") {
     const requestId = typeof data.requestId === "string" ? data.requestId.trim() : "";
     const target = typeof data.target === "string" ? data.target.trim() : "";
-    if (context.kind === "app-frame" && ["chat-room", "people", "documents", "assistant", "library",
+    if (context.kind === "app-frame" && ["chat-room", "people", "assistant", "library",
       "creator", "custody", "marketplace", "elacity-player", "elacity-reader"].includes(context.targetId)) {
       const query = data.query;
       const keys = query && typeof query === "object" && !Array.isArray(query) ? Object.keys(query) : null;
       const allowedKeys = {
         "chat-room": ["conversation_id"], people: [], assistant: [],
-        documents: ["doc", "objectUri"], library: ["uri", "pickerRequestId"],
+        library: ["uri", "pickerRequestId"],
         creator: [], custody: [], marketplace: [],
         "elacity-player": ["mint_id"], "elacity-reader": ["mint_id"],
       }[context.targetId];
@@ -2063,6 +2139,9 @@ window.addEventListener("message", (event) => {
     launchHomeTarget(target, query, { renewHomeToken })
       .then((launched) => replyToShellRequest(event, requestId, launched))
       .catch((error) => replyToShellRequest(event, requestId, null, error));
+    return;
+  }
+  if (acceptDesktopEscape(context, data)) {
     return;
   }
   if (data.type === "home:request-unlock") {
@@ -2453,7 +2532,7 @@ window.addEventListener("message", (event) => {
 });
 
 function relayHomeNavigation(context, data) {
-  if (context.kind !== "app-frame" || !["documents", "library", "archive-manager", "gba-emulator", "chat-room"].includes(context.targetId) ||
+  if (context.kind !== "app-frame" || !["library", "archive-manager", "gba-emulator", "chat-room"].includes(context.targetId) ||
       !hasExactMessageKeys(data, ["type", "homeToken", "requestId", "documentNonce", "sequence", "phase", "query"]) ||
       ![data.requestId, data.documentNonce].every((value) => typeof value === "string" && /^[A-Za-z0-9-]{1,64}$/.test(value)) ||
       !Number.isSafeInteger(data.sequence) || data.sequence < 0 ||
@@ -3187,7 +3266,18 @@ function scheduleHomeEventPoll(delayMs) {
   );
 }
 
-const homeV2Frame = document.getElementById("home-v2-frame");
+async function pressHomeV2Frame({ app, revision, action }) {
+  const headers = { "content-type": "application/json" };
+  if (homeAuthorityToken) headers["x-elastos-home-token"] = homeAuthorityToken;
+  const response = await fetch("/api/apps/home/press", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ app, revision, action }),
+  });
+  const text = response.status === 204 ? "" : await response.text().catch(() => "");
+  return { ok: response.ok, status: response.status, text };
+}
+
 if (homeV2Frame) {
   const sendFrameInput = (kind, body) => fetchJson("/api/apps/home/frame/" + kind, {
     method: "POST",
@@ -3197,13 +3287,17 @@ if (homeV2Frame) {
   });
   startHomeFrame(homeV2Frame, (signal) => {
     const app = homeV2Frame.dataset.app || "";
-    if (!app) return Promise.resolve({ nodes: [] });
+    if (!app) return Promise.resolve({ revision: 0, nodes: [] });
     return fetchJson("/api/apps/home/frame?app=" + encodeURIComponent(app), { signal });
   }, 2000, {
     checkAuthority: createHomeAuthorityCheck,
-    press: (body) => sendFrameInput("press", body),
+    press: pressHomeV2Frame,
     submit: (body) => sendFrameInput("submit", body),
     picker: (body) => sendFrameInput("picker", body),
+    status: homeV2FrameStatus,
+    onRefresh: (repoll) => {
+      refreshV2Frame = repoll;
+    },
     setInterval: (callback, delay) => window.setInterval(callback, delay),
     setTimeout: (callback, delay) => window.setTimeout(callback, delay),
     clearTimeout: (timer) => window.clearTimeout(timer),

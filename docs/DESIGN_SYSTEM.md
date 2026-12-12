@@ -9,9 +9,9 @@ first-party palettes rather than one global token package.
   [Home GUI](../capsules/home-gui/browser/style.css) define the same core roles
   with dark glass, neutral text, and ElastOS orange. Either surface can render
   independently.
-- [Chat Room](../capsules/chat-room/browser/style.css) and the
-  [Documents page](../capsules/documents/browser/index.html)
-  share the lavender content palette.
+- [Chat Room](../capsules/chat-room/browser/style.css) uses the lavender content palette.
+  [Documents](../capsules/documents/src/lib.rs) supplies typed blocks that
+  [Home renders](../capsules/home/browser/home-frame.js) with Home controls.
 - [Inbox](../capsules/inbox/browser/index.html),
   [Library](../capsules/library/browser/library.css), and
   [System](../capsules/system/browser/style.css) use related neutral utility
