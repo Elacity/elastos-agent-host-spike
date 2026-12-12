@@ -736,6 +736,16 @@ fn columns() -> Vec<TrustColumn> {
         },
         TrustColumn {
             file: "elastos-server/src/runtime.rs",
+            function: "start_resident_by_bundle_observed",
+            call: "component.load_admitted",
+            class: "n/a",
+            trust_root: "staged-cid",
+            verified_when: "at-stage-and-start",
+            evidence: ["component.l", "oad_admitted"].concat(),
+            os_path: "",
+        },
+        TrustColumn {
+            file: "elastos-server/src/runtime.rs",
             function: "start_loaded",
             call: "provider.start",
             class: "n/a",
@@ -1764,9 +1774,13 @@ fn trust_columns_cover_each_loader_and_bind_to_source() {
             "empty source evidence: {:?}",
             (column.file, column.function, column.call)
         );
-        if column.function == "spawn_confined_model_with_engine_bundle" {
-            // This historical loader must stay absent, not just stop spawning.
-            assert!(!code.contains("fn spawn_confined_model_with_engine_bundle("));
+        // This historical row keeps its former trust columns and proves that
+        // the removed wrapper stays absent instead of binding a live call.
+        if column.file == "elastos-runtime/src/provider/bridge.rs"
+            && column.function == "spawn_confined_model_with_engine_bundle"
+            && column.call == "command"
+        {
+            assert!(!code.contains(column.function), "retired wrapper returned");
             continue;
         }
         let expression = column.evidence.split(';').next().unwrap();
@@ -2105,8 +2119,8 @@ fn trust_column_counts_and_chokepoint_queue() {
     // The worker adds one caller-pinned launch row and reclassifies one signed row.
     // Terminal adds two exec rows and checks the existing command/spawn rows.
     // All four are checked at each start; the existing two leave the gate queue.
-    // Slice 4 pins the VM helper executables. The numbers below are the merged
-    // columns() list: main's rows plus this PR's signed helper rows.
+    // Resident bundle starts add one staged-cid component.load_admitted row.
+    // Slice 4 pins the VM helper executables.
     // Windows moves the ten signed-start rows
     // (three own-command, two managed-runtime, five update-runtime) from
     // release-signature and at-every-start to trust root none. Only the five
@@ -2121,10 +2135,10 @@ fn trust_column_counts_and_chokepoint_queue() {
     // from none/never to release-signature/at-every-start on both platforms.
     // The two VM rows stay class n/a, so the gate queue is unchanged.
     assert_eq!(roots.get("caller-pinned-checksum"), Some(&2));
-    assert_eq!(columns.len(), 138);
+    assert_eq!(columns.len(), 139);
     assert_eq!(roots.get("fixed-os-tool"), Some(&6));
     assert_eq!(times.get("fixed-absolute-path"), Some(&6));
-    assert_eq!(classes.get("n/a"), Some(&65));
+    assert_eq!(classes.get("n/a"), Some(&66));
     assert_eq!(classes.get("os-tool"), Some(&9));
     assert_eq!(classes.get("other"), Some(&40));
     assert_eq!(classes.get("own-binary"), Some(&5));
@@ -2150,7 +2164,7 @@ fn trust_column_counts_and_chokepoint_queue() {
         roots.get("release-signature or source Home dev-pinned image"),
         Some(&1)
     );
-    assert_eq!(roots.get("staged-cid"), Some(&8));
+    assert_eq!(roots.get("staged-cid"), Some(&9));
     assert_eq!(roots.get("OS-owned /etc/shells class"), Some(&2));
     assert_eq!(
         roots.get("release-signature or OS-owned /etc/shells class"),
@@ -2167,7 +2181,7 @@ fn trust_column_counts_and_chokepoint_queue() {
         assert_eq!(times.get(update_runtime_verified_when()), Some(&5));
     }
     assert_eq!(times.get("at-install-only"), Some(&7));
-    assert_eq!(times.get("at-stage-and-start"), Some(&9));
+    assert_eq!(times.get("at-stage-and-start"), Some(&10));
     assert_eq!(times.get("never"), Some(&36));
     #[cfg(not(windows))]
     assert_eq!(to_gate, 18);
