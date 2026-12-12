@@ -7002,7 +7002,14 @@ mod tests {
             interrupt(&data, &binary, &new_key, true);
             recover_pending_installation(&data).unwrap();
             assert_eq!(files(fixture.path(), true), old_install);
-            let version = std::process::Command::new(&binary)
+            let recovered = candidates.path().join("recovered/elastos");
+            std::fs::create_dir_all(recovered.parent().unwrap()).unwrap();
+            crate::test_support::write_from_child(
+                &recovered,
+                std::fs::read(&binary).unwrap(),
+                0o755,
+            );
+            let version = std::process::Command::new(&recovered)
                 .arg("--version")
                 .output()
                 .unwrap();
