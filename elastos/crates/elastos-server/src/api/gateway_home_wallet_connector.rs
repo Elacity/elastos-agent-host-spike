@@ -379,12 +379,26 @@ pub(super) async fn home_wallet_connector_approval_handoff(
                 "connector_id": input.connector_id,
                 "request_id": request_id,
                 "handoff": handoff,
-                "evm_chains": wallet_connector_evm_chains(),
+                "evm_chains": home_add_chain_descriptors(),
             }))
             .into_response()
         }
         Err(err) => system_error_response(err),
     }
+}
+
+// Only trusted Home supplies RPC addresses to wallet_addEthereumChain.
+fn home_add_chain_descriptors() -> [serde_json::Value; 2] {
+    let mut chains = wallet_connector_evm_chains();
+    for chain in &mut chains {
+        let url = match chain["chainId"].as_str() {
+            Some("0x14") => "https://api.elastos.io/esc",
+            Some("0x2105") => "https://mainnet.base.org",
+            _ => continue,
+        };
+        chain["rpcUrls"] = json!([url]);
+    }
+    chains
 }
 
 pub(super) async fn home_wallet_connector_approval_complete(
@@ -563,4 +577,25 @@ fn validate_home_wallet_connector_handoff(
         _ => anyhow::bail!("unknown injected-wallet connector"),
     }
     Ok(())
+}
+
+#[test]
+fn home_add_chain_descriptors_keep_rpc_urls() {
+    assert_eq!(
+        json!(home_add_chain_descriptors()),
+        json!([
+            {
+                "chainId": "0x14",
+                "chainName": "Elastos Smart Chain",
+                "nativeCurrency": {"name": "ELA", "symbol": "ELA", "decimals": 18},
+                "rpcUrls": ["https://api.elastos.io/esc"]
+            },
+            {
+                "chainId": "0x2105",
+                "chainName": "Base",
+                "nativeCurrency": {"name": "Ether", "symbol": "ETH", "decimals": 18},
+                "rpcUrls": ["https://mainnet.base.org"]
+            }
+        ])
+    );
 }
