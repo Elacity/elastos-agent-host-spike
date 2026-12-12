@@ -181,7 +181,14 @@ class PlatformArtifactExportTest(unittest.TestCase):
                     manifest = json.loads((source / "capsule.json").read_text())
                     members = ["capsule.json"] + [f'{manifest["icon"]}/icon-{size}.png' for size in (32, 64, 128, 256)]
                     with tarfile.open(archive_path) as archive:
-                        for member in members:
+                        packaged = archive.extractfile(f"{name}/capsule.json").read()
+                        compatible = json.loads(packaged)
+                        authority = compatible["authority"]
+                        self.assertLessEqual(set(authority), {"reason", "capabilities", "audit_events"})
+                        manifest["authority"].pop("rights", None)
+                        self.assertEqual(compatible, manifest)
+                        self.assertEqual(packaged, (json.dumps(manifest, indent=2) + "\n").encode())
+                        for member in members[1:]:
                             self.assertEqual(archive.extractfile(f"{name}/{member}").read(), (source / member).read_bytes())
 
     def test_direct_asset_publication_attaches_cids_after_preparation(self):

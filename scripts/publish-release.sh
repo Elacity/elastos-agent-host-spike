@@ -564,6 +564,14 @@ build_packaged_provider_capsule_metadata_archive() {
     mkdir -p "${stage_root}/${capsule_name}" "$archive_dir" || return
 
     copy_release_source_file "${capsule_dir}/capsule.json" "${stage_root}/${capsule_name}/capsule.json" || return
+    # The updating controller can be 2.0.2; the signed Runtime owns helper rights.
+    python3 - "${stage_root}/${capsule_name}/capsule.json" <<'PYCOMPAT' || return
+import json, pathlib, sys
+path = pathlib.Path(sys.argv[1])
+manifest = json.loads(path.read_bytes())
+manifest.get("authority", {}).pop("rights", None)
+path.write_bytes((json.dumps(manifest, indent=2) + "\n").encode("utf-8"))
+PYCOMPAT
     for size in 32 64 128 256; do
         source="${capsule_dir}/${icon_dir}/icon-${size}.png"
         [[ -f "$source" ]] || die "${capsule_name} provider capsule icon missing: ${icon_dir}/icon-${size}.png"

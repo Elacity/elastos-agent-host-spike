@@ -18,7 +18,22 @@
         "operations": ["networks", "status", "block_number", "sync_health", "balance", "transaction", "receipt", "proof", "erc1271_is_valid_signature", "prepare_transaction", "broadcast_transaction", "node_lifecycle"]
       }
     ],
-    "audit_events": ["chain.read", "chain.status", "chain.rights_read", "chain.proof", "chain.broadcast", "chain.node_lifecycle"]
+    "audit_events": ["chain.read", "chain.status", "chain.rights_read", "chain.proof", "chain.broadcast", "chain.node_lifecycle"],
+    "rights": [
+      {
+        "id": "storage",
+        "rules": [
+          "(allow file-read* (literal (param \"STORAGE_PARENT\")))",
+          "(allow file-read* file-write* (subpath (param \"STORAGE_ROOT\")))"
+        ]
+      },
+      {
+        "id": "bound-executable",
+        "rules": [
+          "(allow process-exec (literal (param \"PROVIDER_EXECUTABLE\")))"
+        ]
+      }
+    ]
   },
   "interfaces": [
     {
