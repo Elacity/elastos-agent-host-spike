@@ -7,6 +7,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import assert from "node:assert/strict";
+import { withBrowserLaunchRecovery } from "./lib/browser-launch-recovery.mjs";
 import {
   currentVersion,
   denyWithoutGrant,
@@ -162,8 +163,9 @@ function playwrightSpecifier() {
   ).href;
 }
 
-const imported = await import(playwrightSpecifier());
-const { chromium } = imported.default || imported;
+// The Playwright entry is CommonJS, so its exports arrive as the default.
+const { default: playwright } = await import(playwrightSpecifier());
+const { chromium } = withBrowserLaunchRecovery(playwright);
 const browser = await chromium.launch({ headless: true });
 const page = await browser.newPage({ viewport: { width: 1100, height: 800 } });
 const pageErrors = [];

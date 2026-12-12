@@ -71,7 +71,7 @@ if [[ -z "$BUSYBOX" ]]; then
 fi
 [[ -n "$BUSYBOX" && -x "$BUSYBOX" ]] \
     || die "no static busybox found; pass --busybox <path> (install busybox-static)"
-file "$BUSYBOX" | grep -Eq "statically linked|static-pie linked" \
+file "$BUSYBOX" | grep -E "statically linked|static-pie linked" >/dev/null \
     || die "busybox is not static: ${BUSYBOX}"
 
 APPLETS="$("$BUSYBOX" --list 2>/dev/null || true)"

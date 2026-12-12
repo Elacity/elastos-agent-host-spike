@@ -3,6 +3,7 @@
 import http.client
 import io
 import json
+import os
 import re
 import socket
 import subprocess
@@ -137,21 +138,19 @@ def timing_spread(records, expected_runs):
 
 
 def owned_engine(rows, gateway_pid, data):
-    """Observe only the installed provider's guard child in this live Home."""
+    """Observe the engine copy launched by this macOS Runtime's watcher."""
+    roots = {str(data), os.path.realpath(data)}
+    copies = re.compile(r"(?:" + "|".join(re.escape(root) for root in roots)
+                        + r")/provider-copies/elastos-provider-[A-Za-z0-9]{6}/provider")
+    # The watcher and engine have separate verified copies under this Home.
+    engine_copy = re.compile(copies.pattern + r" -m ")
     for pid, (parent, command) in rows.items():
-        if not command.startswith(str(data) + "/") or "/llama-server -m " not in command:
+        watcher = rows.get(parent)
+        if (not watcher or watcher[0] != gateway_pid or not copies.fullmatch(watcher[1])
+                or not engine_copy.match(command)):
             continue
-        guard = rows.get(parent)
-        provider = rows.get(guard[0]) if guard else None
-        provider_path = str(data / "bin/model-provider")
-        if not guard or guard[1] != provider_path + " --internal-local-llama-guard":
-            continue
-        if not provider or not (provider[1] == provider_path or provider[1].startswith(provider_path + " ")):
-            continue
-        if provider[0] != gateway_pid:
-            continue
-        host = re.search(r"--host\s+(/\S+\.engine\.sock)\s+--ctx-size", command)
-        alias = re.search(r"--alias\s+([0-9a-f]{32})(?:\s|$)", command)
+        host = re.search(r"\s--host\s+(/\S*/engine\.sock)\s+--ctx-size(?:\s|$)", command)
+        alias = re.search(r"\s--alias\s+(engine-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(?:\s|$)", command)
         if host and alias:
             yield pid, host[1], alias[1]
 
@@ -219,7 +218,7 @@ class ModelTimingObserver:
             if len(self.events) >= 512:
                 break
             try:
-                output = subprocess.check_output(["ps", "-axo", "pid=,ppid=,args="], text=True, timeout=1)
+                output = subprocess.check_output(["ps", "-ww", "-axo", "pid=,ppid=,args="], text=True, timeout=1)
                 rows = {}
                 for line in output.splitlines():
                     fields = line.strip().split(None, 2)

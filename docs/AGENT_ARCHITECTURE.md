@@ -472,8 +472,9 @@ approval does not survive the run.
 
 The guest stays up after it submits a plan. It reads the decision through the
 existing status read. The host parks that read for at most 30 seconds, on a
-condition variable, until the row changes, Stop, retire, agents off, or the
-plan expires. The park is inside a Bus call. Time inside a Bus call is not
+Runtime notification, until the row changes, Stop, retire, agents off, or the
+plan expires. The park is inside a Bus call and its timeout can cancel the wait.
+Time inside a Bus call is not
 guest fuel and is not the 10 second compute deadline. The guest repeats the
 read at most 10 times. The plan itself expires 300 seconds after it was
 created. Two guests on one Home may wait at once. A third Start on that Home

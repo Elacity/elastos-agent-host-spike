@@ -15,7 +15,7 @@ instance to its component hash.
 component_sha256: unpublished
 component_artifact: none
 core_module_lab_cid: lab-cid:sha256:9ca715378b264e54614d2a231ee4d8e58e6a145873c55291fd02066aaf57f930
-bridge_entry: none
+bridge_entry: bridge_envelope
 agent_host_component: gap
 agent_host_world: product-capsule-v1
 agent_host_entrypoint: agent-host.component.wasm
@@ -40,13 +40,12 @@ tree has no `*.wasm` under `lab/wasm-capsule/`.
 
 ## Bridge entry
 
-`lab/agent-conformance/standin-runtime/mod.rs` has no public synchronous
-`StandIn` method whose parameters after the receiver are
-`(&str, &str, Option<&str>)` and whose return type is
-`Result<String, String>`. The nearest method, `authorise`, takes
-`Caller<'_>` and `request_id: &str` and returns
-`Result<(), (u16, String)>`, so it is not the hostcall shape. A new unrelated
-`StandIn` method leaves the bridge entry at none.
+`lab/agent-conformance/standin-runtime/mod.rs` defines `bridge_envelope`
+as the only public synchronous `StandIn` method with parameters
+`(&str, &str, Option<&str>)` after the receiver and return type
+`Result<String, String>`. It is a lab hostcall, not a route. An unrelated
+method leaves this entry unchanged. A second matching method makes it
+ambiguous.
 
 ## Agent Host component
 

@@ -287,7 +287,8 @@ def load(path=DATA):
 # covered by this runner's own search. The lists and their targets:
 # - capsules/model-provider/falsifiers.json: the model provider's
 #   src/local_memory.rs, src/journal.rs, src/contract.rs, src/state.rs,
-#   tests/process.rs, src/local_llama.rs and src/adapters.rs.
+#   tests/process.rs, src/local_llama.rs, src/adapters.rs and the shared
+#   elastos/crates/elastos-common/src/local_engine.rs.
 #   tests/process.rs is named here because the model list's MP30-MP36 and
 #   MP38 edit it: MP30, MP31 and MP34 change the relay request, MP33 sends it
 #   a second time, MP32 changes the record of a closed provider socket, MP35
@@ -385,6 +386,7 @@ PROVIDER_TARGETS = (
     "lab/wasm-capsule/tests/lab_cid.rs",
     "capsules/model-provider/src/state.rs",
     "capsules/model-provider/tests/process.rs",
+    "elastos/crates/elastos-common/src/local_engine.rs",
     "capsules/model-provider/src/local_llama.rs",
     "capsules/model-provider/src/adapters.rs",
     "lab/agent-conformance/fixtures/granted-bytes.txt",
@@ -2175,7 +2177,8 @@ def a_killed_provider_edit_is_recovered():
     # commands two-capsule-run, useful-task and plan-approval are crate-table
     # rows, not targets. Their original bytes are written in the
     # isolated tree, never read from the real lab or crates.
-    synthetic = ("../../capsules/model-provider/tests/confine/main.rs",
+    synthetic = ("../../capsules/model-provider/src/local_memory.rs",
+                 "../../capsules/model-provider/tests/confine/main.rs",
                  "../../capsules/model-provider/tests/process.rs",
                  "../../capsules/did-provider/src/main.rs",
                  "../../capsules/did-provider/confine.sb",

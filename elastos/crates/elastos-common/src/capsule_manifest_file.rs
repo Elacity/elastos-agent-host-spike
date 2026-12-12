@@ -80,7 +80,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn fifo_manifest_is_refused_without_waiting() {
+    fn manifest_read_refuses_non_regular_files() {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
         use std::sync::mpsc;
@@ -115,7 +115,7 @@ mod tests {
     }
 
     #[test]
-    fn manifest_growth_after_metadata_is_refused() {
+    fn manifest_read_is_bounded() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("capsule.json");
         std::fs::write(&path, b"{}").unwrap();
@@ -149,7 +149,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn symlink_swapped_after_path_check_is_refused() {
+    fn manifest_read_checks_the_opened_file() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("target.json");
         let path = dir.path().join("capsule.json");
@@ -169,7 +169,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn fifo_swapped_after_path_check_is_refused() {
+    fn manifest_read_checks_the_opened_file_type() {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
         use std::sync::mpsc;

@@ -88,6 +88,7 @@ fn microvm_manifest(name: &str) -> CapsuleManifest {
         model_content: None,
         agent: None,
         asks: Vec::new(),
+        access: None,
         signature: None,
     }
 }

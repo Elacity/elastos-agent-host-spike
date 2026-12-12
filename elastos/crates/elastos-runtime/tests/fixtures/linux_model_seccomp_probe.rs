@@ -1,22 +1,23 @@
 // Stand-in model provider for the Linux model-provider launch route test. It
 // answers each request line and records the kernel state it inherited in
-// `<its own executable path>.observed`, one `name=value` line per observation:
-// `no_new_privs`, `seccomp` mode, and `inet_socket`. Each line holds the raw
-// value, so a red run names the check that failed.
+// `<Init journal_dir>/observed`, one `name=value` line per observation:
+// `provider_pid` and `inet_socket`. Runtime reads the child's kernel status
+// from /proc while it is alive; the provider has no prctl observation grant.
 //
-// The report path comes from the probe's own executable path, so no process
-// variable selects it. The probe is built with a bare `rustc` (no crates), so it
+// Init selects the confined journal path. The probe publishes the complete
+// report before it acknowledges Init. It is built with bare `rustc`, so it
 // reaches the kernel through raw syscalls.
 use std::io::{self, BufRead as _, Write as _};
 
-const SYS_PRCTL: i64 = if cfg!(target_arch = "x86_64") { 157 } else { 167 };
-const SYS_SOCKET: i64 = if cfg!(target_arch = "x86_64") { 41 } else { 198 };
+const SYS_SOCKET: i64 = if cfg!(target_arch = "x86_64") {
+    41
+} else {
+    198
+};
 const SYS_CLOSE: i64 = if cfg!(target_arch = "x86_64") { 3 } else { 57 };
-const PR_GET_NO_NEW_PRIVS: i64 = 39;
-const PR_GET_SECCOMP: i64 = 21;
 const AF_INET: i64 = 2;
 const SOCK_STREAM: i64 = 1;
-const EPERM: i64 = 1;
+const EACCES: i64 = 13;
 
 #[cfg(target_arch = "x86_64")]
 unsafe fn syscall(number: i64, a: i64, b: i64, c: i64, d: i64) -> i64 {
@@ -55,32 +56,45 @@ unsafe fn syscall(number: i64, a: i64, b: i64, c: i64, d: i64) -> i64 {
 }
 
 /// The three kernel observations, each as `<name>=<value>`. A refused AF_INET
-/// socket reports `EPERM`; any other errno or an open socket reports its number.
+/// socket reports `EACCES`; any other errno or an open socket reports its number.
 fn observations() -> String {
-    let no_new_privs = unsafe { syscall(SYS_PRCTL, PR_GET_NO_NEW_PRIVS, 0, 0, 0) };
-    let seccomp = unsafe { syscall(SYS_PRCTL, PR_GET_SECCOMP, 0, 0, 0) };
     let fd = unsafe { syscall(SYS_SOCKET, AF_INET, SOCK_STREAM, 0, 0) };
     if fd >= 0 {
         unsafe { syscall(SYS_CLOSE, fd, 0, 0, 0) };
     }
-    let inet = if fd == -EPERM {
-        "EPERM".to_string()
+    let inet = if fd == -EACCES {
+        "EACCES".to_string()
     } else {
         fd.to_string()
     };
-    format!("no_new_privs={no_new_privs}\nseccomp={seccomp}\ninet_socket={inet}\n")
+    format!("provider_pid={}\ninet_socket={inet}\n", std::process::id())
 }
 
 fn main() {
-    // The route expects NO_NEW_PRIVS=1, seccomp mode 2, AF_INET EPERM.
-    if let Ok(exe) = std::env::current_exe() {
-        let report = exe.with_extension("observed");
-        std::fs::write(report, observations()).unwrap();
-    }
     let stdin = io::stdin();
     let mut stdout = io::stdout();
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
+        if line.contains("\"init\"") {
+            let rest = line
+                .split("\"journal_dir\"")
+                .nth(1)
+                .expect("Init must bind the model-provider journal");
+            let journal = rest
+                .trim_start()
+                .strip_prefix(':')
+                .unwrap()
+                .trim_start()
+                .strip_prefix('"')
+                .unwrap()
+                .split('"')
+                .next()
+                .unwrap();
+            let journal = std::path::Path::new(journal);
+            let pending = journal.join("observed.pending");
+            std::fs::write(&pending, observations()).unwrap();
+            std::fs::rename(pending, journal.join("observed")).unwrap();
+        }
         // The startup route checks the model-provider status contract; every
         // other line gets the plain ok reply.
         let reply = if line.contains("\"status\"") {

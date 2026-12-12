@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { extractTable } from "./check-elastos-bus-wit.mjs";
+import { checkBusWit, extractTable } from "./check-elastos-bus-wit.mjs";
 
-// The nine-interface authority table the v2 WIT world and both Rust
+// The eight-interface authority table the v2 WIT world and both Rust
 // allowlists (componentize tool and runtime admission) must carry.
 const v2AuthorityTable = [
   "elastos:bus/types@2.0.0",
@@ -13,7 +13,6 @@ const v2AuthorityTable = [
   "elastos:bus/clock@2.0.0",
   "elastos:bus/random@2.0.0",
   "elastos:bus/ui@2.0.0",
-  "elastos:bus/credentials@2.0.0",
 ].sort();
 
 const rustTableSource = (entries) => `
@@ -21,6 +20,10 @@ const ALLOWED_BUS_V2_INTERFACES: &[&str] = &[
 ${entries.map((entry) => `    "${entry}",`).join("\n")}
 ];
 `;
+
+test("the Bus v2 gate reads the encoder allowlist the componentize tool includes", () => {
+  checkBusWit();
+});
 
 test("extractTable reads every literal in the allowlist slice", () => {
   const source = rustTableSource(v2AuthorityTable);

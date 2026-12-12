@@ -3,9 +3,9 @@
 // with elastos_bus_v2_wit_sha256. A guest that names this world carries
 // that digest in wit_world_sha256.
 //
-// A render-only surface shows a typed document. The surface can tell the
-// guest that it opened, that it closed, and that a grant was revoked. It
-// does not send text.
+// A surface shows a typed document and reports declared button actions.
+// It tells the guest when it opens, closes, or a grant is revoked.
+// It does not send text.
 
 package elastos:bus@2.0.0;
 
@@ -24,6 +24,7 @@ interface types {
     grant-revoked(grant-id),
     opened,
     closed,
+    pressed(string),
   }
   record credential { kind: string, signer: string, subject-sha256: string, body: list<u8> }
 }
@@ -42,6 +43,7 @@ interface ui {
   use types.{bus-error, grant-id};
   variant span { plain(string), strong(string), emphasis(string), code(string) }
   record image { grant: grant-id, alt: string }
+  record button { action: string, label: list<span>, grant: option<grant-id> }
   // A block inside a list. Its lists hold spans only, so depth stops at 2.
   variant nested {
     heading(tuple<u8, list<span>>),
@@ -51,6 +53,7 @@ interface ui {
     %list(tuple<bool, list<list<span>>>),
     rule,
     image(image),
+    button(button),
   }
   variant item { spans(list<span>), blocks(list<nested>) }
   variant block {
@@ -61,6 +64,7 @@ interface ui {
     %list(tuple<bool, list<item>>),
     rule,
     image(image),
+    button(button),
   }
   present: async func(document: list<block>) -> result<_, bus-error>;
 }

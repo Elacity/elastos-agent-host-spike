@@ -19,7 +19,10 @@ fn unsupported() -> io::Error {
 }
 
 impl OwnedChild {
-    pub(crate) fn spawn(_command: &mut Command) -> Result<Self> {
+    pub(crate) fn spawn_checked(
+        _command: &mut Command,
+        _executable: crate::setup::verified_executable::VerifiedExecutable,
+    ) -> Result<Self> {
         Err(unsupported().into())
     }
 

@@ -14,7 +14,7 @@
     (export "grant-id" (type (eq $grant-id)))
     (type $event (variant (case "stop-requested") (case "user-input" (list u8))
       (case "message" (list u8)) (case "grant-revoked" $grant-id)
-      (case "opened") (case "closed")))
+      (case "opened") (case "closed") (case "pressed" string)))
     (export "event" (type (eq $event)))))
   (alias export $types "bus-error" (type $error))
   (alias export $types "event" (type $event))

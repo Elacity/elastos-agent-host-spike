@@ -71,6 +71,7 @@ pub struct TrustedSource {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TrustedSourcesConfig {
+    #[serde(default)]
     pub schema: String,
     #[serde(default)]
     pub default_source: String,
@@ -149,10 +150,32 @@ fn write_trusted_sources(data_dir: &Path, config: &TrustedSourcesConfig) -> anyh
 }
 
 pub fn load_trusted_sources(data_dir: &std::path::Path) -> anyhow::Result<TrustedSourcesConfig> {
+    load_trusted_sources_with_policy(data_dir, false)
+}
+
+pub(crate) fn load_catalogue_sources(data_dir: &Path) -> anyhow::Result<TrustedSourcesConfig> {
+    load_trusted_sources_with_policy(data_dir, true)
+}
+
+fn load_trusted_sources_with_policy(
+    data_dir: &Path,
+    catalogue: bool,
+) -> anyhow::Result<TrustedSourcesConfig> {
     let path = trusted_sources_path(data_dir);
     if path.exists() {
-        let data = std::fs::read_to_string(&path)?;
-        let mut config: TrustedSourcesConfig = serde_json::from_str(&data)?;
+        // Catalogue presentation can read a linked source, but still checks
+        // the resolved file. Installed starts open the original path no-follow.
+        let path = if catalogue {
+            path.canonicalize()?
+        } else {
+            path
+        };
+        #[cfg(unix)]
+        let mut config: TrustedSourcesConfig = serde_json::from_value(
+            elastos_runtime::provider::installed_release::read_sources(&path)?,
+        )?;
+        #[cfg(windows)]
+        let mut config: TrustedSourcesConfig = serde_json::from_slice(&std::fs::read(&path)?)?;
         if config.schema.is_empty() {
             config.schema = "elastos.trusted-sources/v1".to_string();
         }

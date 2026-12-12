@@ -1,5 +1,6 @@
 //! Common types and utilities for ElastOS
 
+pub mod access_proof;
 pub mod browser_protocol;
 #[cfg(unix)]
 pub mod browser_vm_seed;
@@ -17,18 +18,22 @@ pub mod capsule_manifest_file;
 pub mod chat_protocol;
 mod cid_form;
 pub mod collaboration_protocol;
+mod did_shape;
+pub mod document_model;
 pub mod elf_needed;
 mod error;
 mod free_space;
 pub mod host_memory;
+pub mod local_engine;
 pub mod localhost;
 mod manifest;
 #[cfg(unix)]
 pub mod owned_removal;
 mod pinned_manifest;
 #[cfg(unix)]
+pub mod process_identity;
+#[cfg(unix)]
 pub mod process_lifetime;
-pub mod protected_content;
 #[cfg(unix)]
 #[rustfmt::skip]
 pub mod resolv;
@@ -37,13 +42,15 @@ pub mod test_fixtures;
 pub mod timestamp;
 mod types;
 
+pub use access_proof::{AccessProof, AccessProofError};
 pub use cid_form::cid_form;
+pub use did_shape::{parse_did_shape, DidShape, DidShapeError, MAX_DID_LEN};
 pub use error::{ElastosError, Result};
 pub use free_space::{require_free_space, NotEnoughFreeSpace, FREE_SPACE_RESERVE_BYTES};
 pub use manifest::{
     elastos_bus_v1_wit_sha256, elastos_bus_v2_wit_sha256, validate_model_content_path,
-    AffordanceApprovalMode, AffordanceAuditMode, AffordanceRisk, AgentDeclaration, AgentKind,
-    AskAction, AuthorityBound, CapsuleAffordanceDescriptor, CapsuleExecution,
+    AccessPolicy, AffordanceApprovalMode, AffordanceAuditMode, AffordanceRisk, AgentDeclaration,
+    AgentKind, AskAction, AuthorityBound, CapsuleAffordanceDescriptor, CapsuleExecution,
     CapsuleInterfaceDescriptor, CapsuleManifest, CapsuleProjection, CapsuleRequirement,
     CapsuleRole, CapsuleRuntimeAbi, CapsuleType, CapsuleWindowPolicy, ManifestAsk, MicroVmConfig,
     ModelContentMetadata, Permissions, ProviderAuthority, ProviderCapabilitySchema,

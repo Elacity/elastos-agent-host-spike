@@ -47,7 +47,6 @@ async fn sweep_host_interfaces() -> Result<(), BusError> {
 
     let _now = elastos::bus::clock::now_ms();
     let _random = elastos::bus::random::fill(8);
-    let _credentials = elastos::bus::credentials::presented();
 
     // The async authority calls: each one is refused in the test environments,
     // and each refusal is dropped on the floor. The capability request names

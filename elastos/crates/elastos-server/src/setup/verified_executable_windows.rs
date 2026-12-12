@@ -14,6 +14,10 @@ impl VerifiedExecutable {
         Err(super::windows_unsupported("Verified executable start"))
     }
 
+    pub(crate) fn prepare_in_place(_path: &Path, _checksum: &str) -> Result<Self> {
+        Err(super::windows_unsupported("Verified executable start"))
+    }
+
     pub(crate) fn unchecked(_path: &Path) -> Result<Self> {
         Err(super::windows_unsupported("Unchecked executable start"))
     }

@@ -99,11 +99,13 @@ fn compile_hosted_probe(base: &Path) -> anyhow::Result<std::path::PathBuf> {
 /// Sends one hosted effect through the production confined model spawn.
 /// The returned text is the broker reply the child read.
 pub(crate) async fn forward_hosted_text_for_test(
-    data_dir: &Path,
+    dir: &Arc<tempfile::TempDir>,
     runs_create: &serde_json::Value,
     run_id: &str,
     request_id: &str,
 ) -> anyhow::Result<String> {
+    let heavy = crate::test_support::enter_heavy_test().await;
+    let data_dir = dir.path();
     let base = data_dir.canonicalize()?;
     let binary = compile_hosted_probe(&base)?;
     let journal = base.join("providers/model-provider/journal");
@@ -112,13 +114,19 @@ pub(crate) async fn forward_hosted_text_for_test(
         extra: serde_json::json!({
             "offers": [],
             "journal_dir": journal,
+            "runtime_provider_authority": probe_authority(),
         }),
         ..Default::default()
     };
     let checked = crate::test_support::fixture_executable(&binary);
     let mut attempts = 0u32;
     let spawned = loop {
-        match ProviderBridge::spawn_confined_model(&checked, config.clone()).await {
+        match crate::test_support::on_provider_runtime(ProviderBridge::spawn_confined_model(
+            &checked,
+            config.clone(),
+        ))
+        .await
+        {
             Err(BridgeError::Spawn(error))
                 if error.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 40 =>
             {
@@ -131,6 +139,12 @@ pub(crate) async fn forward_hosted_text_for_test(
     let (bridge, _, _, confined_config, listener) =
         spawned.map_err(|err| anyhow::anyhow!("confined model spawn failed: {err}"))?;
     let bridge = Arc::new(bridge);
+    let settling = bridge.clone();
+    let dir_hold = dir.clone();
+    heavy.keep_until_released(dir_hold);
+    heavy.on_release(async move {
+        settling.shutdown().await.expect("test provider cleanup");
+    });
     if let Err(err) = super::start(listener, bridge.clone(), data_dir.to_path_buf()) {
         let _ = bridge.shutdown().await;
         anyhow::bail!("hosted broker did not start: {err}");
@@ -188,4 +202,94 @@ pub(crate) async fn forward_hosted_text_for_test(
         anyhow::bail!("hosted probe status does not match the broker reply");
     }
     Ok(reply)
+}
+
+fn probe_authority() -> serde_json::Value {
+    let manifest: serde_json::Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../capsules/model-provider/capsule.json"
+    )))
+    .unwrap();
+    manifest["authority"].clone()
+}
+
+#[tokio::test]
+async fn s3_h_hosted_literal_listener_registry_and_refresh_forward() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let root = tempfile::tempdir_in("/private/tmp").unwrap();
+    let base = root.path().canonicalize().unwrap();
+    let binary = compile_hosted_probe(&base).unwrap();
+    let checked = crate::test_support::fixture_executable(&binary);
+    let config = ProviderConfig {
+        base_path: base.to_string_lossy().into_owned(),
+        extra: serde_json::json!({"offers": [], "journal_dir": base.join("providers/model-provider/journal"), "runtime_provider_authority": probe_authority()}),
+        ..Default::default()
+    };
+    let (bridge, sockets, vacant, mut config, listener) =
+        ProviderBridge::spawn_confined_model(&checked, config)
+            .await
+            .unwrap();
+    let literal = config.extra["runtime_hosted_socket"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        listener.local_addr().unwrap().as_pathname(),
+        Some(Path::new(&literal))
+    );
+    let registry = elastos_runtime::provider::ProviderRegistry::new();
+    registry.set_local_model_sockets(sockets, vacant).await;
+    registry.set_hosted_model_socket(literal.clone()).await;
+    bridge.register_local_model_ownership(&registry).await;
+    let responder = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(stream.read_u8().await.unwrap());
+            }
+            let mut body = [0; 2];
+            stream.read_exact(&mut body).await.unwrap();
+            assert_eq!(&body, b"{}");
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nanswer")
+                .await
+                .unwrap();
+        }
+    });
+    for refresh in [false, true] {
+        if refresh {
+            config.extra["runtime_hosted_socket"] = serde_json::Value::Null;
+            registry
+                .apply_local_model_sockets(&mut config)
+                .await
+                .unwrap();
+            assert_eq!(config.extra["runtime_hosted_socket"], literal);
+            assert!(matches!(
+                bridge
+                    .request(ProviderRequest::Init {
+                        config: config.clone()
+                    })
+                    .await
+                    .unwrap(),
+                ProviderResponse::Ok { .. }
+            ));
+        }
+        let response = bridge
+            .request(ProviderRequest::Exists {
+                path: format!("{literal}|offer|run|request|7b7d"),
+                token: String::new(),
+            })
+            .await
+            .unwrap();
+        let ProviderResponse::Ok { data: Some(data) } = response else {
+            panic!("hosted answer missing");
+        };
+        assert_eq!(
+            hex::decode(data["http_reply"].as_str().unwrap()).unwrap(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nanswer"
+        );
+    }
+    bridge.shutdown().await.unwrap();
+    responder.await.unwrap();
 }

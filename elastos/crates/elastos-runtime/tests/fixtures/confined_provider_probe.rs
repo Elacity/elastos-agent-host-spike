@@ -64,7 +64,7 @@ fn reply(line: &str, out: &mut impl Write) -> bool {
                 out.flush().unwrap();
             }
             "ok" => {
-                writeln!(out, "{{\"status\":\"ok\"}}").unwrap();
+                writeln!(out, "{{\"status\":\"ok\",\"data\":{{\"provider\":\"model-provider\",\"protocol_version\":\"elastos.model-provider/v1\",\"offers_ready\":1}}}}").unwrap();
                 out.flush().unwrap();
             }
             other => panic!("unknown confined probe mode: {other}"),
