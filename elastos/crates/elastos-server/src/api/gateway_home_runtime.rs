@@ -132,22 +132,26 @@ pub(super) async fn home_launch(
         .await
     };
     let installed_target = state.data_dir.join("capsules").join(target).exists();
+    let mut local_frame = false;
     if target_summary.is_none() || installed_target {
         // Missing packages require materialization. Installed capsules retain
         // their launchability decision; signed releases still verify below.
         let required = target_summary.is_none() && !installed_target;
-        ensure_home_target_package(&state.data_dir, target, required)
-            .await
-            .map_err(home_target_package_error)?;
-        target_summary = {
-            let data = state.data_dir.clone();
-            let target = target.to_string();
-            let platform = platform.to_string();
-            blocking_capsule_inventory(move || {
-                home_launch_target_for_platform(&data, &target, &platform)
-            })
-            .await
-        };
+        match ensure_home_target_package(&state.data_dir, target, required).await {
+            Ok(()) => {
+                let data = state.data_dir.clone();
+                let target = target.to_string();
+                let platform = platform.to_string();
+                target_summary = blocking_capsule_inventory(move || {
+                    home_launch_target_for_platform(&data, &target, &platform)
+                })
+                .await;
+            }
+            Err(err) if runtime_owns_local_frame(target_summary.as_ref(), &err) => {
+                local_frame = true;
+            }
+            Err(err) => return Err(home_target_package_error(err)),
+        }
     }
 
     let Some(target_summary) = target_summary else {
@@ -217,14 +221,20 @@ pub(super) async fn home_launch(
         }
     }
 
-    let launch = launch_runtime_backed_home_target(
-        &state.data_dir,
-        target_summary.target.as_str(),
-        &context,
-        document.as_ref(),
-    )
-    .await
-    .map_err(home_package_error)?;
+    let launch = if local_frame {
+        // Runtime checks the walked component's signature, requirements and
+        // install CID. Its refusal is a failed launch with an empty route.
+        launch_runtime_home_target(&state.data_dir, target, &context, document.as_ref(), true).await
+    } else {
+        launch_runtime_backed_home_target(
+            &state.data_dir,
+            target_summary.target.as_str(),
+            &context,
+            document.as_ref(),
+        )
+        .await
+        .map_err(home_package_error)?
+    };
     let executable_actor = target_summary
         .viewer
         .as_deref()
@@ -602,6 +612,21 @@ pub(super) fn apply_room_access(
     summary.browser_access_block_reason = access.block_reason;
 }
 
+pub(super) fn runtime_owns_local_frame(
+    summary: Option<&HomeTargetSummary>,
+    err: &anyhow::Error,
+) -> bool {
+    let Some(target) = summary else { return false };
+    target.attach_kind == "component"
+        && target.role == CapsuleRole::App
+        && target.viewer.is_none()
+        && target.route.is_empty()
+        && err
+            .downcast_ref::<crate::setup::CapsuleAdmissionRefused>()
+            .and_then(|refusal| refusal.0.downcast_ref::<crate::setup::LocalCapsuleOnly>())
+            .is_some_and(|local| local.0 == target.target)
+}
+
 pub(super) async fn launch_runtime_backed_home_target(
     data_dir: &FsPath,
     target: &str,
@@ -618,14 +643,15 @@ pub(super) async fn launch_runtime_backed_home_target(
             detail: Some(format!("{err:#}")),
         }));
     }
-    Ok(launch_admitted_runtime_home_target(data_dir, target, context, document_uri).await)
+    Ok(launch_runtime_home_target(data_dir, target, context, document_uri, false).await)
 }
 
-async fn launch_admitted_runtime_home_target(
+async fn launch_runtime_home_target(
     data_dir: &FsPath,
     target: &str,
     context: &HomeLaunchTokenContext,
     document_uri: Option<&crate::documents::AuthorizedDocumentLaunch>,
+    local_frame: bool,
 ) -> Option<GatewayRuntimeLaunchOutcome> {
     let Some(capsule_dir) = resolve_capsule_dir(data_dir, target) else {
         return Some(GatewayRuntimeLaunchOutcome {
@@ -635,6 +661,15 @@ async fn launch_admitted_runtime_home_target(
         });
     };
     let Some(manifest) = crate::api::capsule_inventory::load_capsule_manifest(&capsule_dir, target)
+        .filter(|manifest| {
+            !local_frame
+                || (manifest.role == CapsuleRole::App
+                    && manifest.capsule_type == CapsuleType::Wasm
+                    && crate::api::browser_capsules::is_typed_frame_contract(
+                        manifest.runtime_abi.as_ref(),
+                        manifest.bus_contract.as_deref(),
+                    ))
+        })
     else {
         return Some(GatewayRuntimeLaunchOutcome {
             status: "failed".into(),

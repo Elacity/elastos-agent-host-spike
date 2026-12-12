@@ -1547,6 +1547,26 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn browser_capsules_refuse_linked_inputs_outside_the_home() {
+        use std::os::unix::fs::symlink;
+
+        for input in ["config.toml", "sources.json"] {
+            let (home, _) = signed_browser_fixture(serde_json::json!([]));
+            let outside = tempfile::tempdir().unwrap();
+            let path = home.data.join(input);
+            let target = outside.path().join(input);
+            if input == "sources.json" {
+                fs::rename(&path, &target).unwrap();
+            } else {
+                fs::write(&target, "dev_mode = false").unwrap();
+            }
+            symlink(target, path).unwrap();
+            assert_browser_admission_refusal(&home.data).await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn browser_capsules_require_the_release_publisher() {
         let (mut home, _) = signed_browser_fixture(serde_json::json!([]));
         assert_eq!(

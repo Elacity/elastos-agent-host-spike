@@ -156,6 +156,39 @@ async fn home_launch_refuses_local_app_and_viewer_outside_the_signed_release() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn home_launch_routes_only_local_component_frames_to_runtime_admission() {
+    let mut home = crate::installed_release::tests::Fixture::new();
+    test_state_without_source_mode(&home.data);
+    home.bind_components_with_records(true);
+    let data = &home.data;
+    let path = data.join("capsules/documents/capsule.json");
+    let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let viewer = home_launch_target(data, "documents").unwrap();
+    let local = ensure_home_target_package(data, "documents", false)
+        .await
+        .unwrap_err();
+    assert!(!runtime_owns_local_frame(Some(&viewer), &local));
+
+    manifest["role"] = json!("app");
+    std::fs::write(path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let frame = home_launch_target(data, "documents").unwrap();
+    assert!(runtime_owns_local_frame(Some(&frame), &local), "{local:#}");
+    assert!(
+        crate::setup::admit_browser_capsule_folder(data, "documents")
+            .await
+            .is_err()
+    );
+
+    // A changed release is a refusal even for an otherwise eligible frame.
+    std::fs::write(data.join("components.json"), b"{}").unwrap();
+    let changed = ensure_home_target_package(data, "documents", false)
+        .await
+        .unwrap_err();
+    assert!(!runtime_owns_local_frame(Some(&frame), &changed));
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn home_launch_reports_package_refusal_for_an_unavailable_platform() {
     let home = tempfile::tempdir().unwrap();
     let state = test_state_without_source_mode(home.path());

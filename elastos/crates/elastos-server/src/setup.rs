@@ -6545,6 +6545,19 @@ async fn judge_staged_capsule(
         .map_err(|error| anyhow::anyhow!("{name}: {error:#}"))
 }
 
+/// A signed inventory entry can name a local installation without shipping
+/// a package. It grants no authority to serve files or launch a viewer.
+#[derive(Debug)]
+pub(crate) struct LocalCapsuleOnly(pub(crate) String);
+
+impl std::fmt::Display for LocalCapsuleOnly {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} is not in the signed release", self.0)
+    }
+}
+
+impl std::error::Error for LocalCapsuleOnly {}
+
 /// An installed root is opened only when its signed archive and every
 /// dependency still match. Fetch is absent, so this publishes nothing and
 /// takes no installation writer.
@@ -6563,6 +6576,14 @@ pub(crate) async fn verify_installed_launch_closure(
                 anyhow::ensure!(source_home_dev_mode(&data), missing_trusted_source_error());
                 return Ok(());
             };
+            if pins.component(&name).is_some_and(|component| {
+                component.platforms.is_empty()
+                    && component.capsule_metadata.is_none()
+                    && component.provider_runtime.is_none()
+                    && component.install_path.as_deref() == Some(&format!("capsules/{name}"))
+            }) {
+                return Err(LocalCapsuleOnly(name).into());
+            }
             let row = pins.resolve(&name, false)?;
             runtime.block_on(judge_installed_closure(&data, &row, &pins))
         })
@@ -6747,6 +6768,7 @@ struct BrowserAdmissionSnapshot {
     /// Signed bundle id for this admission. An empty id is a refusal.
     bundle_cid: Option<String>,
     paths: HashMap<PathBuf, Option<catalogue_release_cache::FileState>>,
+    linked_inputs: Vec<(PathBuf, PathBuf)>,
     /// Content of each captured file, and the names in each captured directory.
     digests: HashMap<PathBuf, [u8; 32]>,
     /// A symlink or unreadable release input cannot be cached. Admission still runs.
@@ -6759,10 +6781,22 @@ impl BrowserAdmissionSnapshot {
         self.observe(path, true)
     }
 
-    /// Release inputs may be host symlinks. They are not cached; the verifier
-    /// still reads them. A symlink inside a capsule stays a hard refusal.
-    fn capture_input(&mut self, path: &Path) -> anyhow::Result<()> {
-        self.observe(path, false)
+    /// Host configuration can link to a regular file in this Home. Keep it
+    /// out of the cache. The signed capsule tree always uses strict capture.
+    fn capture_input(&mut self, data: &Path, name: &str) -> anyhow::Result<()> {
+        let path = data.join(name);
+        if path.is_symlink() && matches!(name, "config.toml" | "sources.json") {
+            let target = fs::canonicalize(&path)?;
+            anyhow::ensure!(
+                target.starts_with(data) && target.is_file(),
+                "linked browser input must be a file in this Home"
+            );
+            self.uncacheable = true;
+            self.capture(&target)?;
+            self.linked_inputs.push((path, target));
+            return Ok(());
+        }
+        self.observe(&path, false)
     }
 
     fn observe(&mut self, path: &Path, strict: bool) -> anyhow::Result<()> {
@@ -6784,9 +6818,12 @@ impl BrowserAdmissionSnapshot {
     }
 
     fn metadata_current(&self) -> bool {
-        self.paths
+        self.linked_inputs
             .iter()
-            .all(|(path, state)| catalogue_release_cache::file_state(path).as_ref() == Some(state))
+            .all(|(link, target)| fs::canonicalize(link).is_ok_and(|current| current == *target))
+            && self.paths.iter().all(|(path, state)| {
+                catalogue_release_cache::file_state(path).as_ref() == Some(state)
+            })
     }
 
     fn release_key_current(&self) -> bool {
@@ -7048,9 +7085,10 @@ pub(crate) async fn admit_browser_capsule_folder(
                 "installation",
                 "components.json",
             ] {
-                snapshot.capture_input(&data.join(input))?;
+                snapshot.capture_input(&data, input)?;
             }
-            if let Some(source) = installed_release_source(&data)? {
+            let sources = crate::sources::load_catalogue_sources(&data)?;
+            if let Some(source) = installed_release_source_from(&data, sources)? {
                 let binary = fs::canonicalize(&source.install_path)?;
                 // None means a symlink or an unreadable input. The catalogue
                 // cache treats that as a full read, not a failure.
@@ -7058,8 +7096,9 @@ pub(crate) async fn admit_browser_capsule_folder(
                 if release_key.is_none() {
                     snapshot.uncacheable = true;
                 }
-                let pins = installed_launch_release_pins(&data)?
-                    .ok_or_else(missing_trusted_source_error)?;
+                let (release, components) =
+                    crate::installed_release::read_catalogue_release(&data, &binary, &source)?;
+                let pins = launch_release_pins(&source, &release, &components)?;
                 let row = pins.resolve(&app, false)?;
                 let record = pins.record(&row)?;
                 let bundle_cid = record.bundle_cid.clone();
@@ -7152,17 +7191,24 @@ pub(crate) fn installed_launch_release_pins(
     let binary = fs::canonicalize(&source.install_path)?;
     let (release, components) =
         crate::installed_release::read_signed_release(data, &binary, &source, false, true)?;
+    launch_release_pins(&source, &release, &components).map(Some)
+}
+
+#[cfg(unix)]
+fn launch_release_pins(
+    source: &crate::sources::TrustedSource,
+    release: &[u8],
+    components: &[u8],
+) -> anyhow::Result<std::sync::Arc<crate::capsule_record::ReleasePins>> {
     let (_, admission) = crate::capsule_record::admit_release(
-        &release,
+        release,
         &source.publisher_dids,
-        &components,
+        components,
         crate::update::detect_release_platform(),
     )?;
-    Ok(Some(
-        admission
-            .pins
-            .ok_or(crate::capsule_record::UpdateRequired)?,
-    ))
+    admission
+        .pins
+        .ok_or_else(|| crate::capsule_record::UpdateRequired.into())
 }
 
 #[cfg(unix)]

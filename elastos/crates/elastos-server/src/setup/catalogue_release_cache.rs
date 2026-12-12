@@ -187,7 +187,7 @@ pub(super) fn verified_components(
 
     #[cfg(all(test, target_os = "macos"))]
     count_verification(data);
-    let components = crate::installed_release::read_catalogue_components(data, runtime, source)?;
+    let (_, components) = crate::installed_release::read_catalogue_release(data, runtime, source)?;
     let after = key(data, runtime, source);
     if before.is_some() && before == after {
         if let Ok(mut guard) = VERIFIED.get_or_init(Default::default).lock() {

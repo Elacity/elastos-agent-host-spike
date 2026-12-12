@@ -187,11 +187,11 @@ pub(crate) fn read_signed_release(
 }
 
 #[cfg(unix)]
-pub(crate) fn read_catalogue_components(
+pub(crate) fn read_catalogue_release(
     data: &Path,
     binary: &Path,
     source: &TrustedSource,
-) -> Result<Vec<u8>> {
+) -> Result<(Vec<u8>, Vec<u8>)> {
     require_source_match(&crate::sources::load_catalogue_sources(data)?, source)?;
     anyhow::ensure!(
         Path::new(&source.install_path).is_absolute(),
@@ -199,7 +199,7 @@ pub(crate) fn read_catalogue_components(
     );
     crate::install_transaction::authorize_catalogue_probe(data, binary)?;
     read_signed_release_after_gate(data, binary, source, false, true)
-        .map(|(_, components, _)| components)
+        .map(|(installed, components, _)| (installed.release, components))
 }
 
 /// Tests drive the host-start gate with an explicit update generation and
