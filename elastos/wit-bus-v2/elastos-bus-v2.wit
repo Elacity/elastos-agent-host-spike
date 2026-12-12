@@ -26,6 +26,8 @@ interface types {
     closed,
     pressed(string),
     text-submitted(tuple<string, string>), // action, text
+    tab-selected(string), // declared tab action
+    confirmed(string), // declared confirmation action
   }
 }
 interface capabilities {
@@ -44,6 +46,9 @@ interface ui {
   variant span { plain(string), strong(string), emphasis(string), code(string) }
   record image { grant: grant-id, alt: string }
   record button { action: string, label: list<span>, grant: option<grant-id> }
+  record control { action: string, grant: option<grant-id> }
+  record tab { label: list<span>, content: list<span>, selection: option<control> }
+  record confirmation { opener: button, prompt: list<span> }
   // A block inside a list. Its lists hold spans only, so depth stops at 2.
   variant nested {
     heading(tuple<u8, list<span>>),
@@ -67,6 +72,8 @@ interface ui {
     image(image),
     button(button),
     composer(button),
+    tabs(list<tab>),
+    modal-confirm(confirmation),
   }
   present: async func(document: list<block>) -> result<_, bus-error>;
 }
