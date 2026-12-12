@@ -1333,7 +1333,13 @@ pub struct ProviderRight {
 }
 
 /// The right ids the Runtime's confinement generator approves.
-pub const APPROVED_RIGHT_IDS: [&str; 4] = ["storage", "bound-executable", "model-gpu", "engine"];
+pub const APPROVED_RIGHT_IDS: [&str; 5] = [
+    "storage",
+    "bound-executable",
+    "model-gpu",
+    "carrier-network",
+    "engine",
+];
 
 impl ProviderAuthority {
     fn validate(&self) -> Result<(), String> {

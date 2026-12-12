@@ -950,6 +950,10 @@ fn build_for_arch(
     let mut held = Vec::new();
     // Path rules come from the admitted rows. Loader paths stay with the provider.
     for row in admitted.rows() {
+        // Carrier's network forms are Seatbelt-only. Linux uses seccomp.
+        if matches!(provider, RuntimeProviderId::Carrier) && row.id == "carrier-network" {
+            continue;
+        }
         for form in row.rules {
             match *form {
                 r#"(allow file-read* (literal (param "STORAGE_PARENT")))"# => {}
@@ -1570,6 +1574,29 @@ mod tests {
         assert!(out.status.success(), "pin {spec} missing: {}", String::from_utf8_lossy(&out.stderr));
         let pinned = String::from_utf8(out.stdout).expect("pin d0dd5693");
         assert_eq!(landlock_blocks(LAB), landlock_blocks(&pinned), "moved Landlock tables at pin d0dd5693");
+    }
+
+    #[test]
+    fn carrier_network_keeps_the_same_landlock_file_plan() {
+        let bindings = Bindings {
+            storage_root: "/provider/storage".into(),
+            provider_executable: "/bin/carrier".into(),
+            storage_dev: 7,
+            storage_ino: 9,
+        };
+        let full = super::super::rights::admit_runtime_grant(Carrier);
+        let files = super::super::rights_table::carrier_file_grant();
+        for arch in [LoaderArch::X86_64, LoaderArch::Aarch64] {
+            let paths = |rights| {
+                build_for_arch(Carrier, rights, &bindings, arch, 5)
+                    .unwrap()
+                    .rules
+                    .into_iter()
+                    .map(|r| (r.0, r.1, r.2))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(paths(&full), paths(&files));
+        }
     }
 
     #[rustfmt::skip]

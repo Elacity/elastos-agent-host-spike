@@ -43,6 +43,16 @@ pub(super) static RIGHTS: &[RightRow] = &[
         ],
         linux_syscalls: "",
     },
+    RightRow {
+        id: "carrier-network",
+        rules: &[
+            r#"(allow network-outbound (remote unix-socket (literal "/private/var/run/mDNSResponder")) (remote ip))"#,
+            "(allow network-bind (local ip))",
+            "(allow network-inbound (local ip))",
+        ],
+        // socket itself requires a domain check in seccomp_program.
+        linux_syscalls: "bind connect listen accept4 sendto recvfrom sendmsg recvmsg",
+    },
 ];
 
 /// Engine admission owns this row; provider resolution keeps its existing dictionary.
@@ -61,7 +71,7 @@ pub(super) static ENGINE_RIGHTS: &[RightRow] = &[
 ];
 
 const DID_RIGHT_IDS: &[&str] = &["storage", "bound-executable"];
-const CARRIER_RIGHT_IDS: &[&str] = &["storage", "bound-executable"];
+const CARRIER_RIGHT_IDS: &[&str] = &["storage", "bound-executable", "carrier-network"];
 const WALLET_RIGHT_IDS: &[&str] = &["storage", "bound-executable"];
 const MODEL_RIGHT_IDS: &[&str] = &["storage", "bound-executable", "model-gpu"];
 /// Localhost, object, and chain use the same file and exec rows. A helper's
@@ -195,6 +205,22 @@ pub(super) fn for_provider(provider: RuntimeProviderId) -> Vec<&'static RightRow
     resolve(provider, RIGHTS)
 }
 
+/// DID declares the two file rights that Carrier can request without networking.
+#[cfg(test)]
+pub(super) fn carrier_file_grant() -> super::rights::AdmittedRights {
+    let did: elastos_common::CapsuleManifest = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../capsules/did-provider/capsule.json"
+    )))
+    .unwrap();
+    super::rights::check_rights_against_runtime_templates(
+        RuntimeProviderId::Carrier,
+        &did.authority.unwrap(),
+        RIGHTS,
+    )
+    .unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,7 +231,10 @@ mod tests {
         // Falsifier: drop "carrier-provider" from the key match and this lookup fails.
         let provider = RuntimeProviderId::from_component_key("carrier-provider")
             .expect("carrier-provider must have a Runtime grant");
-        assert_eq!(provider.rights(), ["storage", "bound-executable"]);
+        assert_eq!(
+            provider.rights(),
+            ["storage", "bound-executable", "carrier-network"]
+        );
         assert!(provider.measured_syscalls().is_empty());
 
         let admitted = super::super::rights::admit_runtime_grant(provider);
@@ -214,6 +243,20 @@ mod tests {
         #[cfg(not(elastos_unsupported_os_check))]
         {
             let profile = super::super::macos_profile::render_macos_profile(provider, &admitted);
+            assert!(profile.lines().any(|line| line == "(deny network*)"));
+            assert_eq!(
+                profile
+                    .lines()
+                    .filter(|line| line.starts_with("(allow network"))
+                    .collect::<Vec<_>>(),
+                [
+                    r#"(allow network-outbound (remote unix-socket (literal "/private/var/run/mDNSResponder")) (remote ip))"#,
+                    "(allow network-bind (local ip))",
+                    "(allow network-inbound (local ip))",
+                ]
+            );
+            let files = carrier_file_grant();
+            let profile = super::super::macos_profile::render_macos_profile(provider, &files);
             assert!(profile.lines().any(|line| line == "(deny network*)"));
             assert!(!profile.contains("(allow network"));
         }
@@ -298,6 +341,7 @@ mod tests {
             linux_syscalls: "",
         });
         for provider in [
+            RuntimeProviderId::BundleProvider,
             RuntimeProviderId::Did,
             RuntimeProviderId::Wallet,
             RuntimeProviderId::Model,
@@ -306,6 +350,10 @@ mod tests {
             RuntimeProviderId::Chain,
             RuntimeProviderId::Worker,
         ] {
+            assert!(
+                !provider.rights().contains(&"carrier-network"),
+                "{provider:?}"
+            );
             assert_eq!(
                 resolve(provider, &expanded)
                     .iter()

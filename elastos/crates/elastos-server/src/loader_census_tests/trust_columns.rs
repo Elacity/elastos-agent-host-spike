@@ -73,6 +73,16 @@ fn managed_runtime_trust_root() -> &'static str {
 fn columns() -> Vec<TrustColumn> {
     let mut listed = vec![
         TrustColumn {
+            file: "elastos-runtime/src/provider/bridge.rs",
+            function: "start",
+            call: concat!("ProviderBridge::spawn", "_confined"),
+            class: "n/a",
+            trust_root: "caller-pinned-checksum",
+            verified_when: "at-every-start",
+            evidence: ["ProviderBridge::", "spawn_confined("].concat(),
+            os_path: "",
+        },
+        TrustColumn {
             file: "elastos-server/src/provider_install.rs",
             function: "start_approved_provider_bundle_within",
             call: concat!("ProviderBridge::spawn", "_confined"),
@@ -2120,11 +2130,12 @@ fn trust_column_counts_and_chokepoint_queue() {
     // one release-component row for carrier spawn and moves its two VM rows
     // from none/never to release-signature/at-every-start on both platforms.
     // The two VM rows stay class n/a, so the gate queue is unchanged.
-    assert_eq!(roots.get("caller-pinned-checksum"), Some(&2));
-    assert_eq!(columns.len(), 138);
+    // ModuleCarrierBridge adds one caller-pinned confined start.
+    assert_eq!(roots.get("caller-pinned-checksum"), Some(&3));
+    assert_eq!(columns.len(), 139);
     assert_eq!(roots.get("fixed-os-tool"), Some(&6));
     assert_eq!(times.get("fixed-absolute-path"), Some(&6));
-    assert_eq!(classes.get("n/a"), Some(&65));
+    assert_eq!(classes.get("n/a"), Some(&66));
     assert_eq!(classes.get("os-tool"), Some(&9));
     assert_eq!(classes.get("other"), Some(&40));
     assert_eq!(classes.get("own-binary"), Some(&5));
@@ -2158,10 +2169,10 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     assert_eq!(roots.get("running-runtime-sha256"), None);
     #[cfg(not(windows))]
-    assert_eq!(times.get("at-every-start"), Some(&77));
+    assert_eq!(times.get("at-every-start"), Some(&78));
     #[cfg(windows)]
     {
-        assert_eq!(times.get("at-every-start"), Some(&67));
+        assert_eq!(times.get("at-every-start"), Some(&68));
         assert_eq!(times.get(own_command_verified_when()), Some(&3));
         assert_eq!(times.get(managed_runtime_verified_when()), Some(&2));
         assert_eq!(times.get(update_runtime_verified_when()), Some(&5));

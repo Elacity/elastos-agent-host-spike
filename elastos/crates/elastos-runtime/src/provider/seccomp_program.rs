@@ -32,7 +32,7 @@ const NUMBERS: &str = concat!(
     // `open`, `stat`, and `lstat` are the x86_64 musl 1.2.5 forms of `openat`,
     // `statx`, and `newfstatat`. aarch64 musl has none of those three.
     // `recvmsg` is musl 1.2.5 `res_msend` (UDP and its TCP fallback, flags 0).
-    "sendmmsg:307:269 setsockopt:54:208 open:2:- stat:4:- lstat:6:- recvmsg:47:212",
+    "sendmmsg:307:269 setsockopt:54:208 open:2:- stat:4:- lstat:6:- recvmsg:47:212 sendmsg:46:211",
 );
 
 // An absent cell excludes that call by policy on this architecture. An absent
@@ -103,6 +103,11 @@ pub(super) fn program(
     } else if matches!(provider, RuntimeProviderId::Chain) {
         code.extend(chain_argument_rules(arch));
     } else {
+        if matches!(provider, RuntimeProviderId::Carrier)
+            && admitted.rows().iter().any(|row| row.id == "carrier-network")
+        {
+            code.extend(inet_socket_rule(arch));
+        }
         // Localhost and object `remove_dir_all` pass the directory fd to
         // `fdopendir`. Chain keeps its own fcntl commands.
         if matches!(
@@ -402,6 +407,19 @@ fn measured_argument_rules(arch: AuditArch) -> Vec<Instruction> {
     rules
 }
 
+/// Only AF_INET and AF_INET6. All other domains, including AF_UNIX and
+/// AF_NETLINK, return EACCES. Non-socket calls continue to the next rule.
+fn inet_socket_rule(arch: AuditArch) -> [Instruction; 6] {
+    [
+        jump(0x15, number("socket", arch).unwrap(), 0, 5),
+        stmt(0x20, 16),
+        jump(0x15, 2, 1, 0),
+        jump(0x15, 10, 0, 1),
+        stmt(6, ALLOW),
+        stmt(6, DENY),
+    ]
+}
+
 /// Chain argument tail. Allow-list entries win on the first match, so these
 /// names stay out of `measured_syscalls`. Pinned to reqwest 0.12.28, tokio
 /// 1.52.1, mio 1.2.0, hyper-util 0.1.20, and socket2 0.6.3
@@ -416,15 +434,7 @@ fn chain_argument_rules(arch: AuditArch) -> Vec<Instruction> {
     code.extend_from_slice(&measured[14..22]);
     code.extend_from_slice(&measured[33..42]);
     code.extend_from_slice(&measured[22..33]);
-    // socket: AF_INET and AF_INET6. AF_UNIX and AF_NETLINK stay denied.
-    code.extend([
-        jump(0x15, nr("socket"), 0, 5),
-        stmt(0x20, 16),
-        jump(0x15, 2, 1, 0),
-        jump(0x15, 10, 0, 1),
-        stmt(6, ALLOW),
-        stmt(6, DENY),
-    ]);
+    code.extend(inet_socket_rule(arch));
     // setsockopt: IP_RECVERR, IPV6_RECVERR, and IPV6_V6ONLY. Musl 1.2.5
     // `res_msend` sets IPV6_V6ONLY to 0 on an AF_INET6 UDP socket before bind.
     // TCP_NODELAY and SO_KEEPALIVE stay denied.
@@ -454,7 +464,7 @@ fn chain_argument_rules(arch: AuditArch) -> Vec<Instruction> {
     ]);
     // Musl 1.2.5 `res_msend` binds an ephemeral UDP socket (addrlen 16 or 28),
     // sends with MSG_NOSIGNAL to that same length, and receives with flags 0.
-    // listen, accept, and AF_UNIX stay denied. These three are chain only.
+    // listen, accept, and AF_UNIX stay denied. Chain uses its DNS argument checks.
     code.extend(chain_dns_rules(&nr));
     code.push(stmt(6, DENY));
     code
@@ -528,6 +538,31 @@ fn musl_open_rule(arch: AuditArch) -> Vec<Instruction> {
 mod tests {
     use super::*;
     use super::super::rights::admit_committed;
+
+    #[test]
+    fn carrier_filter_requires_its_network_right_on_both_architectures() {
+        let provider = RuntimeProviderId::Carrier;
+        let full = super::super::rights::admit_runtime_grant(provider);
+        let files = super::super::rights_table::carrier_file_grant();
+        for (arch, audit) in [(AuditArch::X86_64, 0xc000_003e), (AuditArch::Aarch64, 0xc000_00b7)] {
+            let code = program(provider, &full, arch);
+            let restricted = program(provider, &files, arch);
+            let socket = number("socket", arch).unwrap();
+            for (domain, verdict) in [(2, ALLOW), (10, ALLOW), (1, DENY), (16, DENY), (17, DENY)] {
+                let args = [domain, 2, 0, 0, 0, 0];
+                assert_eq!(interpret(&code, socket, args, audit), verdict, "{arch:?} socket domain {domain}");
+                assert_eq!(interpret(&restricted, socket, args, audit), DENY);
+            }
+            for name in ["bind", "connect", "listen", "accept4", "sendto", "recvfrom", "sendmsg", "recvmsg"] {
+                let nr = number(name, arch).unwrap();
+                assert_eq!(interpret(&code, nr, [0; 6], audit), ALLOW, "{arch:?} {name}");
+                assert_eq!(interpret(&restricted, nr, [0; 6], audit), DENY);
+            }
+            for name in ["socketpair", "accept", "sendmmsg", "setsockopt", "getsockopt", "clone"] {
+                assert_eq!(interpret(&code, number(name, arch).unwrap(), [0; 6], audit), DENY, "{arch:?} {name}");
+            }
+        }
+    }
 
     #[test]
     fn s3_f_engine_filter_owns_bind_but_both_programs_deny_network_domains_and_kill() {

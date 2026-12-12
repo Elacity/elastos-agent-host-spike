@@ -1,7 +1,7 @@
 //! Protocol-speaking provider used by the slice 10 rows.
 //!
 //! The test substitutes `@@PID_FILE@@` (a path inside its storage root, or
-//! empty), `@@MODE@@` (`ok`, `reject_init`, or `hang`), and `@@STDERR_REPORT@@`
+//! empty), `@@MODE@@` (the requested reply), and `@@STDERR_REPORT@@`
 //! (a path inside the storage root, or empty) before compiling this file.
 //!
 //! The confined child's standard error is `/dev/null`, so a pid written there
@@ -55,6 +55,37 @@ fn reply(line: &str, out: &mut impl Write) -> bool {
     }
     if line.contains("\"op\":\"init\"") {
         match MODE {
+            "carrier" => {
+                use std::net::UdpSocket;
+                use std::os::unix::net::UnixStream;
+                let base = std::path::Path::new(file!()).parent().unwrap();
+                let root = base.join("root");
+                let denied = std::io::ErrorKind::PermissionDenied;
+                let inet = UdpSocket::bind("127.0.0.1:0").is_ok();
+                let inet6 = UdpSocket::bind("[::1]:0").is_ok();
+                let unix =
+                    UnixStream::connect(root.join("peer.sock")).is_err_and(|e| e.kind() == denied);
+                let outside =
+                    std::fs::File::open(base.join("outside")).is_err_and(|e| e.kind() == denied);
+                std::fs::write(
+                    root.join("result"),
+                    format!("{inet} {inet6} {unix} {outside}"),
+                )
+                .unwrap();
+                writeln!(out, "{{\"status\":\"ok\"}}").unwrap();
+                out.flush().unwrap();
+            }
+            "partial" => {
+                out.write_all(b"{\"status\":\"ok\"}").unwrap();
+                out.flush().unwrap();
+                let base = std::path::Path::new(file!()).parent().unwrap();
+                std::fs::write(base.join("root/partial"), b"sent").unwrap();
+            }
+            "oversize" => {
+                out.write_all(&vec![b' '; 1_048_576]).unwrap();
+                writeln!(out, "{{\"status\":\"ok\"}}").unwrap();
+                out.flush().unwrap();
+            }
             "reject_init" => {
                 writeln!(
                     out,

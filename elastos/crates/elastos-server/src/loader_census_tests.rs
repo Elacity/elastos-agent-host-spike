@@ -65,6 +65,15 @@ fn rows() -> Vec<Row> {
     let confined_spawn = ["ProviderBridge::spawn", "_confined"].concat();
     let mut listed = vec![
         row(
+            "elastos-runtime/src/provider/bridge.rs",
+            "start",
+            &confined_spawn,
+            "confined provider",
+            "admitted rights+bound executable+OS confinement",
+            "B3 S10",
+            1,
+        ),
+        row(
             "elastos-server/src/provider_install.rs",
             "start_approved_provider_bundle_within",
             &confined_spawn,

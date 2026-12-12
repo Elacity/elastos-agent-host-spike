@@ -6,7 +6,9 @@ use std::path::Path;
 pub(crate) const PROFILE_HEAD: [&str; 3] = ["(version 1)", "(deny default)", "(deny network*)"];
 /// The right ids the shared contract names. A declared-rights file may claim
 /// only these.
-pub(crate) const CONTRACT_RIGHTS: [&str; 3] = ["storage", "bound-executable", "model-gpu"];
+// fmt-skip: table (rights_table.rs lab_contract_ids_equal_runtime_table reads this one line)
+#[rustfmt::skip]
+pub(crate) const CONTRACT_RIGHTS: [&str; 4] = ["storage", "bound-executable", "model-gpu", "carrier-network"];
 /// The platform-baseline ids the shared contract names. A declared-rights file
 /// may claim only these under its platform baseline; they are the Runtime
 /// platform baseline for the provider executable on macOS, not approved rights.
@@ -91,6 +93,9 @@ pub(crate) fn declared_entries(
     let rights = declared_claims(name, "declared rights list", rights)?;
     let baseline = declared_claims(name, "platform baseline rules", baseline_rules)?;
     for claim in &rights {
+        if claim.id == "carrier-network" && name != "carrier-provider" {
+            return Err(format!("{name} has no carrier-network grant"));
+        }
         if !CONTRACT_RIGHTS.contains(&claim.id.as_str()) {
             return Err(format!(
                 "{name} declares {}, which the shared contract does not name",
