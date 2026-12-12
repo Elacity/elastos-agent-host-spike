@@ -513,6 +513,18 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-server/src/api/gateway_home_system.rs",
+        "forward_frame_input",
+        "bearer_auth",
+        1,
+        mark(
+            "home-own",
+            "frame attach shell",
+            "verified principal",
+            "Home holds the shell it minted for this principal; resident frame press and submit admit that shell and refuse a Home launch token",
+        ),
+    ),
+    row(
+        "elastos-server/src/api/gateway_home_system.rs",
         "home_events",
         "require_home_runtime_wallet_authority",
         1,
@@ -531,13 +543,6 @@ fn rows() -> Vec<HeldRow> {
         "load_or_create_did",
         1,
         mark("home-own", "device DID", "Home", "Home services show this device's DID"),
-    ),
-    row(
-        "elastos-server/src/api/gateway_home_system.rs",
-        "home_v2_frame_press",
-        "bearer_auth",
-        1,
-        mark("home-own", "managed Runtime attach shell token", "Home", "Home uses the verified principal's shell token to send the press to the managed Runtime"),
     ),
     row(
         "elastos-server/src/api/gateway_home_system.rs",

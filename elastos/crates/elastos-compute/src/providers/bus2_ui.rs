@@ -66,6 +66,12 @@ pub enum Block {
         grant: Option<String>,
         disabled: bool,
     },
+    Composer {
+        action: String,
+        spans: Vec<Span>,
+        grant: Option<String>,
+        disabled: bool,
+    },
     Image {
         grant: String,
         alt: String,
@@ -384,6 +390,7 @@ fn check_block(
             "a document has at most {MAX_BLOCKS} blocks"
         )));
     }
+    let composer = matches!(block, Block::Composer { .. });
     match block {
         Block::Heading { level, spans } => {
             if !(1..=6).contains(&level) {
@@ -448,6 +455,12 @@ fn check_block(
             spans,
             grant,
             ..
+        }
+        | Block::Composer {
+            action,
+            spans,
+            grant,
+            ..
         } => {
             if let Some(why) = elastos_frame_rules::action_refusal(&action) {
                 return Err(PresentError::Invalid(why.into()));
@@ -466,11 +479,21 @@ fn check_block(
             if let Some(id) = &grant {
                 button_grant(id, book, now_ms)?;
             }
-            Ok(Block::Button {
-                action,
-                spans: check_spans(spans, counts)?,
-                grant,
-                disabled: false,
+            let spans = check_spans(spans, counts)?;
+            Ok(if composer {
+                Block::Composer {
+                    action,
+                    spans,
+                    grant,
+                    disabled: false,
+                }
+            } else {
+                Block::Button {
+                    action,
+                    spans,
+                    grant,
+                    disabled: false,
+                }
             })
         }
         Block::Image { grant, alt, .. } => {
@@ -565,17 +588,27 @@ fn button_grant(id: &str, book: &GrantBook, now_ms: u64) -> Result<(), PresentEr
     }
 }
 
-/// Finds only a declared button, including a list item's nested blocks.
-pub fn button<'a>(nodes: &'a [Block], action: &str) -> Option<(Option<&'a str>, bool)> {
+/// Finds a declared control of the requested kind, including nested blocks.
+pub fn control<'a>(
+    nodes: &'a [Block],
+    action: &str,
+    composer: bool,
+) -> Option<(Option<&'a str>, bool)> {
     nodes.iter().find_map(|node| match node {
         Block::Button {
             action: named,
             grant,
             disabled,
             ..
-        } if named == action => Some((grant.as_deref(), *disabled)),
+        } if !composer && named == action => Some((grant.as_deref(), *disabled)),
+        Block::Composer {
+            action: named,
+            grant,
+            disabled,
+            ..
+        } if composer && named == action => Some((grant.as_deref(), *disabled)),
         Block::List { items, .. } => items.iter().find_map(|item| match item {
-            Item::Blocks(nodes) => button(nodes, action),
+            Item::Blocks(nodes) => control(nodes, action, composer),
             Item::Spans(_) => None,
         }),
         _ => None,
@@ -588,6 +621,9 @@ pub fn button_grants(nodes: &[Block]) -> Vec<String> {
     for node in nodes {
         match node {
             Block::Button {
+                grant: Some(id), ..
+            }
+            | Block::Composer {
                 grant: Some(id), ..
             } => grants.push(id.clone()),
             Block::List { items, .. } => {
@@ -627,6 +663,11 @@ fn blank_nodes(nodes: &mut [Block], hit: &mut dyn FnMut(&str, &mut bool)) {
             }
             Block::Image { grant, empty, .. } => hit(grant, empty),
             Block::Button {
+                grant: Some(grant),
+                disabled,
+                ..
+            }
+            | Block::Composer {
                 grant: Some(grant),
                 disabled,
                 ..
@@ -738,8 +779,19 @@ fn encode_block(block: &Block) -> Value {
             spans,
             disabled,
             ..
+        }
+        | Block::Composer {
+            action,
+            spans,
+            disabled,
+            ..
         } => {
-            json!({ "kind": "button", "action": action, "spans": encode_spans(spans), "disabled": disabled })
+            let kind = if matches!(block, Block::Composer { .. }) {
+                "composer"
+            } else {
+                "button"
+            };
+            json!({ "kind": kind, "action": action, "spans": encode_spans(spans), "disabled": disabled })
         }
         Block::Image {
             resource,
@@ -894,7 +946,7 @@ fn clean_block(value: &Value, depth: usize, caps: &mut Caps) -> Option<Value> {
                 "items": clean,
             }))
         }
-        "button" if object.len() == 4 => {
+        "button" | "composer" if object.len() == 4 => {
             let action = object.get("action")?.as_str()?;
             if elastos_frame_rules::action_refusal(action).is_some()
                 || !caps.actions.insert(action.to_string())
@@ -904,7 +956,7 @@ fn clean_block(value: &Value, depth: usize, caps: &mut Caps) -> Option<Value> {
                 return None;
             }
             Some(
-                json!({ "kind": "button", "action": action, "spans": clean_spans(object.get("spans")?, caps)?, "disabled": object.get("disabled")?.as_bool()? }),
+                json!({ "kind": kind, "action": action, "spans": clean_spans(object.get("spans")?, caps)?, "disabled": object.get("disabled")?.as_bool()? }),
             )
         }
         "rule" if object.len() == 1 => Some(json!({ "kind": "rule" })),
@@ -1057,7 +1109,10 @@ mod tests {
         let mut frame = present_blocks(vec![control("save", Some("g"))], &book, 9).unwrap();
         assert!(present_blocks(vec![control("save", Some("g"))], &book, 10).is_err());
         assert!(blank_grant(&mut frame, "g"));
-        assert_eq!(button(&frame.nodes, "save"), Some((Some("g"), true)));
+        assert_eq!(
+            super::control(&frame.nodes, "save", false),
+            Some((Some("g"), true))
+        );
         let bytes = encode_frame(&frame);
         assert!(!String::from_utf8_lossy(&bytes).contains("localhost"));
         assert_eq!(

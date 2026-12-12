@@ -345,7 +345,7 @@ impl Room {
                 UiBlock::List((*ordered, out))
             }
             UiBlock::CodeBlock(text) => UiBlock::CodeBlock(self.text(text)),
-            UiBlock::Button(_) => {
+            UiBlock::Button(_) | UiBlock::Composer(_) => {
                 self.cut = true;
                 return None;
             }
@@ -385,6 +385,7 @@ fn nested_block(block: &Nested) -> UiBlock {
             UiBlock::List((*ordered, items.iter().cloned().map(Item::Spans).collect()))
         }
         Nested::Button(v) => UiBlock::Button(v.clone()),
+        Nested::Composer(v) => UiBlock::Composer(v.clone()),
         Nested::Rule => UiBlock::Rule,
         Nested::Image(v) => UiBlock::Image(v.clone()),
     }
@@ -407,6 +408,7 @@ fn as_nested(block: UiBlock) -> Nested {
                 .collect(),
         )),
         UiBlock::Button(v) => Nested::Button(v),
+        UiBlock::Composer(v) => Nested::Composer(v),
         UiBlock::Rule => Nested::Rule,
         UiBlock::Image(v) => Nested::Image(v),
     }
@@ -657,7 +659,9 @@ mod tests {
                 .sum(),
             UiBlock::CodeBlock(t) => t.len(),
             UiBlock::Image(i) => i.alt.len(),
-            UiBlock::Button(b) => b.action.len() + b.label.iter().map(span_len).sum::<usize>(),
+            UiBlock::Button(b) | UiBlock::Composer(b) => {
+                b.action.len() + b.label.iter().map(span_len).sum::<usize>()
+            }
             Rule => 0,
         }
     }
@@ -749,7 +753,9 @@ mod tests {
                         }
                         UiBlock::CodeBlock(t) => out.push_str(t),
                         UiBlock::Image(i) => out.push_str(&i.alt),
-                        UiBlock::Button(b) => text(&Paragraph(b.label.clone()), out),
+                        UiBlock::Button(b) | UiBlock::Composer(b) => {
+                            text(&Paragraph(b.label.clone()), out)
+                        }
                         Rule => {}
                     }
                 }

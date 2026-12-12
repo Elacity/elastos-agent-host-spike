@@ -71,13 +71,14 @@ pub fn action_refusal(action: &str) -> Option<&'static str> {
     .then_some("an action has 1 to 64 bytes from [a-z0-9._-]")
 }
 
-/// Checks a press against the stored frame while its owner holds the frame lock.
-pub fn press_refusal(
+/// Checks an input against the stored frame while its owner holds the frame lock.
+pub fn input_refusal(
     revision: u64,
     current: u64,
     declared: bool,
     disabled: bool,
-    pressed: bool,
+    consumed: bool,
+    composer: bool,
 ) -> Option<&'static str> {
     if revision != current {
         return Some("the frame revision is stale");
@@ -86,10 +87,18 @@ pub fn press_refusal(
         return Some("the frame does not declare this action");
     }
     if disabled {
-        return Some("the button is disabled");
+        return Some(if composer {
+            "the composer is disabled"
+        } else {
+            "the button is disabled"
+        });
     }
-    if pressed {
-        return Some("the button was already pressed");
+    if consumed {
+        return Some(if composer {
+            "the composer already submitted"
+        } else {
+            "the button was already pressed"
+        });
     }
     None
 }

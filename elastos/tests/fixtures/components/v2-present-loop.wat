@@ -11,7 +11,7 @@
     (export "grant-id" (type (eq $grant-id)))
     (type $event (variant (case "stop-requested") (case "user-input" (list u8))
       (case "message" (list u8)) (case "grant-revoked" $grant-id)
-      (case "opened") (case "closed") (case "pressed" string)))
+      (case "opened") (case "closed") (case "pressed" string) (case "text-submitted" (tuple string string))))
     (export "event" (type (eq $event)))))
   (alias export $types "bus-error" (type $error))
   (alias export $types "event" (type $event))
@@ -30,7 +30,7 @@
     (export "button" (type $button (eq $button-record)))
     (type $nested-record (variant
       (case "heading" $heading) (case "paragraph" $spans) (case "code-block" string)
-      (case "quote" $rows) (case "list" $nested-list) (case "rule") (case "image" $image) (case "button" $button)))
+      (case "quote" $rows) (case "list" $nested-list) (case "rule") (case "image" $image) (case "button" $button) (case "composer" $button)))
     (export "nested" (type $nested (eq $nested-record)))
     (type $nested-blocks (list $nested))
     (type $item-record (variant (case "spans" $spans) (case "blocks" $nested-blocks)))
@@ -39,7 +39,7 @@
     (type $block-list (tuple bool $items))
     (type $block-record (variant
       (case "heading" $heading) (case "paragraph" $spans) (case "code-block" string)
-      (case "quote" $rows) (case "list" $block-list) (case "rule") (case "image" $image) (case "button" $button)))
+      (case "quote" $rows) (case "list" $block-list) (case "rule") (case "image" $image) (case "button" $button) (case "composer" $button)))
     (export "block" (type $block (eq $block-record)))
     (type $document (list $block))
     (export "bus-error" (type $ui-error (eq $error)))

@@ -5,8 +5,9 @@
 
 // What each panel last painted, its press revision, and its picture URLs.
 const painted = new WeakMap();
+const unavailableFrame = { nodes: [] };
 
-export function paintFrame(root, frame, readImage, press, authorized) {
+export function paintFrame(root, frame, readImage, press, authorized, submit) {
   const doc = root.ownerDocument;
   const app = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
   const nodes = frame && Array.isArray(frame.nodes) ? frame.nodes : [];
@@ -15,24 +16,34 @@ export function paintFrame(root, frame, readImage, press, authorized) {
       ? frame.revision
       : 0;
   // The same document from the same app is not painted again, so focus and
-  // a screen reader's place stay where they were. Keep revision and press
-  // current so a button press never sends a stale revision. A lost sign-in
-  // paints again, and the buttons of that paint refuse the press.
-  const seen = app + "\n" + JSON.stringify(nodes);
+  // a screen reader's place stay where they were. Both controls use the
+  // current revision. Only the same app and sign-in can reuse a draft.
+  const unavailable = frame === unavailableFrame;
+  const seen = JSON.stringify([app, nodes, unavailable]);
   const last = painted.get(root);
   const signedIn = typeof authorized !== "function" || authorized();
-  if (last && last.seen === seen && signedIn) {
+  const sameSession = last && last.app === app && signedIn &&
+    (typeof last.authorized !== "function" || last.authorized());
+  if (sameSession && last.seen === seen) {
     const revisionChanged = last.revision !== revision;
+    const submitChanged = last.submit !== submit;
     last.revision = revision;
     last.press = press;
+    last.submit = submit;
     last.authorized = authorized;
     if (revisionChanged) reenableConfirmedButtons(last);
+    if (revisionChanged || submitChanged) {
+      for (const draft of last.drafts.values()) draft.refresh();
+    }
     if (nodes.length === 0) root.setAttribute("hidden", "");
     else root.removeAttribute("hidden");
     return;
   }
   if ((last && last.app !== app) || app === "") clearStatus(root, doc);
   const activeEl = doc && doc.activeElement ? doc.activeElement : null;
+  const drafts = sameSession ? last.drafts : new Map();
+  const focusedDraft = activeEl && Array.from(drafts.values()).find(draft => draft.editor === activeEl);
+  const selection = focusedDraft && [activeEl.selectionStart, activeEl.selectionEnd];
   const activeClose = Boolean(
     activeEl &&
       activeEl.dataset &&
@@ -52,8 +63,7 @@ export function paintFrame(root, frame, readImage, press, authorized) {
   if (app === "") root.removeAttribute("aria-labelledby");
   const target = app === "" ? root : openRegion(root, doc, app);
   const canReuse = Boolean(
-    last &&
-      last.app === app &&
+    sameSession &&
       last.target === target &&
       last.readImage === readImage &&
       Array.isArray(last.items),
@@ -73,7 +83,7 @@ export function paintFrame(root, frame, readImage, press, authorized) {
       for (const url of oldItem.urls) urls.push(url);
     } else {
       const blockUrls = [];
-      const read = { readImage, app, urls: blockUrls, shift, root };
+      const read = { readImage, app, urls: blockUrls, shift, root, drafts };
       const el = paintBlock(doc, block, read);
       nextItems.push({ key, el, urls: blockUrls });
       for (const url of blockUrls) urls.push(url);
@@ -95,6 +105,8 @@ export function paintFrame(root, frame, readImage, press, authorized) {
     app,
     revision,
     press,
+    submit,
+    drafts,
     authorized,
     readImage,
     target,
@@ -131,6 +143,21 @@ export function paintFrame(root, frame, readImage, press, authorized) {
     }
   }
   restoreFrameClose(target, chrome);
+  for (const [action, draft] of drafts) {
+    if (unavailable) {
+      // A failed read hides the panel but does not replace the app's document.
+      draft.editor = null;
+      draft.refresh = () => {};
+    } else if (!containsNode(target, draft.editor)) {
+      drafts.delete(action);
+    } else {
+      draft.refresh();
+      if (draft === focusedDraft && draft.editor !== activeEl && !draft.editor.disabled) {
+        draft.editor.focus({ preventScroll: true });
+        draft.editor.setSelectionRange(...selection);
+      }
+    }
+  }
   if (nodes.length === 0) root.setAttribute("hidden", "");
   else root.removeAttribute("hidden");
   if (activeAction !== null) {
@@ -331,6 +358,7 @@ function paintBlock(doc, block, read, depth = 1) {
   if (kind === "status_badge") return paintStatusBadge(doc, block);
   if (kind === "rule") return box(doc.createElement("hr"));
   if (kind === "image") return paintImage(doc, block, read);
+  if (kind === "composer") return paintComposer(doc, block, read);
   if (kind === "button") {
     const button = spans(doc.createElement("button"), block.spans, doc);
     button.type = "button";
@@ -382,6 +410,85 @@ function paintBlock(doc, block, read, depth = 1) {
     return button;
   }
   return spans(doc.createElement("p"), [], doc);
+}
+
+const maxSubmitBytes = 1000;
+
+function paintComposer(doc, block, { root, drafts }) {
+  const action = block.action;
+  const draft = drafts.get(action) ?? { text: "", pending: false };
+  drafts.set(action, draft);
+  const form = box(doc.createElement("form"));
+  const label = spans(doc.createElement("label"), block.spans, doc);
+  const editor = box(doc.createElement("textarea"));
+  editor.maxLength = maxSubmitBytes;
+  editor.value = draft.text;
+  label.appendChild(editor);
+  form.appendChild(label);
+  const button = box(doc.createElement("button"));
+  button.type = "submit";
+  button.textContent = "Send";
+  form.appendChild(button);
+  const status = doc.createElement("span");
+  status.setAttribute("role", "status");
+  form.appendChild(status);
+  const current = () => {
+    const state = painted.get(root);
+    return state && state.drafts.get(action) === draft && draft.editor === editor &&
+      state.app && root.dataset.app === state.app && (!state.authorized || state.authorized())
+      ? state : null;
+  };
+  const refresh = () => {
+    const state = current();
+    const available = block.disabled === false && typeof action === "string" &&
+      state && state.revision > 0 && typeof state.submit === "function";
+    editor.disabled = !available;
+    editor.readOnly = draft.pending;
+    button.disabled = !available || draft.pending || draft.sent === state.revision;
+    if (editor.value !== draft.text) editor.value = draft.text;
+    status.textContent = draft.message || "";
+  };
+  draft.refresh = refresh;
+  draft.editor = editor;
+  editor.oninput = () => {
+    if (current() && !draft.pending) {
+      draft.text = editor.value;
+      draft.message = "";
+      status.textContent = "";
+    }
+  };
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    const state = current();
+    if (button.disabled || !state) return;
+    const { app, revision, submit } = state;
+    const text = editor.value;
+    if (new TextEncoder().encode(text).length > maxSubmitBytes) {
+      draft.message = "Use at most 1,000 UTF-8 bytes.";
+      refresh();
+      return;
+    }
+    draft.text = text;
+    draft.pending = true;
+    draft.message = "";
+    refresh();
+    try {
+      await submit({ app, revision, action, text });
+      draft.sent = revision;
+      draft.text = "";
+    } catch {
+      draft.message = "Home could not confirm the send. Your draft is still here.";
+    } finally {
+      draft.pending = false;
+      draft.refresh();
+    }
+  };
+  editor.onkeydown = (event) => {
+    if (event.key !== "Enter" || event.shiftKey || event.isComposing || event.keyCode === 229) return;
+    if (event.repeat) event.preventDefault();
+    else return form.onsubmit(event);
+  };
+  return form;
 }
 
 function displayLimits() {
@@ -661,11 +768,11 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
       failures = 0;
       const current = root.dataset && root.dataset.app ? String(root.dataset.app) : "";
       if (current !== app || (typeof authorized === "function" && !authorized())) return;
-      paintFrame(root, frame, options.readImage, handlePress, authorized);
+      paintFrame(root, frame, options.readImage, handlePress, authorized, options.submit);
     } catch {
       failures += 1;
       if (failures >= 2) {
-        paintFrame(root, { revision: 0, nodes: [] }, options.readImage, handlePress, authorized);
+        paintFrame(root, unavailableFrame, options.readImage, handlePress, authorized);
       }
     } finally {
       clearDeadline(timer);
