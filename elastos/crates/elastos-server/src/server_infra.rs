@@ -5698,6 +5698,19 @@ fn main() {
         let node = fs::canonicalize(node).expect("resolve node executable");
         let node_dir = node.parent().expect("node parent");
         let scripts = script.parent().expect("scripts directory");
+        #[cfg(target_os = "linux")]
+        let config = {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            provider::BridgeProviderConfig {
+                extra: serde_json::json!({
+                    "adapters": [{"supervisor": {"control_socket_path": temp.path().join("control.sock")}}]
+                }),
+                ..Default::default()
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let config = Default::default();
         crate::test_support::write_from_child(
             &binary,
             format!(
@@ -5721,7 +5734,7 @@ exec /usr/bin/python3 '{py}' --provider '{temp}'
             crate::test_support::on_provider_runtime(
                 provider::ProviderBridge::spawn_browser_engine(
                     &crate::test_support::fixture_executable(&binary),
-                    Default::default(),
+                    config,
                 ),
             )
             .await
@@ -5749,6 +5762,8 @@ exec /usr/bin/python3 '{py}' --provider '{temp}'
         }
         assert!(gone, "Browser helper outlived Runtime provider shutdown");
         assert!(temp.path().join("clean-stop").exists());
+        #[cfg(target_os = "linux")]
+        assert!(!temp.path().join("control.sock").exists());
     }
 
     #[tokio::test]

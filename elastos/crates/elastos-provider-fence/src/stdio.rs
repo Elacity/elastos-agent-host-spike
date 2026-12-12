@@ -398,7 +398,8 @@ impl FencePlan {
             if script {
                 role.script = Some(
                     if matches!(self, Self::BrowserEngine(_))
-                        && role.executables.iter().any(|path| path.ends_with("node"))
+                        && (role.executables.iter().any(|path| path.ends_with("node"))
+                            || linux::uses_system_node(&role))
                     {
                         Script::BrowserWithNode
                     } else {

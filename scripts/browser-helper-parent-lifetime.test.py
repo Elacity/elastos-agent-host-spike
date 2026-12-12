@@ -41,12 +41,44 @@ def worker(directory, spawn_only=False, provider=False, inherited=False):
     stat = os.fstat(reader)
     node = shutil.which("node")
     service = directory / "service"
+    control = directory / "control.sock"
+    listen = probe = ""
     if spawn_only:
         helper = directory / "helper.mjs"
+        if provider and sys.platform == "linux":
+            # Keep the launcher alive through bind and the first request,
+            # as in the supervisor's real control service startup.
+            listen = f"""
+import http from 'node:http';
+const server = http.createServer((request, response) => {{
+  request.resume();
+  response.setHeader('Connection', 'close');
+  response.end(JSON.stringify({{pid: process.pid}}));
+  server.close();
+}});
+await new Promise((resolve, reject) =>
+  server.once('error', reject).listen({json.dumps(str(control))}, resolve));
+"""
+            probe = f"""
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import net from 'node:net';
+import {{setTimeout as delay}} from 'node:timers/promises';
+import {{postJsonOverUnix}} from '{ROOT}/scripts/browser-vm-engine-supervisor.mjs';
+const other = {json.dumps(str(directory / "other.sock"))};
+await assert.rejects(new Promise((resolve, reject) =>
+  net.createServer().once('error', reject).listen(other, resolve)), {{code: 'EACCES'}});
+await assert.rejects(postJsonOverUnix(other, '/status', {{}}, 1000), {{code: 'EACCES'}});
+const pidFile = {json.dumps(str(directory / "helper.pid"))};
+const deadline = Date.now() + 3000;
+while (!fs.existsSync(pidFile) && Date.now() < deadline) await delay(20);
+const reply = await postJsonOverUnix({json.dumps(str(control))}, '/status', {{}}, 1000);
+assert.equal(reply.pid, Number(fs.readFileSync(pidFile, 'utf8')));
+"""
         helper.write_text(f"""import fs from 'node:fs';
 import {{watchParentPipe}} from '{ROOT}/scripts/browser-vm-control-service.mjs';
 watchParentPipe(() => {{ fs.writeFileSync('{directory}/clean-stop', 'clean'); process.exit(0); }}, 1000);
-fs.writeFileSync('{directory}/helper.pid', String(process.pid));
+{listen}fs.writeFileSync('{directory}/helper.pid', String(process.pid));
 setInterval(() => {{}}, 1000);
 """)
         write_launcher(service, f'#!/bin/sh\nexec "{node}" "{helper}"\n')
@@ -60,18 +92,19 @@ setInterval(() => {{}}, 1000);
         "ELASTOS_BROWSER_VM_PREWARM_CONTROL_SERVICE": "1",
         "ELASTOS_BROWSER_VM_CONTROL_SERVICE": str(service),
         "ELASTOS_BROWSER_VM_CONTROL_LAUNCHER": str(launcher),
-        "ELASTOS_BROWSER_VM_CONTROL_SOCKET": str(directory / "control.sock"),
+        "ELASTOS_BROWSER_VM_CONTROL_SOCKET": str(control),
         "ELASTOS_BROWSER_VM_DATA_DIR": str(directory),
         "ELASTOS_BROWSER_VM_ROOT": str(directory / "vms"),
     }
     command = [node, str(ROOT / "scripts/browser-vm-engine-supervisor.mjs")]
     if spawn_only:
-        # Exercise the production spawn and EOF watcher without opening a socket.
+        # Exercise the production spawn and EOF watcher. The confined Linux
+        # provider also checks the configured control stream before readiness.
         command = [node, "--input-type=module", "-e", f"""
 import {{startLocalVmControlService}} from '{ROOT}/scripts/browser-vm-engine-supervisor.mjs';
 startLocalVmControlService({{controlSocket:'{directory}/control.sock', dataDir:'{directory}',
   platform:process.platform+'-'+process.arch, root:'{directory}/vms'}});
-"""]
+{probe}"""]
     result = subprocess.run(
         command,
         env=environment, pass_fds=(reader,), capture_output=True, text=True, timeout=15,

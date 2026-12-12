@@ -239,7 +239,27 @@ fn filter(writes: bool, role: &Role, supervisor: Option<i32>) -> Vec<libc::sock_
     // skipped: children allow it above, and threads allow only CLONE_THREAD.
     allow_named(&mut program, thread_event_syscalls(), allow);
     let domains = socket_domains(role);
-    if !domains.is_empty() {
+    let control = role.script == Some(Script::BrowserWithNode) && !role.sockets.is_empty();
+    if control {
+        // libuv reads and writes the stream with ordinary file I/O. Only
+        // the listener handoff uses sendmsg. Check both pathname operations.
+        for call in [libc::SYS_bind, libc::SYS_connect] {
+            push_checked_syscall(&mut program, call, notify);
+        }
+        if let Some(fd) = supervisor {
+            push_when_arg_is(
+                &mut program,
+                libc::SYS_sendmsg,
+                16,
+                &[fd as u32],
+                deny,
+                allow,
+            );
+        }
+        for call in [libc::SYS_listen, libc::SYS_accept4, libc::SYS_shutdown] {
+            program.extend([bpf(0x15, 0, 1, call as u32), allow]);
+        }
+    } else if !domains.is_empty() {
         let check_address = network_needs_address_check(role.network);
         let mut calls = vec![
             libc::SYS_recvfrom,
@@ -321,7 +341,7 @@ fn filter(writes: bool, role: &Role, supervisor: Option<i32>) -> Vec<libc::sock_
         bpf(0x15, 0, 1, 0),
         allow,
     ]);
-    let types: &[u32] = if network_is_tcp_only(role.network) {
+    let types: &[u32] = if control || network_is_tcp_only(role.network) {
         &[libc::SOCK_STREAM as u32]
     } else {
         &[libc::SOCK_STREAM as u32, libc::SOCK_DGRAM as u32]
@@ -336,7 +356,7 @@ fn socket_domains(role: &Role) -> Vec<i32> {
     if !role.sockets.is_empty() {
         domains.push(libc::AF_UNIX);
     }
-    if role.network != Network::None {
+    if role.network != Network::None && role.script != Some(Script::BrowserWithNode) {
         domains.push(libc::AF_INET);
         domains.push(libc::AF_INET6);
     }
@@ -566,14 +586,14 @@ pub(super) fn build(
         )
         .map_err(|_| CONFINEMENT_REFUSAL)?;
     }
-    grant_role(&set, role)?;
+    let controls = grant_role(&set, role)?;
     let writes = webspace.is_some()
         || !role.writable_dirs.is_empty()
         || !role.existing_writes.is_empty()
         || !role.files.is_empty()
         || !role.socket_dirs.is_empty();
-    let supervisor = if network_needs_address_check(role.network) {
-        Some(AddressSupervisor::start()?)
+    let supervisor = if !controls.is_empty() || network_needs_address_check(role.network) {
+        Some(AddressSupervisor::start(controls)?)
     } else {
         None
     };
@@ -647,7 +667,7 @@ struct AddressSupervisor {
 }
 
 impl AddressSupervisor {
-    fn start() -> Result<Self, &'static str> {
+    fn start(controls: Vec<ControlSocket>) -> Result<Self, &'static str> {
         if !notif_sizes_match() {
             return Err(CONFINEMENT_REFUSAL);
         }
@@ -666,7 +686,7 @@ impl AddressSupervisor {
         let read_fd = unsafe { OwnedFd::from_raw_fd(pair[0]) };
         let write_fd = unsafe { OwnedFd::from_raw_fd(pair[1]) };
         let parent_read = read_fd.as_raw_fd();
-        std::thread::spawn(move || supervise_addresses(read_fd));
+        std::thread::spawn(move || supervise_addresses(read_fd, controls));
         Ok(Self {
             parent_read,
             write_fd,
@@ -749,7 +769,7 @@ fn send_listener(socket: i32, listener: i32) -> std::io::Result<()> {
     Ok(())
 }
 
-fn supervise_addresses(read_fd: OwnedFd) {
+fn supervise_addresses(read_fd: OwnedFd, controls: Vec<ControlSocket>) {
     let Some(listener) = recv_listener(read_fd.as_raw_fd()) else {
         return;
     };
@@ -775,13 +795,19 @@ fn supervise_addresses(read_fd: OwnedFd) {
             }
             break;
         }
-        let action = loopback_action(&notif);
-        let result = if action == super::LoopbackAction::Emulate {
-            emulate_loopback(&notif)
+        let reply = if controls.is_empty() {
+            let action = loopback_action(&notif);
+            let result = if action == super::LoopbackAction::Emulate {
+                emulate_loopback(&notif)
+            } else {
+                0
+            };
+            super::loopback_reply(action, result)
         } else {
-            0
+            let result =
+                emulate_control(&listener, &notif, &controls).unwrap_or_else(loopback_denied);
+            super::loopback_reply(super::LoopbackAction::Emulate, result)
         };
-        let reply = super::loopback_reply(action, result);
         let mut response = SeccompNotifResp {
             id: notif.id,
             val: reply.val,
@@ -919,6 +945,93 @@ enum AddressCall {
     Bind,
 }
 
+// Landlock ABI 3 checks creation, but cannot limit Unix connect by path.
+// Keep the same private directory inode for Landlock and the supervisor.
+struct ControlSocket {
+    path: std::path::PathBuf,
+    directory: std::fs::File,
+}
+
+impl ControlSocket {
+    fn grant(set: &OwnedFd, path: &Path) -> Result<Self, &'static str> {
+        let directory = super::open_dir_nofollow(path.parent().ok_or(CONFINEMENT_REFUSAL)?, false)?;
+        super::require_owner_mode(&directory, 0o700)?;
+        add_fd_rule(set, directory.as_raw_fd(), MAKE_SOCK | REMOVE_FILE)
+            .map_err(|_| CONFINEMENT_REFUSAL)?;
+        Ok(Self {
+            path: path.to_owned(),
+            directory,
+        })
+    }
+
+    fn call(&self, socket: &OwnedFd, call: AddressCall) -> Option<i64> {
+        use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+        let mut target =
+            std::path::PathBuf::from(format!("/proc/self/fd/{}", self.directory.as_raw_fd()))
+                .join(self.path.file_name()?);
+        // Bind creates a fresh leaf. For connect, pin the socket itself so
+        // a replacement or a symlink cannot redirect the checked operation.
+        let leaf;
+        if matches!(call, AddressCall::Connect) {
+            leaf = match std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+                .open(&target)
+            {
+                Ok(file) => file,
+                Err(error) => return Some(-i64::from(error.raw_os_error()?)),
+            };
+            if !leaf.metadata().ok()?.file_type().is_socket() {
+                return None;
+            }
+            target = format!("/proc/self/fd/{}", leaf.as_raw_fd()).into();
+        }
+        let mut bytes = (libc::AF_UNIX as u16).to_ne_bytes().to_vec();
+        bytes.extend_from_slice(target.as_os_str().as_bytes());
+        bytes.push(0);
+        if bytes.len() > std::mem::size_of::<libc::sockaddr_un>() {
+            return None;
+        }
+        Some(call_address(socket, call, &bytes))
+    }
+}
+
+fn control_path_matches(path: &Path, address: &[u8]) -> bool {
+    let Some(name) = address.strip_prefix(&(libc::AF_UNIX as u16).to_ne_bytes()) else {
+        return false;
+    };
+    // libuv may supply a full sockaddr_un or only the used bytes.
+    let name = name.split(|byte| *byte == 0).next().unwrap_or_default();
+    name == path.as_os_str().as_bytes()
+}
+
+fn emulate_control(
+    listener: &OwnedFd,
+    notif: &SeccompNotif,
+    controls: &[ControlSocket],
+) -> Option<i64> {
+    let call = match i64::from(notif.data.nr) {
+        libc::SYS_bind => AddressCall::Bind,
+        libc::SYS_connect => AddressCall::Connect,
+        _ => return None,
+    };
+    let [fd, address, len, ..] = notif.data.args;
+    if len > std::mem::size_of::<libc::sockaddr_un>() as u64 {
+        return None;
+    }
+    let bytes = read_remote(notif.pid, address, len as usize)?;
+    let control = controls
+        .iter()
+        .find(|entry| control_path_matches(&entry.path, &bytes))?;
+    let socket = provider_socket(notif.pid, fd as i32)?;
+    // SECCOMP_IOCTL_NOTIF_ID_VALID after copying memory and the descriptor.
+    let valid = ((1u64 << 30) | (8 << 16) | ((b'!' as u64) << 8) | 2) as libc::Ioctl;
+    if unsafe { libc::ioctl(listener.as_raw_fd(), valid, &notif.id) } != 0 {
+        return None;
+    }
+    control.call(&socket, call)
+}
+
 fn copied_loopback(pid: u32, address: u64, len: u64) -> Option<Vec<u8>> {
     if address == 0 || !(2..=128).contains(&len) {
         return None;
@@ -938,6 +1051,10 @@ fn emulate_address(notif: &SeccompNotif, call: AddressCall) -> i64 {
     let Some(socket) = provider_socket(notif.pid, notif.data.args[0] as i32) else {
         return loopback_denied();
     };
+    call_address(&socket, call, &bytes)
+}
+
+fn call_address(socket: &OwnedFd, call: AddressCall, bytes: &[u8]) -> i64 {
     let rc = unsafe {
         let fd = socket.as_raw_fd();
         let ptr = bytes.as_ptr().cast();
@@ -1109,7 +1226,12 @@ fn read_remote_limited(pid: u32, address: u64, len: usize, max: usize) -> Option
     }
 }
 
-fn grant_role(set: &OwnedFd, role: &Role) -> Result<(), &'static str> {
+pub(super) fn uses_system_node(role: &Role) -> bool {
+    super::resolved_executable(Path::new("/usr/bin/node"))
+        .is_ok_and(|node| role.executables.contains(&node))
+}
+
+fn grant_role(set: &OwnedFd, role: &Role) -> Result<Vec<ControlSocket>, &'static str> {
     // Landlock does not restrict stat. A directory rule on an ancestor would
     // cover the Home, and a later deny cannot punch that hole. An empty
     // literal is not a directory inode, so it refuses the plan.
@@ -1120,14 +1242,27 @@ fn grant_role(set: &OwnedFd, role: &Role) -> Result<(), &'static str> {
     {
         return Err(CONFINEMENT_REFUSAL);
     }
+    let browser = role.script == Some(Script::BrowserWithNode);
+    let write_access = if browser {
+        DIR_WRITE & !MAKE_SOCK
+    } else {
+        DIR_WRITE
+    };
     for dir in role.writable_dirs.iter().chain(role.existing_writes.iter()) {
-        grant(set, dir, DIR_WRITE, true)?;
+        grant(set, dir, write_access, true)?;
     }
     for file in &role.files {
         grant(set, file, READ_FILE | WRITE_FILE | TRUNCATE, true)?;
     }
-    for dir in &role.socket_dirs {
-        grant(set, dir, MAKE_SOCK | REMOVE_FILE | READ_DIR, true)?;
+    let mut controls = Vec::new();
+    if browser {
+        for path in &role.sockets {
+            controls.push(ControlSocket::grant(set, path)?);
+        }
+    } else {
+        for dir in &role.socket_dirs {
+            grant(set, dir, MAKE_SOCK | REMOVE_FILE | READ_DIR, true)?;
+        }
     }
     for path in &role.executables {
         grant(set, path, EXECUTE | READ_FILE, false)?;
@@ -1151,12 +1286,7 @@ fn grant_role(set: &OwnedFd, role: &Role) -> Result<(), &'static str> {
     for file in &role.literal_reads {
         grant(set, file, READ_FILE, false)?;
     }
-    if role.script == Some(Script::BrowserWithNode)
-        && role
-            .executables
-            .iter()
-            .any(|path| path == Path::new("/usr/bin/node"))
-    {
+    if browser && uses_system_node(role) {
         // Distribution builds of Node load these built-ins from disk.
         for path in [
             "/usr/share/nodejs/acorn/dist/acorn.js",
@@ -1181,7 +1311,7 @@ fn grant_role(set: &OwnedFd, role: &Role) -> Result<(), &'static str> {
             grant(set, Path::new(path), READ_FILE | READ_DIR, false)?;
         }
     }
-    Ok(())
+    Ok(controls)
 }
 
 fn grant(set: &OwnedFd, path: &Path, access: u64, required: bool) -> Result<(), &'static str> {
@@ -1199,6 +1329,10 @@ mod tests {
     // Evaluate the emitted instructions so a comparison in the wrong
     // argument slot or a jump past a denial also fails the test.
     fn permits(program: &[libc::sock_filter], nr: i64, args: [u32; 3]) -> bool {
+        verdict(program, nr, args) == libc::SECCOMP_RET_ALLOW
+    }
+
+    fn verdict(program: &[libc::sock_filter], nr: i64, args: [u32; 3]) -> u32 {
         let mut words = [0u32; 16];
         words[0] = nr as u32;
         words[1] = if cfg!(target_arch = "aarch64") {
@@ -1218,9 +1352,84 @@ mod tests {
                 0x20 => acc = words[op.k as usize / 4],
                 0x15 => pc += usize::from(if acc == op.k { op.jt } else { op.jf }),
                 0x54 => acc &= op.k,
-                0x06 => return op.k == libc::SECCOMP_RET_ALLOW,
+                0x06 => return op.k,
                 _ => panic!("unsupported filter opcode {}", op.code),
             }
+        }
+    }
+
+    #[test]
+    fn browser_control_address_matches_only_the_configured_unix_path() {
+        let path = Path::new("/tmp/private/control.sock");
+        let matches = |family: i32, name: &[u8]| {
+            let mut bytes = (family as u16).to_ne_bytes().to_vec();
+            bytes.extend_from_slice(name);
+            super::control_path_matches(path, &bytes)
+        };
+        assert!(matches(libc::AF_UNIX, b"/tmp/private/control.sock"));
+        assert!(matches(libc::AF_UNIX, b"/tmp/private/control.sock\0\0"));
+        assert!(!matches(libc::AF_INET, b"/tmp/private/control.sock"));
+        assert!(!matches(libc::AF_INET6, b"/tmp/private/control.sock"));
+        assert!(!matches(libc::AF_UNIX, b"\0/tmp/private/control.sock"));
+        assert!(!matches(libc::AF_UNIX, b"/tmp/other/control.sock"));
+        assert!(!matches(libc::AF_UNIX, b"/tmp/private/control.sock.extra"));
+        assert!(!matches(libc::AF_UNIX, b"control.sock"));
+    }
+
+    #[test]
+    fn browser_control_stream_requires_a_plan_and_checked_addresses() {
+        let mut role = Role {
+            script: Some(Script::BrowserWithNode),
+            children: true,
+            ..Role::default()
+        };
+        let empty = filter(true, &role, None);
+        let denied = libc::SECCOMP_RET_ERRNO | libc::EACCES as u32;
+        let stream = (libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC) as u32;
+        let unix = [libc::AF_UNIX as u32, stream, 0];
+        assert_eq!(verdict(&empty, libc::SYS_socket, unix), denied);
+        role.sockets.push("/tmp/private/control.sock".into());
+        role.socket_dirs.push("/tmp/private".into());
+        let program = filter(true, &role, Some(SUPERVISOR_FD));
+        jumps_stay_inside(&program);
+        assert!(permits(&program, libc::SYS_socket, unix));
+        for family in [libc::AF_INET, libc::AF_INET6] {
+            assert_eq!(
+                verdict(&program, libc::SYS_socket, [family as u32, stream, 0]),
+                denied
+            );
+        }
+        assert_eq!(
+            verdict(
+                &program,
+                libc::SYS_socket,
+                [unix[0], libc::SOCK_DGRAM as u32, 0]
+            ),
+            denied
+        );
+        for call in [libc::SYS_connect, libc::SYS_bind] {
+            assert_eq!(verdict(&empty, call, [0; 3]), denied);
+            assert_eq!(
+                verdict(&program, call, [0; 3]),
+                libc::SECCOMP_RET_USER_NOTIF
+            );
+        }
+        for call in [libc::SYS_listen, libc::SYS_accept4, libc::SYS_shutdown] {
+            assert_eq!(verdict(&empty, call, [0; 3]), denied);
+            assert!(permits(&program, call, [0; 3]));
+        }
+        assert!(permits(
+            &program,
+            libc::SYS_sendmsg,
+            [SUPERVISOR_FD as u32, 0, 0]
+        ));
+        for call in [
+            libc::SYS_sendmsg,
+            libc::SYS_sendto,
+            libc::SYS_sendmmsg,
+            libc::SYS_setsockopt,
+        ] {
+            assert_eq!(verdict(&program, call, [3, 0, 0]), denied);
         }
     }
 
