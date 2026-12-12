@@ -546,13 +546,6 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-server/src/api/gateway_home_system.rs",
-        "home_v2_frame_press",
-        "bearer_auth",
-        1,
-        mark("home-own", "managed Runtime attach shell token", "Home", "Home uses the verified principal's shell token to send the press to the managed Runtime"),
-    ),
-    row(
-        "elastos-server/src/api/gateway_home_system.rs",
         "local_model_offer_is_shared",
         "HomeLaunchTokenContext::resolved",
         1,
