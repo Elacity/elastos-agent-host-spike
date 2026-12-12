@@ -33,7 +33,7 @@ fn run_table_requires_cargo_results() {
     assert_eq!(
         table(listed, output, true, Some("| `blocked` | RT3 model grant | Fixture change. |")),
         (
-            "test | PASS/FAIL/BLOCKED (id)/SKIPPED (reason)\nblocked | BLOCKED (RT3 model grant)\nworks | PASS\n".into(),
+            "test | PASS/FAIL/BLOCKED (id)/SKIPPED (reason)/NOT_APPLICABLE (reason)\nblocked | BLOCKED (RT3 model grant)\nworks | PASS\n".into(),
             true
         )
     );
@@ -51,7 +51,7 @@ fn run_table_requires_cargo_results() {
         assert_eq!(
             table("case: test\n", output, true, Some("")),
             (
-                "test | PASS/FAIL/BLOCKED (id)/SKIPPED (reason)\ncase | FAIL\n".into(),
+                "test | PASS/FAIL/BLOCKED (id)/SKIPPED (reason)/NOT_APPLICABLE (reason)\ncase | FAIL\n".into(),
                 false
             )
         );
@@ -85,7 +85,7 @@ fn run_table_requires_cargo_results() {
             Some("")
         )
         .0,
-        format!("test | PASS/FAIL/BLOCKED (id)/SKIPPED (reason)\n{name} | PASS\n")
+        format!("test | PASS/FAIL/BLOCKED (id)/SKIPPED (reason)/NOT_APPLICABLE (reason)\n{name} | PASS\n")
     );
     let home = ThrowawayHome::new().unwrap();
     let (observations, git) = synthetic(1, true);
@@ -164,7 +164,7 @@ fn run_table_grades_blocker_lists_by_one_rule() {
                 Some(&format!("| `case` | {reason} | Fixture change. |"))
             ),
             (
-                format!("test | PASS/FAIL/BLOCKED (id)/SKIPPED (reason)\ncase | {expected}\n"),
+                format!("test | PASS/FAIL/BLOCKED (id)/SKIPPED (reason)/NOT_APPLICABLE (reason)\ncase | {expected}\n"),
                 expected != "FAIL",
             ),
             "blocker reason: {reason:?}",
@@ -310,7 +310,7 @@ fn p7_gap_row_is_blocked_with_label() {
             Some(include_str!("../GAPS.md")),
         ),
         (
-            "test | PASS/FAIL/BLOCKED (id)/SKIPPED (reason)\nreal_agent_host_journal_under_usersai_principal | BLOCKED (UsersAI binding) | P7 gap: real agent-host journal under Users/self, not UsersAI/self; moves when the UsersAI binding lands\n".into(),
+            "test | PASS/FAIL/BLOCKED (id)/SKIPPED (reason)/NOT_APPLICABLE (reason)\nreal_agent_host_journal_under_usersai_principal | BLOCKED (UsersAI binding) | P7 gap: real agent-host journal under Users/self, not UsersAI/self; moves when the UsersAI binding lands\n".into(),
             true,
         )
     );
@@ -852,6 +852,189 @@ fn versions_receipt_uses_the_staged_bundle_identity() {
         receipts[0]["probes"][0]["component_sha256"],
         receipts[1]["probes"][0]["component_sha256"]
     );
+}
+
+#[test]
+fn run_table_grades_darwin_only_fixture_as_not_applicable() {
+    let marker = "NOT_APPLICABLE case: Darwin-only operator fixture\n";
+    for cargo_ok in [false, true] {
+        let (text, passed) = table(
+            "case: test\n",
+            &format!("{marker}test case ... FAILED\n"),
+            cargo_ok,
+            Some(""),
+        );
+        assert!(!passed, "not applicable must not pass the suite: {text}");
+        assert!(
+            text.contains("case | NOT_APPLICABLE (Darwin-only operator fixture)\n"),
+            "{text}"
+        );
+        assert!(!text.contains("case | PASS"), "{text}");
+        assert!(!text.contains("case | SKIPPED"), "{text}");
+        assert!(!text.contains("case | FAIL"), "{text}");
+    }
+    for (output, detail) in [
+        (
+            format!("{marker}test case ... ok\n"),
+            "an ok result beside the marker",
+        ),
+        (
+            "NOT_APPLICABLE case: other reason\ntest case ... FAILED\n".to_string(),
+            "a different reason",
+        ),
+        (
+            format!("{marker}{marker}test case ... FAILED\n"),
+            "a repeated marker",
+        ),
+        (
+            "test case ... FAILED\n".to_string(),
+            "a failure without the marker",
+        ),
+    ] {
+        let (text, passed) = table("case: test\n", &output, true, Some(""));
+        assert!(!passed, "{detail}: {text}");
+        assert!(text.contains("case | FAIL\n"), "{detail}: {text}");
+    }
+}
+
+#[test]
+fn not_applicable_conflicts_with_skipped_and_is_not_a_pass() {
+    let darwin = "NOT_APPLICABLE case: Darwin-only operator fixture\n";
+    let skipped = "SKIPPED case: loopback bind refused\n";
+    let failed = "test case ... FAILED\n";
+    for output in [
+        format!("{skipped}{darwin}{failed}"),
+        format!("{darwin}{skipped}{failed}"),
+    ] {
+        for cargo_ok in [false, true] {
+            let (text, passed) = table("case: test\n", &output, cargo_ok, Some(""));
+            assert!(
+                !passed,
+                "a skipped and not-applicable row must not pass: {text}"
+            );
+            assert!(text.contains("case | FAIL\n"), "{text}");
+            assert!(
+                !text.contains("case | NOT_APPLICABLE"),
+                "the conflict must not grade as not applicable: {text}"
+            );
+            assert!(
+                !text.contains("case | SKIPPED"),
+                "the conflict must not grade as skipped: {text}"
+            );
+            assert!(!text.contains("case | PASS"), "{text}");
+        }
+    }
+}
+
+#[test]
+fn unlisted_not_applicable_is_not_a_pass() {
+    let marker = "NOT_APPLICABLE case: Darwin-only operator fixture\n";
+    for (output, detail) in [
+        (
+            format!("{marker}test case ... FAILED\n"),
+            "marker before the cargo result inserts unlisted",
+        ),
+        (marker.to_owned(), "marker with no cargo result"),
+        (
+            format!("test case ... FAILED\n{marker}"),
+            "cargo result before the marker",
+        ),
+    ] {
+        for cargo_ok in [false, true] {
+            let (text, passed) = table("", &output, cargo_ok, Some(""));
+            assert!(!passed, "{detail}: {text}");
+            assert!(text.contains("case | FAIL\n"), "{detail}: {text}");
+            assert!(!text.contains("case | NOT_APPLICABLE"), "{detail}: {text}");
+            assert!(!text.contains("case | PASS"), "{detail}: {text}");
+        }
+    }
+}
+
+#[test]
+fn render_run_not_applicable_skips_effect_identity_and_is_not_a_pass() {
+    use agent_conformance::report::render_run;
+    let (mut observations, git) = synthetic(7, false);
+    let Observation::Launched { probe } = &mut observations[2] else {
+        panic!("synthetic third observation is the launched probe");
+    };
+    probe.effect = "read".into();
+    let mut identities = String::new();
+    for observation in &observations {
+        identities.push_str(&observation.line());
+        identities.push('\n');
+    }
+    let name = LIVE;
+    let listed = format!("{name}: test\ncase: test\n");
+    let body = format!(
+        "NOT_APPLICABLE {name}: Darwin-only operator fixture\ntest {name} ... FAILED\ntest case ... ok\n{identities}"
+    );
+    for cargo_ok in [false, true] {
+        let report = render_run(&listed, &body, cargo_ok, Ok(git.clone()), Some(""));
+        assert!(
+            report.failures.is_empty(),
+            "not applicable must not demand the effect identity; cargo_ok {cargo_ok}; {:?}",
+            report.failures
+        );
+        assert!(!report.passed, "{}", report.table);
+        assert!(
+            report.table.contains(&format!(
+                "{name} | NOT_APPLICABLE (Darwin-only operator fixture)\n"
+            )),
+            "{}",
+            report.table
+        );
+        assert!(
+            report.table.contains("case | PASS\n"),
+            "the neighbouring pass stays a pass: {}",
+            report.table
+        );
+        assert!(
+            !report.table.contains(&format!("{name} | PASS")),
+            "{}",
+            report.table
+        );
+        let document: Value = serde_json::from_slice(&report.receipt_bytes).unwrap();
+        assert_eq!(document["suite_outcome"], "FAIL");
+        assert_eq!(document["command_success"], false);
+        assert_eq!(document["cargo_success"], cargo_ok);
+    }
+    let failed = format!("test {name} ... FAILED\n{identities}");
+    let required = render_run(
+        &format!("{name}: test\n"),
+        &failed,
+        true,
+        Ok(git.clone()),
+        Some(""),
+    );
+    assert!(
+        required
+            .failures
+            .iter()
+            .any(|failure| failure == "missing launched probe identity: default"),
+        "a failed row still requires its effect; got {:?}",
+        required.failures
+    );
+    assert!(!required.passed, "{}", required.table);
+    let wrong =
+        format!("NOT_APPLICABLE {name}: other reason\ntest {name} ... FAILED\n{identities}");
+    let refused = render_run(&format!("{name}: test\n"), &wrong, true, Ok(git), Some(""));
+    assert!(
+        refused
+            .failures
+            .iter()
+            .any(|failure| failure == "missing launched probe identity: default"),
+        "a wrong not-applicable reason still requires its effect; got {:?}",
+        refused.failures
+    );
+    assert!(!refused.passed, "{}", refused.table);
+    assert!(
+        refused.table.contains(&format!("{name} | FAIL\n")),
+        "{}",
+        refused.table
+    );
+    let document: Value = serde_json::from_slice(&refused.receipt_bytes).unwrap();
+    assert_eq!(document["suite_outcome"], "FAIL");
+    assert_eq!(document["command_success"], false);
 }
 
 #[test]

@@ -16,6 +16,7 @@ host-render-check = ["dep:serde"]
 
 [dependencies]
 archive-viewer = { path = "../../..", default-features = false }
+capsule-kit-guest = { path = "../../../../capsule-kit/guest", default-features = false }
 elastos-frame-rules = { path = "../../../../../elastos/crates/elastos-frame-rules" }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = "1"

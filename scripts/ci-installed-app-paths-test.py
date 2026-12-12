@@ -60,7 +60,7 @@ class RuleTest(unittest.TestCase):
 
     def test_a_readme_outside_the_notes_folders_runs(self):
         # setup-source-home.sh copies each capsule folder whole into the installed app.
-        for path in ("capsules/home/README.md", "capsules/documents/browser/README.md", "elastos/README.md",
+        for path in ("capsules/home/README.md", "capsules/documents/README.md", "elastos/README.md",
                      "scripts/README.md", "examples/photo-viewer/README.md", "elastos/CHANGELOG.md"):
             with self.subTest(path=path):
                 self.assertTrue(paths.must_run([path]))

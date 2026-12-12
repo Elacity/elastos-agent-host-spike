@@ -15,7 +15,7 @@
 //! An authority failure (a refused grant or a denied read/present) ends the run
 //! with its `bus-error` and draws nothing. A corrupt archive or other content
 //! failure draws a frame showing the reason with no entries and continues. It
-//! stops when its events stream closes.
+//! clears the current listing when the surface or its events stream closes.
 
 wit_bindgen::generate!({
     path: "../../../../../elastos/wit-bus-v2",
@@ -25,10 +25,11 @@ wit_bindgen::generate!({
 use archive_viewer::{
     check_object_uri, decode_listing, Entry, Listing, Status, MAX_CODEC_BYTES, USERS_PREFIX,
 };
+use capsule_kit_guest::v2::{self, read_bounded_with_failure, resident, ReadFailure};
 use elastos::bus::types::{BusError, Event, InvokeRequest};
 use elastos::bus::ui::{Block as UiBlock, Item, Span as UiSpan};
 use elastos::bus::{capabilities, identity, providers, ui};
-use wit_bindgen::StreamResult;
+use wit_bindgen::{StreamReader, StreamResult};
 
 pub use elastos_frame_rules::{
     control_refusal, ANSWER_DOES_NOT_FIT, MAX_ANSWER_BYTES, MAX_BLOCKS, MAX_DOCUMENT_BYTES,
@@ -56,7 +57,15 @@ const _: () = assert!(
         <= MAX_ANSWER_BYTES
 );
 
-struct ArchiveReader;
+#[derive(Default)]
+struct ArchiveReader {
+    // The current listing only. Source bytes and the grant stay in the read.
+    open_archive: Option<Listing>,
+}
+
+capsule_kit_guest::v2_error_conversions!(BusError);
+capsule_kit_guest::v2_byte_stream!(Stream, StreamReader<u8>, StreamResult);
+capsule_kit_guest::v2_event_stream!(Events, StreamReader<Event>, Event);
 
 /// Why an archive is not shown. Authority failures are not here: they end the
 /// run without presenting a frame.
@@ -129,33 +138,29 @@ async fn read_archive(uri: &str) -> Result<Result<String, String>, BusError> {
         grant: Some(grant.id),
         params: format!(r#"{{"max_bytes":{MAX_ARCHIVE_READ_BYTES}}}"#).into_bytes(),
     };
-    let (opened, mut stream, trailer) = match providers::invoke(request, None).await {
+    let (opened, stream, trailer) = match providers::invoke(request, None).await {
         Ok(read) => read,
         Err(BusError::Denied(why)) => return Err(BusError::Denied(why)),
         Err(other) => return Ok(Err(reason(&other))),
     };
-    let mut total = 0usize;
-    loop {
-        let (result, chunk) = stream.read(Vec::with_capacity(READ_BUFFER)).await;
-        if total.saturating_add(chunk.len()) > MAX_ARCHIVE_READ_BYTES {
-            return Ok(Err(format!(
-                "sent more than the {MAX_ARCHIVE_READ_BYTES} bytes asked for; none are used"
-            )));
-        }
-        total += chunk.len();
-        match result {
-            StreamResult::Complete(_) => continue,
-            StreamResult::Dropped => break,
-            StreamResult::Cancelled => return Ok(Err("could not be read whole".to_string())),
-        }
-    }
-    match trailer.await {
-        Ok(()) => match handoff_from_status(&opened.status) {
+    match read_bounded_with_failure(
+        Stream(stream),
+        async { trailer.await.map_err(Into::into) },
+        MAX_ARCHIVE_READ_BYTES,
+        READ_BUFFER,
+    )
+    .await
+    {
+        Ok(_) => match handoff_from_status(&opened.status) {
             Some(id) => Ok(Ok(id)),
             None => Ok(Err("the read did not name a handoff".to_string())),
         },
-        Err(BusError::Denied(why)) => Err(BusError::Denied(why)),
-        Err(other) => Ok(Err(reason(&other))),
+        Err(ReadFailure::OverLimit) => Ok(Err(format!(
+            "sent more than the {MAX_ARCHIVE_READ_BYTES} bytes asked for; none are used"
+        ))),
+        Err(ReadFailure::Cancelled) => Ok(Err("could not be read whole".into())),
+        Err(ReadFailure::Trailer(v2::BusError::Denied(why))) => Err(BusError::Denied(why)),
+        Err(ReadFailure::Trailer(other)) => Ok(Err(reason(&other.into()))),
     }
 }
 
@@ -191,27 +196,21 @@ async fn parser_listing(
         grant: Some(grant.id),
         params: params.into_bytes(),
     };
-    let (_opened, mut stream, trailer) = match providers::invoke(request, None).await {
+    let (_opened, stream, trailer) = match providers::invoke(request, None).await {
         Ok(read) => read,
         Err(BusError::Denied(why)) => return Err(BusError::Denied(why)),
         Err(_) => return Ok(Err(parser_not_shown())),
     };
-    let mut bytes = Vec::new();
-    loop {
-        let (result, chunk) = stream.read(Vec::with_capacity(READ_BUFFER)).await;
-        if bytes.len().saturating_add(chunk.len()) > MAX_CODEC_BYTES {
-            return Ok(Err(parser_not_shown()));
-        }
-        bytes.extend_from_slice(&chunk);
-        match result {
-            StreamResult::Complete(_) => continue,
-            StreamResult::Dropped => break,
-            StreamResult::Cancelled => return Ok(Err(parser_not_shown())),
-        }
-    }
-    match trailer.await {
-        Ok(()) => Ok(Ok(decode_listing(&bytes))),
-        Err(BusError::Denied(why)) => Err(BusError::Denied(why)),
+    match read_bounded_with_failure(
+        Stream(stream),
+        async { trailer.await.map_err(Into::into) },
+        MAX_CODEC_BYTES,
+        READ_BUFFER,
+    )
+    .await
+    {
+        Ok(bytes) => Ok(Ok(decode_listing(&bytes))),
+        Err(ReadFailure::Trailer(v2::BusError::Denied(why))) => Err(BusError::Denied(why)),
         Err(_) => Ok(Err(parser_not_shown())),
     }
 }
@@ -461,7 +460,10 @@ fn fit(blocks: Vec<UiBlock>) -> Vec<UiBlock> {
     out
 }
 
-async fn nodes_for(uri: &str) -> Result<Vec<UiBlock>, BusError> {
+async fn nodes_for(
+    open_archive: &mut Option<Listing>,
+    uri: &str,
+) -> Result<Vec<UiBlock>, BusError> {
     if control_refusal(uri).is_some() {
         return Ok(vec![paragraph(PLAIN_NOT_SHOWN)]);
     }
@@ -476,33 +478,51 @@ async fn nodes_for(uri: &str) -> Result<Vec<UiBlock>, BusError> {
         Ok(handoff) => handoff,
         Err(why) => return Ok(not_shown(uri, &why)),
     };
-    match parser_listing(uri, &handoff).await? {
-        Ok(listing) => Ok(render_listing(uri, &listing)),
-        Err(blocks) => Ok(blocks),
+    let listing = match parser_listing(uri, &handoff).await? {
+        Ok(listing) => listing,
+        Err(blocks) => return Ok(blocks),
+    };
+    if listing.refused.is_some() {
+        return Ok(render_listing(uri, &listing));
+    }
+    Ok(render_listing(uri, open_archive.insert(listing)))
+}
+
+impl resident::Resident for ArchiveReader {
+    type Event = Event;
+
+    async fn handle(&mut self, event: Event) -> Result<resident::Flow, v2::BusError> {
+        if let Event::Closed = event {
+            self.open_archive = None;
+        }
+        if let Event::Message(uri) = event {
+            self.open_archive = None;
+            let uri = String::from_utf8(uri)
+                .map_err(|_| BusError::Invalid("an archive URI is UTF-8".to_string()))?;
+            let nodes = nodes_for(&mut self.open_archive, &uri).await?;
+            if let Err(error) = ui::present(nodes).await {
+                self.open_archive = None;
+                if matches!(error, BusError::Denied(_)) {
+                    return Err(error.into());
+                }
+                let line = match &error {
+                    BusError::Invalid(why) if why == ANSWER_DOES_NOT_FIT => "… more is not shown",
+                    _ => NOT_DISPLAYED,
+                };
+                ui::present(vec![paragraph(line)]).await?;
+            }
+        }
+        Ok(resident::Flow::Continue)
+    }
+
+    fn cleanup(&mut self) {
+        self.open_archive = None;
     }
 }
 
 impl exports::elastos::bus::lifecycle::Guest for ArchiveReader {
-    async fn run(mut events: wit_bindgen::StreamReader<Event>) -> Result<(), BusError> {
-        while let Some(event) = events.next().await {
-            if let Event::Message(uri) = event {
-                let uri = String::from_utf8(uri)
-                    .map_err(|_| BusError::Invalid("an archive URI is UTF-8".to_string()))?;
-                let nodes = nodes_for(&uri).await?;
-                if let Err(error) = ui::present(nodes).await {
-                    if matches!(error, BusError::Denied(_)) {
-                        return Err(error);
-                    }
-                    let line = match &error {
-                        BusError::Invalid(why) if why == ANSWER_DOES_NOT_FIT => {
-                            "… more is not shown"
-                        }
-                        _ => NOT_DISPLAYED,
-                    };
-                    ui::present(vec![paragraph(line)]).await?;
-                }
-            }
-        }
+    async fn run(events: StreamReader<Event>) -> Result<(), BusError> {
+        resident::run(Events(events), &mut Self::default()).await?;
         Ok(())
     }
 }
@@ -558,6 +578,75 @@ mod tests {
 
     fn listed(index: usize, path: &str) -> Entry {
         Entry::frame(index, path, Kind::File, 1, Status::Listed)
+    }
+
+    #[test]
+    fn the_guest_uses_the_kit_reader_and_resident_loop() {
+        let source = include_str!("lib.rs")
+            .split("// Compile the host")
+            .next()
+            .unwrap();
+        assert!(source.contains("read_bounded_with_failure("));
+        assert!(source.contains("resident::run("));
+        for local_loop in [".read(", "events.next(", "StreamResult::", "loop {"] {
+            assert!(
+                !source.contains(local_loop),
+                "local stream loop: {local_loop}"
+            );
+        }
+    }
+
+    #[test]
+    fn closing_the_app_clears_the_open_archive() {
+        fn ready<T>(future: impl std::future::Future<Output = T>) -> T {
+            let mut future = std::pin::pin!(future);
+            match future
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+            {
+                std::task::Poll::Ready(value) => value,
+                std::task::Poll::Pending => panic!("close must not wait"),
+            }
+        }
+
+        struct EndOfEvents;
+        impl resident::Events for EndOfEvents {
+            type Event = Event;
+            async fn next(&mut self) -> Option<Event> {
+                None
+            }
+        }
+
+        // A version-1 parser reply with one listed file, readme.txt.
+        let listing = decode_listing(
+            b"\x01\x00\x08\0\0\0\0\0\0\xff\xff\xff\xff\x01\0\
+              \0\0\x0areadme.txt\0\0\0\x05\0\0\0\0\0\0\0\0\xff\xff",
+        );
+        assert!(listing.refused.is_none());
+        assert_eq!(listing.entries.len(), 1);
+        assert_eq!(listing.entries[0].path, "readme.txt");
+
+        let mut reader = ArchiveReader {
+            open_archive: Some(listing.clone()),
+        };
+        assert_eq!(
+            ready(resident::Resident::handle(&mut reader, Event::Closed)),
+            Ok(resident::Flow::Continue)
+        );
+        assert!(
+            reader.open_archive.is_none(),
+            "surface close must clear the listing"
+        );
+
+        reader.open_archive = Some(listing);
+        assert_eq!(
+            ready(resident::run(EndOfEvents, &mut reader)),
+            Ok(resident::Ended::Closed)
+        );
+        assert!(
+            reader.open_archive.is_none(),
+            "stream close must clear the listing"
+        );
     }
 
     fn test_host_state() -> HostState {

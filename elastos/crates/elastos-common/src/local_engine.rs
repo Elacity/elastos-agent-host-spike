@@ -796,6 +796,8 @@ impl Settings {
 
 #[cfg(unix)]
 mod admission;
+#[cfg(all(unix, feature = "test-hooks"))]
+pub use admission::test_hooks::{install_admission_hash_chunk_hook, AdmissionHashChunkHook};
 #[cfg(unix)]
 pub use admission::{ready_response, Artifact, Offer};
 

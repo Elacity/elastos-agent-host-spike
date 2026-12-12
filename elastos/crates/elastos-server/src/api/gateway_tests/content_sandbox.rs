@@ -592,7 +592,6 @@ async fn content_sandbox_browser_capsule_scripts() {
         "home",
         "home-gui",
         "home-cli",
-        "documents",
         "library",
         "gba-emulator",
         "elacity-player",
