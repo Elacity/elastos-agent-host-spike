@@ -110,3 +110,38 @@ macro_rules! v2_error_conversions {
 
 /// The resident loop: events until the host closes them, then one cleanup.
 pub mod resident;
+
+/// Adapt a guest-owned byte reader without importing its generated bindings.
+#[macro_export]
+macro_rules! v2_byte_stream {
+    ($name:ident, $reader:ty, $result:path) => {
+        struct $name($reader);
+        impl $crate::v2::ByteStream for $name {
+            async fn read(&mut self, limit: usize) -> ($crate::v2::StreamEnd, Vec<u8>) {
+                use $crate::v2::StreamEnd;
+                use $result as Result;
+                let (result, chunk) = self.0.read(Vec::with_capacity(limit)).await;
+                let end = match result {
+                    Result::Complete(_) => StreamEnd::More,
+                    Result::Dropped => StreamEnd::Closed,
+                    Result::Cancelled => StreamEnd::Cancelled,
+                };
+                (end, chunk)
+            }
+        }
+    };
+}
+
+/// Adapt a guest-owned event reader to the resident loop.
+#[macro_export]
+macro_rules! v2_event_stream {
+    ($name:ident, $reader:ty, $event:ty) => {
+        struct $name($reader);
+        impl $crate::v2::resident::Events for $name {
+            type Event = $event;
+            async fn next(&mut self) -> Option<Self::Event> {
+                self.0.next().await
+            }
+        }
+    };
+}

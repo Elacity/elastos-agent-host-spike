@@ -968,13 +968,13 @@ mod tests {
         // the server budget. Agent admission makes one (the launch folder).
         // An install makes one, of the folder it wrote, for its record. The
         // folder gate reuses the closure walk for the loaded folder and
-        // walks the by-CID slot it accepts. And the approved provider start
-        // walks the signed bundle once before it confines the executable.
+        // walks the by-CID slot it accepts. The approved provider start
+        // uses the closure walk for its signed root below.
         // Update comparison makes one counted walk site for the stored old
         // and new authority surfaces.
-        assert_eq!(walks, 10, "the walks the server makes");
+        assert_eq!(walks, 9, "the walks the server makes");
         assert_eq!(of_a_start, 1, "the one walk under what is left");
-        // The same budget binds all eighteen calls: the bundle verifiers,
+        // The same budget binds all nineteen calls: the bundle verifiers,
         // folder walks, artifact closure, legacy archive root and acquired
         // capsule checks. Release payload parity streams file digests; an
         // explicit bundle CID still enters the bounded identity walk.
@@ -983,7 +983,7 @@ mod tests {
         for file in &files {
             closure_walks += closure_calls_under_budget(file, &fs::read_to_string(file).unwrap());
         }
-        assert_eq!(closure_walks, 18, "the closure walks the server makes");
+        assert_eq!(closure_walks, 19, "the closure walks the server makes");
     }
 
     /// One folder walk or closure check. Its span names `BUNDLE_WALK_BUDGET`,
@@ -1003,21 +1003,17 @@ mod tests {
             .file_name()
             .and_then(|name| name.to_str())
             .is_some_and(|name| name.ends_with("_tests.rs") || name == "tests.rs");
-        let tests_at = if test_file {
-            0
+        // Some files have production functions after their test modules.
+        let test_items = if test_file {
+            Vec::new()
         } else {
-            lines
-                .iter()
-                .position(|line| {
-                    let trimmed = line.trim();
-                    trimmed == "mod tests {"
-                        || trimmed == "pub(crate) mod tests {"
-                        || trimmed == "pub mod tests {"
-                })
-                .unwrap_or(lines.len())
+            crate::start_census_tests::test_item_ranges(text)
         };
         let mut production = 0;
-        for (index, line) in lines.iter().enumerate() {
+        let mut offset = 0;
+        for (index, (line, raw)) in lines.iter().zip(text.split_inclusive('\n')).enumerate() {
+            let line_start = offset;
+            offset += raw.len();
             for needle in &needles {
                 let mut from = 0;
                 while let Some(rel) = line[from..].find(needle.as_str()) {
@@ -1027,7 +1023,10 @@ mod tests {
                         continue;
                     }
                     let span = call_span(&lines, index, at + needle.len() - 1);
-                    let in_test = test_file || index >= tests_at;
+                    let in_test = test_file
+                        || test_items
+                            .iter()
+                            .any(|range| range.contains(&(line_start + at)));
                     let signature = enclosing_signature(&lines, index);
                     assert!(
                         closure_budget_is_named(&span, &signature, in_test),

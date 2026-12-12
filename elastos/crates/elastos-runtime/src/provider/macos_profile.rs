@@ -54,6 +54,7 @@ pub(super) fn render_macos_profile(
         | RuntimeProviderId::Wallet
         | RuntimeProviderId::Localhost
         | RuntimeProviderId::Object
+        | RuntimeProviderId::Worker
         | RuntimeProviderId::Chain => "(allow file-read* (literal \"/\"))",
     });
     forms.push("(allow sysctl-read)");

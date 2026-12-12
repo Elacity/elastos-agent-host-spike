@@ -162,12 +162,98 @@ pub(crate) async fn resident_frame(
     if let Some(guests) = runtime.component_guests() {
         guests.reap_joined_residents().await;
     }
-    let principal = match resident_frame_principal(&sessions, &shells, &headers).await {
+    let principal = match frame_shell_principal(&sessions, &shells, &headers).await {
         Ok(principal) => principal,
-        Err(refusal) => return refusal.into_response(),
+        Err(response) => return response,
     };
     let _query_names = query.principal.as_str();
     resident_frame_body(&runtime, &query.app, &principal).await
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct ResidentPressRequest {
+    pub(super) app: String,
+    pub(super) revision: u64,
+    pub(super) action: String,
+}
+
+/// The attach shell owns the principal. Extra body fields confer no authority.
+pub(crate) async fn resident_press(
+    Extension(runtime): Extension<Arc<Runtime>>,
+    Extension(sessions): Extension<Arc<elastos_runtime::session::SessionRegistry>>,
+    Extension(shells): Extension<crate::api::handlers::attach::AttachShells>,
+    headers: HeaderMap,
+    request: axum::extract::Request,
+) -> axum::response::Response {
+    let principal = match frame_shell_principal(&sessions, &shells, &headers).await {
+        Ok(principal) => principal,
+        Err(response) => return response,
+    };
+    let request = match read_press_request(request).await {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    if request.app.is_empty() || request.app.len() > 128 {
+        return (StatusCode::BAD_REQUEST, "invalid app").into_response();
+    }
+    let Some(provider) = runtime.component_guests() else {
+        return (StatusCode::CONFLICT, "the app has stopped").into_response();
+    };
+    let Some(app) = resident_app_id(&runtime, &request.app, &principal).await else {
+        return (
+            StatusCode::CONFLICT,
+            "the app has stopped or has multiple activations",
+        )
+            .into_response();
+    };
+    match provider
+        .press_v2_frame(Some(&principal), &app, request.revision, &request.action)
+        .await
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(reason) => (StatusCode::CONFLICT, reason).into_response(),
+    }
+}
+
+/// Called only after the route has established the press authority.
+pub(super) async fn read_press_request(
+    request: axum::extract::Request,
+) -> Result<ResidentPressRequest, axum::response::Response> {
+    use axum::extract::FromRequest;
+
+    let (parts, body) = request.into_parts();
+    let bytes = axum::body::to_bytes(body, 1024)
+        .await
+        .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE.into_response())?;
+    let request = axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes));
+    Json::<ResidentPressRequest>::from_request(request, &())
+        .await
+        .map(|Json(request)| request)
+        .map_err(IntoResponse::into_response)
+}
+
+async fn frame_shell_principal(
+    sessions: &elastos_runtime::session::SessionRegistry,
+    shells: &crate::api::handlers::attach::AttachShells,
+    headers: &HeaderMap,
+) -> Result<String, axum::response::Response> {
+    let Some(token) = frame_bearer(headers) else {
+        return Err((StatusCode::UNAUTHORIZED, "no session").into_response());
+    };
+    if let Some(session) = sessions.validate_token(&token).await {
+        if session.is_shell() {
+            if let Some(principal) = shells.frame_principal(&token) {
+                return Ok(principal);
+            }
+            return Err((StatusCode::FORBIDDEN, "shell has no frame principal").into_response());
+        }
+        return Err((StatusCode::FORBIDDEN, "guest session").into_response());
+    }
+    shells.forget(&token);
+    if home_app_session_token(&token) {
+        return Err((StatusCode::FORBIDDEN, "Home app session").into_response());
+    }
+    Err((StatusCode::UNAUTHORIZED, "no session").into_response())
 }
 
 async fn resident_frame_principal(
@@ -275,15 +361,35 @@ fn home_app_session_token(token: &str) -> bool {
         == Some("elastos.home.launch-token/v4")
 }
 
+/// The public Documents name selects exactly one live activation owned by this principal.
+async fn resident_app_id(runtime: &Runtime, app: &str, principal: &str) -> Option<String> {
+    if app != "documents" {
+        return Some(app.to_string());
+    }
+    let mut owned = runtime.list_capsules().await.into_iter().filter(|capsule| {
+        capsule.name == "documents"
+            && capsule.principal.as_deref() == Some(principal)
+            && matches!(capsule.status.as_str(), "starting" | "running")
+    });
+    let id = owned.next()?.id;
+    owned.next().is_none().then_some(id)
+}
+
 async fn resident_frame_body(
     runtime: &Runtime,
     app: &str,
     principal: &str,
 ) -> axum::response::Response {
     if app.is_empty() || app.len() > 128 || principal.is_empty() || principal.len() > 256 {
-        return Json(serde_json::json!({ "nodes": [] })).into_response();
+        return Json(serde_json::json!({ "revision": 0, "nodes": [] })).into_response();
     }
-    match crate::component::v2_frame_answer(runtime.host_state().as_ref(), principal, app).await {
+    if runtime.component_guests().is_none() {
+        return Json(serde_json::json!({ "revision": 0, "nodes": [] })).into_response();
+    }
+    let Some(app) = resident_app_id(runtime, app, principal).await else {
+        return Json(serde_json::json!({ "revision": 0, "nodes": [] })).into_response();
+    };
+    match crate::component::v2_frame_answer(runtime.host_state().as_ref(), principal, &app).await {
         Ok(bytes) => (
             StatusCode::OK,
             [(axum::http::header::CONTENT_TYPE, "application/json")],
@@ -424,6 +530,27 @@ pub async fn launch_capsule(
             (Some(launcher), Some(admission), None, None, Some(audit))
         }
     };
+    if document_uri.is_none() && grant_name.as_deref() == Some("documents") {
+        let Some(launcher) = launcher.as_ref() else {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                crate::runtime::DOCUMENTS_LAUNCH_REQUIRES_DOCUMENT.to_string(),
+            ));
+        };
+        return match runtime.reuse_documents_resident(launcher).await {
+            Ok(Some(info)) => Ok(Json(LaunchResponse {
+                id: info.id.clone(),
+                name: info.name,
+                status: info.status,
+                session_id: info.session_id,
+            })),
+            Ok(None) => Err((
+                StatusCode::BAD_REQUEST,
+                crate::runtime::DOCUMENTS_LAUNCH_REQUIRES_DOCUMENT.to_string(),
+            )),
+            Err(err) => Err((StatusCode::BAD_REQUEST, err.to_string())),
+        };
+    }
     // An admitted agent launch starts through the one entry that may hand the
     // bridge an agent's own id, and from the bytes admission walked. Every
     // other launch is exactly as it was.
@@ -1171,6 +1298,62 @@ pub(crate) mod tests {
     use super::*;
     use crate::api::gateway;
     use std::future::Future;
+
+    #[tokio::test]
+    async fn documents_public_name_selects_only_one_live_owner_activation() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = elastos_storage::providers::LocalFSProvider::new(dir.path())
+            .await
+            .unwrap();
+        let runtime = Runtime::with_providers_and_component(Arc::new(storage), Vec::new(), None);
+        let entry = |id: &str, principal: &str| crate::runtime::RunningCapsuleInfo {
+            id: id.into(),
+            name: "documents".into(),
+            status: "running".into(),
+            capsule_type: elastos_common::CapsuleType::Wasm,
+            handle: None,
+            session_id: id.into(),
+            principal: Some(principal.into()),
+            cause: None,
+            ended_at: None,
+        };
+        runtime
+            .hold_capsule_registry_for_test()
+            .await
+            .insert("foreign".into(), entry("foreign", "other"));
+        assert!(resident_app_id(&runtime, "documents", "owner")
+            .await
+            .is_none());
+        runtime
+            .hold_capsule_registry_for_test()
+            .await
+            .insert("own".into(), entry("own", "owner"));
+        assert_eq!(
+            resident_app_id(&runtime, "documents", "owner")
+                .await
+                .as_deref(),
+            Some("own")
+        );
+        runtime
+            .hold_capsule_registry_for_test()
+            .await
+            .insert("second".into(), entry("second", "owner"));
+        assert!(resident_app_id(&runtime, "documents", "owner")
+            .await
+            .is_none());
+        runtime
+            .hold_capsule_registry_for_test()
+            .await
+            .get_mut("second")
+            .unwrap()
+            .status = "stopped".into();
+        assert_eq!(
+            resident_app_id(&runtime, "documents", "owner")
+                .await
+                .as_deref(),
+            Some("own")
+        );
+    }
 
     #[test]
     fn home_app_session_names_either_launch_layout_and_does_not_fall_back() {

@@ -568,7 +568,7 @@ jobs:
 
   lab-gates:
     name: lab-gates
-    runs-on: macos-15
+    runs-on: ${{ (github.event_name == 'merge_group' && github.repository == 'Elacity/elastos-agent-host-spike' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/spike/agent-host/pr-')) && fromJSON('["self-hosted","macOS","ARM64","studio-macos"]') || 'macos-15' }}
     timeout-minutes: 120
     needs: fork-gate
     steps:
@@ -707,7 +707,7 @@ jobs:
 
   lab-operator-effects-macos:
     name: lab-operator-effects-macos
-    runs-on: macos-15
+    runs-on: ${{ (github.event_name == 'merge_group' && github.repository == 'Elacity/elastos-agent-host-spike' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/spike/agent-host/pr-')) && fromJSON('["self-hosted","macOS","ARM64","studio-macos"]') || 'macos-15' }}
     timeout-minutes: 45
     needs: fork-gate
     steps:
@@ -743,7 +743,7 @@ jobs:
   lab-wasm-capsule:
     name: lab-wasm-capsule
     # The byte pin is for an arm64 Mac with this lane's Rust 1.91 toolchain.
-    runs-on: macos-15
+    runs-on: ${{ (github.event_name == 'merge_group' && github.repository == 'Elacity/elastos-agent-host-spike' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/spike/agent-host/pr-')) && fromJSON('["self-hosted","macOS","ARM64","studio-macos"]') || 'macos-15' }}
     timeout-minutes: 60
     needs: fork-gate
     env:
@@ -1782,6 +1782,12 @@ jobs:
       - name: verify Playwright system library parity
         if: runner.environment == 'github-hosted'
         run: python3 -I scripts/ci-playwright-deps-check.py elastos/tools/browser-playwright-engine/node_modules/.bin/playwright chromium
+      - name: installed Documents typed frame and removed web paths
+        if: matrix.shard == 'all' || matrix.shard == 'core'
+        timeout-minutes: 10
+        env:
+          CI_SOURCE_HOME: ${{ runner.temp }}/elastos-source-home
+        run: scripts/ci-installed-journeys.sh documents
       - name: local-carrier setup smoke
         if: matrix.shard == 'all' || matrix.shard == 'core'
         env:
@@ -2186,6 +2192,11 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '26'
+      - name: installed Documents typed frame and removed web paths
+        timeout-minutes: 10
+        env:
+          CI_SOURCE_HOME: ${{ runner.temp }}/elastos-mac-test-home
+        run: scripts/ci-installed-journeys.sh documents
       - name: prepare signed SmolLM2 fixture
         timeout-minutes: 20
         env:

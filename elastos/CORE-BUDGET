@@ -107,6 +107,16 @@
 # an overlong header is refused. Measured 2 Dec 2026.
 # -88: production spawn starts the checked executable. Shebang parsing stays in
 # the test helper that writes provider scripts. Measured 2 Dec 2026.
+# +118: S1 admits a zero-application-rights worker, sets launch isolation, and checks worker-only syscall arguments and Ready before provider Init.
+# +87: S1 review fixes retain Ready causes through owned reap, settle worker EOF,
+# name worker isolation/parent loss, admit Linux Worker, and give its limit/futex
+# argument rules independent definitions.
+# +8: round 8 passes all four variadic prctl arguments at c_ulong width before worker exec.
+# +72: round 10 captures bounded worker stderr through an owned pipe and includes it in Ready failures.
+# +78: rounds 12-13 group launch stdio fds and drain worker stderr to EOF with a 16 KiB capture.
+# +19: worker-only Wasmtime alternate signal stack query and update forms.
+# +5: worker-only signal return for Wasmtime trap continuation on Linux.
+# +15: worker-only membarrier commands 32 and 64 with flags 0, for aarch64 JIT publication.
 # +36: KT3 c2.3 keeps the approved-publisher row (did, fingerprint, approved_at)
 # on the runtime config and on the signature verifier, so the bundle check can
 # read the fingerprint the person approved. The accept-or-refuse decision stays
@@ -121,10 +131,30 @@
 # -13: merged main (3 Dec 03:2x, after #1951 and #1895); measured after the merge.
 # Merged with main 2 Dec 2026: split A (13514) + KT3 c2.3 (+36) = 13550, measured on the merged tree.
 # -13: merged main (2 Dec 23:40); measured after the merge.
+# Merged confined worker, approved bundle start, and provider-fence supervision; measured 14,197 code lines on 3 Dec 2026.
 # Merge resolution retains slice 4 behavior through the non-core fence; measured on the merged tree.
 # +25: copy recovery keeps its liveness lock until content removal succeeds,
 # and explicitly unlocks a recovery descriptor before the next retry.
 # Measured 3 Dec 2026.
+# +174: P2-8 slice 4: crosvm, debugfs and the TURN binary start as checked executables
+# against digests pinned in the publisher-signed release (checked_executable.rs and
+# the crosvm launch path). Measured 4 Dec 2026.
+# +111: round 3 shares installed file, channel, CID and signed-head admission,
+# supports legacy pairs, and retains verified copies through child reap.
+# Measured 4 Dec 2026 with scripts/core-size.py.
+# +12: round 4 reads legacy pairs from ElastOS/SystemServices/Publisher and
+# checks every ancestor with the installed-release directory admission rules.
+# Measured 4 Dec 2026 with scripts/core-size.py (14082 -> 14094).
+# Round 5 keeps the core at 14094; fixes and regressions are in crosvm,
+# VZ and server tests. Measured 4 Dec 2026 with scripts/core-size.py.
+# Round 6 keeps the core at 14094; standalone lockfile repairs and signed VM
+# test fixtures add no Runtime production code. Measured 4 Dec 2026.
+# +81: round 7 moves installed pair reads, source compatibility, ancestor checks,
+# update scratch admission and pair verification into one Runtime reader used
+# by the server and VM helpers. The server retains its binary, support closure,
+# update-generation and version-repair gates. Measured 4 Dec 2026 with
+# scripts/core-size.py (14094 -> 14175).
+# measured on that side before this merge: 14175
 # Merging main (ab9742ce5: #1947 approved provider bundles start confined, #1958, #1962)
 # into the sync: base 13,537 + sync 424 + main 260 = 14,221, and +4 keeps upstream
 # 2.0.2's retired drm, rights, key and decrypt names in the Runtime's reserved schemes
@@ -132,6 +162,7 @@
 # 3 Dec 2026.
 # +1: forward ELASTOS_TLS_PQ in CHAIN_OPERATOR_KEYS so confined chain-provider
 # receives the TLS key-exchange kill switch through Init.
+# Merged main 5 Dec 2026 (after #1984): measured 14,198 code lines on the merged tree.
 # Merged with main 4 Dec 2026 (sync merge 5): measured on the merged tree.
 # +612: B3-R/C0-R slice 1 keeps the checked child, launcher, and re-exec watcher in Runtime; slice 4 retires 134 legacy lines.
 # +26: slice 1 round 2 installs the watcher fence after fork and shares the macOS descriptor sweep. Measured 4 Dec 2026.
@@ -246,6 +277,7 @@
 # +41: blocking-work slice A keeps executable verification off the executor and
 # ahead of dispatch locks. Round 2 folds duplicate admission, preparation, and
 # restart checks. Measured 6 Dec 2026: 14,916 -> 14,957 (84 below round 1).
+# +422: P2-13 S1 confined key-free worker launch and supervision, measured on the merged tree.
 # Merge of B3-R slices 2-3 with main (8 Dec 2026): measured 16874 with scripts/core-size.py on the merged tree.
 # +1: restores main's #[cfg(any(test, not(elastos_unsupported_os_check)))] on close_step, removed by
 # branch parent 26159cd40 and inherited by the refresh merge. Measured 9 Dec 2026: 16875.
@@ -256,11 +288,24 @@
 # separate locked library staging directory until the child is reaped.
 # #2044 fix d: 16911 -> 16921 (+10) from explicit platform and architecture
 # cfg gates on checked-executable helpers. Measured with scripts/core-size.py --check.
+# measured on that side before this merge: 16921
+# Merge of P2-8 slice 4 onto main 853667228. Main's budget was 16921.
+# This PR's measured Runtime growth is 378 (14175 on its side, from the
+# 13797 baseline those notes start at: +174 +111 +12 +81). 16921 + 378
+# = 17299, which is the count on this merged tree.
 # +19: forward the verified engine weight descriptor and pin its regular inode
 # in Linux Landlock. Measured with scripts/core-size.py (16921 -> 16940).
+# Merge of P2-8 slice 4 with main 1423f3746: core-size.py --check
+# measured 17299 + 19 = 17318 code lines on the merged tree.
 # SEC-CON slice 4 (#2068) refresh onto main d38c0a1fe: keep #2044 confinement
 # (AppArmor and user-namespace refusals, verified engine inode, library
 # directory) and the Linux AI engine's private network namespace. Measured
 # 16921 -> 16958 with python3 scripts/core-size.py --report on the merged tree.
-# Merge of main into #2068 (11 Dec): both changes together measure 16962 with scripts/core-size.py --check.
-16962
+# Merge of main into #2068 (11 Dec): both changes together measure 16962 with
+# scripts/core-size.py --check.
+# Merge of origin/spike/agent-host 11a2a3c9c into this branch. Both reasons stay.
+# The shared Landlock pin is 16940. This side measured 17318. The other side
+# measured 16962, 22 lines after that pin. 17318 + 22 = 17340. python3
+# scripts/core-size.py measured 17340 code lines on this merged tree, 11 Dec 2026.
+# #1961: P2-13 S1 confined key-free worker launch, supervision, and the worker flag in the Linux filter. Measured 17340 -> 17764 (+424) with python3 scripts/core-size.py.
+17764

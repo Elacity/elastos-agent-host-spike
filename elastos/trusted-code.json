@@ -14,6 +14,7 @@
     "elastos/crates/elastos-server/src/provider_resource.rs",
     "elastos/crates/elastos-server/src/page_launch.rs",
     "elastos/crates/elastos-compute/src/providers/component.rs",
+    "elastos/crates/elastos-component-worker/src/main.rs",
     "elastos/crates/elastos-compute/src/providers/bus2_stream.rs",
     "elastos/crates/elastos-compute/src/providers/bus2_ui.rs",
     "elastos/crates/elastos-compute/src/providers/fuel_bucket.rs",
