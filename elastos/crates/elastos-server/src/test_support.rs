@@ -405,7 +405,7 @@ mod heavy_gate_tests {
                 "#!/bin/sh\nset -eu\nwhile IFS= read -r line; do\nprintf '%s\\n' \"$line\" >> '{}'\nprintf '%s\\n' '{{\"status\":\"ok\"}}'\ncase \"$line\" in *'\"op\":\"shutdown\"'*) exit 0 ;; esac\ndone\n",
                 log.display()), 0o700);
             let bridge = provider_io_runtime().block_on(async {
-                elastos_runtime::provider::ProviderBridge::spawn(
+                elastos_runtime::provider::ProviderBridge::spawn_stdio(
                     &fixture_executable(&binary),
                     Default::default(),
                 )
@@ -599,7 +599,7 @@ mod heavy_gate_tests {
         let (done, completed) = mpsc::channel();
         runtime.block_on(async {
             let permit = gate.enter().await;
-            let bridge = on_provider_runtime(ProviderBridge::spawn(
+            let bridge = on_provider_runtime(ProviderBridge::spawn_stdio(
                 &fixture_executable(&binary),
                 ProviderConfig::default(),
             ))

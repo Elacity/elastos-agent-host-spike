@@ -12746,9 +12746,10 @@ mod tests {
         };
         let bridge = Arc::new(
             crate::test_support::on_provider_runtime(
-                elastos_runtime::provider::ProviderBridge::spawn(
+                elastos_runtime::provider::ProviderBridge::spawn_ipfs(
                     &crate::test_support::fixture_executable(&ipfs_provider_bin),
                     ipfs_config,
+                    &ipfs_data_dir,
                 ),
             )
             .await

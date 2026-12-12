@@ -6763,7 +6763,7 @@ done
             );
             crate::test_support::write_from_child(&binary, script, 0o700);
             let bridge = Arc::new(
-                elastos_runtime::provider::ProviderBridge::spawn(
+                elastos_runtime::provider::ProviderBridge::spawn_stdio(
                     &crate::test_support::fixture_executable(&binary),
                     config.clone(),
                 )
@@ -7539,7 +7539,7 @@ done
             assert!(binary.is_absolute());
             let bridge = Arc::new(
                 crate::test_support::on_provider_runtime(
-                    elastos_runtime::provider::ProviderBridge::spawn(
+                    elastos_runtime::provider::ProviderBridge::spawn_stdio(
                         &crate::test_support::fixture_executable(&binary),
                         config.clone(),
                     ),
@@ -8403,7 +8403,7 @@ done
                 root.path().canonicalize().unwrap()
             );
             let bridge = Arc::new(
-                crate::test_support::on_provider_runtime(ProviderBridge::spawn(
+                crate::test_support::on_provider_runtime(ProviderBridge::spawn_stdio(
                     &crate::test_support::fixture_executable(&binary),
                     initial,
                 ))
@@ -9496,7 +9496,7 @@ done
                 .await
                 .unwrap();
             let id = actual.extra["offers"][0]["id"].clone();
-            let bridge = crate::test_support::on_provider_runtime(ProviderBridge::spawn(
+            let bridge = crate::test_support::on_provider_runtime(ProviderBridge::spawn_stdio(
                 &crate::test_support::fixture_executable(&binary),
                 actual,
             ))
@@ -9602,7 +9602,7 @@ server.serve_forever()
             let policy = actual.extra["offers"][0]["policy"].clone();
             assert_eq!(policy["inline_output_bytes_limit"], 65536);
             let bridge = Arc::new(
-                crate::test_support::on_provider_runtime(ProviderBridge::spawn(
+                crate::test_support::on_provider_runtime(ProviderBridge::spawn_stdio(
                     &crate::test_support::fixture_executable(&binary),
                     actual.clone(),
                 ))
@@ -9752,7 +9752,7 @@ server.serve_forever()
                     .unwrap();
             assert_eq!(restarted_config.extra, actual.extra);
             let restarted = Arc::new(
-                crate::test_support::on_provider_runtime(ProviderBridge::spawn(
+                crate::test_support::on_provider_runtime(ProviderBridge::spawn_stdio(
                     &crate::test_support::fixture_executable(&binary),
                     restarted_config,
                 ))
@@ -9827,7 +9827,7 @@ server.serve_forever()
             .await
             .unwrap();
             let recovering = Arc::new(
-                crate::test_support::on_provider_runtime(ProviderBridge::spawn(
+                crate::test_support::on_provider_runtime(ProviderBridge::spawn_stdio(
                     &crate::test_support::fixture_executable(&binary),
                     recovery_config.clone(),
                 ))
@@ -11214,7 +11214,7 @@ server.serve_forever()
                 "last_used":now().unwrap(),"offline":true
             })).unwrap()).unwrap();
             let bridge = Arc::new(
-                crate::test_support::on_provider_runtime(ProviderBridge::spawn(
+                crate::test_support::on_provider_runtime(ProviderBridge::spawn_stdio(
                     &crate::test_support::fixture_executable(&native),
                     BridgeProviderConfig {
                         base_path: data.to_string_lossy().into_owned(),

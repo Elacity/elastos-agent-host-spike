@@ -64,12 +64,20 @@ pub(super) struct Role {
     /// Ancestors the role may traverse. Metadata and directory open only:
     /// file bytes under these directories stay denied.
     pub metadata_dirs: Vec<PathBuf>,
+    /// Directory inodes the role may stat. A literal metadata grant, not a
+    /// grant of the children. Linux stat is not a Landlock check, so the
+    /// Linux plan records these paths and does not add a directory rule.
+    pub metadata_literals: Vec<PathBuf>,
     /// Directories that already exist. The plan grants read and refuses to
     /// start when one is missing.
     pub required_read_dirs: Vec<PathBuf>,
     pub files: Vec<PathBuf>,
     /// Regular files the role may read and may not create or replace.
     pub read_files: Vec<PathBuf>,
+    /// An existing path the profile may read. Materialize leaves it alone:
+    /// the macOS shell selector is a symlink, and tightening it would change
+    /// a system file.
+    pub literal_reads: Vec<PathBuf>,
     pub denies: Vec<PathBuf>,
     pub deny_trees: Vec<PathBuf>,
     /// Directories created for the role and not granted as writable trees.
@@ -375,8 +383,15 @@ impl FencePlan {
                 Self::WebSpace(home) => Some(home.as_path()),
                 _ => None,
             };
-            let role = self.role()?;
-            self::platform::build(executable, home, &role)
+            let mut role = self.role()?;
+            let script = apply_script_profile(&mut role, executable)?;
+            let mut command = self::platform::build(executable, home, &role)?;
+            if script {
+                if let Some(dir) = role.existing_writes.iter().find(|dir| dir.is_dir()) {
+                    command.current_dir(dir);
+                }
+            }
+            Ok(command)
         }
     }
 
@@ -397,6 +412,8 @@ impl FencePlan {
             }
             Self::Ipfs(plan) => {
                 role.network = Network::Ipfs;
+                role.preserved_env
+                    .push(("ELASTOS_DATA_DIR", plan.home.clone()));
                 role.children = plan.kubo.is_some();
                 if let Some(kubo) = &plan.kubo {
                     role.executables.push(kubo.clone());
@@ -459,6 +476,9 @@ impl FencePlan {
             }
             Self::Custody(plan) => {
                 role.existing_writes = plan.roots.clone();
+                for root in &plan.roots {
+                    push_path_ancestors(&mut role.metadata_literals, root);
+                }
                 role.denies
                     .push(plan.home.join("identity").join("device.key"));
                 role.deny_trees
@@ -481,6 +501,745 @@ impl FencePlan {
             }
         }
         Ok(role)
+    }
+}
+
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn push_path_ancestors(paths: &mut Vec<PathBuf>, start: &Path) {
+    let mut ancestor = start.parent();
+    while let Some(dir) = ancestor {
+        if dir.as_os_str().is_empty() {
+            break;
+        }
+        if !paths.iter().any(|path| path.as_path() == dir) {
+            paths.push(dir.to_path_buf());
+        }
+        if dir == Path::new("/") {
+            break;
+        }
+        ancestor = dir.parent();
+    }
+}
+
+/// A `#!` provider stays inside the same plan. The interpreter and the
+/// scratch directories named in the script are added to that plan. An
+/// interpreter outside `/bin` and `/usr/bin` refuses the start. A directory
+/// that holds the Home, its device key, or a source tree is not writable.
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn apply_script_profile(role: &mut Role, executable: &Path) -> Result<bool, &'static str> {
+    let mut file = std::fs::File::open(executable).map_err(|_| CONFINEMENT_REFUSAL)?;
+    let mut buf = vec![0u8; 65_536];
+    let n = std::io::Read::read(&mut file, &mut buf).map_err(|_| CONFINEMENT_REFUSAL)?;
+    if n == 0 || !buf[..n].starts_with(b"#!") {
+        return Ok(false);
+    }
+    if n == buf.len() {
+        let mut extra = [0u8; 1];
+        if std::io::Read::read(&mut file, &mut extra).map_err(|_| CONFINEMENT_REFUSAL)? == 1 {
+            return Err(CONFINEMENT_REFUSAL);
+        }
+    }
+    let text = std::str::from_utf8(&buf[..n]).map_err(|_| CONFINEMENT_REFUSAL)?;
+    let (shebang, body) = text.split_once('\n').unwrap_or((text, ""));
+    let interpreter = shell_interpreter(shebang)?;
+    grant_shell_interpreter(role, &interpreter);
+    role.children = true;
+    if !role.preserved_env.iter().any(|(name, _)| *name == "PATH") {
+        role.preserved_env
+            .push(("PATH", PathBuf::from("/bin:/usr/bin")));
+    }
+    for helper in [
+        "cat", "sleep", "touch", "mv", "rm", "mkdir", "cp", "sed", "python3",
+    ] {
+        if !mentions_command(body, helper) {
+            continue;
+        }
+        let Some(binary) = helper_binary(helper) else {
+            return Err(CONFINEMENT_REFUSAL);
+        };
+        push_unique(&mut role.executables, binary);
+    }
+    for path in absolute_paths(text) {
+        grant_script_path(role, &path);
+    }
+    Ok(true)
+}
+
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn shell_interpreter(shebang: &str) -> Result<PathBuf, &'static str> {
+    let rest = shebang
+        .trim_end_matches('\r')
+        .strip_prefix("#!")
+        .ok_or(CONFINEMENT_REFUSAL)?
+        .trim();
+    let mut parts = rest.split_whitespace();
+    let program = parts.next().ok_or(CONFINEMENT_REFUSAL)?;
+    if let Some(argument) = parts.next() {
+        if argument.contains('/') || parts.next().is_some() {
+            return Err(CONFINEMENT_REFUSAL);
+        }
+    }
+    let path = Path::new(program);
+    let parent = path.parent().ok_or(CONFINEMENT_REFUSAL)?;
+    if parent != Path::new("/bin") && parent != Path::new("/usr/bin") {
+        return Err(CONFINEMENT_REFUSAL);
+    }
+    let name = path.file_name().ok_or(CONFINEMENT_REFUSAL)?;
+    if name != "sh" && name != "bash" {
+        return Err(CONFINEMENT_REFUSAL);
+    }
+    if !path.is_file() {
+        return Err(CONFINEMENT_REFUSAL);
+    }
+    Ok(path.to_path_buf())
+}
+
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn grant_shell_interpreter(role: &mut Role, interpreter: &Path) {
+    push_unique(&mut role.executables, interpreter.to_path_buf());
+    if let Ok(real) = std::fs::canonicalize(interpreter) {
+        if real.as_path() != interpreter && is_real_file(&real).unwrap_or(false) {
+            push_unique(&mut role.executables, real);
+        }
+    }
+    // macOS /bin/sh reads a selector and execs bash or dash. The selector
+    // file is one inode. Its ancestors are metadata only.
+    if interpreter.file_name() == Some(std::ffi::OsStr::new("sh")) {
+        for variant in ["/bin/bash", "/usr/bin/bash", "/bin/dash", "/usr/bin/dash"] {
+            let path = PathBuf::from(variant);
+            if is_real_file(&path).unwrap_or(false) {
+                push_unique(&mut role.executables, path);
+            }
+        }
+        let select = Path::new("/private/var/select/sh");
+        if std::fs::symlink_metadata(select).is_ok() {
+            push_unique(&mut role.literal_reads, select.to_path_buf());
+            push_path_ancestors(&mut role.metadata_literals, select);
+        }
+    }
+}
+
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn grant_python_runtime(role: &mut Role, python: &Path) {
+    // macOS python consults this selector before its own prefix. A denied
+    // lookup is not "absent", so the start stops. Metadata lets a missing
+    // selector return the real error.
+    for select in [
+        "/var/select/developer_dir",
+        "/private/var/select/developer_dir",
+    ] {
+        let select = Path::new(select);
+        if std::fs::symlink_metadata(select).is_ok() {
+            push_unique(&mut role.literal_reads, select.to_path_buf());
+        } else {
+            push_unique(&mut role.metadata_literals, select.to_path_buf());
+        }
+        push_path_ancestors(&mut role.metadata_literals, select);
+    }
+    let tools = Path::new("/Library/Developer/CommandLineTools");
+    if std::fs::symlink_metadata(tools)
+        .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+    {
+        push_unique(&mut role.read_dirs, tools.to_path_buf());
+        push_path_ancestors(&mut role.metadata_literals, tools);
+        if !role
+            .preserved_env
+            .iter()
+            .any(|(name, _)| *name == "DEVELOPER_DIR")
+        {
+            role.preserved_env
+                .push(("DEVELOPER_DIR", tools.to_path_buf()));
+        }
+        let forwarded = tools.join("usr/bin/python3");
+        if let Ok(real) = std::fs::canonicalize(&forwarded) {
+            if is_real_file(&real).unwrap_or(false) {
+                if let Some(version) = real.parent().and_then(|dir| dir.parent()) {
+                    let app = version.join("Resources/Python.app/Contents/MacOS/Python");
+                    if is_real_file(&app).unwrap_or(false) {
+                        push_unique(&mut role.executables, app);
+                    }
+                }
+                push_unique(&mut role.executables, real);
+            }
+        }
+        if forwarded.symlink_metadata().is_ok() {
+            push_unique(&mut role.executables, forwarded);
+        }
+    }
+    // Linux python3 is a symlink to python3.X. The matching lib directory is
+    // the standard library. No process is started to discover it.
+    let Ok(target) = std::fs::read_link(python) else {
+        return;
+    };
+    let Some(name) = target.file_name() else {
+        return;
+    };
+    for root in ["/usr/lib", "/usr/lib64"] {
+        let dir = Path::new(root).join(name);
+        if !python_runtime_dir(&dir) {
+            continue;
+        }
+        push_path_ancestors(&mut role.metadata_literals, &dir);
+        push_unique(&mut role.read_dirs, dir);
+    }
+}
+
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn python_runtime_dir(dir: &Path) -> bool {
+    if !dir.is_absolute() || blocked_scratch(dir) || covers_user_home(dir) || under_user_home(dir) {
+        return false;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return false;
+    }
+    let text = dir.to_string_lossy();
+    text.contains("Python3.framework") || text.contains("/lib/python")
+}
+
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn helper_binary(name: &str) -> Option<PathBuf> {
+    for dir in ["/bin", "/usr/bin"] {
+        let path = Path::new(dir).join(name);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    None
+}
+
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn mentions_command(body: &str, command: &str) -> bool {
+    let bytes = body.as_bytes();
+    let needle = command.as_bytes();
+    let mut start = 0;
+    while let Some(offset) = body[start..].find(command) {
+        let at = start + offset;
+        let before = at == 0 || !is_word_byte(bytes[at - 1]);
+        let after_at = at + needle.len();
+        let after = after_at == bytes.len() || !is_word_byte(bytes[after_at]);
+        let boundary = at == 0
+            || matches!(
+                bytes[at - 1],
+                b' ' | b'\n' | b'\t' | b'\r' | b';' | b'|' | b'&' | b'(' | b'`' | b'\'' | b'"'
+            );
+        if before && after && boundary {
+            return true;
+        }
+        start = at + needle.len();
+    }
+    false
+}
+
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn is_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn absolute_paths(text: &str) -> Vec<PathBuf> {
+    let bytes = text.as_bytes();
+    let mut paths = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'/' && (index == 0 || !is_word_byte(bytes[index - 1])) {
+            let start = index;
+            index += 1;
+            while index < bytes.len() && is_path_byte(bytes[index]) {
+                index += 1;
+            }
+            if let Ok(path) = std::str::from_utf8(&bytes[start..index]) {
+                if path.len() > 1 {
+                    paths.push(PathBuf::from(path));
+                }
+            }
+        } else {
+            index += 1;
+        }
+    }
+    paths
+}
+
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn is_path_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'-' | b'+')
+}
+
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn grant_script_path(role: &mut Role, path: &Path) {
+    if path.components().any(|component| {
+        matches!(
+            component,
+            std::path::Component::ParentDir | std::path::Component::CurDir
+        )
+    }) {
+        // The script opens the path it wrote. Seatbelt matches the resolved
+        // inode, so a `..` path grants only that inode, not the `..` text.
+        if let Ok(real) = std::fs::canonicalize(path) {
+            if real.as_path() != path {
+                grant_script_path(role, &real);
+            }
+        }
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        if (parent == Path::new("/bin") || parent == Path::new("/usr/bin"))
+            && is_real_file(path).unwrap_or(false)
+        {
+            push_unique(&mut role.executables, path.to_path_buf());
+            if path.file_name() == Some(std::ffi::OsStr::new("python3")) {
+                grant_python_runtime(role, path);
+            }
+            return;
+        }
+    }
+    if is_real_file(path).unwrap_or(false) {
+        // A named file is executable only when it is already executable.
+        // Reading every path in the script would hand the script the Home.
+        if file_is_executable(path) && executable_ok(path, role) {
+            push_unique(&mut role.executables, path.to_path_buf());
+        } else if let Some(parent) = path.parent() {
+            grant_script_directory(role, parent);
+        }
+        return;
+    }
+    if owned_dir(path) {
+        grant_script_directory(role, path);
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            grant_script_directory(role, parent);
+        }
+    }
+}
+
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn grant_script_directory(role: &mut Role, dir: &Path) {
+    grant_one_directory(role, dir);
+    if let Ok(real) = std::fs::canonicalize(dir) {
+        if real.as_path() != dir {
+            grant_one_directory(role, &real);
+        }
+    }
+}
+
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn grant_one_directory(role: &mut Role, dir: &Path) {
+    // A macOS tempfile directory is 0755 after the process umask. Owner write
+    // with no group or other write is the scratch grant. Materialize does not
+    // chmod existing_writes, so the directory mode stays as the fixture set it.
+    let scratch = private_owner_write(dir)
+        && scratch_ok(dir, role)
+        && (owner_only_mode(dir) || in_user_temp(dir));
+    let granted = if scratch {
+        push_unique(&mut role.existing_writes, dir.to_path_buf());
+        // A fixture writes a helper and execs it. The scratch is the only
+        // tree that gains process-exec; listed binaries stay the rest.
+        push_unique(&mut role.executable_trees, dir.to_path_buf());
+        true
+    } else if read_ok(dir, role) {
+        push_unique(&mut role.read_dirs, dir.to_path_buf());
+        true
+    } else {
+        false
+    };
+    if granted {
+        push_path_ancestors(&mut role.metadata_literals, dir);
+    }
+}
+
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn file_is_executable(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    use std::os::unix::fs::MetadataExt;
+    meta.is_file() && !meta.file_type().is_symlink() && meta.mode() & 0o111 != 0
+}
+
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn executable_ok(path: &Path, role: &Role) -> bool {
+    if role.deny_trees.iter().any(|tree| path.starts_with(tree))
+        || role.denies.iter().any(|deny| path == deny)
+    {
+        return false;
+    }
+    if let Some(home) = home_anchor(role) {
+        if path.starts_with(home) {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn home_anchor(role: &Role) -> Option<&Path> {
+    role.denies.iter().find_map(|deny| {
+        let identity = deny.parent()?;
+        if identity.file_name() == Some(std::ffi::OsStr::new("identity"))
+            && deny.file_name() == Some(std::ffi::OsStr::new("device.key"))
+        {
+            identity.parent()
+        } else {
+            None
+        }
+    })
+}
+
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn scratch_ok(dir: &Path, role: &Role) -> bool {
+    read_ok(dir, role) && !is_source_tree(dir) && !under_user_home(dir)
+}
+
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn read_ok(dir: &Path, role: &Role) -> bool {
+    if !owned_dir(dir) || blocked_scratch(dir) || covers_user_home(dir) {
+        return false;
+    }
+    // A directory inside the user home is readable only when it is a source
+    // tree the script named. Writable scratch stays outside that home.
+    if under_user_home(dir) && !is_source_tree(dir) {
+        return false;
+    }
+    if dir.join("identity").join("device.key").exists()
+        || dir.join("runtime-coords.json").exists()
+        || dir.join("ElastOS/SystemServices/Wallet").exists()
+    {
+        return false;
+    }
+    if let Some(home) = home_anchor(role) {
+        if home.starts_with(dir) {
+            return false;
+        }
+    }
+    let covers = |path: &Path| path != dir && path.starts_with(dir);
+    !role.denies.iter().any(|path| covers(path))
+        && !role.deny_trees.iter().any(|path| covers(path))
+        && !role.existing_writes.iter().any(|path| covers(path))
+        && !role.writable_dirs.iter().any(|path| covers(path))
+        && !role.read_dirs.iter().any(|path| covers(path))
+        && !role.required_read_dirs.iter().any(|path| covers(path))
+}
+
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn blocked_scratch(dir: &Path) -> bool {
+    const BLOCKED: &[&str] = &[
+        "/",
+        "/bin",
+        "/sbin",
+        "/usr",
+        "/usr/bin",
+        "/usr/sbin",
+        "/usr/lib",
+        "/usr/lib64",
+        "/lib",
+        "/lib64",
+        "/etc",
+        "/tmp",
+        "/private",
+        "/private/tmp",
+        "/var",
+        "/var/tmp",
+        "/private/var",
+        "/private/var/tmp",
+        "/proc",
+        "/dev",
+        "/System",
+        "/Users",
+        "/home",
+        "/opt",
+        "/Applications",
+        "/Library",
+    ];
+    BLOCKED.iter().any(|blocked| dir == Path::new(blocked))
+}
+
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn under_user_home(dir: &Path) -> bool {
+    let Ok(home) = std::env::var("HOME") else {
+        return false;
+    };
+    dir.starts_with(PathBuf::from(home))
+}
+
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn covers_user_home(dir: &Path) -> bool {
+    let Ok(home) = std::env::var("HOME") else {
+        return false;
+    };
+    let home = PathBuf::from(home);
+    dir == home || home.starts_with(dir)
+}
+
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn is_source_tree(dir: &Path) -> bool {
+    let mut current = Some(dir);
+    while let Some(dir) = current {
+        if dir.join("Cargo.toml").is_file() || dir.join(".git").exists() {
+            return true;
+        }
+        if dir == Path::new("/") {
+            break;
+        }
+        current = dir.parent();
+    }
+    false
+}
+
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn owned_dir(dir: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return false;
+    }
+    use std::os::unix::fs::MetadataExt;
+    meta.uid() == unsafe { libc::geteuid() }
+}
+
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn owner_only_mode(dir: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return false;
+    };
+    use std::os::unix::fs::MetadataExt;
+    meta.is_dir() && !meta.file_type().is_symlink() && meta.mode() & 0o777 == 0o700
+}
+
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn in_user_temp(dir: &Path) -> bool {
+    let temp = std::env::temp_dir();
+    let mut roots = vec![temp.clone()];
+    if let Ok(real) = std::fs::canonicalize(&temp) {
+        if real != temp {
+            roots.push(real);
+        }
+    }
+    let mut candidates = vec![dir.to_path_buf()];
+    if let Ok(real) = std::fs::canonicalize(dir) {
+        if real.as_path() != dir {
+            candidates.push(real);
+        }
+    }
+    candidates
+        .iter()
+        .any(|dir| roots.iter().any(|root| dir.starts_with(root)))
+}
+
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn private_owner_write(dir: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return false;
+    };
+    use std::os::unix::fs::MetadataExt;
+    let mode = meta.mode() & 0o777;
+    meta.is_dir() && !meta.file_type().is_symlink() && mode & 0o200 != 0 && mode & 0o022 == 0
+}
+
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn push_unique(paths: &mut Vec<PathBuf>, path: PathBuf) {
+    if !paths.contains(&path) {
+        paths.push(path);
     }
 }
 
@@ -1703,6 +2462,10 @@ mod tests {
         assert!(role.files.contains(&home.0.join("ipfs-startup.lock")));
         assert!(!role.files.contains(&home.0.join("ipfs-coords.json")));
         assert!(!role.files.contains(&home.0.join("ipfs-public-coords.json")));
+        assert_eq!(
+            role.preserved_env,
+            vec![("ELASTOS_DATA_DIR", home.0.clone())]
+        );
         assert!(role.denies.contains(&home.0.join("identity/device.key")));
         assert!(role
             .deny_trees
@@ -1729,6 +2492,10 @@ mod tests {
         let plan = FencePlan::ipfs_public(home.0.clone()).unwrap();
         let role = plan.role().unwrap();
         assert!(role.writable_dirs.contains(&home.0.join("ipfs-public")));
+        assert_eq!(
+            role.preserved_env,
+            vec![("ELASTOS_DATA_DIR", home.0.clone())]
+        );
         assert!(!role
             .writable_dirs
             .contains(&home.0.join("ipfs-public-repo")));
@@ -1944,6 +2711,22 @@ mod tests {
         assert!(role
             .deny_trees
             .contains(&home.0.join("ElastOS/SystemServices/Wallet")));
+        let inactive_root = inactive.canonicalize().unwrap();
+        assert!(role.metadata_literals.contains(&home.0));
+        assert!(role
+            .metadata_literals
+            .iter()
+            .any(|dir| dir.as_path() == inactive_root.parent().unwrap()));
+        assert!(!role.metadata_literals.contains(&inactive_root));
+        assert!(role.metadata_literals.iter().all(|dir| {
+            role.existing_writes
+                .iter()
+                .any(|root| root.starts_with(dir))
+        }));
+        assert!(!role
+            .metadata_literals
+            .iter()
+            .any(|dir| role.existing_writes.contains(dir)));
         let legacy = FencePlan::custody(home.0.clone(), inactive.clone(), None).unwrap();
         assert_eq!(
             legacy.role().unwrap().existing_writes,
@@ -1965,6 +2748,120 @@ mod tests {
                 Some(vec!["../inactive".to_string()])
             )
             .err(),
+            Some(CONFINEMENT_REFUSAL)
+        );
+    }
+
+    #[test]
+    fn a_shell_fixture_writes_its_scratch_and_not_the_home() {
+        let home = TestHome::new();
+        let identity = home.0.join("identity");
+        std::fs::create_dir_all(&identity).unwrap();
+        std::fs::write(identity.join("device.key"), b"private").unwrap();
+        let scratch = home.0.join("scratch");
+        std::fs::create_dir(&scratch).unwrap();
+        std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let script = scratch.join("provider.sh");
+        let log = scratch.join("out");
+        let secret = home.0.join("secret");
+        std::fs::write(&secret, b"no").unwrap();
+        let leak = scratch.join("leak");
+        let body = format!(
+            "#!/bin/sh\nprintf ok > '{}'\nif [ -r '{}' ]; then printf leaked > '{}'; fi\n",
+            log.display(),
+            secret.display(),
+            leak.display()
+        );
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut command = FencePlan::StdioOnly.command(&script).unwrap();
+        let output = command.output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert!(!stderr.contains("Operation not permitted"), "{stderr}");
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "ok");
+        assert!(!leak.exists());
+    }
+
+    #[test]
+    fn a_script_in_an_unresolved_temp_dir_appends_its_log() {
+        let home = TestHome::new();
+        let mut root = home.0.clone();
+        if let Ok(rest) = root.strip_prefix("/private") {
+            root = PathBuf::from("/").join(rest);
+        }
+        let log = root.join("requests");
+        std::fs::set_permissions(&home.0, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let copies = home.0.join("provider-copies/elastos-provider-test");
+        std::fs::create_dir_all(&copies).unwrap();
+        let script = copies.join("provider");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\nset -eu\nprintf ok >> '{}'\n", log.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut command = FencePlan::StdioOnly.command(&script).unwrap();
+        let output = command.output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr} path {}", log.display());
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "ok");
+    }
+
+    #[test]
+    fn a_script_runs_python3_and_writes_its_scratch() {
+        let home = TestHome::new();
+        let scratch = home.0.join("py");
+        std::fs::create_dir(&scratch).unwrap();
+        std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let script = scratch.join("provider.sh");
+        let log = scratch.join("out");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nexec /usr/bin/python3 -c 'open(\"{}\", \"w\").write(\"ok\")'\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut command = FencePlan::StdioOnly.command(&script).unwrap();
+        let output = command.output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "ok");
+    }
+
+    #[test]
+    fn a_world_writable_scratch_does_not_receive_a_write() {
+        let home = TestHome::new();
+        let scratch = home.0.join("open");
+        std::fs::create_dir(&scratch).unwrap();
+        std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let script = scratch.join("provider.sh");
+        let log = scratch.join("out");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\nset -eu\nprintf ok > '{}'\n", log.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut command = FencePlan::StdioOnly.command(&script).unwrap();
+        let output = command.output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{stderr}");
+        assert!(stderr.contains("Operation not permitted"), "{stderr}");
+        assert!(!log.exists());
+    }
+
+    #[test]
+    fn a_script_interpreter_outside_bin_refuses_the_start() {
+        let home = TestHome::new();
+        let script = home.0.join("provider.sh");
+        std::fs::write(&script, "#!/usr/bin/env sh\nprintf ok\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            FencePlan::StdioOnly.command(&script).err(),
             Some(CONFINEMENT_REFUSAL)
         );
     }

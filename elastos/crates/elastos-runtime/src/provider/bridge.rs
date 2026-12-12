@@ -1562,7 +1562,12 @@ impl ProviderBridge {
         } else {
             return Err(refusal());
         };
-        config.base_path = home.to_str().ok_or_else(refusal)?.to_owned();
+        // A caller that already named a root keeps the canonical home on the
+        // wire. An empty base_path stays empty: the provider keeps its native
+        // root, which the plan publishes as ELASTOS_DATA_DIR.
+        if !config.base_path.trim().is_empty() {
+            config.base_path = home.to_str().ok_or_else(refusal)?.to_owned();
+        }
         let public = config
             .extra
             .get("runtime_store_mode")

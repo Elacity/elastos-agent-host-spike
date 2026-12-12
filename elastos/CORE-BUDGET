@@ -320,4 +320,5 @@
 # Main measured 17340. This branch's growth from 16921 to 17421 is the
 # SEC-CON-2 lines above. python3 scripts/core-size.py --report measured
 # 17840 code lines on this merged tree, 12 Dec 2026.
-17840
+# SEC-CON-2 S1: preserve an empty IPFS base_path on init and canonicalize supplied roots (+2).
+17842

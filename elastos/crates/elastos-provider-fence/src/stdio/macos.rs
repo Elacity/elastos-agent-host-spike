@@ -161,6 +161,10 @@ fn extend_profile(profile: &mut String, role: &Role) -> Result<(), &'static str>
     if role.children {
         profile.push_str("(allow process-fork)\n");
         profile.push_str("(allow signal (target children))\n");
+        // A helper that calls setsid is still inside this sandbox. The
+        // provider may signal that descendant. Processes outside the
+        // sandbox stay denied.
+        profile.push_str("(allow signal (target same-sandbox))\n");
     }
     for path in &role.executable_trees {
         let path = quote(path)?;
@@ -192,9 +196,17 @@ fn extend_profile(profile: &mut String, role: &Role) -> Result<(), &'static str>
         let path = quote(path)?;
         profile.push_str(&format!("(allow file-read* (literal {path}))\n"));
     }
+    for path in &role.literal_reads {
+        let path = quote(path)?;
+        profile.push_str(&format!("(allow file-read* (literal {path}))\n"));
+    }
     for path in &role.metadata_dirs {
         let path = quote(path)?;
         profile.push_str(&format!("(allow file-read-metadata (subpath {path}))\n"));
+    }
+    for path in &role.metadata_literals {
+        let path = quote(path)?;
+        profile.push_str(&format!("(allow file-read-metadata (literal {path}))\n"));
     }
     for path in &role.sockets {
         let path = quote(path)?;
@@ -238,6 +250,18 @@ mod tests {
         super::extend_profile(&mut profile, &super::Role::default()).unwrap();
         assert_eq!(profile, super::PROFILE);
         assert!(!profile.contains("(allow network*)"));
+    }
+
+    #[test]
+    fn ancestor_metadata_is_a_literal() {
+        let role = super::Role {
+            metadata_literals: vec![std::path::PathBuf::from("/private/var/example")],
+            ..super::Role::default()
+        };
+        let mut profile = super::PROFILE.to_owned();
+        super::extend_profile(&mut profile, &role).unwrap();
+        assert!(profile.contains("(allow file-read-metadata (literal \"/private/var/example\"))\n"));
+        assert!(!profile.contains("(subpath \"/private/var/example\")"));
     }
 
     #[test]

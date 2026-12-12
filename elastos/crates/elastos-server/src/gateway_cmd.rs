@@ -720,25 +720,38 @@ mod tests {
         let bin = root.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
         let path = bin.join("ipfs-provider");
-        // The fixture names its Home root outright: on macOS the provider runs
-        // from a private verified copy, so its own path is not inside the Home.
+        // Side files sit beside the Home. A grant of the Home would cover the
+        // device key, and the kernel will not run `#!/usr/bin/env`.
+        let side = root.path().join("script-side");
+        std::fs::create_dir(&side).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&side, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let need = side.join("needs-retirement");
+        let retired = side.join("old-retired");
+        let receipt = side.join("new-init.jsonl");
         crate::test_support::write_from_child(
             &path,
             format!(
-                r#"#!/usr/bin/env python3
-import json, pathlib, sys
-root = pathlib.Path({root})
-for line in sys.stdin:
-    request = json.loads(line)
-    if request['op'] == 'init':
-        assert not (root / 'needs-retirement').exists() or (root / 'old-retired').exists()
-        with (root / 'new-init.jsonl').open('a') as receipt:
-            receipt.write(json.dumps(request) + '\n')
-    print(json.dumps({{'status': 'ok'}}), flush=True)
-    if request['op'] == 'shutdown':
-        break
-"#,
-                root = serde_json::to_string(root.path().to_str().unwrap()).unwrap()
+                "\
+#!/bin/sh
+while IFS= read -r line; do
+  case \"$line\" in
+    *'\"op\":\"init\"'*)
+      if [ -e '{need}' ] && [ ! -e '{retired}' ]; then exit 1; fi
+      printf '%s\\n' \"$line\" >> '{receipt}'
+      ;;
+  esac
+  printf '%s\\n' '{{\"status\":\"ok\"}}'
+  case \"$line\" in
+    *'\"op\":\"shutdown\"'*) break ;;
+  esac
+done
+",
+                need = need.display(),
+                retired = retired.display(),
+                receipt = receipt.display(),
             ),
             0o700,
         );
@@ -778,12 +791,16 @@ for line in sys.stdin:
                 settling.unregister_sub_provider("ipfs").await.unwrap();
             });
             let previous = Arc::new(ExistingGatewayIpfs {
-                retired: root.path().join("old-retired"),
+                retired: root.path().join("script-side/old-retired"),
                 fail_shutdown: false,
                 shutdown_calls: std::sync::atomic::AtomicUsize::new(0),
             });
             if populated {
-                std::fs::write(root.path().join("needs-retirement"), b"owned slot").unwrap();
+                std::fs::write(
+                    root.path().join("script-side/needs-retirement"),
+                    b"owned slot",
+                )
+                .unwrap();
                 registry
                     .register_sub_provider("ipfs", previous.clone())
                     .await
@@ -799,7 +816,8 @@ for line in sys.stdin:
                 previous.shutdown_calls.load(Ordering::SeqCst),
                 usize::from(populated)
             );
-            let receipt = std::fs::read_to_string(root.path().join("new-init.jsonl")).unwrap();
+            let receipt =
+                std::fs::read_to_string(root.path().join("script-side/new-init.jsonl")).unwrap();
             assert_eq!(receipt.lines().count(), 1);
             let init: serde_json::Value = serde_json::from_str(&receipt).unwrap();
             assert_eq!(init["op"], "init");
@@ -824,7 +842,7 @@ for line in sys.stdin:
             let root = public_gateway_ipfs_fixture();
             let registry = Arc::new(provider::ProviderRegistry::new());
             let previous = Arc::new(ExistingGatewayIpfs {
-                retired: root.path().join("old-retired"),
+                retired: root.path().join("script-side/old-retired"),
                 fail_shutdown: !corrupt,
                 shutdown_calls: std::sync::atomic::AtomicUsize::new(0),
             });
@@ -843,8 +861,8 @@ for line in sys.stdin:
                 assert!(register_installed_ipfs_provider(root.path(), &registry)
                     .await
                     .is_err());
-                assert!(!root.path().join("new-init.jsonl").exists());
-                assert!(!root.path().join("old-retired").exists());
+                assert!(!root.path().join("script-side/new-init.jsonl").exists());
+                assert!(!root.path().join("script-side/old-retired").exists());
                 assert!(registry
                     .register_sub_provider("ipfs", previous.clone())
                     .await

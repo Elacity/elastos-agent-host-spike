@@ -2110,7 +2110,7 @@ async fn runtime_decrypt_registry_adapter_process_reconstructs_for_prepared_reci
     let (clear_init_segment, clear_segments) = clear_media_components(0x11);
     let protect_registry = Arc::new(ProviderRegistry::new());
     settle_registry_on_test_release(&_heavy, &protect_registry, &temp, &[PROTECT_PROVIDER_ID]);
-    let protect_bridge = crate::test_support::on_provider_runtime(ProviderBridge::spawn(
+    let protect_bridge = crate::test_support::on_provider_runtime(ProviderBridge::spawn_protect(
         &crate::test_support::fixture_executable(&protect_binary),
         ProviderConfig {
             extra: json!({}),
@@ -3873,8 +3873,7 @@ async fn stop_serving_reports_a_failed_refresh_and_a_retry_finishes() {
         owner_only_dir(&base.join(format!("pools/{hex}")));
         plant_served_entry(&data_dir, hex);
     }
-    let refuse = temp.path().join("refuse-init");
-    let binary = write_failing_root_set_custody_provider(temp.path(), &refuse, 0);
+    let (binary, refuse) = write_failing_root_set_custody_provider(&_heavy, 0);
     let registry = Arc::new(ProviderRegistry::new());
     settle_registry_on_test_release(
         &_heavy,
@@ -3950,8 +3949,7 @@ async fn stop_serving_the_last_root_reports_a_failed_unregister_and_a_retry_fini
     let root = base.join(format!("pools/{only}"));
     owner_only_dir(&root);
     plant_served_entry(&data_dir, &only);
-    let binary =
-        write_failing_root_set_custody_provider(temp.path(), &temp.path().join("never"), 1);
+    let (binary, _) = write_failing_root_set_custody_provider(&_heavy, 1);
     let registry = Arc::new(ProviderRegistry::new());
     settle_registry_on_test_release(
         &_heavy,
@@ -4041,8 +4039,7 @@ async fn remove_reports_a_failed_refresh_and_a_retry_finishes() {
     crate::custody_pool_setup::tests::write_local_node(&data_dir, "Home", "Paris");
     let node_file = crate::custody_pool_setup::local_node_path(&data_dir);
     assert!(node_file.exists());
-    let refuse = temp.path().join("refuse-init");
-    let binary = write_failing_root_set_custody_provider(temp.path(), &refuse, 0);
+    let (binary, refuse) = write_failing_root_set_custody_provider(&_heavy, 0);
     let registry = Arc::new(ProviderRegistry::new());
     settle_registry_on_test_release(
         &_heavy,
@@ -4092,8 +4089,7 @@ async fn interrupted_removal_is_not_complete_while_the_provider_is_settling() {
     let _heavy = crate::test_support::enter_heavy_test().await;
     let (temp, data_dir, node_file, tombstone) = interrupted_removal_home(false);
     let temp = Arc::new(temp);
-    let binary =
-        write_failing_root_set_custody_provider(temp.path(), &temp.path().join("never"), 1);
+    let (binary, _) = write_failing_root_set_custody_provider(&_heavy, 1);
     // Boot saw the own root, so the provider runs; then the removal set the
     // root aside and the provider's shutdown did not finish.
     let own = tombstone.with_file_name("d".repeat(64));

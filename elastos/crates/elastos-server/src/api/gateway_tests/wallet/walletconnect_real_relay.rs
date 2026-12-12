@@ -76,7 +76,7 @@ async fn production_exit(
     // Home the way production admits a native provider.
     let checked =
         crate::binaries::checked_native_provider_with_data_dir(data, std::path::Path::new(&binary));
-    let bridge = crate::test_support::on_provider_runtime(ProviderBridge::spawn(
+    let bridge = crate::test_support::on_provider_runtime(ProviderBridge::spawn_exit(
         &checked,
         BridgeProviderConfig {
             extra: crate::setup::walletconnect::exit_config(Value::Null, Some(&config), false),

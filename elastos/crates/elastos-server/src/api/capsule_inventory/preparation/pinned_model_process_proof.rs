@@ -771,7 +771,7 @@ async fn native_exact_profile_lifecycle(model: &'static PinnedModel) {
             .expect("explicit ELASTOS_TEST_MODEL_PROVIDER_PATH proof prerequisite"),
     );
     let bridge = Arc::new(
-        crate::test_support::on_provider_runtime(ProviderBridge::spawn(&crate::test_support::fixture_executable(&binary), config.clone()))
+        crate::test_support::on_provider_runtime(ProviderBridge::spawn_stdio(&crate::test_support::fixture_executable(&binary), config.clone()))
             .await
             .unwrap(),
     );
@@ -804,7 +804,7 @@ async fn native_exact_profile_lifecycle(model: &'static PinnedModel) {
             .shutdown()
             .await
             .expect("native model provider reaped");
-        let restarted = Arc::new(crate::test_support::on_provider_runtime(ProviderBridge::spawn(&crate::test_support::fixture_executable(&binary), config)).await.unwrap());
+        let restarted = Arc::new(crate::test_support::on_provider_runtime(ProviderBridge::spawn_stdio(&crate::test_support::fixture_executable(&binary), config)).await.unwrap());
         let settling = restarted.clone();
         let dir_hold = root.clone();
         _heavy.keep_until_released(dir_hold);
@@ -1140,7 +1140,7 @@ async fn pinned_reply_and_restart(
         local_model_startup_profile(&crate::setup::detect_platform()).unwrap(),
         "startup offer carries this host's Runtime-owned profile"
     );
-    let bridge = Arc::new(crate::test_support::on_provider_runtime(ProviderBridge::spawn(&crate::test_support::fixture_executable(binary), config.clone())).await.unwrap());
+    let bridge = Arc::new(crate::test_support::on_provider_runtime(ProviderBridge::spawn_stdio(&crate::test_support::fixture_executable(binary), config.clone())).await.unwrap());
     children.lock().unwrap().push(bridge.clone());
     drop(worker);
     let proof = pinned_runs_and_active_cancel(model, bridge.clone(), offer.clone(), deadline).await;
@@ -1154,7 +1154,7 @@ async fn pinned_reply_and_restart(
         .unwrap();
     assert_eq!(restarted_config.extra, config.extra);
     let restarted = Arc::new(
-        crate::test_support::on_provider_runtime(ProviderBridge::spawn(&crate::test_support::fixture_executable(binary), restarted_config))
+        crate::test_support::on_provider_runtime(ProviderBridge::spawn_stdio(&crate::test_support::fixture_executable(binary), restarted_config))
             .await
             .unwrap(),
     );

@@ -16,7 +16,7 @@ const REMOVE_DIR: u64 = 1 << 4;
 const REMOVE_FILE: u64 = 1 << 5;
 const MAKE_DIR: u64 = 1 << 7;
 const MAKE_REG: u64 = 1 << 8;
-const MAKE_SOCK: u64 = 1 << 11;
+const MAKE_SOCK: u64 = 1 << 9;
 const REFER: u64 = 1 << 13;
 const TRUNCATE: u64 = 1 << 14;
 const ABI3_ACCESS: u64 = (1 << 15) - 1;
@@ -182,7 +182,12 @@ fn filter(writes: bool, role: &Role, supervisor: Option<i32>) -> Vec<libc::sock_
     if writes {
         // create_dir_all needs EEXIST for the preflighted root. Landlock
         // still handles and denies MAKE_DIR for paths that do not exist.
-        let mut calls = vec![libc::SYS_renameat2, libc::SYS_unlinkat, libc::SYS_mkdirat];
+        let mut calls = vec![
+            libc::SYS_renameat2,
+            libc::SYS_unlinkat,
+            libc::SYS_mkdirat,
+            libc::SYS_linkat,
+        ];
         if let Some(number) = super::linux_syscall_number("renameat", std::env::consts::ARCH) {
             calls.push(number);
         }
@@ -1055,6 +1060,16 @@ fn read_remote_limited(pid: u32, address: u64, len: usize, max: usize) -> Option
 }
 
 fn grant_role(set: &OwnedFd, role: &Role) -> Result<(), &'static str> {
+    // Landlock does not restrict stat. A directory rule on an ancestor would
+    // cover the Home, and a later deny cannot punch that hole. An empty
+    // literal is not a directory inode, so it refuses the plan.
+    if role
+        .metadata_literals
+        .iter()
+        .any(|path| path.as_os_str().is_empty())
+    {
+        return Err(CONFINEMENT_REFUSAL);
+    }
     for dir in role.writable_dirs.iter().chain(role.existing_writes.iter()) {
         grant(set, dir, DIR_WRITE, true)?;
     }
@@ -1082,6 +1097,9 @@ fn grant_role(set: &OwnedFd, role: &Role) -> Result<(), &'static str> {
     }
     for file in &role.read_files {
         grant(set, file, READ_FILE, true)?;
+    }
+    for file in &role.literal_reads {
+        grant(set, file, READ_FILE, false)?;
     }
     if matches!(role.network, Network::Exit | Network::Ipfs) {
         for path in ["/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf"] {
@@ -1204,7 +1222,7 @@ mod tests {
             .any(|insn| insn.code == 0x54 && insn.k == 0xf));
         assert!(program.iter().any(|insn| insn.k == 0x7fc0_0000));
         assert!(program.iter().any(|insn| insn.k == SUPERVISOR_FD as u32));
-        assert!(SUPERVISOR_FD > 256);
+        const { assert!(SUPERVISOR_FD > 256) };
         let media = Role {
             children: true,
             ..Role::default()
@@ -1222,6 +1240,7 @@ mod tests {
         let renameat =
             super::super::linux_syscall_number("renameat", std::env::consts::ARCH).unwrap();
         assert!(program.iter().any(|insn| insn.k == renameat as u32));
+        assert!(program.iter().any(|insn| insn.k == libc::SYS_linkat as u32));
         #[cfg(target_arch = "x86_64")]
         assert_eq!(renameat, libc::SYS_renameat);
         if let Some(vfork) = super::super::linux_syscall_number("vfork", std::env::consts::ARCH) {

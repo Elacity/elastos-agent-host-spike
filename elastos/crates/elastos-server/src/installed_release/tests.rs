@@ -208,7 +208,7 @@ async fn signed_checked_provider_starts() {
     let fixture = std::sync::Arc::new(fixture);
     let checked = crate::binaries::checked_native_provider_with_data_dir(&fixture.data, &path);
     let bridge = crate::test_support::on_provider_runtime(
-        elastos_runtime::provider::ProviderBridge::spawn(&checked, Default::default()),
+        elastos_runtime::provider::ProviderBridge::spawn_stdio(&checked, Default::default()),
     )
     .await
     .unwrap();

@@ -5683,18 +5683,43 @@ fn main() {
         let script = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../../scripts/browser-helper-parent-lifetime.test.py");
         let binary = temp.path().join("browser-provider.sh");
+        let node = String::from_utf8(
+            std::process::Command::new("/usr/bin/which")
+                .arg("node")
+                .output()
+                .expect("which node")
+                .stdout,
+        )
+        .expect("node path is utf-8");
+        let node = node.trim();
+        assert!(Path::new(node).is_file(), "node is not a file: {node}");
+        // PATH can name a symlink. Give the fixture the real executable
+        // so the interpreter and the fence both resolve the same file.
+        let node = fs::canonicalize(node).expect("resolve node executable");
+        let node_dir = node.parent().expect("node parent");
+        let scripts = script.parent().expect("scripts directory");
         crate::test_support::write_from_child(
             &binary,
             format!(
-                "#!/bin/sh\nexec python3 '{}' --provider '{}'\n",
-                script.display(),
-                temp.path().display()
+                "\
+#!/bin/sh
+PATH=\"/bin:/usr/bin:{dir}\"
+export PATH
+exec /usr/bin/python3 '{py}' --provider '{temp}'
+# {node}
+# {scripts}
+",
+                dir = node_dir.display(),
+                py = script.display(),
+                temp = temp.path().display(),
+                node = node.display(),
+                scripts = scripts.display(),
             ),
             0o700,
         );
         let bridge = Arc::new(
             crate::test_support::on_provider_runtime(
-                provider::ProviderBridge::spawn_with_owned_helpers(
+                provider::ProviderBridge::spawn_browser_engine(
                     &crate::test_support::fixture_executable(&binary),
                     Default::default(),
                 ),
@@ -6298,7 +6323,7 @@ fn main() {
             &status,
         );
         let bridge = Arc::new(
-            crate::test_support::on_provider_runtime(provider::ProviderBridge::spawn(
+            crate::test_support::on_provider_runtime(provider::ProviderBridge::spawn_stdio(
                 &crate::test_support::fixture_executable(&script_path),
                 Default::default(),
             ))
@@ -6350,7 +6375,7 @@ fn main() {
             &media_provider_status(),
         );
         let first_bridge = Arc::new(
-            crate::test_support::on_provider_runtime(provider::ProviderBridge::spawn(
+            crate::test_support::on_provider_runtime(provider::ProviderBridge::spawn_stdio(
                 &crate::test_support::fixture_executable(&first_binary),
                 Default::default(),
             ))
@@ -6369,7 +6394,7 @@ fn main() {
         let first_pid = read_pid(&first_pid_path);
 
         let second_bridge = Arc::new(
-            crate::test_support::on_provider_runtime(provider::ProviderBridge::spawn(
+            crate::test_support::on_provider_runtime(provider::ProviderBridge::spawn_stdio(
                 &crate::test_support::fixture_executable(&second_binary),
                 Default::default(),
             ))
@@ -6407,7 +6432,7 @@ fn main() {
         let (binary, pid_path, request_log, status_signal, status_release) =
             write_blocking_media_status_script(tempdir.path());
         let bridge = Arc::new(
-            crate::test_support::on_provider_runtime(provider::ProviderBridge::spawn(
+            crate::test_support::on_provider_runtime(provider::ProviderBridge::spawn_stdio(
                 &crate::test_support::fixture_executable(&binary),
                 Default::default(),
             ))
@@ -14395,15 +14420,16 @@ fn main() {
             0o700,
         );
 
-        let error = match crate::test_support::on_provider_runtime(provider::ProviderBridge::spawn(
-            &crate::test_support::fixture_executable(&script_path),
-            model_provider_bridge_config(tempdir.path()).unwrap(),
-        ))
-        .await
-        {
-            Ok(_) => panic!("nested invalid config should not initialize a provider bridge"),
-            Err(error) => error,
-        };
+        let error =
+            match crate::test_support::on_provider_runtime(provider::ProviderBridge::spawn_stdio(
+                &crate::test_support::fixture_executable(&script_path),
+                model_provider_bridge_config(tempdir.path()).unwrap(),
+            ))
+            .await
+            {
+                Ok(_) => panic!("nested invalid config should not initialize a provider bridge"),
+                Err(error) => error,
+            };
 
         assert!(error.to_string().contains("invalid configuration"));
         let pid = fs::read_to_string(&pid_path)
@@ -15392,10 +15418,12 @@ fn main() {
                 }
                 crate::test_support::write_from_child(&binary, script, 0o700);
                 let bridge = Arc::new(
-                    crate::test_support::on_provider_runtime(provider::ProviderBridge::spawn(
-                        &crate::test_support::fixture_executable(&binary),
-                        Default::default(),
-                    ))
+                    crate::test_support::on_provider_runtime(
+                        provider::ProviderBridge::spawn_stdio(
+                            &crate::test_support::fixture_executable(&binary),
+                            Default::default(),
+                        ),
+                    )
                     .await
                     .unwrap(),
                 );
@@ -16138,10 +16166,20 @@ fn main() {
         let checked = provider::CheckedExecutable::pinned(&binary, &checksum)
             .unwrap()
             .with_home_data_dir(root.path());
+        let manifest: elastos_common::CapsuleManifest = serde_json::from_str(include_str!(
+            "../../../capsules/localhost-provider/capsule.json"
+        ))
+        .expect("localhost capsule manifest");
+        let authority = manifest.authority.expect("localhost authority");
+        elastos_common::localhost::ensure_file_backed_roots(root.path())
+            .expect("localhost file roots");
         let key = (0u8..32).collect::<Vec<_>>();
-        let bridge = Arc::new(
-            crate::test_support::on_provider_runtime(provider::ProviderBridge::spawn(
+        let confined =
+            crate::test_support::on_provider_runtime(provider::ProviderBridge::spawn_path_allow(
+                "localhost-provider",
+                &authority,
                 &checked,
+                root.path(),
                 provider::BridgeProviderConfig {
                     base_path: root.path().to_string_lossy().to_string(),
                     allowed_paths: vec!["*".to_string()],
@@ -16151,8 +16189,8 @@ fn main() {
                 },
             ))
             .await
-            .unwrap_or_else(|error| panic!("localhost-provider did not start: {error}")),
-        );
+            .unwrap_or_else(|error| panic!("localhost-provider did not start: {error}"));
+        let bridge = confined.bridge().clone();
         let settling = bridge.clone();
         let temp_hold = root.clone();
         _heavy.keep_until_released(temp_hold);
