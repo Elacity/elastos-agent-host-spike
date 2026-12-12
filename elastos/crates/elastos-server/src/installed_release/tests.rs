@@ -73,9 +73,13 @@ pub(crate) fn sign_test_install(data_dir: &Path) {
     sign_recorded_test_install(data_dir, None);
 }
 
+pub(crate) fn test_install_key() -> ed25519_dalek::SigningKey {
+    key(0x71)
+}
+
 pub(crate) fn sign_native_test_install(data_dir: &Path) {
     let components = fs::read(data_dir.join("components.json")).unwrap();
-    let key = ed25519_dalek::SigningKey::from_bytes(&[0x71; 32]);
+    let key = test_install_key();
     let records = crate::capsule_record::records_matching_components(&components, &key);
     sign_recorded_test_install(data_dir, Some(records));
 }
@@ -84,7 +88,6 @@ pub(crate) fn sign_recorded_test_install(
     data_dir: &Path,
     capsule_records: Option<serde_json::Value>,
 ) {
-    use ed25519_dalek::SigningKey;
     use elastos_common::localhost::{publisher_release_head_path, publisher_release_manifest_path};
     let cid = |bytes: &[u8]| {
         cid::Cid::new_v1(
@@ -98,7 +101,7 @@ pub(crate) fn sign_recorded_test_install(
             "cid":cid(bytes), "sha256":hex::encode(Sha256::digest(bytes)), "size":bytes.len()
         })
     };
-    let key = SigningKey::from_bytes(&[0x71; 32]);
+    let key = test_install_key();
     let publisher = crate::crypto::encode_signing_key_did(&key);
     let signed = |payload: serde_json::Value, domain: &str| {
         let (signature, signer_did) = crate::crypto::domain_separated_sign(

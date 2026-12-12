@@ -444,7 +444,8 @@ printf '%s\n' '{"status":"ok"}'
         let binary = service_path(data);
         std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
         crate::test_support::write_from_child(&binary, script, 0o755);
-        let checksum = format!("sha256:{}", hex::encode(sha2::Sha256::digest(script)));
+        let digest = hex::encode(sha2::Sha256::digest(script));
+        let checksum = format!("sha256:{digest}");
         let platform = crate::setup::detect_platform();
         let relative = format!("capsules/{SERVICE}/{SERVICE}");
         let folder = binary.parent().unwrap();
@@ -463,7 +464,14 @@ printf '%s\n' '{"status":"ok"}'
             serde_json::to_vec(&capsule).unwrap(),
         )
         .unwrap();
-        let archive = crate::setup::tests::pack_manifest(&capsule, &[(SERVICE, script)]);
+        let publisher = crate::installed_release::tests::test_install_key();
+        let creator = crate::crypto::encode_signing_key_did(&publisher);
+        let record = crate::bundle_start_tests::module_record(SERVICE, &creator, &digest);
+        std::fs::write(folder.join("record.json"), &record).unwrap();
+        let archive = crate::setup::tests::pack_manifest(
+            &capsule,
+            &[(SERVICE, script), ("record.json", record.as_bytes())],
+        );
         let metadata =
             crate::installed_release::tests::cache_native_capsule(data, folder, &archive);
         let manifest = serde_json::json!({

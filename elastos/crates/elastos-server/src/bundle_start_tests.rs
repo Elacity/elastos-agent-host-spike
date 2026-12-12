@@ -5332,7 +5332,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(sha2::Sha256::digest(bytes))
 }
 
-fn module_record(name: &str, creator_did: &str, module_sha256: &str) -> String {
+pub(crate) fn module_record(name: &str, creator_did: &str, module_sha256: &str) -> String {
     serde_json::json!({
         "schema": "elastos.module.v1",
         "name": name,
