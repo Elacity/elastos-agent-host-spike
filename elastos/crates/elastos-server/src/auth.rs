@@ -135,10 +135,12 @@ use reads::stored_principal_kind;
 use reads::validate_principal_root_object_binding_in_state;
 pub use reads::{
     active_passkey_principals, ensure_recovered_root_reassignable, guest_registration_enabled,
-    list_passkey_principals, load_principal_for_proof_binding, load_principal_root_protection,
+    is_auth_session_active, list_passkey_principals, load_active_session_grant,
+    load_principal_for_proof_binding, load_principal_root_protection,
 };
 pub(crate) use reads::{
-    load_owner_principals, principal_stored_localhost_root, stored_principal_record,
+    confirmed_initial_profile_name, load_owner_principals, owner_setup_pending,
+    principal_stored_localhost_root, stored_principal_record,
 };
 pub(crate) mod wallet_signin;
 // The frozen rc.1 wallet sign-in fixture is reached through a test-only child
@@ -1935,15 +1937,11 @@ pub(crate) fn check_owner_recovery_code(
     client: &OwnerRecoveryClient<'_>,
 ) -> anyhow::Result<()> {
     let now = now_ts();
-    let state = load_auth_state(data_dir)?;
-    let armed = state.owner_recovery.as_ref().ok_or(OwnerEnrollmentDenied)?;
-    if armed.expires_at <= now {
-        return enrollment_denied();
-    }
-    if require_owner_recovery(&state, client, now).is_ok() {
+    let Some(refused_digest) =
+        reads::OwnerSetupView::read(data_dir)?.refused_digest(client, now)?
+    else {
         return Ok(());
-    }
-    let refused_digest = armed.secret_digest;
+    };
     mutate_auth_state(data_dir, |state| {
         if let Some(armed) = state
             .owner_recovery
@@ -4570,39 +4568,6 @@ mod owner_enrollment_tests {
     }
 }
 
-pub(crate) fn owner_setup_pending(data_dir: &Path) -> anyhow::Result<bool> {
-    Ok(load_auth_state(data_dir)?
-        .owner_enrollment
-        .is_some_and(|record| matches!(record.phase, OwnerEnrollmentPhase::Verified { .. })))
-}
-
-pub(crate) fn confirmed_initial_profile_name(
-    data_dir: &Path,
-    grant: &AuthSessionGrantV1,
-) -> anyhow::Result<Option<String>> {
-    let state = load_auth_state(data_dir)?;
-    if !state.sessions.iter().any(|s| {
-        s.grant.grant_id == grant.grant_id
-            && s.grant.session_id == grant.session_id
-            && s.grant.principal_id == grant.principal_id
-            && s.grant.proof_binding_id == grant.proof_binding_id
-            && s.revoked_at.is_none()
-            && s.grant.expires_at > now_ts()
-    }) {
-        return enrollment_denied();
-    }
-    let principal = state
-        .principals
-        .iter()
-        .find(|p| {
-            p.principal_id == grant.principal_id && p.proof_binding_id == grant.proof_binding_id
-        })
-        .ok_or(OwnerEnrollmentDenied)?;
-    refuse_named_quarantine(&state, &grant.principal_id)?;
-    ensure_proof_binding_not_revoked(principal)?;
-    Ok(principal.initial_profile_display_name.clone())
-}
-
 pub fn auth_state_path(data_dir: &Path) -> anyhow::Result<PathBuf> {
     rooted_localhost_fs_path(data_dir, AUTH_STATE_ROOT)
         .ok_or_else(|| anyhow!("invalid auth state root"))
@@ -6630,50 +6595,6 @@ pub(crate) fn revoke_session_grant_approved(
         stored.revoked_at = Some(revoked_at);
         Ok(())
     })
-}
-
-pub fn load_active_session_grant(
-    data_dir: &Path,
-    session_id: &str,
-    now: u64,
-) -> anyhow::Result<AuthSessionGrantV1> {
-    let state = load_auth_state(data_dir)?;
-    let stored = state
-        .sessions
-        .iter()
-        .find(|stored| stored.grant.session_id == session_id)
-        .ok_or_else(|| anyhow!("auth session not found"))?;
-    if stored.revoked_at.is_some() || stored.grant.expires_at <= now {
-        anyhow::bail!("auth session is not active");
-    }
-    refuse_named_quarantine(&state, &stored.grant.principal_id)?;
-    if stored
-        .grant
-        .proof_binding_id
-        .starts_with("proof:signin-wallet:")
-    {
-        let owner = wallet_signin::principal(data_dir, &stored.grant.proof_binding_id)?;
-        if owner.principal_id != stored.grant.principal_id {
-            anyhow::bail!("wallet session account changed");
-        }
-    }
-    Ok(stored.grant.clone())
-}
-
-pub fn is_auth_session_active(data_dir: &Path, session_id: &str, now: u64) -> anyhow::Result<bool> {
-    let state = load_auth_state(data_dir)?;
-    Ok(state.sessions.iter().any(|stored| {
-        stored.grant.session_id == session_id
-            && stored.revoked_at.is_none()
-            && stored.grant.expires_at > now
-            && quarantine_reason(&state, &stored.grant.principal_id).is_none()
-            && (!stored
-                .grant
-                .proof_binding_id
-                .starts_with("proof:signin-wallet:")
-                || wallet_signin::principal(data_dir, &stored.grant.proof_binding_id)
-                    .is_ok_and(|p| p.principal_id == stored.grant.principal_id))
-    }))
 }
 
 /// One gate for every protection-map read and write that names a principal.
