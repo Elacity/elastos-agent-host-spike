@@ -92,6 +92,8 @@ const V2_HOST_DEADLINE: Duration = Duration::from_secs(2);
 /// How long the frame route's client waits. A frame read that cannot check
 /// the book in this time answers empty, never the stored frame.
 pub const V2_FRAME_ROUTE_DEADLINE: Duration = Duration::from_secs(2);
+
+static MEDIA_FRAME_CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 /// A person's approval. The bridge polls the shell for 30 s; this is that
 /// same limit, so an answer inside it still reaches the guest.
 const V2_APPROVAL_DEADLINE: Duration = Duration::from_secs(30);
@@ -539,7 +541,15 @@ impl HostState {
         if let Some(book) = book {
             book.lock().expect("grant book").clear();
         }
-        self.frames.lock().expect("frames").remove(&id.0);
+        if self
+            .frames
+            .lock()
+            .expect("frames")
+            .remove(&id.0)
+            .is_some_and(|old| old.frame.has_live_media())
+        {
+            MEDIA_FRAME_CHANGED.notify_waiters();
+        }
     }
 
     pub fn guest_holds_grant(&self, id: &CapsuleId, grant: &str) -> bool {
@@ -568,8 +578,36 @@ impl HostState {
         for (id, book) in books {
             let mut book = book.lock().expect("grant book");
             book.revoke_all_held();
-            self.frames.lock().expect("frames").remove(&id.0);
+            if self
+                .frames
+                .lock()
+                .expect("frames")
+                .remove(&id.0)
+                .is_some_and(|old| old.frame.has_live_media())
+            {
+                MEDIA_FRAME_CHANGED.notify_waiters();
+            }
         }
+    }
+
+    /// Wait briefly for replacement or loss of the live surface, then recheck
+    /// the caller and grant. Register before reading so a revoke cannot be lost.
+    pub async fn watch_v2_media(&self, principal: &str, app: &str, after: u64) {
+        let wait = async {
+            loop {
+                let notified = MEDIA_FRAME_CHANGED.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !self
+                    .read_v2_frame(Some(principal), app)
+                    .is_some_and(|frame| frame.revision == after && frame.has_live_media())
+                {
+                    return;
+                }
+                notified.await;
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_millis(900), wait).await;
     }
 
     pub fn read_v2_frame(
@@ -3132,7 +3170,7 @@ fn window_bytes(data: &serde_json::Value) -> V2Result<Vec<u8>> {
 }
 
 /// Standard base64, with padding. A JSON array of one number per byte is refused.
-fn decode_b64(text: &str) -> Option<Vec<u8>> {
+pub(super) fn decode_b64(text: &str) -> Option<Vec<u8>> {
     fn value(byte: u8) -> Option<u8> {
         match byte {
             b'A'..=b'Z' => Some(byte - b'A'),
@@ -3172,8 +3210,7 @@ fn decode_b64(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-#[cfg(test)]
-fn encode_b64(bytes: &[u8]) -> String {
+pub(super) fn encode_b64(bytes: &[u8]) -> String {
     const ALPHA: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     let mut index = 0;
@@ -3613,21 +3650,25 @@ impl ComponentState {
             .map_err(|_| V2BusError::Unavailable("frame revisions exhausted".into()))?;
         let mut frame = frame;
         frame.revision = revision;
-        let first = frames
-            .insert(
-                self.capsule_id.clone(),
-                StoredFrame {
-                    revision,
-                    pressed: HashSet::new(),
-                    principal: self.principal_id.clone(),
-                    frame,
-                },
-            )
-            .is_none();
+        let previous = frames.insert(
+            self.capsule_id.clone(),
+            StoredFrame {
+                revision,
+                pressed: HashSet::new(),
+                principal: self.principal_id.clone(),
+                frame,
+            },
+        );
         drop(frames);
+        if previous
+            .as_ref()
+            .is_some_and(|old| old.frame.has_live_media())
+        {
+            MEDIA_FRAME_CHANGED.notify_waiters();
+        }
         // The first stored frame tells the guest the surface opened.
         if let Some(events) = self.ui_events.as_ref().and_then(|weak| weak.upgrade()) {
-            if first {
+            if previous.is_none() {
                 let _ = events.send(v2::elastos::bus::types::Event::Opened);
             }
         }
@@ -4301,7 +4342,11 @@ fn note_delivered_event(
 fn blank_named(frames: &Mutex<HashMap<String, StoredFrame>>, capsule_id: &str, grant: &str) {
     let mut frames = frames.lock().expect("frames");
     if let Some(stored) = frames.get_mut(capsule_id) {
+        let had_media = stored.frame.has_live_media();
         crate::providers::bus2_ui::blank_grant(&mut stored.frame, grant);
+        if had_media && !stored.frame.has_live_media() {
+            MEDIA_FRAME_CHANGED.notify_waiters();
+        }
     }
 }
 
@@ -4369,6 +4414,12 @@ fn host_block(block: v2::elastos::bus::ui::Block) -> crate::providers::bus2_ui::
             disabled: false,
         },
         Guest::Rule => Block::Rule,
+        Guest::MediaSurface(surface) => Block::MediaSurface {
+            grant: surface.grant,
+            alt: surface.alt,
+            resource: String::new(),
+            media: None,
+        },
         Guest::Image(image) => Block::Image {
             grant: image.grant,
             alt: image.alt,
@@ -6753,6 +6804,92 @@ mod tests {
         state
             .present_document(typed_doc(&doc))
             .expect("the live grant is presented");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn media_requires_a_bounded_live_read_and_wakes_home_on_revoke_or_stop() {
+        use crate::providers::bus2_ui::{accept_frame, encode_frame, MAX_ANSWER_BYTES};
+        use std::future::Future;
+        let provider = ComponentProvider::new();
+        let bytes = wat::parse_str(include_str!(
+            "../../../../tests/fixtures/components/v2-resident.wat"
+        ))
+        .unwrap();
+        let handle = load_v2_fixture(&provider, bytes).await;
+        let app = handle.id.as_str();
+        let host = &provider.host_state;
+        let mut state =
+            ComponentState::new(Some(use_spent_host()), app.into(), Some("owner".into()));
+        state.grants = host.book(&handle.id).expect("live book");
+        state.frames = host.frames.clone();
+        let media = |id: &str| Block::MediaSurface {
+            grant: id.into(),
+            alt: "Photo".into(),
+            resource: String::new(),
+            media: None,
+        };
+        let png = b"\x89PNG\r\n\x1a\n";
+        {
+            let mut book = state.grants.lock().unwrap();
+            for (id, bytes) in [
+                ("oversize", &[0u8; 12 * 1024 + 1][..]),
+                ("svg", b"<svg/>"),
+                ("revoke", png),
+                ("stop", png),
+            ] {
+                book.hold_picked(id, "localhost://Users/self/Documents/photo");
+                book.note_bytes(id, bytes);
+            }
+            book.hold("unread", "localhost://Users/self/Documents/photo", "read");
+        }
+        for (id, reason) in [
+            ("absent", "is not a grant this guest holds"),
+            ("unread", "has no completed media read"),
+            ("oversize", "media exceeds 12288 bytes"),
+            ("svg", "media type is not allowed"),
+        ] {
+            let error = state.present_document(vec![media(id)]).unwrap_err();
+            assert!(
+                format!("{error:?}").contains(&format!("{id} {reason}")),
+                "{error:?}"
+            );
+            assert!(host.read_v2_frame(Some("owner"), app).is_none());
+        }
+        for id in ["revoke", "stop"] {
+            state.present_document(vec![media(id)]).unwrap();
+            let frame = host.read_v2_frame(Some("owner"), app).unwrap();
+            let answer = accept_frame(&encode_frame(&frame), MAX_ANSWER_BYTES).unwrap();
+            assert_eq!(answer.nodes[0]["mime"], "image/png");
+            assert_eq!(answer.nodes[0]["bytes"], "iVBORw0KGgo=");
+            assert!(answer.nodes[0].get("grant").is_none());
+            assert!(host.read_v2_frame(Some("other"), app).is_none());
+            let watch = host.watch_v2_media("owner", app, frame.revision);
+            tokio::pin!(watch);
+            // Register the wait before changing the frame. A timeout instead
+            // of the wake would advance paused time and fail the assertion.
+            assert!(
+                std::future::poll_fn(|cx| {
+                    std::task::Poll::Ready(watch.as_mut().poll(cx).is_pending())
+                })
+                .await
+            );
+            let before = tokio::time::Instant::now();
+            if id == "revoke" {
+                host.revoke_grant(&handle.id, id);
+            } else {
+                host.close_guest(&handle.id);
+            }
+            watch.await;
+            assert_eq!(tokio::time::Instant::now(), before);
+            let remaining = host.read_v2_frame(Some("owner"), app);
+            if id == "revoke" {
+                let remaining = encode_frame(&remaining.expect("empty place"));
+                let answer = accept_frame(&remaining, MAX_ANSWER_BYTES).unwrap();
+                assert!(answer.nodes[0]["bytes"].is_null());
+            } else {
+                assert!(remaining.is_none());
+            }
+        }
     }
 
     fn image_count(frame: &crate::providers::bus2_ui::Frame) -> usize {

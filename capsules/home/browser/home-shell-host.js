@@ -29,7 +29,7 @@ import {
   createHomeAuthorityCheck,
   targetById,
 } from "./shell-core.js?v=home-wallpaper-20261030b";
-import { startHomeFrame } from "./home-frame.js?v=home-frame-picker-2";
+import { paintFrame, startHomeFrame } from "./home-frame.js?v=home-frame-media-2";
 import {
   addAccountPasskey,
   bindHomeUnlock,
@@ -294,15 +294,21 @@ function showV2App(id) {
   const changed = next !== shownV2App;
   shownV2App = next;
   if (!homeV2Frame) return;
-  if (changed && homeV2FrameStatus) homeV2FrameStatus.textContent = "";
+  if (shownV2App) homeV2Frame.dataset.app = shownV2App;
+  else delete homeV2Frame.dataset.app;
+  if (changed) {
+    homeV2Frame.dataset.frameEpoch = String(Number(homeV2Frame.dataset.frameEpoch || 0) + 1);
+    if (homeV2FrameStatus) homeV2FrameStatus.textContent = "";
+    if (homeV2Frame.querySelector?.('[data-frame-part="body"]')) {
+      paintFrame(homeV2Frame, { revision: 0, nodes: [] });
+    }
+  }
   if (shownV2App) {
-    homeV2Frame.dataset.app = shownV2App;
     homeV2Frame.hidden = false;
     if (typeof refreshV2Frame === "function") refreshV2Frame();
     const close = homeV2CloseButton(homeV2Frame);
     if (changed && close && typeof close.focus === "function") close.focus();
   } else {
-    delete homeV2Frame.dataset.app;
     homeV2Frame.hidden = true;
     if (homeV2FrameStatus) homeV2FrameStatus.textContent = "";
   }
@@ -3285,12 +3291,15 @@ if (homeV2Frame) {
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(3000),
   });
-  startHomeFrame(homeV2Frame, (signal) => {
+  startHomeFrame(homeV2Frame, (signal, after) => {
     const app = homeV2Frame.dataset.app || "";
     if (!app) return Promise.resolve({ revision: 0, nodes: [] });
-    return fetchJson("/api/apps/home/frame?app=" + encodeURIComponent(app), { signal });
+    const query = new URLSearchParams({ app });
+    if (after !== undefined) query.set("after", String(after));
+    return fetchJson("/api/apps/home/frame?" + query, { signal, cache: "no-store" });
   }, 2000, {
     checkAuthority: createHomeAuthorityCheck,
+    watchMedia: true,
     press: pressHomeV2Frame,
     submit: (body) => sendFrameInput("submit", body),
     picker: (body) => sendFrameInput("picker", body),
