@@ -7265,6 +7265,63 @@ mod audit_j4_member_copies;
 mod audit_j1_j5_custody;
 
 #[cfg(not(feature = "product-bundle"))]
+#[tokio::test]
+async fn feature_off_offer_on_empty_home() {
+    let dir = safe_ancestor_tempdir();
+    let data_dir = dir.path().join("home");
+    owner_only_dir(&data_dir);
+    std::fs::write(data_dir.join("config.toml"), "protected_content = true\n").unwrap();
+
+    let before = read_offer(&data_dir, None).unwrap();
+    assert!(!before.enabled);
+    assert!(!before.holds_custody_state);
+
+    crate::host_trust::seed_for_test(&data_dir, true);
+    let write = lock_custody_writes().await;
+    let saved = set_offer(&write, &data_dir, None, true, "Alice", "Lisbon").unwrap();
+    let read_back = read_offer(&data_dir, None).unwrap();
+    for view in [saved, read_back] {
+        assert!(view.enabled);
+        assert_eq!(view.run_by, "Alice");
+        assert_eq!(view.location, "Lisbon");
+        assert!(!view.holds_custody_state);
+        assert!(!view.messages_enabled);
+    }
+}
+
+#[cfg(not(feature = "product-bundle"))]
+#[tokio::test]
+async fn feature_off_offer_failure_preserves_file() {
+    let dir = safe_ancestor_tempdir();
+    let data_dir = dir.path().join("home");
+    owner_only_dir(&data_dir);
+    std::fs::write(data_dir.join("config.toml"), "protected_content = true\n").unwrap();
+    ensure_owner_only_dir(&protected_content_root(&data_dir), "protected-content root").unwrap();
+    std::fs::create_dir_all(crate::protected_content_runtime::custody_provider_base(
+        &data_dir,
+    ))
+    .unwrap();
+    let write = lock_custody_writes().await;
+    let path = offer_path(&data_dir);
+    let error = set_offer(&write, &data_dir, None, false, "Alice", "Lisbon").unwrap_err();
+    assert!(format!("{error:#}").contains("product-bundle"), "{error:#}");
+    assert!(!present(&path).unwrap());
+
+    let before = serde_json::to_vec(&CustodyOfferFileV1 {
+        schema: OFFER_SCHEMA_V1.to_string(),
+        enabled: false,
+        run_by: "Bob".into(),
+        location: "Paris".into(),
+        provides: node_provides(&data_dir),
+    })
+    .unwrap();
+    write_owner_only_bytes(&path, &before).unwrap();
+    let error = set_offer(&write, &data_dir, None, false, "Alice", "Lisbon").unwrap_err();
+    assert!(format!("{error:#}").contains("product-bundle"), "{error:#}");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
+#[cfg(not(feature = "product-bundle"))]
 #[test]
 fn feature_off_delivery_pass_preserves_minter_copy_admissions() {
     use std::os::unix::fs::MetadataExt;

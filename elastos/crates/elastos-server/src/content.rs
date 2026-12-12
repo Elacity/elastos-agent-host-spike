@@ -16687,7 +16687,7 @@ mod tests {
                 move || LogWriter(log.clone())
             })
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = crate::isolated_test_subscriber::with_isolated_test_subscriber(subscriber);
 
         fetch_model_part(&registry, TEST_CID, OBJECT_MANIFEST_PATH, None)
             .await

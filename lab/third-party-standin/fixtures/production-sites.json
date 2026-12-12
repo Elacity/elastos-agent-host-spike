@@ -166,7 +166,7 @@
       "count": 1,
       "file": "elastos/crates/elastos-server/src/main.rs",
       "function": "create_runtime_with_vm",
-      "label": "configure_capsule_admission"
+      "label": "configure_home_capsule_admission"
     },
     {
       "count": 1,
@@ -221,12 +221,6 @@
       "file": "elastos/crates/elastos-server/src/runtime.rs",
       "function": "start_by_bundle",
       "label": "start_loaded"
-    },
-    {
-      "count": 1,
-      "file": "elastos/crates/elastos-server/src/stage_cmd.rs",
-      "function": "stage_bundle_observed",
-      "label": "check_bundle_signature"
     },
     {
       "count": 1,
@@ -307,6 +301,18 @@
     {
       "count": 1,
       "file": "elastos/crates/elastos-server/src/bundle_admission.rs",
+      "function": "admit_module_record",
+      "label": ".provides"
+    },
+    {
+      "count": 1,
+      "file": "elastos/crates/elastos-server/src/bundle_admission.rs",
+      "function": "manifest_bytes_are_carrier",
+      "label": ".provides"
+    },
+    {
+      "count": 1,
+      "file": "elastos/crates/elastos-server/src/bundle_admission.rs",
       "function": "provider_scheme",
       "label": ".provides"
     },
@@ -326,6 +332,12 @@
       "count": 1,
       "file": "elastos/crates/elastos-server/src/custody_consent.rs",
       "function": "served_card",
+      "label": ".provides"
+    },
+    {
+      "count": 1,
+      "file": "elastos/crates/elastos-server/src/custody_consent.rs",
+      "function": "set_offer",
       "label": ".provides"
     },
     {

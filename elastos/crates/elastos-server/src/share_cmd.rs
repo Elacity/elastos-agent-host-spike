@@ -279,7 +279,7 @@ async fn admit_local_share(
         .await?;
     let result = crate::admitted_web_folders(runtime, capsule_dir, Some(cid)).await;
     runtime
-        .configure_capsule_admission(data_dir, &config.trusted_keys, config.dev_mode)
+        .configure_home_capsule_admission(data_dir, &config.trusted_keys, config.dev_mode)
         .await?;
     result
 }
@@ -481,14 +481,6 @@ mod tests {
             let _home = ScopedEnvVar::set("HOME", home.clone());
             let _xdg = ScopedEnvVar::set("XDG_DATA_HOME", home.join(".local/share"));
             let data = crate::default_data_dir();
-            let viewer = data.join("capsules/documents");
-            std::fs::create_dir_all(&viewer).unwrap();
-            std::fs::write(
-                viewer.join("capsule.json"),
-                br#"{"entrypoint":"index.html"}"#,
-            )
-            .unwrap();
-            std::fs::write(viewer.join("index.html"), "<html>Documents</html>").unwrap();
             let md = temp.path().join("notes.md");
             std::fs::write(&md, "# Shared notes").unwrap();
 
@@ -521,7 +513,8 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(preview.serve_dir, folder.path());
-            crate::tests::assert_preview_response(&preview, "/", "<html>Documents</html>").await;
+            crate::tests::assert_preview_response(&preview, "/", "<h1>Shared notes</h1>").await;
+            crate::tests::assert_preview_response(&preview, "/", "default-src 'none'").await;
             crate::tests::assert_preview_response(&preview, "/notes.md", "# Shared notes").await;
             assert_eq!(
                 std::fs::read_to_string(preview.serve_dir.join("notes.md")).unwrap(),

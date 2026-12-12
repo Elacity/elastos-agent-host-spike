@@ -12,6 +12,9 @@ mod gateway_entry;
 mod home_cmd;
 mod identity_cmd;
 mod init_cmd;
+#[cfg(test)]
+#[path = "../../elastos-runtime/src/isolated_test_subscriber.rs"]
+mod isolated_test_subscriber;
 mod localhost_file_migration;
 mod node_cmd;
 #[cfg(all(test, unix))]
@@ -2032,6 +2035,7 @@ struct AdmittedWebFolders {
     serve_dir: PathBuf,
     data_dir: Option<PathBuf>,
     viewer_entrypoint: Option<String>,
+    static_documents: bool,
     root_cid: String,
     viewer_cid: Option<String>,
 }
@@ -2062,6 +2066,7 @@ async fn admitted_web_folders(
         }
     }
 
+    let mut static_documents = false;
     let (serve_dir, data_dir, viewer_entrypoint, viewer_cid) = if let Some(viewer_path) =
         &manifest.viewer
     {
@@ -2093,10 +2098,20 @@ async fn admitted_web_folders(
         let viewer =
             elastos_server::bundle_admission::ordinary_manifest(viewer_admission.manifest())?;
         viewer.validate().map_err(anyhow::Error::msg)?;
+        // AP5 Documents is a Component. Its web preview uses the same static
+        // page as a shared document, after admission of both signed folders.
+        static_documents = viewer_path == "documents"
+            && viewer.name == "documents"
+            && viewer.is_component_capsule();
+        let entrypoint = if static_documents {
+            "index.html".to_owned()
+        } else {
+            viewer.entrypoint
+        };
         (
             viewer_dir,
             Some(capsule_dir.to_path_buf()),
-            Some(viewer.entrypoint),
+            Some(entrypoint),
             Some(viewer_admission.cid().to_owned()),
         )
     } else {
@@ -2107,6 +2122,7 @@ async fn admitted_web_folders(
         serve_dir,
         data_dir,
         viewer_entrypoint,
+        static_documents,
         root_cid: root.cid().to_owned(),
         viewer_cid,
     })
@@ -2118,13 +2134,33 @@ impl AdmittedWebFolders {
     fn snapshot(&self) -> anyhow::Result<tempfile::TempDir> {
         let snapshot = tempfile::tempdir()?;
         use elastos_server::bundle_admission::snapshot_admitted_folder;
+        let viewer = snapshot.path().join("viewer");
+        let component = snapshot.path().join("component");
         snapshot_admitted_folder(
             &self.serve_dir,
             self.viewer_cid.as_deref().unwrap_or(&self.root_cid),
-            &snapshot.path().join("viewer"),
+            if self.static_documents {
+                &component
+            } else {
+                &viewer
+            },
         )?;
         if let Some(data_dir) = &self.data_dir {
-            snapshot_admitted_folder(data_dir, &self.root_cid, &snapshot.path().join("data"))?;
+            let data = snapshot.path().join("data");
+            snapshot_admitted_folder(data_dir, &self.root_cid, &data)?;
+            if self.static_documents {
+                let entry = &self.manifest.entrypoint;
+                anyhow::ensure!(
+                    !entry
+                        .split('/')
+                        .any(|part| matches!(part, "" | "." | "..") || part.contains('\\')),
+                    "Invalid capsule document path"
+                );
+                let body = std::fs::read_to_string(data.join(entry))?;
+                let page = elastos_server::documents::documents_static_page(&body)?;
+                std::fs::create_dir(&viewer)?;
+                std::fs::write(viewer.join("index.html"), page)?;
+            }
         }
         Ok(snapshot)
     }
@@ -2657,7 +2693,7 @@ async fn create_runtime_with_vm(
         Some(Arc::new(ComponentProvider::new())),
     );
     runtime
-        .configure_capsule_admission(
+        .configure_home_capsule_admission(
             &data_dir,
             &runtime_config.trusted_keys,
             runtime_config.dev_mode,
@@ -3413,17 +3449,13 @@ mod tests {
         init_content_capsule_in(fixture.path(), "my-docs").unwrap();
         let capsule = fixture.path().join("my-docs");
         let viewer = store.join("capsules/documents");
-        fs::create_dir_all(viewer.join("browser")).unwrap();
+        fs::create_dir_all(&viewer).unwrap();
         fs::write(
             viewer.join("capsule.json"),
             include_bytes!("../../../../capsules/documents/capsule.json"),
         )
         .unwrap();
-        fs::write(
-            viewer.join("browser/index.html"),
-            include_bytes!("../../../../capsules/documents/browser/index.html"),
-        )
-        .unwrap();
+        fs::write(viewer.join("documents.component.wasm"), b"fixture").unwrap();
 
         let runtime = super::create_folder_runtime(store.join("storage"))
             .await
@@ -3463,12 +3495,12 @@ mod tests {
                 &preview.manifest.entrypoint
             )
             .unwrap(),
-            "http://127.0.0.1:8765/browser/index.html?capsule_entry=README.md"
+            "http://127.0.0.1:8765/index.html?capsule_entry=README.md"
         );
         assert_preview_response(
             &preview,
-            "/browser/index.html?capsule_entry=README.md",
-            "documents.js",
+            "/index.html?capsule_entry=README.md",
+            "<h1>my-docs</h1>",
         )
         .await;
         assert_preview_response(&preview, "/capsule-data/README.md", "# my-docs").await;
@@ -3476,6 +3508,35 @@ mod tests {
             fs::read_to_string(capsule.join(&preview.manifest.entrypoint))
                 .unwrap()
                 .starts_with("# my-docs")
+        );
+        let mut manifest = serde_json::to_value(&preview.manifest).unwrap();
+        manifest["entrypoint"] = "chapter one/README.md".into();
+        fs::create_dir(capsule.join("chapter one")).unwrap();
+        fs::write(capsule.join("chapter one/README.md"), "# My docs\n\nHello.").unwrap();
+        fs::write(capsule.join("capsule.json"), manifest.to_string()).unwrap();
+        sign_and_stage(capsule.clone()).await;
+        let mut nested = super::admitted_web_folders(&runtime, &capsule, None)
+            .await
+            .unwrap();
+        assert_preview_response(&nested, "/", "<h1>My docs</h1>").await;
+        assert_preview_response(
+            &nested,
+            "/capsule-data/chapter%20one/README.md",
+            "# My docs\n\nHello.",
+        )
+        .await;
+        let snapshot = nested.snapshot().unwrap();
+        assert!(!snapshot
+            .path()
+            .join("viewer/documents.component.wasm")
+            .exists());
+        nested.manifest.entrypoint = "../private.md".into();
+        let refusal = nested.snapshot().unwrap_err();
+        assert!(
+            refusal
+                .to_string()
+                .contains("Invalid capsule document path"),
+            "{refusal}"
         );
     }
 

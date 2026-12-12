@@ -253,8 +253,7 @@ entrypoint inside the capsule directory.
 ```
 
 This creates `my-docs/capsule.json` and `my-docs/README.md`. The manifest is
-passive. The Documents viewer supplies the preview, so the content manifest
-does not declare callable interfaces.
+passive. It names Documents as the viewer and declares no callable interfaces.
 
 For a local preview, trust your publisher key in this Home as described below.
 Sign and stage the content, then run it:
@@ -265,8 +264,8 @@ elastos stage-bundle my-docs --signature my-docs.sig.json
 elastos run my-docs
 ```
 
-Runtime opens the admitted Documents viewer at the content's declared
-entrypoint. On a signed release, install the viewer with
+Runtime checks the content and the Documents component, then renders the
+declared document as a read-only page. On a signed release, install the viewer with
 `elastos setup --with documents`. On a source Home, sign and stage the
 installed `capsules/documents` folder with a publisher key that the Home trusts.
 Sign and stage again after changing either source folder.
