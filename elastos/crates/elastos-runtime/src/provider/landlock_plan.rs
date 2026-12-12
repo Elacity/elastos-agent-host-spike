@@ -1456,6 +1456,7 @@ mod tests {
         };
         let name = match provider {
             Did | BundleProvider => "DID_PROVIDER",
+            Carrier => "CARRIER_PROVIDER",
             Wallet => "WALLET_PROVIDER",
             Model => "MODEL_PROVIDER",
             Localhost => "LOCALHOST_PROVIDER",
@@ -1578,6 +1579,7 @@ mod tests {
         for provider in [Did, Wallet, Model] {
             let name = match provider {
                 Did | BundleProvider => "did-provider",
+                Carrier => "carrier-provider",
                 Wallet => "wallet-provider",
                 Model => "model-provider",
                 Localhost => "localhost-provider",

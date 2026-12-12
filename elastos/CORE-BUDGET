@@ -294,4 +294,6 @@
 # The shared Landlock pin is 16940. This side measured 17318. The other side
 # measured 16962, 22 lines after that pin. 17318 + 22 = 17340. python3
 # scripts/core-size.py measured 17340 code lines on this merged tree, 11 Dec 2026.
-17340
+# Carrier's component key and confined provider grant add eight lines for
+# storage and bound execution only. scripts/core-size.py measured 17340 -> 17348.
+17348

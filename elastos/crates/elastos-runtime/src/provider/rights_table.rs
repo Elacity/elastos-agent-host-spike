@@ -56,6 +56,7 @@ pub(super) static ENGINE_RIGHTS: &[RightRow] = &[
 ];
 
 const DID_RIGHT_IDS: &[&str] = &["storage", "bound-executable"];
+const CARRIER_RIGHT_IDS: &[&str] = &["storage", "bound-executable"];
 const WALLET_RIGHT_IDS: &[&str] = &["storage", "bound-executable"];
 const MODEL_RIGHT_IDS: &[&str] = &["storage", "bound-executable", "model-gpu"];
 /// Localhost, object, and chain use the same file and exec rows. A helper's
@@ -72,6 +73,7 @@ const HELPER_RIGHT_IDS: &[&str] = DID_RIGHT_IDS;
 pub(super) enum RuntimeProviderId {
     Did,
     BundleProvider,
+    Carrier,
     Wallet,
     Model,
     Localhost,
@@ -86,6 +88,7 @@ impl RuntimeProviderId {
         match key {
             "did-provider" => Some(Self::Did),
             "bundle-provider" => Some(Self::BundleProvider),
+            "carrier-provider" => Some(Self::Carrier),
             "wallet-provider" => Some(Self::Wallet),
             "model-provider" => Some(Self::Model),
             // These three use the path allow-list, not the single storage root.
@@ -107,6 +110,7 @@ impl RuntimeProviderId {
     pub(super) fn rights(self) -> &'static [&'static str] {
         match self {
             Self::Did | Self::BundleProvider => DID_RIGHT_IDS,
+            Self::Carrier => CARRIER_RIGHT_IDS,
             Self::Wallet => WALLET_RIGHT_IDS,
             Self::Model => MODEL_RIGHT_IDS,
             Self::Localhost | Self::Object | Self::Chain => HELPER_RIGHT_IDS,
@@ -157,7 +161,7 @@ impl RuntimeProviderId {
             Self::Object => "flock getpid munmap readlink rename renameat rmdir set_tid_address stat lstat",
             Self::Chain => "connect recvfrom sendmmsg epoll_create1 epoll_ctl epoll_pwait epoll_wait eventfd2 exit munmap rseq rt_sigprocmask rename renameat set_tid_address stat lstat",
             Self::Model => "set_tid_address stat lstat",
-            Self::Did | Self::BundleProvider | Self::Wallet => "",
+            Self::Did | Self::BundleProvider | Self::Carrier | Self::Wallet => "",
         }
     }
 }
@@ -186,6 +190,25 @@ pub(super) fn for_provider(provider: RuntimeProviderId) -> Vec<&'static RightRow
 mod tests {
     use super::*;
     use elastos_common::{CapsuleManifest, APPROVED_RIGHT_IDS};
+
+    #[test]
+    fn carrier_provider_has_a_confined_rights_row() {
+        // Falsifier: drop "carrier-provider" from the key match and this lookup fails.
+        let provider = RuntimeProviderId::from_component_key("carrier-provider")
+            .expect("carrier-provider must have a Runtime grant");
+        assert_eq!(provider.rights(), ["storage", "bound-executable"]);
+        assert!(provider.measured_syscalls().is_empty());
+
+        let admitted = super::super::rights::admit_runtime_grant(provider);
+        let names = super::super::seccomp_list::declared_linux_names(provider, &admitted);
+        assert!(!names.contains(&"socket"));
+        #[cfg(not(elastos_unsupported_os_check))]
+        {
+            let profile = super::super::macos_profile::render_macos_profile(provider, &admitted);
+            assert!(profile.lines().any(|line| line == "(deny network*)"));
+            assert!(!profile.contains("(allow network"));
+        }
+    }
 
     #[test]
     fn signed_engine_row_is_byte_equal_and_separate_from_three_provider_rows() {
