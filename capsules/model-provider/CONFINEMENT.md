@@ -400,17 +400,17 @@ The Runtime half of any extension is Anders's (P4).
 
 ### The hosted transport
 
-On macOS a hosted run goes ahead only when the init config names the
-Runtime-owned Unix socket in `runtime_hosted_socket`
-(`src/config.rs:111-113`). Without it, the provider refuses every hosted
+On macOS and Linux, the provider accepts a hosted run only when Runtime
+supplies its Unix socket in `runtime_hosted_socket` at init
+(`src/config.rs:116-118`). Without it, the provider refuses every hosted
 adapter itself, before any socket (`require_external_http_containment`,
-`src/adapters.rs:111-128`, and
+`src/adapters.rs:115-132`, and
 `production_provider_refuses_every_external_adapter_before_socket_and_after_restart`
 in `tests/process.rs`). That refusal is the provider's, not the sandbox's.
 With the socket named, the run sends its effect request,
 `POST /v1/hosted-effect` with the `x-elastos-*` headers, over that socket
 (`effect_request` and `backend_client_with_socket`,
-`src/adapters.rs:45-100`). The profile refuses that connect.
+`src/adapters.rs:47-105`). The macOS lab profile blocks that connection.
 
 The run fails closed. `runs_create` answers `status: ok`, and the run then
 settles as `status: failed` with `code: transport_interrupted`,
@@ -562,9 +562,9 @@ The model's Linux half is the model caller of the shared seccomp journey in
 `linux_model_journey_runs_under_the_seccomp_allow_list` drives all nine model
 operations under the model allow list: `init` and `status` first, then
 `offers_list`, `runs_create`, `runs_get`, `runs_events`, `runs_cancel`, one
-unsupported operation and `shutdown` last. No request needs a network: the
-config names no `runtime_hosted_socket`, hosted containment is granted on macOS
-only, and the provider refuses hosted dispatch before any socket, so
+unsupported operation and `shutdown` last. Like the current Linux launcher,
+this test omits `runtime_hosted_socket` from init. The provider refuses
+hosted dispatch before it opens a socket, so
 `runs_create` stores a run that answers `terminal.error` `context_rejected`
 with `Hosted external HTTPS is paused.` The model file row is
 `linux_model_file_row_is_refused_outside_storage_root`. The recorded passes on

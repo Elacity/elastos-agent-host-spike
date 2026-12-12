@@ -1721,7 +1721,7 @@ fn serve_local_relay_request(stream: TcpStream, sender: &mpsc::Sender<RecordedRe
 }
 
 /// The provider's half of the join with the Runtime's hosted effect transport.
-/// With `runtime_hosted_socket` set, macOS sends each hosted effect to
+/// With `runtime_hosted_socket` set, the provider sends each hosted effect to
 /// `http://runtime.invalid/v1/hosted-effect` with the offer, run, request and
 /// effect headers and no key (`effect_request` at `src/adapters.rs:45-70`), and
 /// the OpenAI-compatible text worker adds the bearer header only when no
@@ -1735,18 +1735,9 @@ fn serve_local_relay_request(stream: TcpStream, sender: &mpsc::Sender<RecordedRe
 /// The stand-in lives in this file: `tests/confine/main.rs` is cc-model-confine's
 /// file in another test binary, and `src/test_support.rs` is under `src/`, where
 /// a change needs a fresh Sasha note.
-///
-/// Off macOS the provider refuses every hosted run before any socket, so the
-/// test prints one `SKIP` line and returns.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn hosted_run_posts_the_runtime_effect_headers_with_the_contract_run_id_and_no_key() {
-    if !cfg!(target_os = "macos") {
-        eprintln!(
-            "SKIP model-provider hosted effect headers: off macOS the provider \
-             refuses every hosted run before any socket"
-        );
-        return;
-    }
     let root = test_support::temp_root_path("model-provider-process", "hosted-effect-headers");
     std::fs::create_dir_all(&root).unwrap();
     let root = std::fs::canonicalize(root).unwrap();
@@ -1885,18 +1876,9 @@ fn hosted_run_posts_the_runtime_effect_headers_with_the_contract_run_id_and_no_k
 /// (`capsules/model-provider/src/execution.rs:4514-4535`), and no cost is in
 /// the stream, so the run records cost as unknown
 /// (`capsules/model-provider/src/adapters.rs:416-418`, `:437-443`).
-///
-/// Off macOS the provider refuses every hosted run before any socket, so the
-/// test prints one `SKIP` line and returns.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn hosted_answer_through_the_runtime_socket_completes_the_run_with_text_and_usage() {
-    if !cfg!(target_os = "macos") {
-        eprintln!(
-            "SKIP model-provider hosted accepted answer: off macOS the provider \
-             refuses every hosted run before any socket"
-        );
-        return;
-    }
     let root = test_support::temp_root_path("model-provider-process", "hosted-accepted-answer");
     std::fs::create_dir_all(&root).unwrap();
     let root = std::fs::canonicalize(root).unwrap();
@@ -2010,6 +1992,47 @@ fn hosted_answer_through_the_runtime_socket_completes_the_run_with_text_and_usag
     );
 
     provider.shutdown();
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn hosted_closed_socket_never_retries_directly() {
+    let sink = TcpListener::bind("127.0.0.1:0").unwrap();
+    sink.set_nonblocking(true).unwrap();
+    let root = test_support::temp_root_path("model-provider-process", "hosted-closed");
+    std::fs::create_dir_all(&root).unwrap();
+    let root = std::fs::canonicalize(root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let stand_in = HostedEffectStandIn::bind("hosted-closed");
+    let mut init = hosted_effect_init(
+        &root,
+        &stand_in,
+        HOSTED_FIXTURE_MODEL,
+        HOSTED_FIXTURE_RUNTIME_MS_LIMIT,
+    );
+    let endpoint = sink.local_addr().unwrap();
+    init["config"]["extra"]["offers"][0]["adapter"]["api_url"] =
+        json!(format!("http://{endpoint}/v1/chat/completions"));
+    drop(stand_in);
+
+    let mut provider = ProviderProcess::start();
+    let started = provider.request(init);
+    assert_eq!(started["status"], "ok", "{started}");
+    let settled = run_hosted_text_turn(
+        &mut provider,
+        &test_support::fixture_model_request_id("request:hosted-closed"),
+        "grant:test",
+        HOSTED_FIXTURE_SESSION_ID,
+        "closed socket",
+        FIXTURE_EVENT_TIMEOUT,
+    );
+    provider.shutdown();
+    assert_eq!(settled["data"]["status"], "failed", "{settled}");
+    assert_eq!(
+        settled["data"]["terminal"]["error"]["code"], "transport_interrupted",
+        "{settled}"
+    );
+    assert!(matches!(sink.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock));
 }
 
 /// The model every fixture hosted test pins. The one real turn passes
