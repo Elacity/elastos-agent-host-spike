@@ -315,7 +315,7 @@ pub(super) fn start_generic(
         Some(_) => match engine_network(pid) {
             Some(network) => network,
             None => {
-                // Unreadable or shared: fail closed.
+                // Runtime confirms a private namespace before accepting the engine.
                 reap_unconfined(pid);
                 return Err(LaunchError::ChildFailed {
                     pid,
@@ -443,6 +443,8 @@ fn id_map_line(id: u32) -> IdMapLine {
 /// Whether the started engine left this process's network namespace. The
 /// parent reads the kernel's answer; it does not take the child's word.
 fn engine_network(pid: libc::pid_t) -> Option<super::super::engine_plan::NetworkIsolation> {
+    // Runtime confirms a private namespace before accepting the engine.
+    // Unreadable or shared: fail closed.
     let own = std::fs::read_link("/proc/self/ns/net").ok()?;
     let child = std::fs::read_link(format!("/proc/{pid}/ns/net")).ok()?;
     (own != child).then_some(super::super::engine_plan::NetworkIsolation::Private)
@@ -671,11 +673,12 @@ fn launch(
         // clear that signal, and nothing after this step changes credentials.
         if let Some(policy) = netns {
             match enter_private_netns(
-                policy.denied_for_test(),
+                policy.test_override(),
                 &uid_map.0[..uid_map.1],
                 &gid_map.0[..gid_map.1],
             ) {
-                Ok(()) => {}
+                Ok(None) => {}
+                Ok(Some(errno)) => write_record_and_exit(pipe[1], &error_record(NETNS_TAG, errno)),
                 Err((tag, errno)) => write_record_and_exit(pipe[1], &error_record(tag, errno)),
             }
         }
@@ -1009,18 +1012,29 @@ fn write_record_and_exit(fd: i32, record: &[u8; RECORD_LEN]) -> ! {
 
 /// Give the engine a user and network namespace of its own. Only
 /// async-signal-safe calls and bytes rendered before fork run here.
-/// Every failure refuses the start, including a half-entered namespace.
+/// `Ok(Some(errno))`: the host refused and nothing changed.
+/// `Ok(None)`: private namespace is in place, or a test skipped unshare.
+/// `Err`: any other failure, including a half-entered namespace.
 fn enter_private_netns(
-    denied_for_test: bool,
+    test_override: Option<i32>,
     uid_map: &[u8],
     gid_map: &[u8],
-) -> Result<(), (u32, i32)> {
-    if denied_for_test {
-        return Err((NETNS_TAG, libc::EPERM));
-    }
-    if unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET) } != 0 {
-        let errno = unsafe { *libc::__errno_location() };
-        return Err((NETNS_TAG, errno));
+) -> Result<Option<i32>, (u32, i32)> {
+    let errno = match test_override {
+        // The parent rejects the shared namespace when a test skips unshare.
+        Some(0) => return Ok(None),
+        Some(errno) => Some(errno),
+        None if unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET) } != 0 => {
+            Some(unsafe { *libc::__errno_location() })
+        }
+        None => None,
+    };
+    if let Some(errno) = errno {
+        return if errno == libc::EPERM || errno == libc::EACCES {
+            Ok(Some(errno))
+        } else {
+            Err((NETNS_TAG, errno))
+        };
     }
     // The same uid and gid stay mapped, never 0: exec leaves the engine no
     // capability in its namespaces. setgroups is denied before the gid map.
@@ -1040,7 +1054,7 @@ fn enter_private_netns(
             return Err((ID_MAP_TAG, if wrote < 0 { errno } else { libc::EIO }));
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 fn decode(bytes: &[u8], prepared: Option<&preexec_installer::Prepared>) -> String {
@@ -1902,6 +1916,18 @@ mod tests {
     }
 
     #[test]
+    fn s4_parent_refuses_its_own_network_namespace() {
+        assert_eq!(engine_network(unsafe { libc::getpid() }), None);
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            unsafe { libc::_exit(0) };
+        }
+        assert_eq!(unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) }, pid);
+        assert_eq!(engine_network(pid), None);
+    }
+
+    #[test]
     fn linux_userns_permission_refusal_names_apparmor_from_sysctl() {
         use super::super::super::engine_plan::{APPARMOR_USERNS_REFUSAL, USERNS_REFUSAL};
         let fixture = tempfile::tempdir().unwrap();
@@ -1933,14 +1959,29 @@ mod tests {
 
     #[test]
     fn the_namespace_step_is_named_and_comes_before_the_owner_death_signal() {
+        let unavailable = super::super::super::engine_plan::NETWORK_ISOLATION_UNAVAILABLE;
+        for errno in [libc::EPERM, libc::EACCES] {
+            let reason = decode(&error_record(NETNS_TAG, errno), None);
+            assert!(reason.contains(unavailable), "{reason}");
+        }
+        let reason = decode(&error_record(NETNS_TAG, libc::ENOSPC), None);
+        assert!(!reason.contains(unavailable), "{reason}");
+        assert!(reason.contains("private network namespace"), "{reason}");
+        let reason = decode(&error_record(ID_MAP_TAG, libc::EPERM), None);
+        assert!(reason.contains("id maps"), "{reason}");
         let (line, length) = id_map_line(1000);
         assert_eq!(&line[..length], b"1000 1000 1\n");
         assert_eq!(id_map_line(u32::MAX).1, 24);
-        // A refused namespace always stops the child.
+        // The launcher uses this override to exercise the same errno handling
+        // as unshare without changing the calling process's namespaces.
+        for errno in [libc::EPERM, libc::EACCES] {
+            assert_eq!(enter_private_netns(Some(errno), b"", b""), Ok(Some(errno)));
+        }
         assert_eq!(
-            enter_private_netns(true, b"", b""),
-            Err((NETNS_TAG, libc::EPERM))
+            enter_private_netns(Some(libc::ENOSPC), b"", b""),
+            Err((NETNS_TAG, libc::ENOSPC))
         );
+        assert_eq!(enter_private_netns(Some(0), b"", b""), Ok(None));
         let body = include_str!("failure_record.rs");
         let child = body.split("if pid == 0 {").nth(1).unwrap();
         let child = child.split("drop(stderr_null);").next().unwrap();

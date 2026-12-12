@@ -1608,7 +1608,10 @@ mod tests {
         }
     }
 
-    fn r6_capture_warnings() -> (Arc<Mutex<Vec<u8>>>, tracing::subscriber::DefaultGuard) {
+    fn r6_capture_warnings() -> (
+        Arc<Mutex<Vec<u8>>>,
+        crate::isolated_test_subscriber::IsolatedTestSubscriber,
+    ) {
         let output = Arc::new(Mutex::new(Vec::new()));
         let writer = R6WarningWriter(output.clone());
         let subscriber = tracing_subscriber::fmt()
@@ -1617,7 +1620,10 @@ mod tests {
             .without_time()
             .with_writer(move || writer.clone())
             .finish();
-        (output, tracing::subscriber::set_default(subscriber))
+        (
+            output,
+            crate::isolated_test_subscriber::with_isolated_test_subscriber(subscriber),
+        )
     }
 
     fn r6_assert_unresolved_warning(output: &Arc<Mutex<Vec<u8>>>) {
