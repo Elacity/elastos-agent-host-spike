@@ -1993,8 +1993,9 @@ pub fn verify_configured_principal_roots_ready(
     if crate::local_apps::refusal_leaves_elastos_unmade(data_dir) {
         return Ok(Vec::new());
     }
-    let declarations = configured_principal_root_upgrade_declarations(data_dir)?;
-    crate::auth::verify_declared_principal_roots_ready(data_dir, &declarations)
+    crate::auth::reads::configured_principal_roots_ready(data_dir, |protections| {
+        configured_principal_root_upgrade_declarations_from_view(data_dir, protections)
+    })
 }
 
 const MAX_RECOVERY_STATUS_ATTENTION_OBJECTS: usize = 20;
@@ -2057,7 +2058,15 @@ pub(crate) fn migrate_configured_principal_roots_for_update(
 fn configured_principal_root_upgrade_declarations(
     data_dir: &std::path::Path,
 ) -> anyhow::Result<Vec<crate::auth::PrincipalRootUpgradeDeclarationV1>> {
-    let mut protections = crate::auth::load_auth_state(data_dir)?.principal_root_protections;
+    let protections = crate::auth::load_auth_state(data_dir)?.principal_root_protections;
+    configured_principal_root_upgrade_declarations_from_view(data_dir, &protections)
+}
+
+fn configured_principal_root_upgrade_declarations_from_view(
+    data_dir: &std::path::Path,
+    protections: &[PrincipalRootProtectionV1],
+) -> anyhow::Result<Vec<crate::auth::PrincipalRootUpgradeDeclarationV1>> {
+    let mut protections = protections.to_vec();
     protections.sort_by(|left, right| {
         (&left.principal_id, &left.localhost_root)
             .cmp(&(&right.principal_id, &right.localhost_root))

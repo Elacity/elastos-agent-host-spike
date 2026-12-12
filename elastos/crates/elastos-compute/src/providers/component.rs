@@ -157,12 +157,21 @@ impl TestGate {
     }
 }
 
+/// One read of the document Runtime placed on this activation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaunchRead {
+    Granted,
+    Spent,
+    Absent,
+}
+
 #[derive(Clone, Default)]
 struct LaunchContext {
     cid: Option<String>,
     session: String,
     device: Option<String>,
     document_uri: Option<String>,
+    spent_document: Option<String>,
 }
 
 struct ComponentActivation {
@@ -886,13 +895,17 @@ impl ComponentProvider {
         principal: Option<&str>,
         nodes: Vec<crate::providers::bus2_ui::Block>,
     ) {
-        self.host_state.frames.lock().expect("frames").insert(
+        let mut frames = self.host_state.frames.lock().expect("frames");
+        let revision = frames.get(id).map_or(1, |stored| {
+            stored.revision.checked_add(1).expect("revision")
+        });
+        frames.insert(
             id.to_string(),
             StoredFrame {
-                revision: 0,
+                revision,
                 pressed: HashSet::new(),
                 principal: principal.map(str::to_string),
-                frame: crate::providers::bus2_ui::Frame { revision: 0, nodes },
+                frame: crate::providers::bus2_ui::Frame { revision, nodes },
             },
         );
     }
@@ -999,6 +1012,7 @@ impl ComponentProvider {
             session: id.0.clone(),
             device,
             document_uri: None,
+            spent_document: None,
         };
         Ok(())
     }
@@ -1015,7 +1029,36 @@ impl ComponentProvider {
             ));
         }
         instance.launch.document_uri = Some(uri);
+        instance.launch.spent_document = None;
         Ok(())
+    }
+
+    /// Consume the launch document on its first matching read. A second read of
+    /// that same URI is spent. Any other resource is absent.
+    pub async fn claim_launch_read(&self, id: &CapsuleId, resource: &str) -> LaunchRead {
+        let mut entries = self.instances.write().await;
+        let Some(instance) = entries.get_mut(id) else {
+            return LaunchRead::Absent;
+        };
+        if instance.launch.document_uri.as_deref() == Some(resource) {
+            instance.launch.spent_document = instance.launch.document_uri.take();
+            return LaunchRead::Granted;
+        }
+        if instance.launch.spent_document.as_deref() == Some(resource) {
+            return LaunchRead::Spent;
+        }
+        LaunchRead::Absent
+    }
+
+    /// The exact document selected by Runtime's verified launch, for this activation.
+    pub async fn launch_document(&self, id: &CapsuleId) -> Option<String> {
+        self.instances
+            .read()
+            .await
+            .get(id)?
+            .launch
+            .document_uri
+            .clone()
     }
 
     pub async fn clear_bridge_principal(&self, capsule_id: &CapsuleId) {

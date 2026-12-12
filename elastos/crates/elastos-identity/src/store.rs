@@ -286,6 +286,63 @@ pub fn load_existing_did(data_dir: &Path) -> anyhow::Result<(ed25519_dalek::Sign
     Ok(derive_did(&key))
 }
 
+/// Read the Runtime DID for a verified authority check.
+///
+/// The object helper returns the installed public DID and a signing key that
+/// is not the device key, and it does not open `identity/`. Every other
+/// process reads the device key that is already there. A missing key is an
+/// error, and this function does not create one. An identity directory that
+/// already holds a regular `device.key` and no `identity.lock` gets that lock
+/// file, which is what opening the same directory for creation did, and the
+/// key bytes stay as they are.
+pub fn load_authority_did(data_dir: &Path) -> anyhow::Result<(ed25519_dalek::SigningKey, String)> {
+    #[cfg(unix)]
+    {
+        if object_helper_process() {
+            object_helper_runtime_did()
+        } else {
+            load_authority_device_did(data_dir)
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        load_existing_did(data_dir)
+    }
+}
+
+/// Read a device key that is already on disk. Create `identity.lock` only when
+/// that file is missing and the key is already a regular file.
+#[cfg(unix)]
+fn load_authority_device_did(
+    data_dir: &Path,
+) -> anyhow::Result<(ed25519_dalek::SigningKey, String)> {
+    match load_existing_did(data_dir) {
+        Ok(identity) => Ok(identity),
+        Err(error) if absent_identity_lock(&error) && regular_device_key_is_present(data_dir) => {
+            let files = IdentityFiles::open(data_dir)?;
+            let key = read_device_key(&files)?
+                .ok_or_else(|| anyhow::anyhow!("identity device.key is missing"))?;
+            Ok(derive_did(&key))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(unix)]
+fn absent_identity_lock(error: &anyhow::Error) -> bool {
+    error.to_string() == "create identity lock"
+        && error.chain().any(|cause| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+        })
+}
+
+#[cfg(unix)]
+fn regular_device_key_is_present(data_dir: &Path) -> bool {
+    std::fs::symlink_metadata(device_key_path(data_dir)).is_ok_and(|metadata| metadata.is_file())
+}
+
 /// Read a public device DID through the checked identity descriptors. A launch
 /// can omit a missing identity; initialization alone owns its creation.
 pub fn load_optional_existing_did(data_dir: &Path) -> anyhow::Result<Option<String>> {
