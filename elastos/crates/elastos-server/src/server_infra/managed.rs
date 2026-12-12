@@ -1,15 +1,19 @@
 //! Private managed startup. The installer owns the install record and the
 //! inherited socket pair. Home can ask only for the public identity.
+use crate::localhost_file_migration::MarkerPlan;
 use anyhow::{ensure, Result};
 use elastos_runtime::{primitives::audit::AuditLog, session::SessionRegistry};
+use elastos_server::host_lock::{start_host_for_agents, FileLock};
 use elastos_server::managed::{AdmittedIdentity, Peer, Role, StartupRequest, StartupResult};
 use serde::{de::DeserializeOwned, Serialize};
 use std::io::{Read, Write};
 use std::net::Shutdown;
 use std::num::NonZeroU64;
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+mod localhost;
 
 pub(super) struct VerifiedInstall<'a> {
     pub id: NonZeroU64,
@@ -58,7 +62,14 @@ pub(super) async fn session_registry(
 pub(super) struct ManagedStartup {
     endpoint: Endpoint,
     runtime: Peer,
+    root: PathBuf,
     did: String,
+}
+
+pub(super) struct PreparedStartup {
+    startup: ManagedStartup,
+    host: FileLock,
+    marker: Option<MarkerPlan>,
 }
 
 impl ManagedStartup {
@@ -81,17 +92,58 @@ impl ManagedStartup {
         Ok(Self {
             endpoint,
             runtime,
+            root: install.root.to_owned(),
             did,
         })
     }
 
-    pub(super) fn serve_identity(self) -> Result<()> {
+    fn verify_request(&self) -> Result<()> {
         self.endpoint
             .receive::<StartupRequest>()?
-            .verify(self.endpoint.peer)?;
+            .verify(self.endpoint.peer)
+    }
+
+    fn reply(self) -> Result<()> {
         self.endpoint.send(StartupResult::Identity {
             runtime: self.runtime,
             did: self.did,
         })
+    }
+
+    // The identity-only probes stop before file preparation.
+    #[cfg(test)]
+    pub(super) fn serve_identity(self) -> Result<()> {
+        self.verify_request()?;
+        self.reply()
+    }
+
+    /// Verify the peer before taking the host lock. Its callback runs before
+    /// agent recovery or Auth can create ElastOS.
+    pub(super) fn prepare(self, addr: &str) -> Result<PreparedStartup> {
+        self.verify_request()?;
+        let mut marker = None;
+        let host = start_host_for_agents(&self.root, "gateway", addr, |_| {
+            marker = self.prepare_localhost()?;
+            Ok(())
+        })?;
+        Ok(PreparedStartup {
+            startup: self,
+            host,
+            marker,
+        })
+    }
+}
+
+impl PreparedStartup {
+    /// Repeat the infrastructure check under the original guard. Only the
+    /// public DID crosses the channel. The host keeps the guard for its lifetime.
+    pub(super) fn serve_identity(self) -> Result<(FileLock, Option<MarkerPlan>)> {
+        // A matching second read confirms a write made by this startup.
+        let marker = match (self.marker, self.startup.prepare_localhost()?) {
+            (Some(MarkerPlan::Write), Some(MarkerPlan::Keep)) => Some(MarkerPlan::Write),
+            (_, checked) => checked,
+        };
+        self.startup.reply()?;
+        Ok((self.host, marker))
     }
 }

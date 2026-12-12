@@ -1558,7 +1558,7 @@ fn migrate_localhost_tree(
 }
 
 #[cfg(unix)]
-enum MarkerPlan {
+pub(crate) enum MarkerPlan {
     Write,
     Keep,
     Mismatch,
@@ -1799,7 +1799,7 @@ impl Drop for ClearHeld {
 fn migrate_localhost_files_to_file_key(
     data_dir: &Path,
     device_key: &[u8; 32],
-) -> anyhow::Result<()> {
+) -> anyhow::Result<MarkerPlan> {
     set_migration_root(data_dir);
     let _clear_held = ClearHeld;
     let identity = data_dir.join("identity");
@@ -1816,7 +1816,7 @@ fn migrate_localhost_files_to_file_key(
     let plan = plan_for_this_home(data_dir, &marker, &file_key)?;
     sweep_identity_temps(&identity)?;
     if matches!(plan, MarkerPlan::Keep) {
-        return Ok(());
+        return Ok(plan);
     }
     // The lock is held. Recheck after pass 1, before any rewrite, and again
     // immediately before the marker. An update that starts in those gaps
@@ -1896,7 +1896,7 @@ fn migrate_localhost_files_to_file_key(
         run_before_marker();
         write_localhost_marker(&marker, &localhost_marker_record(&file_key))?;
     }
-    Ok(())
+    Ok(plan)
 }
 
 /// Localhost-provider init config.
@@ -1969,6 +1969,38 @@ fn refused(data_dir: &Path, fresh: String) -> LocalhostBringup {
         elastos_server::local_apps::set_local_apps_refusal(data_dir, Some(fresh.clone()));
     }
     LocalhostBringup::Refuse(kept.unwrap_or(fresh))
+}
+
+/// Runtime already verified the installed identity. Run only the migration,
+/// without building a provider configuration or exporting the file key.
+#[cfg(all(test, unix))]
+pub(crate) fn prepare_managed_localhost_files(
+    data_dir: &Path,
+    device_key: &[u8; 32],
+) -> anyhow::Result<Option<MarkerPlan>> {
+    set_migration_root(data_dir);
+    // Existing roots leave the walk to bringup. A deferred walk publishes
+    // only the pending refusal. Neither case reports a completed marker.
+    let result = match encrypted_roots_absent(data_dir) {
+        Ok(false) => return Ok(None),
+        Ok(true) => migrate_localhost_files_to_file_key(data_dir, device_key),
+        Err(err) => Err(err),
+    };
+    match result {
+        Ok(plan) => {
+            elastos_server::local_apps::set_local_apps_refusal(data_dir, None);
+            Ok(Some(plan))
+        }
+        Err(err) => {
+            let sentence = err.to_string();
+            let pending = sentence == LOCALHOST_FILES_PENDING_UPDATE;
+            refused(data_dir, sentence);
+            if pending {
+                return Ok(None);
+            }
+            Err(err)
+        }
+    }
 }
 
 /// Decide a mismatched marker before startup creates the five roots.

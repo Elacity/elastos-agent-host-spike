@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 const PROBE: &str = "server_infra::managed_tests::home_identity_probe";
 const OWNER_PROBE: &str = "server_infra::managed_tests::home_owner_probe";
+const PREPARE_PROBE: &str = "server_infra::managed_tests::home_prepare_probe";
 const LIMIT: Duration = Duration::from_secs(10);
 
 const RUNTIME: Peer = Peer {
@@ -88,7 +89,18 @@ fn start(
         .spawn()
         .unwrap();
     children.push(child.id());
-    let served = startup.serve_identity();
+    let served = if probe == PREPARE_PROBE {
+        startup.prepare("fixture").and_then(|prepared| {
+            let (host, plan) = check_second_prepare(root, || prepared.serve_identity())?;
+            assert!(matches!(
+                plan,
+                Some(crate::localhost_file_migration::MarkerPlan::Write)
+            ));
+            Ok(Some(host))
+        })
+    } else {
+        startup.serve_identity().map(|()| None)
+    };
     let deadline = Instant::now() + LIMIT;
     loop {
         if let Some(status) = child.try_wait().unwrap() {
@@ -196,6 +208,176 @@ fn owner_uses_admitted_did() {
         format!("{} {did}", children[0])
     );
     assert_eq!(elastos_identity::load_existing_did(root).unwrap().1, did);
+}
+
+const MARKER: &str = "identity/localhost-file-key-v1";
+
+fn assert_unmade(root: &Path) {
+    for name in ["AppCapsules", "ElastOS", "Local", "Users", "UsersAI"] {
+        assert!(!root.join(name).try_exists().unwrap(), "{name}");
+    }
+    assert!(!elastos_server::update_controller::update_can_roll_back(
+        root
+    ));
+}
+
+fn check_second_prepare<T>(root: &Path, second: impl FnOnce() -> T) -> T {
+    let marker = root.join(MARKER);
+    assert_eq!(elastos_server::local_apps::local_apps_refusal(root), None);
+    let first = fs::read(&marker).unwrap();
+    let inode = fs::metadata(&marker).unwrap().ino();
+    let result = second();
+    assert_eq!(elastos_server::local_apps::local_apps_refusal(root), None);
+    assert_eq!(fs::read(&marker).unwrap(), first);
+    assert_eq!(fs::metadata(&marker).unwrap().ino(), inode);
+    result
+}
+
+#[test]
+fn home_prepare_probe() {
+    let Some(identity) = home_identity() else {
+        return;
+    };
+    let root = Path::new(".");
+    assert_unmade(root);
+    assert_eq!(elastos_server::local_apps::local_apps_refusal(root), None);
+    assert!(!root.join("identity/identity.lock").try_exists().unwrap());
+    assert!(!root.join(MARKER).try_exists().unwrap());
+    fs::write(
+        "prepared",
+        format!("{} {}", std::process::id(), identity.did()),
+    )
+    .unwrap();
+
+    // Falsifier: the old Home read returns Ok but records the key refusal.
+    crate::localhost_file_migration::prepare_localhost_files(root).unwrap();
+    let refusal = elastos_server::local_apps::local_apps_refusal(root).unwrap();
+    assert!(refusal.starts_with("identity/device.key cannot be read"));
+    assert!(root.join("identity/identity.lock").is_file());
+    assert!(!root.join(MARKER).try_exists().unwrap());
+}
+
+#[test]
+fn prepare_uses_runtime_identity() {
+    use crate::localhost_file_migration as migration;
+    use elastos_server::{host_lock::active_host_process, local_apps::local_apps_refusal};
+
+    let runtime = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let root = runtime.path();
+    let (_, did) = elastos_identity::load_or_create_did(root).unwrap();
+    let expected = {
+        let key = elastos_identity::load_existing_device_key(root).unwrap();
+        migration::localhost_marker_record(&migration::localhost_file_key(&key).unwrap())
+    };
+
+    // Exercise the original entry with a readable key on a separate install.
+    let control = tempfile::tempdir().unwrap();
+    let readable = control.path();
+    let key = elastos_identity::load_or_create_device_key(readable).unwrap();
+    migration::prepare_localhost_files(readable).unwrap();
+    assert_eq!(local_apps_refusal(readable), None);
+    assert_eq!(
+        fs::read(readable.join(MARKER)).unwrap(),
+        migration::localhost_marker_record(&migration::localhost_file_key(&key).unwrap())
+    );
+
+    assert_unmade(root);
+    assert!(!root.join(MARKER).try_exists().unwrap());
+    fs::create_dir(home.path().join("identity")).unwrap();
+    std::os::unix::fs::symlink("device.key", home.path().join("identity/device.key")).unwrap();
+    let install = root.to_owned();
+    let writers = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let observed = writers.clone();
+    migration::set_localhost_migration_before_marker(Some(Box::new(move || {
+        assert_unmade(&install);
+        let host = active_host_process(&install).unwrap().unwrap();
+        assert_eq!(host.pid, std::process::id());
+        observed.borrow_mut().push(host.pid);
+    })));
+    let mut children = vec![];
+    let result = start(root, &did, home.path(), &mut children, PREPARE_PROBE);
+    migration::set_localhost_migration_before_marker(None);
+    result.unwrap();
+    assert_eq!(children.len(), 1);
+    assert_ne!(children[0], std::process::id());
+    assert_eq!(
+        fs::read_to_string(home.path().join("prepared")).unwrap(),
+        format!("{} {did}", children[0])
+    );
+    assert_eq!(*writers.borrow(), [std::process::id()]);
+    assert_eq!(local_apps_refusal(root), None);
+    assert_eq!(fs::read(root.join(MARKER)).unwrap(), expected);
+    assert!(active_host_process(root).unwrap().is_none());
+    assert_eq!(elastos_identity::load_existing_did(root).unwrap().1, did);
+}
+
+fn request_startup(root: &Path, did: &str) -> (ManagedStartup, UnixStream) {
+    use elastos_server::managed::StartupRequest;
+    use std::io::Write;
+
+    let (stream, mut home) = UnixStream::pair().unwrap();
+    home.set_read_timeout(Some(LIMIT)).unwrap();
+    let startup = admit(root, did, stream).unwrap();
+    let request = StartupRequest::Identity { home: HOME };
+    home.write_all(&serde_json::to_vec(&request).unwrap())
+        .unwrap();
+    home.shutdown(std::net::Shutdown::Write).unwrap();
+    (startup, home)
+}
+
+#[test]
+fn prepare_preserves_a_deferred_move_and_clears_it_only_after_success() {
+    use crate::localhost_file_migration::{MarkerPlan, LOCALHOST_FILES_PENDING_UPDATE};
+    use elastos_server::{local_apps::local_apps_refusal, update_controller};
+
+    let runtime = tempfile::tempdir().unwrap();
+    let root = runtime.path();
+    let (_, did) = elastos_identity::load_or_create_did(root).unwrap();
+    let claim = update_controller::claim_file_move_for_update(root).unwrap();
+    let (startup, _home) = request_startup(root, &did);
+    let prepared = startup.prepare("fixture").unwrap();
+    assert_eq!(
+        local_apps_refusal(root).as_deref(),
+        Some(LOCALHOST_FILES_PENDING_UPDATE)
+    );
+    assert!(!root.join(MARKER).try_exists().unwrap());
+    drop(claim);
+    let (host, marker) = prepared.serve_identity().unwrap();
+    assert!(matches!(marker, Some(MarkerPlan::Write)));
+    assert!(root.join(MARKER).is_file());
+    assert_eq!(local_apps_refusal(root), None);
+    drop(host);
+
+    let (next, _home) = request_startup(root, &did);
+    let (_host, marker) = next.prepare("fixture").unwrap().serve_identity().unwrap();
+    assert!(matches!(marker, Some(MarkerPlan::Keep)));
+}
+
+#[test]
+fn second_prepare_rechecks_the_admitted_identity_before_replying() {
+    use std::io::Read;
+
+    for replace in [false, true] {
+        let runtime = tempfile::tempdir().unwrap();
+        let root = runtime.path();
+        let (_, did) = elastos_identity::load_or_create_did(root).unwrap();
+        let (startup, mut home) = request_startup(root, &did);
+        let prepared = startup.prepare("fixture").unwrap();
+        let first = fs::read(root.join(MARKER)).unwrap();
+        let key = root.join("identity/device.key");
+        fs::remove_file(&key).unwrap();
+        if replace {
+            assert_ne!(elastos_identity::load_or_create_did(root).unwrap().1, did);
+        }
+        assert!(prepared.serve_identity().is_err());
+        assert_eq!(home.read(&mut [0]).unwrap(), 0);
+        assert_eq!(key.try_exists().unwrap(), replace);
+        assert_eq!(fs::read(root.join(MARKER)).unwrap(), first);
+        assert!(elastos_server::host_lock::active_host_process(root)
+            .unwrap()
+            .is_none());
+    }
 }
 
 #[test]
