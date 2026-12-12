@@ -288,6 +288,7 @@ impl Provider for FixedTicketProvider {
 #[tokio::test]
 async fn test_room_service_assets_serve() {
     let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("config.toml"), "dev_mode = true").unwrap();
     let app = gateway_router(test_state(dir.path()));
 
     let resp = app

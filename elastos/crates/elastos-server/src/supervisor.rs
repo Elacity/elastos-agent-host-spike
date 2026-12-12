@@ -2094,6 +2094,16 @@ mod tests {
                     bytes.clone(),
                 )
                 .await;
+            // This fixture exercises source-Home Carrier materialization, not release signing.
+            use std::io::Write as _;
+            writeln!(
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(data.join("config.toml"))
+                    .unwrap(),
+                "dev_mode = true"
+            )
+            .unwrap();
             info.extract_path = Some("chat-room".into());
             info.install_path = Some("capsules/chat-room".into());
             if mismatch {

@@ -15,7 +15,7 @@ use elastos_common::localhost::{
 use crate::sources::TrustedSource;
 
 #[derive(Clone, PartialEq, Eq)]
-struct FileState {
+pub(super) struct FileState {
     dev: u64,
     ino: u64,
     len: u64,
@@ -45,12 +45,49 @@ impl From<fs::Metadata> for FileState {
     }
 }
 
+impl FileState {
+    /// The stamp still falls in the current one-second tick.
+    ///
+    /// A same-size write on a one-second filesystem, or during a coarse Linux
+    /// ctime tick, can keep both `mtime` and `ctime`. One second is the coarser
+    /// of those two clocks. A stamp from this second, or from the future, is
+    /// not safe to cache.
+    pub(super) fn in_current_coarse_tick(&self) -> bool {
+        coarse_unix_second_is_current(self.mtime) || coarse_unix_second_is_current(self.ctime)
+    }
+}
+
+fn coarse_unix_second_is_current(seconds: i64) -> bool {
+    let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+        return true;
+    };
+    let Ok(now_seconds) = i64::try_from(now.as_secs()) else {
+        return true;
+    };
+    seconds >= now_seconds
+}
+
 #[derive(Clone, PartialEq, Eq)]
-struct ReleaseKey {
+pub(super) struct ReleaseKey {
     data: PathBuf,
     runtime: PathBuf,
     source: serde_json::Value,
     inputs: Vec<(PathBuf, Option<FileState>)>,
+}
+
+impl ReleaseKey {
+    pub(super) fn stamps_in_current_coarse_tick(&self) -> bool {
+        self.inputs
+            .iter()
+            .filter_map(|(_, state)| state.as_ref())
+            .any(FileState::in_current_coarse_tick)
+    }
+
+    pub(super) fn is_current(&self) -> bool {
+        self.inputs
+            .iter()
+            .all(|(path, state)| file_state(path).as_ref() == Some(state))
+    }
 }
 
 struct VerifiedRelease {
@@ -60,7 +97,7 @@ struct VerifiedRelease {
 
 static VERIFIED: OnceLock<Mutex<Option<VerifiedRelease>>> = OnceLock::new();
 
-fn file_state(path: &Path) -> Option<Option<FileState>> {
+pub(super) fn file_state(path: &Path) -> Option<Option<FileState>> {
     match fs::symlink_metadata(path) {
         // A reader can follow sources.json through a link. The link's own
         // metadata cannot describe changes to its target, so do not cache it.
@@ -75,6 +112,14 @@ fn key(data: &Path, runtime: &Path, source: &TrustedSource) -> Option<ReleaseKey
     if crate::install_transaction::InstallTransaction::has_pending_recovery(runtime) {
         return None;
     }
+    inputs_key(data, runtime, source)
+}
+
+pub(super) fn inputs_key(
+    data: &Path,
+    runtime: &Path,
+    source: &TrustedSource,
+) -> Option<ReleaseKey> {
     let publisher_head = publisher_release_head_path(data);
     let publisher_release = publisher_release_manifest_path(data);
     let installed_head = installation_release_head_path(data);
@@ -88,6 +133,7 @@ fn key(data: &Path, runtime: &Path, source: &TrustedSource) -> Option<ReleaseKey
         runtime.to_path_buf(),
         PathBuf::from(&source.install_path),
         runtime.parent()?.to_path_buf(),
+        crate::install_transaction::InstallTransaction::pending_recovery_path(runtime)?,
         publisher_head.parent()?.to_path_buf(),
         publisher_head,
         publisher_release,

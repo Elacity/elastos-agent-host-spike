@@ -3161,6 +3161,7 @@ pub(super) fn write_home_principal_object_json_for_authority(
 #[tokio::test]
 async fn test_home_entry_serves_browser_surface() {
     let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("config.toml"), "dev_mode = true").unwrap();
     let app = gateway_router(test_state(dir.path()));
     std::fs::write(
         dir.path()
@@ -3327,7 +3328,8 @@ async fn test_home_entry_preserves_capsule_bytes_and_security_headers() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("config.toml"),
-        r#"gateway_allowed_hosts = ["localhost:8090", "elastos.elacitylabs.com"]"#,
+        r#"dev_mode = true
+gateway_allowed_hosts = ["localhost:8090", "elastos.elacitylabs.com"]"#,
     )
     .unwrap();
     let app = gateway_router(test_state(dir.path()));
@@ -3424,6 +3426,7 @@ async fn test_home_entry_preserves_capsule_bytes_and_security_headers() {
 #[tokio::test]
 async fn test_home_entry_rejects_path_traversal() {
     let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("config.toml"), "dev_mode = true").unwrap();
     let app = gateway_router(test_state(dir.path()));
     for uri in [
         "/home/%2e%2e/manifest.json",
@@ -5355,6 +5358,11 @@ async fn services_contact_fixture(
     .await
     .unwrap();
     let mut state = test_state(data_dir);
+    #[cfg(unix)]
+    crate::setup::release_closure_tests::sign_installed_route_capsules(
+        data_dir,
+        &[INBOX_CAPSULE_ID, SERVICES_CAPSULE_ID, PEOPLE_CAPSULE_ID],
+    );
     state.collaboration_discovery_service = Some(service.clone());
     let exit_provider = ServicesExitProvider::default();
     registry
@@ -11420,6 +11428,7 @@ async fn test_home_launch_validates_shell_targets() {
 async fn test_window_policy_survives_discovery_catalog_and_home_launch() {
     for policy in ["single", "multiple", "hybrid"] {
         let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.toml"), "dev_mode = true").unwrap();
         for (name, role) in [("window-app", "app"), ("window-viewer", "viewer")] {
             write_test_browser_capsule(dir.path(), name, role, "Window policy fixture", None);
             let path = dir.path().join("capsules").join(name).join("capsule.json");
@@ -11593,7 +11602,11 @@ async fn test_home_active_shell_without_developer_mode_resets_terminal_to_deskto
 #[tokio::test]
 async fn test_home_active_shell_uses_catalog_shell_candidates() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("config.toml"), "developer_mode = true\n").unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "developer_mode = true\ndev_mode = true\n",
+    )
+    .unwrap();
     write_test_browser_capsule(
         dir.path(),
         "home-cli",
@@ -12118,7 +12131,11 @@ async fn test_home_active_shell_uses_catalog_shell_candidates() {
 #[tokio::test]
 async fn test_home_shell_switch_preserves_runtime_facts_and_recovers_after_launch_failure() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("config.toml"), "developer_mode = true\n").unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "developer_mode = true\ndev_mode = true\n",
+    )
+    .unwrap();
     let state = test_state(dir.path());
     std::fs::remove_file(dir.path().join("capsules/home-cli").join("home-cli.wasm")).unwrap();
     let app = gateway_router(state);

@@ -83,7 +83,7 @@ fn config(dir: &std::path::Path) -> toml::Table {
 async fn an_app_token_cannot_approve_a_publisher() {
     let dir = tempfile::tempdir().unwrap();
     let owner = passkey_authority(dir.path());
-    let app = gateway_router(test_state(dir.path()));
+    let app = gateway_router(test_state_without_source_mode(dir.path()));
     let record = register(&app).await;
     for (app_token, actor) in [
         (&owner.people_token, PEOPLE_CAPSULE_ID),
@@ -128,7 +128,7 @@ async fn an_app_token_cannot_approve_a_publisher() {
 async fn approval_requires_a_fresh_passkey_step() {
     let dir = tempfile::tempdir().unwrap();
     let owner = passkey_authority(dir.path());
-    let app = gateway_router(test_state(dir.path()));
+    let app = gateway_router(test_state_without_source_mode(dir.path()));
     let record = register(&app).await;
     let old = super::super::gateway_passkey_step_up::issue_passkey_step_up_token_at_for_test(
         dir.path(),
@@ -171,7 +171,7 @@ async fn approving_writes_exactly_one_trust_row_and_undo_removes_it() {
         "trusted_keys = ['existing-key']\ndeveloper_mode = false\n",
     )
     .unwrap();
-    let app = gateway_router(test_state(dir.path()));
+    let app = gateway_router(test_state_without_source_mode(dir.path()));
     let record = register(&app).await;
     let token = proof(dir.path(), &owner.home_token, &record);
     let body = json!({"request_id": record["request_id"], "step_up_token": token});
@@ -256,7 +256,7 @@ async fn approving_writes_exactly_one_trust_row_and_undo_removes_it() {
 async fn publisher_trust_request_capacity_cancel_and_admin_waiting() {
     let dir = tempfile::tempdir().unwrap();
     let owner = passkey_authority(dir.path());
-    let app = gateway_router(test_state(dir.path()));
+    let app = gateway_router(test_state_without_source_mode(dir.path()));
     let first = register(&app).await;
     assert_eq!(
         post(&app, "waiting", Some(&owner.people_token), json!({}))
@@ -309,7 +309,7 @@ async fn publisher_trust_request_capacity_cancel_and_admin_waiting() {
 async fn publisher_trust_app_origin_cannot_request_or_claim() {
     let dir = tempfile::tempdir().unwrap();
     let owner = passkey_authority(dir.path());
-    let app = gateway_router(test_state(dir.path()));
+    let app = gateway_router(test_state_without_source_mode(dir.path()));
     let record = register(&app).await;
     for (action, body) in [
         (
@@ -340,7 +340,7 @@ async fn publisher_trust_only_admin_can_wait_cancel_or_revoke() {
         None,
         crate::auth::RuntimePrincipalRole::Guest,
     );
-    let app = gateway_router(test_state(dir.path()));
+    let app = gateway_router(test_state_without_source_mode(dir.path()));
     let record = register(&app).await;
     for token in [&guest.home_token, &owner.people_token] {
         for (action, body) in [
@@ -372,7 +372,7 @@ async fn publisher_trust_only_admin_can_wait_cancel_or_revoke() {
 async fn publisher_trust_expired_requests_are_unavailable_on_every_route() {
     let dir = tempfile::tempdir().unwrap();
     let owner = passkey_authority(dir.path());
-    let app = gateway_router(test_state(dir.path()));
+    let app = gateway_router(test_state_without_source_mode(dir.path()));
     let record = register(&app).await;
     let token = proof(dir.path(), &owner.home_token, &record);
     super::super::gateway_home_publisher_trust::expire_for_test(
@@ -408,7 +408,7 @@ async fn publisher_trust_expired_requests_are_unavailable_on_every_route() {
 async fn publisher_trust_cancelled_request_cannot_be_approved() {
     let dir = tempfile::tempdir().unwrap();
     let owner = passkey_authority(dir.path());
-    let app = gateway_router(test_state(dir.path()));
+    let app = gateway_router(test_state_without_source_mode(dir.path()));
     let record = register(&app).await;
     assert_eq!(
         post(
@@ -457,7 +457,7 @@ async fn publisher_trust_cancelled_request_cannot_be_approved() {
 async fn publisher_trust_consumed_proof_stays_spent_after_write_failure_and_across_requests() {
     let dir = tempfile::tempdir().unwrap();
     let owner = passkey_authority(dir.path());
-    let app = gateway_router(test_state(dir.path()));
+    let app = gateway_router(test_state_without_source_mode(dir.path()));
     let record = register(&app).await;
     let other = register(&app).await;
     let token = proof(dir.path(), &owner.home_token, &record);
@@ -492,7 +492,7 @@ async fn publisher_trust_consumed_proof_stays_spent_after_write_failure_and_acro
 async fn publisher_trust_concurrent_approvals_preserve_both_keys_and_undo_is_specific() {
     let dir = tempfile::tempdir().unwrap();
     let owner = passkey_authority(dir.path());
-    let app = gateway_router(test_state(dir.path()));
+    let app = gateway_router(test_state_without_source_mode(dir.path()));
     let first = register(&app).await;
     let did = crate::crypto::encode_did_key(
         &ed25519_dalek::SigningKey::from_bytes(&[38; 32]).verifying_key(),
@@ -542,7 +542,7 @@ async fn publisher_trust_concurrent_approvals_preserve_both_keys_and_undo_is_spe
 async fn publisher_trust_config_writer_refuses_a_competing_process_lock() {
     let dir = tempfile::tempdir().unwrap();
     let owner = passkey_authority(dir.path());
-    let app = gateway_router(test_state(dir.path()));
+    let app = gateway_router(test_state_without_source_mode(dir.path()));
     let record = register(&app).await;
     let lock = std::fs::OpenOptions::new()
         .read(true)
@@ -595,7 +595,7 @@ async fn publisher_trust_config_writer_refuses_a_competing_process_lock() {
 async fn publisher_trust_waiting_refuses_malformed_or_oversize_config() {
     let dir = tempfile::tempdir().unwrap();
     let owner = passkey_authority(dir.path());
-    let app = gateway_router(test_state(dir.path()));
+    let app = gateway_router(test_state_without_source_mode(dir.path()));
     for text in [
         "trusted_publishers = 'bad'",
         "trusted_publishers = [1]",
@@ -633,7 +633,7 @@ async fn publisher_trust_config_writer_respects_installed_writer() {
     )
     .unwrap();
     let owner = passkey_authority(dir.path());
-    let app = gateway_router(test_state(dir.path()));
+    let app = gateway_router(test_state_without_source_mode(dir.path()));
     let record = register(&app).await;
     let held = crate::install_transaction::InstallationGuard::acquire(&bin).unwrap();
     let token = proof(dir.path(), &owner.home_token, &record);
@@ -667,7 +667,7 @@ async fn publisher_trust_config_writer_respects_installed_writer() {
 #[tokio::test]
 async fn publisher_trust_expired_requests_release_capacity() {
     let dir = tempfile::tempdir().unwrap();
-    let app = gateway_router(test_state(dir.path()));
+    let app = gateway_router(test_state_without_source_mode(dir.path()));
     for _ in 0..8 {
         let row = register(&app).await;
         super::super::gateway_home_publisher_trust::expire_for_test(
@@ -682,7 +682,7 @@ async fn publisher_trust_expired_requests_release_capacity() {
 async fn publisher_trust_saved_rows_require_matching_fingerprint_and_positive_time() {
     let dir = tempfile::tempdir().unwrap();
     let owner = passkey_authority(dir.path());
-    let app = gateway_router(test_state(dir.path()));
+    let app = gateway_router(test_state_without_source_mode(dir.path()));
     let row = register(&app).await;
     let valid = format!(
         "[[trusted_publishers]]\ndid = '{}'\nfingerprint = '{}'\napproved_at = 1\n",

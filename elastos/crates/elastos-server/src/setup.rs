@@ -1825,6 +1825,32 @@ pub(crate) fn admitted_row(
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct CapsuleAdmissionRefused(pub(crate) anyhow::Error);
+
+impl std::fmt::Display for CapsuleAdmissionRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for CapsuleAdmissionRefused {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
+
+/// Admission failures stay a named refusal, except a pre-records Home.
+/// Callers match `UpdateRequired` on the error they receive. Wrapping that
+/// type would hide it: `anyhow`'s downcast sees the outer error only.
+pub(crate) fn capsule_admission_error(err: anyhow::Error) -> anyhow::Error {
+    if err.is::<crate::capsule_record::UpdateRequired>() {
+        err
+    } else {
+        CapsuleAdmissionRefused(err).into()
+    }
+}
+
 pub(crate) async fn ensure_capsule_component_for_home_launch(
     data_dir: &Path,
     name: &str,
@@ -1838,6 +1864,9 @@ pub(crate) async fn ensure_capsule_component_for_home_launch(
     let manifest_bytes = match fs::read(&manifest_path) {
         Ok(bytes) => bytes,
         Err(_) => {
+            verify_installed_launch_closure(data_dir, name)
+                .await
+                .map_err(capsule_admission_error)?;
             return Ok(CapsuleComponentEnsure {
                 name: name.to_string(),
                 status: "skipped".to_string(),
@@ -1845,13 +1874,16 @@ pub(crate) async fn ensure_capsule_component_for_home_launch(
                     "installed components manifest unavailable; using local capsule tree"
                         .to_string(),
                 ),
-            })
+            });
         }
     };
     let manifest: ComponentsManifest = serde_json::from_slice(&manifest_bytes)
         .map_err(|err| anyhow::anyhow!("invalid {}: {}", manifest_path.display(), err))?;
 
     let Some(component) = manifest.external.get(name) else {
+        verify_installed_launch_closure(data_dir, name)
+            .await
+            .map_err(capsule_admission_error)?;
         return Ok(CapsuleComponentEnsure {
             name: name.to_string(),
             status: "skipped".to_string(),
@@ -1872,7 +1904,9 @@ pub(crate) async fn ensure_capsule_component_for_home_launch(
     let install_state =
         component_install_state_for_name(&manifest, data_dir, name, component, Some(platform_info));
     if matches!(install_state, InstallState::Installed) {
-        verify_installed_launch_closure(data_dir, name).await?;
+        verify_installed_launch_closure(data_dir, name)
+            .await
+            .map_err(capsule_admission_error)?;
         if name == "browser" {
             browser_config::ensure_host_components(
                 data_dir,
@@ -1889,7 +1923,8 @@ pub(crate) async fn ensure_capsule_component_for_home_launch(
         });
     }
 
-    let admitted = admit_installed_components(data_dir, FirstPartyCarrierContext::Runtime)?;
+    let admitted = admit_installed_components(data_dir, FirstPartyCarrierContext::Runtime)
+        .map_err(capsule_admission_error)?;
 
     validate_capsule_package_identity(name, manifest.capsules.get(name), platform_info)?;
     if platform_info.strategy.as_deref() == Some("source-build") {
@@ -1910,14 +1945,17 @@ pub(crate) async fn ensure_capsule_component_for_home_launch(
         "installed components differ from the signed release; run the installer again"
     );
 
-    let row = admitted_row(data_dir, admitted.as_ref(), &manifest, name, platform_info)?;
+    let row = admitted_row(data_dir, admitted.as_ref(), &manifest, name, platform_info)
+        .map_err(capsule_admission_error)?;
     let dest = data_dir.join(install_path);
     download_component(data_dir, &row, &dest, FirstPartyCarrierContext::Runtime).await?;
     write_cache_metadata(&manifest, Some(platform_info), &platform, name, &dest)?;
     record_install_cid(data_dir, &dest, &dest);
     // A first install is admitted only when the folder matches the signed
     // record, the same comparison an already-installed launch makes.
-    verify_installed_launch_closure(data_dir, name).await?;
+    verify_installed_launch_closure(data_dir, name)
+        .await
+        .map_err(capsule_admission_error)?;
     drop(admitted);
 
     let installed_manifest = dest.join("capsule.json");
@@ -6516,21 +6554,550 @@ pub(crate) async fn verify_installed_launch_closure(
 ) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
-        // A source Home keeps its separate development trust path.
-        let Some(pins) = installed_launch_release_pins(data_dir)? else {
-            return Ok(());
-        };
-        let row = pins.resolve(name, false)?;
-        judge_installed_closure(data_dir, &row, &pins).await
+        let data = data_dir.to_path_buf();
+        let name = name.to_owned();
+        let runtime = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || {
+            // A source Home keeps its separate development trust path.
+            let Some(pins) = installed_launch_release_pins(&data)? else {
+                anyhow::ensure!(source_home_dev_mode(&data), missing_trusted_source_error());
+                return Ok(());
+            };
+            let row = pins.resolve(&name, false)?;
+            runtime.block_on(judge_installed_closure(&data, &row, &pins))
+        })
+        .await?
     }
     #[cfg(not(unix))]
     {
         let _ = name;
         if installed_release_source(data_dir)?.is_none() {
+            anyhow::ensure!(
+                source_home_dev_mode(data_dir),
+                missing_trusted_source_error()
+            );
             return Ok(());
         }
         installed_release_signers(data_dir)?;
         anyhow::bail!("Signed capsule launch verification is unavailable on this platform")
+    }
+}
+
+/// A successful admission binds the response to the same installed file state
+/// that the verifier read. Recheck it after reading bytes, before responding.
+pub(crate) struct BrowserCapsuleAdmission {
+    data_dir: PathBuf,
+    #[cfg(unix)]
+    snapshot: std::sync::Arc<BrowserAdmissionSnapshot>,
+}
+
+impl BrowserCapsuleAdmission {
+    pub(crate) fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub(crate) async fn read_asset(self, path: PathBuf) -> anyhow::Result<Vec<u8>> {
+        #[cfg(unix)]
+        {
+            tokio::task::spawn_blocking(move || {
+                use std::os::unix::fs::OpenOptionsExt;
+                let bytes = if let Some((folder, _)) = &self.snapshot.release {
+                    let relative = path.strip_prefix(folder)?;
+                    anyhow::ensure!(
+                        !matches!(
+                            relative.to_str(),
+                            Some(
+                                ".elastos-cid"
+                                    | ".elastos-artifact-sha256"
+                                    | ".elastos-executable-sha256"
+                            )
+                        ),
+                        "install receipts are private"
+                    );
+                    let expected = self
+                        .snapshot
+                        .paths
+                        .get(&path)
+                        .and_then(Option::as_ref)
+                        .context("asset is outside the admitted capsule files")?;
+                    let mut file = fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                        .open(&path)?;
+                    let meta = file.metadata()?;
+                    let len = meta.len();
+                    anyhow::ensure!(
+                        meta.is_file()
+                            && &catalogue_release_cache::FileState::from(meta) == expected,
+                        "asset changed after browser admission"
+                    );
+                    let mut bytes = Vec::new();
+                    (&mut file)
+                        .take(len.saturating_add(1))
+                        .read_to_end(&mut bytes)?;
+                    anyhow::ensure!(
+                        bytes.len() as u64 == len
+                            && &catalogue_release_cache::FileState::from(file.metadata()?)
+                                == expected,
+                        "asset changed while reading"
+                    );
+                    let digest: [u8; 32] = sha2::Sha256::digest(&bytes).into();
+                    let admitted = self
+                        .snapshot
+                        .digests
+                        .get(&path)
+                        .context("admitted asset has no content identity")?;
+                    anyhow::ensure!(
+                        digest == *admitted,
+                        "asset bytes differ from the admitted content"
+                    );
+                    bytes
+                } else {
+                    fs::read(path)?
+                };
+                anyhow::ensure!(
+                    self.snapshot.is_current(),
+                    "browser capsule changed during read"
+                );
+                Ok(bytes)
+            })
+            .await?
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            anyhow::bail!("Browser capsule verification is unavailable on this platform")
+        }
+    }
+}
+
+#[cfg(all(unix, test))]
+static BROWSER_CLOSURE_JUDGMENTS: std::sync::Mutex<Vec<PathBuf>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(all(unix, test))]
+fn note_browser_closure_judgment(path: &Path) {
+    if let Ok(mut reads) = BROWSER_CLOSURE_JUDGMENTS.lock() {
+        reads.push(path.to_path_buf());
+    }
+}
+
+/// Count full signed closure judgments under `root`, excluding digest comparisons.
+#[cfg(all(unix, test))]
+pub(crate) fn browser_admission_judgments_under(root: &Path) -> usize {
+    let Ok(root) = fs::canonicalize(root) else {
+        return 0;
+    };
+    BROWSER_CLOSURE_JUDGMENTS
+        .lock()
+        .map(|reads| reads.iter().filter(|path| path.starts_with(&root)).count())
+        .unwrap_or(0)
+}
+
+#[cfg(unix)]
+fn content_digest(path: &Path) -> anyhow::Result<[u8; 32]> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    anyhow::ensure!(file.metadata()?.is_file(), "content identity is not a file");
+    let mut hasher = sha2::Sha256::new();
+    let mut buffer = [0_u8; 8192];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hasher.finalize().into())
+}
+
+#[cfg(unix)]
+fn directory_digest(path: &Path) -> anyhow::Result<[u8; 32]> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(path)? {
+        names.push(entry?.file_name());
+    }
+    names.sort();
+    let mut hasher = sha2::Sha256::new();
+    for name in names {
+        hasher.update(name.as_encoded_bytes());
+        hasher.update([0]);
+    }
+    Ok(hasher.finalize().into())
+}
+
+#[cfg(unix)]
+fn captured_digest(path: &Path) -> anyhow::Result<Option<[u8; 32]>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(Some(content_digest(path)?)),
+        Ok(meta) if meta.is_dir() => Ok(Some(directory_digest(path)?)),
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct BrowserAdmissionSnapshot {
+    release: Option<(PathBuf, Option<catalogue_release_cache::ReleaseKey>)>,
+    /// Signed bundle id for this admission. An empty id is a refusal.
+    bundle_cid: Option<String>,
+    paths: HashMap<PathBuf, Option<catalogue_release_cache::FileState>>,
+    /// Content of each captured file, and the names in each captured directory.
+    digests: HashMap<PathBuf, [u8; 32]>,
+    /// A symlink or unreadable release input cannot be cached. Admission still runs.
+    uncacheable: bool,
+}
+
+#[cfg(unix)]
+impl BrowserAdmissionSnapshot {
+    fn capture(&mut self, path: &Path) -> anyhow::Result<()> {
+        self.observe(path, true)
+    }
+
+    /// Release inputs may be host symlinks. They are not cached; the verifier
+    /// still reads them. A symlink inside a capsule stays a hard refusal.
+    fn capture_input(&mut self, path: &Path) -> anyhow::Result<()> {
+        self.observe(path, false)
+    }
+
+    fn observe(&mut self, path: &Path, strict: bool) -> anyhow::Result<()> {
+        if self.paths.contains_key(path) {
+            return Ok(());
+        }
+        let Some(state) = catalogue_release_cache::file_state(path) else {
+            if strict {
+                anyhow::bail!("browser admission input is unreadable or a symbolic link");
+            }
+            self.uncacheable = true;
+            return Ok(());
+        };
+        if let Some(digest) = captured_digest(path)? {
+            self.digests.insert(path.to_path_buf(), digest);
+        }
+        self.paths.insert(path.to_path_buf(), state);
+        Ok(())
+    }
+
+    fn metadata_current(&self) -> bool {
+        self.paths
+            .iter()
+            .all(|(path, state)| catalogue_release_cache::file_state(path).as_ref() == Some(state))
+    }
+
+    fn release_key_current(&self) -> bool {
+        self.release.as_ref().is_none_or(|(_, key)| {
+            key.as_ref()
+                .is_none_or(|release_key| release_key.is_current())
+        })
+    }
+
+    /// Check metadata without rereading the closure after an asset read.
+    fn is_current(&self) -> bool {
+        self.metadata_current() && self.release_key_current()
+    }
+
+    fn digests_match(&self) -> bool {
+        self.digests
+            .iter()
+            .all(|(path, digest)| captured_digest(path).ok().flatten().as_ref() == Some(digest))
+    }
+
+    fn inputs_match(&self) -> bool {
+        self.is_current() && self.digests_match() && self.is_current()
+    }
+
+    /// A stamp in the current one-second tick can hide a same-size write.
+    /// Store no snapshot that still has one. The request just verified is served.
+    fn admits_cache_reuse(&self) -> bool {
+        self.release.is_some() && !self.uncacheable && !self.stamps_in_current_coarse_tick()
+    }
+
+    fn stamps_in_current_coarse_tick(&self) -> bool {
+        self.paths
+            .values()
+            .flatten()
+            .any(catalogue_release_cache::FileState::in_current_coarse_tick)
+            || self.release.as_ref().is_some_and(|(_, key)| {
+                key.as_ref()
+                    .is_some_and(catalogue_release_cache::ReleaseKey::stamps_in_current_coarse_tick)
+            })
+    }
+
+    fn tree(&mut self, root: PathBuf, budget: &mut usize) -> anyhow::Result<()> {
+        let limits = crate::bundle_admission::BUNDLE_WALK_BUDGET;
+        let mut pending = vec![(root.clone(), 0)];
+        while let Some((path, depth)) = pending.pop() {
+            let relative = path.strip_prefix(&root)?;
+            anyhow::ensure!(
+                depth <= limits.max_depth && relative.as_os_str().len() <= limits.max_path_bytes,
+                "browser admission snapshot path exceeds the release budget"
+            );
+            self.capture(&path)?;
+            let meta = fs::symlink_metadata(&path)?;
+            if meta.is_dir() {
+                for entry in fs::read_dir(&path)? {
+                    *budget = budget
+                        .checked_sub(1)
+                        .context("browser admission snapshot is full")?;
+                    pending.push((entry?.path(), depth + 1));
+                }
+            } else {
+                anyhow::ensure!(meta.is_file(), "browser capsule contains a special file");
+            }
+        }
+        Ok(())
+    }
+
+    fn closure(
+        &mut self,
+        data: &Path,
+        app: &str,
+        pins: &crate::capsule_record::ReleasePins,
+    ) -> anyhow::Result<()> {
+        // Enumerate cache inputs only. Successful admission binds these
+        // unchanged files to the CID in the verified release record.
+        let mut pending = vec![app.to_owned()];
+        let mut seen = std::collections::HashSet::new();
+        let mut budget = crate::bundle_admission::BUNDLE_WALK_BUDGET.max_entries;
+        self.capture(&data.join("capsules"))?;
+        self.capture(&data.join("capsules/.archives"))?;
+        self.capture(&data.join("capsules").join(BUNDLE_STORE))?;
+        while let Some(name) = pending.pop() {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            budget = budget
+                .checked_sub(1)
+                .context("browser admission snapshot is full")?;
+            let row = pins.resolve(&name, false)?;
+            let record = pins.record(&row)?;
+            let folder = data.join(
+                row.info()
+                    .install_path
+                    .as_deref()
+                    .context("missing install path")?,
+            );
+            self.capture(&crate::release_closure::archive_path(data, &row)?)?;
+            if let Ok(cid) = record.bundle_cid.parse() {
+                self.capture(&crate::bundle_admission::bundle_signature_path(data, &cid))?;
+            }
+            self.tree(folder.clone(), &mut budget)?;
+            let manifest =
+                elastos_common::capsule_manifest_file::read(&folder.join("capsule.json"))?;
+            let manifest: serde_json::Value = serde_json::from_slice(&manifest)?;
+            if let Some(requirements) = manifest["requires"].as_array() {
+                for requirement in requirements {
+                    if requirement["kind"].as_str() == Some("external") {
+                        continue;
+                    }
+                    if let Some(cid) = requirement["cid"].as_str() {
+                        let cid = cid.parse()?;
+                        self.capture(&crate::bundle_admission::bundle_signature_path(data, &cid))?;
+                    }
+                    let name = requirement["name"]
+                        .as_str()
+                        .context("missing requirement name")?;
+                    pending.push(name.to_owned());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+const BROWSER_ADMISSION_SHARDS: usize = 16;
+#[cfg(unix)]
+const BROWSER_ADMISSION_PER_SHARD: usize = 8;
+#[cfg(unix)]
+type BrowserAdmissionKey = (PathBuf, String);
+#[cfg(unix)]
+type BrowserAdmissionMap = HashMap<BrowserAdmissionKey, std::sync::Arc<BrowserAdmissionSnapshot>>;
+#[cfg(unix)]
+type BrowserAdmissionShard = std::sync::Mutex<BrowserAdmissionMap>;
+#[cfg(unix)]
+type BrowserAdmissionCache = std::sync::LazyLock<[BrowserAdmissionShard; BROWSER_ADMISSION_SHARDS]>;
+#[cfg(unix)]
+static BROWSER_ADMISSION_CACHE: BrowserAdmissionCache =
+    std::sync::LazyLock::new(|| std::array::from_fn(|_| std::sync::Mutex::default()));
+
+#[cfg(unix)]
+fn browser_admission_shard(key: &BrowserAdmissionKey) -> usize {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    key.hash(&mut hash);
+    hash.finish() as usize % BROWSER_ADMISSION_SHARDS
+}
+
+/// Copy live metadata onto a cached admission and leave its content digests.
+/// A test uses this where a coarse clock did not tick: the stat matches, the
+/// bytes do not. Production writes this cache only at admission time.
+#[cfg(all(test, unix))]
+pub(crate) fn model_unchanged_coarse_stamp_for_test(data_dir: &Path, app: &str) -> bool {
+    let Ok(data) = fs::canonicalize(data_dir) else {
+        return false;
+    };
+    let key = (data, app.to_owned());
+    let Ok(mut cache) = BROWSER_ADMISSION_CACHE[browser_admission_shard(&key)].lock() else {
+        return false;
+    };
+    let Some(snapshot) = cache.get_mut(&key) else {
+        return false;
+    };
+    let Some(snapshot) = std::sync::Arc::get_mut(snapshot) else {
+        return false;
+    };
+    for (path, state) in snapshot.paths.iter_mut() {
+        if let Some(live) = catalogue_release_cache::file_state(path) {
+            *state = live;
+        }
+    }
+    true
+}
+
+/// True when `path`'s mtime or ctime still falls in the current coarse tick.
+#[cfg(all(test, unix))]
+pub(crate) fn browser_stamp_in_current_coarse_tick(path: &Path) -> bool {
+    matches!(
+        catalogue_release_cache::file_state(path),
+        Some(Some(state)) if state.in_current_coarse_tick()
+    )
+}
+
+/// Block until every stamp under `root` is outside the current coarse tick.
+#[cfg(all(test, unix))]
+pub(crate) fn wait_until_browser_stamps_are_stable(root: &Path) {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if !tree_has_coarse_browser_stamp(root) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "browser admission stamps stayed inside the coarse tick at {}",
+            root.display()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(all(test, unix))]
+fn tree_has_coarse_browser_stamp(root: &Path) -> bool {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        if browser_stamp_in_current_coarse_tick(&current) {
+            return true;
+        }
+        let Ok(meta) = fs::symlink_metadata(&current) else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            stack.push(entry.path());
+        }
+    }
+    false
+}
+
+/// Admit the folder shared by the page, scripts and declared asset routes.
+/// Cache only stable, successful admissions. A shard lock coalesces concurrent
+/// requests for one app without putting filesystem work on the async executor.
+/// A hit checks metadata and content digests without repeating signed admission.
+/// The asset read also checks the bytes it will serve. A symlink release input is admitted
+/// and not cached. A stamp in the current one-second coarse tick is not cached:
+/// a same-size write in that tick can keep mtime and ctime. The request just
+/// verified is still served.
+pub(crate) async fn admit_browser_capsule_folder(
+    data_dir: &Path,
+    app: &str,
+) -> anyhow::Result<BrowserCapsuleAdmission> {
+    #[cfg(unix)]
+    {
+        use std::sync::Arc;
+        let data = data_dir.to_path_buf();
+        let app = app.to_owned();
+        let runtime = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || {
+            let data = fs::canonicalize(data)?;
+            let key = (data.clone(), app.clone());
+            let mut cache = BROWSER_ADMISSION_CACHE[browser_admission_shard(&key)]
+                .lock()
+                .map_err(|_| anyhow::anyhow!("browser admission cache unavailable"))?;
+            if let Some(snapshot) = cache.get(&key).filter(|snapshot| snapshot.inputs_match()) {
+                return Ok(BrowserCapsuleAdmission {
+                    data_dir: data,
+                    snapshot: Arc::clone(snapshot),
+                });
+            }
+            cache.remove(&key);
+            let mut snapshot = BrowserAdmissionSnapshot::default();
+            for input in [
+                "config.toml",
+                "sources.json",
+                "installation",
+                "components.json",
+            ] {
+                snapshot.capture_input(&data.join(input))?;
+            }
+            if let Some(source) = installed_release_source(&data)? {
+                let binary = fs::canonicalize(&source.install_path)?;
+                // None means a symlink or an unreadable input. The catalogue
+                // cache treats that as a full read, not a failure.
+                let release_key = catalogue_release_cache::inputs_key(&data, &binary, &source);
+                if release_key.is_none() {
+                    snapshot.uncacheable = true;
+                }
+                let pins = installed_launch_release_pins(&data)?
+                    .ok_or_else(missing_trusted_source_error)?;
+                let row = pins.resolve(&app, false)?;
+                let record = pins.record(&row)?;
+                let bundle_cid = record.bundle_cid.clone();
+                let folder = data.join(
+                    row.info()
+                        .install_path
+                        .as_deref()
+                        .context("missing install path")?,
+                );
+                snapshot.release = Some((folder, release_key));
+                snapshot.closure(&data, &app, &pins)?;
+                runtime.block_on(judge_installed_closure(&data, &row, &pins))?;
+                snapshot.bundle_cid = Some(bundle_cid);
+            } else if !source_home_dev_mode(&data) {
+                return Err(missing_trusted_source_error());
+            }
+            if let Some(cid) = snapshot.bundle_cid.as_deref() {
+                anyhow::ensure!(!cid.is_empty(), "signed browser capsule has no bundle cid");
+            }
+            anyhow::ensure!(snapshot.inputs_match(), "browser admission inputs changed");
+            let snapshot = Arc::new(snapshot);
+            if snapshot.admits_cache_reuse() {
+                if cache.len() >= BROWSER_ADMISSION_PER_SHARD {
+                    cache.clear();
+                }
+                cache.insert(key, Arc::clone(&snapshot));
+            }
+            Ok(BrowserCapsuleAdmission {
+                data_dir: data,
+                snapshot,
+            })
+        })
+        .await?
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (data_dir, app);
+        anyhow::bail!("Browser capsule verification is unavailable on this platform")
     }
 }
 
@@ -6543,6 +7110,8 @@ async fn judge_installed_closure(
     row: &crate::capsule_record::AdmittedRow,
     pins: &crate::capsule_record::ReleasePins,
 ) -> anyhow::Result<()> {
+    #[cfg(test)]
+    note_browser_closure_judgment(store);
     let folder = store.join(
         row.info()
             .install_path
@@ -10476,6 +11045,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn ensure_capsule_component_keeps_installed_source_capsule_without_registry_identity() {
         let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("config.toml"), "dev_mode = true").unwrap();
         let install_root = tmp.path().join("capsules/marketplace");
         fs::create_dir_all(&install_root).unwrap();
         fs::write(
@@ -10766,6 +11336,7 @@ pub(crate) mod tests {
         let name = "setup-installed";
         let folder = data.join(format!("capsules/{name}"));
         signed_component_folder(&folder, name, &key);
+        fs::write(data.join("config.toml"), "dev_mode = true").unwrap();
         let cid = "setup-installed-cid";
         let sha = "testsha";
         fs::write(folder.join(CACHED_CID_FILE), format!("{cid}\n")).unwrap();
@@ -14117,6 +14688,67 @@ pub(crate) mod tests {
         );
     }
 
+    /// A records-bearing release installs Home-profile support before any Home
+    /// document exists.
+    #[tokio::test]
+    async fn records_bearing_update_installs_home_profile_support_before_the_home_document() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path();
+        let component = |name: &str, platform: &str| {
+            let source = data_dir.join(format!("source-{name}"));
+            fs::write(&source, format!("{name}-binary")).unwrap();
+            serde_json::json!({"platforms": {platform: {
+                "strategy": "local-copy",
+                "source": source.to_string_lossy(),
+                "install_path": format!("bin/{name}")
+            }}})
+        };
+        let shell = component("shell", "linux-amd64");
+        fs::create_dir_all(data_dir.join("bin")).unwrap();
+        fs::write(data_dir.join("bin/shell"), b"shell-binary").unwrap();
+        let old_manifest = serde_json::json!({
+            "external": {"shell": shell},
+            "capsules": {},
+            "profiles": {"home": {"components": ["shell"]}}
+        });
+        let new_manifest = serde_json::json!({
+            "external": {
+                "home": {"install_path": "capsules/home", "platforms": {}},
+                "shell": shell,
+                "chat-room": component("chat-room", "linux-amd64"),
+                "optional-tool": component("optional-tool", "linux-amd64"),
+                "other-platform": component("other-platform", "linux-arm64")
+            },
+            "capsules": {},
+            "profiles": {"home": {"components": ["shell", "chat-room", "other-platform"]}}
+        });
+        let (old_bytes, new_bytes) = (
+            serde_json::to_vec(&old_manifest).unwrap(),
+            serde_json::to_vec(&new_manifest).unwrap(),
+        );
+        fs::write(data_dir.join("components.json"), &new_bytes).unwrap();
+        assert!(crate::api::browser_capsules::installed_home_document(data_dir).is_none());
+        assert_eq!(
+            refresh_installed_components_for_update(
+                data_dir,
+                Some(&old_bytes),
+                &new_bytes,
+                "linux-amd64",
+                &pinned_update(&new_bytes),
+            )
+            .await
+            .unwrap(),
+            vec!["chat-room".to_string()]
+        );
+        assert_eq!(
+            fs::read(data_dir.join("bin/chat-room")).unwrap(),
+            b"chat-room-binary"
+        );
+        assert!(!data_dir.join("bin/optional-tool").exists());
+        assert!(!data_dir.join("bin/other-platform").exists());
+        assert!(crate::api::browser_capsules::installed_home_document(data_dir).is_none());
+    }
+
     #[tokio::test]
     async fn terminal_update_installs_signed_home_profile_support_before_the_first_home_document() {
         let tmp = tempfile::tempdir().unwrap();
@@ -14331,7 +14963,7 @@ pub(crate) mod tests {
         fs::write(dir.join("browser/index.html"), b"<p>home</p>").unwrap();
     }
 
-    pub(super) fn pack_tree(dir: &Path, prefix: &str) -> Vec<u8> {
+    pub(crate) fn pack_tree(dir: &Path, prefix: &str) -> Vec<u8> {
         let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         let mut archive = tar::Builder::new(encoder);
         fn add(
