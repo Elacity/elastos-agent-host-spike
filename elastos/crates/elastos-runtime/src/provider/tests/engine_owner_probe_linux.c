@@ -128,6 +128,10 @@ static long send_message(long fd, long bytes, long count, long flags, long dest,
 #endif
 }
 __attribute__((noreturn)) void probe(long *stack) {
+#ifdef ENGINE_START_WITNESS
+    const char *witness = ENGINE_START_WITNESS;
+    raw(WRITE, 1, (long)witness, length(witness), 0);
+#endif
     int argc=stack[0]; char **argv=(char **)(stack+1);
     if(argc==2 && equal(argv[1],"--creation")) {
         char out[32];int n=append(out,0,"creation:");n=number(out,n,process_creation_probe());out[n++]='\n';

@@ -1076,21 +1076,8 @@ mod tests {
 
     #[test]
     fn restart_sweeps_dead_process_record_and_empty_generation() {
-        // Sibling tests reach the same retirement callsite on threads without a
-        // subscriber. With one registered dispatcher, tracing-core lets such a
-        // thread cache that callsite as never-enabled for every thread. A second
-        // registered dispatcher keeps the decision per thread, before the sweep.
-        let _second_dispatch = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         let captured = CapturedLog(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
         let writer = captured.clone();
-        let capture = tracing::Dispatch::new(
-            tracing_subscriber::fmt()
-                .without_time()
-                .with_ansi(false)
-                .with_max_level(tracing::Level::INFO)
-                .with_writer(move || writer.clone())
-                .finish(),
-        );
         let temp = tempfile::tempdir().unwrap();
         let (_published, owner) = fixture_owner(temp.path(), "gateway-fixture");
         let child = Command::new("sleep")
@@ -1107,25 +1094,29 @@ mod tests {
         child.child.kill().unwrap();
         child.child.wait().unwrap();
         child.ready();
-        tracing::dispatcher::with_default(&capture, || {
-            tracing::callsite::rebuild_interest_cache();
-            // Model a sibling test retiring a record on a subscriber-less thread.
-            let sibling = tempfile::tempdir().unwrap();
-            sweep_fixture(sibling.path());
-            std::thread::spawn(move || {
-                refuse_unreconciled_groups_with_probe(
-                    sibling.path(),
-                    |_| Ok(None),
-                    no_child,
-                    |_| Ok(Vec::new()),
-                )
-            })
-            .join()
-            .unwrap()
-            .unwrap();
-            refuse_unreconciled_groups(temp.path())
+        let _isolated = crate::isolated_test_subscriber::with_isolated_test_subscriber(
+            tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
+        // Model a sibling test retiring a record on a subscriber-less thread.
+        let sibling = tempfile::tempdir().unwrap();
+        sweep_fixture(sibling.path());
+        std::thread::spawn(move || {
+            refuse_unreconciled_groups_with_probe(
+                sibling.path(),
+                |_| Ok(None),
+                no_child,
+                |_| Ok(Vec::new()),
+            )
         })
+        .join()
+        .unwrap()
         .unwrap();
+        refuse_unreconciled_groups(temp.path()).unwrap();
         assert!(!path.exists());
         assert!(!coords.exists());
         assert!(!owner.directory().exists());

@@ -5066,7 +5066,8 @@ mod browser_open_outcome_tests {
             .without_time()
             .with_writer(move || writer.clone())
             .finish();
-        let _subscriber = tracing::subscriber::set_default(subscriber);
+        let _subscriber =
+            crate::isolated_test_subscriber::with_isolated_test_subscriber(subscriber);
         let message = "browser-engine provider unavailable: /private/engine/rootfs.img";
         let failure = BrowserOpenFailure::provider(
             "browser-engine",

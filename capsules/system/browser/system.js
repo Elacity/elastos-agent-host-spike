@@ -41,6 +41,8 @@ const uiSoundsInput = document.querySelector("#ui-sounds");
 const passkeyStatusNode = document.querySelector('[data-field="passkey-status"]');
 const accountListNode = document.querySelector("#account-list");
 let walletSigninListVersion = 0;
+let requestedAccountRefresh = Promise.resolve();
+let walletAddPhase = null;
 let walletSigninMethods = {principal_id:"", entries:[], apps_available:false, unavailable:false, paymentUnavailable:false};
 let walletSigninNotice = "";
 let waitForAccountListRelease = async () => {};
@@ -1414,7 +1416,7 @@ function configurePasskeyAccess() {
   }
   if (accountListNode) {
     configureAccountListPresses();
-    watchWalletSigninMethods(() => refreshAccountList().catch(error => showError(error)), homeParentOrigin);
+    watchWalletSigninMethods(requestId => refreshAccountList(requestId).catch(error => showError(error)), homeParentOrigin);
     walletAddButton?.addEventListener("click", () => changeWalletSignin("add"));
     accountListNode.addEventListener("click", onAccountListClick);
   }
@@ -1430,30 +1432,82 @@ function configureAccountListPresses() {
     releasePending = true;
     setTimeout(() => {
       releasePending = false; cancelClick = false;
+      dropStalePresses();
       if (pointers.size || keys.size) return;
       for (const resolve of waiters) resolve();
       waiters.clear();
     }, 0);
   }
-  waitForAccountListRelease = () => pointers.size || keys.size || releasePending
-    ? new Promise(resolve => waiters.add(resolve)) : Promise.resolve();
+  function releasePointer(id, event) {
+    const press = pointers.get(id);
+    if (!press) return;
+    if (event?.type === "pointerup") {
+      cancelClick = !press.control.contains(document.elementFromPoint(event.clientX, event.clientY));
+    }
+    press.stop?.();
+    pointers.delete(id);
+    finishPress();
+  }
+  function dropStalePresses() {
+    const stale = [];
+    for (const [id, press] of pointers) {
+      const disconnected = !press.control.isConnected;
+      const captureLost = !disconnected && press.captured && !press.control.hasPointerCapture(id);
+      if (disconnected || captureLost) stale.push(id);
+    }
+    for (const id of stale) releasePointer(id);
+  }
+  function watchPress(id, control) {
+    const release = (event) => {
+      if (event.pointerId !== id) return;
+      releasePointer(id, event);
+    };
+    control.addEventListener("pointerup", release, true);
+    control.addEventListener("pointercancel", release, true);
+    control.addEventListener("lostpointercapture", release, true);
+    const root = control.closest("#account-list") || control.parentElement;
+    const observer = root ? new MutationObserver(() => {
+      if (!control.isConnected) releasePointer(id);
+    }) : null;
+    observer?.observe(root, { childList: true, subtree: true });
+    return () => {
+      control.removeEventListener("pointerup", release, true);
+      control.removeEventListener("pointercancel", release, true);
+      control.removeEventListener("lostpointercapture", release, true);
+      observer?.disconnect();
+    };
+  }
+  waitForAccountListRelease = () => {
+    dropStalePresses();
+    return pointers.size || keys.size || releasePending
+      ? new Promise(resolve => waiters.add(resolve)) : Promise.resolve();
+  };
   accountControls.addEventListener('pointerdown', event => {
     const control = event.target.closest('button, a') || event.target;
-    pointers.set(event.pointerId, control);
-    control.setPointerCapture(event.pointerId);
+    const press = { control, captured: false, stop: () => {} };
+    pointers.get(event.pointerId)?.stop();
+    press.stop = watchPress(event.pointerId, control);
+    pointers.set(event.pointerId, press);
+    try {
+      control.setPointerCapture(event.pointerId);
+      press.captured = true;
+    } catch {
+      press.captured = false;
+    }
   }, true);
   for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) document.addEventListener(type, event => {
-    const control = pointers.get(event.pointerId);
-    if (!control) return;
-    if (type === 'pointerup') cancelClick = !control.contains(document.elementFromPoint(event.clientX, event.clientY));
-    pointers.delete(event.pointerId); finishPress();
+    releasePointer(event.pointerId, event);
   }, true);
   accountControls.addEventListener('click', event => {
     if (cancelClick && event.detail) {event.preventDefault(); event.stopImmediatePropagation();}
   }, true);
   accountControls.addEventListener('keydown', event => {if (event.key === ' ' || event.key === 'Enter') keys.add(event.key);}, true);
   document.addEventListener('keyup', event => {if (keys.delete(event.key)) finishPress();}, true);
-  window.addEventListener('blur', () => {pointers.clear(); keys.clear(); finishPress();});
+  window.addEventListener('blur', () => {
+    for (const id of [...pointers.keys()]) releasePointer(id);
+    keys.clear();
+    finishPress();
+  });
   accountControls.addEventListener('focusout', event => {
     if (keys.size && !accountControls.contains(event.relatedTarget)) {keys.clear(); finishPress();}
   });
@@ -2627,12 +2681,28 @@ function mergePaymentUnknownEntries(previous, incoming) {
 }
 
 async function changeWalletSignin(action, methodId = "") {
+  const button = action === "add" ? walletAddButton : null;
+  const request = {action, methodId, token:apiHomeToken, origin:homeParentOrigin};
+  if (button && walletAddPhase) {
+    // Home refocuses matching Add requests. Only the original Add owns the
+    // account refresh and notice, even when both requests receive the result.
+    if (walletAddPhase === "requesting") {
+      await requestWalletSigninChange(request).catch(() => {});
+    }
+    return;
+  }
   const previousMethods = new Set(walletSigninEntries().map(entry => entry.sign_in?.proof_binding_id).filter(Boolean));
   setWalletSigninNotice("");
-  const button=action==="add"?document.querySelector("#wallet-signin-add"):null;
-  if(button){button.setAttribute("aria-busy","true");}
+  if (button) {
+    walletAddPhase = "requesting";
+    button.setAttribute("aria-busy", "true");
+  }
   try {
-    const result = await requestWalletSigninChange({action, methodId, token:apiHomeToken, origin:homeParentOrigin});
+    const result = await requestWalletSigninChange(request);
+    if (button) {
+      walletAddPhase = "refreshing";
+      button.disabled = true;
+    }
     await refreshAccountList();
     if (result?.status === "complete") {
       const added = walletSigninEntries().find(entry => entry.sign_in && !previousMethods.has(entry.sign_in.proof_binding_id));
@@ -2644,7 +2714,13 @@ async function changeWalletSignin(action, methodId = "") {
     if(result?.status === "busy") showSigninListFailure("Finish the open wallet request before you start another change.",()=>changeWalletSignin(action,methodId));
     if (["failed", "changed"].includes(result?.status)) showSigninListFailure("Home could not change this wallet.",()=>changeWalletSignin(action,methodId));
   } catch (error) { showSigninListFailure("Home could not change this wallet.",()=>changeWalletSignin(action,methodId)); }
-  finally {if(button){button.removeAttribute("aria-busy");}}
+  finally {
+    if (button) {
+      walletAddPhase = null;
+      button.disabled = false;
+      button.removeAttribute("aria-busy");
+    }
+  }
 }
 
 function walletSigninNoticeNode() {
@@ -2668,9 +2744,29 @@ function showSigninListFailure(message, retryAction = () => refreshAccountList()
   accountListNode.prepend(error, retry);
 }
 
-async function refreshAccountList() {
-  if (!accountListNode || !hasShellAccess()) return;
-  const version = ++walletSigninListVersion;
+function refreshAccountList(requestId) {
+  if (!requestId) return performAccountRefresh();
+  const refresh = requestedAccountRefresh.then(() => performAccountRefresh(requestId));
+  requestedAccountRefresh = refresh.catch(() => {});
+  return refresh;
+}
+
+async function performAccountRefresh(requestId) {
+  // Give an overtaken named request one retry without holding the queue indefinitely.
+  for (let attempt = 0; attempt < (requestId ? 2 : 1); attempt++) {
+    if (!accountListNode || !hasShellAccess()) return;
+    const generation = ++walletSigninListVersion;
+    await loadAccountList(generation);
+    if (generation === walletSigninListVersion) {
+      document.dispatchEvent(new CustomEvent("elastos-system-accounts-settled", {
+        detail: { requestId, generation },
+      }));
+      return;
+    }
+  }
+}
+
+async function loadAccountList(version) {
   let data;
   try { data = await fetchJson("/api/auth/passkeys", {headers:shellHeaders()}); }
   catch {

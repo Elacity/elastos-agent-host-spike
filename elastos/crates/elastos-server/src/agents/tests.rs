@@ -4733,7 +4733,8 @@ fn capture_warns(body: impl FnOnce()) -> String {
         .without_time()
         .with_writer(move || writer.clone())
         .finish();
-    tracing::subscriber::with_default(subscriber, body);
+    let _subscriber = crate::isolated_test_subscriber::with_isolated_test_subscriber(subscriber);
+    body();
     let text = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
     text
 }

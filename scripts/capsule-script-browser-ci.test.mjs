@@ -4,10 +4,10 @@ import test from 'node:test';
 
 const workflow = readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8');
 const job = workflow.split('  test-elastos:\n')[1].split('\n  test-capsules:')[0];
-// Three named steps of this fork select on purpose, beside the shared workspace build:
+// Named steps of this fork select on purpose, beside the shared workspace build:
 // the elastos-server lib-test pre-build (memory: it builds alone, then is reused), the
-// prototype-agents feature suite and the B4-R rows run by exact name. Every other
-// Cargo test in the job reuses the workspace build.
+// prototype-agents feature suite, the custody suite with product-bundle off, and the
+// B4-R rows run by exact name. Every other Cargo test in the job reuses the workspace build.
 const PREBUILD = 'build the elastos-server lib-test alone';
 // Before that pre-build, whose one rustc peaks at 14.5 GB of the runner's 16 GB, swap goes on
 // and a 12 GB cgroup with swap allowed takes the sccache daemon; each compile step joins it.
@@ -19,7 +19,12 @@ const capped = {
   'cargo test': 'cargo test --workspace --no-fail-fast',
   'cargo test with prototype-agents': 'cargo test --locked -p elastos-server --lib --features prototype-agents',
 };
-const separateSelections = [PREBUILD, 'cargo test with prototype-agents', 'B4-R named localhost decision tests'];
+const separateSelections = [
+  PREBUILD,
+  'cargo test with prototype-agents',
+  'cargo test custody without product-bundle',
+  'B4-R named localhost decision tests',
+];
 const STEP = '\n      - ';
 const separateStep = step => separateSelections.some(name => step.startsWith(`name: ${name}\n`));
 const withoutSeparate = source => source.split(STEP).filter(step => !separateStep(step)).join(STEP);
@@ -151,7 +156,7 @@ test('capsule browser CI and recipe reuse the workspace test build', () => {
     'the recipe also shares one visible relaunch budget');
 });
 
-test('only the three named separate selections leave the shared build', () => {
+test('only the four named separate selections leave the shared build', () => {
   for (const name of separateSelections) {
     const steps = job.split(STEP).filter(step => step.startsWith(`name: ${name}\n`));
     assert.equal(steps.length, 1, `${name} is one step`);

@@ -278,7 +278,7 @@ fn serve_refuses_provider_whose_bytes_differ_from_its_hash() {
     }
     let manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(home.data().join("components.json")).unwrap()).unwrap();
-    assert_eq!(manifest.as_object().unwrap().len(), 2);
+    assert_eq!(manifest["capsules"], serde_json::json!({}));
     assert_eq!(manifest["external"].as_object().unwrap().len(), 1);
     assert_eq!(manifest["profiles"], serde_json::json!({}));
     let info =

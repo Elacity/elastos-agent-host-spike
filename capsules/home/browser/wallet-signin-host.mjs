@@ -17,7 +17,15 @@ export function handleWalletSigninRequest(event,context,{api,manage,current,chan
   const token=authorityToken();
   const sameAuthority=authorityCurrent?authorityCurrent():()=>authorityToken()===token;
   const active=()=>current() && sameAuthority();
-  const reply=result=>{if(active())event.source.postMessage({type:'home:wallet-signin-result',requestId:data.requestId,result},'*');};
+  const reply=result=>{
+    if(!result)return;
+    const delivered=active()?result:{status:'changed'};
+    try {
+      event.source.postMessage({type:'home:wallet-signin-result',requestId:data.requestId,result:delivered},'*');
+    } catch {
+      // The requesting window is already gone.
+    }
+  };
   if(!token){reply({status:'failed'});return true;}
   const previous=pendingChanges.get(event.source);
   if(data.action!=='list'&&previous?.active()&&active()) {
@@ -29,7 +37,7 @@ export function handleWalletSigninRequest(event,context,{api,manage,current,chan
   const pending={active,action:data.action,methodId:data.methodId,options:null};
   pending.result=Promise.all([api('/api/auth/wallet-methods',undefined,token),api('/api/auth/passkeys',undefined,token)])
     .then(async([wallets,passkeys])=>{
-      if(!active())return;
+      if(!active())return {status:'changed'};
       const method=data.action==='add'?null:wallets.methods?.find(row=>row.proof_binding_id===data.methodId);
       const passkey=passkeys.passkeys?.find(row=>row.principal_id===wallets.principal_id && !row.revoked_at);
       if(data.action==='list')return {status:'complete',...wallets,can_manage:passkey?.role==='admin'};

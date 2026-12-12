@@ -129,6 +129,7 @@ pub(crate) mod principal_object_io {
     }
 }
 
+pub(crate) mod reads;
 pub(crate) mod wallet_signin;
 // The frozen rc.1 wallet sign-in fixture is reached through a test-only child
 // module: a `#[path]` leaving this folder here would make the trusted-code
@@ -5059,7 +5060,7 @@ fn load_audit_chain_activation_unlocked(
     if activation.schema != AUDIT_CHAIN_ACTIVATION_SCHEMA {
         anyhow::bail!("unsupported audit chain activation schema");
     }
-    let (_, expected_did) = elastos_identity::load_or_create_did(data_dir)?;
+    let (_, expected_did) = elastos_identity::load_authority_did(data_dir)?;
     if activation.signer_did != expected_did {
         anyhow::bail!("audit chain activation signer is not the Runtime identity");
     }
@@ -5101,7 +5102,7 @@ fn persist_audit_chain_activation_unlocked(
     if let Some(parent) = path.parent() {
         ensure_regular_auth_parent(data_dir, parent)?;
     }
-    let (signing_key, signer_did) = elastos_identity::load_or_create_did(data_dir)?;
+    let (signing_key, signer_did) = elastos_identity::load_authority_did(data_dir)?;
     let (signature, _) = crate::crypto::domain_separated_sign(
         &signing_key,
         AUDIT_CHAIN_ACTIVATION_DOMAIN,
@@ -5336,7 +5337,7 @@ fn parse_auth_state(data_dir: &Path, bytes: &[u8]) -> anyhow::Result<AuthState> 
 }
 
 pub fn verify_auth_audit_chain_ready(data_dir: &Path) -> anyhow::Result<()> {
-    load_auth_state(data_dir).map(|_| ())
+    reads::verify_ready(data_dir).map(|_| ())
 }
 
 /// A later PR names one of these when it changes an AgentAdmission record.
@@ -8846,7 +8847,7 @@ fn verify_audit_chain_from(
     {
         return Ok(());
     }
-    let (_, expected_runtime_did) = elastos_identity::load_or_create_did(data_dir)?;
+    let (_, expected_runtime_did) = elastos_identity::load_authority_did(data_dir)?;
     if let Some(chain_state) = state.audit_chain_state.as_ref() {
         if chain_state.schema != AUDIT_CHAIN_STATE_SCHEMA {
             anyhow::bail!("unsupported audit chain state schema");
@@ -11046,20 +11047,7 @@ pub fn verify_declared_principal_roots_ready(
     data_dir: &Path,
     declarations: &[PrincipalRootUpgradeDeclarationV1],
 ) -> anyhow::Result<Vec<String>> {
-    let _object_guard = principal_root_object_mutation_lock(data_dir)
-        .lock()
-        .map_err(|_| anyhow!("principal-root object mutation lock poisoned"))?;
-    let _lifecycle = lock_principal_root_lifecycle(data_dir)?;
-    require_no_principal_root_migration_journal(data_dir)?;
-    let preflight = preflight_declared_principal_root_upgrade(
-        data_dir,
-        declarations,
-        PrincipalRootScanMode::Readiness,
-    )?;
-    if let Some(unencrypted) = preflight.unencrypted {
-        return Err(unencrypted.into());
-    }
-    Ok(preflight.notices.iter().map(ToString::to_string).collect())
+    reads::declared_principal_roots_ready(data_dir, declarations)
 }
 
 pub fn migrate_declared_principal_roots_offline<F>(
@@ -11213,68 +11201,12 @@ fn preflight_declared_principal_root_upgrade(
     mode: PrincipalRootScanMode,
 ) -> anyhow::Result<PrincipalRootUpgradePreflight> {
     let state = load_auth_state(data_dir)?;
-    let mut protections = std::collections::BTreeMap::new();
-    for protection in state.principal_root_protections {
-        validate_sign_in_file_protection(&protection)?;
-        let key = (
-            protection.principal_id.clone(),
-            protection.localhost_root.clone(),
-        );
-        if protections.insert(key, protection).is_some() {
-            anyhow::bail!("configured principal-root protections contain a duplicate binding");
-        }
-    }
-    let mut declared = std::collections::BTreeMap::new();
-    for declaration in declarations {
-        let key = (
-            declaration.principal_id.clone(),
-            declaration.localhost_root.clone(),
-        );
-        if declared.insert(key, declaration).is_some() {
-            anyhow::bail!("principal-root upgrade declarations contain a duplicate binding");
-        }
-    }
-    if protections.keys().ne(declared.keys()) {
-        anyhow::bail!(
-            "principal-root upgrade declarations must exactly match configured protections"
-        );
-    }
-
-    let mut preflight = PrincipalRootUpgradePreflight::default();
-    for (key, protection) in protections {
-        let declaration = declared
-            .get(&key)
-            .ok_or_else(|| anyhow!("principal-root upgrade declaration disappeared"))?;
-        let scan = scan_principal_root_with_protection(
-            data_dir,
-            &declaration.principal_id,
-            &declaration.localhost_root,
-            &declaration.inventory,
-            Some(&protection),
-            mode,
-        )?;
-        preflight.notices.extend(scan.notices);
-        if !scan.selections.is_empty() {
-            let plan = PrincipalRootMigrationPlanV1 {
-                schema: PRINCIPAL_ROOT_MIGRATION_PLAN_SCHEMA.to_string(),
-                principal_id: declaration.principal_id.clone(),
-                localhost_root: declaration.localhost_root.clone(),
-                objects: scan.selections,
-            };
-            validate_principal_root_migration_plan(data_dir, &plan)?;
-            preflight.plans.push(plan);
-        }
-        if preflight.unencrypted.is_none() {
-            preflight.unencrypted = principal_root_migration_required(
-                data_dir,
-                &declaration.principal_id,
-                &declaration.localhost_root,
-                &scan.plaintext,
-            )
-            .filter(|_| mode == PrincipalRootScanMode::Readiness);
-        }
-    }
-    Ok(preflight)
+    reads::preflight_declared_principal_root_upgrade_with_state(
+        data_dir,
+        declarations,
+        mode,
+        &state,
+    )
 }
 
 fn require_no_principal_root_migration_journal(data_dir: &Path) -> anyhow::Result<()> {
@@ -20723,12 +20655,10 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&identity).unwrap();
         let path = identity.join("device.key");
         std::fs::write(&path, [0x42u8; 32]).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&identity, std::fs::Permissions::from_mode(0o700)).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&identity, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        elastos_identity::load_or_create_did(data_dir).unwrap();
     }
 
     #[cfg(unix)]

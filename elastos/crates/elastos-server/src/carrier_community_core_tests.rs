@@ -427,6 +427,7 @@ struct Fixture {
     disconnected: Arc<AtomicUsize>,
     shutdown: watch::Sender<bool>,
     logs: Arc<std::sync::Mutex<Vec<u8>>>,
+    _log_subscriber: crate::isolated_test_subscriber::IsolatedTestSubscriber,
     worker: tokio::task::JoinHandle<()>,
 }
 async fn wait_for(test: impl Fn() -> bool, seconds: u64) -> bool {
@@ -484,6 +485,9 @@ impl Fixture {
             .with_max_level(tracing::Level::WARN)
             .with_writer(move || LogWriter(writer.clone()))
             .finish();
+        let log_subscriber =
+            crate::isolated_test_subscriber::IsolatedTestSubscriber::carried(subscriber);
+        let dispatch = log_subscriber.dispatch();
         let worker = tokio::spawn({
             let connected = connected.clone();
             let disconnected = disconnected.clone();
@@ -497,7 +501,7 @@ impl Fixture {
                     }
                     connected.store(state, Ordering::SeqCst);
                 })
-                .with_subscriber(subscriber)
+                .with_subscriber(dispatch)
                 .await;
             }
         });
@@ -516,6 +520,7 @@ impl Fixture {
             disconnected,
             shutdown,
             logs,
+            _log_subscriber: log_subscriber,
             worker,
         }
     }

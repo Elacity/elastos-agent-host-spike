@@ -1,3 +1,7 @@
+#[cfg(test)]
+#[path = "signed_helper_fixture.rs"]
+mod signed_helper_fixture;
+
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
@@ -1954,6 +1958,7 @@ struct LaunchPaths {
 }
 
 struct LaunchTurn {
+    _executable: Option<Arc<elastos_runtime::provider::PreparedExecutable>>,
     child: std::process::Child,
     config_path: PathBuf,
     log_threads: Vec<thread::JoinHandle<()>>,
@@ -2108,6 +2113,17 @@ impl LaunchTurn {
                 .to_string()
                 .into());
         }
+        let checked = elastos_runtime::provider::host_executable::checked_host_executable(
+            &browser_data_dir(), "turnserver", &program,
+        ).map_err(|err| format!("Browser TURN executable refused: {err}"))?;
+        Self::start_checked(paths, transport, checked)
+    }
+
+    fn start_checked(
+        paths: &LaunchPaths,
+        transport: &VzTransportLaunch,
+        checked: elastos_runtime::provider::CheckedExecutable,
+    ) -> Result<Self, LaunchTurnStartError> {
         let turn = transport
             .authority
             .get("turn")
@@ -2150,6 +2166,7 @@ impl LaunchTurn {
                 .map_err(|_| "Browser VZ TURN listen host is invalid".to_string())?,
             listen_port,
         );
+        let prepared = checked.verify_at_spawn()?;
         let config_path = paths.session_dir.join("turnserver.conf");
         let mut file = OpenOptions::new()
             .write(true)
@@ -2197,7 +2214,9 @@ impl LaunchTurn {
             .and_then(|_| file.sync_all())
             .map_err(|err| format!("Browser VZ TURN config write failed: {err}"))?;
         drop(file);
+        let program = prepared.exec_path().to_path_buf();
         let mut command = std::process::Command::new(&program);
+        let executable = prepared.bind_command(&mut command)?;
         command
             .arg("-c")
             .arg(&config_path)
@@ -2224,6 +2243,7 @@ impl LaunchTurn {
         }
         diagnostics.emit("turn_process_started");
         let mut turn = Self {
+            _executable: Some(executable),
             child,
             config_path,
             log_threads,
@@ -3386,7 +3406,7 @@ const GUEST_SELKIES_START: &str = "/opt/elastos/bin/browser-vm-selkies-start";
 #[cfg(any(not(target_os = "linux"), test))]
 fn find_debugfs_bin() -> Result<PathBuf, String> {
     let explicit = std::env::var("ELASTOS_DEBUGFS_BIN").map_err(|_| {
-        "Close Home, run elastos setup to save ELASTOS_DEBUGFS_BIN as one absolute debugfs executable path, then start Home again".to_string()
+        "Set ELASTOS_DEBUGFS_BIN to the absolute debugfs install path from this Home's signed release. Close Home, run elastos setup to save ELASTOS_DEBUGFS_BIN as one absolute debugfs executable path, then start Home again".to_string()
     })?;
     debugfs_bin_at(Path::new(&explicit))
 }
@@ -3428,19 +3448,41 @@ fn host_selkies_control_service_path() -> Result<PathBuf, String> {
     Err("Browser selkies control service source is missing".to_string())
 }
 
+// Keep staging cleanup active across admission, command binding and spawn errors.
+#[cfg(any(not(target_os = "linux"), test))]
+struct OverlayStagingCleanup(PathBuf);
+
+#[cfg(any(not(target_os = "linux"), test))]
+impl Drop for OverlayStagingCleanup {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 #[cfg(any(target_os = "macos", test))]
 fn overlay_guest_selkies_control_service(rootfs: &Path) -> Result<(), String> {
     let source = host_selkies_control_service_path()?;
     let debugfs = find_debugfs_bin()?;
     let staging =
         std::env::temp_dir().join(format!("evz-selkies-control-{}.mjs", std::process::id()));
+    let _staging_cleanup = OverlayStagingCleanup(staging.clone());
     fs::copy(&source, &staging).map_err(|err| {
         format!(
             "stage guest Browser control service {} failed: {err}",
             source.display()
         )
     })?;
-    let rm = Command::new(&debugfs)
+    let checked = elastos_runtime::provider::host_executable::checked_host_executable(
+        &browser_data_dir(),
+        "debugfs",
+        &debugfs,
+    )
+    .map_err(|err| format!("Browser debugfs executable refused: {err}"))?;
+    let prepared = checked.verify_at_spawn()?;
+    let debugfs_program = prepared.exec_path().to_path_buf();
+    let mut rm_command = Command::new(&debugfs_program);
+    let _executable = prepared.bind_command(&mut rm_command)?;
+    let rm = rm_command
         .args([
             "-w",
             "-R",
@@ -3456,10 +3498,19 @@ fn overlay_guest_selkies_control_service(rootfs: &Path) -> Result<(), String> {
         .and_then(|mut child| child.wait())
         .map_err(|err| format!("debugfs rm guest Browser control service failed: {err}"))?;
     if !rm.success() {
-        let _ = fs::remove_file(&staging);
         return Err("debugfs rm guest Browser control service failed".to_string());
     }
-    let write = Command::new(&debugfs)
+    let checked = elastos_runtime::provider::host_executable::checked_host_executable(
+        &browser_data_dir(),
+        "debugfs",
+        &debugfs,
+    )
+    .map_err(|err| format!("Browser debugfs executable refused: {err}"))?;
+    let prepared = checked.verify_at_spawn()?;
+    let debugfs_program = prepared.exec_path().to_path_buf();
+    let mut write_command = Command::new(&debugfs_program);
+    let _executable = prepared.bind_command(&mut write_command)?;
+    let write = write_command
         .args([
             "-w",
             "-R",
@@ -3477,7 +3528,6 @@ fn overlay_guest_selkies_control_service(rootfs: &Path) -> Result<(), String> {
         .spawn_gated()
         .and_then(|mut child| child.wait())
         .map_err(|err| format!("debugfs write guest Browser control service failed: {err}"))?;
-    let _ = fs::remove_file(&staging);
     if !write.success() {
         return Err("debugfs write guest Browser control service failed".to_string());
     }
@@ -3551,13 +3601,24 @@ fn overlay_guest_file(rootfs: &Path, source: &Path, guest_path: &str) -> Result<
             .and_then(|name| name.to_str())
             .unwrap_or("guest")
     ));
+    let _staging_cleanup = OverlayStagingCleanup(staging.clone());
     fs::copy(source, &staging)
         .map_err(|err| format!("stage guest overlay {} failed: {err}", source.display()))?;
     let rootfs_text = rootfs
         .as_os_str()
         .to_str()
         .ok_or_else(|| "per-launch Browser VM rootfs path is not UTF-8".to_string())?;
-    let rm = Command::new(&debugfs)
+    let checked = elastos_runtime::provider::host_executable::checked_host_executable(
+        &browser_data_dir(),
+        "debugfs",
+        &debugfs,
+    )
+    .map_err(|err| format!("Browser debugfs executable refused: {err}"))?;
+    let prepared = checked.verify_at_spawn()?;
+    let debugfs_program = prepared.exec_path().to_path_buf();
+    let mut rm_command = Command::new(&debugfs_program);
+    let _executable = prepared.bind_command(&mut rm_command)?;
+    let rm = rm_command
         .args(["-w", "-R", &format!("rm {guest_path}"), rootfs_text])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -3565,10 +3626,19 @@ fn overlay_guest_file(rootfs: &Path, source: &Path, guest_path: &str) -> Result<
         .and_then(|mut child| child.wait())
         .map_err(|err| format!("debugfs rm {guest_path} failed: {err}"))?;
     if !rm.success() {
-        let _ = fs::remove_file(&staging);
         return Err(format!("debugfs rm {guest_path} failed"));
     }
-    let write = Command::new(&debugfs)
+    let checked = elastos_runtime::provider::host_executable::checked_host_executable(
+        &browser_data_dir(),
+        "debugfs",
+        &debugfs,
+    )
+    .map_err(|err| format!("Browser debugfs executable refused: {err}"))?;
+    let prepared = checked.verify_at_spawn()?;
+    let debugfs_program = prepared.exec_path().to_path_buf();
+    let mut write_command = Command::new(&debugfs_program);
+    let _executable = prepared.bind_command(&mut write_command)?;
+    let write = write_command
         .args([
             "-w",
             "-R",
@@ -3580,7 +3650,6 @@ fn overlay_guest_file(rootfs: &Path, source: &Path, guest_path: &str) -> Result<
         .spawn_gated()
         .and_then(|mut child| child.wait())
         .map_err(|err| format!("debugfs write {guest_path} failed: {err}"))?;
-    let _ = fs::remove_file(&staging);
     if !write.success() {
         return Err(format!("debugfs write {guest_path} failed"));
     }
@@ -5510,7 +5579,7 @@ mod tests {
         assert_eq!(data_dir_from(None), default_data_dir());
     }
 
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    pub(super) static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn browser_vm_vcpus_linux_reserves_host_capacity() {
@@ -6550,6 +6619,7 @@ mod tests {
         let mut child = Command::new("/usr/bin/true").spawn_gated().unwrap();
         child.wait().unwrap();
         let error = LaunchTurn {
+            _executable: None,
             child,
             config_path: root.path().join("retired.conf"),
             log_threads: vec![],
@@ -6581,6 +6651,7 @@ mod tests {
         let config_path = root.path().join("turn.conf");
         fs::write(&config_path, b"fixture").unwrap();
         let turn = LaunchTurn {
+            _executable: None,
             child,
             config_path,
             log_threads: vec![thread::spawn(move || {
@@ -6925,7 +6996,10 @@ mod tests {
         let _turn_program = EnvVarRestore::capture("ELASTOS_BROWSER_VM_TURN_PROGRAM");
         let _turn_capture = EnvVarRestore::capture("ELASTOS_TEST_TURN_CONFIG_CAPTURE");
         let root = tempfile::tempdir().unwrap();
-        let program = root.path().join("turn-failure.sh");
+        let _data = EnvVarRestore::capture("ELASTOS_BROWSER_VM_DATA_DIR");
+        std::env::set_var("ELASTOS_BROWSER_VM_DATA_DIR", root.path());
+        fs::create_dir(root.path().join("bin")).unwrap();
+        let program = root.path().join("bin/turnserver");
         let capture = root.path().join("captured-turnserver.conf");
         fs::write(
             &program,
@@ -6955,14 +7029,25 @@ mod tests {
             memory_mib: 2048,
             vcpu_count: 2,
         };
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let transport = transport_fixture_on_port('c', listener.local_addr().unwrap().port());
-        drop(listener);
+        let transport = transport_fixture('c');
+        signed_helper_fixture::sign_helper(root.path(), "turnserver");
+        let signed_bytes = fs::read(&program).unwrap();
+        fs::write(&program, "#!/bin/sh\nexit 99\n").unwrap();
+        let refused = match LaunchTurn::start(&paths, &transport) {
+            Ok(_) => panic!("swapped TURN helper started"),
+            Err(error) => error,
+        };
+        assert!(refused.message.contains("checksum"), "{}", refused.message);
+        assert!(!refused.spawned);
+        assert!(!session_dir.join("turnserver.conf").exists());
+        assert!(!capture.exists());
+        fs::write(&program, signed_bytes).unwrap();
         let mut error = match LaunchTurn::start(&paths, &transport) {
             Ok(_) => panic!("failing TURN fixture unexpectedly started"),
             Err(error) => error,
         };
         assert!(error.message.contains("exited before readiness"));
+        assert!(error.spawned, "the signed TURN pin must reach the real spawn");
         if let Some(mut turn) = error.retained_turn.take() {
             // Process exit can precede log-reader completion. Exercise the
             // retained cleanup owner until it proves both readers have ended.
@@ -6985,13 +7070,13 @@ mod tests {
         assert!(captured.lines().any(|line| line == "no-tcp-relay"));
     }
 
-    struct EnvVarRestore {
+    pub(super) struct EnvVarRestore {
         name: &'static str,
         value: Option<std::ffi::OsString>,
     }
 
     impl EnvVarRestore {
-        fn capture(name: &'static str) -> Self {
+        pub(super) fn capture(name: &'static str) -> Self {
             Self {
                 name,
                 value: std::env::var_os(name),
@@ -8152,6 +8237,47 @@ mod tests {
     }
 
     #[test]
+    fn debugfs_refusal_removes_both_overlay_staging_files() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let _debugfs = EnvVarRestore::capture("ELASTOS_DEBUGFS_BIN");
+        let _source = EnvVarRestore::capture("ELASTOS_BROWSER_SELKIES_CONTROL_SERVICE");
+        let _data = EnvVarRestore::capture("ELASTOS_BROWSER_VM_DATA_DIR");
+        let tmp = tempfile::tempdir().unwrap();
+        let debugfs = tmp.path().join("debugfs");
+        fs::write(&debugfs, b"unadmitted executable").unwrap();
+        fs::set_permissions(&debugfs, fs::Permissions::from_mode(0o700)).unwrap();
+        let source = tmp.path().join("round5-control.mjs");
+        fs::write(&source, b"control fixture").unwrap();
+        std::env::set_var("ELASTOS_DEBUGFS_BIN", debugfs);
+        std::env::set_var("ELASTOS_BROWSER_SELKIES_CONTROL_SERVICE", &source);
+        std::env::set_var("ELASTOS_BROWSER_VM_DATA_DIR", tmp.path());
+        let rootfs = tmp.path().join("rootfs.ext4");
+        let staging_paths = [
+            std::env::temp_dir().join(format!("evz-selkies-control-{}.mjs", std::process::id())),
+            std::env::temp_dir().join(format!(
+                "evz-overlay-{}-round5-control.mjs",
+                std::process::id()
+            )),
+        ];
+        let results = [
+            overlay_guest_selkies_control_service(&rootfs),
+            overlay_guest_file(&rootfs, &source, "/control.mjs"),
+        ];
+        let remains = staging_paths.each_ref().map(|path| path.exists());
+        for staging in &staging_paths {
+            let _ = fs::remove_file(staging);
+        }
+        for ((result, staging), remains) in results.into_iter().zip(staging_paths).zip(remains) {
+            let error = result.unwrap_err();
+            assert!(
+                error.contains("Browser debugfs executable refused"),
+                "{error}"
+            );
+            assert!(!remains, "refused debugfs left {}", staging.display());
+        }
+    }
+
+    #[test]
     fn overlay_webrtc_send_is_noop_without_opt_in() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let _overlay = EnvVarRestore::capture("ELASTOS_BROWSER_WEBRTC_SEND_OVERLAY");
@@ -8329,13 +8455,17 @@ mod tests {
         let _per_launch = EnvVarRestore::capture("ELASTOS_BROWSER_VM_ROOTFS_PER_LAUNCH");
         let _crosvm = EnvVarRestore::capture("ELASTOS_BROWSER_VM_CROSVM_BIN");
         std::env::set_var("ELASTOS_BROWSER_VM_ROOTFS_PER_LAUNCH", "0");
-        let crosvm = tmp.path().join("crosvm");
+        fs::create_dir(tmp.path().join("bin")).unwrap();
+        let crosvm = tmp.path().join("bin/crosvm");
         fs::write(
             &crosvm,
             "#!/bin/sh\nprintf 'QFI\\373\\000\\000\\000\\003' > \"$4\"\n",
         )
         .unwrap();
         fs::set_permissions(&crosvm, fs::Permissions::from_mode(0o700)).unwrap();
+        signed_helper_fixture::sign_crosvm(tmp.path());
+        let _data = EnvVarRestore::capture("ELASTOS_BROWSER_VM_DATA_DIR");
+        std::env::set_var("ELASTOS_BROWSER_VM_DATA_DIR", tmp.path());
         std::env::set_var("ELASTOS_BROWSER_VM_CROSVM_BIN", &crosvm);
         let seed = tmp.path().join("rootfs.ext4");
         fs::write(&seed, vec![0x5a; 64 * 1024]).unwrap();
@@ -8380,7 +8510,8 @@ mod tests {
         std::env::remove_var("ELASTOS_BROWSER_VM_ROOTFS_PER_LAUNCH");
         // crosvm's create_qcow2, faked: records its call, writes a v3 header.
         let calls = tmp.path().join("crosvm-calls");
-        let crosvm = tmp.path().join("crosvm");
+        fs::create_dir(tmp.path().join("bin")).unwrap();
+        let crosvm = tmp.path().join("bin/crosvm");
         fs::write(
             &crosvm,
             format!(
@@ -8390,6 +8521,9 @@ mod tests {
         )
         .unwrap();
         fs::set_permissions(&crosvm, fs::Permissions::from_mode(0o700)).unwrap();
+        signed_helper_fixture::sign_crosvm(tmp.path());
+        let _data = EnvVarRestore::capture("ELASTOS_BROWSER_VM_DATA_DIR");
+        std::env::set_var("ELASTOS_BROWSER_VM_DATA_DIR", tmp.path());
         std::env::set_var("ELASTOS_BROWSER_VM_CROSVM_BIN", &crosvm);
         let seed = tmp.path().join("image-set/rootfs.ext4");
         fs::create_dir(tmp.path().join("image-set")).unwrap();
@@ -8461,6 +8595,10 @@ mod tests {
 
         // A crosvm that cannot write the overlay fails the launch and leaves none.
         fs::write(&crosvm, "#!/bin/sh\nexit 3\n").unwrap();
+        let error = prepare_launch_rootfs(&paths).unwrap_err();
+        assert!(error.contains("checksum"), "{error}");
+        assert!(!overlay.exists());
+        signed_helper_fixture::sign_crosvm(tmp.path());
         let error = prepare_launch_rootfs(&paths).unwrap_err();
         assert!(error.contains("create_qcow2 failed"), "{error}");
         assert!(!overlay.exists());

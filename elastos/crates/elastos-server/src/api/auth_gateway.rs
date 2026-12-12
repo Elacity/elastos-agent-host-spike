@@ -1993,8 +1993,9 @@ pub fn verify_configured_principal_roots_ready(
     if crate::local_apps::refusal_leaves_elastos_unmade(data_dir) {
         return Ok(Vec::new());
     }
-    let declarations = configured_principal_root_upgrade_declarations(data_dir)?;
-    crate::auth::verify_declared_principal_roots_ready(data_dir, &declarations)
+    crate::auth::reads::configured_principal_roots_ready(data_dir, |protections| {
+        configured_principal_root_upgrade_declarations_from_view(data_dir, protections)
+    })
 }
 
 const MAX_RECOVERY_STATUS_ATTENTION_OBJECTS: usize = 20;
@@ -2057,7 +2058,15 @@ pub(crate) fn migrate_configured_principal_roots_for_update(
 fn configured_principal_root_upgrade_declarations(
     data_dir: &std::path::Path,
 ) -> anyhow::Result<Vec<crate::auth::PrincipalRootUpgradeDeclarationV1>> {
-    let mut protections = crate::auth::load_auth_state(data_dir)?.principal_root_protections;
+    let protections = crate::auth::load_auth_state(data_dir)?.principal_root_protections;
+    configured_principal_root_upgrade_declarations_from_view(data_dir, &protections)
+}
+
+fn configured_principal_root_upgrade_declarations_from_view(
+    data_dir: &std::path::Path,
+    protections: &[PrincipalRootProtectionV1],
+) -> anyhow::Result<Vec<crate::auth::PrincipalRootUpgradeDeclarationV1>> {
+    let mut protections = protections.to_vec();
     protections.sort_by(|left, right| {
         (&left.principal_id, &left.localhost_root)
             .cmp(&(&right.principal_id, &right.localhost_root))
@@ -6811,12 +6820,14 @@ mod tests {
     #[cfg(unix)]
     fn copy_test_auth_root(source: &std::path::Path, destination: &std::path::Path) {
         let state = crate::auth::load_auth_state(source).unwrap();
-        std::fs::create_dir_all(destination.join("identity")).unwrap();
-        std::fs::copy(
-            source.join("identity/device.key"),
-            destination.join("identity/device.key"),
-        )
-        .unwrap();
+        let identity = destination.join("identity");
+        std::fs::create_dir_all(&identity).unwrap();
+        let key = identity.join("device.key");
+        std::fs::copy(source.join("identity/device.key"), &key).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&identity, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        elastos_identity::load_or_create_did(destination).unwrap();
         crate::auth::save_auth_state(destination, &state, None).unwrap();
     }
 

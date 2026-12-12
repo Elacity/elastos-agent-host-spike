@@ -140,7 +140,8 @@ impl ComputeProvider for CrosvmProvider {
             .get_mut(&handle.id)
             .ok_or_else(|| ElastosError::CapsuleNotFound(handle.id.0.clone()))?;
 
-        vm.start(&self.config.crosvm_bin).await?;
+        vm.start(&self.config.crosvm_bin, &self.config.data_dir)
+            .await?;
 
         Ok(())
     }

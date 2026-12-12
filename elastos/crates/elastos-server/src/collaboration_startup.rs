@@ -3965,37 +3965,37 @@ mod tests {
             .with_ansi(false)
             .with_writer(move || Writer(writer.clone()))
             .finish();
-        tracing::subscriber::with_default(subscriber, || {
-            let start = tokio::time::Instant::now();
-            let mut log = CommunityFailureLog::default();
-            for millis in (0..180_000).step_by(1500) {
-                log.observe(
-                    Some("bootstrap join timed out"),
-                    start + Duration::from_millis(millis),
-                );
-            }
-            let logged = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
-            assert_eq!(logged.matches("Community is reconnecting").count(), 3);
-            assert!(log.observe(
-                Some("Community receiver ended"),
-                start + Duration::from_secs(180)
-            ));
-            assert!(log.observe(None, start + Duration::from_secs(181)));
-            let error = anyhow::anyhow!("secret ticket /private/person/key join_timeout");
-            assert_eq!(
-                community_failure_reason(&error, "bootstrap join failed"),
-                "bootstrap join timed out"
+        let _subscriber =
+            crate::isolated_test_subscriber::with_isolated_test_subscriber(subscriber);
+        let start = tokio::time::Instant::now();
+        let mut log = CommunityFailureLog::default();
+        for millis in (0..180_000).step_by(1500) {
+            log.observe(
+                Some("bootstrap join timed out"),
+                start + Duration::from_millis(millis),
             );
-            let busy = anyhow::anyhow!("recovery_busy secret ticket");
-            assert_eq!(
-                community_failure_reason(&busy, "Community rebuild failed"),
-                "Carrier is busy during Community repair"
-            );
-            let logged = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
-            assert!(!logged.contains("secret"));
-            assert!(!logged.contains("/private"));
-            assert_eq!(logged.lines().count(), 5);
-        });
+        }
+        let logged = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+        assert_eq!(logged.matches("Community is reconnecting").count(), 3);
+        assert!(log.observe(
+            Some("Community receiver ended"),
+            start + Duration::from_secs(180)
+        ));
+        assert!(log.observe(None, start + Duration::from_secs(181)));
+        let error = anyhow::anyhow!("secret ticket /private/person/key join_timeout");
+        assert_eq!(
+            community_failure_reason(&error, "bootstrap join failed"),
+            "bootstrap join timed out"
+        );
+        let busy = anyhow::anyhow!("recovery_busy secret ticket");
+        assert_eq!(
+            community_failure_reason(&busy, "Community rebuild failed"),
+            "Carrier is busy during Community repair"
+        );
+        let logged = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+        assert!(!logged.contains("secret"));
+        assert!(!logged.contains("/private"));
+        assert_eq!(logged.lines().count(), 5);
     }
 
     #[derive(Default)]
@@ -4839,6 +4839,7 @@ mod tests {
             ack(0, 0, false),
         ]);
         let (key, _) = generate_keypair();
+        let isolated = crate::isolated_test_subscriber::IsolatedTestSubscriber::carried(subscriber);
         let mut service = start_collaboration_runtime_service(
             root.path(),
             key,
@@ -4847,7 +4848,7 @@ mod tests {
             Arc::new(ProviderRegistry::new()),
             None,
         )
-        .with_subscriber(subscriber)
+        .with_subscriber(isolated.dispatch())
         .await
         .unwrap()
         .unwrap();
@@ -5191,7 +5192,7 @@ mod tests {
             .with_max_level(tracing::Level::INFO)
             .with_writer(move || Writer(writer.clone()))
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = crate::isolated_test_subscriber::with_isolated_test_subscriber(subscriber);
         let (temp, _) = configured_root(true);
         let (key, _) = generate_keypair();
         let (config, bootstrap_node_id, local_ticket) = fix1_profile(temp.path(), &key, role);

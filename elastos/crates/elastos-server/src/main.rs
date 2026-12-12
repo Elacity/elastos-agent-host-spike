@@ -12,6 +12,9 @@ mod gateway_entry;
 mod home_cmd;
 mod identity_cmd;
 mod init_cmd;
+#[cfg(test)]
+#[path = "../../elastos-runtime/src/isolated_test_subscriber.rs"]
+mod isolated_test_subscriber;
 mod localhost_file_migration;
 mod node_cmd;
 #[cfg(all(test, unix))]
@@ -2543,7 +2546,7 @@ pub(crate) async fn create_runtime(
         Some(Arc::new(ComponentProvider::new())),
     );
     runtime
-        .configure_capsule_admission(
+        .configure_home_capsule_admission(
             &data_dir,
             &runtime_config.trusted_keys,
             runtime_config.dev_mode,

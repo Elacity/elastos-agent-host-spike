@@ -55,7 +55,14 @@ try {
       const host = await page.goto(`${origin}/home/`, { waitUntil: 'domcontentloaded' });
       assert.equal(host.status(), 200);
       assert.equal(host.headers()['content-security-policy'], "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; connect-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
-      for (const app of ['home-gui', 'documents', 'library', 'gba-emulator', 'elacity-player']) {
+      // Documents is a typed Bus v2 app; its web projection is a named refusal,
+      // not a generic missing-capsule 404.
+      for (const path of ['/apps/documents/', '/apps/documents/documents.js']) {
+        const removed = await context.request.get(`${origin}${path}`);
+        assert.equal(removed.status(), 404, `${path}: removed web projection status`);
+        assert.equal(await removed.text(), 'web_projection_removed: documents', `${path}: named refusal`);
+      }
+      for (const app of ['home-gui', 'library', 'gba-emulator', 'elacity-player']) {
         try {
           if (app !== 'home-gui') {
             const route = await page.evaluate(async ({ app, token, origin }) => {
@@ -113,17 +120,12 @@ try {
           console.log(`BOUNDARY ${engine} ${app}: origin null; foreign script blocked`);
           await frame.waitForFunction(app => {
             if (app === 'home-gui') return document.body.dataset.homeStatus === 'ready' && !!document.querySelector('#desktop');
-            if (app === 'documents') return !!document.querySelector('#documents-shell') && !document.querySelector('#documents-shell').classList.contains('hidden');
             if (app === 'gba-emulator') return document.body.dataset.emulatorAccessMode === 'shell' && document.body.dataset.emulatorHostMode === 'embedded';
             // Launched with nothing chosen: the Player settles in its neutral
             // state, which names where media comes from (not an error).
             if (app === 'elacity-player') return document.querySelector('#player-status')?.dataset.state === 'info';
             return typeof window.__libraryPerf === 'object' && !!document.querySelector('#library-shell') && !document.querySelector('#library-shell').classList.contains('hidden');
           }, app);
-          if (app === 'documents') {
-            await frame.locator('#new-document').click();
-            await frame.locator('#title-input').waitFor({ state: 'visible' });
-          }
           if (app === 'elacity-player') {
             assert.equal(await frame.locator('#player-status').textContent(), 'Open something from your Library to play it here.');
           }

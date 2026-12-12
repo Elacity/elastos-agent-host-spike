@@ -21,6 +21,7 @@ use wasmtime::component::Component;
 
 const ZIP_URI: &str = "localhost://Users/self/Documents/trip.zip";
 const TAR_URI: &str = "localhost://Users/self/Documents/trip.tar";
+const EXACT_ZIP_URI: &str = "localhost://Users/self/Documents/exact.zip";
 const CORRUPT_RAW_URI: &str = "localhost://Users/self/Documents/corrupt.bin";
 const CORRUPT_ZIP_URI: &str = "localhost://Users/self/Documents/truncated.zip";
 const CORRUPT_TAR_URI: &str = "localhost://Users/self/Documents/bad-checksum.tar";
@@ -753,6 +754,37 @@ fn the_guest_refuses_an_oversize_or_growing_read_without_showing_entries() {
     let text = all_text(&outcome.state.frames[0].nodes).join("\n");
     assert!(text.contains("grew past the cap"), "{text}");
     assert!(!text.contains("late.txt"), "{text}");
+}
+
+#[test]
+fn the_kit_read_limit_accepts_an_exact_cap_archive_and_refuses_one_extra_byte() {
+    let overhead = build_zip(&[("boundary.txt", b"", 0)]).len();
+    let mut payload = vec![b'x'; GUEST_CAP - overhead];
+    let exact = build_zip(&[("boundary.txt", &payload, 0)]);
+    assert_eq!(exact.len(), GUEST_CAP);
+    payload.push(b'x');
+    let over = build_zip(&[("boundary.txt", &payload, 0)]);
+    assert_eq!(over.len(), GUEST_CAP + 1);
+
+    let mut state = state_with(&[(ZIP_URI, over), (EXACT_ZIP_URI, exact)]);
+    // Let both valid objects reach the guest, even though it requests a cap.
+    state.ignore_guest_cap = true;
+    let outcome = run_guest(
+        state,
+        vec![ZIP_URI, EXACT_ZIP_URI],
+        Duration::from_millis(100),
+    );
+    assert_eq!(outcome.ending, Ending::Stopped);
+    let frames = &outcome.state.frames;
+    assert_eq!(frames.len(), 2);
+    assert!(list_items(&frames[0].nodes).is_empty());
+    assert_eq!(
+        all_text(&frames[0].nodes),
+        [format!(
+            "Not shown: {ZIP_URI} sent more than the {GUEST_CAP} bytes asked for; none are used"
+        )],
+    );
+    assert!(list_items(&frames[1].nodes)[0].contains("boundary.txt"));
 }
 
 #[test]

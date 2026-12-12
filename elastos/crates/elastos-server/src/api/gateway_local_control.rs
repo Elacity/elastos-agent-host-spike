@@ -42,7 +42,7 @@ pub(crate) async fn start_gateway_local_control_with_home_url(
     home_url: String,
 ) -> anyhow::Result<GatewayLocalControl> {
     // Resolve fallible release identity before opening listeners or spawning tasks.
-    let binary_sha256 = crate::runtime_control::sha256_file(&std::env::current_exe()?)?;
+    let binary_sha256 = crate::running_executable::RunningExecutable::current()?.sha256;
     let mut secret = [0u8; 32];
     getrandom::getrandom(&mut secret)
         .map_err(|error| anyhow::anyhow!("OS randomness unavailable: {error}"))?;

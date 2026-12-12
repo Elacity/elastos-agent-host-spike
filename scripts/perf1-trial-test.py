@@ -7,6 +7,7 @@ import socket
 import subprocess
 import tempfile
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
 
@@ -16,6 +17,12 @@ spec.loader.exec_module(trial)
 
 
 class TrialFailures(unittest.TestCase):
+    def assert_impostor_listening(self, server, loopback):
+        with socket.socket(server.family) as client:
+            client.settimeout(1)
+            self.assertEqual(client.connect_ex((loopback, server.getsockname()[1])), 0,
+                             "impostor must still accept connections")
+
     def test_listening_impostor(self):
         with socket.socket() as server:
             try:
@@ -25,10 +32,13 @@ class TrialFailures(unittest.TestCase):
                 self.skipTest(str(exc))
             with self.assertRaisesRegex(trial.Failure, "^listening_impostor$"):
                 trial.require_free_port(server.getsockname()[1])
-            self.assertTrue(server.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN))
+            self.assert_impostor_listening(server, "127.0.0.1")
 
     def test_wildcard_listening_impostor(self):
-        for family, wildcard in ((socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::")):
+        for family, wildcard, loopback in (
+            (socket.AF_INET, "0.0.0.0", "127.0.0.1"),
+            (socket.AF_INET6, "::", "::1"),
+        ):
             with self.subTest(wildcard=wildcard):
                 try:
                     with socket.socket(family) as server:
@@ -38,7 +48,7 @@ class TrialFailures(unittest.TestCase):
                         server.listen()
                         with self.assertRaisesRegex(trial.Failure, "^listening_impostor$"):
                             trial.require_free_port(server.getsockname()[1])
-                        self.assertTrue(server.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN))
+                        self.assert_impostor_listening(server, loopback)
                 except OSError as exc:
                     if exc.errno not in (errno.EPERM, errno.EACCES, errno.EAFNOSUPPORT,
                                          errno.EADDRNOTAVAIL, errno.EPROTONOSUPPORT):
@@ -163,6 +173,120 @@ class TrialFailures(unittest.TestCase):
             with patch.object(census, "birth", return_value="born") as birth:
                 self.assertEqual(set(census.snapshot()), {42})
                 birth.assert_called_once_with(42)
+
+    def test_macos_census_attributes_long_checked_provider_path(self):
+        with ExitStack() as stack:
+            folder = stack.enter_context(tempfile.TemporaryDirectory())
+            stack.enter_context(patch.object(trial.sys, "platform", "darwin"))
+            stack.enter_context(patch.object(trial.ctypes, "CDLL"))
+            root = Path(folder).resolve()
+            data = root / ("long-trial-" * 12) / "Library/Application Support/elastos"
+            executable = data / "provider-copies/elastos-provider-fixture/provider"
+            executable.parent.mkdir(parents=True)
+            executable.write_bytes(b"provider fixture")
+            manifest = {"external": {"did-provider": {
+                "platforms": {"darwin-arm64": {"checksum": "sha256:" + trial.digest(executable)}}}}}
+            line = f"42 1 42 12 S {executable}"
+            census = trial.Census()
+
+            def ps(cmd, **kwargs):
+                return line if "-ww" in cmd else line[:79]
+
+            with patch.object(census, "birth", return_value="born"):
+                with patch.object(trial.subprocess, "check_output", side_effect=ps):
+                    rows = census.snapshot()
+            tracker = trial.Processes()
+            tracker.roots[42] = "born"
+            tracker.sample(rows, 1, "idle")
+            trial.attribute_executables(tracker, trial.threading.Lock(), data, root, manifest, "arm64")
+            self.assertEqual(tracker.series[(42, "born")].get("component_candidates"), ["did-provider"])
+
+    def test_linux_census_reads_deleted_executable_link(self):
+        proc_fields = ["S", "1", "42"] + ["0"] * 16 + ["123", "0", "1"]
+        with tempfile.TemporaryDirectory() as folder:
+            proc = Path(folder)
+            entry = proc / "42"
+            entry.mkdir()
+            (entry / "status").write_text("VmRSS: 5 kB\n")
+            executable = proc / "did-provider"
+            (entry / "exe").symlink_to(f"{executable} (deleted)")
+            boot_id = proc / "boot_id"
+            boot_id.write_text("boot")
+            paths = {"/proc": proc, "/proc/sys/kernel/random/boot_id": boot_id}
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(trial, "Path", side_effect=paths.__getitem__))
+                stack.enter_context(patch.object(trial.sys, "platform", "linux"))
+                census = trial.Census()
+                stack.enter_context(patch.object(census, "linux_stat", return_value=proc_fields))
+                self.assertEqual(census.snapshot()[42].name, str(executable))
+
+    def test_missing_executable_sample_keeps_last_known_path(self):
+        tracker = trial.Processes()
+        tracker.roots[42] = "born"
+        tracker.sample({42: trial.Process(1, 42, "born", 9, None, "/bin/provider")}, 1, "idle")
+        tracker.sample({42: trial.Process(1, 42, "born", 9, None, "")}, 2, "idle")
+        self.assertEqual(tracker.series[(42, "born")]["_executable"], "/bin/provider")
+
+    def test_startup_receipt_keeps_only_selected_generation_markers(self):
+        with tempfile.TemporaryDirectory() as folder:
+            data = Path(folder)
+            log = data / "update-controller/runtime.log"
+            log.parent.mkdir()
+            log.write_text(
+                "=== Home; generation earlier; unix time 1 ===\n"
+                "walletconnect-local-exit helper from /private/earlier\n"
+                "=== Home; generation trial; unix time 2 ===\n"
+                "[gateway] ElastOS 2.0.1 starting on 127.0.0.1:1234\n"
+                "chain-provider capsule from /private/chain\n"
+                "browser-local-exit helper from /private/browser\n"
+                "Skipping media-provider due to private config\n"
+                "collaboration startup: starting Carrier\n"
+                "Carrier node online (P2P + gossip)\n"
+                "=== Home; generation later; unix time 3 ===\n"
+                "Failed to spawn chain-provider: private error\n",
+                encoding="utf-8")
+
+            def startup(generation):
+                return trial.startup_evidence(
+                    data, {"processes": []}, {}, "aarch64", set(), 32, generation=generation)
+
+            evidence = startup("trial")
+            self.assertEqual(evidence["log_section"], {
+                "generation": "trial",
+                "markers": [
+                    {"event": "gateway_started"},
+                    {"event": "provider_started", "role": "chain-provider"},
+                    {"event": "local_exit_started", "role": "browser-local-exit"},
+                    {"event": "provider_skipped", "role": "media-provider"},
+                    {"event": "carrier_starting_in_host"},
+                    {"event": "carrier_online_in_host"},
+                ],
+            })
+            self.assertEqual(evidence["local_exit_log_order"], ["browser-local-exit"])
+            self.assertEqual(evidence["provider_results"]["chain-provider"]["state"], "failed")
+            for marker in ("gateway_started", "carrier_starting_in_host", "carrier_online_in_host"):
+                self.assertIs(evidence[marker], True)
+                self.assertIs(startup("earlier")[marker], False)
+            self.assertIsNone(startup("missing")["log_section"])
+            self.assertIsNone(startup(None)["log_section"])
+
+    def test_provider_exit_after_spawn(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                subprocess.Popen(["/bin/cat"], stdin=subprocess.PIPE,
+                                 stdout=subprocess.DEVNULL) as child:
+            tracker = trial.Processes()
+            tracker.roots[child.pid] = "fixture-birth"
+            # Model census rows around a real child lifetime. The sandbox may
+            # refuse the platform census command, but permits this child.
+            self.assertIsNone(child.poll())
+            tracker.sample({child.pid: trial.Process(1, child.pid, "fixture-birth", 9, None,
+                                                      "chain-provider")}, 1, "startup")
+            child.communicate(timeout=5)
+            self.assertEqual(child.returncode, 0)
+            tracker.sample({}, 32, "idle")
+            startup = trial.startup_evidence(Path(folder), tracker.report(), {}, "aarch64", set(), 32)
+            self.assertEqual(startup["provider_results"]["chain-provider"],
+                             dict(state="failed", reason="process_exited_before_idle_end"))
 
     def test_untrusted_signer(self):
         denial = subprocess.CompletedProcess([], 1, b"", b"bundle_signature_not_accepted")

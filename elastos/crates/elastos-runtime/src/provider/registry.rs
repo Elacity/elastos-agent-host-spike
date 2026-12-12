@@ -967,8 +967,7 @@ impl ProviderRegistry {
     }
 
     /// Engine status: how the running local engine is kept from host
-    /// networking. `Unavailable` reports a Linux host that refused the engine
-    /// its private network namespace; `None` means no engine is running.
+    /// networking; `None` means no engine is running.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub async fn local_engine_network_isolation(
         &self,

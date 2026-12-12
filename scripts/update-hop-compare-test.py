@@ -2965,6 +2965,42 @@ class CliFixtureTests(unittest.TestCase):
                     observer.cli_url_bytes("https://github.com/asset", 6)
                 self.assertTrue(error.closed)
 
+    def test_rollback_release_snapshot_ignores_live_writes_but_detects_release_changes(self):
+        with tempfile.TemporaryDirectory(dir=self.root) as temporary:
+            home = Path(temporary)
+            data = home / observer.CLI_DATA
+            release_files = (home / ".local/bin/elastos", data / "components.json", data / "sources.json",
+                             data / "model-catalog.json", data / "installation/release.json",
+                             data / observer.CLI_PUBLISHER / "release-head.json", data / "releases/cids.json",
+                             data / "capsules/system/index.html", data / "bin/localhost-provider",
+                             home / ".local/bin/.elastos.update-rollback/runtime_binary")
+            live_files = (data / "update-controller/runtime.log", data / "state/background.json")
+            for path in (*release_files, *live_files):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"original")
+
+            before = observer.cli_rollback_release_snapshot(home)
+            for path in live_files:
+                path.write_bytes(b"background write")
+            self.assertEqual(observer.cli_rollback_release_snapshot(home), before)
+
+            for path in release_files:
+                with self.subTest(path=path.relative_to(home)):
+                    replacement = path.with_suffix(".replacement")
+                    replacement.write_bytes(b"wrong release")
+                    replacement.replace(path)
+                    try:
+                        self.assertNotEqual(observer.cli_rollback_release_snapshot(home), before)
+                    finally:
+                        path.write_bytes(b"original")
+                    self.assertEqual(observer.cli_rollback_release_snapshot(home), before)
+
+            journal = home / ".local/bin/.elastos.update-journal.json"
+            journal.write_bytes(b"unexpected journal")
+            self.assertNotEqual(observer.cli_rollback_release_snapshot(home), before)
+            journal.unlink()
+            self.assertEqual(observer.cli_rollback_release_snapshot(home), before)
+
     def test_check_result_requires_the_system_updates_refusals_no_new_provider_warnings_and_undo(self):
         installer_status = ("ElastOS 0.8.0-alpha.10 needs the install command once; this Home cannot apply it itself. "
                             "Your current version is unchanged. Run this once: curl -fsSL 'https://publisher.invalid/install.sh' | bash")
@@ -2982,8 +3018,11 @@ class CliFixtureTests(unittest.TestCase):
                                               "installer-offer": {"current_version": "0.8.0-alpha.9", "changes": "Fixture unknown-kind"},
                                               "installer-required": {"current_version": "0.8.0-alpha.9", "status": installer_status},
                                               "next-updated": {"current_version": "0.8.0-alpha.10"}}},
-                        "undo": {"status": "passed", "version": pinned,
-                                 "refused_plain_update": {"exit": 1}, "rollback": {"exit": 0}}}}},
+                        "undo": {"status": "passed", "version": "0.8.0-alpha.9", "from": "0.8.0-alpha.10",
+                                 "refused_plain_update": {"exit": 1}, "rollback": {"exit": 0},
+                                 "refused_pre_records": {"exit": 1, "timed_out": False, "version": pinned,
+                                     "boundary": "update required: this Home's release predates signed capsule records",
+                                     "release_files_unchanged": True, "home_kept": True}}}}},
                               "m2-discovery": {"checks": {**json.loads(json.dumps(refusals)), observer.CLI_INSTALLER_CASE: {"status": "passed"},
                                                           observer.CLI_UBUNTU_CASE: {"status": "passed", "home": {"authenticated_health": True},
                                                                                      "update": {"from": "0.8.0-alpha.9", "to": "0.8.0-alpha.10"}}}}}}
@@ -2991,6 +3030,8 @@ class CliFixtureTests(unittest.TestCase):
         verdict = observer.cli_check_result(result(), linux)
         self.assertEqual((verdict["from"], verdict["to"], verdict["next"]), ("0.8.0-alpha.8", "0.8.0-alpha.9", "0.8.0-alpha.10"))
         self.assertEqual((verdict["cli_installer_required"], verdict["system_installer_required"]), (observer.CLI_INSTALLER_CASE,) * 2)
+        self.assertEqual(verdict["undo"], {"version": "0.8.0-alpha.9", "plain_update_refused": True,
+                                          "pre_records_rollback_refused": "0.8.0-alpha.8"})
         # From 0.8.0-alpha.7 on, a published System installs changed support (#246), by version
         # precedence rather than text; an older pin cannot pass the journey at all.
         for pinned, installs in (("0.8.0-alpha.7", True), ("0.8.0-alpha.10", True), ("0.8.0", True),
@@ -3031,6 +3072,14 @@ class CliFixtureTests(unittest.TestCase):
                   "no Undo": lambda value: home(value).pop("undo"),
                   "published System installed another release": lambda value: home(value)["system"]["published_system"].update(to="0.8.0-alpha.10"),
                   "Undo to another release": lambda value: home(value)["undo"].update(version="0.8.0-alpha.7"),
+                  "Undo from another release": lambda value: home(value)["undo"].update(**{"from": "0.8.0-alpha.9"}),
+                  "pre-records rollback skipped": lambda value: home(value)["undo"].pop("refused_pre_records"),
+                  "pre-records rollback applied": lambda value: home(value)["undo"]["refused_pre_records"].update(exit=0),
+                  "pre-records rollback timed out": lambda value: home(value)["undo"]["refused_pre_records"].update(timed_out=True),
+                  "wrong refusal target": lambda value: home(value)["undo"]["refused_pre_records"].update(version="0.8.0-alpha.9"),
+                  "wrong refusal message": lambda value: home(value)["undo"]["refused_pre_records"].update(boundary="busy"),
+                  "pre-records rollback changed release files": lambda value: home(value)["undo"]["refused_pre_records"].update(release_files_unchanged=False),
+                  "pre-records rollback restarted Home": lambda value: home(value)["undo"]["refused_pre_records"].update(home_kept=False),
                   "plain downgrade applied": lambda value: home(value)["undo"]["refused_plain_update"].update(exit=0),
                   "tampered offer applied": lambda value: home(value)["system"]["stages"]["refused"].update(current_version="0.8.0-alpha.10"),
                   "next release not applied": lambda value: home(value)["system"]["stages"]["next-updated"].update(current_version="0.8.0-alpha.9"),

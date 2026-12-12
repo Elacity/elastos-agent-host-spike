@@ -22,6 +22,8 @@ pub mod capsule;
 pub mod handler;
 pub mod inspect;
 pub mod invoke;
+#[cfg(test)]
+mod isolated_test_subscriber;
 pub mod messaging;
 pub mod primitives;
 pub mod provider;

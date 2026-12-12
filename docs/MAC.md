@@ -98,6 +98,13 @@ Runtime uses the saved path for each launch. Existing local Home configurations
 receive the saved path when you run `elastos setup`. After an upgrade, run
 `elastos setup` before opening Browser if the configuration needs this path.
 
+For a guest-file overlay, set `ELASTOS_DEBUGFS_BIN` to one absolute executable
+path named by `install_path` and `binary_path` in the installed signed release's
+`debugfs` component (normally
+`~/Library/Application Support/elastos/bin/debugfs`). Install a release with
+executable pins first. The supervisor checks the configured path
+and executable bytes against that release before each start.
+
 The Browser capsule is VM-backed on Mac. A clean Browser setup needs these
 artifacts in the source-home data dir before Browser VM proof can be claimed:
 

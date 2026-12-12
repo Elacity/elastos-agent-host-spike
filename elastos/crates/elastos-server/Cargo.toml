@@ -14,6 +14,7 @@ exit-provider = { path = "../../../capsules/exit-provider", default-features = f
 elastos-runtime = { path = "../elastos-runtime" }
 elastos-bundle-identity = { path = "../elastos-bundle-identity" }
 elastos-common = { path = "../elastos-common" }
+elastos-namespace = { path = "../elastos-namespace" }
 elastos-storage = { path = "../elastos-storage" }
 elastos-compute = { path = "../elastos-compute" }
 elastos-tls = { path = "../elastos-tls" }

@@ -34,6 +34,7 @@ name = "archive-bus2-guest"
 version = "0.1.0"
 dependencies = [
  "archive-viewer",
+ "capsule-kit-guest",
  "elastos-frame-rules",
  "serde",
  "serde_json",

@@ -28,7 +28,7 @@ class CurrentPlantAnchors(unittest.TestCase):
         plants = runpy.run_path(str(here / 'engine_owner_plants.py'))['PLANTS']
         required = {
             'r33-hosted-prune', 'r27-start-vacant-slot', 'r27-prune-sockets',
-            'r27-prune-admitted', 'r27-refresh-vacant-slot',
+            'r27-prune-admitted', 'r27-refresh-vacant-slot', 'engine-netns-confirm',
         }
         self.assertTrue(required.issubset({plant['name'] for plant in plants}))
         sources = {}

@@ -314,7 +314,7 @@ CASES = [
     (
         "a frame is drawn before the credential check",
         "guests/photo/src/lib.rs",
-        [("                check_credential(&read.bytes)?;\n                draw(&read).await?;", "                draw(&read).await?;\n                check_credential(&read.bytes)?;")],
+        [("            check_credential(&read.bytes)?;\n            draw(&read).await?;", "            draw(&read).await?;\n            check_credential(&read.bytes)?;")],
         [("credentials", "another_signer_or_another_key_is_refused")],
     ),
     (

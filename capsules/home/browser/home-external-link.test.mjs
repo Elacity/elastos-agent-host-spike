@@ -308,11 +308,11 @@ test('an offline presence hint requires a redeemable check id', () => {
 });
 
 for (const [label, bytes, target] of [
-  ['text', new TextEncoder().encode('Hello Alma'), 'documents'],
+  ['text', new TextEncoder().encode('Hello Alma'), 'library'],
   ['PNG', Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10), 'library'],
   ['PDF', new TextEncoder().encode('%PDF-1.7\n'), 'library'],
   ['binary controls', Uint8Array.of(1, 2, 3), 'library'],
-]) test(`local ${label} opens in ${target}`, async () => {
+]) test(`shared local ${label} opens in ${target}`, async () => {
   const { openHomeSharedFile } = await import('./home-external-link.js');
   assert.equal(typeof openHomeSharedFile, 'function');
   const opens = [], reads = [];
@@ -324,7 +324,7 @@ for (const [label, bytes, target] of [
     openTarget: async (...args) => opens.push(args),
   });
   assert.equal(reads[0].path, `/content/${cid}`);
-  assert.deepEqual(opens, [[target, { query: { cid, ...(target === 'documents' ? { uri, view: 'read' } : {}) } }]]);
+  assert.deepEqual(opens, [[target, { query: { cid } }]]);
 });
 
 test('shared file sheet uses the byte count shown in a Chat post', () => {
@@ -368,15 +368,14 @@ test('a Chat post file name rides along as a title only, never in the check', as
   }
 });
 
-test('Home passes the cleaned name to Documents and Library and never lets it pick the app', async () => {
+test('Home passes the cleaned name to Library for shared files and never lets it pick the app', async () => {
   const { openHomeSharedFile, sharedFileName } = await import('./home-external-link.js');
-  for (const [bytes, target] of [['Hello', 'documents'], ['%PDF-1.7', 'library']]) {
+  for (const bytes of ['Hello', '%PDF-1.7']) {
     for (const [name, expected] of [['report.pdf', 'report.pdf'], ['notes.txt', 'notes.txt'], ['../a', undefined], ['', undefined]]) {
       const opens = [];
       await openHomeSharedFile({ cid, uri, name }, {
         fetchLocal: async () => new Response(bytes), openTarget: async (...args) => opens.push(args) });
-      assert.equal(opens[0][0], target, `${name} must not change the app`);
-      assert.equal(opens[0][1].query.name, expected);
+      assert.deepEqual(opens, [['library', { query: expected ? { cid, name: expected } : { cid } }]], `${name} must not change the app`);
     }
   }
   assert.equal(sharedFileName(' .\u001b.hidden '), 'hidden');

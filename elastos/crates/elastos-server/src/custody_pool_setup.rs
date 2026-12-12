@@ -923,7 +923,7 @@ pub async fn finish_interrupted_local_node_changes(data_dir: &Path) {
         Ok(())
     })();
     if let Err(error) = finished {
-        tracing::debug!(error = %format!("{error:#}"), "an interrupted custody node change stays");
+        tracing::debug!(error = %format!("{error:#}"), "custody cleanup did not complete; any remaining interrupted custody node change stays");
     }
 }
 
@@ -1109,6 +1109,12 @@ fn removal_tombstone(data_dir: &Path, root_path: &str) -> PathBuf {
 
 /// Every removal tombstone on disk, with the root it was.
 fn removal_tombstones(data_dir: &Path) -> anyhow::Result<Vec<(String, PathBuf)>> {
+    let base = crate::protected_content_runtime::custody_provider_base(data_dir);
+    match std::fs::symlink_metadata(&base) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error).context("custody provider folder cannot be listed"),
+    }
     let mut found = Vec::new();
     let inactive = removal_tombstone(
         data_dir,
@@ -1120,8 +1126,7 @@ fn removal_tombstones(data_dir: &Path) -> anyhow::Result<Vec<(String, PathBuf)>>
             inactive,
         ));
     }
-    let pools = crate::protected_content_runtime::custody_provider_base(data_dir)
-        .join(crate::protected_content_runtime::custody_pool_roots_dir()?);
+    let pools = base.join(crate::protected_content_runtime::custody_pool_roots_dir()?);
     let entries = match std::fs::read_dir(&pools) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(found),
@@ -2878,6 +2883,28 @@ pub(crate) mod tests {
             _ => panic!("optional custody provider absence must leave the node undecided"),
         }
         assert!(local_node_path(&data_dir).is_file());
+    }
+
+    #[cfg(not(feature = "product-bundle"))]
+    #[tokio::test]
+    async fn feature_off_removal_preserves_tombstone() {
+        let temp = safe_ancestor_tempdir();
+        let data_dir = data_dir(&temp);
+        let write = crate::custody_consent::lock_custody_writes().await;
+        assert!(!finish_local_node_removal(&write, &data_dir).unwrap());
+
+        let base = crate::protected_content_runtime::custody_provider_base(&data_dir);
+        let tombstone = base.join("inactive.removing");
+        std::fs::create_dir_all(&tombstone).unwrap();
+        let error = finish_local_node_removal(&write, &data_dir).unwrap_err();
+        assert!(format!("{error:#}").contains("product-bundle"), "{error:#}");
+        assert!(tombstone.is_dir());
+
+        std::fs::remove_dir(&tombstone).unwrap();
+        std::fs::remove_dir(&base).unwrap();
+        std::os::unix::fs::symlink(data_dir.join("missing"), &base).unwrap();
+        let error = finish_local_node_removal(&write, &data_dir).unwrap_err();
+        assert!(format!("{error:#}").contains("product-bundle"), "{error:#}");
     }
 
     const STORAGE: &[&str] = &["chain", "custody", "ipfs"];

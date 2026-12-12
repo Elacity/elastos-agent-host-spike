@@ -40,6 +40,7 @@ pub struct Child {
     pub process: ForkChild,
     pub payload_generation: (u32, u64),
     /// Linux engines start only with a confirmed private network namespace.
+    /// Runtime confirms private Linux network isolation before accepting an engine.
     pub network: super::engine_plan::NetworkIsolation,
     pub to_child: OwnedFd,
     pub from_child: OwnedFd,

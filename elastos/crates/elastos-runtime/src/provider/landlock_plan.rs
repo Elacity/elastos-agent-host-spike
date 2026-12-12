@@ -976,7 +976,8 @@ fn build_for_arch(
                 }
                 // macOS probe X4's Metal bundle, X5 and X6 have no Linux path decision.
                 r#"(allow file-read* (regex "^/System/Library/Extensions/AGXMetal[A-Za-z0-9_]+\\.bundle(/.*)?$"))"#
-                | r#"(allow iokit-open-user-client (iokit-user-client-class "AGXDeviceUserClient") (iokit-user-client-class "IOSurfaceRootUserClient"))"#
+                | r#"(allow file-read* (subpath "/System/Library/Extensions/AppleParavirtGPUMetalIOGPUFamily.bundle"))"#
+                | r#"(allow iokit-open-user-client (iokit-user-client-class "AGXDeviceUserClient") (iokit-user-client-class "IOSurfaceRootUserClient") (iokit-user-client-class "IOGPUDeviceUserClient"))"#
                 | r#"(allow mach-lookup (global-name "com.apple.MTLCompilerService"))"#
                     if matches!(provider, RuntimeProviderId::Model) => {}
                 _ => return Err(format!("Landlock has no path decision for {form}")),
@@ -1219,7 +1220,7 @@ pub(super) fn build_path_allow_plan(
             root_ino.push(root.ino);
         }
     }
-    if admitted.admits("bound-executable") {
+    if admitted.admits("bound-executable") || matches!(provider, RuntimeProviderId::Worker) {
         if !executable.is_absolute() {
             return Err(
                 "provider start is refused: the provider executable path is not absolute"
@@ -1461,6 +1462,7 @@ mod tests {
             Localhost => "LOCALHOST_PROVIDER",
             Object => "OBJECT_PROVIDER",
             Chain => "CHAIN_PROVIDER",
+            Worker => "COMPONENT_WORKER",
         };
         if users.contains(name) {
             result.extend(paths(lab_section(
@@ -1583,6 +1585,7 @@ mod tests {
                 Localhost => "localhost-provider",
                 Object => "object-provider",
                 Chain => "chain-provider",
+                Worker => "elastos-component-worker",
             };
             let fixture = format!(
                 "{}/../../../capsules/{name}/tests/fixtures/confine/declared-rights.json",

@@ -1,7 +1,7 @@
 //! Share catalog types, provenance attestation, and channel head signing.
 
 use crate::crypto::{decode_did_key, encode_did_key};
-use crate::ipfs::{collect_files_for_ipfs, find_viewer_dir};
+use crate::ipfs::collect_files_for_ipfs;
 use crate::sources::default_data_dir;
 use ed25519_dalek::Signer;
 use elastos_runtime::signature;
@@ -163,8 +163,8 @@ struct ViewerEntrypoint {
     name: std::ffi::OsString,
 }
 
-/// Checks that the installed viewer has a usable web entrypoint in its
-/// `capsule.json` (`browser/index.html` for Documents).
+/// Checks that the installed viewer has a usable `.html` web entrypoint in
+/// its `capsule.json`. A component entrypoint is not a page.
 #[cfg(unix)]
 pub fn check_viewer_entrypoint(viewer_dir: &std::path::Path) -> anyhow::Result<()> {
     open_viewer_entrypoint(viewer_dir).map(|_| ())
@@ -205,6 +205,13 @@ fn open_viewer_entrypoint(viewer_dir: &std::path::Path) -> anyhow::Result<Viewer
     let name = parts
         .pop()
         .ok_or_else(|| anyhow::anyhow!("viewer entrypoint is empty"))?;
+    let html_entrypoint = std::path::Path::new(&name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("html"));
+    if !html_entrypoint {
+        anyhow::bail!("viewer entrypoint must be an .html file: {entrypoint}");
+    }
     let mut web_root = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
@@ -445,50 +452,25 @@ fn copy_viewer_file(
     )?)
 }
 
-pub fn build_share_bundle(
-    input_path: &std::path::Path,
-    share_id: &str,
-    version: u64,
-    prev_cid: Option<&str>,
-    author_did: Option<&str>,
-) -> anyhow::Result<(tempfile::TempDir, ShareMeta)> {
-    let viewer_dir = find_viewer_dir("documents")?;
-    build_share_bundle_with_viewer_dir(
-        input_path,
-        share_id,
-        version,
-        prev_cid,
-        author_did,
-        &viewer_dir,
-    )
+fn markdown_extension(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
 }
 
-pub fn build_share_bundle_with_viewer_dir(
+/// Copies the Markdown inputs into the bundle and refuses a file that is not
+/// UTF-8. The returned pairs are the bundle-relative path and the file text.
+/// The content digest covers these files only.
+fn copy_share_markdown(
     input_path: &std::path::Path,
-    share_id: &str,
-    version: u64,
-    prev_cid: Option<&str>,
-    author_did: Option<&str>,
-    viewer_dir: &std::path::Path,
-) -> anyhow::Result<(tempfile::TempDir, ShareMeta)> {
+    bundle_dir: &std::path::Path,
+) -> anyhow::Result<Vec<(String, String)>> {
     if !input_path.exists() {
         anyhow::bail!("Share path not found: {}", input_path.display());
     }
-
-    let bundle_dir = tempfile::Builder::new()
-        .prefix("elastos-share-")
-        .tempdir()?;
-
-    copy_viewer_entrypoint(viewer_dir, bundle_dir.path())?;
-
     let mut markdown_paths = Vec::new();
     if input_path.is_file() {
-        let is_markdown = input_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.eq_ignore_ascii_case("md"))
-            .unwrap_or(false);
-        if !is_markdown {
+        if !markdown_extension(input_path) {
             anyhow::bail!(
                 "Single-file share supports Markdown files only (.md). Got: {}",
                 input_path.display()
@@ -499,42 +481,51 @@ pub fn build_share_bundle_with_viewer_dir(
                 .parent()
                 .unwrap_or_else(|| std::path::Path::new(".")),
             input_path,
-            bundle_dir.path(),
+            bundle_dir,
         )?);
     } else {
         let mut files = Vec::new();
         collect_files_for_ipfs(input_path, input_path, &mut files)?;
         for rel in files {
-            if rel
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.eq_ignore_ascii_case("md"))
-                .unwrap_or(false)
-            {
+            if markdown_extension(&rel) {
                 let src = input_path.join(&rel);
-                markdown_paths.push(copy_markdown_file(input_path, &src, bundle_dir.path())?);
+                markdown_paths.push(copy_markdown_file(input_path, &src, bundle_dir)?);
             }
         }
     }
-
     markdown_paths.sort();
     if markdown_paths.is_empty() {
         anyhow::bail!("No Markdown files found in {}", input_path.display());
     }
-
-    let mut digest_files = Vec::with_capacity(markdown_paths.len());
-    for rel in &markdown_paths {
-        let bytes = std::fs::read(bundle_dir.path().join(rel))?;
-        digest_files.push((rel.clone(), bytes));
+    let mut copied = Vec::with_capacity(markdown_paths.len());
+    for rel in markdown_paths {
+        let bytes = std::fs::read(bundle_dir.join(&rel))?;
+        let text = String::from_utf8(bytes)
+            .map_err(|_| anyhow::anyhow!("Markdown is not valid UTF-8: {rel}"))?;
+        copied.push((rel, text));
     }
+    Ok(copied)
+}
+
+fn write_share_metadata(
+    bundle_dir: &std::path::Path,
+    files: &[(String, String)],
+    share_id: &str,
+    version: u64,
+    prev_cid: Option<&str>,
+    author_did: Option<&str>,
+) -> anyhow::Result<ShareMeta> {
+    let digest_files: Vec<(String, Vec<u8>)> = files
+        .iter()
+        .map(|(path, text)| (path.clone(), text.as_bytes().to_vec()))
+        .collect();
     let content_digest = compute_content_digest(&digest_files)?;
     let created_at = now_unix_secs();
-
+    let paths: Vec<&str> = files.iter().map(|(path, _)| path.as_str()).collect();
     std::fs::write(
-        bundle_dir.path().join("_files.json"),
-        serde_json::to_string_pretty(&markdown_paths)? + "\n",
+        bundle_dir.join("_files.json"),
+        serde_json::to_string_pretty(&paths)? + "\n",
     )?;
-
     let capsule_json = serde_json::json!({
         "schema": elastos_common::SCHEMA_V1,
         "version": "0.1.0",
@@ -549,10 +540,9 @@ pub fn build_share_bundle_with_viewer_dir(
         "permissions": { "storage": [], "messaging": [] }
     });
     std::fs::write(
-        bundle_dir.path().join("capsule.json"),
+        bundle_dir.join("capsule.json"),
         serde_json::to_string_pretty(&capsule_json)? + "\n",
     )?;
-
     let meta = ShareMeta {
         schema: "elastos.share.meta/v1".to_string(),
         share_id: share_id.to_string(),
@@ -563,10 +553,63 @@ pub fn build_share_bundle_with_viewer_dir(
         author_did: author_did.map(|s| s.to_string()),
     };
     std::fs::write(
-        bundle_dir.path().join("_share.json"),
+        bundle_dir.join("_share.json"),
         serde_json::to_string_pretty(&meta)? + "\n",
     )?;
+    Ok(meta)
+}
 
+pub fn build_share_bundle(
+    input_path: &std::path::Path,
+    share_id: &str,
+    version: u64,
+    prev_cid: Option<&str>,
+    author_did: Option<&str>,
+) -> anyhow::Result<(tempfile::TempDir, ShareMeta)> {
+    if !input_path.exists() {
+        anyhow::bail!("Share path not found: {}", input_path.display());
+    }
+    let bundle_dir = tempfile::Builder::new()
+        .prefix("elastos-share-")
+        .tempdir()?;
+    let files = copy_share_markdown(input_path, bundle_dir.path())?;
+    let page = crate::documents::documents_static_share_page(&files)?;
+    std::fs::write(bundle_dir.path().join("index.html"), page)?;
+    let meta = write_share_metadata(
+        bundle_dir.path(),
+        &files,
+        share_id,
+        version,
+        prev_cid,
+        author_did,
+    )?;
+    Ok((bundle_dir, meta))
+}
+
+pub fn build_share_bundle_with_viewer_dir(
+    input_path: &std::path::Path,
+    share_id: &str,
+    version: u64,
+    prev_cid: Option<&str>,
+    author_did: Option<&str>,
+    viewer_dir: &std::path::Path,
+) -> anyhow::Result<(tempfile::TempDir, ShareMeta)> {
+    if !input_path.exists() {
+        anyhow::bail!("Share path not found: {}", input_path.display());
+    }
+    let bundle_dir = tempfile::Builder::new()
+        .prefix("elastos-share-")
+        .tempdir()?;
+    copy_viewer_entrypoint(viewer_dir, bundle_dir.path())?;
+    let files = copy_share_markdown(input_path, bundle_dir.path())?;
+    let meta = write_share_metadata(
+        bundle_dir.path(),
+        &files,
+        share_id,
+        version,
+        prev_cid,
+        author_did,
+    )?;
     Ok((bundle_dir, meta))
 }
 
@@ -1151,6 +1194,169 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("symlink"), "{err}");
         assert!(!bundle.path().join("assets/leak.js").exists());
+    }
+
+    fn bundle_rel_paths(dir: &std::path::Path) -> Vec<String> {
+        let mut out = Vec::new();
+        fn walk(base: &std::path::Path, dir: &std::path::Path, out: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(base, &path, out);
+                } else {
+                    out.push(
+                        path.strip_prefix(base)
+                            .unwrap()
+                            .to_string_lossy()
+                            .replace('\\', "/"),
+                    );
+                }
+            }
+        }
+        walk(dir, dir, &mut out);
+        out.sort();
+        out
+    }
+
+    fn assert_static_share_page(html: &str) {
+        assert!(html.contains("default-src 'none'"), "{html}");
+        assert!(html.contains("<!doctype html>"), "{html}");
+        assert!(!html.contains("<script"), "{html}");
+        assert!(!html.as_bytes().windows(4).any(|bytes| bytes == b"\0asm"));
+    }
+
+    #[test]
+    fn share_of_markdown_writes_static_html_and_no_capsule_files() {
+        let input = tempfile::tempdir().unwrap();
+        let note = "# Hello\n\n<script>alert(1)</script>\n";
+        std::fs::write(input.path().join("note.md"), note).unwrap();
+        std::fs::write(input.path().join("evil.js"), "export {}").unwrap();
+        std::fs::write(input.path().join("Cargo.toml"), "[package]\n").unwrap();
+        std::fs::write(input.path().join("documents.component.wasm"), b"\0asmjunk").unwrap();
+        std::fs::create_dir_all(input.path().join("icons")).unwrap();
+        std::fs::write(input.path().join("icons/icon.png"), b"\x89PNG").unwrap();
+        std::fs::write(input.path().join("capsule.json"), "{\"entrypoint\":\"x\"}").unwrap();
+        std::fs::create_dir_all(input.path().join("src")).unwrap();
+        std::fs::write(input.path().join("src/lib.rs"), "fn main() {}\n").unwrap();
+
+        let (bundle, meta) = build_share_bundle(
+            &input.path().join("note.md"),
+            "notes",
+            3,
+            Some(TEST_CIDV1),
+            Some("did:key:z6Mkauthor"),
+        )
+        .unwrap();
+        assert_eq!(
+            bundle_rel_paths(bundle.path()),
+            vec![
+                "_files.json".to_string(),
+                "_share.json".to_string(),
+                "capsule.json".to_string(),
+                "index.html".to_string(),
+                "note.md".to_string(),
+            ]
+        );
+        let html = std::fs::read_to_string(bundle.path().join("index.html")).unwrap();
+        assert_static_share_page(&html);
+        assert!(html.contains("<h1>Hello</h1>"), "{html}");
+        assert!(
+            html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"),
+            "{html}"
+        );
+        assert!(!html.contains("<h2>note.md</h2>"), "{html}");
+        let capsule: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(bundle.path().join("capsule.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(capsule["entrypoint"], "index.html");
+        assert_eq!(capsule["role"], "content");
+        assert_eq!(capsule["type"], "data");
+        assert!(!capsule.to_string().contains("documents.component.wasm"));
+        let listed: Vec<String> = serde_json::from_str(
+            &std::fs::read_to_string(bundle.path().join("_files.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(listed, vec!["note.md".to_string()]);
+        let stored: ShareMeta = serde_json::from_str(
+            &std::fs::read_to_string(bundle.path().join("_share.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stored, meta);
+        assert_eq!(meta.version, 3);
+        assert_eq!(meta.prev.as_deref(), Some(TEST_CIDV1));
+        assert_eq!(meta.author_did.as_deref(), Some("did:key:z6Mkauthor"));
+        let digest =
+            compute_content_digest(&[("note.md".to_string(), note.as_bytes().to_vec())]).unwrap();
+        assert_eq!(meta.content_digest, digest);
+
+        let docs = tempfile::tempdir().unwrap();
+        std::fs::write(docs.path().join("a&b.md"), "# A\n").unwrap();
+        std::fs::write(docs.path().join("c.md"), "# C\n").unwrap();
+        std::fs::write(docs.path().join("skip.js"), "nope").unwrap();
+        std::fs::create_dir_all(docs.path().join("icons")).unwrap();
+        std::fs::write(docs.path().join("icons/icon.png"), b"png").unwrap();
+        let (bundle, meta) = build_share_bundle(docs.path(), "docs", 1, None, None).unwrap();
+        assert_eq!(
+            bundle_rel_paths(bundle.path()),
+            vec![
+                "_files.json".to_string(),
+                "_share.json".to_string(),
+                "a&b.md".to_string(),
+                "c.md".to_string(),
+                "capsule.json".to_string(),
+                "index.html".to_string(),
+            ]
+        );
+        let html = std::fs::read_to_string(bundle.path().join("index.html")).unwrap();
+        assert_static_share_page(&html);
+        assert!(html.contains("<h2>a&amp;b.md</h2>"), "{html}");
+        assert!(html.contains("<h2>c.md</h2>"), "{html}");
+        assert!(html.contains("<h1>A</h1>"), "{html}");
+        assert!(html.contains("<h1>C</h1>"), "{html}");
+        let digest = compute_content_digest(&[
+            ("a&b.md".to_string(), b"# A\n".to_vec()),
+            ("c.md".to_string(), b"# C\n".to_vec()),
+        ])
+        .unwrap();
+        assert_eq!(meta.content_digest, digest);
+    }
+
+    #[test]
+    fn share_refuses_non_utf8_markdown_and_too_many_blocks() {
+        let bad = tempfile::tempdir().unwrap();
+        std::fs::write(bad.path().join("bad.md"), [0xff, 0xfe, b'x']).unwrap();
+        std::fs::write(bad.path().join("ok.md"), "# Ok\n").unwrap();
+        let err = build_share_bundle(bad.path(), "bad", 1, None, None).unwrap_err();
+        assert!(err.to_string().contains("UTF-8"), "{err}");
+
+        let long = tempfile::tempdir().unwrap();
+        let body = "x\n\n".repeat(elastos_common::document_model::MAX_BLOCKS);
+        std::fs::write(long.path().join("a.md"), &body).unwrap();
+        std::fs::write(long.path().join("b.md"), "y\n\n").unwrap();
+        let err = build_share_bundle(long.path(), "long", 1, None, None).unwrap_err();
+        assert!(err.to_string().contains("too long"), "{err}");
+    }
+
+    #[test]
+    fn viewer_entrypoint_refuses_wasm_and_dotfile_html_by_name() {
+        for entrypoint in [
+            "documents.component.wasm",
+            ".html",
+            "browser/.html",
+            "page.htm",
+        ] {
+            let viewer = viewer_with_entrypoint(entrypoint);
+            let err = check_viewer_entrypoint(viewer.path()).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("viewer entrypoint must be an .html file"),
+                "{entrypoint}: {err}"
+            );
+        }
+        let viewer = viewer_with_entrypoint("browser/index.HTML");
+        std::fs::write(viewer.path().join("browser/index.HTML"), "<html></html>").unwrap();
+        check_viewer_entrypoint(viewer.path()).unwrap();
     }
 
     #[test]

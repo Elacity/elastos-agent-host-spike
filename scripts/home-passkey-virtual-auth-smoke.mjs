@@ -4506,8 +4506,8 @@ async function checkSystemUpdate(page, passkey) {
   assert(stored.ok && stored.body?.theme === "light", "Home did not store the account preference", stored);
   record("post-update-item", { theme: stored.body.theme, revision: stored.body.revision });
   // The runner undoes the update with `elastos update --rollback-to` and starts Home on the
-  // published release; the account and the preference stored after the update remain.
-  const after = await browserApi(page, await reopen("undo", "Home did not sign in again on the published release"),
+  // first release with signed records. The account and the new preference remain.
+  const after = await browserApi(page, await reopen("undo", "Home did not sign in again after the signed rollback"),
     "/api/apps/home/summary");
   assert(after.ok && after.body?.appearance?.theme === "light", "Undo lost the account preference", after);
   const undone = { theme: after.body.appearance.theme, revision: after.body.appearance.revision, same_account: true };
