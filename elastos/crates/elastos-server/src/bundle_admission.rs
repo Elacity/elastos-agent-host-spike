@@ -928,18 +928,20 @@ pub(crate) async fn admit_capsule(
                 }
                 CapsuleSource::ReleaseFolder(_) => unreachable!(),
             };
-            let (walked, signature) = admit_local_bundle(
-                &folder,
-                asked,
-                budget,
-                store,
-                &root_trust,
-                |_| {},
-                |cid| compare_cid(&cid.to_string(), "folder"),
-            )?;
-            if &signature.signer_did != publisher {
-                return Err(not_accepted(&walked.bundle.cid().to_string()));
+            let FolderIdentity::Walked(walked) = walk_folder_or_archive(&folder, None, budget)?
+            else {
+                unreachable!("a local bundle has no release archive")
+            };
+            let cid = walked.bundle.cid();
+            let actual = cid.to_string();
+            if let Some(asked) = asked.filter(|asked| **asked != cid) {
+                return Err(BundleRefusal::CidMismatch {
+                    asked: asked.to_string(),
+                    computed: actual,
+                });
             }
+            compare_cid(&actual, "folder")?;
+            check_signature(&bundle_signature_path(store, &cid), &cid)?;
             let manifest = walked
                 .bundle
                 .entry(MANIFEST_FILE)
@@ -958,31 +960,6 @@ pub(crate) async fn admit_capsule(
         store,
     )
     .await
-}
-
-/// Admit a local bundle for either a release or a live start. The caller
-/// binds any additional identity before checking the detached signature.
-pub(crate) fn admit_local_bundle(
-    folder: &Path,
-    asked: Option<&LabCid>,
-    budget: Budget,
-    store: &Path,
-    trust: &SignatureVerifier,
-    after_walk: impl FnOnce(&WalkReport),
-    bind: impl FnOnce(&LabCid) -> Result<(), BundleRefusal>,
-) -> Result<(WalkedBundle, AcceptedSignature), BundleRefusal> {
-    let walked = walk_folder(folder, budget)?;
-    after_walk(&walked.report);
-    let cid = walked.bundle.cid();
-    if let Some(asked) = asked.filter(|asked| **asked != cid) {
-        return Err(BundleRefusal::CidMismatch {
-            asked: asked.to_string(),
-            computed: cid.to_string(),
-        });
-    }
-    bind(&cid)?;
-    let signature = check_bundle_signature(&bundle_signature_path(store, &cid), &cid, trust)?;
-    Ok((walked, signature))
 }
 
 /// Requirements of a root already walked. `budget` is what the root walk left.

@@ -2305,7 +2305,7 @@ impl Drop for ActivationContextHeld {
 mod verified_bundle {
     use std::path::Path;
 
-    use elastos_bundle_identity::{Budget, LabCid, WalkReport};
+    use elastos_bundle_identity::{CheckedBundle, LabCid};
     use elastos_common::CapsuleManifest;
     use elastos_runtime::signature::SignatureVerifier;
 
@@ -2328,23 +2328,19 @@ mod verified_bundle {
         /// the signature verifies under `trust`, the manifest is admitted,
         /// and a program's imports pass.
         pub(crate) fn check(
-            folder: &Path,
+            bundle: &CheckedBundle,
             asked: &LabCid,
-            store: &Path,
+            signature: &Path,
             trust: &SignatureVerifier,
-            budget: Budget,
-            after_walk: impl FnOnce(&WalkReport),
         ) -> std::result::Result<(Self, AcceptedSignature), BundleRefusal> {
-            let (walked, accepted) = bundle_admission::admit_local_bundle(
-                folder,
-                Some(asked),
-                budget,
-                store,
-                trust,
-                after_walk,
-                |_| Ok(()),
-            )?;
-            let admitted = bundle_admission::admit_bundle_manifest(&walked.bundle)?;
+            if bundle.cid() != *asked {
+                return Err(BundleRefusal::CidMismatch {
+                    asked: asked.to_string(),
+                    computed: bundle.cid().to_string(),
+                });
+            }
+            let accepted = bundle_admission::check_bundle_signature(signature, asked, trust)?;
+            let admitted = bundle_admission::admit_bundle_manifest(bundle)?;
             if admitted.kind == BundleKind::Program {
                 crate::component::validate_component_imports_for_manifest(
                     &admitted.component,
@@ -5228,9 +5224,10 @@ impl Runtime {
     }
 
     /// The checks every bundle of a start by CID passes, the one asked for
-    /// and each pinned one alike: locate the slot, then use
-    /// [`VerifiedBundle::check`] to walk it once and build the value this
-    /// start keeps. That function requires the files to recompute to `cid`, accepts
+    /// and each pinned one alike, in this order: the store has a slot for
+    /// `cid`; one walk of it, inside what is `left` of the closure's budget;
+    /// and then [`VerifiedBundle::check`], which builds the value this start
+    /// keeps. That function requires the files to recompute to `cid`, accepts
     /// the signature beside the slot under `trust` (the start's one reading
     /// of who is trusted), and only then judges the manifest and a program's
     /// imports. Its fields are private to the module that defines the struct.
@@ -5251,14 +5248,24 @@ impl Runtime {
         after_walk: &mut impl FnMut(&LabCid),
     ) -> std::result::Result<(VerifiedBundle, AcceptedSignature), BundleRefusal> {
         let slot = bundle_admission::locate_bundle_slot(data_dir, asked)?;
-        // Admission returns the walked bytes. Each pin uses the same trust
-        // guard and spends only what remains of the closure's budget.
-        VerifiedBundle::check(&slot, asked, data_dir, trust, *left, |report| {
-            after_walk(asked);
-            let bytes = report.bytes;
-            left.max_entries = left.max_entries.saturating_sub(report.entries);
-            left.max_total_bytes = left.max_total_bytes.saturating_sub(bytes);
-        })
+        // The one walk of the slot, shared with install. The manifest and
+        // the component below come from this value; the slot is not read
+        // again. A start walks this folder only and admits each pin itself.
+        let walked = bundle_admission::verify_bundle_closure(
+            &slot,
+            trust,
+            *left,
+            None,
+            bundle_admission::RequirementRelease::UnpinnedRefused,
+        )?;
+        let bundle = walked.bundle;
+        let report = walked.report;
+        after_walk(asked);
+        let bytes = report.bytes;
+        left.max_entries = left.max_entries.saturating_sub(report.entries);
+        left.max_total_bytes = left.max_total_bytes.saturating_sub(bytes);
+        let signature = bundle_admission::bundle_signature_path(data_dir, asked);
+        VerifiedBundle::check(&bundle, asked, &signature, trust)
     }
 
     /// Test only: whether who is trusted could be replaced at this moment.

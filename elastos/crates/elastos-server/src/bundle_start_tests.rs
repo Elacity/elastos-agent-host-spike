@@ -1799,43 +1799,36 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
     assert_eq!(source.matches("impl VerifiedBundle {").count(), 1);
     let maker = fn_body(&source, "impl VerifiedBundle {", "pub(crate) fn check(");
     let walk = ["checked_bundle", "_within_reported("].concat();
-    for body in [start, closure, resident, member, maker] {
-        assert!(!body.contains(&walk));
-        assert!(!body.contains("walk_folder("));
-        assert!(!body.contains("verify_bundle_closure("));
-    }
-    let admission = include_str!("bundle_admission.rs").replace("\r\n", "\n");
-    let local = fn_body(&admission, "", "pub(crate) fn admit_local_bundle(");
-    let walk_order = [
-        "walk_folder(folder, budget)",
-        "after_walk(&walked.report)",
-        "asked.filter(|asked| **asked != cid)",
-        "bind(&cid)",
-        "check_bundle_signature(",
+    assert_eq!(start.matches(&walk).count(), 0);
+    assert_eq!(closure.matches(&walk).count(), 0);
+    assert_eq!(resident.matches(&walk).count(), 0);
+    assert_eq!(member.matches(&walk).count(), 0);
+    // The one walk lives in the closure verifier. The member calls it, then
+    // the moment after it, then the one maker. The CID, the signature, the
+    // manifest and the imports are that maker, in that order.
+    let walked = [
+        "verify_bundle_closure(",
+        "after_walk(asked)",
+        "VerifiedBundle::check(",
     ];
-    let walk_places: Vec<_> = walk_order
+    let walked_at: Vec<usize> = walked
         .iter()
         .map(|text| {
-            assert_eq!(local.matches(text).count(), 1, "{text}");
-            local.find(text).unwrap()
+            assert_eq!(member.matches(text).count(), 1, "{text}");
+            member.find(text).unwrap()
         })
         .collect();
-    assert!(walk_places.windows(2).all(|pair| pair[0] < pair[1]));
-    let folder = fn_body(&admission, "", "pub(crate) fn walk_folder(");
-    assert_eq!(folder.matches(&walk).count(), 1);
-    let release = fn_body(&admission, "", "pub(crate) async fn admit_capsule(");
-    assert_eq!(release.matches("admit_local_bundle(").count(), 1);
-    assert_eq!(
-        member
-            .matches("VerifiedBundle::check(&slot, asked, data_dir, trust, *left, |report|")
-            .count(),
-        1
+    assert!(
+        walked_at.windows(2).all(|pair| pair[0] < pair[1]),
+        "{walked_at:?}"
     );
-    assert_eq!(member.matches("after_walk(asked)").count(), 1);
-    assert!(member.find("after_walk(asked)").unwrap() < member.find("left.max_entries").unwrap());
+    assert!(
+        member.find("left.max_entries").unwrap() < member.find("VerifiedBundle::check(").unwrap()
+    );
     let order = [
-        "bundle_admission::admit_local_bundle(",
-        "bundle_admission::admit_bundle_manifest(&walked.bundle)",
+        "bundle.cid() != *asked",
+        "bundle_admission::check_bundle_signature(signature, asked, trust)",
+        "bundle_admission::admit_bundle_manifest(",
         "validate_component_imports_for_manifest(",
     ];
     let places: Vec<usize> = order
@@ -1888,8 +1881,6 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
         2,
         "only trust_now reads signature_verifier directly"
     );
-    // Five admission sites, plus `signature_verifier`, which holds that same
-    // live reading across an approved provider's closure.
     assert_eq!(
         production.matches("self.trust_now().await").count(),
         6,
@@ -1969,7 +1960,7 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
             .count(),
         1
     );
-    for body in [start, closure, resident, member, maker, local, folder] {
+    for body in [start, closure, resident, member, maker] {
         for never in [
             "fs::read",
             "read_to_string",
@@ -9254,8 +9245,8 @@ async fn resident_bundle_start_holds_one_trust_reading_across_closure_walk() {
     missing_json["requires"] = serde_json::json!([
         {"name": "gone", "kind": "capsule", "cid": crate::bundle_admission::tests::CID_A}
     ]);
-    // Current staging refuses incomplete closures. Plant a signed slot
-    // to exercise a dependency that is missing at start time.
+    // Staging calls admit_staged_bundle, which refuses this missing pin.
+    // Plant the signed slot so the start itself is what refuses it.
     let missing_root = home.plant_slot(
         "v2-missing",
         &missing_json.to_string(),
