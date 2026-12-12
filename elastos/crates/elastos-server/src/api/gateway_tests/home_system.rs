@@ -2,17 +2,17 @@ use super::*;
 use elastos_runtime::signature::{generate_keypair, SigningKey};
 
 const HOME_CLI_CAPSULE_ID_FOR_TEST: &str = "home-cli";
-pub(super) static HOME_GATEWAY_TEST_ENV_LOCK: TokioMutex<()> = TokioMutex::const_new(());
+pub(in crate::api) static HOME_GATEWAY_TEST_ENV_LOCK: TokioMutex<()> = TokioMutex::const_new(());
 /// Frame shells are one process slot. These tests take it for the whole test.
 pub(super) static FRAME_SHELL_TEST_LOCK: TokioMutex<()> = TokioMutex::const_new(());
 
-struct EnvRestore {
+pub(in crate::api) struct EnvRestore {
     key: &'static str,
     previous: Option<String>,
 }
 
 impl EnvRestore {
-    fn set(key: &'static str, value: String) -> Self {
+    pub(in crate::api) fn set(key: &'static str, value: String) -> Self {
         let previous = std::env::var(key).ok();
         std::env::set_var(key, value);
         Self { key, previous }
@@ -78,6 +78,208 @@ async fn home_test_get_json_without_origin(
     (status, payload)
 }
 
+#[tokio::test]
+async fn gateway_home_frame_press_requires_home_authority_and_a_managed_runtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    let app = gateway_router(test_state(dir.path()));
+    for (token, expected) in [
+        ("invalid", StatusCode::FORBIDDEN),
+        (owner.home_token.as_str(), StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                test_browser_request("localhost:61180", "http://localhost:61180")
+                    .method("POST")
+                    .uri("/api/apps/home/frame/press")
+                    .header("x-elastos-home-token", token)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"app":"notes","revision":1,"action":"save"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+    }
+}
+
+async fn frame_press_guest() -> (
+    Arc<elastos_compute::providers::ComponentProvider>,
+    elastos_compute::CapsuleHandle,
+) {
+    let provider = Arc::new(elastos_compute::providers::ComponentProvider::new());
+    let bytes = wat::parse_str(include_str!(
+        "../../../../../tests/fixtures/components/v2-resident.wat"
+    ))
+    .unwrap();
+    let manifest_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/components/bus-v1/capsule.json");
+    let mut manifest: elastos_common::CapsuleManifest =
+        serde_json::from_slice(&std::fs::read(manifest_path).unwrap()).unwrap();
+    manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
+    manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+    let handle = provider.load_admitted(bytes, manifest).await.unwrap();
+    (provider, handle)
+}
+
+#[tokio::test]
+async fn gateway_home_resident_press_delivers_only_the_current_owners_enabled_action() {
+    use elastos_compute::{providers::bus2_ui::Block, ComputeProvider};
+    use elastos_runtime::session::{SessionRegistry, SessionType};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (provider, handle) = frame_press_guest().await;
+    let mut events = provider.testing_observe_presses(&handle.id).await;
+    provider
+        .testing_hold_grant(&handle.id, "expiring", "localhost://photo", "read")
+        .await;
+    ComputeProvider::start(provider.as_ref(), &handle)
+        .await
+        .unwrap();
+    provider.testing_store_v2_frame(
+        handle.id.as_str(),
+        Some("owner"),
+        vec![
+            Block::Button {
+                action: "save".into(),
+                spans: Vec::new(),
+                grant: None,
+                disabled: false,
+            },
+            Block::Button {
+                action: "expire".into(),
+                spans: Vec::new(),
+                grant: Some("expiring".into()),
+                disabled: false,
+            },
+        ],
+    );
+    let revision = provider
+        .read_v2_frame(Some("owner"), handle.id.as_str())
+        .await
+        .unwrap()
+        .revision;
+    provider.testing_expire_grant(&handle.id, "expiring").await;
+
+    let storage = elastos_storage::providers::LocalFSProvider::new(dir.path().join("storage"));
+    let runtime = Arc::new(crate::runtime::Runtime::with_providers_and_component(
+        Arc::new(storage.await.unwrap()),
+        Vec::new(),
+        Some(provider.clone()),
+    ));
+    let sessions = Arc::new(SessionRegistry::new(Arc::new(
+        elastos_runtime::primitives::audit::AuditLog::new(),
+    )));
+    let owner = sessions.create_session(SessionType::Shell, None).await;
+    let other = sessions.create_session(SessionType::Shell, None).await;
+    let ordinary = sessions.create_session(SessionType::Shell, None).await;
+    let guest = sessions.create_session(SessionType::Capsule, None).await;
+    let shells = crate::api::handlers::attach::AttachShells::default();
+    shells.note_frame(&owner.token, "owner");
+    shells.note_frame(&other.token, "other");
+    let app = crate::api::server::resident_frame_routes(runtime, sessions, shells);
+    for (token, revision, action, status, why) in [
+        (
+            "unknown",
+            revision,
+            "save",
+            StatusCode::UNAUTHORIZED,
+            "no session",
+        ),
+        (
+            ordinary.token.as_str(),
+            revision,
+            "save",
+            StatusCode::FORBIDDEN,
+            "shell has no frame principal",
+        ),
+        (
+            guest.token.as_str(),
+            revision,
+            "save",
+            StatusCode::FORBIDDEN,
+            "guest session",
+        ),
+        (
+            other.token.as_str(),
+            revision,
+            "save",
+            StatusCode::CONFLICT,
+            "the frame belongs to another principal",
+        ),
+        (
+            owner.token.as_str(),
+            revision + 1,
+            "save",
+            StatusCode::CONFLICT,
+            "the frame revision is stale",
+        ),
+        (
+            owner.token.as_str(),
+            revision,
+            "expire",
+            StatusCode::CONFLICT,
+            "the button grant has expired",
+        ),
+        (
+            owner.token.as_str(),
+            revision,
+            "save",
+            StatusCode::OK,
+            r#"{"pressed":true}"#,
+        ),
+        (
+            owner.token.as_str(),
+            revision,
+            "save",
+            StatusCode::CONFLICT,
+            "the button was already pressed",
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/residents/frame/press")
+                    .header(AUTHORIZATION, format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"app":handle.id.as_str(),"revision":revision,"action":action})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status, "{why}");
+        let body = axum::body::to_bytes(response.into_body(), 256)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), why.as_bytes());
+    }
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), events.recv())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("save")
+    );
+    ComputeProvider::stop(provider.as_ref(), &handle)
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), events.recv())
+            .await
+            .unwrap(),
+        None,
+        "only the accepted press reached the guest stream"
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn home_frame_comes_from_the_managed_runtime() {
@@ -97,21 +299,14 @@ async fn home_frame_comes_from_the_managed_runtime() {
         Some("guest"),
         crate::auth::RuntimePrincipalRole::Guest,
     );
-    let provider = Arc::new(elastos_compute::providers::ComponentProvider::new());
-    let bytes = wat::parse_str(include_str!(
-        "../../../../../tests/fixtures/components/v2-resident.wat"
-    ))
-    .unwrap();
-    let manifest_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures/components/bus-v1/capsule.json");
-    let mut manifest: elastos_common::CapsuleManifest =
-        serde_json::from_slice(&std::fs::read(manifest_path).unwrap()).unwrap();
-    manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
-    manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
-    let handle = provider.load_admitted(bytes, manifest).await.unwrap();
+    let (provider, handle) = frame_press_guest().await;
     provider
         .testing_hold_grant(&handle.id, "grant-frame", "localhost://photo", "read")
         .await;
+    provider
+        .testing_hold_grant(&handle.id, "grant-expiring", "localhost://photo", "read")
+        .await;
+    let mut events = provider.testing_observe_presses(&handle.id).await;
     ComputeProvider::start(provider.as_ref(), &handle)
         .await
         .unwrap();
@@ -123,6 +318,18 @@ async fn home_frame_comes_from_the_managed_runtime() {
         vec![
             elastos_compute::providers::bus2_ui::Block::text("<script>alert(1)</script>"),
             elastos_compute::providers::bus2_ui::Block::image("grant-frame", "localhost://photo"),
+            elastos_compute::providers::bus2_ui::Block::Button {
+                action: "save".into(),
+                spans: Vec::new(),
+                grant: None,
+                disabled: false,
+            },
+            elastos_compute::providers::bus2_ui::Block::Button {
+                action: "expire".into(),
+                spans: Vec::new(),
+                grant: Some("grant-expiring".into()),
+                disabled: false,
+            },
         ],
     );
     let storage = elastos_storage::providers::LocalFSProvider::new(dir.path().join("storage"));
@@ -146,6 +353,72 @@ async fn home_frame_comes_from_the_managed_runtime() {
     );
     assert_eq!(owner_frame["nodes"][1]["resource"], "localhost://photo");
     assert_eq!(owner_frame["nodes"][1]["empty"], false);
+    let revision = owner_frame["revision"]
+        .as_u64()
+        .expect("Home passes the revision");
+    assert_eq!(owner_frame["nodes"][3]["disabled"], false);
+    let press = |token: &str, revision, action: &str| {
+        test_browser_request("localhost:61180", "http://localhost:61180")
+            .method("POST")
+            .uri("/api/apps/home/frame/press")
+            .header("x-elastos-home-token", token)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "app": app_id, "revision": revision, "action": action }).to_string(),
+            ))
+            .unwrap()
+    };
+    let answer = app
+        .clone()
+        .oneshot(press(&owner.home_token, revision, "save"))
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), StatusCode::OK);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), events.recv())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("save")
+    );
+    provider
+        .testing_expire_grant(&handle.id, "grant-expiring")
+        .await;
+    for (token, revision, action, why) in [
+        (
+            &owner.home_token,
+            revision,
+            "save",
+            "the button was already pressed",
+        ),
+        (
+            &owner.home_token,
+            revision + 1,
+            "save",
+            "the frame revision is stale",
+        ),
+        (
+            &other.home_token,
+            revision,
+            "save",
+            "the frame belongs to another principal",
+        ),
+        (
+            &owner.home_token,
+            revision,
+            "expire",
+            "the button grant has expired",
+        ),
+    ] {
+        let answer = app
+            .clone()
+            .oneshot(press(token, revision, action))
+            .await
+            .unwrap();
+        assert_eq!(answer.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(answer.into_body(), 256).await.unwrap();
+        assert_eq!(body.as_ref(), why.as_bytes());
+    }
     fn no_grant(value: &serde_json::Value) {
         match value {
             serde_json::Value::Array(items) => {
@@ -264,16 +537,20 @@ async fn home_frame_comes_from_the_managed_runtime() {
     );
 
     let (guest_status, guest_body) = frame_body(&app, &guest.home_token, &app_query).await;
-    assert_eq!(guest_status, StatusCode::FORBIDDEN, "{guest_body}");
-    assert!(
-        guest_body.contains("guest session"),
-        "a guest token can't read the route, got {guest_body}"
+    assert_eq!(guest_status, StatusCode::OK, "{guest_body}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&guest_body).unwrap()["nodes"]
+            .as_array()
+            .map(Vec::len),
+        Some(0),
+        "a guest reads their own frame, not this owner's, got {guest_body}"
     );
 
     let refusal = runtime_frame_refusal(&api_url, secret).await;
     assert!(refusal.contains("no session"), "{refusal}");
     assert!(refusal.contains("guest session"), "{refusal}");
     assert!(refusal.contains("Home app session"), "{refusal}");
+    assert_eq!(refusal.matches("Home app session").count(), 2, "{refusal}");
 
     // The naming check above stored another person's frame. Put the owner's
     // picture back so the revoke is the owner's document.
@@ -333,6 +610,13 @@ async fn home_frame_comes_from_the_managed_runtime() {
     ComputeProvider::stop(provider.as_ref(), &handle)
         .await
         .unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), events.recv())
+            .await
+            .expect("the guest stream closed"),
+        None,
+        "only one press reached the guest stream"
+    );
     let (_, stopped) = frame_body(&app, &owner.home_token, &app_query).await;
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&stopped).unwrap()["nodes"]
@@ -364,6 +648,1132 @@ async fn home_frame_comes_from_the_managed_runtime() {
         Some(0),
         "a runtime that is down clears the node list, got {down}"
     );
+}
+
+#[cfg(unix)]
+struct PressFixture {
+    runtime: Arc<crate::runtime::Runtime>,
+    provider: Arc<elastos_compute::providers::ComponentProvider>,
+    handle: elastos_compute::CapsuleHandle,
+    old: u64,
+    current: u64,
+}
+
+#[cfg(unix)]
+async fn press_fixture(dir: &std::path::Path, principal: &str) -> PressFixture {
+    use elastos_compute::providers::bus2_ui::{Block, Span};
+    use elastos_compute::ComputeProvider;
+
+    let provider = Arc::new(elastos_compute::providers::ComponentProvider::new());
+    let bytes = wat::parse_str(include_str!(
+        "../../../../../tests/fixtures/components/v2-resident.wat"
+    ))
+    .unwrap();
+    let manifest_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/components/bus-v1/capsule.json");
+    let mut manifest: elastos_common::CapsuleManifest =
+        serde_json::from_slice(&std::fs::read(manifest_path).unwrap()).unwrap();
+    manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
+    manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+    let handle = provider.load_admitted(bytes, manifest).await.unwrap();
+    ComputeProvider::start(provider.as_ref(), &handle)
+        .await
+        .unwrap();
+    let button = Block::Button {
+        action: "save".into(),
+        spans: vec![Span::Plain("Save".into())],
+        grant: None,
+        disabled: false,
+    };
+    provider.testing_store_v2_frame(&handle.id.0, Some(principal), vec![button.clone()]);
+    let old = provider
+        .read_v2_frame(Some(principal), &handle.id.0)
+        .await
+        .unwrap()
+        .revision;
+    provider.testing_store_v2_frame(&handle.id.0, Some(principal), vec![button]);
+    let current = provider
+        .read_v2_frame(Some(principal), &handle.id.0)
+        .await
+        .unwrap()
+        .revision;
+    assert!(current > old);
+    let storage = elastos_storage::providers::LocalFSProvider::new(dir.join("storage"));
+    let runtime = Arc::new(crate::runtime::Runtime::with_providers_and_component(
+        Arc::new(storage.await.unwrap()),
+        Vec::new(),
+        Some(provider.clone()),
+    ));
+    PressFixture {
+        runtime,
+        provider,
+        handle,
+        old,
+        current,
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn home_press_requires_home_authority_and_preserves_press_refusals() {
+    use elastos_compute::ComputeProvider;
+
+    let _frame_shells = FRAME_SHELL_TEST_LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    let other = passkey_authority_with_name_role_credential(
+        dir.path(),
+        Some("Other"),
+        crate::auth::RuntimePrincipalRole::Admin,
+        "press-other",
+    );
+    let guest = passkey_authority_with_name_role(
+        dir.path(),
+        Some("guest"),
+        crate::auth::RuntimePrincipalRole::Guest,
+    );
+    let app_token = app_token_for_authority(dir.path(), "documents", &owner);
+    let gui_token = app_token_for_authority(dir.path(), "home-gui", &owner);
+    let cli_token = app_token_for_authority(dir.path(), "home-cli", &owner);
+    let system_token = app_token_for_authority(dir.path(), "system", &owner);
+    let PressFixture {
+        runtime,
+        provider,
+        handle,
+        old,
+        current,
+    } = press_fixture(dir.path(), &owner.principal_id).await;
+    let secret = "press-fixture-attach";
+    let (api_url, runtime_task, shells, _, sessions) = spawn_frame_runtime(runtime, secret).await;
+    write_frame_coords(dir.path(), &api_url, secret);
+    let app = gateway_router(test_state(dir.path()));
+    // A body principal names the owner even for another person's token.
+    let body = json!({ "app": handle.id.0, "revision": current, "action": "save",
+        "principal": owner.principal_id });
+    for (token, origin) in [
+        (app_token.as_str(), "http://localhost:61180"),
+        (app_token.as_str(), "null"),
+        (gui_token.as_str(), "null"),
+        (cli_token.as_str(), "null"),
+        (system_token.as_str(), "null"),
+        (owner.home_token.as_str(), "http://elsewhere.invalid"),
+        (owner.home_token.as_str(), "null"),
+    ] {
+        let (status, answer) = press_body(&app, token, Some(origin), &body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
+    }
+    assert!(
+        shells.frame_tokens().is_empty(),
+        "refused callers cannot attach"
+    );
+    let (status, answer) = press_body(&app, &owner.home_token, None, &body).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
+    let (status, answer) = press_body(
+        &app,
+        &other.home_token,
+        Some("http://localhost:61180"),
+        &body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert!(answer.contains("another principal"), "{answer}");
+    let (status, answer) = press_body(
+        &app,
+        &guest.home_token,
+        Some("http://localhost:61180"),
+        &body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert!(
+        answer.contains("another principal"),
+        "a guest press of another person's frame is refused: {answer}"
+    );
+    let mut stale = body.clone();
+    stale["revision"] = json!(old);
+    let (status, answer) = press_body(
+        &app,
+        &owner.home_token,
+        Some("http://localhost:61180"),
+        &stale,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert!(answer.contains("revision"), "{answer}");
+
+    // The runtime leg independently refuses guest, app, absent and ordinary shell tokens.
+    let client = reqwest::Client::new();
+    let mut tokens = vec![None, Some(app_token)];
+    for scope in ["client", "shell"] {
+        let attached: serde_json::Value = client
+            .post(format!("{api_url}/api/auth/attach"))
+            .json(&json!({"secret": secret, "scope": scope}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        tokens.push(Some(attached["token"].as_str().unwrap().to_string()));
+    }
+    for (token, expected) in tokens.into_iter().zip([
+        StatusCode::UNAUTHORIZED,
+        StatusCode::FORBIDDEN,
+        StatusCode::FORBIDDEN,
+        StatusCode::FORBIDDEN,
+    ]) {
+        let mut request = client
+            .post(format!("{api_url}/api/residents/press"))
+            .json(&body);
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        let response = request.send().await.unwrap();
+        assert_eq!(
+            response.status(),
+            expected,
+            "{}",
+            response.text().await.unwrap()
+        );
+    }
+    let other_shell = shells
+        .frame_tokens()
+        .into_iter()
+        .find(|token| shells.frame_principal(token).as_deref() == Some(other.principal_id.as_str()))
+        .unwrap();
+    let response = client
+        .post(format!("{api_url}/api/residents/press"))
+        .bearer_auth(other_shell)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(response.text().await.unwrap().contains("another principal"));
+    // End the owner's cached shell: the gateway may retry this pre-dispatch 401 once.
+    for token in shells.frame_tokens() {
+        if shells.frame_principal(&token).as_deref() == Some(owner.principal_id.as_str()) {
+            sessions.invalidate_session(&token).await;
+        }
+    }
+    let (status, answer) = press_body(
+        &app,
+        &owner.home_token,
+        Some("http://localhost:61180"),
+        &body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{answer}");
+    let (status, answer) = press_body(
+        &app,
+        &owner.home_token,
+        Some("http://localhost:61180"),
+        &body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert!(answer.contains("already pressed"), "{answer}");
+    ComputeProvider::stop(provider.as_ref(), &handle)
+        .await
+        .unwrap();
+    runtime_task.abort();
+    let _ = runtime_task.await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn home_frame_route_returns_the_press_revision() {
+    use elastos_compute::ComputeProvider;
+
+    let _frame_shells = FRAME_SHELL_TEST_LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    let PressFixture {
+        runtime,
+        provider,
+        handle,
+        old,
+        current,
+    } = press_fixture(dir.path(), &owner.principal_id).await;
+    assert!(current > old && current > 0);
+    let secret = "frame-revision-attach";
+    let (api_url, runtime_task, _, _, _) = spawn_frame_runtime(runtime, secret).await;
+    write_frame_coords(dir.path(), &api_url, secret);
+    let app = gateway_router(test_state(dir.path()));
+
+    let app_query = format!("app={}", handle.id.0);
+    let (status, body) = frame_body(&app, &owner.home_token, &app_query).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let frame: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(frame["revision"], json!(current), "{body}");
+    assert_eq!(frame["nodes"][0]["kind"], "button", "{body}");
+    assert_eq!(frame["nodes"][0]["action"], "save", "{body}");
+
+    let press_revision = frame["revision"].as_u64().unwrap();
+    let press_payload = json!({
+        "app": handle.id.0,
+        "revision": press_revision,
+        "action": "save",
+    });
+    let (press_status, press_answer) = press_body(
+        &app,
+        &owner.home_token,
+        Some("http://localhost:61180"),
+        &press_payload,
+    )
+    .await;
+    assert_eq!(press_status, StatusCode::NO_CONTENT, "{press_answer}");
+
+    let (empty_status, empty_body) = frame_body(&app, &owner.home_token, "app=").await;
+    assert_eq!(empty_status, StatusCode::OK, "{empty_body}");
+    let empty_frame: serde_json::Value = serde_json::from_str(&empty_body).unwrap();
+    assert_eq!(empty_frame["revision"], json!(0), "{empty_body}");
+    assert_eq!(empty_frame["nodes"], json!([]), "{empty_body}");
+
+    ComputeProvider::stop(provider.as_ref(), &handle)
+        .await
+        .unwrap();
+    let (stopped_status, stopped_body) = frame_body(&app, &owner.home_token, &app_query).await;
+    assert_eq!(stopped_status, StatusCode::OK, "{stopped_body}");
+    let stopped_frame: serde_json::Value = serde_json::from_str(&stopped_body).unwrap();
+    assert_eq!(stopped_frame["revision"], json!(0), "{stopped_body}");
+    assert_eq!(stopped_frame["nodes"], json!([]), "{stopped_body}");
+
+    runtime_task.abort();
+    let _ = runtime_task.await;
+}
+
+#[test]
+fn home_token_error_mapping_keeps_internal_errors_at_500() {
+    for message in [
+        "auth session grant is not authorized for app",
+        "duplicate Cookie headers",
+        "invalid Cookie header",
+        "duplicate elastos-home-session cookies",
+        "request Host header is missing",
+        "request Host header is invalid",
+    ] {
+        assert_eq!(
+            home_error_response(anyhow::anyhow!(message)).status(),
+            StatusCode::FORBIDDEN,
+            "{message}",
+        );
+    }
+    for message in [
+        "device launch grant is corrupt",
+        "device launch grant is unreadable",
+        "internal store error",
+        "duplicate internal records",
+        "failed to load cookies",
+    ] {
+        assert_eq!(
+            home_error_response(anyhow::anyhow!(message)).status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{message}",
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn home_press_and_home_frame_share_token_error_status() {
+    // Exercise both handlers with identical host/caller headers. The product
+    // router also checks which failures admission masks before the handlers.
+    for (case, expected, detail, admission_reaches_handler) in [
+        (
+            "foreign origin",
+            StatusCode::FORBIDDEN,
+            "Home browser request",
+            false,
+        ),
+        (
+            "null origin",
+            StatusCode::FORBIDDEN,
+            "Home browser request",
+            false,
+        ),
+        (
+            "missing origin",
+            StatusCode::FORBIDDEN,
+            "Home browser request",
+            false,
+        ),
+        (
+            "missing token",
+            StatusCode::FORBIDDEN,
+            "missing home launch token",
+            false,
+        ),
+        (
+            "invalid token",
+            StatusCode::FORBIDDEN,
+            "invalid home launch token",
+            false,
+        ),
+        (
+            "expired token",
+            StatusCode::FORBIDDEN,
+            "home launch token expired",
+            false,
+        ),
+        (
+            "wrong signer",
+            StatusCode::FORBIDDEN,
+            "invalid home launch token",
+            false,
+        ),
+        (
+            "wrong owner grant",
+            StatusCode::FORBIDDEN,
+            "authority context mismatch",
+            false,
+        ),
+        (
+            "duplicate token",
+            StatusCode::FORBIDDEN,
+            "duplicate home launch token",
+            false,
+        ),
+        (
+            "duplicate Cookie",
+            StatusCode::FORBIDDEN,
+            "duplicate Cookie headers",
+            true,
+        ),
+        (
+            "invalid Cookie",
+            StatusCode::FORBIDDEN,
+            "invalid Cookie header",
+            true,
+        ),
+        (
+            "duplicate session cookie",
+            StatusCode::FORBIDDEN,
+            " cookies",
+            true,
+        ),
+        (
+            "conflicting tokens",
+            StatusCode::FORBIDDEN,
+            "conflicting Home launch-token",
+            true,
+        ),
+        (
+            "missing host",
+            StatusCode::FORBIDDEN,
+            "Home browser request",
+            false,
+        ),
+        (
+            "invalid host",
+            StatusCode::FORBIDDEN,
+            "request Host header is invalid",
+            false,
+        ),
+        (
+            "inactive grant",
+            StatusCode::FORBIDDEN,
+            "auth session is not active",
+            false,
+        ),
+        (
+            "mismatched grant",
+            StatusCode::FORBIDDEN,
+            "authority context mismatch",
+            false,
+        ),
+        (
+            "unauthorized grant",
+            StatusCode::FORBIDDEN,
+            "auth session grant is not authorized",
+            false,
+        ),
+        (
+            "corrupt grant",
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "device launch grant",
+            false,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let context = local_home_launch_token_context(dir.path()).unwrap();
+        let token =
+            issue_home_launch_token_with_context(dir.path(), HOME_CAPSULE_ID, &context).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("host", HeaderValue::from_static("localhost:61180"));
+        headers.insert("origin", HeaderValue::from_static("http://localhost:61180"));
+        headers.insert(
+            "x-elastos-home-token",
+            HeaderValue::from_str(&token).unwrap(),
+        );
+        headers.insert("content-type", HeaderValue::from_static("application/json"));
+        let cookie_name = home_session_cookie_name(&headers).unwrap();
+        let grant_path =
+            home_launch_auth_data_dir(dir.path()).join("ElastOS/System/device-launch-grant.json");
+        match case {
+            "foreign origin" => {
+                headers.insert(
+                    "origin",
+                    HeaderValue::from_static("http://elsewhere.invalid"),
+                );
+            }
+            "null origin" => {
+                headers.insert("origin", HeaderValue::from_static("null"));
+            }
+            "missing origin" => {
+                headers.remove("origin");
+            }
+            "missing token" => {
+                headers.remove("x-elastos-home-token");
+            }
+            "invalid token" => {
+                headers.insert("x-elastos-home-token", HeaderValue::from_static("invalid"));
+            }
+            "expired token" => {
+                let expired = issue_expired_home_launch_token_with_context(
+                    dir.path(),
+                    HOME_CAPSULE_ID,
+                    &context,
+                )
+                .unwrap();
+                headers.insert(
+                    "x-elastos-home-token",
+                    HeaderValue::from_str(&expired).unwrap(),
+                );
+            }
+            "wrong signer" => {
+                let other = tempfile::tempdir().unwrap();
+                let other_context = local_home_launch_token_context(other.path()).unwrap();
+                let other_token = issue_home_launch_token_with_context(
+                    other.path(),
+                    HOME_CAPSULE_ID,
+                    &other_context,
+                )
+                .unwrap();
+                headers.insert(
+                    "x-elastos-home-token",
+                    HeaderValue::from_str(&other_token).unwrap(),
+                );
+            }
+            "duplicate token" => {
+                headers.append(
+                    "x-elastos-home-token",
+                    HeaderValue::from_str(&token).unwrap(),
+                );
+            }
+            "duplicate Cookie" => {
+                headers.append("cookie", HeaderValue::from_static("a=1"));
+                headers.append("cookie", HeaderValue::from_static("b=2"));
+            }
+            "invalid Cookie" => {
+                headers.insert("cookie", HeaderValue::from_bytes(b"a=\xff").unwrap());
+            }
+            "duplicate session cookie" => {
+                headers.insert(
+                    "cookie",
+                    HeaderValue::from_str(&format!("{cookie_name}={token}; {cookie_name}={token}"))
+                        .unwrap(),
+                );
+            }
+            "conflicting tokens" => {
+                headers.insert(
+                    "cookie",
+                    HeaderValue::from_str(&format!("{cookie_name}=invalid")).unwrap(),
+                );
+            }
+            "missing host" => {
+                headers.remove("host");
+            }
+            "invalid host" => {
+                headers.insert("host", HeaderValue::from_static("user@localhost:61180"));
+            }
+            "inactive grant" => {
+                std::fs::remove_file(&grant_path).unwrap();
+            }
+            "mismatched grant" | "unauthorized grant" | "wrong owner grant" => {
+                let mut grant: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&grant_path).unwrap()).unwrap();
+                if case == "mismatched grant" {
+                    grant["grant_id"] = json!("other-grant");
+                } else if case == "wrong owner grant" {
+                    grant["principal_id"] = json!("device:did:key:other");
+                } else {
+                    grant["apps"] = json!([]);
+                }
+                std::fs::write(&grant_path, serde_json::to_vec(&grant).unwrap()).unwrap();
+            }
+            "corrupt grant" => {
+                std::fs::write(&grant_path, b"{").unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let handlers = axum::Router::new()
+            .route(
+                "/api/apps/home/frame",
+                axum::routing::get(gateway_home_system::home_v2_frame),
+            )
+            .route(
+                "/api/apps/home/press",
+                axum::routing::post(gateway_home_system::home_v2_press),
+            )
+            .with_state(test_state(dir.path()));
+        for (layer, app) in [
+            ("handlers", handlers),
+            (
+                "admission",
+                gateway_router_with_api_url(
+                    test_state(dir.path()),
+                    "http://localhost:61180".to_string(),
+                ),
+            ),
+        ] {
+            let mut statuses = Vec::new();
+            let mut answers = Vec::new();
+            for (method, uri) in [
+                ("POST", "/api/apps/home/press"),
+                ("GET", "/api/apps/home/frame?app=documents"),
+            ] {
+                let mut request = Request::builder().method(method).uri(uri);
+                *request.headers_mut().unwrap() = headers.clone();
+                let body = if method == "GET" {
+                    Body::empty()
+                } else {
+                    Body::from(r#"{"app":"documents","revision":1,"action":"save"}"#)
+                };
+                let response = app
+                    .clone()
+                    .oneshot(request.body(body).unwrap())
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let answer = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let answer = String::from_utf8_lossy(&answer);
+                statuses.push(status);
+                if layer == "handlers" || admission_reaches_handler {
+                    assert_eq!(status, expected, "{case}, {layer}, {method}: {answer}");
+                    assert!(
+                        answer.contains(detail),
+                        "{case}, {layer}, {method}: {answer}"
+                    );
+                } else {
+                    assert_eq!(
+                        status,
+                        StatusCode::FORBIDDEN,
+                        "{case}, {layer}, {method}: {answer}"
+                    );
+                    assert_eq!(
+                        answer, "Gateway request requires an admitted host and caller",
+                        "{case}, {layer}, {method}"
+                    );
+                    assert!(!answer.contains("device launch grant"));
+                }
+                answers.push(answer.into_owned());
+            }
+            assert_eq!(statuses[0], statuses[1], "{case}, {layer}");
+            assert_eq!(answers[0], answers[1], "{case}, {layer}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn home_press_refuses_guest_app_and_foreign_origin_before_runtime_access() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    let guest = passkey_authority_with_name_role(
+        dir.path(),
+        Some("guest"),
+        crate::auth::RuntimePrincipalRole::Guest,
+    );
+    let app_token = app_token_for_authority(dir.path(), "documents", &owner);
+    let gui_token = app_token_for_authority(dir.path(), "home-gui", &owner);
+    let cli_token = app_token_for_authority(dir.path(), "home-cli", &owner);
+    let system_token = app_token_for_authority(dir.path(), "system", &owner);
+    let app = gateway_router(test_state(dir.path()));
+    let body = json!({ "app": "documents", "revision": 1, "action": "save" });
+    for (token, origin) in [
+        (guest.home_token.as_str(), Some("http://elsewhere.invalid")),
+        (app_token.as_str(), Some("http://localhost:61180")),
+        (app_token.as_str(), Some("null")),
+        (gui_token.as_str(), Some("null")),
+        (cli_token.as_str(), Some("null")),
+        (system_token.as_str(), Some("null")),
+        (owner.home_token.as_str(), Some("http://elsewhere.invalid")),
+        (owner.home_token.as_str(), Some("null")),
+        (owner.home_token.as_str(), None),
+    ] {
+        assert_press_refuses_before_body(
+            &app,
+            "/api/apps/home/press",
+            Some(token),
+            origin,
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+        let (status, answer) = press_body(&app, token, origin, &body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
+    }
+    assert_press_refuses_before_body(
+        &app,
+        "/api/apps/home/press",
+        None,
+        Some("http://localhost:61180"),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    let response = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "http://localhost:61180")
+                .method("POST")
+                .uri("/api/apps/home/press")
+                .header("x-elastos-home-token", &owner.home_token)
+                .header("content-type", "application/json")
+                .body(Body::from(" ".repeat(1025)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let (status, answer) = press_body(
+        &app,
+        &owner.home_token,
+        Some("http://localhost:61180"),
+        &body,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_GATEWAY,
+        "the owner reaches the unavailable Runtime: {answer}"
+    );
+    let (guest_status, guest_answer) = press_body(
+        &app,
+        &guest.home_token,
+        Some("http://localhost:61180"),
+        &body,
+    )
+    .await;
+    assert_eq!(
+        guest_status,
+        StatusCode::BAD_GATEWAY,
+        "a signed-in guest reaches the unavailable Runtime for their own press: {guest_answer}"
+    );
+}
+
+#[cfg(unix)]
+async fn started_v2_resident(
+    provider: &Arc<elastos_compute::providers::ComponentProvider>,
+) -> elastos_compute::CapsuleHandle {
+    use elastos_compute::ComputeProvider;
+
+    let bytes = wat::parse_str(include_str!(
+        "../../../../../tests/fixtures/components/v2-resident.wat"
+    ))
+    .unwrap();
+    let manifest_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/components/bus-v1/capsule.json");
+    let mut manifest: elastos_common::CapsuleManifest =
+        serde_json::from_slice(&std::fs::read(manifest_path).unwrap()).unwrap();
+    manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
+    manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+    let handle = provider.load_admitted(bytes, manifest).await.unwrap();
+    ComputeProvider::start(provider.as_ref(), &handle)
+        .await
+        .unwrap();
+    handle
+}
+
+#[cfg(unix)]
+async fn register_documents_resident(runtime: &crate::runtime::Runtime, id: &str, principal: &str) {
+    runtime.hold_capsule_registry_for_test().await.insert(
+        id.to_string(),
+        crate::runtime::RunningCapsuleInfo {
+            id: id.to_string(),
+            name: "documents".into(),
+            status: "running".into(),
+            capsule_type: elastos_common::CapsuleType::Wasm,
+            handle: None,
+            session_id: id.to_string(),
+            principal: Some(principal.to_string()),
+            cause: None,
+            ended_at: None,
+        },
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn guest_reads_and_presses_their_own_documents_frame() {
+    use elastos_compute::providers::bus2_ui::{Block, Span};
+    use elastos_compute::ComputeProvider;
+
+    let _frame_shells = FRAME_SHELL_TEST_LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    let guest = passkey_authority_with_name_role(
+        dir.path(),
+        Some("guest"),
+        crate::auth::RuntimePrincipalRole::Guest,
+    );
+    let provider = Arc::new(elastos_compute::providers::ComponentProvider::new());
+    let owner_handle = started_v2_resident(&provider).await;
+    let guest_handle = started_v2_resident(&provider).await;
+    let note = |text: &str| {
+        vec![
+            Block::text(text),
+            Block::Button {
+                action: "save".into(),
+                spans: vec![Span::Plain("Save".into())],
+                grant: None,
+                disabled: false,
+            },
+        ]
+    };
+    provider.testing_store_v2_frame(
+        &owner_handle.id.0,
+        Some(owner.principal_id.as_str()),
+        note("owner note"),
+    );
+    provider.testing_store_v2_frame(
+        &guest_handle.id.0,
+        Some(guest.principal_id.as_str()),
+        note("guest note"),
+    );
+    let storage = elastos_storage::providers::LocalFSProvider::new(dir.path().join("storage"));
+    let runtime = Arc::new(crate::runtime::Runtime::with_providers_and_component(
+        Arc::new(storage.await.unwrap()),
+        Vec::new(),
+        Some(provider.clone()),
+    ));
+    register_documents_resident(&runtime, &owner_handle.id.0, &owner.principal_id).await;
+    register_documents_resident(&runtime, &guest_handle.id.0, &guest.principal_id).await;
+    let secret = "guest-documents-frame";
+    let (api_url, runtime_task, _, _, _) = spawn_frame_runtime(runtime, secret).await;
+    write_frame_coords(dir.path(), &api_url, secret);
+    let app = gateway_router(test_state(dir.path()));
+
+    let (guest_status, guest_body) = frame_body(&app, &guest.home_token, "app=documents").await;
+    assert_eq!(guest_status, StatusCode::OK, "{guest_body}");
+    assert!(
+        guest_body.contains("guest note"),
+        "the guest sees their own document, got {guest_body}"
+    );
+    assert!(
+        !guest_body.contains("owner note"),
+        "the guest does not see the owner's document, got {guest_body}"
+    );
+    let (owner_status, owner_body) = frame_body(&app, &owner.home_token, "app=documents").await;
+    assert_eq!(owner_status, StatusCode::OK, "{owner_body}");
+    assert!(owner_body.contains("owner note"), "{owner_body}");
+    assert!(!owner_body.contains("guest note"), "{owner_body}");
+    let (foreign_status, foreign_body) = frame_body(
+        &app,
+        &guest.home_token,
+        &format!("app={}", owner_handle.id.0),
+    )
+    .await;
+    assert_eq!(foreign_status, StatusCode::OK, "{foreign_body}");
+    assert!(
+        !foreign_body.contains("owner note"),
+        "naming the owner's resident does not reveal it, got {foreign_body}"
+    );
+
+    let guest_frame: serde_json::Value = serde_json::from_str(&guest_body).unwrap();
+    let revision = guest_frame["revision"].as_u64().unwrap();
+    let press = json!({ "app": "documents", "revision": revision, "action": "save" });
+    let (press_status, press_answer) = press_body(
+        &app,
+        &guest.home_token,
+        Some("http://localhost:61180"),
+        &press,
+    )
+    .await;
+    assert_eq!(press_status, StatusCode::NO_CONTENT, "{press_answer}");
+    let (again_status, again_answer) = press_body(
+        &app,
+        &guest.home_token,
+        Some("http://localhost:61180"),
+        &press,
+    )
+    .await;
+    assert_eq!(again_status, StatusCode::CONFLICT, "{again_answer}");
+    assert_eq!(again_answer, "the button was already pressed");
+    let stolen = json!({
+        "app": owner_handle.id.0,
+        "revision": revision,
+        "action": "save",
+    });
+    let (stolen_status, stolen_answer) = press_body(
+        &app,
+        &guest.home_token,
+        Some("http://localhost:61180"),
+        &stolen,
+    )
+    .await;
+    assert_eq!(stolen_status, StatusCode::CONFLICT, "{stolen_answer}");
+    assert_eq!(stolen_answer, "the frame belongs to another principal");
+    let owner_frame: serde_json::Value = serde_json::from_str(&owner_body).unwrap();
+    let owner_press = json!({
+        "app": "documents",
+        "revision": owner_frame["revision"].as_u64().unwrap(),
+        "action": "save",
+    });
+    let (owner_press_status, owner_press_answer) = press_body(
+        &app,
+        &owner.home_token,
+        Some("http://localhost:61180"),
+        &owner_press,
+    )
+    .await;
+    assert_eq!(
+        owner_press_status,
+        StatusCode::NO_CONTENT,
+        "the owner's button is still unpressed: {owner_press_answer}"
+    );
+
+    ComputeProvider::stop(provider.as_ref(), &guest_handle)
+        .await
+        .unwrap();
+    ComputeProvider::stop(provider.as_ref(), &owner_handle)
+        .await
+        .unwrap();
+    runtime_task.abort();
+    let _ = runtime_task.await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn resident_press_requires_shell_principal_and_refuses_stale_and_second_press() {
+    use elastos_compute::ComputeProvider;
+    use elastos_runtime::session::{SessionRegistry, SessionType};
+
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    let app_token = app_token_for_authority(dir.path(), "documents", &owner);
+    let PressFixture {
+        runtime,
+        provider,
+        handle,
+        old,
+        current,
+    } = press_fixture(dir.path(), &owner.principal_id).await;
+    let sessions = Arc::new(SessionRegistry::new(Arc::new(
+        elastos_runtime::primitives::audit::AuditLog::new(),
+    )));
+    let shells = crate::api::handlers::attach::AttachShells::default();
+    let shell = sessions.create_session(SessionType::Shell, None).await;
+    shells.note_frame(&shell.token, &owner.principal_id);
+    let other = sessions.create_session(SessionType::Shell, None).await;
+    shells.note_frame(&other.token, "another-person");
+    let ordinary = sessions.create_session(SessionType::Shell, None).await;
+    let guest = sessions.create_session(SessionType::Capsule, None).await;
+    let app = Router::new()
+        .route(
+            "/api/residents/press",
+            post(crate::api::routes::resident_press),
+        )
+        .layer(Extension(runtime))
+        .layer(Extension(sessions))
+        .layer(Extension(shells));
+    let body = json!({ "app": handle.id.0, "revision": current, "action": "save",
+        "principal": owner.principal_id });
+    for (token, expected, reason) in [
+        (None, StatusCode::UNAUTHORIZED, "no session"),
+        (
+            Some(guest.token.as_str()),
+            StatusCode::FORBIDDEN,
+            "guest session",
+        ),
+        (
+            Some(app_token.as_str()),
+            StatusCode::FORBIDDEN,
+            "Home app session",
+        ),
+        (
+            Some(ordinary.token.as_str()),
+            StatusCode::FORBIDDEN,
+            "shell has no frame principal",
+        ),
+        (
+            Some(other.token.as_str()),
+            StatusCode::CONFLICT,
+            "another principal",
+        ),
+    ] {
+        if expected != StatusCode::CONFLICT {
+            assert_press_refuses_before_body(&app, "/api/residents/press", token, None, expected)
+                .await;
+        }
+        let (status, answer) = runtime_press_body(&app, token, &body).await;
+        assert_eq!(status, expected, "{answer}");
+        assert!(answer.contains(reason), "{answer}");
+    }
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/residents/press")
+                .header("authorization", format!("Bearer {}", shell.token))
+                .header("content-type", "application/json")
+                .body(Body::from(" ".repeat(1025)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let mut stale = body.clone();
+    stale["revision"] = json!(old);
+    let (status, answer) = runtime_press_body(&app, Some(&shell.token), &stale).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer, "the frame revision is stale");
+    let mut forged = body;
+    forged["principal"] = json!("another-person");
+    let (status, answer) = runtime_press_body(&app, Some(&shell.token), &forged).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{answer}");
+    let (status, answer) = runtime_press_body(&app, Some(&shell.token), &forged).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer, "the button was already pressed");
+    ComputeProvider::stop(provider.as_ref(), &handle)
+        .await
+        .unwrap();
+}
+
+/// A refusal owns the response even when the body cannot be read or decoded.
+#[cfg(unix)]
+async fn assert_press_refuses_before_body(
+    app: &axum::Router,
+    route: &str,
+    token: Option<&str>,
+    origin: Option<&str>,
+    expected: StatusCode,
+) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    for (body, content_type) in [
+        ("{}".to_string(), "application/json"),
+        ("{".to_string(), "application/json"),
+        (" ".repeat(2 * 1024 * 1024 + 1), "application/json"),
+        ("{}".to_string(), "text/plain"),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                press_request(route, token, origin)
+                    .header("content-type", content_type)
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected, "{route} {content_type}");
+    }
+    let read = Arc::new(AtomicBool::new(false));
+    let body = Body::from_stream(futures_lite::stream::unfold(
+        Some(read.clone()),
+        |state| async move {
+            let read = state?;
+            read.store(true, Ordering::SeqCst);
+            Some((
+                Err::<Bytes, _>(std::io::Error::other("unreadable body")),
+                None,
+            ))
+        },
+    ));
+    let response = app
+        .clone()
+        .oneshot(
+            press_request(route, token, origin)
+                .header("content-type", "application/json")
+                .body(body)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), expected, "{route}");
+    assert!(
+        !read.load(Ordering::SeqCst),
+        "{route} polled a refused body"
+    );
+}
+
+#[cfg(unix)]
+fn press_request(
+    route: &str,
+    token: Option<&str>,
+    origin: Option<&str>,
+) -> axum::http::request::Builder {
+    let mut request = Request::builder()
+        .method("POST")
+        .uri(route)
+        .header("host", "localhost:61180");
+    if let Some(origin) = origin {
+        request = request.header("origin", origin);
+    }
+    if let Some(token) = token {
+        request = if route == "/api/apps/home/press" {
+            request.header("x-elastos-home-token", token)
+        } else {
+            request.header("authorization", format!("Bearer {token}"))
+        };
+    }
+    request
+}
+
+#[cfg(unix)]
+async fn runtime_press_body(
+    app: &axum::Router,
+    token: Option<&str>,
+    body: &serde_json::Value,
+) -> (StatusCode, String) {
+    let mut request = Request::builder()
+        .method("POST")
+        .uri("/api/residents/press")
+        .header("content-type", "application/json");
+    if let Some(token) = token {
+        request = request.header(AUTHORIZATION, format!("Bearer {token}"));
+    }
+    let response = app
+        .clone()
+        .oneshot(request.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+#[cfg(unix)]
+async fn press_body(
+    app: &axum::Router,
+    token: &str,
+    origin: Option<&str>,
+    body: &serde_json::Value,
+) -> (StatusCode, String) {
+    let mut request = Request::builder()
+        .method("POST")
+        .uri("/api/apps/home/press")
+        .header(HOST, "localhost:61180")
+        .header("content-type", "application/json")
+        .header("x-elastos-home-token", token);
+    if let Some(origin) = origin {
+        request = request.header("origin", origin);
+    }
+    let response = app
+        .clone()
+        .oneshot(request.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, String::from_utf8(bytes.to_vec()).unwrap())
 }
 
 #[cfg(unix)]
@@ -416,16 +1826,11 @@ async fn spawn_frame_runtime(
     let app = Router::new()
         .route("/api/health", get(crate::api::routes::health))
         .merge(attach)
-        .merge(
-            Router::new()
-                .route(
-                    "/api/residents/frame",
-                    get(crate::api::routes::resident_frame),
-                )
-                .layer(Extension(runtime))
-                .layer(Extension(sessions.clone()))
-                .layer(Extension(shells.clone())),
-        );
+        .merge(crate::api::server::resident_frame_routes(
+            runtime,
+            sessions.clone(),
+            shells.clone(),
+        ));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let api_url = format!("http://{}", listener.local_addr().unwrap());
     let task = tokio::spawn(async move {
@@ -1419,6 +2824,20 @@ async fn runtime_frame_refusal(api_url: &str, secret: &str) -> String {
         }))
         .unwrap(),
     );
+    let home_v1 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+        serde_json::to_vec(&json!({
+            "v": 1,
+            "payload_b64": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+                serde_json::to_vec(&json!({
+                    "schema": "elastos.home.launch-token/v4"
+                }))
+                .unwrap(),
+            ),
+            "signatures": [],
+            "signer_did": "did:key:z"
+        }))
+        .unwrap(),
+    );
     let home_body = client
         .get(&url)
         .header(AUTHORIZATION, format!("Bearer {home_app}"))
@@ -1428,7 +2847,16 @@ async fn runtime_frame_refusal(api_url: &str, secret: &str) -> String {
         .text()
         .await
         .unwrap();
-    format!("{nobody_body}\n{guest_body}\n{home_body}")
+    let home_v1_body = client
+        .get(&url)
+        .header(AUTHORIZATION, format!("Bearer {home_v1}"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    format!("{nobody_body}\n{guest_body}\n{home_body}\n{home_v1_body}")
 }
 
 async fn frame_body(app: &axum::Router, token: &str, query: &str) -> (StatusCode, String) {
@@ -2183,7 +3611,7 @@ async fn test_home_cli_terminal_developer_mode_policy_matrix() {
                         .unwrap();
                     assert_eq!(
                         String::from_utf8_lossy(&body),
-                        "Only the Home owner can use the web terminal."
+                        "Only an admin can use the web terminal."
                     );
                 }
             }
@@ -2827,21 +4255,12 @@ async fn gateway_owned_home_cli_issuer_projects_non_cli_capsules_under_home_auth
     let token = issue_gateway_owned_home_cli_launch_token(dir.path(), "people")
         .unwrap()
         .unwrap();
-    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(&token)
-        .unwrap();
-    let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let payload = decode_home_launch_token_payload_for_test(&token);
 
+    assert_eq!(payload["launch_context"]["selected_resource"], "people");
+    assert_eq!(payload["launch_context"]["executable_actor"], "people");
     assert_eq!(
-        payload["payload"]["launch_context"]["selected_resource"],
-        "people"
-    );
-    assert_eq!(
-        payload["payload"]["launch_context"]["executable_actor"],
-        "people"
-    );
-    assert_eq!(
-        payload["payload"]["launch_context"]["authority_actor"],
+        payload["launch_context"]["authority_actor"],
         HOME_CAPSULE_ID
     );
     require_carried_home_launch_token(dir.path(), &token, &["people"]).unwrap();
@@ -3264,7 +4683,22 @@ async fn test_home_summary_reports_identity_and_launch_targets() {
         let browser = browser.expect("browser target");
         assert_eq!(browser["role"], "app");
         assert_eq!(browser["title"], "Browser");
-        assert_eq!(browser["description"], "Browse websites from this device.");
+        let platform = crate::setup::detect_platform();
+        // A Linux ARM64 Home shows its setup step until `elastos setup --browser`: the KVM
+        // step when this host has no /dev/kvm, otherwise the setup step. Pin the exact text.
+        let expected = if platform == "linux-arm64" {
+            use std::os::unix::fs::FileTypeExt;
+            let kvm = std::fs::metadata("/dev/kvm")
+                .is_ok_and(|metadata| metadata.file_type().is_char_device());
+            if kvm {
+                crate::setup::BROWSER_SETUP_MESSAGE
+            } else {
+                crate::setup::BROWSER_KVM_MESSAGE
+            }
+        } else {
+            "Browse websites from this device."
+        };
+        assert_eq!(browser["description"], expected);
         assert_eq!(browser["route"], "/apps/browser/");
         assert_eq!(browser["attach_kind"], "iframe");
         assert_eq!(browser["target_kind"], "app");
@@ -6371,13 +7805,12 @@ async fn online_activation_refuses_over_limit_before_protection() {
         .await
         .unwrap();
     let body = String::from_utf8_lossy(&body);
+    // The owner keeps the file name and recovery steps without the disk path.
     assert!(
-        body.contains(
-            "Documents/large.bin is not encrypted and is 17 MiB. Home encrypts existing files \
-             of up to 16 MiB in place."
-        ),
+        body.contains("Documents/large.bin") && body.contains("upload it again in"),
         "{body}"
     );
+    assert!(!body.contains(&dir.path().display().to_string()), "{body}");
     assert!(crate::auth::load_principal_root_protection(
         dir.path(),
         &principal.principal_id,
@@ -6712,11 +8145,10 @@ async fn damaged_home_state_file_leaves_shell_and_summaries_answering() {
             let text = String::from_utf8_lossy(&text);
             assert!(!status.is_success(), "{file} {endpoint}: {text}");
             assert!(
-                text.contains(&format!(
-                    ".AppData/ElastOS/Home/{file} does not carry the label"
-                )),
-                "{file} {endpoint}: {text}"
+                text.contains(file) && text.contains("move the original"),
+                "{text}"
             );
+            assert!(!text.contains(&dir.path().display().to_string()), "{text}");
         }
         assert_eq!(std::fs::read(&path).unwrap(), damaged, "{file}");
     }
@@ -7173,6 +8605,12 @@ async fn test_recovery_readiness_projects_unavailable_and_first_profile_fails_cl
     auth_state.principal_root_protections.push(protection);
     crate::auth::save_auth_state(dir.path(), &auth_state, None).unwrap();
     let before = file_snapshot(dir.path());
+    assert_eq!(
+        before
+            .get("ElastOS/System/Auth/principal-root-lifecycle.lock")
+            .map(Vec::as_slice),
+        Some(&[][..])
+    );
 
     for (path, token, origin) in [
         (
@@ -7211,12 +8649,7 @@ async fn test_recovery_readiness_projects_unavailable_and_first_profile_fails_cl
         .unwrap();
     let text = String::from_utf8(body.to_vec()).unwrap();
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{text}");
-    let mut after = file_snapshot(dir.path());
-    assert_eq!(
-        after.remove("ElastOS/System/Auth/principal-root-lifecycle.lock"),
-        Some(Vec::new())
-    );
-    assert_eq!(after, before);
+    assert_eq!(file_snapshot(dir.path()), before);
     assert!(
         crate::collaboration_profile_authority::load_profile_authority(
             dir.path(),
@@ -7702,7 +9135,8 @@ async fn test_home_events_stream_requires_home_authority_and_serves_sse() {
 async fn test_home_summary_and_events_include_browser_wallet_approvals() {
     let dir = tempfile::tempdir().unwrap();
     let authority = passkey_authority(dir.path());
-    let browser_token = app_token_for_authority(dir.path(), BROWSER_CAPSULE_ID, &authority);
+    let browser_token =
+        projection_launch_token_for_authority_context(dir.path(), BROWSER_CAPSULE_ID, &authority);
     let address = "0x1111111111111111111111111111111111111111";
     let account_id = format!("wallet:eip155:20:{address}");
     let provider = MockWalletProvider {
@@ -7720,6 +9154,7 @@ async fn test_home_summary_and_events_include_browser_wallet_approvals() {
         })]),
         approvals: TokioMutex::default(),
         defaults: TokioMutex::default(),
+        ..MockWalletProvider::default()
     };
     let app =
         gateway_router(wallet_chain_test_state_with_wallet_provider(dir.path(), provider).await);
@@ -7786,7 +9221,12 @@ async fn test_home_summary_and_events_include_browser_wallet_approvals() {
     assert_eq!(summary_json["notifications"]["attention_count"], 1);
     assert_eq!(
         home_entries_of_kind(&summary_json["notifications"], "wallet_approval_request")[0]["title"],
-        "Transaction approval request"
+        "Send transaction"
+    );
+    assert!(
+        home_entries_of_kind(&summary_json["notifications"], "wallet_approval_request")[0]
+            .get("requesting_origin")
+            .is_none()
     );
 
     let events = app
@@ -8385,6 +9825,30 @@ async fn system_community_membership_is_home_wide_and_requires_current_owner_aut
     let mut state = test_state(dir.path());
     state.collaboration_chat_product_port = Some(port.clone());
     let app = gateway_router(state);
+    port.set_community_recovery(crate::collaboration_carrier::CommunityRecoveryView {
+        reason: Some("bootstrap join timed out"),
+        ..Default::default()
+    });
+    let response = app
+        .clone()
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .uri("/api/apps/system/community")
+                .header("x-elastos-home-token", &authority.system_token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let summary: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(summary["detail"], port.community_status()["detail"]);
+    assert!(summary["detail"].as_str().unwrap().contains("Reconnecting"));
     let marker = dir
         .path()
         .join("collaboration-community-membership-v1.json");
@@ -9504,6 +10968,23 @@ async fn home_launch_routes_keep_cli_scope_refusal_on_wire() {
     }
 }
 
+#[test]
+fn test_home_launch_seeded_viewers_keep_their_attach_routes() {
+    let dir = tempfile::tempdir().unwrap();
+    seed_test_browser_capsules(dir.path());
+    for viewer in ["archive-manager", GBA_EMULATOR_CAPSULE_ID] {
+        let target = home_launch_target(dir.path(), viewer).expect("installed web viewer");
+        assert_eq!(target.role, elastos_common::CapsuleRole::Viewer);
+        assert_eq!(target.attach_kind, "iframe");
+        assert_eq!(target.route, format!("/apps/{viewer}/"));
+    }
+    let object = home_launch_target(dir.path(), "gba-ucity").unwrap();
+    assert_eq!(object.route, "/apps/gba-emulator/?capsule=gba-ucity");
+    let documents = home_launch_target(dir.path(), DOCUMENTS_CAPSULE_ID).unwrap();
+    assert_eq!(documents.attach_kind, "component");
+    assert!(documents.route.is_empty());
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn test_home_launch_validates_shell_targets() {
@@ -9704,6 +11185,59 @@ async fn test_home_launch_validates_shell_targets() {
     assert!(payload["capsule_id"].is_null());
     assert_isolated_launch_route(payload["route"].as_str().unwrap(), "projection-app");
 
+    let documents = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/apps/home/launch")
+                .header(HOST, "localhost:61180")
+                .header("origin", "http://localhost:61180")
+                .header("sec-fetch-site", "same-origin")
+                .header("referer", "http://localhost:61180/home/")
+                .header("x-elastos-home-token", shell_home.clone())
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"target":"documents"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(documents.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(documents.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(payload["target"], "documents");
+    assert_eq!(payload["title"], "Documents");
+    assert_eq!(payload["target_kind"], "app");
+    assert_eq!(payload["attach_kind"], "component");
+    assert_eq!(payload["launch_status"], "launched");
+    assert_eq!(payload["capsule_id"], "documents");
+    assert_eq!(payload["route"], "");
+
+    for path in ["/apps/documents/", "/apps/documents/documents.js"] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(path)
+                    .header(HOST, "localhost:61180")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            body.as_ref(),
+            b"web_projection_removed: documents",
+            "{path}"
+        );
+    }
+
     let hidden_connector = app
         .clone()
         .oneshot(
@@ -9743,7 +11277,7 @@ async fn test_home_launch_validates_shell_targets() {
                 .header("x-elastos-home-token", shell_home.clone())
                     .header(CONTENT_TYPE, "application/json")
                     .body(Body::from(
-                        r#"{"target":"documents","query":{"doc":"did:key:z6ExampleDoc","view":"read"}}"#,
+                        r#"{"target":"archive-manager","query":{"doc":"did:key:z6ExampleDoc","view":"read"}}"#,
                     ))
                     .unwrap(),
             )
@@ -9755,7 +11289,7 @@ async fn test_home_launch_validates_shell_targets() {
         .unwrap();
     let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
     let route = payload["route"].as_str().unwrap_or_default();
-    assert_isolated_launch_route(route, "documents");
+    assert_isolated_launch_route(route, "archive-manager");
     assert!(route.contains("doc=did%3Akey%3Az6ExampleDoc"), "{route}");
     assert!(route.contains("view=read"), "{route}");
 
@@ -9772,7 +11306,7 @@ async fn test_home_launch_validates_shell_targets() {
                 .header("x-elastos-home-token", shell_home.clone())
                     .header(CONTENT_TYPE, "application/json")
                     .body(Body::from(
-                        r#"{"target":"documents","query":{"cid":"bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi","uri":"elastos://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi","view":"read"}}"#,
+                        r#"{"target":"archive-manager","query":{"cid":"bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi","uri":"elastos://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi","view":"read"}}"#,
                     ))
                     .unwrap(),
             )
@@ -9784,7 +11318,7 @@ async fn test_home_launch_validates_shell_targets() {
         .unwrap();
     let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
     let route = payload["route"].as_str().unwrap_or_default();
-    assert_isolated_launch_route(route, "documents");
+    assert_isolated_launch_route(route, "archive-manager");
     assert!(
         route.contains("cid=bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi"),
         "{route}"
@@ -11741,7 +13275,7 @@ async fn test_home_launch_starts_chat_room_capsule_and_reports_runtime_activity(
         &[CHAT_ROOM_CAPSULE_ID],
     )
     .expect("runtime launch grant validates for chat-room");
-    assert_eq!(grant_context.principal_str(), authority.principal_id);
+    assert_eq!(grant_context.0.principal_str(), authority.principal_id);
 
     let summary = app
         .clone()
@@ -11806,7 +13340,7 @@ async fn test_home_launch_starts_chat_room_capsule_and_reports_runtime_activity(
     assert!(payload["runtime_log"]["total_in_memory"].is_null());
     assert_eq!(
         payload["runtime_log"]["note"],
-        "Only the Home owner can see Runtime activity."
+        "Only an admin can see Home activity."
     );
 }
 
@@ -15078,12 +16612,13 @@ async fn test_system_ai_provider_guest_get_forbidden() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body, "admin passkey required");
     assert!(!body.contains("sk-or"));
     assert!(!body.contains("sk-vnz"));
 }
 #[cfg(unix)]
 #[tokio::test]
-async fn test_system_ai_provider_requires_a_passkey_bound_admin_session() {
+async fn test_system_ai_provider_requires_an_admin_signin_session() {
     let dir = tempfile::tempdir().unwrap();
     let app = gateway_router(test_state(dir.path()));
     let passkey_admin = passkey_authority_with_name(dir.path(), Some("owner"));
@@ -15132,6 +16667,448 @@ async fn test_system_ai_provider_requires_a_passkey_bound_admin_session() {
     .await;
     assert_eq!(status, StatusCode::OK);
 }
+
+fn ai_provider_wallet_grant(
+    data_dir: &std::path::Path,
+    authority: &TestPasskeyAuthority,
+) -> AuthSessionGrantV1 {
+    let actor = crate::auth::load_active_session_grant(
+        data_dir,
+        &authority.session_id,
+        crate::auth::now_ts(),
+    )
+    .unwrap();
+    let grant = crate::auth::wallet_signin::tests::enabled_session_for_actor(data_dir, &actor);
+    assert!(grant.proof_binding_id.starts_with("proof:signin-wallet:"));
+    let principal =
+        crate::auth::load_principal_for_proof_binding(data_dir, &grant.proof_binding_id).unwrap();
+    assert_eq!(principal.principal_id, authority.principal_id);
+    assert!(principal.proof_binding.passkey.is_none());
+    grant
+}
+
+#[tokio::test]
+async fn test_system_ai_provider_wallet_signin_admin_status_and_management() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = gateway_router(test_state(dir.path()));
+    let authority = passkey_authority(dir.path());
+    let grant = ai_provider_wallet_grant(dir.path(), &authority);
+    let token =
+        issue_home_launch_token_for_auth_grant(dir.path(), SYSTEM_CAPSULE_ID, &grant).unwrap();
+    let (status, body) =
+        ai_provider_raw(&app, "GET", "/api/apps/system/ai-provider", &token, None).await;
+    assert_eq!(status, StatusCode::OK, "wallet admin GET: {body}");
+    assert_ai_provider_http_omits_secrets(&body);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["can_change"],
+        false,
+        "status change capability"
+    );
+    let (status, body) = ai_provider_raw(
+        &app,
+        "GET",
+        "/api/apps/system/ai-provider",
+        &authority.system_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["can_change"],
+        true,
+        "status change capability"
+    );
+    for (route, request) in [
+        (
+            "/api/apps/system/ai-provider/validate",
+            json!({"provider": "openrouter", "api_key": "sk-or-fixture-valid"}),
+        ),
+        (
+            "/api/apps/system/ai-provider",
+            json!({
+                "provider": "openrouter",
+                "api_key": "sk-or-fixture-valid",
+                "model": "fixture/model"
+            }),
+        ),
+    ] {
+        let (status, body) = ai_provider_raw(&app, "POST", route, &token, Some(request)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body, "admin passkey required");
+    }
+    assert!(!ai_provider_config_path(dir.path()).exists());
+
+    install_valid_hosted_doubles();
+    let (status, body) = ai_provider_raw(
+        &app,
+        "POST",
+        "/api/apps/system/ai-provider/validate",
+        &authority.system_token,
+        Some(json!({"provider": "openrouter", "api_key": "sk-or-fixture-valid"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["valid"], true);
+    assert_ai_provider_http_omits_secrets(&body);
+    let (status, body) = ai_provider_raw(
+        &app,
+        "POST",
+        "/api/apps/system/ai-provider",
+        &authority.system_token,
+        Some(json!({
+            "provider": "openrouter",
+            "api_key": "sk-or-fixture-valid",
+            "model": "fixture/model"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_ai_provider_http_omits_secrets(&body);
+    let payload: Value = serde_json::from_str(&body).unwrap();
+    let id = connection_id(&payload, "openrouter");
+    assert_eq!(connection(&payload, "openrouter")["connected"], true);
+    let (status, body) = ai_provider_raw(
+        &app,
+        "POST",
+        "/api/apps/system/ai-provider/share",
+        &token,
+        Some(json!({"id": id, "enabled": true, "terms_ack": "openrouter-5.1-5.2+model"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body, "admin passkey required");
+    assert!(shareable_hosted_ids(dir.path()).is_empty());
+    let (status, body) = ai_provider_raw(
+        &app,
+        "POST",
+        "/api/apps/system/ai-provider/share",
+        &authority.system_token,
+        Some(json!({"id": id, "enabled": true, "terms_ack": "openrouter-5.1-5.2+model"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(shareable_hosted_ids(dir.path()), vec![id.clone()]);
+    let (status, body) = ai_provider_raw(
+        &app,
+        "DELETE",
+        "/api/apps/system/ai-provider",
+        &token,
+        Some(json!({"id": id})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body, "admin passkey required");
+    assert_eq!(shareable_hosted_ids(dir.path()), vec![id.clone()]);
+    let (status, body) = ai_provider_raw(
+        &app,
+        "DELETE",
+        "/api/apps/system/ai-provider",
+        &authority.system_token,
+        Some(json!({"id": id})),
+    )
+    .await;
+    clear_hosted_ai_validate_doubles();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(shareable_hosted_ids(dir.path()).is_empty());
+    let payload: Value = serde_json::from_str(&body).unwrap();
+    assert!(!has_provider(&payload, "openrouter"));
+}
+
+#[tokio::test]
+async fn test_system_ai_provider_refuses_non_admin_and_non_signin_authority_on_every_route() {
+    for kind in [
+        "local",
+        "guest",
+        "wallet-guest",
+        "revoked",
+        "revoked-wallet",
+        "payment-wallet",
+        "principal-mismatch",
+        "wrong-app",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let app = gateway_router(test_state(dir.path()));
+        let authority = passkey_authority(dir.path());
+        let token = match kind {
+            // The host's proofless local token, as upstream's row means it.
+            // The fork's `issue_home_launch_token` binds a test proof for any
+            // app but Home, which is not this host token. Its signer is
+            // unix-only, so only this arm is skipped elsewhere.
+            #[cfg(not(unix))]
+            "local" => continue,
+            #[cfg(unix)]
+            "local" => {
+                let local_context = local_home_launch_token_context(dir.path()).unwrap();
+                sign_direct_launch_for_test(dir.path(), SYSTEM_CAPSULE_ID, &local_context)
+            }
+            "guest" => {
+                passkey_authority_with_name_role(
+                    dir.path(),
+                    Some("guest"),
+                    crate::auth::RuntimePrincipalRole::Guest,
+                )
+                .system_token
+            }
+            "wallet-guest" => {
+                let grant = ai_provider_wallet_grant(dir.path(), &authority);
+                let mut auth = crate::auth::load_auth_state(dir.path()).unwrap();
+                for principal in &mut auth.principals {
+                    if principal.principal_id == authority.principal_id {
+                        principal.role = crate::auth::RuntimePrincipalRole::Guest;
+                    }
+                }
+                crate::auth::save_auth_state(dir.path(), &auth, None).unwrap();
+                issue_home_launch_token_for_auth_grant(dir.path(), SYSTEM_CAPSULE_ID, &grant)
+                    .unwrap()
+            }
+            "revoked" | "revoked-wallet" => {
+                let token = if kind == "revoked-wallet" {
+                    let grant = ai_provider_wallet_grant(dir.path(), &authority);
+                    issue_home_launch_token_for_auth_grant(dir.path(), SYSTEM_CAPSULE_ID, &grant)
+                        .unwrap()
+                } else {
+                    authority.system_token
+                };
+                crate::auth::revoke_passkey_binding(
+                    dir.path(),
+                    &authority.proof_binding_id,
+                    crate::auth::now_ts(),
+                )
+                .unwrap();
+                token
+            }
+            "payment-wallet" => {
+                let now = crate::auth::now_ts();
+                let principal = crate::auth::upsert_principal_for_binding_as_role_named(
+                    dir.path(),
+                    ProofBinding::evm_account(1, "0x0000000000000000000000000000000000000001", now),
+                    authority.principal_id.clone(),
+                    crate::auth::RuntimePrincipalRole::Admin,
+                    Some("owner"),
+                    now,
+                )
+                .unwrap();
+                assert!(principal.proof_binding_id.starts_with("proof:wallet:"));
+                let mut grant =
+                    crate::auth::load_active_session_grant(dir.path(), &authority.session_id, now)
+                        .unwrap();
+                grant.proof_binding_id = principal.proof_binding_id;
+                grant.session_id = format!("auth:{}", uuid_like_token());
+                grant.grant_id = format!("grant:{}", uuid_like_token());
+                crate::auth::store_session_grant(dir.path(), grant.clone()).unwrap();
+                issue_home_launch_token_for_auth_grant(dir.path(), SYSTEM_CAPSULE_ID, &grant)
+                    .unwrap()
+            }
+            "principal-mismatch" => {
+                // Person B is a stored Human record, so the issuer resolves
+                // B's root. B's grant carries admin A's passkey binding. The
+                // grant issuer refuses it (X34, #1923); a token minted for B's
+                // context with A's binding by the lower-level issuer stands in
+                // for one that got past it, and only the route's principal
+                // check (proof owner == launch principal) refuses that. A
+                // wallet sign-in binding cannot be used here: the auth store
+                // refuses to store a wallet session, and refuses to load one
+                // whose binding names another account.
+                let other = passkey_authority_with_name_role(
+                    dir.path(),
+                    Some("other"),
+                    crate::auth::RuntimePrincipalRole::Guest,
+                );
+                assert_ne!(other.principal_id, authority.principal_id);
+                let now = crate::auth::now_ts();
+                let mut grant =
+                    crate::auth::load_active_session_grant(dir.path(), &authority.session_id, now)
+                        .unwrap();
+                assert_eq!(grant.proof_binding_id, authority.proof_binding_id);
+                grant.principal_id = other.principal_id.clone();
+                grant.session_id = format!("auth:{}", uuid_like_token());
+                grant.grant_id = format!("grant:{}", uuid_like_token());
+                crate::auth::store_session_grant(dir.path(), grant.clone()).unwrap();
+                let refused =
+                    issue_home_launch_token_for_auth_grant(dir.path(), SYSTEM_CAPSULE_ID, &grant)
+                        .unwrap_err();
+                assert!(
+                    refused
+                        .to_string()
+                        .contains("auth session grant proof binding belongs to another principal"),
+                    "{refused:#}"
+                );
+                let root = crate::auth::ResolvedPrincipalRoot::resolve(
+                    dir.path(),
+                    &crate::api::gateway::gateway_home_token::home_launch_auth_data_dir(dir.path()),
+                    &other.principal_id,
+                )
+                .unwrap();
+                let context = HomeLaunchTokenContext::resolved(
+                    root,
+                    grant.session_id.clone(),
+                    Some(grant.proof_binding_id.clone()),
+                    grant.grant_id.clone(),
+                );
+                assert_eq!(context.principal_id(), other.principal_id);
+                issue_home_launch_token_with_context(dir.path(), SYSTEM_CAPSULE_ID, &context)
+                    .unwrap()
+            }
+            "wrong-app" => authority.home_token,
+            _ => unreachable!(),
+        };
+        for (method, route, body) in [
+            ("GET", "/api/apps/system/ai-provider", None),
+            (
+                "POST",
+                "/api/apps/system/ai-provider/validate",
+                Some(json!({"provider": "openrouter", "api_key": "sk-or-fixture-valid"})),
+            ),
+            (
+                "POST",
+                "/api/apps/system/ai-provider",
+                Some(
+                    json!({"provider": "openrouter", "api_key": "sk-or-fixture-valid", "model": "fixture/model"}),
+                ),
+            ),
+            (
+                "POST",
+                "/api/apps/system/ai-provider/share",
+                Some(
+                    json!({"id": "model:fixture", "enabled": true, "terms_ack": "openrouter-5.1-5.2+model"}),
+                ),
+            ),
+            (
+                "DELETE",
+                "/api/apps/system/ai-provider",
+                Some(json!({"id": "model:fixture"})),
+            ),
+            (
+                "DELETE",
+                "/api/apps/system/ai-provider/staged",
+                Some(json!({"id": "model:fixture"})),
+            ),
+            (
+                "POST",
+                "/api/apps/system/approval-lens/revoke",
+                Some(json!({"id": "model:fixture"})),
+            ),
+        ] {
+            let (status, body) = ai_provider_raw(&app, method, route, &token, body).await;
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "{kind} {method} {route}: {body}"
+            );
+            // The mismatch reaches the route and is refused by its principal
+            // check, not by the token verifier.
+            if matches!(kind, "guest" | "wallet-guest" | "principal-mismatch") {
+                assert_eq!(body, "admin passkey required", "{kind} {method} {route}");
+            }
+            assert_ai_provider_http_omits_secrets(&body);
+        }
+        assert!(!ai_provider_config_path(dir.path()).exists(), "{kind}");
+    }
+}
+
+#[tokio::test]
+async fn test_system_ai_provider_staged_discard_and_revoke_keep_passkey_authority() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = gateway_router(test_state(dir.path()));
+    let authority = passkey_authority(dir.path());
+    let grant = ai_provider_wallet_grant(dir.path(), &authority);
+    let token =
+        issue_home_launch_token_for_auth_grant(dir.path(), SYSTEM_CAPSULE_ID, &grant).unwrap();
+    let id = "model:hosted-ffffffffffffffffffffffffffffffff";
+    crate::api::model_provider_config::stage_hosted_key(
+        dir.path(),
+        crate::api::HostedAiProvider::OpenRouter,
+        id,
+        "fixture-key",
+    )
+    .unwrap();
+    for (method, route) in [
+        ("DELETE", "/api/apps/system/ai-provider/staged"),
+        ("POST", "/api/apps/system/approval-lens/revoke"),
+    ] {
+        let (status, body) =
+            ai_provider_raw(&app, method, route, &token, Some(json!({"id": id}))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body, "admin passkey required");
+    }
+    assert_eq!(
+        crate::api::model_provider_config::staged_hosted_connections(dir.path())
+            .unwrap()
+            .len(),
+        1
+    );
+    let (status, body) = ai_provider_raw(
+        &app,
+        "DELETE",
+        "/api/apps/system/ai-provider/staged",
+        &authority.system_token,
+        Some(json!({"id": id})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        crate::api::model_provider_config::staged_hosted_connections(dir.path())
+            .unwrap()
+            .is_empty()
+    );
+    use crate::api::model_provider_egress_decision::{ConnectionScope, EgressScope};
+    let scope = EgressScope {
+        offer_id: id.into(),
+        effect: "validate_models".into(),
+        method: "GET".into(),
+        url: "https://example.com/models".into(),
+        origin: "https://example.com".into(),
+        recipient: "example.com".into(),
+        payer: "this Home".into(),
+        provider: "OpenRouter".into(),
+        purpose: "Load hosted model choices".into(),
+        configuration_id: "a".repeat(64),
+    };
+    let connection = ConnectionScope {
+        version: 1,
+        offer_id: id.into(),
+        provider: "OpenRouter".into(),
+        origin: "https://example.com".into(),
+        revision: "b".repeat(64),
+    };
+    let pending = crate::api::model_provider_egress_decision::request_connection(
+        dir.path(),
+        &scope,
+        &connection,
+        Some(&authority.proof_binding_id),
+    )
+    .unwrap();
+    crate::api::model_provider_egress_decision::approve(
+        dir.path(),
+        &pending,
+        &authority.proof_binding_id,
+    )
+    .unwrap();
+    let (status, body) = ai_provider_raw(
+        &app,
+        "POST",
+        "/api/apps/system/approval-lens/revoke",
+        &token,
+        Some(json!({"id": id})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body, "admin passkey required");
+    let (status, body) = ai_provider_raw(
+        &app,
+        "POST",
+        "/api/apps/system/approval-lens/revoke",
+        &authority.system_token,
+        Some(json!({"id": id})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["approval"],
+        "ended"
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn test_system_ai_provider_invalid_key_leaves_that_provider_absent() {
@@ -16501,7 +18478,9 @@ async fn home_shared_content_check_then_get_fetches_a_contacts_linked_file_once(
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["state"], "sender_offline");
     assert_eq!(body["sender_display_name"], "Bob");
-    assert_eq!(body["size_bytes"], 1024);
+    // The rounded post label is a decimal display estimate. The get below
+    // still verifies all 1,024 original bytes against the CID.
+    assert_eq!(body["size_bytes"], 1000);
     let check_id = body["check_id"].as_str().unwrap().to_string();
 
     // Get is Home-shell authority only: the app's own token is refused, and
@@ -16576,10 +18555,14 @@ async fn a_published_file_is_served_only_to_the_publishers_contacts() {
         let dir = bob_dir.path().to_path_buf();
         async move {
             crate::carrier::admit_carrier_peer_content_fetch(
-                &dir,
-                network,
-                &crate::carrier::iroh_transport_observation(&source).unwrap(),
-                &json!({ "cid": cid }),
+                crate::carrier::CarrierPeerContentFetch {
+                    registry: &elastos_runtime::provider::ProviderRegistry::new(),
+                    data_dir: &dir,
+                    network,
+                    transport: &crate::carrier::iroh_transport_observation(&source).unwrap(),
+                    request: &json!({ "cid": cid }),
+                    count_read: true,
+                },
             )
             .await
             .is_ok()
@@ -16687,4 +18670,1318 @@ fn an_unresolvable_principal_root_is_not_a_contact() {
         !loader.join().unwrap(),
         "a principal whose stored root does not resolve is not a contact"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_exit_refresh_keeps_walletconnect_and_rechecks_browser_helper() {
+    let dir = tempfile::tempdir().unwrap();
+    seed_walletconnect_connector_config(dir.path());
+    let relay = dir.path().join("browser.sock");
+    let config = json!({"backends":[{
+        "id":"source-home-browser-exit", "kind":"stream_relay", "allowed_hosts":["*"],
+        "relay_ipc":{"kind":"unix_socket","path":relay},
+        "adapter_ipc":{"kind":"unix_socket","path":dir.path().join("adapter.sock")}
+    }]});
+    let registry = Arc::new(elastos_runtime::provider::ProviderRegistry::new());
+    let provider = Arc::new(ServicesExitProvider::default());
+    registry
+        .register_sub_provider("exit", provider.clone())
+        .await
+        .unwrap();
+    // Each refresh uses the same durable config: stopped, running, then stopped.
+    for running in [false, true, false] {
+        let listener = running.then(|| std::os::unix::net::UnixListener::bind(&relay).unwrap());
+        let registry = registry.clone();
+        let data = dir.path().to_path_buf();
+        let config = config.clone();
+        tokio::task::spawn_blocking(move || {
+            home_services_refresh_exit_config(&data, "darwin-arm64", &registry, &config)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let applied = provider.applied.lock().await.clone();
+        assert_eq!(applied["backends"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            applied["backends"][usize::from(running)]["id"],
+            "walletconnect-local-exit"
+        );
+        let parsed = exit_provider::parse_config(applied).unwrap();
+        let target = url::Url::parse("tls://relay.walletconnect.org:443").unwrap();
+        assert_eq!(
+            parsed
+                .backends
+                .iter()
+                .find(|backend| backend.allows_target(&target))
+                .unwrap()
+                .id,
+            if running {
+                "source-home-browser-exit"
+            } else {
+                "walletconnect-local-exit"
+            }
+        );
+        drop(listener);
+        if running {
+            std::fs::remove_file(&relay).unwrap();
+        }
+    }
+}
+
+/// A passkey revoke commits before its later steps run. When one of them fails,
+/// the revoked person's cached frame shells must still be gone.
+#[tokio::test]
+async fn passkey_revoke_drops_frame_shells_even_when_a_later_step_fails() {
+    let _frame_shells = FRAME_SHELL_TEST_LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    let other = passkey_authority_with_name_role_credential(
+        dir.path(),
+        Some("Other"),
+        crate::auth::RuntimePrincipalRole::Admin,
+        "frame-shell-revoke-other",
+    );
+    let key =
+        super::super::gateway_home_system::seed_frame_shell_for_test(&other.principal_id).await;
+    crate::api::auth_gateway::fail_next_passkey_revoke_followup(dir.path());
+    // An account's last passkey goes only by account removal, approved by a
+    // passkey step-up.
+    let removal = json!({
+        "proof_binding_id": other.proof_binding_id,
+        "account_id": other.principal_id,
+        "remove_account": true,
+    });
+    let step_up = crate::api::gateway::issue_passkey_step_up_token_for_test(
+        dir.path(),
+        &owner.system_token,
+        crate::api::gateway::SYSTEM_CAPSULE_ID,
+        "auth.account.remove",
+        &removal,
+    )
+    .unwrap();
+    let app = gateway_router(test_state(dir.path()));
+    let response = app
+        .oneshot(
+            test_browser_request("localhost:61180", "null")
+                .method("POST")
+                .uri(format!(
+                    "/api/auth/passkeys/{}/revoke",
+                    other.proof_binding_id
+                ))
+                .header("x-elastos-home-token", &owner.system_token)
+                .header("x-elastos-step-up-token", step_up)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"remove_account": true, "account_id": other.principal_id}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body = String::from_utf8_lossy(&body);
+    assert!(!status.is_success(), "{body}");
+    assert!(
+        body.contains("injected passkey revoke follow-up failure"),
+        "the revoke committed and a later step failed: {body}"
+    );
+    assert!(
+        crate::auth::load_principal_for_proof_binding(dir.path(), &other.proof_binding_id)
+            .unwrap()
+            .proof_binding
+            .passkey
+            .unwrap()
+            .revoked_at
+            .is_some()
+    );
+    assert!(
+        !super::super::gateway_home_system::frame_shell_keys()
+            .await
+            .contains(&key),
+        "the revoked person's frame shell stayed cached"
+    );
+}
+
+/// Home launches the Documents component for an owner's Downloads selection
+/// without reading the file body at the gateway.
+#[cfg(unix)]
+#[tokio::test]
+async fn document_launch_home_component_opens_downloads_note() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path());
+    let owner = passkey_authority(dir.path());
+    let root = crate::auth::store_test_principal_root_protection(dir.path(), &owner.principal_id)
+        .localhost_root;
+    let uri = format!("{root}/Downloads/note.md");
+    let path = elastos_common::localhost::rooted_localhost_fs_path(
+        dir.path(),
+        uri.strip_prefix("localhost://").unwrap(),
+    )
+    .unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"legacy Downloads note").unwrap();
+    std::fs::write(dir.path().join("config.toml"), "dev_mode = true\n").unwrap();
+    let bus = Arc::new(TokioMutex::new(FakePeerBus::default()));
+    let runtime = start_fake_runtime(dir.path(), bus, "downloads-note-peer").await;
+    let app = gateway_router(state);
+    let token = owner_cli_home_launch_grant(dir.path(), &owner);
+    let opens = crate::auth::principal_root_object_opens(dir.path());
+    for selected in [uri.as_str(), "", " \t ", "elastos://documents/private.md"] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/apps/home/launch")
+                    .header("x-elastos-home-token", &token)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"target":"documents", "query":{"uri":selected}}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        if selected.starts_with("elastos://") {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(body["error"], "document_launch_uri_unauthorized");
+            continue;
+        }
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["attach_kind"], "component", "{body}");
+        assert_eq!(body["launch_status"], "launched", "{body}");
+        assert_eq!(body["capsule_id"], "documents", "{body}");
+        assert_eq!(body["route"], "", "{body}");
+        let requests = runtime.launch_requests.lock().await;
+        let grant = requests.last().unwrap()["launch_grant"].as_str().unwrap();
+        let required = super::super::gateway_home_token::require_carried_home_launch_token(
+            dir.path(),
+            grant,
+            &["documents"],
+        )
+        .unwrap();
+        assert_eq!(required.context.principal_id(), owner.principal_id);
+        assert_eq!(
+            required.launch_context.selected_resource,
+            if selected == uri {
+                selected
+            } else {
+                "documents"
+            }
+        );
+        assert_eq!(required.launch_context.executable_actor, "documents");
+    }
+    assert_eq!(crate::auth::principal_root_object_opens(dir.path()), opens);
+    assert_eq!(std::fs::read(path).unwrap(), b"legacy Downloads note");
+}
+
+/// A signed-in owner launches through Home, HTTP launch_capsule, Runtime and
+/// ComponentProvider. The guest reports the actual events stream after a marker.
+#[cfg(unix)]
+#[tokio::test]
+async fn document_launch_gateway_to_resident_authorizes_and_delivers_once() {
+    if !crate::binaries::run_isolated(
+        "api::gateway::gateway_tests::home_system::document_launch_gateway_to_resident_authorizes_and_delivers_once",
+    ) {
+        return;
+    }
+    document_launch_gateway_to_resident_case(true).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn document_launch_gateway_request_to_resident_without_network() {
+    if !crate::binaries::run_isolated(
+        "api::gateway::gateway_tests::home_system::document_launch_gateway_request_to_resident_without_network",
+    ) {
+        return;
+    }
+    document_launch_gateway_to_resident_case(false).await;
+}
+
+#[cfg(unix)]
+struct DocumentOpen<'a> {
+    http: bool,
+    app: &'a axum::Router,
+    server: &'a axum::Router,
+    runtime: &'a std::sync::Arc<crate::runtime::Runtime>,
+    data_dir: &'a std::path::Path,
+    folder: &'a std::path::Path,
+    context: &'a HomeLaunchTokenContext,
+    home_token: &'a str,
+    principal: &'a str,
+}
+
+#[cfg(unix)]
+impl DocumentOpen<'_> {
+    async fn live_ids(&self) -> Vec<String> {
+        self.runtime
+            .list_capsules()
+            .await
+            .into_iter()
+            .filter(|capsule| {
+                capsule.name == "documents"
+                    && capsule.principal.as_deref() == Some(self.principal)
+                    && capsule.ended_at.is_none()
+                    && matches!(capsule.status.as_str(), "starting" | "running")
+            })
+            .map(|capsule| capsule.id)
+            .collect()
+    }
+
+    async fn launch(&self, selected: Option<&str>) -> Result<String, String> {
+        if self.http {
+            let query = selected.map_or_else(|| json!({}), |uri| json!({ "uri": uri }));
+            let response = self
+                .app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/apps/home/launch")
+                        .header("x-elastos-home-token", self.home_token)
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({ "target": "documents", "query": query }).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let body: Value = serde_json::from_slice(
+                &axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            if status != StatusCode::OK || body["launch_status"] != "launched" {
+                return Err(format!("{status} {body}"));
+            }
+        } else {
+            let router = self.server.clone();
+            let approved = selected.filter(|uri| !uri.trim().is_empty()).map(|uri| {
+                crate::documents::authorize_launch_uri(
+                    self.data_dir,
+                    self.context.principal_id(),
+                    uri,
+                )
+                .unwrap()
+            });
+            launch_runtime_capsule(
+                self.data_dir,
+                self.folder,
+                "documents",
+                self.context,
+                approved.as_ref(),
+                |request| async move {
+                    let response = router
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri("/api/capsules")
+                                .header(CONTENT_TYPE, "application/json")
+                                .body(Body::from(request.to_string()))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    let status = response.status();
+                    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                        .await
+                        .unwrap();
+                    if status != StatusCode::OK {
+                        return Err(anyhow::anyhow!(String::from_utf8_lossy(&bytes).into_owned()));
+                    }
+                    let body: Value = serde_json::from_slice(&bytes).unwrap();
+                    Ok(GatewayRuntimeLaunchOutcome {
+                        status: "launched".into(),
+                        capsule_id: Some(body["id"].as_str().unwrap().into()),
+                        detail: None,
+                    })
+                },
+            )
+            .await
+            .map_err(|err| err.to_string())?;
+        }
+        let live = self.live_ids().await;
+        if live.len() != 1 {
+            return Err(format!("live documents: {live:?}"));
+        }
+        let id = live[0].clone();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while self.runtime.get_capsule(&id).await.unwrap().status
+                != crate::runtime::CAPSULE_RUNNING
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .map_err(|_| format!("documents resident {id} did not start"))?;
+        Ok(id)
+    }
+}
+
+#[cfg(unix)]
+async fn document_launch_gateway_to_resident_case(http: bool) {
+    use elastos_compute::{providers::ComponentProvider, ComputeProvider};
+    use elastos_runtime::signature::{hash_content, sign_capsule};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    assert!(
+        std::env::var_os("ELASTOS_TEST_ISOLATED").is_some(),
+        "ELASTOS_HOME_LAUNCH_TRUSTED_* env vars are process-global; run in an isolated child"
+    );
+    let _guard = HOME_GATEWAY_TEST_ENV_LOCK.lock().await;
+    let mut fixture = if http {
+        crate::installed_release::tests::Fixture::bound_to(&std::env::current_exe().unwrap())
+    } else {
+        crate::installed_release::tests::Fixture::new()
+    };
+    let state = test_state(&fixture.data);
+    // Documents is installed locally below, not shipped by this release.
+    fixture.bind_components_with_records(true);
+    let dir = fixture.data.as_path();
+    let child_data_dir = crate::runtime_control::managed_home_child_data_dir(dir);
+    std::fs::create_dir_all(&child_data_dir).unwrap();
+    std::fs::copy(
+        dir.join("components.json"),
+        child_data_dir.join("components.json"),
+    )
+    .unwrap();
+    let source = crate::setup::installed_release_source(dir)
+        .unwrap()
+        .unwrap();
+    crate::installed_release::project_verified_release(dir, &child_data_dir, &source).unwrap();
+    crate::installed_release::configure_managed_home_capsule_parent(dir, &child_data_dir).unwrap();
+    let _auth = EnvRestore::set(
+        HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR_ENV,
+        dir.to_str().unwrap().to_string(),
+    );
+    // The managed Runtime owns child storage; Home owns auth and document data.
+    assert!(!child_data_dir.join("auth-state.json").exists());
+    assert!(!child_data_dir.join("localhost").exists());
+    // Publish Home trust exactly as runtime_control does for a child process.
+    // The child keeps its own identity; Home owns signing, auth and objects.
+    let (_, home_did) = elastos_identity::load_or_create_did(dir).unwrap();
+    let (_, child_did) = elastos_identity::load_or_create_did(&child_data_dir).unwrap();
+    assert_ne!(home_did, child_did);
+    let _signer = EnvRestore::set(HOME_LAUNCH_TRUSTED_SIGNER_DID_ENV, home_did.clone());
+    // A fresh thread has no fixture thread-local overrides, like the HTTP task.
+    let child = child_data_dir.clone();
+    let (auth_dir, signer) = std::thread::spawn(move || {
+        (
+            home_launch_auth_data_dir(&child),
+            load_existing_gateway_runtime_did(&child),
+        )
+    })
+    .join()
+    .unwrap();
+    assert_eq!(auth_dir, dir);
+    assert_eq!(signer.as_deref(), Some(home_did.as_str()));
+    let owner = passkey_authority(dir);
+    let foreign = passkey_authority_with_name_role_credential(
+        dir,
+        Some("Other"),
+        crate::auth::RuntimePrincipalRole::Admin,
+        "document-other",
+    );
+    let protection = crate::auth::store_test_principal_root_protection(dir, &owner.principal_id);
+    let root = protection.localhost_root;
+    let relative = format!("Documents/{}/{}/note.md", "a".repeat(110), "b".repeat(110));
+    let uri = format!("{root}/{relative}");
+    assert!(uri.len() > 256);
+    let path = elastos_common::localhost::rooted_localhost_fs_path(
+        dir,
+        uri.strip_prefix("localhost://").unwrap(),
+    )
+    .unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    crate::auth::write_principal_root_object(
+        dir,
+        &owner.principal_id,
+        &root,
+        &uri,
+        &path,
+        b"owner document",
+    )
+    .unwrap();
+    let source = include_str!("../../../../../tests/fixtures/components/v2-resident.wat")
+        .replace(
+            "    ;; A blocked async read",
+            r#"    (global $out (mut i32) (i32.const 4096))
+    (func $observe (result i32)
+      i32.const 128 i32.load8_u i32.const 2 i32.eq
+      if
+        global.get $out i32.const 77 i32.store8
+        global.get $out i32.const 1 i32.add global.set $out
+        global.get $out i32.const 132 i32.load i32.const 136 i32.load memory.copy
+        global.get $out i32.const 136 i32.load i32.add global.set $out
+        global.get $out i32.const 124 i32.store8
+        global.get $out i32.const 1 i32.add global.set $out
+      end
+      i32.const 128 i32.load8_u i32.const 3 i32.eq
+      if
+        i32.const 1 i32.const 0 i32.const 4096
+        global.get $out i32.const 4096 i32.sub call $done
+        i32.const 1 return
+      end
+      i32.const 0)
+    ;; A blocked async read"#,
+        )
+        .replace(
+            "        local.get $code i32.const 15 i32.and i32.eqz br_if $again)",
+            r#"        local.get $code i32.const 15 i32.and i32.eqz
+        if
+          call $observe if i32.const 0 return end
+          br $again
+        end)"#,
+        )
+        .replace(
+            "          call $next return",
+            "          call $observe if i32.const 0 return end call $next return",
+        );
+
+    let bytes = wat::parse_str(source).unwrap();
+    let folder = dir.join("capsules/documents");
+    std::fs::create_dir_all(&folder).unwrap();
+    let mut manifest: elastos_common::CapsuleManifest =
+        serde_json::from_str(&crate::runtime::tests::component_manifest_json("documents")).unwrap();
+    manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
+    manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+    manifest.projections.clear();
+    let key = SigningKey::from_bytes(&[71; 32]);
+    sign_capsule(&key, &mut manifest, &hash_content(&bytes)).unwrap();
+    std::fs::write(
+        folder.join("capsule.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(folder.join(&manifest.entrypoint), bytes).unwrap();
+    crate::setup::record_install_cid(dir, &folder, &folder);
+    let foreign_root =
+        crate::auth::store_test_principal_root_protection(dir, &foreign.principal_id)
+            .localhost_root;
+    let foreign_uri = format!("{foreign_root}/Documents/secret.md");
+    let foreign_path = elastos_common::localhost::rooted_localhost_fs_path(
+        dir,
+        foreign_uri.strip_prefix("localhost://").unwrap(),
+    )
+    .unwrap();
+    std::fs::create_dir_all(foreign_path.parent().unwrap()).unwrap();
+    crate::auth::write_principal_root_object(
+        dir,
+        &foreign.principal_id,
+        &foreign_root,
+        &foreign_uri,
+        &foreign_path,
+        b"foreign secret",
+    )
+    .unwrap();
+    let provider = Arc::new(ComponentProvider::new());
+    let storage = elastos_storage::providers::LocalFSProvider::new(child_data_dir.join("storage"))
+        .await
+        .unwrap();
+    let runtime = Arc::new(crate::runtime::Runtime::with_providers_and_component(
+        Arc::new(storage),
+        Vec::new(),
+        Some(provider.clone()),
+    ));
+    runtime.set_plant_dir_for_test(dir);
+    runtime
+        .configure_home_capsule_admission(&child_data_dir, &[], false)
+        .await
+        .unwrap();
+    let audit = Arc::new(elastos_runtime::primitives::audit::AuditLog::new());
+    let sessions = Arc::new(elastos_runtime::session::SessionRegistry::new(
+        audit.clone(),
+    ));
+    let attach = Router::new()
+        .route(
+            "/api/auth/attach",
+            post(crate::api::handlers::attach::attach),
+        )
+        .with_state(crate::api::handlers::attach::AttachState {
+            session_registry: sessions,
+            secret: "document-fixture".into(),
+            shells: Default::default(),
+        });
+    let server = Router::new()
+        .route("/api/health", get(crate::api::routes::health))
+        .merge(attach)
+        .route("/api/capsules", post(crate::api::routes::launch_capsule))
+        .layer(Extension(runtime.clone()))
+        .layer(Extension(audit))
+        .layer(Extension(Some(child_data_dir)));
+    let (_url, task) = if http {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = server.clone();
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        write_frame_coords(dir, &url, "document-fixture");
+        (url, Some(task))
+    } else {
+        (String::new(), None)
+    };
+    let app = gateway_router(state);
+    let home = owner_cli_home_launch_grant(dir, &owner);
+    for selected in [
+        "https://example.com/arbitrary.md",
+        &foreign_uri,
+        &format!("{root}/Documents/../secret.md"),
+        &format!("{root}/Documents/missing.md"),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/apps/home/launch")
+                    .header("x-elastos-home-token", &home)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"target":"documents","query":{"uri": selected}}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("document_launch_uri_unauthorized"));
+        assert!(runtime.list_capsules().await.is_empty());
+    }
+    // Gateway establishes owner eligibility before a selection can reach its signer.
+    let context = home_launch_token_context_from_parts(
+        dir,
+        &owner.principal_id,
+        &owner.session_id,
+        Some(&owner.proof_binding_id),
+        &owner.grant_id,
+    )
+    .unwrap();
+    for selected in [
+        "https://example.com/arbitrary.md",
+        &foreign_uri,
+        &format!("{root}/Documents/../secret.md"),
+    ] {
+        let error = crate::documents::authorize_launch_uri(dir, context.principal_id(), selected)
+            .unwrap_err();
+        assert_eq!(error.to_string(), "document_launch_uri_unauthorized");
+    }
+    // A valid signature carries the owner's selection; admission checks its current eligibility.
+    let private_uri = format!("{root}/.Trash/note.md");
+    let private_path = elastos_common::localhost::rooted_localhost_fs_path(
+        dir,
+        private_uri.strip_prefix("localhost://").unwrap(),
+    )
+    .unwrap();
+    std::fs::create_dir_all(private_path.parent().unwrap()).unwrap();
+    std::fs::write(private_path, b"trashed").unwrap();
+    for selected in [
+        &foreign_uri,
+        &private_uri,
+        "https://example.com/arbitrary.md",
+        "elastos://published",
+    ] {
+        let grant =
+            issue_home_projection_launch_token_with_context(dir, selected, "documents", &context)
+                .unwrap();
+        let response = server
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/capsules")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"path":folder,"launch_grant":grant}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&body).contains("document_launch_uri_unauthorized"),
+            "{body:?}"
+        );
+        assert!(runtime.list_capsules().await.is_empty());
+    }
+    // An owner-eligible URI still requires the receiving capsule's Bus v2 contract.
+    let mut legacy_manifest = manifest.clone();
+    legacy_manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V1_CONTRACT.into());
+    legacy_manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v1_wit_sha256());
+    sign_capsule(
+        &key,
+        &mut legacy_manifest,
+        &hash_content(&std::fs::read(folder.join(&manifest.entrypoint)).unwrap()),
+    )
+    .unwrap();
+    std::fs::write(
+        folder.join("capsule.json"),
+        serde_json::to_vec(&legacy_manifest).unwrap(),
+    )
+    .unwrap();
+    let grant =
+        issue_home_projection_launch_token_with_context(dir, &uri, "documents", &context).unwrap();
+    let response = server
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/capsules")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"path":folder,"launch_grant":grant}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&body)
+            .contains("document launch requires the Documents Bus v2 capsule"),
+        "{body:?}"
+    );
+    assert!(runtime.list_capsules().await.is_empty());
+    std::fs::write(
+        folder.join("capsule.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    let approved = crate::documents::authorize_launch_uri(dir, &owner.principal_id, &uri).unwrap();
+    let other_folder = dir.join("capsules/other-app");
+    std::fs::create_dir_all(&other_folder).unwrap();
+    let mut other_manifest = manifest.clone();
+    other_manifest.name = "other-app".into();
+    let other_bytes = std::fs::read(folder.join(&manifest.entrypoint)).unwrap();
+    sign_capsule(&key, &mut other_manifest, &hash_content(&other_bytes)).unwrap();
+    std::fs::write(other_folder.join(&other_manifest.entrypoint), other_bytes).unwrap();
+    std::fs::write(
+        other_folder.join("capsule.json"),
+        serde_json::to_vec(&other_manifest).unwrap(),
+    )
+    .unwrap();
+    crate::setup::record_install_cid(dir, &other_folder, &other_folder);
+    let error = launch_runtime_capsule(
+        dir,
+        &other_folder,
+        "other-app",
+        &context,
+        Some(&approved),
+        |_| async { panic!("an actor mismatch reached transport") },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.to_string(), "document_launch_actor_mismatch");
+    {
+        let grant =
+            issue_home_projection_launch_token_with_context(dir, &uri, "other-app", &context)
+                .unwrap();
+        let response = server
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/capsules")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"path":other_folder,"launch_grant":grant}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&body).contains("document_launch_actor_mismatch"),
+            "{body:?}"
+        );
+        assert!(runtime.list_capsules().await.is_empty());
+    }
+    let mut tampered =
+        issue_home_projection_launch_token_with_context(dir, &uri, "documents", &context).unwrap();
+    tampered.push('x');
+    let response = server
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/capsules")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"path":folder,"launch_grant":tampered}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(runtime.list_capsules().await.is_empty());
+    let component = folder.join(&manifest.entrypoint);
+    let original = std::fs::read(&component).unwrap();
+    let ledger = dir.join("capsules/install-cids.json");
+    let installed = std::fs::read(&ledger).unwrap();
+    let manifest_path = folder.join("capsule.json");
+    let signed_manifest = std::fs::read(&manifest_path).unwrap();
+    let mut unsigned: Value = serde_json::from_slice(&signed_manifest).unwrap();
+    assert!(unsigned
+        .as_object_mut()
+        .unwrap()
+        .remove("signature")
+        .is_some());
+    let mut tampered = original.clone();
+    tampered.push(0);
+    let unsigned = serde_json::to_vec(&unsigned).unwrap();
+    for (path, replacement, refusal) in [
+        (
+            &component,
+            Some(tampered.as_slice()),
+            "signature verification failed",
+        ),
+        (&ledger, None, "no install recorded it"),
+        (
+            &manifest_path,
+            Some(unsigned.as_slice()),
+            "is unsigned and not from the installed signed release",
+        ),
+    ] {
+        if let Some(bytes) = replacement {
+            std::fs::write(path, bytes).unwrap();
+        } else {
+            std::fs::remove_file(path).unwrap();
+        }
+        let (router, request) = if http {
+            (
+                &app,
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/apps/home/launch")
+                    .header("x-elastos-home-token", &home)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"target":"documents","query":{"uri":uri}}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+        } else {
+            let grant =
+                issue_home_projection_launch_token_with_context(dir, &uri, "documents", &context)
+                    .unwrap();
+            (
+                &server,
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/capsules")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"path":folder,"launch_grant":grant}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+        };
+        let response = router.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        if http {
+            let reply: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(status, StatusCode::OK, "{reply}");
+            assert_eq!(reply["launch_status"], "failed", "{reply}");
+            assert!(reply.get("capsule_id").is_none(), "{reply}");
+            assert!(
+                reply["launch_detail"].as_str().unwrap().contains(refusal),
+                "{reply}"
+            );
+        } else {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
+            let detail = String::from_utf8_lossy(&body);
+            assert!(detail.contains(refusal), "{detail}");
+            assert!(!detail.contains("capsule_id"), "{detail}");
+        }
+        assert!(runtime.list_capsules().await.is_empty());
+        std::fs::write(&component, &original).unwrap();
+        std::fs::write(&ledger, &installed).unwrap();
+        std::fs::write(&manifest_path, &signed_manifest).unwrap();
+    }
+    let downloads_uri = format!("{root}/Downloads/note.md");
+    let downloads_path = elastos_common::localhost::rooted_localhost_fs_path(
+        dir,
+        downloads_uri.strip_prefix("localhost://").unwrap(),
+    )
+    .unwrap();
+    std::fs::create_dir_all(downloads_path.parent().unwrap()).unwrap();
+    std::fs::write(&downloads_path, b"Library legacy note").unwrap();
+    let imports: Vec<_> = ["config.json", "notes.markdown"]
+        .into_iter()
+        .map(|name| {
+            crate::documents::documents_import_chat_attachment_local(
+                dir,
+                &owner.principal_id,
+                crate::documents::DocumentsImportChatAttachmentRequest {
+                    attachment_id: name.into(),
+                    file_name: name.into(),
+                    mime: None,
+                    body: "from chat".into(),
+                },
+            )
+            .unwrap()
+        })
+        .collect();
+    for selected in [
+        Some(uri.as_str()),
+        Some(downloads_uri.as_str()),
+        Some(imports[0].document_uri.as_str()),
+        Some(imports[1].document_uri.as_str()),
+    ] {
+        let requested = selected.expect("a document URI");
+        let delivered =
+            crate::documents::authorize_launch_uri(dir, context.principal_id(), requested)
+                .unwrap()
+                .selection(dir, context.principal_id())
+                .unwrap()
+                .to_string();
+        let (offered, _) = elastos_common::localhost::parse_localhost_uri(&delivered).unwrap();
+        assert!(
+            elastos_common::localhost::v2_read_offers(offered),
+            "{delivered}"
+        );
+        if requested.contains("ElastOS/Documents/") {
+            assert_ne!(delivered, requested, "{requested}");
+        }
+        let id = if http {
+            let query = selected.map_or_else(|| json!({}), |uri| json!({"uri":uri}));
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/apps/home/launch")
+                        .header("x-elastos-home-token", &home)
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({"target":"documents","query":query}).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let body: Value = serde_json::from_slice(
+                &axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(status, StatusCode::OK, "{requested} {body}");
+            assert_eq!(body["launch_status"], "launched", "{requested} {body}");
+            assert_eq!(body["attach_kind"], "component");
+            assert_eq!(body["capsule_id"], "documents");
+            assert_eq!(body["route"], "");
+            runtime
+                .list_capsules()
+                .await
+                .into_iter()
+                .find(|capsule| {
+                    capsule.name == "documents"
+                        && capsule.principal.as_deref() == Some(owner.principal_id.as_str())
+                        && matches!(capsule.status.as_str(), "starting" | "running")
+                })
+                .unwrap()
+                .id
+        } else {
+            let router = server.clone();
+            let approved = selected.filter(|uri| !uri.trim().is_empty()).map(|uri| {
+                crate::documents::authorize_launch_uri(dir, context.principal_id(), uri).unwrap()
+            });
+            let launched = launch_runtime_capsule(
+                dir,
+                &folder,
+                "documents",
+                &context,
+                approved.as_ref(),
+                |request| async move {
+                    let response = router
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri("/api/capsules")
+                                .header(CONTENT_TYPE, "application/json")
+                                .body(Body::from(request.to_string()))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    let status = response.status();
+                    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                        .await
+                        .unwrap();
+                    if status != StatusCode::OK {
+                        return Err(anyhow::anyhow!(
+                            "{requested}: {}",
+                            String::from_utf8_lossy(&bytes)
+                        ));
+                    }
+                    let body: Value = serde_json::from_slice(&bytes).unwrap();
+                    Ok(GatewayRuntimeLaunchOutcome {
+                        status: "launched".into(),
+                        capsule_id: Some(body["id"].as_str().unwrap().into()),
+                        detail: None,
+                    })
+                },
+            )
+            .await
+            .unwrap();
+            launched.capsule_id.unwrap()
+        };
+        let id = id.as_str();
+        let handle = runtime.get_capsule(id).await.unwrap().handle.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while runtime.get_capsule(id).await.unwrap().status != crate::runtime::CAPSULE_RUNNING {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        provider
+            .deliver_grant_revoked(&handle.id, "end")
+            .await
+            .unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let entry = runtime.get_capsule(id).await.unwrap();
+                if entry.ended_at.is_some() {
+                    break entry;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let report = ended.cause.unwrap();
+        let expected = format!("M{delivered}|");
+        assert!(
+            report.ends_with(&format!("Denied({expected:?})")),
+            "{report}"
+        );
+        if !expected.is_empty() {
+            assert_eq!(report.matches(&expected).count(), 1);
+        }
+        provider.stop(&handle).await.unwrap();
+    }
+    let managed = &imports[0];
+    let readable =
+        crate::documents::authorize_launch_uri(dir, context.principal_id(), &managed.document_uri)
+            .unwrap()
+            .selection(dir, context.principal_id())
+            .unwrap()
+            .to_string();
+    assert_ne!(readable, managed.document_uri);
+    let (offered, _) = elastos_common::localhost::parse_localhost_uri(&readable).unwrap();
+    assert!(
+        elastos_common::localhost::v2_read_offers(offered),
+        "{readable}"
+    );
+    let raw_grant = issue_home_projection_launch_token_with_context(
+        dir,
+        &managed.document_uri,
+        "documents",
+        &context,
+    )
+    .unwrap();
+    let response = server
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/capsules")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"path": &folder, "launch_grant": raw_grant}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let raw_status = response.status();
+    let raw_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(raw_status, StatusCode::OK, "{raw_body}");
+    let raw_id = raw_body["id"].as_str().unwrap().to_string();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while runtime.get_capsule(&raw_id).await.unwrap().status != crate::runtime::CAPSULE_RUNNING
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let raw_handle = runtime.get_capsule(&raw_id).await.unwrap().handle.unwrap();
+    provider
+        .deliver_grant_revoked(&raw_handle.id, "end")
+        .await
+        .unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let entry = runtime.get_capsule(&raw_id).await.unwrap();
+            if entry.ended_at.is_some() {
+                break entry;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let report = ended.cause.unwrap();
+    let expected = format!("M{readable}|");
+    assert!(
+        report.ends_with(&format!("Denied({expected:?})")),
+        "{report}"
+    );
+    assert!(!report.contains(&managed.document_uri), "{report}");
+    provider.stop(&raw_handle).await.unwrap();
+    let documents = DocumentOpen {
+        http,
+        app: &app,
+        server: &server,
+        runtime: &runtime,
+        data_dir: dir,
+        folder: &folder,
+        context: &context,
+        home_token: &home,
+        principal: owner.principal_id.as_str(),
+    };
+    for selected in [None, Some(" \t ")] {
+        let refused = documents.launch(selected).await.unwrap_err();
+        assert!(
+            refused.contains(crate::runtime::DOCUMENTS_LAUNCH_REQUIRES_DOCUMENT),
+            "{refused}"
+        );
+    }
+    assert!(documents.live_ids().await.is_empty());
+    let first = documents.launch(Some(uri.as_str())).await.unwrap();
+    let second = documents
+        .launch(Some(downloads_uri.as_str()))
+        .await
+        .unwrap();
+    assert_ne!(first, second);
+    assert!(runtime
+        .get_capsule(&first)
+        .await
+        .unwrap()
+        .ended_at
+        .is_some());
+    assert_eq!(documents.live_ids().await, vec![second.clone()]);
+    let reused = documents.launch(None).await.unwrap();
+    assert_eq!(reused, second);
+    assert_eq!(documents.live_ids().await, vec![second.clone()]);
+    let kept = runtime.get_capsule(&second).await.unwrap().handle.unwrap();
+    provider
+        .deliver_grant_revoked(&kept.id, "end")
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let entry = runtime.get_capsule(&second).await.unwrap();
+            if entry.ended_at.is_some() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    provider.stop(&kept).await.unwrap();
+    if let Some(task) = task {
+        task.abort();
+        task.await.unwrap_err();
+    }
+}
+
+#[cfg(unix)]
+async fn assert_child_frame_admits(app: &axum::Router, token: &str) {
+    let (status, body) = frame_body(app, token, "app=documents").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let frame: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(frame["revision"], json!(1), "{body}");
+    let (status, body) = press_body(
+        app,
+        token,
+        Some("http://localhost:61180"),
+        &json!({ "app": "documents", "revision": 1, "action": "save" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+}
+
+#[cfg(unix)]
+async fn assert_child_frame_refuses_proof_binding(app: &axum::Router, token: &str, reason: &str) {
+    let (status, body) = frame_body(app, token, "app=documents").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body, reason);
+    let (status, body) = press_body(
+        app,
+        token,
+        Some("http://localhost:61180"),
+        &json!({ "app": "documents", "revision": 1, "action": "save" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body, reason);
+}
+
+#[cfg(unix)]
+fn save_auth_principals(
+    data_dir: &std::path::Path,
+    edit: impl FnOnce(&mut crate::auth::AuthState),
+) {
+    let mut state = crate::auth::load_auth_state(data_dir).unwrap();
+    edit(&mut state);
+    crate::auth::save_auth_state(data_dir, &state, None).unwrap();
+}
+
+/// A child Runtime keeps an empty sign-in file. Home's frame and press read
+/// the passkey binding from the parent store named by
+/// `ELASTOS_HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR`.
+#[cfg(unix)]
+#[tokio::test]
+async fn child_runtime_home_v2_frame_admits_parent_passkey() {
+    if !crate::binaries::run_isolated(
+        "api::gateway::gateway_tests::home_system::child_runtime_home_v2_frame_admits_parent_passkey",
+    ) {
+        return;
+    }
+    assert!(
+        std::env::var_os("ELASTOS_TEST_ISOLATED").is_some(),
+        "ELASTOS_HOME_LAUNCH_TRUSTED_* env vars are process-global; run in an isolated child"
+    );
+    let _frame_shells = FRAME_SHELL_TEST_LOCK.lock().await;
+    let root = tempfile::tempdir().unwrap();
+    let parent = root.path().join("home");
+    let child = root
+        .path()
+        .join("managed-runtimes/home/home/.local/share/elastos");
+    std::fs::create_dir_all(&parent).unwrap();
+    std::fs::create_dir_all(&child).unwrap();
+    let owner = passkey_authority(&parent);
+    let guest = passkey_authority_with_name_role(
+        &parent,
+        Some("Guest"),
+        crate::auth::RuntimePrincipalRole::Guest,
+    );
+    let other = passkey_authority_with_name_role_credential(
+        &parent,
+        Some("Other"),
+        crate::auth::RuntimePrincipalRole::Guest,
+        "child-runtime-other-passkey",
+    );
+    let (_, home_did) = elastos_identity::load_or_create_did(&parent).unwrap();
+    let _auth = EnvRestore::set(
+        HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR_ENV,
+        parent.to_str().unwrap().to_string(),
+    );
+    let _signer = EnvRestore::set(HOME_LAUNCH_TRUSTED_SIGNER_DID_ENV, home_did);
+    let parent_auth = crate::auth::auth_state_path(&parent).unwrap();
+    let child_auth = crate::auth::auth_state_path(&child).unwrap();
+    assert!(!child_auth.exists(), "child sign-in store stays empty");
+    assert!(parent_auth.is_file(), "parent holds the passkey store");
+    assert_eq!(home_launch_auth_data_dir(&child), parent);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_url = format!("http://{}", listener.local_addr().unwrap());
+    let runtime = Router::new()
+        .route(
+            "/api/auth/attach",
+            post(|| async { Json(json!({ "token": "shell-token" })) }),
+        )
+        .route(
+            "/api/residents/frame",
+            get(|| async { Json(json!({ "revision": 1, "nodes": [] })) }),
+        )
+        .route(
+            "/api/residents/press",
+            post(|| async { StatusCode::NO_CONTENT }),
+        );
+    tokio::spawn(async move {
+        axum::serve(listener, runtime).await.unwrap();
+    });
+    write_frame_coords(&child, &api_url, "child-frame-secret");
+    let app = gateway_router(test_state(&child));
+
+    assert_child_frame_admits(&app, &owner.home_token).await;
+    assert_child_frame_admits(&app, &guest.home_token).await;
+    assert_child_frame_admits(&app, &other.home_token).await;
+    assert!(
+        !child_auth.exists(),
+        "frame and press leave the child store empty"
+    );
+
+    let other_id = other.principal_id.clone();
+    save_auth_principals(&parent, |state| {
+        let principal = state
+            .principals
+            .iter_mut()
+            .find(|principal| principal.principal_id == other_id)
+            .unwrap();
+        principal.proof_binding_id = "proof:passkey:missing".to_string();
+    });
+    assert_child_frame_refuses_proof_binding(&app, &other.home_token, "unreadable proof binding")
+        .await;
+
+    let owner_id = owner.principal_id.clone();
+    let guest_id = guest.principal_id.clone();
+    save_auth_principals(&parent, |state| {
+        let owner_index = state
+            .principals
+            .iter()
+            .position(|principal| principal.principal_id == owner_id)
+            .unwrap();
+        let guest_index = state
+            .principals
+            .iter()
+            .position(|principal| principal.principal_id == guest_id)
+            .unwrap();
+        let owner_binding = state.principals[owner_index].proof_binding.clone();
+        let guest_binding = state.principals[guest_index].proof_binding.clone();
+        state.principals[owner_index].proof_binding = guest_binding.clone();
+        state.principals[owner_index].proof_binding_id = guest_binding.id();
+        state.principals[guest_index].proof_binding = owner_binding.clone();
+        state.principals[guest_index].proof_binding_id = owner_binding.id();
+    });
+    assert_child_frame_refuses_proof_binding(&app, &owner.home_token, "mismatched proof binding")
+        .await;
+    assert_child_frame_refuses_proof_binding(&app, &guest.home_token, "mismatched proof binding")
+        .await;
 }

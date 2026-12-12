@@ -121,6 +121,13 @@ echo "building did-provider and shell"
 "$ROOT/scripts/build-component-capsule.sh" "$ROOT/examples/agent-host" \
   >"$OUT/cargo-agent-host.log" 2>&1 || fail release_signed "agent-host component build failed; see $OUT/cargo-agent-host.log"
 
+MODEL_ARGS=()
+if [[ -n "${ELASTOS_A4R_MODEL_URL:-}" ]]; then
+  cargo build --locked --manifest-path "$ROOT/capsules/model-provider/Cargo.toml" --release --bin model-provider \
+    >"$OUT/cargo-model-provider.log" 2>&1 || fail release_signed "model-provider build failed"
+  MODEL_ARGS=(--model-provider "$CARGO_TARGET_DIR/release/model-provider")
+fi
+
 RUNTIME="$CARGO_TARGET_DIR/release/elastos"
 PROVIDER="$CARGO_TARGET_DIR/release/localhost-provider"
 DID="$CARGO_TARGET_DIR/release/did-provider"
@@ -133,6 +140,7 @@ python3 "$ROOT/scripts/a15r-installed-journey.py" \
   --data "$DATA" \
   --runtime "$RUNTIME" \
   --provider "$PROVIDER" \
+  ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"} \
   --did "$DID" \
   --shell "$SHELL_BIN" \
   --wasm "$WASM" \
@@ -140,7 +148,11 @@ python3 "$ROOT/scripts/a15r-installed-journey.py" \
   --out "$OUT/install.json" || fail release_signed "disposable release staging failed"
 [[ ! -e "$DATA/.a15r-publisher.key" ]] || fail signing_key_deleted "disposable signing key still exists"
 
-for name in home system inbox home-gui; do
+PAGES=(home system inbox home-gui)
+if [[ -n "${ELASTOS_A4R_MODEL_URL:-}" ]]; then
+  PAGES+=(assistant)
+fi
+for name in "${PAGES[@]}"; do
   mkdir -p "$DATA/capsules/$name"
   git -C "$ROOT" archive --format=tar "HEAD:capsules/$name" | tar -x -C "$DATA/capsules/$name" \
     || fail installed_identity_recorded "could not copy the committed $name page folder"

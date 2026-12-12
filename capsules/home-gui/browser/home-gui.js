@@ -1,3 +1,5 @@
+import { refuseDocumentsAttachment } from "../home/documents-open-refusal.js";
+import {fitWindowBounds} from './shell-window-geometry.js?v=home-20261101d';
 import {
   desktop,
   desktopBackdrop,
@@ -70,7 +72,6 @@ import {
 import {
   attachAuthorizedTarget,
   closeWindow,
-  closeDocumentsWindowsBeforeSessionEnd,
   cleanupBeforeUnload,
   configureWindowHooks,
   handleShellResize,
@@ -422,6 +423,9 @@ export function deliverMessageToHomeGuiTargetFrame(target, payload, options = nu
 }
 
 export function openHomeGuiTargetWithPayload(target, payload) {
+  if (target === "documents") {
+    return refuseDocumentsAttachment();
+  }
   let deliveredCount = 0;
   if (deliverMessageToHomeGuiTargetFrame(target, payload, { focus: true })) {
     deliveredCount += 1;
@@ -646,6 +650,27 @@ function homeGuiWindowEntryForToken(homeToken) {
   return null;
 }
 
+export function focusHomeGuiWindowForToken(homeToken) {
+  const entry=homeGuiWindowEntryForToken(homeToken);
+  if(!entry)return false;
+  focusWindow(entry.id);
+  return true;
+}
+
+export function fitHomeGuiWalletWindow(homeToken, width, height) {
+  const entry=homeGuiWindowEntryForToken(homeToken);
+  if(!entry || !['wallet-metamask','wallet-unisat','wallet-walletconnect'].includes(entry.targetId)
+    || !Number.isSafeInteger(width) || !Number.isSafeInteger(height)
+    || width<280 || width>2000 || height<100 || height>4000)return false;
+  const node=entry.node;
+  if(node.dataset.maximized==='true'||node.dataset.snap)return false;
+  const body=node.querySelector('.window-body');
+  const chrome=Math.max(32,node.offsetHeight-(body?.offsetHeight||node.offsetHeight));
+  const bounds=fitWindowBounds({x:parseFloat(node.style.left)||48,y:parseFloat(node.style.top)||60,width:Math.max(360,Math.min(640,width)),height:Math.max(240,height+chrome)});
+  Object.assign(node.style,{left:bounds.x+'px',top:bounds.y+'px',width:bounds.width+'px',height:bounds.height+'px'});
+  return true;
+}
+
 export function closeHomeGuiWindowForToken(homeToken) {
   const entry = homeGuiWindowEntryForToken(homeToken);
   if (!entry) {
@@ -676,7 +701,9 @@ export function renewHomeGuiFrameAuthority(homeToken, launched, homeOrigin, appl
   let route;
   try { route = new URL(launched?.route, homeOrigin); } catch { return false; }
   if (!entry || entry.targetId !== launched?.target || !frame?.contentWindow
-    || !["chat-room", "people", "documents", "assistant", "library"].includes(launched?.target) || launched.attach_kind !== "iframe"
+    || !["chat-room", "people", "assistant", "library",
+      "creator", "custody", "marketplace", "elacity-player", "elacity-reader"].includes(launched?.target)
+    || launched.attach_kind !== "iframe"
     || (launched.launch_status && launched.launch_status !== "launched")
     || route.origin !== homeOrigin || route.pathname !== `/apps/${entry.targetId}/`
     || route.username || route.password
@@ -1098,26 +1125,6 @@ function bindLauncherViewToggle() {
   });
 }
 
-// Lock and sign-out both unload this desktop (Home's host clears the shell
-// frame, home-shell-host.js enterHostAuthGate), so unsaved Documents edits are
-// settled first, while the session still works. Returns whether it went on.
-let sessionEndPending = false;
-async function endHomeSessionAfterDocuments(end) {
-  if (sessionEndPending) {
-    return false;
-  }
-  sessionEndPending = true;
-  try {
-    if (!(await closeDocumentsWindowsBeforeSessionEnd())) {
-      return false;
-    }
-  } finally {
-    sessionEndPending = false;
-  }
-  end();
-  return true;
-}
-
 export function bindHomeGuiInteractions(options = {}) {
   if (homeGuiInteractionsBound) {
     return;
@@ -1193,22 +1200,20 @@ export function bindHomeGuiInteractions(options = {}) {
   });
 
   document.querySelector("#identity-menu-lock")?.addEventListener("click", () => {
-    void endHomeSessionAfterDocuments(() => homeGuiHostActions.requestHomeUnlock?.());
+    homeGuiHostActions.requestHomeUnlock?.();
   });
 
   bindAboutOverlay();
 
   toolbarSignOutButton?.addEventListener("click", () => {
-    void endHomeSessionAfterDocuments(() => {
-      document.body.dataset.homeStatus = "booting";
-      signOut()
-        .catch((error) => {
-          console.error("home-gui sign out failed", error);
-        })
-        .finally(() => {
-          window.location.reload();
-        });
-    });
+    document.body.dataset.homeStatus = "booting";
+    signOut()
+      .catch((error) => {
+        console.error("home-gui sign out failed", error);
+      })
+      .finally(() => {
+        window.location.reload();
+      });
   });
 
   document.querySelector("#toolbar-spotlight")?.addEventListener("click", () => {

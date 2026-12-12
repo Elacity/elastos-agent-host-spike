@@ -15,6 +15,7 @@ const ELASTOS_VERSION: &str = env!("ELASTOS_VERSION");
 
 pub struct GatewayControlPlane {
     pub provider_registry: Arc<provider::ProviderRegistry>,
+    pub approved_provider_runtime: Option<Arc<crate::runtime::Runtime>>,
     pub host_helpers: Vec<api::server::HostHelperProcess>,
     pub carrier_service: Option<crate::carrier::CarrierRuntimeService>,
     pub collaboration_context: api::gateway::GatewayCollaborationContext,
@@ -109,24 +110,47 @@ where
     std::fs::create_dir_all(&cache_path)?;
     let GatewayControlPlane {
         provider_registry,
+        approved_provider_runtime,
         host_helpers: _host_helpers,
         mut carrier_service,
         collaboration_context,
         mut collaboration_service,
     } = setup_control_plane().await?;
+    let provider_updates = approved_provider_runtime.as_ref().map(|runtime| {
+        crate::provider_install::watch_updates(runtime, &provider_registry, &data_dir)
+    });
+    // Only the Home gateway owns the public IPFS store (Ruling R3).
+    let public_ipfs = crate::public_ipfs_store::PublicIpfsSupervisor::spawn(
+        provider_registry.clone(),
+        data_dir.clone(),
+    );
+    let shutdown_registry = provider_registry.clone();
     let server_result = api::gateway::start_gateway_server_with_ready(
         &addr,
-        Some(provider_registry),
+        Some(provider_registry.clone()),
         collaboration_context,
         cache_path,
-        data_dir,
+        data_dir.clone(),
         on_ready,
     )
     .await;
+    if let Some(provider_updates) = provider_updates {
+        provider_updates.shutdown().await;
+    }
+    if let Some(runtime) = &approved_provider_runtime {
+        crate::provider_install::shutdown_approved_providers(runtime, &shutdown_registry).await;
+    }
+    drop(shutdown_registry);
+    drop(approved_provider_runtime);
     finish_gateway_result(
         server_result,
         &mut collaboration_service,
         &mut carrier_service,
+        Some(PublicIpfsTeardown {
+            supervisor: public_ipfs,
+            registry: &provider_registry,
+            data_dir: &data_dir,
+        }),
     )
     .await
 }
@@ -171,11 +195,15 @@ where
 
     let GatewayControlPlane {
         provider_registry,
+        approved_provider_runtime,
         host_helpers: _host_helpers,
         mut carrier_service,
         collaboration_context,
         mut collaboration_service,
     } = setup_control_plane().await?;
+    let provider_updates = approved_provider_runtime.as_ref().map(|runtime| {
+        crate::provider_install::watch_updates(runtime, &provider_registry, &data_dir)
+    });
     let run_result: anyhow::Result<()> = async {
         for external in ["ipfs-provider", "kubo"] {
             if registry.external.contains_key(external) {
@@ -315,7 +343,8 @@ where
             wait_for_public_tunnel_url(&provider_registry, std::time::Duration::from_secs(90))
                 .await?;
         let public_base = format!("{}/", url.trim_end_matches('/'));
-        let public_apps = api::browser_capsules::list_launchable_browser_capsules(&data_dir)
+        let public_apps = api::browser_capsules::list_launchable_browser_capsules_async(&data_dir)
+            .await
             .into_iter()
             .map(|app| app.name)
             .collect::<Vec<_>>();
@@ -374,14 +403,42 @@ where
         Ok(())
     }
     .await;
-    finish_gateway_result(run_result, &mut collaboration_service, &mut carrier_service).await
+    if let Some(provider_updates) = provider_updates {
+        provider_updates.shutdown().await;
+    }
+    if let Some(runtime) = &approved_provider_runtime {
+        crate::provider_install::shutdown_approved_providers(runtime, &provider_registry).await;
+    }
+    drop(provider_registry);
+    drop(approved_provider_runtime);
+    finish_gateway_result(
+        run_result,
+        &mut collaboration_service,
+        &mut carrier_service,
+        None,
+    )
+    .await
+}
+
+/// The Home gateway's public IPFS supervisor, with what its stop needs.
+struct PublicIpfsTeardown<'a> {
+    supervisor: crate::public_ipfs_store::PublicIpfsSupervisor,
+    registry: &'a provider::ProviderRegistry,
+    data_dir: &'a Path,
 }
 
 async fn finish_gateway_result(
     run_result: anyhow::Result<()>,
     service: &mut Option<crate::collaboration_startup::CollaborationRuntimeService>,
     carrier_service: &mut Option<crate::carrier::CarrierRuntimeService>,
+    public_ipfs: Option<PublicIpfsTeardown<'_>>,
 ) -> anyhow::Result<()> {
+    if let Some(public_ipfs) = public_ipfs {
+        public_ipfs
+            .supervisor
+            .shutdown(public_ipfs.registry, public_ipfs.data_dir)
+            .await;
+    }
     let shutdown_result = shutdown_collaboration_service(service).await;
     let carrier_shutdown = shutdown_carrier_service(carrier_service).await;
     run_result?;
@@ -710,9 +767,15 @@ for line in sys.stdin:
     #[cfg(unix)]
     #[tokio::test]
     async fn public_gateway_ipfs_refresh_verifies_then_settles_before_one_gateway_init() {
+        let heavy = crate::test_support::enter_heavy_test().await;
         for populated in [false, true] {
-            let root = public_gateway_ipfs_fixture();
+            let root = Arc::new(public_gateway_ipfs_fixture());
             let registry = Arc::new(provider::ProviderRegistry::new());
+            heavy.keep_until_released(root.clone());
+            let settling = registry.clone();
+            heavy.on_release(async move {
+                settling.unregister_sub_provider("ipfs").await.unwrap();
+            });
             let previous = Arc::new(ExistingGatewayIpfs {
                 retired: root.path().join("old-retired"),
                 fail_shutdown: false,
@@ -725,9 +788,12 @@ for line in sys.stdin:
                     .await
                     .unwrap();
             }
-            register_installed_ipfs_provider(root.path(), &registry)
-                .await
-                .unwrap();
+            crate::test_support::on_provider_runtime(register_installed_ipfs_provider(
+                root.path(),
+                &registry,
+            ))
+            .await
+            .unwrap();
             assert_eq!(
                 previous.shutdown_calls.load(Ordering::SeqCst),
                 usize::from(populated)
@@ -896,14 +962,76 @@ for line in sys.stdin:
                 Some(crate::carrier::CarrierRuntimeService::test_pending_service(
                     carrier_stopped.clone(),
                 ));
-            let result =
-                finish_gateway_result(run_result, &mut collaboration_service, &mut carrier_service)
-                    .await;
+            let result = finish_gateway_result(
+                run_result,
+                &mut collaboration_service,
+                &mut carrier_service,
+                None,
+            )
+            .await;
             assert!(collaboration_service.is_none());
             assert!(carrier_service.is_none());
             assert!(collaboration_stopped.load(Ordering::SeqCst));
             assert!(carrier_stopped.load(Ordering::SeqCst));
             assert_eq!(result.is_err(), expect_error);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn public_gateway_finish_stops_the_public_store() {
+        use crate::public_ipfs_store::tests::{no_configure, record_consent, FakeStore};
+        use crate::public_ipfs_store::{PublicIpfsSupervisor, PUBLIC_IPFS_TARGET};
+
+        let dir = crate::protected_content_config::tests::safe_ancestor_tempdir();
+        let data_dir = dir.path().join("data");
+        crate::protected_content_config::tests::owner_only_dir(&data_dir);
+        // A5: a Home that offers sharing runs the store.
+        crate::public_metadata_consent::tests::open_public_metadata_gate(&data_dir);
+        let store = FakeStore::install(&data_dir, no_configure());
+        record_consent(
+            &data_dir,
+            crate::public_metadata_consent::ConsentState::Enabled,
+        )
+        .await;
+        let registry = Arc::new(provider::ProviderRegistry::new());
+        let supervisor = PublicIpfsSupervisor::spawn(registry.clone(), data_dir.clone());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !registry
+            .has_ready_runtime_provider_target(PUBLIC_IPFS_TARGET)
+            .await
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the store never started"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        let result = finish_gateway_result(
+            Ok(()),
+            &mut None,
+            &mut None,
+            Some(PublicIpfsTeardown {
+                supervisor,
+                registry: &registry,
+                data_dir: &data_dir,
+            }),
+        )
+        .await;
+        assert!(result.is_ok());
+        assert!(
+            !registry
+                .has_ready_runtime_provider_target(PUBLIC_IPFS_TARGET)
+                .await
+        );
+        assert_eq!(store.launches(), 1);
+        assert_eq!(
+            store
+                .last()
+                .shutdown_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
     }
 }

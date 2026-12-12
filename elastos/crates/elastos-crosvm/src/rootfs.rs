@@ -127,8 +127,9 @@ impl RootfsManager {
             .map_err(|e| ElastosError::Storage(format!("Failed to set data disk size: {}", e)))?;
         drop(file);
 
+        // Fixed Linux OS tool; /sbin is also the compatibility path on usr-merged hosts.
         // Format as ext4
-        let output = tokio::process::Command::new("mkfs.ext4")
+        let output = tokio::process::Command::new("/sbin/mkfs.ext4")
             .args(["-F", "-q"])
             .arg(&disk_path)
             .output()
@@ -179,7 +180,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_data_disk_creation() {
-        if std::process::Command::new("mkfs.ext4")
+        if std::process::Command::new("/sbin/mkfs.ext4")
             .arg("-V")
             .output()
             .is_err()

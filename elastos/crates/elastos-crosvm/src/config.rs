@@ -9,6 +9,8 @@ use elastos_common::CapsuleManifest;
 /// Configuration for the crosvm provider
 #[derive(Debug, Clone)]
 pub struct CrosvmConfig {
+    /// Home that owns signed release admission for start and stop.
+    pub data_dir: PathBuf,
     /// Path to the crosvm binary
     pub crosvm_bin: PathBuf,
 
@@ -27,6 +29,7 @@ impl CrosvmConfig {
     pub fn new() -> Self {
         let data_dir = default_data_dir();
         Self {
+            data_dir: data_dir.clone(),
             crosvm_bin: data_dir.join("bin/crosvm"),
             kernel_path: data_dir.join("bin/vmlinux"),
             socket_dir: data_dir.join("crosvm"),
@@ -60,6 +63,9 @@ impl CrosvmConfig {
 
     /// Validate the configuration
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if !self.crosvm_bin.is_absolute() {
+            return Err(ConfigError::CrosvmPathNotAbsolute(self.crosvm_bin.clone()));
+        }
         if !self.crosvm_bin.exists() {
             return Err(ConfigError::CrosvmNotFound(self.crosvm_bin.clone()));
         }
@@ -80,7 +86,10 @@ impl Default for CrosvmConfig {
     }
 }
 
-fn default_data_dir() -> PathBuf {
+pub(crate) fn default_data_dir() -> PathBuf {
+    if let Some(data) = std::env::var_os("XDG_DATA_HOME").filter(|data| !data.is_empty()) {
+        return PathBuf::from(data).join("elastos");
+    }
     // Prefer $HOME, fall back to passwd entry (survives setcap/AT_SECURE)
     let home = std::env::var_os("HOME").map(PathBuf::from).or_else(|| {
         let uid = unsafe { libc::getuid() };
@@ -382,6 +391,9 @@ fn sanitize_crosvm_boot_args(args: &str) -> String {
 /// Errors that can occur during configuration
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
+    #[error("crosvm binary requires an absolute path: {0}")]
+    CrosvmPathNotAbsolute(PathBuf),
+
     #[error("crosvm binary not found at: {0}")]
     CrosvmNotFound(PathBuf),
 
@@ -399,6 +411,17 @@ pub enum ConfigError {
 mod tests {
     use super::*;
     use elastos_common::{CapsuleType, MicroVmConfig, ResourceLimits};
+
+    #[test]
+    fn crosvm_config_refuses_relative_binary_paths() {
+        for path in ["crosvm", "bin/crosvm", "./crosvm", ""] {
+            let config = CrosvmConfig::new().with_crosvm_bin(path);
+            assert!(matches!(
+                config.validate(),
+                Err(ConfigError::CrosvmPathNotAbsolute(p)) if p == std::path::Path::new(path)
+            ));
+        }
+    }
 
     #[test]
     fn test_vm_config_from_manifest() {
@@ -445,6 +468,7 @@ mod tests {
             model_content: None,
             agent: None,
             asks: Vec::new(),
+            access: None,
             signature: None,
         };
 
@@ -511,6 +535,7 @@ mod tests {
             model_content: None,
             agent: None,
             asks: Vec::new(),
+            access: None,
             signature: None,
         };
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import { readFileSync } from "node:fs";
+import { assertCommunityRecoveryCopy } from "./lib/community-recovery-copy.mjs";
 
 const root = new URL("../", import.meta.url);
 const surfaces = [
@@ -53,6 +54,10 @@ function collectPublicDescriptions(value, path = "manifest", output = []) {
   return output;
 }
 
+for (const path of ["docs/COLLABORATION_NETWORK_PROFILE.md", "docs/TROUBLESHOOTING.md"]) {
+  assertCommunityRecoveryCopy(path, read(path));
+}
+
 for (const surface of surfaces) {
   const manifest = JSON.parse(read(`capsules/${surface}/capsule.json`));
   for (const [path, value] of collectPublicDescriptions(manifest, surface)) {
@@ -89,7 +94,7 @@ function visibleHtml(path, { stripTechnicalDetails = false } = {}) {
     .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
     .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ");
   if (stripTechnicalDetails) {
-    html = html.replace(/<details\b[^>]*id=["']technical-details["'][^>]*>[\s\S]*?<\/details>/gi, " ");
+    html = html.replace(/<section\b[^>]*aria-labelledby=["']technical-title["'][^>]*>[\s\S]*?<\/section>/gi, " ");
   }
   return html
     .replace(/<[^>]+>/g, " ")
@@ -109,7 +114,7 @@ for (const [path, options] of [
   ["capsules/services/browser/index.html", {}],
   ["capsules/inbox/browser/index.html", {}],
   ["capsules/library/browser/index.html", {}],
-  ["capsules/documents/browser/index.html", {}],
+  ["elastos/crates/elastos-server/src/documents-static.html", {}],
   ["capsules/wallet/browser/index.html", {}],
   ["capsules/browser/browser/index.html", {}],
 ]) {
@@ -175,9 +180,9 @@ assert(
 const systemHtml = read("capsules/system/browser/index.html");
 const systemJs = read("capsules/system/browser/system.js");
 assert(
-  systemHtml.includes('<details id="technical-details"')
-    && !systemHtml.includes('<details id="technical-details" open'),
-  "System Technical Details must exist and stay closed by default",
+  systemHtml.includes('<div id="technical-details"')
+    && !/<(?:details|summary)\b/i.test(systemHtml),
+  "System Technical Details stays visible without a disclosure",
 );
 assert(
   !systemHtml.includes("Capsules and providers")
@@ -277,14 +282,21 @@ assert(
 
 const inbox = read("capsules/inbox/browser/index.html") +
   read("capsules/inbox/browser/inbox.js");
-const documents = read("capsules/documents/browser/index.html") +
-  read("capsules/documents/browser/documents.js");
+const documents = read("elastos/crates/elastos-server/src/documents-static.html");
+const documentsRenderer = read("elastos/crates/elastos-server/src/documents.rs");
 const walletCreate = read("capsules/wallet/browser/wallet-create-account-flow.js");
 const walletSend = read("capsules/wallet/browser/wallet-send-flow.js");
 const walletRender = read("capsules/wallet/browser/wallet-render.js");
 const walletFlows = read("capsules/wallet/browser/wallet-flows.js");
 assert(inbox.includes("publicInboxText"), "Inbox must sanitize request and error copy");
-assert(documents.includes("readableDocumentsError") && !documents.includes("Documents provider request failed") && !documents.includes('escapeHtml(error.message || "Could not load documents.")'), "Documents must sanitize provider errors");
+assertPlain("Documents static page", visibleHtml("elastos/crates/elastos-server/src/documents-static.html"));
+assert(!/<script\b|\bon[a-z]+\s*=|\b(?:src|href)\s*=/i.test(documents)
+  && documents.includes("default-src 'none'")
+  && documentsRenderer.includes("fn documents_escape_html(")
+  && documentsRenderer.includes("documents_escape_html(&span.text)")
+  && documentsRenderer.includes("documents_escape_html(&text)")
+  && !documents.includes("Documents provider request failed"),
+"Documents must escape document text and publish a static page without scripts, remote resources or provider errors");
 assert(!walletCreate.includes("Chains are provider routes") && !walletCreate.includes('placeholder=\'{"schema"'), "Wallet must not expose route or schema instructions");
 assert(!walletSend.includes("chain-provider") && !walletSend.includes("from this Runtime"), "Wallet send must use device-level copy");
 assert(walletRender.includes("export function publicWalletText(") && walletFlows.includes("publicWalletText(message)"), "Wallet must sanitize status and modal errors");

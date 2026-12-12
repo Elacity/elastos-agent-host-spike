@@ -1,3 +1,4 @@
+import { formatBytes as formatSize } from "./byte-format.js?v=download-progress-20261112";
 // Home opens an app's web link or shared file after the person sees the exact address
 // and chooses Open link (#430). App documents have no popup permission.
 //
@@ -19,7 +20,7 @@
 // file-name limit, so a name may take 233 bytes, and 200 leaves room for the
 // "-2" a duplicate gets (documents.rs documents_reserve_import_file_name).
 // Chat (shared_file_display_name), Documents and Library apply the same rule;
-// documents-shared-file-name.test.mjs checks they agree.
+// documents-entrypaths.test.mjs checks the Home and Library names.
 export function sharedFileName(value) {
   if (typeof value !== "string" || /[/\\]/.test(value)) return "";
   const name = value.replace(/[\u0000-\u001f\u007f-\u009f]/g, "").replace(/^[.\s]+/, "").trimEnd();
@@ -143,34 +144,17 @@ export function requestHomeSharedContent({ context, data, prompt, fetchJson }) {
 }
 
 // Read only the verified local gateway after the person chooses Open/Get.
-// Raw CID responses use application/octet-stream, so inspect a bounded sample.
-export async function openHomeSharedFile({ cid, uri, name }, { openTarget, fetchLocal = globalThis.fetch, signal } = {}) {
+// Text and binary shared files both open in Library with this cid and name.
+export async function openHomeSharedFile({ cid, name }, { openTarget, fetchLocal = globalThis.fetch, signal } = {}) {
   const response = await fetchLocal(`/content/${encodeURIComponent(cid)}`, { cache: "no-store", signal });
   if (!response.ok) throw new Error("Could not read the local file");
-  const reader = response.body.getReader();
-  const sample = new Uint8Array(4096);
-  let length = 0, complete = false;
-  try {
-    while (length < sample.length) {
-      const { value, done } = await reader.read();
-      if (done) { complete = true; break; }
-      const part = value.subarray(0, sample.length - length);
-      sample.set(part, length);
-      length += part.length;
-    }
-  } finally {
-    await reader.cancel();
-  }
-  const bytes = sample.subarray(0, length);
-  let text = false;
-  try {
-    const decoded = new TextDecoder("utf-8", { fatal: true }).decode(bytes, { stream: !complete });
-    text = !/[\x00-\x08\x0b\x0e-\x1f\x7f]/.test(decoded) && !decoded.startsWith("%PDF-");
-  } catch (_) { /* Binary content opens in Library. */ }
+  const sizeHeader = response.headers.get("content-length");
+  const size = sizeHeader !== null && /^\d+$/.test(sizeHeader) && Number.isSafeInteger(Number(sizeHeader)) ? sizeHeader : undefined;
+  await response.body?.cancel();
   if (signal?.aborted) return;
   const fileName = sharedFileName(name);
-  return openTarget(text ? "documents" : "library", {
-    query: { cid, ...(text ? { uri, view: "read" } : {}), ...(fileName ? { name: fileName } : {}) },
+  return openTarget("library", {
+    query: { cid, ...(size !== undefined ? { size } : {}), ...(fileName ? { name: fileName } : {}) },
   });
 }
 
@@ -307,7 +291,7 @@ export function createHomeExternalLinkPrompt({
         request.result = result;
         request.state = result.state === "sender_offline" ? "available" : result.state;
       }
-    } catch (_error) {
+    } catch {
       if (!current()) return;
       request.state = state === "local" || request.state === "local" ? "open_failed"
         : state === "available" ? "get_failed" : "check_failed";
@@ -519,14 +503,4 @@ export function createHomeExternalLinkPrompt({
       close();
     },
   };
-}
-
-function formatSize(bytes) {
-  if (bytes < 1024) return `${bytes} bytes`;
-  const power = bytes < 1024 ** 2 ? 1 : bytes < 1024 ** 3 ? 2 : 3;
-  const scaled = bytes * 10 / 1024 ** power;
-  const floor = Math.floor(scaled);
-  // Rust's post formatter rounds exact halves to the even decimal.
-  const rounded = scaled - floor === 0.5 ? floor + floor % 2 : Math.round(scaled);
-  return `${(rounded / 10).toFixed(1)} ${['', 'KB', 'MB', 'GB'][power]}`;
 }

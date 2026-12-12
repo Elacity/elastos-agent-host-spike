@@ -159,8 +159,9 @@ fn read_body_within_hard_limit(
     header: &[u8],
     len: u64,
     name: &str,
+    max_bytes: u64,
 ) -> io::Result<Vec<u8>> {
-    if len > SEALED_READ_HARD_LIMIT {
+    if len > max_bytes {
         return Err(hard_limit_refusal(name));
     }
     let Ok(n) = usize::try_from(len) else {
@@ -185,6 +186,24 @@ fn read_body_within_hard_limit(
         )
     })?;
     note_sealed_bytes((n - header.len()) as u64);
+    // Probe with a stack buffer: an unchanged file needs no extra allocation.
+    let mut remaining = max_bytes
+        .saturating_add(1)
+        .saturating_sub(bytes.len() as u64);
+    let mut extra = [0u8; 8192];
+    while remaining > 0 {
+        let room = remaining.min(extra.len() as u64) as usize;
+        let n = file.read(&mut extra[..room])?;
+        note_sealed_bytes(n as u64);
+        if n == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&extra[..n]);
+        remaining -= n as u64;
+    }
+    if bytes.len() as u64 > max_bytes {
+        return Err(hard_limit_refusal(name));
+    }
     Ok(bytes)
 }
 
@@ -396,6 +415,22 @@ pub fn is_plain_localhost_file(path: &Path) -> io::Result<bool> {
     Ok(plain)
 }
 
+/// Probe the open file without treating a scan cut short by the cap as plain.
+/// An exhausted probe leaves the file's format undetermined.
+pub fn is_plain_localhost_file_bounded(
+    file: &mut std::fs::File,
+    len: u64,
+    max_scan: u64,
+) -> io::Result<Option<bool>> {
+    let mut header = [0u8; ENVELOPE_HEADER];
+    let n = file.read(&mut header)?;
+    note_sealed_bytes(n as u64);
+    let mut rest = file.take(max_scan);
+    let (plain, extra) = reads_as_plain_bytes(&header[..n], len, &mut rest)?;
+    note_sealed_bytes(extra);
+    Ok((rest.limit() != 0).then_some(plain))
+}
+
 pub fn read_plain_localhost_range(
     path: &Path,
     name: &str,
@@ -455,29 +490,53 @@ pub fn stream_plain_localhost_file(
 }
 
 pub fn read_sealed_localhost_file(key: &[u8; 32], path: &Path, name: &str) -> io::Result<Vec<u8>> {
+    read_sealed_localhost_file_bounded(key, path, name, SEALED_READ_HARD_LIMIT)
+}
+
+/// Bound the opened descriptor, including growth after its metadata check.
+pub fn read_sealed_localhost_file_bounded(
+    key: &[u8; 32],
+    path: &Path,
+    name: &str,
+    max_bytes: u64,
+) -> io::Result<Vec<u8>> {
+    let max_bytes = max_bytes.min(SEALED_READ_HARD_LIMIT);
     let mut file = std::fs::File::open(path)?;
     let len = file.metadata()?.len();
+    if len > max_bytes {
+        return Err(hard_limit_refusal(name));
+    }
     let mut header_buf = [0u8; ENVELOPE_HEADER];
-    let read = file.read(&mut header_buf)?;
+    let header_room = max_bytes.saturating_add(1).min(header_buf.len() as u64) as usize;
+    let read = file.read(&mut header_buf[..header_room])?;
     note_sealed_bytes(read as u64);
     let header = &header_buf[..read];
-    let (plain, extra) = reads_as_plain_bytes(header, len, &mut file)?;
+    let (plain, extra) = reads_as_plain_bytes(
+        header,
+        len,
+        &mut file
+            .by_ref()
+            .take(max_bytes.saturating_add(1).saturating_sub(read as u64)),
+    )?;
     note_sealed_bytes(extra);
+    if (read as u64).saturating_add(extra) > max_bytes {
+        return Err(hard_limit_refusal(name));
+    }
     if plain {
-        if len > SEALED_READ_HARD_LIMIT {
-            return Err(hard_limit_refusal(name));
-        }
-        drop(file);
-        return read_plain_localhost_range(path, name, 0, None);
+        std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(read as u64))?;
+        return read_body_within_hard_limit(&mut file, header, len, name, max_bytes);
     }
     if extra > 0 {
         std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(read as u64))?;
     }
     if len <= ENVELOPE_BYTE_LIMIT {
         let mut raw = header.to_vec();
-        let room = (ENVELOPE_BYTE_LIMIT + 1).saturating_sub(read as u64);
+        let room = (max_bytes.min(ENVELOPE_BYTE_LIMIT) + 1).saturating_sub(read as u64);
         file.by_ref().take(room).read_to_end(&mut raw)?;
         note_sealed_bytes(raw.len() as u64 - read as u64);
+        if raw.len() as u64 > max_bytes {
+            return Err(hard_limit_refusal(name));
+        }
         if raw.len() as u64 > ENVELOPE_BYTE_LIMIT {
             return Err(over_cap_refusal(name));
         }
@@ -492,13 +551,13 @@ pub fn read_sealed_localhost_file(key: &[u8; 32], path: &Path, name: &str) -> io
         }
         return open_new_format(
             key,
-            read_body_within_hard_limit(&mut file, header, len, name)?,
+            read_body_within_hard_limit(&mut file, header, len, name, max_bytes)?,
             name,
         );
     }
     open_new_format(
         key,
-        read_body_within_hard_limit(&mut file, header, len, name)?,
+        read_body_within_hard_limit(&mut file, header, len, name, max_bytes)?,
         name,
     )
 }

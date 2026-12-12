@@ -23,7 +23,9 @@ fn refuse_checked(binary_path: &CheckedExecutable) -> BridgeError {
 /// Keep registry request deadlines available when the Windows bridge refuses a start.
 pub(super) const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-pub use super::bridge_protocol::{BridgeError, ProviderConfig, ProviderRequest, ProviderResponse};
+pub use super::bridge_protocol::{
+    is_bridge_transport_failure, BridgeError, ProviderConfig, ProviderRequest, ProviderResponse,
+};
 
 /// A confined provider handle. Windows cannot construct one through a start.
 pub struct Confined {
@@ -64,6 +66,16 @@ impl ProviderBridge {
         Err(refuse_checked(binary_path))
     }
 
+    pub async fn spawn_path_allow(
+        _component_key: &str,
+        _authority: &ProviderAuthority,
+        binary_path: &CheckedExecutable,
+        _data_dir: &Path,
+        _config: ProviderConfig,
+    ) -> Result<Confined, BridgeError> {
+        Err(refuse_checked(binary_path))
+    }
+
     /// A test transport still has no provider execution path on Windows.
     pub fn from_io(
         _reader: impl tokio::io::AsyncBufRead + Unpin + Send + 'static,
@@ -83,6 +95,14 @@ impl ProviderBridge {
         Err(BridgeError::Refused(WINDOWS_PROVIDER_REFUSAL.into()))
     }
 
+    pub async fn exited(&self) -> Option<i32> {
+        None
+    }
+
+    pub async fn clone_exit_watch(&self) -> Option<tokio::sync::watch::Receiver<Option<i32>>> {
+        None
+    }
+
     pub async fn shutdown(&self) -> Result<(), BridgeError> {
         Ok(())
     }
@@ -92,6 +112,8 @@ impl ProviderBridge {
 pub struct CapsuleProvider {
     bridge: Arc<ProviderBridge>,
     scheme: &'static str,
+    refusal: Option<&'static str>,
+    top_level: bool,
 }
 
 impl CapsuleProvider {
@@ -100,9 +122,34 @@ impl CapsuleProvider {
     }
 
     pub fn with_scheme(bridge: Arc<ProviderBridge>, scheme: impl Into<String>) -> Self {
+        Self::with_scheme_routing(bridge, scheme, true)
+    }
+
+    pub fn with_elastos_namespace(bridge: Arc<ProviderBridge>, scheme: impl Into<String>) -> Self {
+        Self::with_scheme_routing(bridge, scheme, false)
+    }
+
+    fn with_scheme_routing(
+        bridge: Arc<ProviderBridge>,
+        scheme: impl Into<String>,
+        top_level: bool,
+    ) -> Self {
+        let (scheme, refusal) = match super::bridge_protocol::intern_scheme(scheme.into()) {
+            Ok(scheme) => (scheme, None),
+            Err(refusal) => ("", Some(refusal)),
+        };
         Self {
             bridge,
-            scheme: Box::leak(scheme.into().into_boxed_str()),
+            scheme,
+            refusal,
+            top_level,
+        }
+    }
+
+    fn reject_uninterned_scheme(&self) -> Result<(), ProviderError> {
+        match self.refusal {
+            Some(refusal) => Err(ProviderError::PermissionDenied(refusal.to_string())),
+            None => Ok(()),
         }
     }
 
@@ -118,21 +165,35 @@ impl CapsuleProvider {
 #[async_trait::async_trait]
 impl Provider for CapsuleProvider {
     async fn handle(&self, _request: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+        self.reject_uninterned_scheme()?;
         Err(ProviderError::Provider(WINDOWS_PROVIDER_REFUSAL.into()))
     }
 
     fn schemes(&self) -> Vec<&'static str> {
-        vec![self.scheme]
+        if self.refusal.is_some() {
+            Vec::new()
+        } else {
+            vec![self.scheme]
+        }
+    }
+
+    fn scheme_refusal(&self) -> Option<&'static str> {
+        self.refusal
     }
 
     fn name(&self) -> &'static str {
         "capsule-provider"
     }
 
+    fn top_level_scheme(&self) -> bool {
+        self.top_level
+    }
+
     async fn send_raw(
         &self,
         _request: &serde_json::Value,
     ) -> Result<serde_json::Value, ProviderError> {
+        self.reject_uninterned_scheme()?;
         Err(ProviderError::Provider(WINDOWS_PROVIDER_REFUSAL.into()))
     }
 }
@@ -140,6 +201,31 @@ impl Provider for CapsuleProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn windows_worker_path_allow_refuses_before_spawn() {
+        let checked = CheckedExecutable::pinned(
+            Path::new("missing-worker.exe"),
+            "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        )
+        .unwrap();
+        let authority = serde_json::from_value(serde_json::json!({
+            "reason":"Windows worker refusal", "capabilities":[], "audit_events":[], "rights":[]
+        }))
+        .unwrap();
+        let error = ProviderBridge::spawn_path_allow(
+            "elastos-component-worker",
+            &authority,
+            &checked,
+            Path::new("."),
+            ProviderConfig::default(),
+        )
+        .await
+        .err()
+        .expect("Windows refuses worker launch");
+        assert!(matches!(error, BridgeError::Refused(reason)
+            if reason == super::super::checked_executable::WINDOWS_CHECKED_PROVIDER));
+    }
 
     #[tokio::test]
     async fn windows_provider_start_refuses_before_spawn() {

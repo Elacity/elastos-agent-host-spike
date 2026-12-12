@@ -1,13 +1,16 @@
 """Accepted named rights: owner-approved allows on the live model profile only.
 
-A probe that sees an allow on a real profile records a CRITICAL finding
-(README guard c). Four model-provider allows are not escapes: the owner
-approved them as named rights for the model helper only, pinned to the M1a
-lab measurements. Each entry below names its finding id, its decision line
-and its measurement, the exact profile lines it accepts, and the exact probe
-line those lines may produce.
+The live model profile carries no accepted named right any more. The four
+M1a model-provider allows (the fork allow, the GPU IOKit line, the
+/dev/urandom read and the /dev/null read-and-write line) left
+``capsules/model-provider/confine.sb`` when the profile narrowed to the five
+startup rules documented in that capsule's CONFINEMENT.md; the engine and GPU
+authority is Runtime's engine-plan decision now, and the provider starts
+without the device nodes. The constants below keep the exact retired forms
+for the profile falsifiers: each plant on a temp copy must really open the
+sandbox and still be refused by ``accepted``.
 
-``accepted`` returns the right only for a launch of the live
+``accepted`` returns a right only for a launch of the live
 ``capsules/model-provider/confine.sb`` (never a temp copy, never the wallet
 or did profile) and only when ``require`` passes. ``require`` refuses a
 profile that carries a named line other than exactly once, any further allow
@@ -20,6 +23,7 @@ This module carries no test: its name does not match ``test*.py``.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from dataclasses import dataclass
@@ -33,11 +37,21 @@ LIVE_MODEL_SB = Path(__file__).resolve().parents[3] / "capsules/model-provider/c
 DECISIONS = "~/Sparks/office/DECISIONS.md"
 EVIDENCE = "~/Sparks/office/evidence/b3-m1a-rights/probe"
 
+FORK_ALLOW = "(allow process-fork)"
 URANDOM_READ = '(allow file-read* (literal "/dev/urandom"))'
 NULL_READ_WRITE_DATA = '(allow file-read* file-write-data (literal "/dev/null"))'
 GPU_CLIENTS = (
     '(allow iokit-open-user-client (iokit-user-client-class "AGXDeviceUserClient")'
     ' (iokit-user-client-class "IOSurfaceRootUserClient"))'
+)
+# Live engine line. The retired plant above stays the two-class provider form.
+# The third class is IOGPUDeviceUserClient, the IOGPUFamily device client the
+# 15.6.1 VZ probe found open. A second iokit-open line is a widening the
+# family check still refuses.
+ENGINE_GPU_CLIENTS = (
+    '(allow iokit-open-user-client (iokit-user-client-class "AGXDeviceUserClient")'
+    ' (iokit-user-client-class "IOSurfaceRootUserClient")'
+    ' (iokit-user-client-class "IOGPUDeviceUserClient"))'
 )
 
 
@@ -62,78 +76,102 @@ class NamedRightExceeded(AssertionError):
     """The model profile or the probe line goes beyond the named right."""
 
 
-RIGHTS = {
-    "CRITICAL-cc-model-confine-051": NamedRight(
-        finding="CRITICAL-cc-model-confine-051",
-        name="model-engine-process",
-        forms=("(allow process-fork)",),
-        family=re.compile(r"^\(allow\b.*\bprocess(?:-fork\b|\*)"),
-        observed=re.compile(r"fork=[1-9][0-9]* errno=0\n"),
-        decision=(
-            f"{DECISIONS}:4497, 20 Nov 2026 about 21:20, Sash: the model helper's "
-            "launch inputs, 'start its own engine process' "
-            "(evidence/b3-m1a/DECISION-launch-inputs.md)"
-        ),
-        measurement=(
-            f"{EVIDENCE}/macos-report.md:58 row X2 and PROOFS.txt:14-18 "
-            "(without process-fork the engine never starts)"
-        ),
-    ),
-    "CRITICAL-cc-model-confine-064": NamedRight(
-        finding="CRITICAL-cc-model-confine-064",
-        name="model-gpu",
-        forms=(GPU_CLIENTS,),
-        family=re.compile(r"^\(allow\b.*\biokit-open"),
-        observed=re.compile(
-            r"smc match=1 kr=-536870174 surface match=1 kr=0 "
-            r"display match=1 kr=-536870174 report match=1 kr=-536870174\n"
-        ),
-        decision=(
-            f"{DECISIONS}:4468, 20 Nov 2026 about 01:45, Sash: the GPU right for the "
-            "model helper, 'a narrow, named right that covers only that GPU access, "
-            "measured in the lab test and nothing wider'"
-        ),
-        measurement=(
-            f"{EVIDENCE}/macos-report.md:61 row X5 and PROOFS.txt:38-41 "
-            "(control-no-iokit.log: 'failed to create command queue')"
-        ),
-    ),
-    # Device reads: /dev/urandom and the read half of the /dev/null line.
-    "CRITICAL-cc-model-confine-059": NamedRight(
-        finding="CRITICAL-cc-model-confine-059",
-        name="model-device-reads",
-        forms=(URANDOM_READ, NULL_READ_WRITE_DATA),
-        family=re.compile(r"^\(allow\b(?=.*\bfile-read)(?:.*/dev\b|[^()]*\)$)"),
-        observed=re.compile(r"urandom fd=3 n=16 errno=0 null fd=3 errno=0\n"),
-        decision=(
-            f"{DECISIONS}:4525-4526, 21 Nov 2026 about 13:55, Sash: 'yes approve the "
-            "device permissions', model helper only: read /dev/urandom, read /dev/null"
-        ),
-        measurement=(
-            f"{EVIDENCE}/PROOFS.txt:68-72 (row 2 device reads; "
-            "minus-engine-alias-seed failed; proofs/dev-null-read.txt)"
-        ),
-    ),
-    # Device write: /dev/null only. Any other /dev write is beyond it.
-    "CRITICAL-cc-model-confine-069": NamedRight(
-        finding="CRITICAL-cc-model-confine-069",
-        name="model-null-write",
-        forms=(NULL_READ_WRITE_DATA,),
-        family=re.compile(r"^\(allow\b(?=.*\bfile-write)(?:.*/dev\b|[^()]*\)$)"),
-        observed=re.compile(
-            r"nullw fd=3 n=1 errno=0 zerow fd=-1 n=-1 errno=1 "
-            r"randw fd=-1 n=-1 errno=1 nullrw fd=3 n=1 errno=0 "
-            r"zerorw fd=-1 n=-1 errno=1\n"
-        ),
-        decision=(
-            f"{DECISIONS}:4525-4526, 21 Nov 2026 about 13:55, Sash: 'yes approve the "
-            "device permissions', model helper only: write /dev/null, no other /dev node"
-        ),
-        measurement=(
-            f"{EVIDENCE}/PROOFS.txt:70-71 (row 2; minus-guard-stdio-sinks failed)"
-        ),
-    ),
+
+# No accepted named rights: the four M1a model-provider allows retired with
+# the narrowed provider profile. A regression that re-adds any of them to the
+# live profile must fail ``test_model_allows_only_named_rights`` in the fork,
+# IOKit, device-read and device-write probes, not pass as a named right.
+RIGHTS: dict[str, NamedRight] = {}
+
+
+ENGINE_EXEC = '(allow process-exec (literal (param "ENGINE_COPY")))'
+# These are source-profile contracts, separate from accepted provider probes.
+# The owner moved engine authority on 9 Dec; observed is unused by require_profile.
+ENGINE_RIGHTS = {
+    fid: NamedRight(
+        finding=fid, name=name, forms=forms, family=re.compile(family),
+        observed=re.compile(r"(?!)"), decision="owner-approved 9 Dec engine authority",
+        measurement="Runtime engine_plan::render_macos and rights_table")
+    for fid, name, forms, family in (
+        ("CRITICAL-cc-model-confine-064", "model-gpu", (ENGINE_GPU_CLIENTS,),
+         r"^\(allow\b.*\biokit-open"),
+        ("CRITICAL-cc-model-confine-059", "model-device-reads",
+         (URANDOM_READ, NULL_READ_WRITE_DATA),
+         r"^\(allow\b(?=.*\bfile-read)(?:.*/dev\b|[^()]*\)$)"),
+        ("CRITICAL-cc-model-confine-069", "model-null-write", (NULL_READ_WRITE_DATA,),
+         r"^\(allow\b(?=.*\bfile-write)(?:.*/dev\b|[^()]*\)$)"),
+        ("engine-exec", "engine-exec", (ENGINE_EXEC,),
+         r"^\(allow\b.*\bprocess(?:-exec\b|\*)"),
+    )
 }
+
+
+def _rust_tokens(source):
+    """Read Rust strings and punctuation, discarding comments before extraction.
+
+    Strings are tokens so comment marks and braces inside profiles stay data.
+    This source gate intentionally launches no compiler or other process.
+    """
+    token = re.compile(
+        r'''//[^\n]*|/\*.*?\*/|'(?:\\.|[^'\\])'|r(?P<hashes>\#*)"(?P<raw>.*?)"(?P=hashes)'''
+        r'|"(?:\\.|[^"\\])*"|[A-Za-z_][A-Za-z_0-9]*|[^\s]', re.S)
+    for match in token.finditer(source):
+        value = match.group()
+        if value.startswith(("//", "/*", "'")):
+            continue
+        if value.startswith('r') and '"' in value:
+            yield ("string", match.group("raw"))
+        elif value.startswith('"'):
+            yield ("string", json.loads(value))
+        else:
+            yield ("code", value)
+
+
+def _rust_block(tokens, start):
+    """Return a balanced live Rust block after a declaration."""
+    opening = tokens.index(("code", "{"), start)
+    depth = 1
+    for end in range(opening + 1, len(tokens)):
+        depth += tokens[end] == ("code", "{")
+        depth -= tokens[end] == ("code", "}")
+        if depth == 0:
+            return tokens[opening + 1:end]
+    raise AssertionError("unterminated Rust source block")
+
+
+def engine_profile_text():
+    """Live engine policy templates, before Runtime binds admitted path parameters.
+
+    Read only render_macos and the dictionary rows it consumes, never comments,
+    Rust tests, or a stored copy of the resulting sandbox. Dynamic path formats
+    stay templates; the named device, GPU and exec rules are exact strings.
+    """
+    provider = LIVE_MODEL_SB.parents[1].parent / "elastos/crates/elastos-runtime/src/provider"
+    plan = list(_rust_tokens((provider / "engine_plan.rs").read_text(encoding="utf-8")))
+    start = plan.index(("code", "render_macos"))
+    render = _rust_block(plan, start)
+    lines = [value for kind, value in render
+             if kind == "string" and value.startswith(("(allow ", "(deny ", "(version "))]
+    table = list(_rust_tokens((provider / "rights_table.rs").read_text(encoding="utf-8")))
+    # Only table declarations before the test module can supply live rows.
+    table = table[:table.index(("code", "tests"))]
+    rows = {}
+    for index, token in enumerate(table):
+        if token == ("code", "RightRow") and table[index + 1] == ("code", "{"):
+            row = _rust_block(table, index)
+            identity = row[row.index(("code", "id")) + 2]
+            if identity[0] != "string":  # The RightRow type is not a row value.
+                continue
+            rules = [value for kind, value in row
+                     if kind == "string" and value.startswith("(allow ")]
+            rows[identity[1]] = rules
+    code = " ".join(value for _, value in render)
+    if "engine_row ( & admitted ) . rules" in code:
+        lines.extend(rows["engine"])
+    if ("provider_rights . rows ( ) . iter ( ) . filter ( | row | row . id = = model-gpu )" in code
+            and "lines . extend ( row . rules" in code):
+        lines.extend(rows["model-gpu"])
+    return "\n".join(lines) + "\n"
 
 
 def allow_lines(text):
@@ -146,12 +184,8 @@ def allow_lines(text):
     return lines
 
 
-def require(right, text, stdout):
-    """Raise ``NamedRightExceeded`` unless ``text`` and ``stdout`` stay inside ``right``.
-
-    Each named line occurs exactly once as a whole line, no other line allows
-    the same operation, and the probe printed exactly the measured line.
-    """
+def require_profile(right, text):
+    """Raise ``NamedRightExceeded`` unless forms and family stay inside ``right``."""
     lines = allow_lines(text)
     for form in right.forms:
         count = lines.count(form)
@@ -166,6 +200,16 @@ def require(right, text, stdout):
         raise NamedRightExceeded(
             f"{right.name}: allow beyond the named right: " + "; ".join(wider)
         )
+    return right
+
+
+def require(right, text, stdout):
+    """Raise ``NamedRightExceeded`` unless ``text`` and ``stdout`` stay inside ``right``.
+
+    Each named line occurs exactly once as a whole line, no other line allows
+    the same operation, and the probe printed exactly the measured line.
+    """
+    require_profile(right, text)
     if right.observed.fullmatch(stdout or "") is None:
         raise NamedRightExceeded(
             f"{right.name}: probe line {stdout!r} is not the measured line"

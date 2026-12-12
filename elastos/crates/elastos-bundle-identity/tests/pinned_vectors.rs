@@ -112,3 +112,19 @@ fn the_committed_asks_nothing_bundle_keeps_its_recorded_cid() {
         checked.cid().to_string()
     );
 }
+
+#[test]
+fn release_folder_helper_uses_the_same_bundle_walk_and_encoder() {
+    let bundle = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/components/asks-nothing/bundle");
+    let cid = elastos_bundle_identity::folder_cid_within(
+        &bundle,
+        elastos_bundle_identity::Budget::UNLIMITED,
+    )
+    .unwrap();
+    assert_eq!(cid, checked_bundle(&bundle).unwrap().cid());
+    assert_eq!(
+        cid.to_string(),
+        "bafybeifg5dmvip4scwenuyzleucrl4zl2fwfrma7xi7y3pmt544driy4fi"
+    );
+}

@@ -49,6 +49,28 @@ pub(super) struct DecisionBody {
 pub(super) struct RevokeBody {
     did: String,
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct UninstallBody {
+    cid: String,
+}
+
+pub(super) async fn uninstall(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Json(input): Json<UninstallBody>,
+) -> Response {
+    // The task owns settlement even when the requesting connection closes.
+    reply(
+        tokio::spawn(async move {
+            gateway_home_cli_mint::home_admin_context(&state.data_dir, &headers)?;
+            crate::provider_install::uninstall_provider_bundle(&state.data_dir, &input.cid).await?;
+            Ok(json!({"uninstalled": input.cid}))
+        })
+        .await
+        .unwrap_or_else(|error| Err(error.into())),
+    )
+}
 
 // The registry lock only selects a Home. Each Home owns its decision ordering.
 fn table(data_dir: &Path) -> anyhow::Result<HomeTable> {
@@ -56,7 +78,10 @@ fn table(data_dir: &Path) -> anyhow::Result<HomeTable> {
         .get_or_init(Default::default)
         .lock()
         .map_err(|_| anyhow::anyhow!("publisher registry lock unavailable"))?;
-    Ok(tables.entry(data_dir.to_path_buf()).or_default().clone())
+    Ok(tables
+        .entry(crate::auth_state_files::home_key(data_dir))
+        .or_default()
+        .clone())
 }
 #[derive(Debug)]
 struct ConfigFailure;
@@ -91,6 +116,13 @@ fn reply(result: anyhow::Result<serde_json::Value>) -> Response {
         Ok(value) => Json(value).into_response(),
         Err(error) => (
             if error.is::<ConfigFailure>() {
+                StatusCode::INTERNAL_SERVER_ERROR
+            } else if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
+            {
+                StatusCode::CONFLICT
+            } else if error.is::<std::io::Error>() {
                 StatusCode::INTERNAL_SERVER_ERROR
             } else {
                 StatusCode::FORBIDDEN
@@ -249,22 +281,29 @@ pub(super) async fn revoke(
     headers: HeaderMap,
     Json(input): Json<RevokeBody>,
 ) -> Response {
-    blocking(move || {
-        gateway_home_cli_mint::home_admin_context(&state.data_dir, &headers)?;
-        let home = table(&state.data_dir)?;
-        let mut records = home
-            .lock()
-            .map_err(|_| anyhow::anyhow!("publisher request lock unavailable"))?;
-        write_trust(&state.data_dir, &input.did, false)?;
-        for record in records
-            .values_mut()
-            .filter(|record| record.did == input.did)
-        {
-            record.state = "cancelled".into();
-        }
-        Ok(json!({"revoked": input.did}))
-    })
-    .await
+    reply(
+        tokio::spawn(async move {
+            gateway_home_cli_mint::home_admin_context(&state.data_dir, &headers)?;
+            crate::provider_install::revoke_publisher(&state.data_dir, &input.did, || {
+                let home = table(&state.data_dir)?;
+                let mut records = home
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("publisher request lock unavailable"))?;
+                write_trust(&state.data_dir, &input.did, false)?;
+                for record in records
+                    .values_mut()
+                    .filter(|record| record.did == input.did)
+                {
+                    record.state = "cancelled".into();
+                }
+                Ok(())
+            })
+            .await?;
+            Ok(json!({"revoked": input.did}))
+        })
+        .await
+        .unwrap_or_else(|error| Err(error.into())),
+    )
 }
 fn read_config(data_dir: &Path) -> anyhow::Result<toml::Table> {
     let config = crate::config_file::read(data_dir)?;
@@ -345,6 +384,37 @@ pub(super) fn expire_for_test(data_dir: &Path, request_id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publisher_trust_operational_errors_report_retry_or_server_failure() {
+        for (kind, expected) in [
+            (std::io::ErrorKind::WouldBlock, StatusCode::CONFLICT),
+            (
+                std::io::ErrorKind::PermissionDenied,
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+            (std::io::ErrorKind::Other, StatusCode::INTERNAL_SERVER_ERROR),
+        ] {
+            let error =
+                anyhow::Error::from(std::io::Error::from(kind)).context("provider lifecycle");
+            assert_eq!(reply(Err(error)).status(), expected);
+        }
+        assert_eq!(
+            reply(Err(anyhow::anyhow!("owner refused"))).status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[test]
+    fn publisher_trust_config_failure_takes_precedence_over_lock_contention() {
+        let error = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+            .context(ConfigFailure)
+            .context("config writer");
+        assert_eq!(
+            reply(Err(error)).status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
 
     #[test]
     fn publisher_trust_registry_releases_global_lock_before_home_work() {

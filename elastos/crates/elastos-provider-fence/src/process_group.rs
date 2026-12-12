@@ -1,4 +1,4 @@
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 #[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -117,11 +117,11 @@ fn observe_child_exit(pid: libc::pid_t) -> std::io::Result<bool> {
     }
 }
 
-/// The fork reaper and `force_kill` share this. `reaped` is set under the lock
-/// before the lock is released, and only after `waitpid`, so a group signal
-/// cannot run once the pid is free for reuse.
+/// The reaper reserves the numeric pid under this lock before waiting.
+/// Signals use only a pidfd once claiming starts, including after pid reuse.
 struct ForkReap {
     reaped: bool,
+    claiming: bool,
     status: i32,
 }
 
@@ -130,15 +130,21 @@ fn lock_reap(reap: &std::sync::Mutex<ForkReap>) -> std::sync::MutexGuard<'_, For
 }
 
 /// Observe exit while retaining the leader's identity. Linux waits on an
-/// owned duplicate pidfd; macOS serializes each nonblocking observation with
-/// force_kill so a reaped numeric pid is never inspected again.
+/// owned duplicate pidfd; macOS registers its exit event under the reap lock
+/// so a reaped numeric pid is never inspected again.
 fn wait_for_leader(
     reap: &std::sync::Mutex<ForkReap>,
+    done: &std::sync::Condvar,
     pid: libc::pid_t,
     #[cfg(target_os = "linux")] pidfd: &OwnedFd,
 ) -> bool {
+    #[cfg(target_os = "macos")]
+    let mut exit_queue = match unsafe { libc::kqueue() } {
+        fd if fd >= 0 => Some(unsafe { OwnedFd::from_raw_fd(fd) }),
+        _ => None,
+    };
     loop {
-        let guard = lock_reap(reap);
+        let guard = wait_for_claim(reap, done);
         if guard.reaped {
             return false;
         }
@@ -171,6 +177,54 @@ fn wait_for_leader(
                 Err(error) if error.raw_os_error() == Some(libc::ECHILD) => return false,
                 _ => {}
             }
+            #[cfg(target_os = "macos")]
+            if let Some(queue) = exit_queue.as_ref() {
+                let event = libc::kevent {
+                    ident: pid as libc::uintptr_t,
+                    filter: libc::EVFILT_PROC,
+                    flags: libc::EV_ADD | libc::EV_ONESHOT,
+                    fflags: libc::NOTE_EXIT,
+                    data: 0,
+                    udata: std::ptr::null_mut(),
+                };
+                // The unreaped child reserves this pid throughout registration.
+                let registered = unsafe {
+                    libc::kevent(
+                        queue.as_raw_fd(),
+                        &event,
+                        1,
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null(),
+                    )
+                };
+                if registered == 0 {
+                    drop(guard);
+                    let mut event = event;
+                    let timeout = libc::timespec {
+                        tv_sec: 0,
+                        tv_nsec: 25_000_000,
+                    };
+                    let ready = unsafe {
+                        libc::kevent(
+                            queue.as_raw_fd(),
+                            std::ptr::null(),
+                            0,
+                            &mut event,
+                            1,
+                            &timeout,
+                        )
+                    };
+                    if ready < 0
+                        && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR)
+                        || ready > 0 && event.flags & libc::EV_ERROR != 0
+                    {
+                        exit_queue = None;
+                    }
+                    continue;
+                }
+                exit_queue = None;
+            }
             drop(guard);
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -178,6 +232,8 @@ fn wait_for_leader(
 }
 
 fn reap_leader_status(pid: libc::pid_t) -> i32 {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pause_before_waitpid(pid);
     let mut status = 0;
     loop {
         let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
@@ -200,11 +256,39 @@ fn signal_pidfd(fd: i32) {
     }
 }
 
+fn wait_for_claim<'a>(
+    reap: &'a std::sync::Mutex<ForkReap>,
+    done: &std::sync::Condvar,
+) -> std::sync::MutexGuard<'a, ForkReap> {
+    let mut guard = lock_reap(reap);
+    while guard.claiming && !guard.reaped {
+        guard = done
+            .wait(guard)
+            .unwrap_or_else(|poison| poison.into_inner());
+    }
+    guard
+}
+
+fn signal_leader(reap: &std::sync::Mutex<ForkReap>, pid: ProviderPid, pidfd: Option<i32>) {
+    let guard = lock_reap(reap);
+    if !guard.claiming && !guard.reaped {
+        signal_provider_tree(pid);
+    }
+    if let Some(fd) = pidfd {
+        signal_pidfd(fd);
+    }
+}
+
 /// Signal the group, then the Linux pidfd, then reap. A caller that finds the
 /// leader already reaped signals only through the pidfd. One lock covers the
 /// check and the group signal, so the pid cannot be reused in between.
-fn claim_leader(reap: &std::sync::Mutex<ForkReap>, pid: ProviderPid, pidfd: Option<i32>) -> bool {
-    let mut guard = lock_reap(reap);
+fn claim_leader(
+    reap: &std::sync::Mutex<ForkReap>,
+    done: &std::sync::Condvar,
+    pid: ProviderPid,
+    pidfd: Option<i32>,
+) -> bool {
+    let mut guard = wait_for_claim(reap, done);
     if guard.reaped {
         if let Some(fd) = pidfd {
             signal_pidfd(fd);
@@ -215,8 +299,13 @@ fn claim_leader(reap: &std::sync::Mutex<ForkReap>, pid: ProviderPid, pidfd: Opti
     if let Some(fd) = pidfd {
         signal_pidfd(fd);
     }
-    guard.status = reap_leader_status(pid.get());
+    guard.claiming = true;
+    drop(guard);
+    let status = reap_leader_status(pid.get());
+    let mut guard = lock_reap(reap);
+    guard.status = status;
     guard.reaped = true;
+    done.notify_all();
     true
 }
 
@@ -293,11 +382,13 @@ impl std::ops::Deref for GroupChild {
 pub struct ForkChild {
     pid: ProviderPid,
     reap: Arc<std::sync::Mutex<ForkReap>>,
+    reap_done: Arc<std::sync::Condvar>,
     /// Opened before the wait. A later signal names this process, including
     /// after the numeric pid has been reused.
     #[cfg(target_os = "linux")]
     pidfd: OwnedFd,
     status: oneshot::Receiver<i32>,
+    exit_status: tokio::sync::watch::Receiver<Option<i32>>,
     /// True once this owner has observed `status`. Drop then does not wait.
     reaped: bool,
     /// Set by the waitpid task once it has reaped this child. The confined
@@ -341,6 +432,16 @@ fn refuse_child_without_process_handle(pid: ProviderPid) -> ForkStartError {
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
+static WAITPID_HOLD_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+#[cfg(any(test, feature = "test-hooks"))]
+fn pause_before_waitpid(pid: libc::pid_t) {
+    while test_hooks::waitpid_hold_pid() == pid {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
 static REAP_HOLD_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 /// Tests can hold the reaper for one pid. Production returns at once.
@@ -369,6 +470,10 @@ impl ForkChild {
     pub fn pid(&self) -> ProviderPid {
         self.pid
     }
+    /// Observe the reaped status even after the bridge takes or drops this handle.
+    pub fn exit_watch(&self) -> tokio::sync::watch::Receiver<Option<i32>> {
+        self.exit_status.clone()
+    }
     pub fn status_mut(&mut self) -> &mut oneshot::Receiver<i32> {
         &mut self.status
     }
@@ -384,6 +489,15 @@ impl ForkChild {
     }
 
     pub fn start(pid: libc::pid_t) -> Result<Self, ForkStartError> {
+        Self::start_with_guard(pid, ())
+    }
+
+    /// Hold launch resources until the background task has finished reaping.
+    /// The caller owns their type; supervision owns their release time.
+    pub fn start_with_guard<T: Send + 'static>(
+        pid: libc::pid_t,
+        guard: T,
+    ) -> Result<Self, ForkStartError> {
         // 0, 1, this process, or its group: none of them is a child to signal.
         let Some(leader) = ProviderPid::new(pid) else {
             return Err(ForkStartError(
@@ -401,11 +515,15 @@ impl ForkChild {
             Err(_) => return Err(refuse_child_without_process_handle(leader)),
         };
         let (sender, status) = oneshot::channel();
+        let (exit_sender, exit_status) = tokio::sync::watch::channel(None);
         let reap = Arc::new(std::sync::Mutex::new(ForkReap {
             reaped: false,
+            claiming: false,
             status: 0,
         }));
         let waiter = Arc::clone(&reap);
+        let reap_done = Arc::new(std::sync::Condvar::new());
+        let done = Arc::clone(&reap_done);
         #[cfg(target_os = "macos")]
         let exited = Arc::new(AtomicBool::new(false));
         #[cfg(target_os = "macos")]
@@ -416,13 +534,15 @@ impl ForkChild {
             // may win the lock and reap first; this task then must not signal.
             if wait_for_leader(
                 &waiter,
+                &done,
                 pid,
                 #[cfg(target_os = "linux")]
                 &wait_pidfd,
             ) {
-                let _ = claim_leader(&waiter, leader, None);
+                pause_before_reap(pid);
+                let _ = claim_leader(&waiter, &done, leader, None);
             } else {
-                let mut guard = lock_reap(&waiter);
+                let mut guard = wait_for_claim(&waiter, &done);
                 if !guard.reaped {
                     // The pid is already gone. Signalling it could hit a reuse.
                     guard.reaped = true;
@@ -436,18 +556,31 @@ impl ForkChild {
                 }
                 guard.status
             };
+            drop(guard);
+            let _ = exit_sender.send(Some(word));
             let _ = sender.send(word);
         });
         Ok(Self {
             pid: leader,
             reap,
+            reap_done,
             #[cfg(target_os = "linux")]
             pidfd,
             status,
+            exit_status,
             reaped: false,
             #[cfg(target_os = "macos")]
             exited,
         })
+    }
+
+    /// Send the stop signal while the background reaper owns the wait.
+    pub fn signal_kill(&self) {
+        #[cfg(target_os = "linux")]
+        let pidfd = Some(self.pidfd.as_raw_fd());
+        #[cfg(not(target_os = "linux"))]
+        let pidfd = None;
+        signal_leader(&self.reap, self.pid, pidfd);
     }
 
     pub fn force_kill(&self) {
@@ -455,7 +588,7 @@ impl ForkChild {
         let pidfd = Some(self.pidfd.as_raw_fd());
         #[cfg(not(target_os = "linux"))]
         let pidfd = None;
-        let _ = claim_leader(&self.reap, self.pid, pidfd);
+        let _ = claim_leader(&self.reap, &self.reap_done, self.pid, pidfd);
         #[cfg(target_os = "macos")]
         self.exited.store(true, Ordering::Release);
     }
@@ -508,6 +641,12 @@ impl Drop for ForkChild {
 #[cfg(any(test, feature = "test-hooks"))]
 pub mod test_hooks {
     use super::*;
+    pub fn set_waitpid_hold_pid(pid: libc::pid_t) {
+        WAITPID_HOLD_PID.store(pid, std::sync::atomic::Ordering::Release);
+    }
+    pub fn waitpid_hold_pid() -> libc::pid_t {
+        WAITPID_HOLD_PID.load(std::sync::atomic::Ordering::Acquire)
+    }
     pub fn set_reap_hold_pid(pid: libc::pid_t) {
         REAP_HOLD_PID.store(pid, std::sync::atomic::Ordering::Release);
     }
@@ -552,6 +691,78 @@ pub mod test_hooks {
 mod tests {
     use super::test_hooks::take_sigkills;
     use super::*;
+    #[tokio::test]
+    async fn exit_watch_retains_status_and_releases_guard_after_reaping() {
+        struct Guard {
+            pid: libc::pid_t,
+            released: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let mut status = 0;
+                assert_eq!(
+                    unsafe { libc::waitpid(self.pid, &mut status, libc::WNOHANG) },
+                    -1
+                );
+                assert_eq!(
+                    std::io::Error::last_os_error().raw_os_error(),
+                    Some(libc::ECHILD)
+                );
+                self.released
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+        for killed in [false, true] {
+            let pid = unsafe { libc::fork() };
+            if pid == 0 {
+                if killed {
+                    loop {
+                        unsafe { libc::pause() };
+                    }
+                }
+                unsafe { libc::_exit(23) };
+            }
+            assert!(pid > 0, "fork");
+            let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let child = ForkChild::start_with_guard(
+                pid,
+                Guard {
+                    pid,
+                    released: Arc::clone(&released),
+                },
+            )
+            .expect("own the child");
+            let mut watch = child.exit_watch();
+            let owner = if killed {
+                child.force_kill();
+                drop(child);
+                None
+            } else {
+                Some(child)
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while watch.borrow_and_update().is_none() {
+                    watch
+                        .changed()
+                        .await
+                        .expect("the reaper publishes its status");
+                }
+            })
+            .await
+            .expect("exit is reported");
+            let status = watch.borrow().expect("retained exit status");
+            if killed {
+                assert!(libc::WIFSIGNALED(status));
+                assert_eq!(libc::WTERMSIG(status), libc::SIGKILL);
+            } else {
+                assert!(libc::WIFEXITED(status));
+                assert_eq!(libc::WEXITSTATUS(status), 23);
+            }
+            assert!(released.load(std::sync::atomic::Ordering::Acquire));
+            drop(owner);
+        }
+    }
+
     #[cfg(unix)]
     fn assert_pid_reaped(pid: libc::pid_t, role: &str) {
         let mut errno = 0;
@@ -625,6 +836,87 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         panic!("the reaper must reap the exited leader");
+    }
+
+    #[tokio::test]
+    async fn signal_kill_stays_prompt_while_waitpid_is_held_and_skips_reused_pid() {
+        let mut fds = [0; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "pipe");
+        let size = std::mem::size_of::<libc::pid_t>();
+        let leader = unsafe { libc::fork() };
+        if leader == 0 {
+            // Only async-signal-safe calls between fork and _exit.
+            unsafe {
+                libc::close(fds[0]);
+                libc::setpgid(0, 0);
+                let child = libc::fork();
+                if child == 0 {
+                    loop {
+                        libc::pause();
+                    }
+                }
+                let _ = libc::write(fds[1], (&child as *const libc::pid_t).cast(), size);
+                loop {
+                    libc::pause();
+                }
+            }
+        }
+        unsafe { libc::close(fds[1]) };
+        assert!(leader > 0, "fork");
+        let mut child: libc::pid_t = 0;
+        let read = unsafe { libc::read(fds[0], (&mut child as *mut libc::pid_t).cast(), size) };
+        unsafe { libc::close(fds[0]) };
+        assert_eq!(usize::try_from(read).ok(), Some(size), "read the child pid");
+        assert!(child > 0, "the leader could not start its child");
+        struct Unhold(
+            Option<std::sync::mpsc::Sender<()>>,
+            Option<std::thread::JoinHandle<()>>,
+        );
+        impl Drop for Unhold {
+            fn drop(&mut self) {
+                let _ = self.0.take().unwrap().send(());
+                self.1.take().unwrap().join().unwrap();
+            }
+        }
+        test_hooks::set_waitpid_hold_pid(leader);
+        let (done, pending) = std::sync::mpsc::channel();
+        let watchdog = std::thread::spawn(move || {
+            let _ = pending.recv_timeout(std::time::Duration::from_secs(3));
+            test_hooks::set_waitpid_hold_pid(0);
+        });
+        let _unhold = Unhold(Some(done), Some(watchdog));
+        let mut owned = ForkChild::start(leader).unwrap();
+        let cleanup = ReapProviderTree::new(None, child);
+        let began = std::time::Instant::now();
+        owned.signal_kill();
+        assert!(began.elapsed() < std::time::Duration::from_millis(50));
+        for _ in 0..500 {
+            if lock_reap(&owned.reap).claiming {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        assert!(lock_reap(&owned.reap).claiming, "waitpid was never entered");
+        let _ = take_sigkills();
+        let began = std::time::Instant::now();
+        owned.signal_kill();
+        assert!(began.elapsed() < std::time::Duration::from_millis(50));
+        assert!(
+            take_sigkills().is_empty(),
+            "claiming pid received a numeric signal"
+        );
+        assert_pid_reaped(child, "grandchild");
+        test_hooks::set_waitpid_hold_pid(0);
+        owned.status_mut().await.unwrap();
+        owned.mark_reaped();
+        let _ = take_sigkills();
+        owned.signal_kill();
+        assert!(
+            take_sigkills().is_empty(),
+            "reaped pid received a numeric signal"
+        );
+        assert_pid_reaped(leader, "leader");
+        cleanup.release_reaped();
     }
 
     /// The leader leads its own group, starts a child that keeps running, and
@@ -815,8 +1107,12 @@ mod tests {
         let pid = stand_in.0.id() as libc::pid_t;
         let reap = std::sync::Mutex::new(ForkReap {
             reaped: true,
+            claiming: false,
             status: 0,
         });
+        let _ = take_sigkills();
+        signal_leader(&reap, ProviderPid::new(pid).unwrap(), None);
+        assert!(take_sigkills().is_empty());
         #[cfg(target_os = "linux")]
         let fd = open_pidfd(pid).unwrap();
         // A bounded stop makes a regression fail instead of hanging the suite.
@@ -833,6 +1129,7 @@ mod tests {
         let start = std::time::Instant::now();
         assert!(!wait_for_leader(
             &reap,
+            &std::sync::Condvar::new(),
             pid,
             #[cfg(target_os = "linux")]
             &fd,
@@ -880,11 +1177,14 @@ mod tests {
             pid,
             reap: std::sync::Arc::new(std::sync::Mutex::new(ForkReap {
                 reaped: false,
+                claiming: false,
                 status: 0,
             })),
+            reap_done: Arc::new(std::sync::Condvar::new()),
             #[cfg(target_os = "linux")]
             pidfd: open_pidfd(leader).expect("open the leader's pidfd"),
             status: fresh_status(),
+            exit_status: tokio::sync::watch::channel(None).1,
             reaped: false,
             #[cfg(target_os = "macos")]
             exited: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),

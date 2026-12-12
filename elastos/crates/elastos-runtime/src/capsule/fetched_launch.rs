@@ -33,10 +33,6 @@ impl PreparedFetchedCapsule {
     pub fn manifest(&self) -> &CapsuleManifest {
         &self.manifest
     }
-
-    pub fn into_manifest(self) -> CapsuleManifest {
-        self.manifest
-    }
 }
 
 pub fn prepare_fetched_capsule(
@@ -240,7 +236,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn fetched_symlink_manifest_is_refused() {
+    fn fetched_manifest_must_be_a_regular_file() {
         let encoder = GzEncoder::new(Vec::new(), Compression::default());
         let mut tar = Builder::new(encoder);
         let mut target_header = tar::Header::new_gnu();

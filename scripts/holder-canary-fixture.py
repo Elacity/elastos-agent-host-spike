@@ -11,7 +11,17 @@ import platform
 import re
 import stat
 import subprocess
+import tarfile
+import tempfile
 from pathlib import Path
+
+
+def fixture_records_module():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("release_fixture_records", Path(__file__).with_name("release-fixture-records.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def sha(path):
@@ -153,7 +163,7 @@ def capsule_archive_checksum(component, platform_key):
     return relative, info.get("checksum")
 
 
-def prepare_installed_components(data):
+def prepare_installed_components(data, allow_manifest_write=True):
     """Give installed fixture components the receipts written by release setup."""
     catalogue = data / "components.json"
     manifest = json.loads(catalogue.read_bytes())
@@ -172,6 +182,7 @@ def prepare_installed_components(data):
             assert path.read_text().strip().removeprefix("sha256:") == expected, \
                 f"fixture receipt differs from catalogue: {path}"
         else:
+            assert allow_manifest_write, "source-home installation receipt forbids changing capsule receipts"
             path.write_text(expected + "\n")
 
     changed = False
@@ -284,6 +295,7 @@ def prepare_installed_components(data):
                 f"{name} installed bytes differ from catalogue digest"
 
     if changed:
+        assert allow_manifest_write, "source-home installation receipt forbids changing components.json"
         catalogue.write_text(json.dumps(manifest, sort_keys=True) + "\n")
 
 
@@ -297,7 +309,45 @@ def canonical_publisher_did(value):
     return isinstance(value, str) and re.fullmatch(r"did:key:z6Mk[1-9A-HJ-NP-Za-km-z]{44}", value) is not None
 
 
-def sign_install(home, data, runtime, environment, preserve_source=False):
+def pack_source_documents(data, run, key):
+    """Give this fixture's source Documents a real signed package identity."""
+    catalogue = data / "components.json"
+    manifest = json.loads(catalogue.read_text())
+    folder = data / "capsules/documents"
+    component = manifest.get("external", {}).get("documents", {})
+    platforms = component.get("platforms", {})
+    platform_key = component_platform()
+    info = platforms.get(platform_key, platforms.get("*", {}))
+    entries = manifest.get("capsules", {})
+    if not source_capsule_without_release_checksum("documents", component, info, folder, entries):
+        return None
+
+    run("sign", folder, "--key", key)
+    archives = data / "capsules/.archives"
+    archives.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=archives) as temporary:
+        archive = Path(temporary) / "documents.tar.gz"
+        with tarfile.open(archive, "w:gz") as package:
+            package.add(folder, arcname="documents")
+        artifact = descriptor(archive)
+        archive.replace(archives / artifact["sha256"])
+
+    (folder / ".elastos-cid").write_text(artifact["cid"] + "\n")
+    (folder / ".elastos-artifact-sha256").write_text(artifact["sha256"] + "\n")
+    entry = manifest.setdefault("capsules", {}).setdefault("documents", {})
+    entry.update(artifact, install_path="capsules/documents")
+    entry["platforms"] = sorted(set(entry.get("platforms", [])) | {platform_key})
+    info = dict(info)
+    info.pop("strategy", None)
+    info.update(cid=artifact["cid"], checksum="sha256:" + artifact["sha256"],
+                size=artifact["size"], release_path="documents.tar.gz",
+                extract_path="documents", install_path="capsules/documents")
+    platforms[platform_key] = info
+    catalogue.write_text(json.dumps(manifest, sort_keys=True) + "\n")
+    return folder
+
+
+def sign_install(home, data, runtime, environment, preserve_source=False, package_documents=False, *, freeze_installed=False, bundle_cid_bin=None):
     """Install a release trusted only by this fixture Home; discard its signing key."""
     sources = json.loads((data / "sources.json").read_text()) if preserve_source else None
     selected = None
@@ -309,22 +359,57 @@ def sign_install(home, data, runtime, environment, preserve_source=False):
     with os.fdopen(os.open(key, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), "w") as output:
         output.write(os.urandom(32).hex())
 
+    def run(*args, payload=None):
+        reply = subprocess.run([str(runtime), *map(str, args)], input=payload,
+                               capture_output=True, env=environment(home), cwd=home, timeout=60)
+        assert reply.returncode == 0, \
+            f"fixture runtime command {args[0]} failed: {reply.stderr.decode(errors='replace').strip()}"
+        return reply.stdout
+
+    def sign_bytes(payload, domain):
+        return json.loads(run("sign-payload", "--domain", domain, "--key", key, payload=payload))
+
     def sign(payload, domain):
         canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"),
                                ensure_ascii=False, allow_nan=False).encode()
-        reply = subprocess.run([str(runtime), "sign-payload", "--domain", domain, "--key", str(key)],
-                               input=canonical, capture_output=True, env=environment(home), cwd=home, timeout=30)
-        assert reply.returncode == 0, \
-            f"fixture release signing failed: {reply.stderr.decode(errors='replace').strip()}"
-        signature = json.loads(reply.stdout)
-        return {"payload": payload, "signature": signature["signature"], "signer_did": signature["signer_did"]}
+        return {"payload": payload, **sign_bytes(canonical, domain)}
 
     try:
-        prepare_installed_components(data)
+        receipt_path = data / "receipts/source-home-installation.json"
+        receipt_bound = (receipt_path.exists() or receipt_path.is_symlink()) and not freeze_installed
+        if receipt_bound:
+            assert receipt_path.is_file() and not receipt_path.is_symlink(), \
+                "invalid source-home installation receipt"
+            try:
+                expected = json.loads(receipt_path.read_text())["components_sha256"]
+            except (OSError, ValueError, UnicodeError, KeyError, TypeError) as error:
+                raise AssertionError("invalid source-home installation receipt") from error
+            assert isinstance(expected, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", expected), \
+                "invalid source-home installation receipt components digest"
+            assert "sha256:" + sha(data / "components.json") == expected, \
+                "components.json differs from source-home installation receipt"
+        # Packaging Documents rewrites the catalogue. A receipt-bound source Home
+        # keeps its bytes; only an explicit disposable copy may do both.
+        assert not (package_documents and receipt_bound), \
+            "source-home installation receipt forbids changing components.json"
+        documents = pack_source_documents(data, run, key) if package_documents else None
+        prepare_installed_components(data, allow_manifest_write=not receipt_bound)
         version = subprocess.run([str(runtime), "--version"], capture_output=True, text=True,
                                  env=environment(home), cwd=home, timeout=30, check=True).stdout.strip().removeprefix("elastos ")
         assert re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?", version)
-        release = json.dumps(sign({"schema": "elastos.release/v1", "version": version, "channel": channel,
+        if receipt_bound:
+            # The shared source Home owns these bytes. Freeze only explicit
+            # disposable launch copies, after copying the installation receipt.
+            record_fields = {"capsule_records": [], "capsule_records_v2": []}
+            assert "sha256:" + sha(data / "components.json") == expected, \
+                "components.json differs from source-home installation receipt"
+        else:
+            fixture = fixture_records_module()
+            helper = (fixture.verify_staged_bundle_helper(bundle_cid_bin)
+                      if bundle_cid_bin is not None else fixture.bundle_helper())
+            components = fixture.installed(data, component_platform(), helper)
+            record_fields = fixture.release_fields(components, version, sign)
+        release = json.dumps(sign({**record_fields, "schema": "elastos.release/v1", "version": version, "channel": channel,
             "platforms": {release_platform(): {"binary": descriptor(runtime),
                                                "components": descriptor(data / "components.json")}}},
             "elastos.release.v1"), sort_keys=True, separators=(",", ":")).encode()
@@ -363,6 +448,18 @@ def sign_install(home, data, runtime, environment, preserve_source=False):
             selected["publisher_dids"] = list(dict.fromkeys([*kept, signer_did]))
         selected.update(installed_version=version, install_path=str(runtime), head_cid=head_cid)
         (data / "sources.json").write_text(json.dumps(sources))
+        if documents is not None:
+            cid = json.loads(run("stage-bundle", documents))["cid"]
+            signature = sign_bytes(cid.encode(), "elastos.capsule.bundle.v1")
+            assert signature["signer_did"] == signer_did
+            with tempfile.TemporaryDirectory(dir=data) as temporary:
+                path = Path(temporary) / "documents.sig.json"
+                path.write_text(json.dumps({
+                    "schema": "elastos.capsule.bundle-signature/v1", "cid": cid, **signature,
+                }))
+                staged = json.loads(run("stage-bundle", documents, "--signature", path))
+                assert staged["cid"] == cid and staged["signer_did"] == signer_did
+
     finally:
         key.unlink(missing_ok=True)
 
@@ -408,7 +505,12 @@ if __name__ == "__main__":
     signing.add_argument("home", type=Path)
     signing.add_argument("data", type=Path)
     signing.add_argument("runtime", type=Path)
+    signing.add_argument("--bundle-cid-bin", type=Path)
     signing.add_argument("--preserve-source", action="store_true")
+    signing.add_argument("--package-documents", action="store_true",
+                         help="package and sign Documents in its disposable journey copy")
+    signing.add_argument("--freeze-installed", action="store_true",
+                         help="freeze capsules on a disposable launch copy")
     restricting = commands.add_parser("restrict-components")
     restricting.add_argument("data", type=Path)
     restricting.add_argument("published", type=Path)
@@ -418,6 +520,7 @@ if __name__ == "__main__":
         def environment(home):
             return {**os.environ, "HOME": str(home), "XDG_DATA_HOME": str(args.data.parent)}
         sign_install(args.home.resolve(), args.data.resolve(), args.runtime.resolve(), environment,
-                     preserve_source=args.preserve_source)
+                     preserve_source=args.preserve_source, package_documents=args.package_documents,
+                     freeze_installed=args.freeze_installed, bundle_cid_bin=args.bundle_cid_bin)
     else:
         restrict_components(args.data.resolve(), args.published.resolve(), args.names)

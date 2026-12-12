@@ -46,6 +46,34 @@ const MEMORY_BODY: &str = r#"(func $body
     (drop (memory.grow (i32.const 1)))
     (br $again)))"#;
 
+/// Gives the Home owner's record a live passkey binding. The agent routes
+/// admit only a passkey-rooted person, so every owner session these tests
+/// use (`system_token`, and the device session it rebinds) has one. The
+/// record keeps its proof binding id; only the binding itself changes.
+fn give_owner_a_passkey(data: &Path, owner: &str) {
+    let now = crate::auth::now_ts();
+    let mut state = crate::auth::load_auth_state(data).unwrap();
+    let record = state
+        .principals
+        .iter_mut()
+        .find(|principal| principal.principal_id == owner)
+        .expect("the owner is stored");
+    record.proof_binding = elastos_runtime::auth::ProofBinding::passkey_webauthn(
+        elastos_runtime::auth::PasskeyWebAuthnBinding {
+            credential_id: "agent-plane-home-owner".to_string(),
+            public_key: "agent-plane-home-owner-key".to_string(),
+            sign_count: 1,
+            user_verified: true,
+            origin: "https://elastos.elacitylabs.com".to_string(),
+            rp_id: "elastos.elacitylabs.com".to_string(),
+            created_at: now,
+            last_used_at: now,
+            revoked_at: None,
+        },
+    );
+    crate::auth::save_auth_state(data, &state, None).unwrap();
+}
+
 struct Home {
     _temp: tempfile::TempDir,
     _lock: crate::host_lock::FileLock,
@@ -76,6 +104,7 @@ impl Home {
         let owner = context.principal_id().to_string();
         crate::auth::store_test_principal_root_protection(&data, &owner);
         crate::api::routes::tests::make_admin(&data, &owner);
+        give_owner_a_passkey(&data, &owner);
         let record = crate::auth::stored_principal_record(&data, &owner)
             .unwrap()
             .unwrap();
@@ -571,11 +600,41 @@ fn agent_coordinates_are_created_owner_only_and_not_followed() {
         .split_once("fn read_owner_only(")
         .expect("read")
         .1
-        .split_once("\nasync fn health(")
+        .split_once("\nasync fn health_probes(")
         .expect("health")
         .0;
     assert!(read.contains("libc::O_NOFOLLOW"), "{read}");
     assert!(!read.contains("std::fs::read"), "{read}");
+}
+
+/// The secret is removed before either shutdown path releases its TCP port.
+#[test]
+fn owned_coordinates_are_removed_before_listener_abort() {
+    let source = include_str!("../agent_plane.rs");
+    for (start, end) in [
+        ("async fn shutdown_held(", "impl Drop for AgentPlane"),
+        (
+            "impl Drop for AgentPlane",
+            "pub(crate) async fn live_coords(",
+        ),
+    ] {
+        let body = source
+            .split_once(start)
+            .unwrap()
+            .1
+            .split_once(end)
+            .unwrap()
+            .0;
+        let unlink = body
+            .find("std::fs::remove_file(&self.coords_path)")
+            .expect("owned coordinates removed");
+        let abort = body.find("self.server.abort()").expect("listener aborted");
+        assert!(unlink < abort, "coordinates outlive listener in {start}");
+        assert!(
+            body[..unlink].contains("Some(self.instance)"),
+            "coordinate removal checks ownership in {start}"
+        );
+    }
 }
 
 #[test]
@@ -733,6 +792,7 @@ async fn agent_runtime_refuses_every_non_agent_start() {
     let plane = home.plane().await;
     let token = plane.token().await;
     let client = reqwest::Client::new();
+    assert!(!home.data.join("agent-capability-audit.jsonl").exists());
     let post = |path: &str, body: Value| {
         let client = client.clone();
         let url = format!("{}{path}", plane.url);
@@ -773,12 +833,12 @@ async fn agent_runtime_refuses_every_non_agent_start() {
         "/api/capability/request",
         "/api/capability/requests",
         "/api/capability/revoke-all",
-        "/api/audit",
         "/api/test/create-session",
     ] {
         let (status, text) = post(path, json!({})).await;
         assert_eq!(status.as_u16(), 404, "{path} {status} {text}");
     }
+    assert_eq!(post("/api/audit", json!({})).await.0.as_u16(), 405);
     let (status, text) = post(
         "/api/capability/grant",
         json!({"request_id": "missing-ask"}),
@@ -826,6 +886,80 @@ async fn agent_runtime_refuses_every_non_agent_start() {
         .await
         .unwrap();
     assert_eq!(anonymous.status().as_u16(), 401);
+    // One past the memory cap. The route returns the newest thousand and
+    // writes no audit file. A guest session is refused by the same gate.
+    let (_pending, manager, _) = plane
+        .runtime()
+        .instance_authority_plane()
+        .expect("the plane set its instance authority");
+    let audit = manager.audit_log();
+    for index in 0..1_001 {
+        audit.capability_grant(
+            &elastos_runtime::capability::token::TokenId::new(),
+            "capsule:audit-bound",
+            &elastos_runtime::capability::ResourceId::new(format!("localhost://audit/{index}")),
+            elastos_runtime::capability::Action::Read,
+            None,
+        );
+    }
+    assert_eq!(audit.event_count(), 1000);
+    assert!(!home.data.join("agent-capability-audit.jsonl").exists());
+    for (bearer, expected) in [
+        (Some(token.as_str()), 200),
+        (Some(app_token), 403),
+        (None, 401),
+    ] {
+        let mut request = client.get(format!(
+            "{}/api/audit?limit=100000&type=capability_grant",
+            plane.url
+        ));
+        if let Some(bearer) = bearer {
+            request = request.header("authorization", format!("Bearer {bearer}"));
+        }
+        let response = request.send().await.unwrap();
+        let status = response.status();
+        let text = response.text().await.unwrap();
+        assert_eq!(status.as_u16(), expected, "{text}");
+        if expected == 200 {
+            let body: Value = serde_json::from_str(&text).unwrap();
+            let events = body["events"].as_array().unwrap();
+            assert_eq!(events.len(), 1000, "{text}");
+            assert_eq!(body["total_in_memory"], json!(1000), "{text}");
+            assert_eq!(
+                events[0]["resource"],
+                json!("localhost://audit/1000"),
+                "{text}"
+            );
+            assert_eq!(
+                events[999]["resource"],
+                json!("localhost://audit/1"),
+                "{text}"
+            );
+            assert!(
+                events
+                    .iter()
+                    .all(|event| event["type"] == "capability_grant"),
+                "{text}"
+            );
+            assert!(
+                events
+                    .iter()
+                    .all(|event| event["resource"] != "localhost://audit/0"),
+                "{text}"
+            );
+        }
+        if expected == 403 {
+            assert!(text.contains("Home app session"), "{text}");
+        }
+    }
+    assert!(!home.data.join("agent-capability-audit.jsonl").exists());
+    assert_eq!(
+        crate::api::agent_plane::shell_refusal(&elastos_runtime::session::Session::new(
+            elastos_runtime::session::SessionType::Capsule,
+            Some("guest-vm".into()),
+        )),
+        Some("a guest session is refused")
+    );
     let listed = client
         .get(format!("{}/api/capsules", plane.url))
         .header("authorization", format!("Bearer {token}"))
@@ -1084,7 +1218,7 @@ async fn an_approved_plan_is_found_by_dispatch_in_this_process() {
         model_token_ceiling: None,
         model_budget: None,
         stop: None,
-        v2_guests: None,
+        host_state: None,
         plan_book: None,
     };
     crate::resource_bridge::retain_agent_plan_dispatch_authority(
@@ -1535,7 +1669,7 @@ async fn a_stopped_plan_is_not_minted() {
         model_token_ceiling: None,
         model_budget: None,
         stop: Some(flag),
-        v2_guests: None,
+        host_state: None,
         plan_book: None,
     };
     crate::resource_bridge::retain_agent_plan_dispatch_authority(
@@ -2219,6 +2353,86 @@ async fn home_http(addr: &str, token: &str, method: reqwest::Method, path: &str)
     let response = request.send().await.unwrap();
     let status = response.status().as_u16();
     (status, response.text().await.unwrap())
+}
+
+/// The step-up token and body that remove the account behind `target`, asked
+/// with the System token `token`. Upstream v2.0.2 refuses removing an
+/// account's last passkey as a plain revoke ("Keep a passkey on this account,
+/// or choose Remove account."), so a last-passkey loss is an account removal
+/// approved by a passkey step-up.
+fn account_removal(data: &Path, token: &str, target: &str) -> (String, String) {
+    let account = crate::auth::load_principal_for_proof_binding(data, target)
+        .unwrap()
+        .principal_id;
+    let step_up = crate::api::gateway::issue_passkey_step_up_token_for_test(
+        data,
+        token,
+        crate::api::gateway::SYSTEM_CAPSULE_ID,
+        "auth.account.remove",
+        &json!({"proof_binding_id": target, "account_id": account, "remove_account": true}),
+    )
+    .unwrap();
+    let body = json!({"remove_account": true, "account_id": account}).to_string();
+    (step_up, body)
+}
+
+/// Sends an account removal `account_removal` prepared. Answers the status,
+/// whether a cookie was set, and the body.
+async fn post_account_removal(
+    addr: &str,
+    token: &str,
+    target: &str,
+    (step_up, body): (String, String),
+) -> (u16, bool, String) {
+    let response = reqwest::Client::new()
+        .post(format!("http://{addr}/api/auth/passkeys/{target}/revoke"))
+        .header("host", addr)
+        .header("origin", "null")
+        .header("x-elastos-home-token", token)
+        .header("x-elastos-step-up-token", step_up)
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    let cookie = response.headers().contains_key(reqwest::header::SET_COOKIE);
+    (status, cookie, response.text().await.unwrap())
+}
+
+/// Removes the account behind `target`: the only way v2.0.2 takes an
+/// account's last passkey.
+async fn remove_account(addr: &str, data: &Path, token: &str, target: &str) -> (u16, String) {
+    let removal = account_removal(data, token, target);
+    let (status, _, body) = post_account_removal(addr, token, target, removal).await;
+    (status, body)
+}
+
+/// `other` takes `owner`'s admin standing by `route`: demote-guest, or
+/// revoke, which for the owner's last passkey is an account removal.
+async fn owner_loss(
+    gateway: &Gateway,
+    home: &Home,
+    other: &super::TestPasskeyAuthority,
+    owner: &super::TestPasskeyAuthority,
+    route: &str,
+) -> (u16, String) {
+    if route == "revoke" {
+        return remove_account(
+            &gateway.addr,
+            &home.data,
+            &other.system_token,
+            &owner.proof_binding_id,
+        )
+        .await;
+    }
+    home_http(
+        &gateway.addr,
+        &other.system_token,
+        reqwest::Method::POST,
+        &format!("/api/auth/passkeys/{}/{route}", owner.proof_binding_id),
+    )
+    .await
 }
 
 fn cause_of(data: &Path, request_id: &str, result: &str) -> String {
@@ -3571,11 +3785,11 @@ async fn last_passkey_revoke_stops_the_guest_when_the_follow_up_fails() {
     }
     assert!(up, "guest is up before the last passkey is revoked");
     crate::api::auth_gateway::fail_next_passkey_revoke_followup(&home.data);
-    let (status, body) = home_http(
+    let (status, body) = remove_account(
         &gateway.addr,
+        &home.data,
         &other.system_token,
-        reqwest::Method::POST,
-        &format!("/api/auth/passkeys/{}/revoke", owner.proof_binding_id),
+        &owner.proof_binding_id,
     )
     .await;
     assert_ne!(status, 200, "{body}");
@@ -3749,13 +3963,7 @@ async fn loading_start_must_refuse_after_owner_loss(route: &'static str) {
     tokio::time::timeout(Duration::from_secs(20), pause.entered.notified())
         .await
         .expect("the start did not reach load");
-    let (status, body) = home_http(
-        &gateway.addr,
-        &other.system_token,
-        reqwest::Method::POST,
-        &format!("/api/auth/passkeys/{}/{route}", owner.proof_binding_id),
-    )
-    .await;
+    let (status, body) = owner_loss(&gateway, &home, &other, &owner, route).await;
     assert_eq!(status, 200, "{body}");
     pause.release.notify_one();
     let (launch_status, launch_body) = tokio::time::timeout(Duration::from_secs(20), started)
@@ -4319,6 +4527,26 @@ async fn another_admin_stops_an_agent_whose_owner_was_demoted_directly() {
             .await
             .unwrap()
             .session_id;
+    // `Home::open` gives the Home's own device owner record a live admin
+    // passkey (the agent routes admit only a passkey person). That record is
+    // stored first, so the direct demote would pick it as the other admin.
+    // Here it is a guest, as on main where it had no passkey: `other` is the
+    // one remaining admin, and the stop row must name `other`. It goes
+    // through the same stop wrapper as every demote; the Home's record owns
+    // no agent, so no stop runs for it.
+    let home_record = crate::agents::demote_passkey_and_stop_owner(
+        &home.data,
+        &home.proof,
+        crate::auth::now_ts(),
+    )
+    .unwrap();
+    assert_eq!(home_record.role, crate::auth::RuntimePrincipalRole::Guest);
+    assert_eq!(
+        crate::agent_record_audit::another_live_admin(&home.data, &owner.principal_id)
+            .map(|admin| admin.principal_id),
+        Some(other.principal_id.clone()),
+        "`other` is the one admin left to sign the stop"
+    );
     let demoted = crate::agents::demote_passkey_and_stop_owner(
         &home.data,
         &owner.proof_binding_id,
@@ -4428,11 +4656,11 @@ async fn the_last_passkey_revocation_stops_the_agent_and_one_of_two_does_not() {
     )
     .unwrap();
     let plan_id = plan["request_id"].as_str().unwrap();
-    let (status, body) = home_http(
+    let (status, body) = remove_account(
         &gateway.addr,
+        &home.data,
         &other.system_token,
-        reqwest::Method::POST,
-        &format!("/api/auth/passkeys/{}/revoke", owner.proof_binding_id),
+        &owner.proof_binding_id,
     )
     .await;
     assert_eq!(status, 200, "{body}");
@@ -4528,15 +4756,18 @@ async fn revoke_with_failed_admin_read(
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    // The owner's only passkey goes by account removal; its approval is
+    // issued before the owner-role read is armed to fail.
+    let removal = account_removal(&home.data, &other.system_token, &owner.proof_binding_id);
     crate::agents::fail_owner_admin_read(&home.data);
     if let Some(then) = then {
         crate::agents::tests::after_failed_owner_admin_read(&home.data, then);
     }
-    let (status, body) = home_http(
+    let (status, _, body) = post_account_removal(
         &gateway.addr,
         &other.system_token,
-        reqwest::Method::POST,
-        &format!("/api/auth/passkeys/{}/revoke", owner.proof_binding_id),
+        &owner.proof_binding_id,
+        removal,
     )
     .await;
     (home, gateway, sessions, status, body)
@@ -5128,6 +5359,16 @@ async fn listener_gone_stop_of_agent_a_is_the_settled_stop() {
 /// A failed settle is an error and a `failed` row. It is not signed as stopping.
 #[tokio::test]
 async fn listener_gone_stop_reports_a_failed_stop() {
+    failed_stop_denies_ask(false).await;
+}
+
+/// Coordinates for a different HTTP server cannot take ownership of Stop.
+#[tokio::test]
+async fn listener_gone_stop_reports_a_failed_stop_with_reused_port() {
+    failed_stop_denies_ask(true).await;
+}
+
+async fn failed_stop_denies_ask(reuse_port: bool) {
     let (home, dir) = live_home();
     let agent = home.create_agent("Fail", &sign_probe(&dir));
     let gateway = Gateway::start(&home.data).await;
@@ -5146,10 +5387,40 @@ async fn listener_gone_stop_reports_a_failed_stop() {
     runtime.register_capsule(guest).await;
     let ask = plant_pending(&home, session, &agent).await;
     runtime.arm_failing_capsule_stop(session);
-    assert!(crate::api::agent_plane::end_live_listener_for_test(
-        &home.data
-    ));
-    port_closed(&gateway.agent_url).await;
+    assert!(crate::api::agent_plane::end_live_listener_and_wait_for_test(&home.data).await);
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let replacement = if reuse_port {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let path = crate::api::agent_plane::coords_path(&home.data);
+        let mut coords: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        coords["api_url"] = json!(format!("http://{}", listener.local_addr().unwrap()));
+        std::fs::write(&path, serde_json::to_vec(&coords).unwrap()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let counted = hits.clone();
+        let app = axum::Router::new().fallback(move |request: axum::extract::Request| {
+            let counted = counted.clone();
+            async move {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                match request.uri().path() {
+                    "/api/auth/attach" => axum::Json(json!({ "token": "fake" })),
+                    "/api/capsules/stop-agent" => axum::Json(json!({ "stopped": [] })),
+                    _ => axum::Json(json!({ "status": "ok" })),
+                }
+            }
+        });
+        let (close, closed) = oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = closed.await;
+                })
+                .await
+                .unwrap();
+        });
+        Some((close, server))
+    } else {
+        None
+    };
     let (status, body) = post_json(
         &gateway.addr,
         &system_token(&home),
@@ -5169,11 +5440,48 @@ async fn listener_gone_stop_reports_a_failed_stop() {
         store.get_request(&ask).await.unwrap().is_denied(),
         "the waiting ask stayed open"
     );
+    assert!(body.contains("provider stop failed"), "{body}");
     let failed: Vec<_> = stopped_rows(&home.data)
         .into_iter()
         .filter(|row| row.result == "failed" && row.reason.contains(&agent))
         .collect();
     assert_eq!(failed.len(), 1, "{failed:?}");
+    if let Some((close, server)) = replacement {
+        let _ = close.send(());
+        server.await.unwrap();
+    }
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    gateway.shutdown().await;
+}
+
+/// An error before the plane Stop still closes the owner's waiting ask.
+#[tokio::test]
+async fn stop_task_fault_denies_the_waiting_ask() {
+    let (home, dir) = live_home();
+    let agent = home.create_agent("Fault", &sign_probe(&dir));
+    let gateway = Gateway::start(&home.data).await;
+    let runtime = crate::api::agent_plane::plane_runtime(&home.data).expect("runtime");
+    let session = "session-stop-task-fault";
+    runtime
+        .register_capsule(planted_capsule(session, &agent, false))
+        .await;
+    let ask = plant_pending(&home, session, &agent).await;
+    crate::api::agent_plane::arm_task_fault(&home.data, "the plane did not stop the agent");
+    let (status, body) = post_json(
+        &gateway.addr,
+        &system_token(&home),
+        "/api/apps/system/agents/stop",
+        &json!({ "agent_id": agent }).to_string(),
+    )
+    .await;
+    crate::api::agent_plane::clear_task_fault(&home.data);
+    assert_eq!(status, 500, "{body}");
+    assert!(body.contains("the plane did not stop the agent"), "{body}");
+    let (store, _, _) = runtime.instance_authority_plane().unwrap();
+    assert!(
+        store.get_request(&ask).await.unwrap().is_denied(),
+        "the waiting ask stayed open"
+    );
     gateway.shutdown().await;
 }
 
@@ -5653,9 +5961,11 @@ async fn a_demote_after_agents_off_stops_the_guest_on_the_retiring_plane() {
     let agent = create_owned_agent(&home.data, &owner, &sign_probe(&dir));
     let gateway = Gateway::start(&home.data).await;
     let session = launch_owned(&home, &owner, &agent).await;
-    let runtime = crate::api::agent_plane::plane_runtime(&home.data).unwrap();
-    crate::api::agent_plane::plant_retiring_runtime(&home.data, Arc::clone(&runtime));
-    std::fs::remove_file(crate::api::agent_plane::coords_path(&home.data)).unwrap();
+    let runtime = crate::api::agent_plane::retire_live_plane_for_test(&home.data)
+        .await
+        .unwrap();
+    assert!(!crate::api::agent_plane::coords_path(&home.data).exists());
+    assert!(!crate::api::agent_plane::listener_is_listening(&home.data));
     assert!(crate::api::agent_plane::live_coords(&home.data)
         .await
         .is_none());
@@ -5675,6 +5985,7 @@ async fn a_demote_after_agents_off_stops_the_guest_on_the_retiring_plane() {
     let rows = stopped_rows(&home.data);
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].result, "ok", "{rows:?}");
+    crate::api::agent_plane::release_idle_retiring(&home.data).await;
     gateway.shutdown().await;
 }
 
@@ -6116,13 +6427,7 @@ async fn admin_loss_stops_only_a_live_agent_and_signs_it_once() {
                 "live" => session = Some(launch_owned(&home, &owner, &agent).await),
                 _ => {}
             }
-            let (status, body) = home_http(
-                &gateway.addr,
-                &other.system_token,
-                reqwest::Method::POST,
-                &format!("/api/auth/passkeys/{}/{route}", owner.proof_binding_id),
-            )
-            .await;
+            let (status, body) = owner_loss(&gateway, &home, &other, &owner, route).await;
             assert_eq!(status, 200, "{state} {route}: {body}");
             let rows = stopped_rows(&home.data);
             assert!(
@@ -6150,22 +6455,15 @@ async fn a_self_revoke_with_an_idle_agent_clears_the_cookie() {
     let dir = home._temp.path().join("probe");
     create_owned_agent(&home.data, &owner, &sign_probe(&dir));
     let gateway = Gateway::start(&home.data).await;
-    let response = reqwest::Client::new()
-        .post(format!(
-            "http://{}/api/auth/passkeys/{}/revoke",
-            gateway.addr, owner.proof_binding_id
-        ))
-        .header("host", &gateway.addr)
-        .header("origin", "null")
-        .header("x-elastos-home-token", &owner.system_token)
-        .header("content-type", "application/json")
-        .body("{}")
-        .send()
-        .await
-        .unwrap();
-    let status = response.status().as_u16();
-    let cleared = response.headers().contains_key(reqwest::header::SET_COOKIE);
-    let body = response.text().await.unwrap();
+    // The owner's only passkey: v2.0.2 takes it by removing the account.
+    let removal = account_removal(&home.data, &owner.system_token, &owner.proof_binding_id);
+    let (status, cleared, body) = post_account_removal(
+        &gateway.addr,
+        &owner.system_token,
+        &owner.proof_binding_id,
+        removal,
+    )
+    .await;
     assert_eq!(status, 200, "{body}");
     assert!(cleared, "a self-revoke did not clear the cookie: {body}");
     assert!(stopped_rows(&home.data).is_empty());
@@ -6827,4 +7125,573 @@ async fn a_failed_note_after_the_signed_ok_does_not_append_again() {
         "a rolled-off ok was appended again"
     );
     assert!(crate::agents::owed_stop_rows(&home.data).is_empty());
+}
+
+/// Coordinates cannot redirect a held listening plane to a different server.
+#[tokio::test]
+async fn listening_plane_rejects_mismatched_coords_without_http() {
+    let (home, _dir) = live_home();
+    let gateway = Gateway::start(&home.data).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = hits.clone();
+    let app = axum::Router::new().fallback(move || {
+        let counted = counted.clone();
+        async move {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            axum::Json(json!({ "status": "ok" }))
+        }
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let path = crate::api::agent_plane::coords_path(&home.data);
+    let original = std::fs::read(&path).unwrap();
+    let mut coords: Value = serde_json::from_slice(&original).unwrap();
+    coords["api_url"] = json!(url);
+    std::fs::write(&path, serde_json::to_vec(&coords).unwrap()).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let found = crate::api::agent_plane::live_coords(&home.data).await;
+    std::fs::write(&path, original).unwrap();
+    server.abort();
+    let _ = server.await;
+    assert!(
+        found.is_none(),
+        "accepted coordinates for a different listener"
+    );
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    gateway.shutdown().await;
+}
+
+/// A retiring plane owns its lookup even while its coordinates remain on disk.
+#[tokio::test]
+async fn retiring_plane_refuses_live_coords_without_http() {
+    let (home, _dir) = live_home();
+    let gateway = Gateway::start(&home.data).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = hits.clone();
+    let app = axum::Router::new().fallback(move || {
+        let counted = counted.clone();
+        async move {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            axum::Json(json!({ "status": "ok" }))
+        }
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let path = crate::api::agent_plane::coords_path(&home.data);
+    let original = std::fs::read(&path).unwrap();
+    let mut coords: Value = serde_json::from_slice(&original).unwrap();
+    coords["api_url"] = json!(url);
+    std::fs::write(&path, serde_json::to_vec(&coords).unwrap()).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let gap = crate::api::agent_plane::arm_off_window(&home.data);
+    let data = home.data.clone();
+    let stopping = tokio::spawn(async move { crate::api::agent_plane::stop_running(&data).await });
+    tokio::time::timeout(Duration::from_secs(20), gap.entered.notified())
+        .await
+        .unwrap();
+    assert!(
+        path.exists(),
+        "the test exercises coordinates held during shutdown"
+    );
+    let found = crate::api::agent_plane::live_coords(&home.data).await;
+    std::fs::write(&path, original).unwrap();
+    server.abort();
+    let _ = server.await;
+    assert!(
+        found.is_none(),
+        "accepted coordinates for a different listener"
+    );
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    gap.release.notify_one();
+    stopping.await.unwrap().1.unwrap();
+    assert!(!path.exists(), "shutdown removes owned coordinates");
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn stop_listener_exits_before_attach() {
+    stop_listener_exits_at("stop-before-attach", false).await;
+}
+
+#[tokio::test]
+async fn stop_listener_exits_before_send() {
+    stop_listener_exits_at("stop-before-send", false).await;
+}
+
+#[tokio::test]
+async fn stop_task_ends_after_coords_before_attach() {
+    stop_listener_exits_at("stop-before-attach", true).await;
+}
+
+async fn stop_listener_exits_at(point: &'static str, task_ended: bool) {
+    let (home, dir) = live_home();
+    let agent = home.create_agent("Race", &sign_probe(&dir));
+    let gateway = Gateway::start(&home.data).await;
+    let runtime = crate::api::agent_plane::plane_runtime(&home.data).unwrap();
+    let session = "session-stop-listener-race";
+    runtime
+        .register_capsule(planted_capsule(session, &agent, false))
+        .await;
+    // Listener-loss cases exercise ask denial. The panic case exercises the
+    // remembered result, after its guest has already ended.
+    let ask = if task_ended {
+        None
+    } else {
+        Some(plant_pending(&home, session, &agent).await)
+    };
+    super::seams::arm_grant_kind(&home.data, "stop-new-connection");
+    let gap = super::super::gateway_agents::arm_route_pause(&home.data, point);
+    let addr = gateway.addr.clone();
+    let token = system_token(&home);
+    let stopping_agent = agent.clone();
+    let stop = tokio::spawn(async move {
+        post_json(
+            &addr,
+            &token,
+            "/api/apps/system/agents/stop",
+            &json!({ "agent_id": stopping_agent }).to_string(),
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(20), gap.entered.notified())
+        .await
+        .unwrap();
+    // Use the panic end operation directly: finish_task_ended would wait on
+    // finish_live_stop's lock, held by the paused Stop.
+    if task_ended {
+        crate::api::agent_plane::arm_task_fault(&home.data, crate::api::agent_plane::TASK_ENDED);
+        let ended = crate::api::agent_plane::end_plane_guests_after_task_panic(&home.data).await;
+        assert!(ended
+            .iter()
+            .any(|guest| guest.session_id == session && guest.ended));
+    }
+    assert!(crate::api::agent_plane::end_live_listener_and_wait_for_test(&home.data).await);
+    gap.release.notify_one();
+    let (status, body) = stop.await.unwrap();
+    crate::api::agent_plane::clear_task_fault(&home.data);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(session), "lost the stopped session: {body}");
+    assert!(runtime
+        .get_capsule(session)
+        .await
+        .is_none_or(|guest| guest.ended_at.is_some()));
+    let (store, _, _) = runtime.instance_authority_plane().unwrap();
+    if let Some(ask) = ask {
+        assert!(store.get_request(&ask).await.unwrap().is_denied());
+    }
+    assert!(stopped_rows(&home.data)
+        .iter()
+        .any(|row| row.result == "ok" && row.reason.contains(&agent)));
+    gateway.shutdown().await;
+}
+
+/// A live listener's attach refusal remains an error and leaves the guest running.
+#[tokio::test]
+async fn stop_does_not_bypass_live_attach_refusal() {
+    let (home, dir) = live_home();
+    let agent = home.create_agent("Attach", &sign_probe(&dir));
+    let gateway = Gateway::start(&home.data).await;
+    let runtime = crate::api::agent_plane::plane_runtime(&home.data).unwrap();
+    let session = "session-attach-refusal";
+    runtime
+        .register_capsule(planted_capsule(session, &agent, false))
+        .await;
+    let ask = plant_pending(&home, session, &agent).await;
+    let path = crate::api::agent_plane::coords_path(&home.data);
+    let original = std::fs::read(&path).unwrap();
+    let mut coords: Value = serde_json::from_slice(&original).unwrap();
+    coords["attach_secret"] = json!("wrong-secret");
+    std::fs::write(&path, serde_json::to_vec(&coords).unwrap()).unwrap();
+    let (status, body) = post_json(
+        &gateway.addr,
+        &system_token(&home),
+        "/api/apps/system/agents/stop",
+        &json!({ "agent_id": agent }).to_string(),
+    )
+    .await;
+    std::fs::write(&path, original).unwrap();
+    assert_eq!(status, 500, "{body}");
+    assert!(runtime
+        .get_capsule(session)
+        .await
+        .unwrap()
+        .ended_at
+        .is_none());
+    let (store, _, _) = runtime.instance_authority_plane().unwrap();
+    assert!(store.get_request(&ask).await.unwrap().is_denied());
+    assert!(stopped_rows(&home.data)
+        .iter()
+        .any(|row| row.result == "failed" && row.reason.contains(&agent)));
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn stop_dropped_reply_is_failed_on_a_live_listener() {
+    dropped_stop_reply(false, false, false).await;
+}
+
+#[tokio::test]
+async fn retire_dropped_reply_keeps_the_agent_on_a_live_listener() {
+    dropped_stop_reply(true, false, false).await;
+}
+
+#[tokio::test]
+async fn stop_dropped_reply_is_failed_after_listener_exit() {
+    dropped_stop_reply(false, true, false).await;
+}
+
+#[tokio::test]
+async fn retire_dropped_reply_keeps_the_agent_after_listener_exit() {
+    dropped_stop_reply(true, true, false).await;
+}
+
+#[tokio::test]
+async fn stop_dropped_reply_with_task_ended_is_failed() {
+    dropped_stop_reply(false, true, true).await;
+}
+
+#[tokio::test]
+async fn retire_dropped_reply_with_task_ended_keeps_agent() {
+    dropped_stop_reply(true, true, true).await;
+}
+
+async fn dropped_stop_reply(retire: bool, end_listener: bool, task_ended: bool) {
+    let (home, dir) = live_home();
+    let agent = home.create_agent("Reply", &sign_probe(&dir));
+    let gateway = Gateway::start(&home.data).await;
+    let runtime = crate::api::agent_plane::plane_runtime(&home.data).unwrap();
+    let session = "session-dropped-stop-reply";
+    runtime
+        .register_capsule(planted_capsule(session, &agent, false))
+        .await;
+    let ask = plant_pending(&home, session, &agent).await;
+    super::seams::arm_grant_kind(&home.data, "drop-stop-reply");
+    let gap = end_listener
+        .then(|| super::super::gateway_agents::arm_route_pause(&home.data, "stop-send-error"));
+    let addr = gateway.addr.clone();
+    let token = system_token(&home);
+    let stopping_agent = agent.clone();
+    let stop = tokio::spawn(async move {
+        let route = if retire {
+            "/api/apps/system/agents/retire"
+        } else {
+            "/api/apps/system/agents/stop"
+        };
+        post_json(
+            &addr,
+            &token,
+            route,
+            &json!({ "agent_id": stopping_agent }).to_string(),
+        )
+        .await
+    });
+    if let Some(gap) = gap {
+        tokio::time::timeout(Duration::from_secs(20), gap.entered.notified())
+            .await
+            .unwrap();
+        assert!(crate::api::agent_plane::end_live_listener_and_wait_for_test(&home.data).await);
+        if task_ended {
+            crate::api::agent_plane::arm_task_fault(
+                &home.data,
+                crate::api::agent_plane::TASK_ENDED,
+            );
+        }
+        gap.release.notify_one();
+    }
+    let (status, body) = stop.await.unwrap();
+    if task_ended {
+        crate::api::agent_plane::clear_task_fault(&home.data);
+    }
+    assert_eq!(status, 500, "{body}");
+    assert_eq!(
+        crate::api::agent_plane::listener_is_listening(&home.data),
+        !end_listener
+    );
+    assert!(crate::api::agent_plane::task_fault(&home.data).is_none());
+    assert!(runtime
+        .get_capsule(session)
+        .await
+        .is_none_or(|guest| guest.ended_at.is_some()));
+    let (store, _, _) = runtime.instance_authority_plane().unwrap();
+    assert!(store.get_request(&ask).await.unwrap().is_denied());
+    if retire {
+        let record = crate::auth::stored_principal_record(&home.data, &agent)
+            .unwrap()
+            .unwrap();
+        assert!(record.retired_at.is_none());
+    } else {
+        assert!(stopped_rows(&home.data)
+            .iter()
+            .any(|row| row.result == "failed" && row.reason.contains(&agent)));
+    }
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn retire_task_fault_denies_the_waiting_ask() {
+    let (home, dir) = live_home();
+    let agent = home.create_agent("Fault", &sign_probe(&dir));
+    let gateway = Gateway::start(&home.data).await;
+    let runtime = crate::api::agent_plane::plane_runtime(&home.data).unwrap();
+    let session = "session-retire-task-fault";
+    runtime
+        .register_capsule(planted_capsule(session, &agent, false))
+        .await;
+    let ask = plant_pending(&home, session, &agent).await;
+    crate::api::agent_plane::arm_task_fault(&home.data, "the plane did not stop the agent");
+    let (status, body) = retire_agent(&gateway, &home, &agent).await;
+    crate::api::agent_plane::clear_task_fault(&home.data);
+    assert_eq!(status, 500, "{body}");
+    let (store, _, _) = runtime.instance_authority_plane().unwrap();
+    assert!(store.get_request(&ask).await.unwrap().is_denied());
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn deny_agent_asks_keeps_other_sessions_pending() {
+    let (home, dir) = live_home();
+    let agent = home.create_agent("Scoped", &sign_probe(&dir));
+    let gateway = Gateway::start(&home.data).await;
+    let runtime = crate::api::agent_plane::plane_runtime(&home.data).unwrap();
+    let session_a = "session-scoped-a";
+    let session_b = "session-scoped-b";
+    runtime
+        .register_capsule(planted_capsule(session_a, &agent, false))
+        .await;
+    runtime
+        .register_capsule(planted_capsule(session_b, &agent, false))
+        .await;
+    let ask_a = plant_pending(&home, session_a, &agent).await;
+    let ask_b = plant_pending(&home, session_b, &agent).await;
+    crate::api::agent_plane::deny_agent_asks(
+        &home.data,
+        &agent,
+        Some(session_a),
+        "unrecorded_start",
+    )
+    .await;
+    let (store, _, _) = runtime.instance_authority_plane().unwrap();
+    assert!(store.get_request(&ask_a).await.unwrap().is_denied());
+    assert!(store.get_request(&ask_b).await.unwrap().is_pending());
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn idle_stop_connect_error_after_listener_exit_returns_no_session() {
+    stop_send_error_after_listener_exit(false).await;
+}
+
+#[tokio::test]
+async fn stop_non_connect_error_after_listener_exit_settles_live_guest() {
+    stop_send_error_after_listener_exit(true).await;
+}
+
+async fn stop_send_error_after_listener_exit(live: bool) {
+    let (home, dir) = live_home();
+    let agent = home.create_agent("Send", &sign_probe(&dir));
+    let gateway = Gateway::start(&home.data).await;
+    let runtime = crate::api::agent_plane::plane_runtime(&home.data).unwrap();
+    let session = "session-before-stop-settle";
+    let ask = if live {
+        runtime
+            .register_capsule(planted_capsule(session, &agent, false))
+            .await;
+        Some(plant_pending(&home, session, &agent).await)
+    } else {
+        None
+    };
+    let point = if live {
+        super::seams::arm_grant_kind(&home.data, "drop-stop-before-settle");
+        "stop-send-error"
+    } else {
+        super::seams::arm_grant_kind(&home.data, "stop-new-connection");
+        "stop-before-send"
+    };
+    let gap = super::super::gateway_agents::arm_route_pause(&home.data, point);
+    let addr = gateway.addr.clone();
+    let token = system_token(&home);
+    let stopping_agent = agent.clone();
+    let stop = tokio::spawn(async move {
+        post_json(
+            &addr,
+            &token,
+            "/api/apps/system/agents/stop",
+            &json!({ "agent_id": stopping_agent }).to_string(),
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(20), gap.entered.notified())
+        .await
+        .unwrap();
+    if live {
+        assert!(runtime
+            .get_capsule(session)
+            .await
+            .unwrap()
+            .ended_at
+            .is_none());
+    }
+    assert!(crate::api::agent_plane::end_live_listener_and_wait_for_test(&home.data).await);
+    gap.release.notify_one();
+    let (status, body) = stop.await.unwrap();
+    if let Some(ask) = ask {
+        assert_eq!(status, 200, "{body}");
+        let answer: Value = serde_json::from_str(&body).unwrap();
+        assert!(
+            answer["stopped"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["session_id"] == session),
+            "{body}"
+        );
+        assert!(runtime
+            .get_capsule(session)
+            .await
+            .is_none_or(|guest| guest.ended_at.is_some()));
+        let (store, _, _) = runtime.instance_authority_plane().unwrap();
+        assert!(store.get_request(&ask).await.unwrap().is_denied());
+        assert!(stopped_rows(&home.data)
+            .iter()
+            .any(|row| row.session_id.as_deref() == Some(session) && row.result == "ok"));
+    } else {
+        assert_eq!(status, 409, "{body}");
+        assert!(body.contains("agent_no_session"), "{body}");
+        assert!(stopped_rows(&home.data)
+            .iter()
+            .all(|row| row.result != "failed"));
+    }
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn stop_before_settle_drop_on_live_listener_fails_closed() {
+    live_listener_stop_failure(false).await;
+}
+
+#[tokio::test]
+async fn stop_with_mismatched_live_coords_fails_closed() {
+    live_listener_stop_failure(true).await;
+}
+
+async fn live_listener_stop_failure(mismatch: bool) {
+    let (home, dir) = live_home();
+    let agent = home.create_agent("Unreachable", &sign_probe(&dir));
+    let gateway = Gateway::start(&home.data).await;
+    let runtime = crate::api::agent_plane::plane_runtime(&home.data).unwrap();
+    let session = "session-live-listener-failure";
+    runtime
+        .register_capsule(planted_capsule(session, &agent, false))
+        .await;
+    let ask = plant_pending(&home, session, &agent).await;
+    let path = crate::api::agent_plane::coords_path(&home.data);
+    let original = std::fs::read(&path).unwrap();
+    if mismatch {
+        let mut coords: Value = serde_json::from_slice(&original).unwrap();
+        coords["api_url"] = json!("http://127.0.0.1:0");
+        std::fs::write(&path, serde_json::to_vec(&coords).unwrap()).unwrap();
+    } else {
+        super::seams::arm_grant_kind(&home.data, "drop-stop-before-settle");
+    }
+    let (status, body) = post_json(
+        &gateway.addr,
+        &system_token(&home),
+        "/api/apps/system/agents/stop",
+        &json!({ "agent_id": agent }).to_string(),
+    )
+    .await;
+    std::fs::write(&path, original).unwrap();
+    assert_eq!(status, 500, "{body}");
+    assert!(crate::api::agent_plane::listener_is_listening(&home.data));
+    assert!(runtime
+        .get_capsule(session)
+        .await
+        .unwrap()
+        .ended_at
+        .is_none());
+    let (store, _, _) = runtime.instance_authority_plane().unwrap();
+    assert!(store.get_request(&ask).await.unwrap().is_denied());
+    assert!(stopped_rows(&home.data)
+        .iter()
+        .any(|row| row.result == "failed" && row.reason.contains(&agent)));
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn stop_post_dispatch_already_stopped_fails_closed() {
+    post_dispatch_already_stopped(false).await;
+}
+
+#[tokio::test]
+async fn retire_post_dispatch_already_stopped_keeps_agent() {
+    post_dispatch_already_stopped(true).await;
+}
+
+async fn post_dispatch_already_stopped(retire: bool) {
+    let (home, dir) = live_home();
+    let agent = home.create_agent("Already", &sign_probe(&dir));
+    let gateway = Gateway::start(&home.data).await;
+    let runtime = crate::api::agent_plane::plane_runtime(&home.data).unwrap();
+    let session = "session-post-dispatch-already-stopped";
+    runtime
+        .register_capsule(planted_capsule(session, &agent, false))
+        .await;
+    let ask = plant_pending(&home, session, &agent).await;
+    super::seams::arm_grant_kind(&home.data, "drop-stop-before-settle");
+    let gap = super::super::gateway_agents::arm_route_pause(&home.data, "stop-send-error");
+    let addr = gateway.addr.clone();
+    let token = system_token(&home);
+    let stopping_agent = agent.clone();
+    let stop = tokio::spawn(async move {
+        let route = if retire {
+            "/api/apps/system/agents/retire"
+        } else {
+            "/api/apps/system/agents/stop"
+        };
+        post_json(
+            &addr,
+            &token,
+            route,
+            &json!({ "agent_id": stopping_agent }).to_string(),
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(20), gap.entered.notified())
+        .await
+        .unwrap();
+    assert!(crate::api::agent_plane::end_live_listener_and_wait_for_test(&home.data).await);
+    let first = runtime.arm_stop_before_rows(&agent);
+    gap.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(20), first.entered.notified())
+        .await
+        .unwrap();
+    let second = runtime.arm_stop_before_rows(&agent);
+    first.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(20), second.entered.notified())
+        .await
+        .unwrap();
+    // The retiring stop has collected the live ID. End it before ready is read,
+    // forcing 200 already: stopped rather than the earlier no-session 404.
+    runtime.end_planted_session_for_test(session).await;
+    second.release.notify_one();
+    let (status, body) = stop.await.unwrap();
+    let (store, _, _) = runtime.instance_authority_plane().unwrap();
+    let denied = store.get_request(&ask).await.unwrap().is_denied();
+    let kept = if retire {
+        crate::auth::stored_principal_record(&home.data, &agent)
+            .unwrap()
+            .unwrap()
+            .retired_at
+            .is_none()
+    } else {
+        stopped_rows(&home.data)
+            .iter()
+            .any(|row| row.result == "failed" && row.reason.contains(&agent))
+    };
+    gateway.shutdown().await;
+    assert_eq!(status, 500, "{body}");
+    assert!(denied, "the waiting ask is denied");
+    assert!(kept, "the failed stop is recorded or retirement stays open");
 }
