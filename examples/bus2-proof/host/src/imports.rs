@@ -103,13 +103,18 @@ impl providers::HostWithStore<HostState> for HasSelf<HostState> {
             // Nothing here takes a body; close it so it is not left open.
             let _ = accessor.with(|mut access| body.close(&mut access));
         }
-        let read =
-            accessor.with(|mut access| objects::start_read(access.get(), request, has_body))?;
+        let execute = request.operation == "execute";
+        let (read, status) = if execute {
+            let read = accessor
+                .with(|mut access| objects::start_execute(access.get(), request, has_body))?;
+            (read, "ok".to_string())
+        } else {
+            let read =
+                accessor.with(|mut access| objects::start_read(access.get(), request, has_body))?;
+            let status = objects::read_status(&read);
+            (read, status)
+        };
         let audit = read.audit.clone();
-        let status = read
-            .revision
-            .as_ref()
-            .map_or_else(|| "ok".into(), |rev| format!("ok;revision={rev}"));
         let (done, result) = oneshot::channel();
         accessor
             .with(|mut access| {
@@ -201,6 +206,60 @@ mod tests {
                     });
                     assert_eq!(status.status, expected);
                 }
+                Ok::<_, wasmtime::Error>(())
+            })
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_handoff_reply_keeps_the_revision_and_stores_nothing_yet() {
+        let engine = crate::engine().unwrap();
+        let mut state = HostState::default();
+        let uri = "localhost://Users/self/range.bin";
+        state.policy.push((uri.into(), vec!["read".into()]));
+        state
+            .policy
+            .push((objects::PARSER_RESOURCE.into(), vec!["execute".into()]));
+        state.objects.insert(
+            uri.into(),
+            objects::StubObject::new(b"0123456789abcdef".to_vec()),
+        );
+        let grant = objects::request_grant(&mut state, uri.into(), vec!["read".into()]).unwrap();
+        let mut store = wasmtime::Store::new(&engine, state);
+        store
+            .run_concurrent(async move |accessor| {
+                let revision = format!("{:x}", sha2::Sha256::digest(b"0123456789abcdef"));
+                let request = types::InvokeRequest {
+                    resource: uri.into(),
+                    operation: "read".into(),
+                    grant: Some(grant.id),
+                    params: br#"{"offset":4,"length":3}"#.to_vec(),
+                };
+                let (status, mut stream, mut trailer) =
+                    <HasSelf<HostState> as providers::HostWithStore<HostState>>::invoke(
+                        accessor, request, None,
+                    )
+                    .await
+                    .unwrap();
+                let text = status.status;
+                assert!(
+                    text.starts_with(&format!("ok;revision={revision};handoff=")),
+                    "{text}"
+                );
+                let id = text.split_once("handoff=").unwrap().1;
+                assert_eq!(id.len(), 32);
+                accessor.with(|mut access| {
+                    assert!(
+                        access.get().handoffs.is_empty(),
+                        "the handoff is stored only after an ok trailer"
+                    );
+                });
+                accessor.with(|mut access| {
+                    stream.close(&mut access).unwrap();
+                    trailer.close(&mut access).unwrap();
+                });
                 Ok::<_, wasmtime::Error>(())
             })
             .await

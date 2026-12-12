@@ -3,6 +3,8 @@
 //!
 //! Every operation has one path:
 //! - an object is read only through `providers.invoke` (`read`, with a grant);
+//! - archive-parser runs only through `providers.invoke` (`execute`, with an
+//!   execute grant and no body, on `elastos://archive-parser/bus2-proof-guest`);
 //! - a guest is asked to stop only by closing its events stream.
 //!
 //! Every refusal is a `bus-error` naming what was expected.
@@ -32,6 +34,9 @@ pub use elastos::bus::types::{BusError, Credential, Event, Grant};
 pub use objects::{ReadRecord, StubObject, HOST_MAX_READ_BYTES, READ_CHUNK};
 pub use run::{run_resident, run_resident_watched, Ending, Events, Limits, Outcome, Progress};
 pub use ui::{Frame, ListItem, Node, Piece};
+
+/// Turns archive bytes into a version-1 codec. `None` on [`HostState`] is unavailable.
+pub type ArchiveParser = fn(&[u8]) -> Result<Vec<u8>, BusError>;
 
 /// The store data for one guest.
 pub struct HostState {
@@ -68,6 +73,10 @@ pub struct HostState {
     pub frames: Vec<Frame>,
     /// How many times the host released this guest's session after a trap.
     pub sessions_released: u32,
+    /// Archive bytes to a version-1 codec. `None` refuses execute as unavailable.
+    pub parser: Option<ArchiveParser>,
+    /// Handoff id to the read URI and the bytes that read was allowed to stream.
+    pub handoffs: BTreeMap<String, (String, Vec<u8>)>,
     next_id: u64,
 }
 
@@ -89,6 +98,8 @@ impl Default for HostState {
             refuse_next_present: None,
             deny_next_read_trailer: None,
             sessions_released: 0,
+            parser: None,
+            handoffs: BTreeMap::new(),
             next_id: 0,
         }
     }

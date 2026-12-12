@@ -8,12 +8,17 @@ publish.workspace = true
 # Read-only Archive Manager guest built against the elastos:bus@2.0.0 world.
 
 [lib]
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# The parser guest's test calls the real renderer. Off for the wasm guest.
+host-render-check = ["dep:serde"]
 
 [dependencies]
 archive-viewer = { path = "../../..", default-features = false }
 capsule-kit-guest = { path = "../../../../capsule-kit/guest", default-features = false }
 elastos-frame-rules = { path = "../../../../../elastos/crates/elastos-frame-rules" }
+serde = { version = "1", features = ["derive"], optional = true }
 serde_json = "1"
 wit-bindgen = { version = "=0.60.0", default-features = false, features = ["macros", "async", "realloc"] }
 
