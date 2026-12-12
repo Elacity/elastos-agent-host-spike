@@ -321,4 +321,7 @@
 # SEC-CON-2 lines above. python3 scripts/core-size.py --report measured
 # 17840 code lines on this merged tree, 12 Dec 2026.
 # SEC-CON-2 S1: preserve an empty IPFS base_path on init and canonicalize supplied roots (+2).
-17842
+# SEC-CON-2 S1x: 17842 -> 17957 (+115) for the bounded Linux stdio
+# startup drain, safe error labels and early-exit reporting. Measured
+# with python3 scripts/core-size.py --report on 12 Dec 2026.
+17957

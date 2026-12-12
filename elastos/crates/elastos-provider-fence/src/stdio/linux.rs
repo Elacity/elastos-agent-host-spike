@@ -1256,6 +1256,20 @@ fn grant_role(set: &OwnedFd, role: &Role) -> Result<Vec<ControlSocket>, &'static
     }
     let mut controls = Vec::new();
     if browser {
+        // Node initializes OpenSSL even for a local control stream. Its
+        // default configuration is optional and independent of Node's prefix.
+        use std::os::unix::fs::OpenOptionsExt;
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH)
+            .open("/etc/ssl/openssl.cnf")
+        {
+            Ok(file) if file.metadata().is_ok_and(|meta| meta.is_file()) => {
+                add_fd_rule(set, file.as_raw_fd(), READ_FILE).map_err(|_| CONFINEMENT_REFUSAL)?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err(CONFINEMENT_REFUSAL),
+        }
         for path in &role.sockets {
             controls.push(ControlSocket::grant(set, path)?);
         }
@@ -1355,6 +1369,33 @@ mod tests {
                 0x06 => return op.k,
                 _ => panic!("unsupported filter opcode {}", op.code),
             }
+        }
+    }
+
+    #[test]
+    fn only_browser_node_reads_the_openssl_config_among_local_scripts() {
+        let config = "/etc/ssl/openssl.cnf";
+        let certificates = "/etc/ssl/certs/ca-certificates.crt";
+        for script in [Script::Shell, Script::BrowserWithNode] {
+            let role = Role {
+                script: Some(script),
+                children: true,
+                ..Role::default()
+            };
+            let can_open = |path: &str| {
+                let output = super::build(Path::new("/bin/sh"), None, &role)
+                    .unwrap()
+                    .args(["-c", "printf ready; : < \"$1\"", "sh", path])
+                    .output()
+                    .unwrap();
+                assert_eq!(output.stdout, b"ready");
+                output.status.success()
+            };
+            assert_eq!(
+                can_open(config),
+                role.script == Some(Script::BrowserWithNode) && Path::new(config).is_file()
+            );
+            assert!(!can_open(certificates));
         }
     }
 

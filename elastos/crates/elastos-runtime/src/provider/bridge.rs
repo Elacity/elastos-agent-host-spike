@@ -36,6 +36,9 @@ use super::registry::{
 };
 use super::CheckedExecutable;
 
+#[cfg(any(target_os = "linux", test))]
+mod startup_stderr;
+
 #[cfg(test)]
 thread_local! {
     static AFTER_VERIFY_SWAP: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
@@ -184,6 +187,8 @@ pub struct BridgeTail {
     /// Optional libraries the plan left out. Named when init sees the helper
     /// exit before it answers.
     omitted_libraries: std::sync::Mutex<Vec<String>>,
+    #[cfg(any(target_os = "linux", test))]
+    stderr: Option<startup_stderr::Capture>,
     /// Chain's resolver file. Empty for every other helper. A restart keeps
     /// the new helper here, on the bridge the caller already holds.
     chain_resolver: std::sync::Mutex<Option<Arc<super::chain_resolver::ChainResolver>>>,
@@ -1723,6 +1728,9 @@ impl ProviderBridge {
             config,
             INIT_TIMEOUT,
             SHUTDOWN_TIMEOUT,
+            #[cfg(target_os = "linux")]
+            std::process::Stdio::piped(),
+            #[cfg(not(target_os = "linux"))]
             std::process::Stdio::inherit(),
             own_helpers,
         )
@@ -2671,21 +2679,26 @@ impl ProviderBridge {
         swap_after_verify();
         use std::os::unix::process::CommandExt as _;
         command.as_std_mut().process_group(0);
-        let mut child = GroupChild::new(
-            command
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .stderr(stderr)
-                .kill_on_drop(true)
-                .spawn()
-                .map_err(|error| {
-                    if confined {
-                        BridgeError::Refused(CONFINEMENT_REFUSAL.into())
-                    } else {
-                        BridgeError::Spawn(error)
-                    }
-                })?,
-        );
+        let child = command
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(stderr)
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|error| {
+                if confined {
+                    BridgeError::Refused(CONFINEMENT_REFUSAL.into())
+                } else {
+                    BridgeError::Spawn(error)
+                }
+            })?;
+        #[cfg(any(target_os = "linux", test))]
+        let (child, stderr) = {
+            let mut child = child;
+            let stderr = child.stderr.take().map(startup_stderr::Capture::start);
+            (child, stderr)
+        };
+        let mut child = GroupChild::new(child);
         // Linux has exec'd the held descriptor; the child keeps its own copy
         // when a script needs one. macOS keeps the private copy in the bridge.
         #[cfg(not(target_os = "macos"))]
@@ -2723,12 +2736,20 @@ impl ProviderBridge {
             executable_copy: Arc::new(Mutex::new(Some(prepared))),
             #[cfg(unix)]
             helper_owner: Mutex::new(helper_owner),
-            tail: BridgeTail::new(shutdown_timeout, Vec::new()),
+            tail: BridgeTail {
+                #[cfg(any(target_os = "linux", test))]
+                stderr,
+                ..BridgeTail::new(shutdown_timeout, Vec::new())
+            },
         };
 
         #[cfg(target_os = "macos")]
         bridge.watch_executable_copy();
         bridge.init_provider(config, init_timeout).await?;
+        #[cfg(any(target_os = "linux", test))]
+        if let Some(stderr) = &bridge.stderr {
+            stderr.stop_recording();
+        }
         Ok(bridge)
     }
 
@@ -2791,16 +2812,18 @@ impl ProviderBridge {
         });
     }
 
-    /// Name omitted optional libraries when the helper exits before it answers.
-    /// An empty list stays the plain process-exited text.
-    pub(super) fn early_exit_detail(error: &BridgeError, omitted: &[String]) -> String {
-        let early = match error {
+    fn exited_before_reply(error: &BridgeError) -> bool {
+        match error {
             BridgeError::ProcessExited => true,
             BridgeError::Io(err) if err.kind() == std::io::ErrorKind::BrokenPipe => true,
             _ => false,
-        };
+        }
+    }
+
+    /// Name omitted optional libraries when the helper exits before it answers.
+    pub(super) fn early_exit_detail(error: &BridgeError, omitted: &[String]) -> String {
         let mut detail = error.to_string();
-        if early && !omitted.is_empty() {
+        if Self::exited_before_reply(error) && !omitted.is_empty() {
             detail.push_str("; ");
             detail.push_str(&omitted.join("; "));
         }
@@ -2832,6 +2855,12 @@ impl ProviderBridge {
                     }
                     None => named,
                 };
+                #[cfg(any(target_os = "linux", test))]
+                if Self::exited_before_reply(&error) {
+                    if let Some(stderr) = &self.stderr {
+                        return Err(BridgeError::InitFailed(stderr.append_to(detail).await));
+                    }
+                }
                 return Err(BridgeError::InitFailed(detail));
             }
             Err(_) => {
@@ -6595,6 +6624,50 @@ int main(int argc, char **argv) {
             .status()
             .map(|status| status.success())
             .unwrap_or(false)
+    }
+
+    #[tokio::test]
+    async fn startup_stderr_names_denial_without_private_text() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = write_provider_script(
+            &temp,
+            "early-exit",
+            r#"#!/bin/sh
+read -r request
+echo 'Authorization: Bearer private-value' >&2
+echo 'node: OpenSSL configuration error:' >&2
+echo 'BIO_new_file:Permission denied:calling fopen(/etc/ssl/openssl.cnf, rb)' >&2
+exit 1
+"#,
+        );
+        let checked = CheckedExecutable::for_test(&script);
+        #[cfg(target_os = "linux")]
+        let result =
+            ProviderBridge::spawn_browser_engine(&checked, ProviderConfig::default()).await;
+        // Other platforms inherit stderr in production. Exercise the same
+        // bridge transport with a piped fixture on the development host.
+        #[cfg(not(target_os = "linux"))]
+        let result = {
+            let prepared = checked.verify_at_spawn().unwrap();
+            let command = test_provider_command(&prepared).unwrap();
+            ProviderBridge::spawn_command(
+                prepared,
+                BridgeCommand::TransportFixture(Box::new(command)),
+                ProviderConfig::default(),
+                INIT_TIMEOUT,
+                SHUTDOWN_TIMEOUT,
+                std::process::Stdio::piped(),
+                false,
+            )
+            .await
+        };
+        let error = result.err().expect("helper exited before Init");
+        let BridgeError::InitFailed(detail) = error else {
+            panic!("unexpected error: {error}");
+        };
+        assert!(detail.contains("Permission denied"), "{detail}");
+        assert!(detail.contains("/etc/ssl/openssl.cnf"), "{detail}");
+        assert!(!detail.contains("private-value"));
     }
 
     #[cfg(target_os = "macos")]
