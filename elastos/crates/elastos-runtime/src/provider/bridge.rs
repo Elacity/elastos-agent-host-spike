@@ -6637,10 +6637,7 @@ int main(void) {
         stderr_report: &str,
     ) -> PathBuf {
         assert!(
-            matches!(
-                mode,
-                "ok" | "reject_init" | "hang" | "carrier" | "partial" | "oversize"
-            ),
+            matches!(mode, "ok" | "reject_init" | "hang" | "partial" | "oversize"),
             "unsupported confined probe mode: {mode}"
         );
         let source = root.join("confined-provider-probe.rs");
@@ -6670,9 +6667,98 @@ int main(void) {
         not(elastos_unsupported_os_check),
         any(target_os = "linux", target_os = "macos")
     ))]
+    #[tokio::test]
+    async fn carrier_child_opens_inet_and_cannot_open_af_unix() {
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        // Keep the probe and launch independent of S3 so this test runs on S2.
+        let source = base.join("carrier_probe.rs");
+        let binary = base.join("carrier_probe");
+        fs::write(
+            &source,
+            r#"
+use std::net::UdpSocket;
+use std::os::unix::net::UnixStream;
+
+fn main() {
+    let mut lines = std::io::stdin().lines();
+    assert!(lines.next().unwrap().unwrap().contains("\"op\":\"init\""));
+    let base = std::path::Path::new(file!()).parent().unwrap();
+    let root = base.join("root");
+    let denied = std::io::ErrorKind::PermissionDenied;
+    let inet = UdpSocket::bind("127.0.0.1:0").is_ok();
+    let inet6 = UdpSocket::bind("[::1]:0").is_ok();
+    let unix =
+        UnixStream::connect(root.join("peer.sock")).is_err_and(|e| e.kind() == denied);
+    let outside =
+        std::fs::File::open(base.join("outside")).is_err_and(|e| e.kind() == denied);
+    std::fs::write(
+        root.join("result"),
+        format!("{inet} {inet6} {unix} {outside}"),
+    )
+    .unwrap();
+    println!("{{\"status\":\"ok\"}}");
+    assert!(lines.next().unwrap().unwrap().contains("\"op\":\"shutdown\""));
+    println!("{{\"status\":\"ok\"}}");
+}
+"#,
+        )
+        .unwrap();
+        let built = std::process::Command::new("rustc")
+            .args(["--edition", "2021", "-O"])
+            .arg(&source)
+            .arg("-o")
+            .arg(&binary)
+            .output()
+            .unwrap();
+        assert!(
+            built.status.success(),
+            "probe build failed: {}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        let root = base.join("root");
+        fs::create_dir(&root).unwrap();
+        fs::write(base.join("outside"), "private").unwrap();
+        let socket = root.join("peer.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        UnixStream::connect(&socket).unwrap();
+        listener.accept().unwrap();
+        let authority = ProviderAuthority {
+            reason: "Carrier probe".into(),
+            capabilities: vec![],
+            audit_events: vec![],
+            rights: vec![],
+            engine_rights: vec![],
+        };
+        let child = ProviderBridge::spawn_confined(
+            "carrier-provider",
+            &authority,
+            &CheckedExecutable::for_test(&binary),
+            &root,
+            ProviderConfig::default(),
+        )
+        .await
+        .unwrap();
+        child.bridge().shutdown().await.unwrap();
+        let result = fs::read_to_string(root.join("result")).unwrap();
+        let flags: Vec<_> = result.split_whitespace().collect();
+        assert_eq!(flags[0], "true", "Carrier could not bind AF_INET");
+        assert_eq!(flags[1], "true", "Carrier could not bind AF_INET6");
+        assert_eq!(flags[2], "true", "Carrier must be refused AF_UNIX");
+        assert_eq!(
+            flags[3], "true",
+            "Carrier must be refused a read outside STORAGE_ROOT"
+        );
+    }
+
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(target_os = "linux", target_os = "macos")
+    ))]
     mod carrier {
         use super::*;
-        use std::os::unix::net::{UnixListener, UnixStream};
 
         async fn init(
             reader: impl AsyncBufRead + Send + Unpin + 'static,
@@ -6725,30 +6811,6 @@ int main(void) {
                 ProviderConfig::default(),
             )
             .await
-        }
-
-        #[tokio::test]
-        async fn carrier_child_opens_inet_and_cannot_open_af_unix() {
-            let temp = tempfile::tempdir_in("/tmp").unwrap();
-            let base = temp.path().canonicalize().unwrap();
-            let root = base.join("root");
-            fs::create_dir(&root).unwrap();
-            fs::write(base.join("outside"), "private").unwrap();
-            let socket = root.join("peer.sock");
-            let listener = UnixListener::bind(&socket).unwrap();
-            UnixStream::connect(&socket).unwrap();
-            listener.accept().unwrap();
-            let child = launch(&base, "carrier").await.unwrap();
-            child.shutdown().await.unwrap();
-            let result = fs::read_to_string(root.join("result")).unwrap();
-            let flags: Vec<_> = result.split_whitespace().collect();
-            assert_eq!(flags[0], "true", "Carrier could not bind AF_INET");
-            assert_eq!(flags[1], "true", "Carrier could not bind AF_INET6");
-            assert_eq!(flags[2], "true", "Carrier must be refused AF_UNIX");
-            assert_eq!(
-                flags[3], "true",
-                "Carrier must be refused a read outside STORAGE_ROOT"
-            );
         }
 
         #[tokio::test(start_paused = true)]

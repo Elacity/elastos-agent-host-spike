@@ -314,4 +314,6 @@
 # storage and bound execution only. scripts/core-size.py measured 17340 -> 17348.
 # +84 for Carrier-only IP socket rules, confined module startup and bounded
 # replies. python3 scripts/core-size.py measured 17774 -> 17858.
-17858
+# +1 to separate Carrier's DNS service lookup from outbound IP on macOS.
+# python3 scripts/core-size.py measured 17858 -> 17859.
+17859

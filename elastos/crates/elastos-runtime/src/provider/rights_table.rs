@@ -46,7 +46,10 @@ pub(super) static RIGHTS: &[RightRow] = &[
     RightRow {
         id: "carrier-network",
         rules: &[
-            r#"(allow network-outbound (remote unix-socket (literal "/private/var/run/mDNSResponder")) (remote ip))"#,
+            "(allow network-outbound (remote ip))",
+            // Carrier needs peer name resolution. Allow lookup of mDNSResponder's
+            // DNS service by its exact Mach name, keeping Unix sockets denied.
+            r#"(allow mach-lookup (global-name "com.apple.dnssd.service"))"#,
             "(allow network-bind (local ip))",
             "(allow network-inbound (local ip))",
         ],
@@ -244,21 +247,24 @@ mod tests {
         {
             let profile = super::super::macos_profile::render_macos_profile(provider, &admitted);
             assert!(profile.lines().any(|line| line == "(deny network*)"));
+            let files = carrier_file_grant();
+            let file_profile = super::super::macos_profile::render_macos_profile(provider, &files);
+            assert!(file_profile.lines().any(|line| line == "(deny network*)"));
+            assert!(!file_profile.contains("(allow network"));
+            assert!(!file_profile.contains("(allow mach-"));
             assert_eq!(
                 profile
+                    .strip_prefix(&file_profile)
+                    .expect("Carrier networking must preserve the file-only profile")
                     .lines()
-                    .filter(|line| line.starts_with("(allow network"))
                     .collect::<Vec<_>>(),
                 [
-                    r#"(allow network-outbound (remote unix-socket (literal "/private/var/run/mDNSResponder")) (remote ip))"#,
+                    "(allow network-outbound (remote ip))",
+                    r#"(allow mach-lookup (global-name "com.apple.dnssd.service"))"#,
                     "(allow network-bind (local ip))",
                     "(allow network-inbound (local ip))",
                 ]
             );
-            let files = carrier_file_grant();
-            let profile = super::super::macos_profile::render_macos_profile(provider, &files);
-            assert!(profile.lines().any(|line| line == "(deny network*)"));
-            assert!(!profile.contains("(allow network"));
         }
     }
 
