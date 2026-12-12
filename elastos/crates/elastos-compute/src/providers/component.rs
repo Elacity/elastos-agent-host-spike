@@ -417,6 +417,12 @@ struct V2RunControl {
     observed_presses: Option<mpsc::UnboundedSender<String>>,
 }
 
+enum V2End {
+    Returned,
+    Stopped,
+    StopDeadline,
+}
+
 /// What a sealed component gets for any call to the bridge.
 pub const SEALED_BRIDGE: &str = "this capsule was started with no authority: it has no bridge";
 
@@ -1881,11 +1887,43 @@ impl ComponentProvider {
     async fn run_v2(
         engine: Engine,
         component: Component,
-        mut state: ComponentState,
+        state: ComponentState,
         receiver: mpsc::UnboundedReceiver<v2::elastos::bus::types::Event>,
         control: V2RunControl,
         ready: tokio::sync::oneshot::Sender<Result<()>>,
     ) -> Result<&'static str> {
+        let mut linker = Linker::new(&engine);
+        v2::ProductCapsuleV2::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
+            .map_err(|err| run_error("Failed to link v2 bus imports", err))?;
+        let end = Self::run_v2_linked(
+            engine,
+            component,
+            state,
+            receiver,
+            control,
+            linker,
+            async move |result| {
+                let _ = ready.send(result);
+                Ok(())
+            },
+        )
+        .await?;
+        Ok(match end {
+            V2End::Returned => "returned",
+            V2End::Stopped => ENDING_STOPPED,
+            V2End::StopDeadline => ENDING_STOP_DEADLINE,
+        })
+    }
+
+    async fn run_v2_linked(
+        engine: Engine,
+        component: Component,
+        mut state: ComponentState,
+        receiver: mpsc::UnboundedReceiver<v2::elastos::bus::types::Event>,
+        control: V2RunControl,
+        linker: Linker<ComponentState>,
+        ready: impl AsyncFnOnce(Result<()>) -> Result<()>,
+    ) -> Result<V2End> {
         let fuel = crate::providers::fuel_bucket::FuelBucket::full(control.fuel, Instant::now());
         #[cfg(test)]
         let fuel = arm_test_wall(fuel, control.wall_clock);
@@ -1947,9 +1985,6 @@ impl ComponentProvider {
                 Ok(UpdateDeadline::Continue(1))
             }
         });
-        let mut linker = Linker::new(&engine);
-        v2::ProductCapsuleV2::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
-            .map_err(|err| run_error("Failed to link v2 bus imports", err))?;
         let bindings =
             match v2::ProductCapsuleV2::instantiate_async(&mut store, &component, &linker).await {
                 Ok(bindings) => bindings,
@@ -1961,7 +1996,7 @@ impl ComponentProvider {
                         .runtime_limit
                         .store(engine_limit(&err), Ordering::Release);
                     let error = run_error("Failed to instantiate v2 component", err);
-                    let _ = ready.send(Err(ElastosError::Compute(error.to_string())));
+                    ready(Err(ElastosError::Compute(error.to_string()))).await?;
                     return Err(error);
                 }
             };
@@ -1982,7 +2017,7 @@ impl ComponentProvider {
             ),
         )
         .map_err(|err| run_error("Failed to open v2 events", err))?;
-        let _ = ready.send(Ok(()));
+        ready(Ok(())).await?;
         let ran = store
             .run_concurrent(async move |accessor| {
                 bindings
@@ -1992,7 +2027,7 @@ impl ComponentProvider {
             })
             .await;
         if store.data().ended_by_stop {
-            return Ok(ENDING_STOP_DEADLINE);
+            return Ok(V2End::StopDeadline);
         }
         let fault = store
             .data()
@@ -2022,9 +2057,9 @@ impl ComponentProvider {
         })?
         .map_err(|err| ElastosError::Compute(format!("V2 lifecycle denied: {err:?}")))?;
         Ok(if control.stop_requested.load(Ordering::Acquire) {
-            ENDING_STOPPED
+            V2End::Stopped
         } else {
-            "returned"
+            V2End::Returned
         })
     }
 }

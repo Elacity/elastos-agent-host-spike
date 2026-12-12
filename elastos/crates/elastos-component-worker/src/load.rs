@@ -54,11 +54,11 @@ pub fn serve(input: StdinLock<'_>, mut output: impl Write) -> io::Result<()> {
     let body = worker_load::read_frame(&mut first.as_slice().chain(input))
         .map_err(wire_error)?
         .ok_or(io::ErrorKind::UnexpectedEof)?;
-    let run = custody.loaded.run_bus(&body, custody.next_index);
-    if run.map_err(wire_error)? != 1 {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    resident::run(custody.bytes, custody.loaded, output)
+    let bus = custody
+        .loaded
+        .run_bus(&body, custody.next_index)
+        .map_err(wire_error)?;
+    resident::run(custody.bytes, custody.loaded, bus, output)
 }
 
 fn read_load(input: &mut impl Read) -> io::Result<Option<Load>> {
