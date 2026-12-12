@@ -104,10 +104,9 @@ fn backend_client_with_socket(
     })
 }
 
-// The native provider has no network sandbox. Until Runtime owns a confined
-// egress broker, every external adapter fails before it can open a socket.
-// Unit fixtures keep exercising their backend protocol; the production binary
-// is covered by process and installed zero-request tests.
+// On macOS and Linux, hosted adapters use the Unix socket supplied by Runtime.
+// Without it the provider refuses dispatch. Unit fixtures can exercise the
+// backend protocol directly.
 #[cfg(test)]
 thread_local! {
     static TEST_EXTERNAL_HTTP_ALLOWED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
@@ -116,11 +115,11 @@ thread_local! {
 fn require_external_http_containment(
     runtime_socket: Option<&str>,
 ) -> std::result::Result<(), AdapterFault> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     if runtime_socket.is_some() {
         return Ok(());
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let _ = runtime_socket;
     #[cfg(test)]
     if TEST_EXTERNAL_HTTP_ALLOWED.with(|allowed| allowed.get()) {
