@@ -4441,6 +4441,41 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    fn wait_for_startup_unlock(path: &Path) -> io::Result<fs::File> {
+        use std::os::unix::fs::MetadataExt;
+
+        // A child forked during Init can briefly retain its startup lock.
+        // Probe the same file throughout so a replacement cannot hide a leak.
+        let probe = fs::OpenOptions::new().write(true).open(path)?;
+        let deadline = Instant::now() + LOCKFILE_POLL_TIMEOUT;
+        while Instant::now() < deadline {
+            match probe.try_lock() {
+                Ok(()) => {
+                    // A fork without exec can keep a copy even after drop.
+                    // Unlock the shared file description before returning.
+                    probe.unlock()?;
+                    if fs::metadata(path)?.ino() != probe.metadata()?.ino() {
+                        return Err(io::Error::other("startup lock was replaced"));
+                    }
+                    if Instant::now() > deadline {
+                        break;
+                    }
+                    return Ok(probe);
+                }
+                Err(fs::TryLockError::WouldBlock) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    std::thread::sleep(LOCKFILE_POLL_INTERVAL.min(remaining));
+                }
+                Err(fs::TryLockError::Error(error)) => return Err(error),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("startup lock was not released within {LOCKFILE_POLL_TIMEOUT:?}"),
+        ))
+    }
+
     /// A daemon that answers `/id` with this repo's identity but ignores
     /// `/shutdown` is never signalled: it keeps running and keeps its coord,
     /// Init still finishes inside the bridge's 10 s limit, and the offline
@@ -4448,8 +4483,6 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn online_daemon_ignoring_shutdown_keeps_its_coord_and_nothing_starts() {
-        use std::os::unix::fs::MetadataExt;
-
         let root = tempfile::tempdir().unwrap();
         let mut provider = cold_fixture_provider(root.path());
         let kubo = kubo_fixture(root.path());
@@ -4466,63 +4499,19 @@ mod tests {
         let init_elapsed = started.elapsed();
         // Init may find this machine's own Kubo; keep the stand-in.
         provider.kubo_binary = Some(kubo);
-        // Init has refused this daemon and dropped its startup lock. A child
-        // forked while that fd was open can keep the flock. ensure_kubo tries
-        // the lock once, and a miss waits only for an offline coord, which
-        // this daemon never writes. Wait until this process can lock the
-        // original file. A lock still held after LOCKFILE_POLL_TIMEOUT fails
-        // here. Opening a new file would let that leak pass, so the inode
-        // stays the one Init locked.
-        let lock_path = root.path().join("ipfs-startup.lock");
-        let lock_inode = fs::metadata(&lock_path)
-            .unwrap_or_else(|error| panic!("startup lock: {error}"))
-            .ino();
-        let lock_wait = Instant::now();
-        let mut released = false;
-        loop {
-            let held = fs::OpenOptions::new()
-                .write(true)
-                .open(&lock_path)
-                .unwrap_or_else(|error| panic!("startup lock: {error}"));
-            let free = try_flock_exclusive(&held);
-            let inode = held.metadata().unwrap().ino();
-            drop(held);
-            assert_eq!(inode, lock_inode, "startup lock was replaced");
-            if free {
-                released = true;
-                break;
-            }
-            if lock_wait.elapsed() > LOCKFILE_POLL_TIMEOUT {
-                break;
-            }
-            std::thread::sleep(LOCKFILE_POLL_INTERVAL);
-        }
-        assert!(
-            released,
-            "startup lock was not released within {LOCKFILE_POLL_TIMEOUT:?}"
-        );
-        assert!(
-            lock_wait.elapsed() <= LOCKFILE_POLL_TIMEOUT + LOCKFILE_POLL_INTERVAL,
-            "startup lock wait ran past its bound: {:?}",
-            lock_wait.elapsed()
-        );
-        assert_eq!(
-            fs::metadata(&lock_path)
-                .unwrap_or_else(|error| panic!("startup lock: {error}"))
-                .ino(),
-            lock_inode,
-            "startup lock was replaced"
-        );
-        let result = provider.ensure_kubo();
+        // Keep the probe open through the one-shot start, as a forked child could.
+        let result = wait_for_startup_unlock(&root.path().join("ipfs-startup.lock"))
+            .map(|_probe| provider.ensure_kubo());
+        let online_pid = online.pid;
         let still_running = online.running();
         let coord = read_coord_file(root.path());
         online.finish();
         assert!(matches!(init, Response::Ok { .. }));
         assert!(init_elapsed < Duration::from_secs(8), "{init_elapsed:?}");
-        let error = result.unwrap_err();
+        let error = result.expect("startup lock probe failed").unwrap_err();
         assert!(error.contains("did not stop"), "{error}");
         assert!(still_running, "the online daemon was signalled");
-        assert!(coord.is_some_and(|coord| !coord.offline));
+        assert!(coord.is_some_and(|coord| !coord.offline && coord.kubo_pid == online_pid));
         assert!(
             !provider.repo_dir.with_extension("started").exists(),
             "a second daemon started"
