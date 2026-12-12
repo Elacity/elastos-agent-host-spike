@@ -4448,6 +4448,8 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn online_daemon_ignoring_shutdown_keeps_its_coord_and_nothing_starts() {
+        use std::os::unix::fs::MetadataExt;
+
         let root = tempfile::tempdir().unwrap();
         let mut provider = cold_fixture_provider(root.path());
         let kubo = kubo_fixture(root.path());
@@ -4464,20 +4466,53 @@ mod tests {
         let init_elapsed = started.elapsed();
         // Init may find this machine's own Kubo; keep the stand-in.
         provider.kubo_binary = Some(kubo);
-        // Init has refused this daemon and closed its startup lock. A child
-        // forked while that fd was open can keep the flock, and a loaded
-        // runner keeps it past LOCKFILE_POLL_TIMEOUT. The waiter then looks
-        // only for an offline coord, which this daemon never writes, so the
-        // start ends in "timed out waiting for another process" after the
-        // refusal is already decided. Drop that inode. This start locks a
-        // new file, refuses, and does not start a daemon. A hang that never
-        // locks and never publishes an offline coord still fails at
-        // LOCKFILE_POLL_TIMEOUT.
-        if let Err(error) = fs::remove_file(root.path().join("ipfs-startup.lock")) {
-            if error.kind() != io::ErrorKind::NotFound {
-                panic!("startup lock: {error}");
+        // Init has refused this daemon and dropped its startup lock. A child
+        // forked while that fd was open can keep the flock. ensure_kubo tries
+        // the lock once, and a miss waits only for an offline coord, which
+        // this daemon never writes. Wait until this process can lock the
+        // original file. A lock still held after LOCKFILE_POLL_TIMEOUT fails
+        // here. Opening a new file would let that leak pass, so the inode
+        // stays the one Init locked.
+        let lock_path = root.path().join("ipfs-startup.lock");
+        let lock_inode = fs::metadata(&lock_path)
+            .unwrap_or_else(|error| panic!("startup lock: {error}"))
+            .ino();
+        let lock_wait = Instant::now();
+        let mut released = false;
+        loop {
+            let held = fs::OpenOptions::new()
+                .write(true)
+                .open(&lock_path)
+                .unwrap_or_else(|error| panic!("startup lock: {error}"));
+            let free = try_flock_exclusive(&held);
+            let inode = held.metadata().unwrap().ino();
+            drop(held);
+            assert_eq!(inode, lock_inode, "startup lock was replaced");
+            if free {
+                released = true;
+                break;
             }
+            if lock_wait.elapsed() > LOCKFILE_POLL_TIMEOUT {
+                break;
+            }
+            std::thread::sleep(LOCKFILE_POLL_INTERVAL);
         }
+        assert!(
+            released,
+            "startup lock was not released within {LOCKFILE_POLL_TIMEOUT:?}"
+        );
+        assert!(
+            lock_wait.elapsed() <= LOCKFILE_POLL_TIMEOUT + LOCKFILE_POLL_INTERVAL,
+            "startup lock wait ran past its bound: {:?}",
+            lock_wait.elapsed()
+        );
+        assert_eq!(
+            fs::metadata(&lock_path)
+                .unwrap_or_else(|error| panic!("startup lock: {error}"))
+                .ino(),
+            lock_inode,
+            "startup lock was replaced"
+        );
         let result = provider.ensure_kubo();
         let still_running = online.running();
         let coord = read_coord_file(root.path());
