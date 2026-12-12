@@ -36,6 +36,13 @@ pub(super) enum Network {
     Ipfs,
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Debug, PartialEq, Eq)]
+enum Script {
+    Shell,
+    BrowserWithNode,
+}
+
 /// Paths a role may use. Directory creation happens only after the host
 /// confinement check has succeeded.
 #[cfg(any(
@@ -50,6 +57,8 @@ pub(super) enum Network {
 pub(super) struct Role {
     pub network: Network,
     pub children: bool,
+    #[cfg(target_os = "linux")]
+    script: Option<Script>,
     /// Thread creation (`clone` with `CLONE_THREAD`) without process children.
     pub threads: bool,
     pub sockets: Vec<PathBuf>,
@@ -385,10 +394,25 @@ impl FencePlan {
             };
             let mut role = self.role()?;
             let script = apply_script_profile(&mut role, executable)?;
+            #[cfg(target_os = "linux")]
+            if script {
+                role.script = Some(
+                    if matches!(self, Self::BrowserEngine(_))
+                        && role.executables.iter().any(|path| path.ends_with("node"))
+                    {
+                        Script::BrowserWithNode
+                    } else {
+                        Script::Shell
+                    },
+                );
+            }
             let mut command = self::platform::build(executable, home, &role)?;
             if script {
                 if let Some(dir) = role.existing_writes.iter().find(|dir| dir.is_dir()) {
                     command.current_dir(dir);
+                } else if cfg!(target_os = "linux") {
+                    // getcwd must not expose the launching process's directory.
+                    command.current_dir("/");
                 }
             }
             Ok(command)
@@ -869,6 +893,18 @@ fn grant_script_path(role: &mut Role, path: &Path) {
         return;
     }
     if let Some(parent) = path.parent() {
+        // Ubuntu ships python3 as a link to the versioned interpreter.
+        // Grant that one executable, never its containing directory.
+        #[cfg(target_os = "linux")]
+        if path == Path::new("/usr/bin/python3") || path == Path::new("/bin/python3") {
+            if let Ok(real) = resolved_executable(path) {
+                if real.parent() == Some(Path::new("/usr/bin")) && file_is_executable(&real) {
+                    push_unique(&mut role.executables, real);
+                    grant_python_runtime(role, path);
+                    return;
+                }
+            }
+        }
         if (parent == Path::new("/bin") || parent == Path::new("/usr/bin"))
             && is_real_file(path).unwrap_or(false)
         {
@@ -2781,6 +2817,56 @@ mod tests {
         assert!(!stderr.contains("Operation not permitted"), "{stderr}");
         assert_eq!(std::fs::read_to_string(&log).unwrap(), "ok");
         assert!(!leak.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shell_keeps_its_script_and_stdio_separate_and_cannot_open_home_files() {
+        let home = TestHome::new();
+        let scratch = home.0.join("scratch");
+        std::fs::create_dir(&scratch).unwrap();
+        std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::create_dir(home.0.join("identity")).unwrap();
+        std::fs::write(home.0.join("identity/device.key"), b"private").unwrap();
+        let secret = home.0.join("secret");
+        std::fs::write(&secret, b"private\n").unwrap();
+        let script = scratch.join("provider.sh");
+        let log = scratch.join("requests");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nset -eu\npwd\nexec 3>>'{}'\nIFS= read -r line\nprintf '%s' \"$line\" >&3\nif read -r value < '{}'; then exit 1; fi\nprintf ok\n",
+                log.display(),
+                secret.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut child = FencePlan::StdioOnly
+            .command(&script)
+            .unwrap()
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(&mut child.stdin.take().unwrap(), b"init\n").unwrap();
+        let output = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert!(!stderr.contains("getcwd"), "{stderr}");
+        assert!(
+            stderr
+                .lines()
+                .any(|line| line.contains(secret.to_str().unwrap())
+                    && line.contains("Permission denied")),
+            "{stderr}"
+        );
+        assert_eq!(
+            output.stdout,
+            format!("{}\nok", scratch.display()).as_bytes()
+        );
+        assert_eq!(std::fs::read(&log).unwrap(), b"init");
     }
 
     #[test]

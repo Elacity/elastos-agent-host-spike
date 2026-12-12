@@ -1,7 +1,7 @@
 use super::{
     allowed_fcntl_commands, helper_stdio_syscalls, materialize, network_is_tcp_only,
     network_listens, network_needs_address_check, prepare_storage, provider_runtime_syscalls,
-    thread_event_syscalls, Command, Network, Path, Role, CONFINEMENT_REFUSAL,
+    thread_event_syscalls, Command, Network, Path, Role, Script, CONFINEMENT_REFUSAL,
 };
 use std::os::{
     fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd},
@@ -133,8 +133,6 @@ fn filter(writes: bool, role: &Role, supervisor: Option<i32>) -> Vec<libc::sock_
         libc::SYS_newfstatat,
         libc::SYS_statx,
         libc::SYS_openat,
-        libc::SYS_faccessat,
-        libc::SYS_faccessat2,
         libc::SYS_pread64,
         libc::SYS_readlinkat,
         libc::SYS_lseek,
@@ -175,6 +173,25 @@ fn filter(writes: bool, role: &Role, supervisor: Option<i32>) -> Vec<libc::sock_
     ]);
     for call in calls {
         program.extend([bpf(0x15, 0, 1, call as u32), allow]);
+    }
+    if role.script.is_some() {
+        program.extend([bpf(0x15, 0, 1, libc::SYS_getcwd as u32), allow]);
+    }
+    for call in [libc::SYS_faccessat, libc::SYS_faccessat2] {
+        if role.script.is_some() {
+            // Landlock checks open, not access. Keep shell existence and
+            // command lookups, but never report a DAC-only read/write grant.
+            push_when_arg_is(
+                &mut program,
+                call,
+                32,
+                &[libc::F_OK as u32, libc::X_OK as u32],
+                deny,
+                allow,
+            );
+        } else {
+            program.extend([bpf(0x15, 0, 1, call as u32), allow]);
+        }
     }
     // clone3 must be ENOSYS. EACCES stops glibc from falling back to clone.
     program.extend([bpf(0x15, 0, 1, libc::SYS_clone3 as u32), enosys]);
@@ -264,7 +281,34 @@ fn filter(writes: bool, role: &Role, supervisor: Option<i32>) -> Vec<libc::sock_
             program.extend([bpf(0x15, 0, 1, call as u32), allow]);
         }
     }
-    push_fcntl(&mut program, deny, allow);
+    if role.script == Some(Script::BrowserWithNode) {
+        // The Browser service has its own session and inherits the Runtime
+        // lifetime pipe. libuv uses a private socket pair for cancellation.
+        for call in [
+            libc::SYS_setsid,
+            libc::SYS_getsockname,
+            libc::SYS_getsockopt,
+        ] {
+            program.extend([bpf(0x15, 0, 1, call as u32), allow]);
+        }
+        push_socket_domain(
+            &mut program,
+            libc::SYS_socketpair,
+            &[libc::AF_UNIX],
+            &[libc::SOCK_STREAM as u32],
+            deny,
+            allow,
+        );
+        push_when_arg_is(
+            &mut program,
+            libc::SYS_ioctl,
+            24,
+            &[libc::FIONBIO as u32],
+            deny,
+            allow,
+        );
+    }
+    push_fcntl(&mut program, role.script.is_some(), deny, allow);
     // kill(pid, 0) is an existence check. Any other signal is denied.
     push_when_arg_is(&mut program, libc::SYS_kill, 24, &[0], deny, allow);
     // Permit reading limits only. The provider cannot change another process's
@@ -277,7 +321,12 @@ fn filter(writes: bool, role: &Role, supervisor: Option<i32>) -> Vec<libc::sock_
         bpf(0x15, 0, 1, 0),
         allow,
     ]);
-    push_socket_domain(&mut program, role, &domains, deny, allow);
+    let types: &[u32] = if network_is_tcp_only(role.network) {
+        &[libc::SOCK_STREAM as u32]
+    } else {
+        &[libc::SOCK_STREAM as u32, libc::SOCK_DGRAM as u32]
+    };
+    push_socket_domain(&mut program, libc::SYS_socket, &domains, types, deny, allow);
     program.push(deny);
     program
 }
@@ -403,6 +452,7 @@ fn push_sendmsg(
 
 fn push_fcntl(
     program: &mut Vec<libc::sock_filter>,
+    script: bool,
     deny: libc::sock_filter,
     allow: libc::sock_filter,
 ) {
@@ -411,6 +461,11 @@ fn push_fcntl(
         if let Some(value) = fcntl_command(name) {
             values.push(value);
         }
+    }
+    if script {
+        // dash saves the open script above fd 9 before reading line one.
+        // Its savefd uses one of these commands depending on the build.
+        values.extend([libc::F_DUPFD as u32, libc::F_DUPFD_CLOEXEC as u32]);
     }
     push_when_arg_is(program, libc::SYS_fcntl, 24, &values, deny, allow);
 }
@@ -453,12 +508,12 @@ fn push_when_arg_is(
     program.push(allow);
 }
 
-/// `socket` is allowed only for the role's address families and socket type.
-/// A non-socket syscall falls through to the instruction after this block.
+/// Check the family and base type of socket or socketpair, ignoring type flags.
 fn push_socket_domain(
     program: &mut Vec<libc::sock_filter>,
-    role: &Role,
+    call: i64,
     domains: &[i32],
+    types: &[u32],
     deny: libc::sock_filter,
     allow: libc::sock_filter,
 ) {
@@ -466,11 +521,6 @@ fn push_socket_domain(
         return;
     }
     let bpf = |code, jt, jf, k| libc::sock_filter { code, jt, jf, k };
-    let types: &[u32] = if network_is_tcp_only(role.network) {
-        &[libc::SOCK_STREAM as u32]
-    } else {
-        &[libc::SOCK_STREAM as u32, libc::SOCK_DGRAM as u32]
-    };
     let domain_count = domains.len();
     let type_count = types.len();
     // ld, domain checks, deny, ld, and, type checks, deny, allow.
@@ -478,7 +528,7 @@ fn push_socket_domain(
     let Ok(skip) = u8::try_from(tail) else {
         return;
     };
-    program.push(bpf(0x15, 0, skip, libc::SYS_socket as u32));
+    program.push(bpf(0x15, 0, skip, call as u32));
     program.push(bpf(0x20, 0, 0, 16));
     for (index, domain) in domains.iter().enumerate() {
         let Ok(jt) = u8::try_from(domain_count - index) else {
@@ -1101,6 +1151,23 @@ fn grant_role(set: &OwnedFd, role: &Role) -> Result<(), &'static str> {
     for file in &role.literal_reads {
         grant(set, file, READ_FILE, false)?;
     }
+    if role.script == Some(Script::BrowserWithNode)
+        && role
+            .executables
+            .iter()
+            .any(|path| path == Path::new("/usr/bin/node"))
+    {
+        // Distribution builds of Node load these built-ins from disk.
+        for path in [
+            "/usr/share/nodejs/acorn/dist/acorn.js",
+            "/usr/share/nodejs/acorn-walk/dist/walk.js",
+            "/usr/share/nodejs/cjs-module-lexer/lexer.js",
+            "/usr/share/nodejs/cjs-module-lexer/dist/lexer.js",
+            "/usr/share/nodejs/undici/undici-fetch.js",
+        ] {
+            grant(set, Path::new(path), READ_FILE, false)?;
+        }
+    }
     if matches!(role.network, Network::Exit | Network::Ipfs) {
         for path in ["/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf"] {
             grant(set, Path::new(path), READ_FILE, false)?;
@@ -1127,7 +1194,84 @@ fn grant(set: &OwnedFd, path: &Path, access: u64, required: bool) -> Result<(), 
 
 #[cfg(test)]
 mod tests {
-    use super::{filter, Network, Path, Role, SUPERVISOR_FD};
+    use super::{filter, Network, Path, Role, Script, SUPERVISOR_FD};
+
+    // Evaluate the emitted instructions so a comparison in the wrong
+    // argument slot or a jump past a denial also fails the test.
+    fn permits(program: &[libc::sock_filter], nr: i64, args: [u32; 3]) -> bool {
+        let mut words = [0u32; 16];
+        words[0] = nr as u32;
+        words[1] = if cfg!(target_arch = "aarch64") {
+            0xc000_00b7
+        } else {
+            0xc000_003e
+        };
+        for (index, value) in args.into_iter().enumerate() {
+            words[4 + index * 2] = value;
+        }
+        let mut pc = 0;
+        let mut acc = 0;
+        loop {
+            let op = &program[pc];
+            pc += 1;
+            match op.code {
+                0x20 => acc = words[op.k as usize / 4],
+                0x15 => pc += usize::from(if acc == op.k { op.jt } else { op.jf }),
+                0x54 => acc &= op.k,
+                0x06 => return op.k == libc::SECCOMP_RET_ALLOW,
+                _ => panic!("unsupported filter opcode {}", op.code),
+            }
+        }
+    }
+
+    #[test]
+    fn script_start_and_browser_pipe_calls_are_scoped_to_their_roles() {
+        for script in [None, Some(Script::Shell), Some(Script::BrowserWithNode)] {
+            let shell = script.is_some();
+            let browser = script == Some(Script::BrowserWithNode);
+            let role = Role {
+                script,
+                children: true,
+                ..Role::default()
+            };
+            let program = filter(true, &role, None);
+            jumps_stay_inside(&program);
+            let allows = |nr, args| permits(&program, nr, args);
+            assert_eq!(allows(libc::SYS_getcwd, [0; 3]), shell);
+            for op in [libc::F_DUPFD, libc::F_DUPFD_CLOEXEC] {
+                assert_eq!(allows(libc::SYS_fcntl, [3, op as u32, 10]), shell);
+            }
+            assert!(allows(libc::SYS_fcntl, [3, libc::F_SETFD as u32, 0]));
+            assert!(!allows(libc::SYS_fcntl, [3, libc::F_SETOWN as u32, 0]));
+            for call in [libc::SYS_faccessat, libc::SYS_faccessat2] {
+                assert!(allows(call, [0, 0, libc::X_OK as u32]));
+                assert_eq!(allows(call, [0, 0, libc::R_OK as u32]), !shell);
+            }
+            let pair = [
+                libc::AF_UNIX as u32,
+                (libc::SOCK_STREAM | libc::SOCK_CLOEXEC) as u32,
+                0,
+            ];
+            assert_eq!(allows(libc::SYS_socketpair, pair), browser);
+            assert!(!allows(
+                libc::SYS_socketpair,
+                [libc::AF_INET as u32, pair[1], 0]
+            ));
+            assert!(!allows(
+                libc::SYS_socketpair,
+                [pair[0], libc::SOCK_DGRAM as u32, 0]
+            ));
+            assert!(!allows(libc::SYS_socket, pair));
+            assert_eq!(allows(libc::SYS_setsid, [0; 3]), browser);
+            assert_eq!(
+                allows(libc::SYS_ioctl, [3, libc::FIONBIO as u32, 0]),
+                browser
+            );
+            assert!(!allows(libc::SYS_ioctl, [3, 0, 0]));
+            assert!(!allows(libc::SYS_fchmodat, [0; 3]));
+            assert!(!allows(libc::SYS_kill, [1, libc::SIGTERM as u32, 0]));
+        }
+    }
 
     fn jumps_stay_inside(program: &[libc::sock_filter]) {
         assert!(program.len() <= u16::MAX as usize);

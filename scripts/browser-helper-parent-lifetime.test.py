@@ -23,6 +23,16 @@ def alive(pid):
 
 
 def worker(directory, spawn_only=False, provider=False, inherited=False):
+    def write_launcher(path, text):
+        if provider and sys.platform == "linux":
+            # The confined provider can create a private executable in its
+            # scratch directory. It has no general chmod permission.
+            with open(path, "x", opener=lambda name, flags: os.open(name, flags, 0o700)) as out:
+                out.write(text)
+        else:
+            path.write_text(text)
+            path.chmod(0o700)
+
     directory = Path(directory)
     if provider or inherited:
         reader = int(os.environ["ELASTOS_UPDATE_PARENT_PIPE"].split(":")[0])
@@ -39,13 +49,11 @@ watchParentPipe(() => {{ fs.writeFileSync('{directory}/clean-stop', 'clean'); pr
 fs.writeFileSync('{directory}/helper.pid', String(process.pid));
 setInterval(() => {{}}, 1000);
 """)
-        service.write_text(f'#!/bin/sh\nexec "{node}" "{helper}"\n')
+        write_launcher(service, f'#!/bin/sh\nexec "{node}" "{helper}"\n')
     else:
-        service.write_text(f'#!/bin/sh\nexec "{node}" "{ROOT}/scripts/browser-vm-control-service.mjs"\n')
-    service.chmod(0o700)
+        write_launcher(service, f'#!/bin/sh\nexec "{node}" "{ROOT}/scripts/browser-vm-control-service.mjs"\n')
     launcher = directory / "launcher"
-    launcher.write_text("#!/bin/sh\nexit 1\n")  # prewarm starts no guest VM
-    launcher.chmod(0o700)
+    write_launcher(launcher, "#!/bin/sh\nexit 1\n")  # prewarm starts no guest VM
     environment = {
         **os.environ,
         "ELASTOS_UPDATE_PARENT_PIPE": f"{reader}:{stat.st_dev}:{stat.st_ino}",
