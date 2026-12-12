@@ -290,6 +290,83 @@ fn provider_worker_refuses_application_rights() {
     assert!(admit_path_allow("elastos-component-worker", &declared).is_err());
 }
 
+// The calling thread exits before the first exchange with the live worker.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn p213_worker_outlives_retired_spawn_thread() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("worker.c");
+    let binary = root.path().join("worker");
+    std::fs::write(&source, "#include <unistd.h>\nint main(void){char c;while(read(0,&c,1)==1){if(write(1,&c,1)!=1)return 1;}return 0;}\n").unwrap();
+    let output = std::process::Command::new("cc")
+        .args(["-Wall", "-Werror", "-o"])
+        .arg(&binary)
+        .arg(source)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let data = root.path().to_path_buf();
+    let (tid, launched) = std::thread::spawn(move || {
+        let pipes = || {
+            let mut fds = [-1; 2];
+            assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+            unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+        };
+        let (input, writer) = pipes();
+        let (reader, output) = pipes();
+        let checked = super::super::CheckedExecutable::for_test(&binary);
+        let admission = admit_path_allow("elastos-component-worker", &authority()).unwrap();
+        let prepared = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(prepare_executable(&checked))
+            .unwrap();
+        let launched = start_path_allow(
+            admission,
+            &checked,
+            prepared,
+            &data,
+            ChildStdio {
+                stdin: input,
+                stdout: output,
+                to_child: writer,
+                from_child: reader,
+            },
+        )
+        .unwrap();
+        (unsafe { libc::syscall(libc::SYS_gettid) }, launched)
+    })
+    .join()
+    .unwrap();
+    let child = elastos_provider_fence::process_group::ForkChild::start(launched.pid).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::path::Path::new(&format!("/proc/self/task/{tid}")).exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "spawn thread did not exit"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let mut writer = std::fs::File::from(launched.to_child);
+    let mut reader = std::fs::File::from(launched.from_child);
+    writer.write_all(b"V").unwrap();
+    let mut poll = libc::pollfd {
+        fd: reader.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    assert_eq!(unsafe { libc::poll(&mut poll, 1, 5000) }, 1);
+    let mut response = [0];
+    reader.read_exact(&mut response).unwrap();
+    assert_eq!(response, *b"V");
+    child.force_kill();
+}
+
 // Linux-only kernel row. S3 owns launcher-thread longevity; this row checks
 // S1's armed signal when the launching process itself is killed.
 #[cfg(target_os = "linux")]
@@ -389,4 +466,91 @@ async fn worker_dies_when_launch_parent_exits_linux_only() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
+}
+
+// A separate process owns this launcher and its panic hook.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn p213_worker_survives_launcher_request_panic() {
+    const CHILD: &str = "ELASTOS_WORKER_PANIC_FIXTURE";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "provider::os_entry::worker_tests::p213_worker_survives_launcher_request_panic",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let binary = root.path().join("worker");
+    let source = root.path().join("worker.c");
+    std::fs::write(&source, "#include <unistd.h>\nint main(void){char c;while(read(0,&c,1)==1){if(write(1,&c,1)!=1)return 1;}return 0;}\n").unwrap();
+    let output = std::process::Command::new("cc")
+        .args(["-Wall", "-Werror", "-o"])
+        .arg(&binary)
+        .arg(source)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let start = || async {
+        let pipes = || {
+            let mut fds = [-1; 2];
+            assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+            unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+        };
+        let (input, writer) = pipes();
+        let (reader, output) = pipes();
+        let checked = super::super::CheckedExecutable::for_test(&binary);
+        let admission = admit_path_allow("elastos-component-worker", &authority()).unwrap();
+        let prepared = prepare_executable(&checked).await.unwrap();
+        start_path_allow(
+            admission,
+            &checked,
+            prepared,
+            root.path(),
+            ChildStdio {
+                stdin: input,
+                stdout: output,
+                to_child: writer,
+                from_child: reader,
+            },
+        )
+    };
+    let earlier = start().await.unwrap();
+    let earlier_owner =
+        elastos_provider_fence::process_group::ForkChild::start(earlier.pid).unwrap();
+    super::PANIC_WORKER_LAUNCH.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(start().await.err().unwrap().contains("panicked"));
+    let later = start().await.unwrap();
+    let later_owner = elastos_provider_fence::process_group::ForkChild::start(later.pid).unwrap();
+    for launched in [earlier, later] {
+        let mut writer = std::fs::File::from(launched.to_child);
+        let mut reader = std::fs::File::from(launched.from_child);
+        writer.write_all(b"P").unwrap();
+        let mut poll = libc::pollfd {
+            fd: reader.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(unsafe { libc::poll(&mut poll, 1, 5000) }, 1);
+        let mut response = [0];
+        reader.read_exact(&mut response).unwrap();
+        assert_eq!(response, *b"P");
+    }
+    earlier_owner.force_kill();
+    later_owner.force_kill();
 }

@@ -1472,6 +1472,11 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
         ),
         (
             "elastos-runtime/src/provider/os_entry.rs",
+            "worker_launcher",
+            "failure_record::with_launch_fd(request.verified.fd(), ||",
+        ),
+        (
+            "elastos-runtime/src/provider/os_entry.rs",
             "start_path_allow",
             "launch_macos_path_allow(&confinement, &plan, prepared, data_dir, stdio, matches!(provider, RuntimeProviderId::Worker),)",
         ),
