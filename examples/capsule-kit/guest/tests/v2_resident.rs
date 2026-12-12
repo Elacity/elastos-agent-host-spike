@@ -116,3 +116,18 @@ fn a_loop_dropped_by_the_guest_runs_cleanup_once_whatever_it_was_waiting_for() {
         assert_eq!(resident.handled, events);
     }
 }
+
+#[test]
+fn event_adapter_keeps_order_and_close() {
+    struct Reader(std::vec::IntoIter<&'static str>);
+    impl Reader {
+        async fn next(&mut self) -> Option<&'static str> {
+            self.0.next()
+        }
+    }
+    capsule_kit_guest::v2_event_stream!(Stream, Reader, &'static str);
+    let mut events = Stream(Reader(vec!["hi", "abc"].into_iter()));
+    for expected in [Some("hi"), Some("abc"), None, None] {
+        assert_eq!(poll(std::pin::pin!(events.next())), Poll::Ready(expected));
+    }
+}

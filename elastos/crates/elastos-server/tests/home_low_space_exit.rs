@@ -180,12 +180,12 @@ fn publish_installed_home(data: &Path, binary: &Path) {
     );
 }
 
-fn run_home(home: &Path, step: &str, no_open: bool) -> std::process::Output {
+fn run_home(binary: &Path, home: &Path, step: &str, no_open: bool) -> std::process::Output {
     let mut args = vec!["home", "--browser"];
     if no_open {
         args.push("--no-open");
     }
-    let mut child = Command::new(env!("CARGO_BIN_EXE_elastos"))
+    let mut child = Command::new(binary)
         .args(&args)
         .env_clear()
         .env("HOME", home)
@@ -234,11 +234,19 @@ fn run_home(home: &Path, step: &str, no_open: bool) -> std::process::Output {
 
 #[test]
 fn binary_exits_nonzero_for_each_low_space_fault() {
-    let binary = fs::canonicalize(env!("CARGO_BIN_EXE_elastos")).unwrap();
+    let source = fs::canonicalize(env!("CARGO_BIN_EXE_elastos")).unwrap();
+    // Cargo on Linux hard-links the uplifted debug binary, so that file
+    // has two names. Installed admission accepts a binary with one link.
+    // This copy is that binary, and it is the process the six faults run.
+    let binary_dir = tempfile::tempdir().unwrap();
+    let binary = binary_dir.path().join("elastos");
+    fs::copy(&source, &binary).unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+    let binary = fs::canonicalize(&binary).unwrap();
     let metadata = fs::symlink_metadata(&binary).unwrap();
     assert!(
-        metadata.is_file() && metadata.nlink() == 1 && metadata.mode() & 0o7022 == 0,
-        "elastos binary {} must be one regular file without group or world write",
+        metadata.is_file() && metadata.mode() & 0o7022 == 0,
+        "elastos binary {} must be a regular file without group or world write",
         binary.display()
     );
     for step in ["bootstrap", "prepare", "receipt"] {
@@ -247,7 +255,7 @@ fn binary_exits_nonzero_for_each_low_space_fault() {
             let home = temp.path().join("home");
             fs::create_dir(&home).unwrap();
             publish_installed_home(&home_data(&home), &binary);
-            let output = run_home(&home, step, no_open);
+            let output = run_home(&binary, &home, step, no_open);
             let status = output.status.code();
             let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
             let stderr = String::from_utf8(output.stderr).unwrap();

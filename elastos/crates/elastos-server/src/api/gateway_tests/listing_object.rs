@@ -1480,10 +1480,9 @@ async fn expired_listing_chain_read_never_dispatches_before_a_live_listing() {
         .await
         .unwrap();
     let (queued_tx, mut queued_rx) = tokio::sync::mpsc::unbounded_channel();
-    let _subscriber = tracing::subscriber::set_default(
+    let _subscriber = crate::isolated_test_subscriber::with_isolated_test_subscriber(
         tracing_subscriber::registry().with(QueueEvents(queued_tx)),
     );
-    tracing::callsite::rebuild_interest_cache();
 
     let expired_env = env.clone();
     let started = tokio::time::Instant::now();
@@ -1635,13 +1634,17 @@ async fn listing_deadline_prevents_dispatch_after_a_parent_async_check() {
     use tracing::instrument::WithSubscriber as _;
     use tracing_subscriber::prelude::*;
 
-    struct DispatchEvents(Arc<AtomicUsize>);
+    struct DispatchEvents {
+        dispatches: Arc<AtomicUsize>,
+        events: Arc<AtomicUsize>,
+    }
     impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for DispatchEvents {
         fn on_event(
             &self,
             event: &tracing::Event<'_>,
             _context: tracing_subscriber::layer::Context<'_, S>,
         ) {
+            self.events.fetch_add(1, Ordering::Relaxed);
             let metadata = event.metadata();
             let fields = metadata.fields();
             if *metadata.level() == tracing::Level::INFO
@@ -1649,7 +1652,7 @@ async fn listing_deadline_prevents_dispatch_after_a_parent_async_check() {
                 && fields.field("queue_wait_ms").is_some()
                 && fields.field("execution_ms").is_none()
             {
-                self.0.fetch_add(1, Ordering::Relaxed);
+                self.dispatches.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -1700,11 +1703,21 @@ async fn listing_deadline_prevents_dispatch_after_a_parent_async_check() {
         }
     });
     let dispatches = Arc::new(AtomicUsize::new(0));
-    let subscriber = tracing_subscriber::registry().with(DispatchEvents(dispatches.clone()));
+    let events = Arc::new(AtomicUsize::new(0));
+    let isolated = crate::isolated_test_subscriber::IsolatedTestSubscriber::carried(
+        tracing_subscriber::registry().with(DispatchEvents {
+            dispatches: dispatches.clone(),
+            events: events.clone(),
+        }),
+    );
+    let dispatch = isolated.dispatch();
     let expired_env = env.clone();
     let expired = tokio::spawn(
-        async move { parent.scope(expired_env.post(item_start())).await }
-            .with_subscriber(subscriber),
+        async move {
+            tracing::info!("subscriber recorded the expired listing check");
+            parent.scope(expired_env.post(item_start())).await
+        }
+        .with_subscriber(dispatch),
     );
     entered.notified().await;
     tokio::time::advance(std::time::Duration::from_secs(30)).await;
@@ -1723,6 +1736,10 @@ async fn listing_deadline_prevents_dispatch_after_a_parent_async_check() {
         server_read.read_line(&mut line),
     )
     .await;
+    assert!(
+        events.load(Ordering::Relaxed) > 0,
+        "the expired request's subscriber recorded its trace"
+    );
     assert!(
         expired_write.is_err() && dispatches.load(Ordering::Relaxed) == 0,
         "expired request after async admission: {expired_write:?}, dispatched INFO events: {}",
@@ -1904,8 +1921,7 @@ async fn add_listing_trace_correlates_legacy_lookup_and_import_without_private_v
         .with_max_level(tracing::Level::INFO)
         .with_writer(move || writer.clone())
         .finish();
-    let _subscriber = tracing::subscriber::set_default(subscriber);
-    tracing::callsite::rebuild_interest_cache();
+    let _subscriber = crate::isolated_test_subscriber::with_isolated_test_subscriber(subscriber);
     let action = "listing-fixture-42";
     let mut request_ids = Vec::new();
     for (path, body) in [
@@ -1987,8 +2003,7 @@ async fn add_listing_trace_replaces_unsafe_action_ids_without_logging_raw_input(
         .with_max_level(tracing::Level::INFO)
         .with_writer(move || writer.clone())
         .finish();
-    let _subscriber = tracing::subscriber::set_default(subscriber);
-    tracing::callsite::rebuild_interest_cache();
+    let _subscriber = crate::isolated_test_subscriber::with_isolated_test_subscriber(subscriber);
     let unsafe_id = "private-ticket=DO-NOT-LOG";
     let response = env
         .app
@@ -2014,6 +2029,10 @@ async fn add_listing_trace_replaces_unsafe_action_ids_without_logging_raw_input(
     let logged = String::from_utf8(output.lock().unwrap().clone()).unwrap();
     assert!(response.headers().contains_key("x-elastos-request-id"));
     assert!(logged.contains("action_id"), "{logged}");
+    assert!(
+        logged.contains("request_started"),
+        "the safe request line must be logged: {logged}"
+    );
     assert!(!logged.contains(unsafe_id));
     assert!(!logged.contains("DO-NOT-LOG"));
     assert!(!logged.contains(&env.token));
@@ -2078,8 +2097,7 @@ async fn add_listing_trace_names_the_cancelled_stage_at_the_outer_deadline() {
         .with_max_level(tracing::Level::INFO)
         .with_writer(move || writer.clone())
         .finish();
-    let _subscriber = tracing::subscriber::set_default(subscriber);
-    tracing::callsite::rebuild_interest_cache();
+    let _subscriber = crate::isolated_test_subscriber::with_isolated_test_subscriber(subscriber);
     let (status, _) = env.post(item_start()).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     let logged = String::from_utf8(output.lock().unwrap().clone()).unwrap();
@@ -2121,8 +2139,7 @@ async fn add_listing_trace_finishes_early_handler_refusals_without_changing_resp
         .with_max_level(tracing::Level::INFO)
         .with_writer(move || writer.clone())
         .finish();
-    let _subscriber = tracing::subscriber::set_default(subscriber);
-    tracing::callsite::rebuild_interest_cache();
+    let _subscriber = crate::isolated_test_subscriber::with_isolated_test_subscriber(subscriber);
     let mut refusal_ids = Vec::new();
     for (token, body, expected_status, expected_body) in [
         (
@@ -2263,8 +2280,7 @@ async fn add_listing_trace_finishes_a_postdispatch_audit_failure_as_a_returned_e
         .with_max_level(tracing::Level::INFO)
         .with_writer(move || writer.clone())
         .finish();
-    let _subscriber = tracing::subscriber::set_default(subscriber);
-    tracing::callsite::rebuild_interest_cache();
+    let _subscriber = crate::isolated_test_subscriber::with_isolated_test_subscriber(subscriber);
     let response = env
         .app
         .clone()

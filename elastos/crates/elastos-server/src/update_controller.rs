@@ -2139,7 +2139,7 @@ fn admit_release_digest(signed: &[u8], source: &TrustedSource) -> Result<String>
 fn validate_receipt(receipt: &Receipt) -> Result<()> {
     validate_retained_receipt(receipt)?;
     anyhow::ensure!(
-        crate::runtime_control::sha256_file(&std::env::current_exe()?)?
+        crate::running_executable::RunningExecutable::current()?.sha256
             == receipt.controller_sha256,
         "Controller process differs from its signed receipt."
     );
