@@ -345,7 +345,9 @@ impl Room {
             UiBlock::Button(_)
             | UiBlock::Composer(_)
             | UiBlock::Tabs(_)
-            | UiBlock::ModalConfirm(_) => {
+            | UiBlock::ModalConfirm(_)
+            | UiBlock::FilePickerIntent(_)
+            | UiBlock::MediaSurface(_) => {
                 self.cut = true;
                 return None;
             }
@@ -409,7 +411,10 @@ fn as_nested(block: UiBlock) -> Nested {
         )),
         UiBlock::Button(v) => Nested::Button(v),
         UiBlock::Composer(v) => Nested::Composer(v),
-        UiBlock::Tabs(_) | UiBlock::ModalConfirm(_) => {
+        UiBlock::Tabs(_)
+        | UiBlock::ModalConfirm(_)
+        | UiBlock::FilePickerIntent(_)
+        | UiBlock::MediaSurface(_) => {
             unreachable!("Documents uses static nested blocks")
         }
         UiBlock::Rule => Nested::Rule,
@@ -658,7 +663,10 @@ mod tests {
             UiBlock::Button(button) | UiBlock::Composer(button) => {
                 button.action.len() + span_len(&button.label)
             }
-            UiBlock::Tabs(_) | UiBlock::ModalConfirm(_) => {
+            UiBlock::Tabs(_)
+            | UiBlock::ModalConfirm(_)
+            | UiBlock::FilePickerIntent(_)
+            | UiBlock::MediaSurface(_) => {
                 unreachable!("Documents only adds Outline and Document buttons")
             }
         }
