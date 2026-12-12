@@ -1,4 +1,6 @@
-use capsule_kit_guest::v2::{read_bounded, BusError, ByteStream, StreamEnd};
+use capsule_kit_guest::v2::{
+    read_bounded, read_bounded_with_failure, BusError, ByteStream, ReadFailure, StreamEnd,
+};
 use std::future::Future;
 use std::task::{Context, Poll, Waker};
 
@@ -137,4 +139,41 @@ fn byte_adapter_keeps_limits_bytes_and_all_stream_endings() {
         }
         assert_eq!(ready(Stream(Reader(wire)).read(7)), (expected, vec![42]));
     }
+}
+
+#[test]
+fn typed_read_failure_keeps_local_failures_distinct_from_trailer_errors() {
+    let mut over = Fake::new(CAP + 1, StreamEnd::Closed);
+    assert_eq!(
+        ready(read_bounded_with_failure(
+            &mut over,
+            async { panic!("overflow must not await the trailer") },
+            CAP,
+            CHUNK
+        )),
+        Err(ReadFailure::OverLimit)
+    );
+
+    let mut cancelled = Fake::new(CAP, StreamEnd::Cancelled);
+    assert_eq!(
+        ready(read_bounded_with_failure(
+            &mut cancelled,
+            async { panic!("cancellation must not await the trailer") },
+            CAP,
+            CHUNK
+        )),
+        Err(ReadFailure::Cancelled)
+    );
+
+    let mut exact = Fake::new(CAP, StreamEnd::Closed);
+    let trailer_error = BusError::Unavailable("the read was cancelled".into());
+    assert_eq!(
+        ready(read_bounded_with_failure(
+            &mut exact,
+            async { Err(trailer_error.clone()) },
+            CAP,
+            CHUNK
+        )),
+        Err(ReadFailure::Trailer(trailer_error))
+    );
 }
