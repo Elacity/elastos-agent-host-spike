@@ -599,6 +599,11 @@ fn layer_1_interfaces_and_operations_closed() {
     let wit = bus_v2_wit();
     let imports = world_imports(&wit).expect("world product-capsule-v2 imports");
     let expected = closed_list("wit");
+    assert!(!imports.contains("credentials"));
+    assert!(!expected.contains_key("credentials"));
+    assert!(!tokens(&wit)
+        .iter()
+        .any(|token| token.value == "credentials"));
     assert_eq!(imports, expected.keys().cloned().collect());
     let actual = wit_operations(&wit).expect("wit operations");
     assert!(check_closed(&actual, "wit"), "WIT drift: {actual:?}");
@@ -719,9 +724,106 @@ fn closed_list_rejects_bad_rows() {
     assert!(closed_list_row_error(&table_columns(dated), dated).is_none());
 }
 
+/// The lines of the `## {title}` section, up to the next `## ` heading.
+fn doc_section<'a>(doc: &'a str, title: &str) -> Vec<&'a str> {
+    let heading = format!("## {title}");
+    doc.lines()
+        .skip_while(|line| *line != heading)
+        .skip(1)
+        .take_while(|line| !line.starts_with("## "))
+        .collect()
+}
+
+/// P2-3 (8 Dec 2026): Sash and the CTO decided Bus addressing, so the doc keeps
+/// it off the OPEN list, records the decision, and names `carrier` / `call`
+/// as planned: not shipped, so neither the WIT nor the resource map has it.
+#[test]
+fn bus_v2_doc_lists_no_open_addressing_decision() {
+    let doc = bus_v2_contract();
+    let open: Vec<&str> = doc
+        .lines()
+        .skip_while(|line| *line != "The following decisions remain OPEN:")
+        .skip(1)
+        .skip_while(|line| line.is_empty())
+        .take_while(|line| line.starts_with("- "))
+        .collect();
+    assert!(
+        open.iter()
+            .any(|item| item.contains("audio") && item.contains("streams")),
+        "audio and streams must stay OPEN: {open:?}"
+    );
+    assert!(
+        open.iter().any(|item| item.contains("edge-adapter")),
+        "the provider edge-adapter boundary must stay OPEN: {open:?}"
+    );
+    for item in &open {
+        let lower = item.to_ascii_lowercase();
+        let addressing = lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| matches!(word, "did" | "dids" | "number" | "numbers"))
+            || lower.contains("address");
+        assert!(!addressing, "addressing is decided, not OPEN: {item}");
+    }
+
+    let decision = doc_section(&doc, "Addressing decision (8 December 2026)").join("\n");
+    for needle in [
+        "Sash and the CTO",
+        "any issuer",
+        "shape only",
+        "resolver chosen by the DID method",
+        "`did:key` only",
+        "Elastos Number",
+        "alias",
+        "grants no authority",
+        "checked against that key",
+        "endpoint_matches_peer",
+        "Routing addresses never reach the guest",
+        "The capsule keeps the DID; grants and audit record it",
+        "Agent ids are not Bus addresses",
+        "Home's DID",
+    ] {
+        assert!(
+            decision.contains(needle),
+            "addressing decision does not say {needle:?}"
+        );
+    }
+    // The cited peer-key check must still exist where the doc says it is.
+    let route = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/carrier_peer_route.rs");
+    let route = fs::read_to_string(&route)
+        .unwrap_or_else(|error| panic!("read {}: {error}", route.display()));
+    assert!(
+        route.contains("fn endpoint_matches_peer("),
+        "BUS_V2.md cites endpoint_matches_peer in carrier_peer_route.rs; update both"
+    );
+
+    let planned = doc_section(&doc, "Planned operations");
+    assert!(
+        planned
+            .iter()
+            .any(|line| line.starts_with("- `carrier` / `call`") && line.contains("2026-12-08")),
+        "planned carrier call row is missing: {planned:?}"
+    );
+    assert!(
+        !planned.iter().any(|line| line.starts_with('|')),
+        "planned operations are bullets, not closed-inventory rows"
+    );
+    let wit = wit_operations(&bus_v2_wit()).expect("wit operations");
+    assert!(
+        !wit.get("carrier").is_some_and(|ops| ops.contains("call")),
+        "carrier call shipped in WIT: move it to the closed inventory"
+    );
+    assert!(
+        !mapped_pairs()
+            .get("carrier")
+            .is_some_and(|ops| ops.contains("call")),
+        "carrier call is mapped: move it to the closed inventory"
+    );
+}
+
 /// OPEN (P2-3 and P2-10): report both directions of manifest/action drift.
 /// The manifest scan walks the repository (see `manifests`); today it finds
-/// 19 first-party provider manifests, including
+/// 15 first-party provider manifests (v2.0.2 deleted the four legacy
+/// decrypt, drm, key and rights provider manifests), including
 /// `elastos/capsules/localhost-provider/capsule.json` with its seven
 /// localhost operations.
 #[test]
@@ -737,7 +839,9 @@ fn declared_versus_mapped_open() {
     println!("OPEN mapped-only {}: {mapped_only:?}", mapped_only.len());
     assert_eq!(declared_only.len(), 0);
     // connect, get_ticket, and remember_peer are crate-private and unmapped.
-    assert_eq!(mapped_only.len(), 68);
+    // v2.0.2: the 24 mapped-only legacy decrypt/drm/key/rights pairs left
+    // with their schemes; `object/download_owned_copy` is new and mapped-only.
+    assert_eq!(mapped_only.len(), 45);
 }
 
 fn is_file_operation(scheme: &str, op: &str) -> bool {
@@ -745,7 +849,8 @@ fn is_file_operation(scheme: &str, op: &str) -> bool {
         "localhost" | "webspace" => op != "ping",
         "object" => !matches!(op, "status" | "events" | "buy" | "list_runtime_custody"),
         "content" => op != "status",
-        "ipfs" => !matches!(op, "status" | "health"),
+        // `ensure_started` starts the IPFS node; it reads or stores no file.
+        "ipfs" => !matches!(op, "status" | "health" | "ensure_started"),
         "block-graph" | "operator-drive-adapter" => op != "status",
         "launch" => true,
         _ => false,
@@ -767,8 +872,11 @@ fn file_operations_first() {
         all.len(),
         all.len() - file.len()
     );
-    assert_eq!(file.len(), 61);
-    assert_eq!(all.len() - file.len(), 129);
+    // v2.0.2: `object/download_owned_copy` joins the file operations;
+    // `ipfs/ensure_started` and the 36 retired legacy pairs are not file
+    // operations.
+    assert_eq!(file.len(), 62);
+    assert_eq!(all.len() - file.len(), 94);
 }
 
 /// OPEN (P2-10): today the proxy refuses a scheme/operation without a Runtime
@@ -1021,9 +1129,10 @@ fn not_dispatchable(
 /// provider_resource.rs, and prints the count next to layer 2's total so the
 /// headline number is not over-read.
 ///
-/// Today's 40: `drm` 7, `key` 7, `decrypt` 6 and `rights` 4 share the
-/// nine-operation `read_only_provider_action` helper, but each scheme's
-/// builder accepts fewer (provider_resource.rs:808-846) — 24 pairs. `did` 6
+/// Today's 16. (Until v2.0.2 it was 40: `drm` 7, `key` 7, `decrypt` 6 and
+/// `rights` 4 shared the nine-operation `read_only_provider_action` helper
+/// with smaller builders; v2.0.2 retired those four schemes from both the
+/// action map and the builder, so those 24 pairs are gone.) `did` 6
 /// are operations in `execute_op_required_action` that `did_resource` does
 /// not build (chat_completions, health, list_backends, list_models, ping,
 /// status); the did manifest declares only the eight buildable ones.
@@ -1058,18 +1167,6 @@ fn mapped_but_not_dispatchable_today() {
     let expected: BTreeMap<String, BTreeSet<String>> = [
         ("browser-engine", ["readiness"].as_slice()),
         (
-            "decrypt",
-            [
-                "can_download",
-                "can_stream",
-                "has_access_by_content_id",
-                "is_subscription_active",
-                "open",
-                "release",
-            ]
-            .as_slice(),
-        ),
-        (
             "did",
             [
                 "chat_completions",
@@ -1080,36 +1177,6 @@ fn mapped_but_not_dispatchable_today() {
                 "status",
             ]
             .as_slice(),
-        ),
-        (
-            "drm",
-            [
-                "can_download",
-                "can_stream",
-                "has_access_by_content_id",
-                "is_subscription_active",
-                "open_session",
-                "release",
-                "render",
-            ]
-            .as_slice(),
-        ),
-        (
-            "key",
-            [
-                "can_download",
-                "can_stream",
-                "has_access_by_content_id",
-                "is_subscription_active",
-                "open",
-                "open_session",
-                "render",
-            ]
-            .as_slice(),
-        ),
-        (
-            "rights",
-            ["open", "open_session", "release", "render"].as_slice(),
         ),
         (
             "webspace",
@@ -1127,7 +1194,7 @@ fn mapped_but_not_dispatchable_today() {
         )
     })
     .collect();
-    assert_eq!(pairs(&table).len(), 190);
-    assert_eq!(total, 40);
+    assert_eq!(pairs(&table).len(), 156);
+    assert_eq!(total, 16);
     assert_eq!(gap, expected);
 }

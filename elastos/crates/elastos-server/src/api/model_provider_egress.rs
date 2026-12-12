@@ -3445,6 +3445,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     async fn confined_broker_text_fixture(v2: bool) {
+        let heavy = crate::test_support::enter_heavy_test().await;
         use elastos_model_contract::{
             model_input_hash, model_run_id, RuntimeCreateBinding, RUNTIME_CREATE_BINDING_SCHEMA,
         };
@@ -3452,7 +3453,7 @@ mod tests {
             ProviderConfig, ProviderRequest, ProviderResponse,
         };
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = Arc::new(tempfile::tempdir().unwrap());
         let proof = admin_proof(dir.path());
         let sink = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = sink.local_addr().unwrap().port();
@@ -3558,17 +3559,24 @@ mod tests {
             .success());
         let config = ProviderConfig {
             base_path: base.to_string_lossy().into_owned(),
-            extra: json!({"offers":[], "journal_dir":base.join("providers/model-provider/journal")}),
+            extra: json!({"offers":[], "journal_dir":base.join("providers/model-provider/journal"),
+                "runtime_provider_authority": serde_json::from_str::<serde_json::Value>(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../capsules/model-provider/capsule.json"))).unwrap()["authority"]}),
             ..Default::default()
         };
         let (bridge, _, _, confined_config, hosted_listener) =
-            ProviderBridge::spawn_confined_model(
+            crate::test_support::on_provider_runtime(ProviderBridge::spawn_confined_model(
                 &crate::test_support::fixture_executable(&script),
                 config,
-            )
+            ))
             .await
             .unwrap();
         let bridge = Arc::new(bridge);
+        let settling = bridge.clone();
+        let dir_hold = dir.clone();
+        heavy.keep_until_released(dir_hold);
+        heavy.on_release(async move {
+            settling.shutdown().await.expect("test provider cleanup");
+        });
         start(hosted_listener, bridge.clone(), dir.path().to_path_buf()).unwrap();
         bridge
             .send_raw(&json!({"op":"runs_create","offer_id":offer_id,
@@ -3698,8 +3706,19 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn hosted_request_grants_end_with_their_request_and_never_fill_up() {
+    #[test]
+    fn hosted_request_grants_end_with_their_request_and_never_fill_up() {
+        let heavy = crate::test_support::enter_heavy_test_blocking();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(hosted_request_grants_journey(heavy));
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn hosted_request_grants_journey(heavy: crate::test_support::HeavyTestPermit) {
         use elastos_model_contract::{
             model_input_hash, model_run_id, RuntimeCreateBinding, RUNTIME_CREATE_BINDING_SCHEMA,
         };
@@ -3707,7 +3726,7 @@ mod tests {
             ProviderConfig, ProviderRequest, ProviderResponse,
         };
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = Arc::new(tempfile::tempdir().unwrap());
         let proof = admin_proof(dir.path());
         let sink = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = sink.local_addr().unwrap().port();
@@ -3786,17 +3805,24 @@ mod tests {
             .success());
         let config = ProviderConfig {
             base_path: base.to_string_lossy().into_owned(),
-            extra: json!({"offers":[], "journal_dir":base.join("providers/model-provider/journal")}),
+            extra: json!({"offers":[], "journal_dir":base.join("providers/model-provider/journal"),
+                "runtime_provider_authority": serde_json::from_str::<serde_json::Value>(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../capsules/model-provider/capsule.json"))).unwrap()["authority"]}),
             ..Default::default()
         };
         let (bridge, _, _, confined_config, hosted_listener) =
-            ProviderBridge::spawn_confined_model(
+            crate::test_support::on_provider_runtime(ProviderBridge::spawn_confined_model(
                 &crate::test_support::fixture_executable(&script),
                 config,
-            )
+            ))
             .await
             .unwrap();
         let bridge = Arc::new(bridge);
+        let settling = bridge.clone();
+        let dir_hold = dir.clone();
+        heavy.keep_until_released(dir_hold);
+        heavy.on_release(async move {
+            settling.shutdown().await.expect("test provider cleanup");
+        });
         start(hosted_listener, bridge.clone(), dir.path().to_path_buf()).unwrap();
         let sink_task = tokio::spawn(async move {
             loop {

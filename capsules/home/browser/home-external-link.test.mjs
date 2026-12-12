@@ -41,7 +41,7 @@ test('shared file asks one short question naming the sender, with the stated siz
   assert.equal(h.address.hidden, true);
   assert.equal(h.address.textContent, '');
   assert.equal(h.host.hidden, true);
-  assert.equal(h.size.textContent, '30 bytes');
+  assert.equal(h.size.textContent, '30 B');
   assert.equal(h.status.hidden, true);
   assert.equal(h.openButton.textContent, 'Get');
   assert.equal(h.cancelButton.textContent, 'Cancel');
@@ -308,11 +308,11 @@ test('an offline presence hint requires a redeemable check id', () => {
 });
 
 for (const [label, bytes, target] of [
-  ['text', new TextEncoder().encode('Hello Alma'), 'documents'],
+  ['text', new TextEncoder().encode('Hello Alma'), 'library'],
   ['PNG', Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10), 'library'],
   ['PDF', new TextEncoder().encode('%PDF-1.7\n'), 'library'],
   ['binary controls', Uint8Array.of(1, 2, 3), 'library'],
-]) test(`local ${label} opens in ${target}`, async () => {
+]) test(`shared local ${label} opens in ${target}`, async () => {
   const { openHomeSharedFile } = await import('./home-external-link.js');
   assert.equal(typeof openHomeSharedFile, 'function');
   const opens = [], reads = [];
@@ -324,11 +324,11 @@ for (const [label, bytes, target] of [
     openTarget: async (...args) => opens.push(args),
   });
   assert.equal(reads[0].path, `/content/${cid}`);
-  assert.deepEqual(opens, [[target, { query: { cid, ...(target === 'documents' ? { uri, view: 'read' } : {}) } }]]);
+  assert.deepEqual(opens, [[target, { query: { cid } }]]);
 });
 
 test('shared file sheet uses the byte count shown in a Chat post', () => {
-  for (const [bytes, size] of [[30, '30 bytes'], [1024, '1.0 KB'], [3328, '3.2 KB'], [3840, '3.8 KB'], [3565158, '3.4 MB'], [1073741824, '1.0 GB']]) {
+  for (const [bytes, size] of [[30, '30 B'], [999, '999 B'], [1000, '1.0 KB'], [3328, '3.3 KB'], [3840, '3.8 KB'], [3565158, '3.6 MB'], [1000000000, '1.00 GB']]) {
     const h = harness(); h.prompt.show(h.begin(), { ...result(), size_bytes: bytes });
     assert.equal(h.size.textContent, size);
   }
@@ -368,15 +368,14 @@ test('a Chat post file name rides along as a title only, never in the check', as
   }
 });
 
-test('Home passes the cleaned name to Documents and Library and never lets it pick the app', async () => {
+test('Home passes the cleaned name to Library for shared files and never lets it pick the app', async () => {
   const { openHomeSharedFile, sharedFileName } = await import('./home-external-link.js');
-  for (const [bytes, target] of [['Hello', 'documents'], ['%PDF-1.7', 'library']]) {
+  for (const bytes of ['Hello', '%PDF-1.7']) {
     for (const [name, expected] of [['report.pdf', 'report.pdf'], ['notes.txt', 'notes.txt'], ['../a', undefined], ['', undefined]]) {
       const opens = [];
       await openHomeSharedFile({ cid, uri, name }, {
         fetchLocal: async () => new Response(bytes), openTarget: async (...args) => opens.push(args) });
-      assert.equal(opens[0][0], target, `${name} must not change the app`);
-      assert.equal(opens[0][1].query.name, expected);
+      assert.deepEqual(opens, [['library', { query: expected ? { cid, name: expected } : { cid } }]], `${name} must not change the app`);
     }
   }
   assert.equal(sharedFileName(' .\u001b.hidden '), 'hidden');
@@ -407,4 +406,28 @@ test('frame renewal keeps an in-flight shared file and uses fresh authority for 
   h.tick(); h.click(); await settle();
   assert.equal(checkToken, 'fresh');
   h.prompt.retire('fresh'); assert.equal(h.root.hidden, true);
+});
+
+test('Home passes the exact local size to Library instead of the rounded post size', async () => {
+  const { openHomeSharedFile } = await import('./home-external-link.js');
+  for (const size of [0, 1000000]) {
+    const opens = [];
+    await openHomeSharedFile({ cid, uri, size_bytes: 999999 }, {
+      fetchLocal: async () => new Response(Uint8Array.of(0), { headers: { 'content-length': String(size) } }),
+      openTarget: async (...args) => opens.push(args),
+    });
+    assert.equal(opens[0][1].query.size, String(size));
+  }
+});
+
+test('Home leaves an absent or invalid local size unknown', async () => {
+  const { openHomeSharedFile } = await import('./home-external-link.js');
+  for (const size of [undefined, '', '-1', 'bad', '9007199254740992']) {
+    const opens = [];
+    await openHomeSharedFile({ cid, uri }, {
+      fetchLocal: async () => new Response(Uint8Array.of(0), { headers: size === undefined ? {} : { 'content-length': size } }),
+      openTarget: async (...args) => opens.push(args),
+    });
+    assert.equal(opens[0][1].query.size, undefined);
+  }
 });

@@ -32,6 +32,9 @@ impl PrivateFixture {
             binary,
         };
         fixture.file(&fixture.binary, b"signed fixture Runtime", 0o755);
+        // Until a fixture Home reports its listener, readiness uses port zero
+        // instead of probing the operator's Home port.
+        write_private(&fixture.data.join("readiness-port"), &0u16).unwrap();
         fixture
     }
 
@@ -58,7 +61,13 @@ impl PrivateFixture {
     }
 
     fn publish_installed_release_with_components(&self, components: &[u8]) -> TrustedSource {
-        self.publish_installed_release_listing(components, json!({}))
+        let records = crate::capsule_record::records_matching_components(components, &test_key());
+        let extra = if records["capsule_records_v2"].as_array().unwrap().is_empty() {
+            json!({})
+        } else {
+            records
+        };
+        self.publish_installed_release_listing(components, extra)
     }
 
     /// `extra` adds top-level release payload fields, such as `capsule_records`.
@@ -135,8 +144,7 @@ impl PrivateFixture {
             acquire_lease,
             crate::install_transaction::InstallationGuard::acquire,
         )
-        .unwrap()
-        .expect("Home controller bootstrap");
+        .unwrap();
         assert_eq!(
             admit_release_digest(&bootstrap.signed, source).unwrap(),
             bootstrap.expected
@@ -1003,6 +1011,7 @@ async fn apply_keeps_a_head_cid_mismatch_retryable_and_records_no_refusal() {
         host_ready: true,
         carrier: None,
         carrier_close: None,
+        download_meter: Default::default(),
         test_readiness: None,
     };
     controller
@@ -1024,6 +1033,188 @@ async fn apply_keeps_a_head_cid_mismatch_retryable_and_records_no_refusal() {
     );
     assert!(!fixture.directory.join(REFUSED).exists());
     assert!(!release_refused(&fixture.data, &request.head_cid, &request.release_cid).unwrap());
+}
+
+/// A missing-v2 candidate follows the real System update refusal path.
+#[tokio::test]
+async fn missing_v2_records_are_refused_by_controller_with_version_unchanged() {
+    let fixture = PrivateFixture::new();
+    fixture.publish_installed_release();
+    publish_retained_receipt(&fixture);
+    let release = signed(
+        json!({"schema":"elastos.release/v1","version":"0.7.1","channel":"stable","platforms":{},"capsule_records":[]}),
+        "elastos.release.v1",
+    );
+    let envelope: Value = serde_json::from_slice(&release).unwrap();
+    let source = installed_source(&fixture.data).unwrap();
+    let missing = crate::capsule_record::CapsuleRecords::from_release(
+        &envelope["payload"],
+        &source.publisher_dids,
+    )
+    .unwrap_err();
+    assert!(missing.is::<crate::capsule_record::UpdateRequired>());
+    let head = signed(
+        json!({
+            "schema":"elastos.release.head/v1","version":"0.7.1","channel":"stable",
+            "latest_release_cid":raw_cid(&release),"release_sha256":digest(&release)
+        }),
+        "elastos.release.head.v1",
+    );
+    let (_, mut request, _) = choice_fixture();
+    request.head_cid = raw_cid(&head);
+    request.release_cid = raw_cid(&release);
+    verify_update_choice(&head, &request, &installed_source(&fixture.data).unwrap()).unwrap();
+    let before_binary = fs::read(&fixture.binary).unwrap();
+    let before_source = fs::read(fixture.data.join("sources.json")).unwrap();
+    let artifacts = std::collections::HashMap::from([
+        (request.head_cid.clone(), head),
+        (request.release_cid.clone(), release),
+    ]);
+    let fetch: crate::update::FetchFn = Box::new(move |cid| {
+        let bytes = artifacts
+            .get(&cid)
+            .expect("refusal precedes downloads")
+            .clone();
+        Box::pin(async move { Ok(bytes) })
+    });
+    let mut controller = Controller {
+        receipt: read_private_json(&fixture.directory.join(RECEIPT)).unwrap(),
+        directory: fixture.directory.clone(),
+        child: None,
+        request: Some(request.clone()),
+        previous_binary_sha256: String::new(),
+        previous_version: String::new(),
+        generation: "a".repeat(32),
+        host_ready: true,
+        carrier: None,
+        carrier_close: None,
+        download_meter: Default::default(),
+        test_readiness: None,
+    };
+    controller
+        .publish("staging", "Checking the signed update.")
+        .unwrap();
+    let result = crate::update::run_restarting_update(
+        &fixture.data,
+        &fetch,
+        request.head_cid.clone(),
+        &mut controller,
+    )
+    .await;
+    controller.publish_apply_result(&result).unwrap();
+    let error = result.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        crate::capsule_record::UpdateRequired.to_string()
+    );
+    assert_eq!(
+        classify_apply_failure(&error),
+        ApplyFailure::Refused,
+        "{error:#}"
+    );
+    assert_eq!(
+        status(&fixture.data).unwrap().unwrap().message,
+        ApplyFailure::Refused.message()
+    );
+    assert!(fixture.directory.join(REFUSED).exists());
+    assert!(release_refused(&fixture.data, &request.head_cid, &request.release_cid).unwrap());
+    assert_eq!(fs::read(&fixture.binary).unwrap(), before_binary);
+    assert_eq!(
+        fs::read(fixture.data.join("sources.json")).unwrap(),
+        before_source
+    );
+    assert_eq!(
+        installed_source(&fixture.data).unwrap().installed_version,
+        "0.7.0"
+    );
+}
+
+/// A failed fetch must retire its request even if endpoint cleanup stalls.
+#[tokio::test]
+async fn stalled_apply_carrier_close_fails_and_accepts_retry() {
+    let fixture = PrivateFixture::new();
+    let source = fixture.publish_installed_release();
+    publish_retained_receipt(&fixture);
+    let (_, request, _) = choice_fixture();
+    let (_, endpoint, serving) = crate::setup::tests::carrier_cid_source(
+        &fixture.data,
+        &source,
+        std::collections::HashMap::new(),
+    )
+    .await;
+    let mut command = tokio::process::Command::new("/bin/sh");
+    command.args(["-c", "exec sleep 60"]);
+    let mut controller = Controller {
+        receipt: read_private_json(&fixture.directory.join(RECEIPT)).unwrap(),
+        directory: fixture.directory.clone(),
+        child: Some(child::OwnedChild::spawn(&mut command).unwrap()),
+        request: None,
+        previous_binary_sha256: String::new(),
+        previous_version: String::new(),
+        generation: "a".repeat(32),
+        host_ready: true,
+        carrier: None,
+        carrier_close: None,
+        download_meter: Default::default(),
+        test_readiness: None,
+    };
+    controller.publish("ready", "Home is ready.").unwrap();
+    queue_update(&fixture.data, request.clone()).unwrap();
+    let (started, starting) = tokio::sync::oneshot::channel();
+    let (dropped, stopped) = tokio::sync::oneshot::channel::<()>();
+    let mut applying = tokio::spawn(async move {
+        let result = crate::carrier::with_test_client_close(
+            async move {
+                let _lifetime = dropped;
+                let _ = started.send(());
+                std::future::pending::<()>().await;
+            },
+            controller.process_request(),
+        )
+        .await;
+        (controller, result)
+    });
+    tokio::time::timeout(Duration::from_secs(10), starting)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status(&fixture.data).unwrap().unwrap().phase, "staging");
+    assert!(fixture.directory.join(ACTIVE_REQUEST).exists());
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(5)).await;
+    let completed = tokio::time::timeout(Duration::from_millis(1), &mut applying).await;
+    tokio::time::resume();
+    if completed.is_err() {
+        applying.abort();
+        let _ = applying.await;
+    }
+    let (mut controller, result) = completed
+        .expect("apply must finish within the Carrier cleanup deadline")
+        .unwrap();
+    assert!(result.unwrap(), "the unchanged Home must keep serving");
+    assert!(controller.carrier_close.is_none());
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), stopped)
+            .await
+            .unwrap()
+            .is_err(),
+        "the stalled drain must be aborted and joined"
+    );
+    let status = status(&fixture.data).unwrap().unwrap();
+    assert_eq!(status.phase, "failed");
+    assert_eq!(status.message, ApplyFailure::SourceUnavailable.message());
+    assert!(!fixture.directory.join(ACTIVE_REQUEST).exists());
+    assert!(!fixture.directory.join(REFUSED).exists());
+    let mut retry = request;
+    retry.id = "b".repeat(32);
+    queue_update(&fixture.data, retry.clone()).unwrap();
+    assert_eq!(
+        read_private_json::<UpdateRequest>(&fixture.directory.join(REQUEST)).unwrap(),
+        retry
+    );
+    controller.stop_child().await.unwrap();
+    endpoint.close().await;
+    serving.await.unwrap();
 }
 
 #[test]
@@ -1114,6 +1305,86 @@ fn receipt_round_trip_keeps_non_utf8_launch_args_environment_and_working_directo
 }
 
 #[test]
+fn home_browser_no_open_receipt_is_readable_by_the_previous_runtime() {
+    // The previous Runtime reads this shape before execing the retained controller.
+    // Its strict schema and serialized launch hash are part of restart recovery.
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct PreviousLaunchPlan {
+        args: Vec<String>,
+        environment: Vec<(String, String)>,
+        cwd: String,
+    }
+    for no_open in [false, true] {
+        let launch = LaunchPlan::capture_environment([], PathBuf::from("/Home fixture"), no_open);
+        let bytes = serde_json::to_vec(&launch).unwrap();
+        let previous: PreviousLaunchPlan = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(serde_json::to_vec(&previous).unwrap(), bytes);
+        assert_eq!(
+            digest(&serde_json::to_vec(&previous).unwrap()),
+            launch.sha256().unwrap()
+        );
+    }
+}
+
+#[test]
+fn home_browser_no_open_launch_plan_is_explicit_and_legacy_compatible() {
+    for no_open in [false, true] {
+        let launch = LaunchPlan::capture_environment(
+            [
+                (OsString::from("ELASTOS_SERVICE"), OsString::from("1")),
+                (
+                    OsString::from("ELASTOS_UPDATE_RESTART"),
+                    OsString::from("1"),
+                ),
+            ],
+            PathBuf::from("/Home fixture"),
+            no_open,
+        );
+        assert!(launch.environment.is_empty());
+        let bytes = serde_json::to_vec(&launch).unwrap();
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        let mut expected = vec![BASE64.encode(b"home"), BASE64.encode(b"--browser")];
+        if no_open {
+            expected.push(BASE64.encode(b"--no-open"));
+        }
+        assert_eq!(launch.args, expected);
+        assert!(value.get("no_open").is_none());
+        let retained: LaunchPlan = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(retained.args, expected);
+        assert_eq!(retained.sha256().unwrap(), launch.sha256().unwrap());
+        for restarting in [false, true] {
+            let command = retained
+                .command(Path::new("/legacy/elastos"), &"c".repeat(32), restarting)
+                .unwrap();
+            assert_eq!(
+                command.as_std().get_args().collect::<Vec<_>>(),
+                [OsStr::new("home"), OsStr::new("--browser")]
+            );
+            let marker = command
+                .as_std()
+                .get_envs()
+                .find(|(key, _)| *key == OsStr::new("ELASTOS_UPDATE_RESTART"))
+                .and_then(|(_, value)| value);
+            assert_eq!(
+                marker,
+                Some(OsStr::new(if no_open || restarting { "1" } else { "0" }))
+            );
+        }
+        if !no_open {
+            // Old receipts omit no_open; preserving their bytes preserves the journal binding.
+            let old = serde_json::to_vec(&json!({
+                "args": value["args"], "environment": value["environment"], "cwd": value["cwd"]
+            }))
+            .unwrap();
+            let old: LaunchPlan = serde_json::from_slice(&old).unwrap();
+            assert!(!old.args.contains(&BASE64.encode(b"--no-open")));
+            assert_eq!(old.sha256().unwrap(), launch.sha256().unwrap());
+        }
+    }
+}
+
+#[test]
 fn launch_capture_and_restart_preserve_carrier_mdns_choice() {
     for choice in [None, Some("0"), Some("1")] {
         let environment = choice.into_iter().map(|value| {
@@ -1122,7 +1393,8 @@ fn launch_capture_and_restart_preserve_carrier_mdns_choice() {
                 OsString::from(value),
             )
         });
-        let launch = LaunchPlan::capture_environment(environment, PathBuf::from("/Home fixture"));
+        let launch =
+            LaunchPlan::capture_environment(environment, PathBuf::from("/Home fixture"), false);
         for restarting in [false, true] {
             let command = launch
                 .command(
@@ -1192,7 +1464,7 @@ fn launch_capture_and_retained_commands_exclude_unrelated_credentials() {
             OsString::from("excluded-secret-fixture"),
         )
     }));
-    let launch = LaunchPlan::capture_environment(environment, cwd.clone());
+    let launch = LaunchPlan::capture_environment(environment, cwd.clone(), false);
     let receipt_bytes = serde_json::to_vec(&launch).unwrap();
     let secret = BASE64.encode(b"excluded-secret-fixture");
     assert!(!receipt_bytes
@@ -1327,7 +1599,7 @@ async fn desktop_and_wallet_bindings_reach_captured_and_retained_child_commands(
         ]
         .map(|(key, value)| (OsString::from(key), OsString::from(value))),
     );
-    let mut captured = LaunchPlan::capture_environment(environment, fixture.data.clone());
+    let mut captured = LaunchPlan::capture_environment(environment, fixture.data.clone(), false);
     captured.args = ["-c", r#"
         test -z "${AWS_SECRET_ACCESS_KEY+x}" || exit 90
         test -z "${OPENAI_API_KEY+x}" || exit 91
@@ -1686,7 +1958,10 @@ async fn home_start_removes_legacy_upgrade_plaintext_only_after_its_committed_re
                 move || LogWriter(log.clone())
             })
             .finish();
-        let logging = tracing::subscriber::set_default(subscriber);
+        let logging = crate::isolated_test_subscriber::with_isolated_test_subscriber(subscriber);
+        if committed {
+            tracing::warn!("subscriber recorded the committed backup cleanup");
+        }
         home.accepted.store(true, Ordering::SeqCst);
         tokio::time::timeout(
             Duration::from_secs(30),
@@ -1704,6 +1979,10 @@ async fn home_start_removes_legacy_upgrade_plaintext_only_after_its_committed_re
         assert_eq!(upgrade_receipt_retained, committed);
         if committed {
             assert_eq!(plaintext_left, 0);
+            assert!(
+                output.contains("subscriber recorded the committed backup cleanup"),
+                "{output}"
+            );
             assert!(!output.contains("Migration backup retained"), "{output}");
         } else {
             assert_eq!(plaintext_left, 1);
@@ -1850,7 +2129,7 @@ async fn readiness_uses_the_reported_ipv6_home_listener_and_checks_its_served_by
 }
 
 #[test]
-fn first_start_enospc_at_each_bootstrap_step_preserves_ordinary_host_admission() {
+fn first_start_enospc_at_each_bootstrap_step_refuses_controller_start() {
     for step in ["directory", "lease", "writer"] {
         let fixture = PrivateFixture::new();
         let source = fixture.publish_installed_release();
@@ -1880,9 +2159,11 @@ fn first_start_enospc_at_each_bootstrap_step_preserves_ordinary_host_admission()
                     crate::install_transaction::InstallationGuard::acquire(parent)
                 }
             },
-        )
-        .unwrap();
-        assert!(result.is_none(), "{step}");
+        );
+        let Err(error) = result else {
+            panic!("bootstrap must refuse low disk space");
+        };
+        assert!(controller_space_error(&error), "{step}: {error:#}");
         assert_eq!(
             fs::read(&fixture.binary).unwrap(),
             b"signed fixture Runtime"
@@ -2003,20 +2284,17 @@ fn verified_current_controller_reuses_its_inode_without_a_free_space_check() {
     let before = fixture.snapshot();
     let identity = fs::metadata(fixture.controller()).unwrap();
     let expected = digest(b"signed fixture Runtime");
-    assert!(prepare_controller(
-        &fixture.directory,
-        &fixture.binary,
-        &expected,
-        |_, _| panic!("same-hash reuse requested a free-space check")
-    )
-    .unwrap());
+    prepare_controller(&fixture.directory, &fixture.binary, &expected, |_, _| {
+        panic!("same-hash reuse requested a free-space check")
+    })
+    .unwrap();
     let after = fs::metadata(fixture.controller()).unwrap();
     assert_eq!((identity.dev(), identity.ino()), (after.dev(), after.ino()));
     assert_eq!(fixture.snapshot(), before);
 }
 
 #[test]
-fn first_controller_low_space_keeps_ordinary_home_available_without_creating_a_controller() {
+fn first_controller_low_space_refuses_preparation_without_creating_a_controller() {
     for error in [
         anyhow::Error::from(elastos_common::NotEnoughFreeSpace { needed: 1 }),
         anyhow::Error::from(std::io::Error::from_raw_os_error(libc::ENOSPC)),
@@ -2028,13 +2306,14 @@ fn first_controller_low_space_keeps_ordinary_home_available_without_creating_a_c
         )
         .unwrap();
         let before = fixture.snapshot();
-        assert!(!prepare_controller(
+        let refusal = prepare_controller(
             &fixture.directory,
             &fixture.binary,
             &digest(b"signed fixture Runtime"),
-            |_, _| Err(error)
+            |_, _| Err(error),
         )
-        .unwrap());
+        .unwrap_err();
+        assert!(controller_space_error(&refusal), "{refusal:#}");
         assert_eq!(fixture.snapshot(), before);
         assert!(!fixture.controller().exists());
         assert!(!fixture.directory.join(RECEIPT).exists());
@@ -2239,7 +2518,7 @@ fn signed_current_controller_repairs_only_an_admitted_prior_receipt() {
         });
         if tamper == "none" {
             host.unwrap();
-            assert!(result.unwrap());
+            result.unwrap();
             assert_eq!(fixture.snapshot(), before);
             receipt.controller_sha256 = expected;
             receipt.signed_controller_release = BASE64.encode(release);
@@ -2345,6 +2624,7 @@ fn consumed_request_completion_preserves_a_different_request_identity() {
         child: None,
         carrier: None,
         carrier_close: None,
+        download_meter: Default::default(),
         test_readiness: None,
         request: Some(choice.clone()),
         previous_binary_sha256: String::new(),
@@ -2435,6 +2715,7 @@ async fn pre_restart_reconciliation_retires_only_consumed_request_after_both_loc
         child: None,
         carrier: None,
         carrier_close: None,
+        download_meter: Default::default(),
         test_readiness: None,
         request: None,
         previous_binary_sha256: String::new(),
@@ -2561,6 +2842,7 @@ async fn cancelled_carrier_close_await_keeps_the_same_task_until_cleanup_complet
             entered.notify_one();
             release.notified().await;
             completions.fetch_add(1, Ordering::SeqCst);
+            Ok(())
         })
     };
     let task_id = task.id();
@@ -2570,6 +2852,7 @@ async fn cancelled_carrier_close_await_keeps_the_same_task_until_cleanup_complet
         child: None,
         carrier: None,
         carrier_close: Some(task),
+        download_meter: Default::default(),
         test_readiness: None,
         request: None,
         previous_binary_sha256: String::new(),
@@ -2596,6 +2879,49 @@ async fn cancelled_carrier_close_await_keeps_the_same_task_until_cleanup_complet
     controller.close_carrier().await.unwrap();
     assert_eq!(executions.load(Ordering::SeqCst), 1);
     assert_eq!(completions.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_joins_cancelled_apply_carrier_close_within_original_deadline() {
+    let fixture = PrivateFixture::new();
+    let mut controller = download_progress_controller(&fixture);
+    let (started, starting) = tokio::sync::oneshot::channel();
+    let (dropped, stopped) = tokio::sync::oneshot::channel::<()>();
+    controller.carrier_close = Some(tokio::spawn(crate::carrier::update_check_close_fixture(
+        async move {
+            let _lifetime = dropped;
+            let _ = started.send(());
+            std::future::pending::<()>().await;
+        },
+    )));
+    let task_id = controller.carrier_close.as_ref().unwrap().id();
+    {
+        let close = controller.close_carrier();
+        tokio::pin!(close);
+        tokio::select! {
+            biased;
+            result = &mut close => panic!("cleanup completed before deadline: {result:?}"),
+            _ = starting => {},
+        }
+        tokio::time::advance(Duration::from_secs(2)).await;
+        // A controller signal drops apply's waiter, while its drain keeps running.
+    }
+    assert_eq!(controller.carrier_close.as_ref().unwrap().id(), task_id);
+    tokio::time::advance(Duration::from_secs(3)).await;
+    let error = tokio::time::timeout(Duration::from_millis(1), controller.close_carrier())
+        .await
+        .expect("shutdown must retain the original cleanup deadline")
+        .unwrap_err();
+    assert_eq!(
+        classify_apply_failure(&error),
+        ApplyFailure::SourceUnavailable
+    );
+    assert!(
+        stopped.await.is_err(),
+        "shutdown must join the aborted drain"
+    );
+    assert!(controller.carrier_close.is_none());
+    controller.close_carrier().await.unwrap();
 }
 
 #[test]
@@ -2835,6 +3161,8 @@ fn publish_owner_queue_status(
             controller_start: process_start(std::process::id()).unwrap(),
             host_pid: Some(std::process::id()),
             generation: "d".repeat(32),
+            completed_bytes: 0,
+            total_bytes: None,
         },
     )
     .unwrap();
@@ -3240,6 +3568,7 @@ async fn recovery_with_an_owned_ready_child_publishes_its_terminal_result() {
         host_ready: false,
         carrier: None,
         carrier_close: None,
+        download_meter: Default::default(),
         test_readiness: None,
     };
     // A failed readiness proof retains recovery rather than publishing success.
@@ -3307,6 +3636,7 @@ async fn every_home_start_has_one_finite_readiness_budget() {
         host_ready: false,
         carrier: None,
         carrier_close: None,
+        download_meter: Default::default(),
         test_readiness: None,
     };
 
@@ -3359,6 +3689,7 @@ async fn initial_home_loader_failure_names_the_private_log_and_keeps_the_install
         host_ready: false,
         carrier: None,
         carrier_close: None,
+        download_meter: Default::default(),
         test_readiness: None,
     };
     // The signed fixture bytes have no native executable format.
@@ -3401,9 +3732,13 @@ struct RealRestartOwner {
     candidate_process: Option<(u32, Option<String>)>,
     candidate_exit: Option<std::process::ExitStatus>,
     candidate_phase: Option<RestartPhase>,
+    interrupt_after_ready: Option<RestartPhase>,
 }
 
 impl crate::update::RestartOwner for RealRestartOwner {
+    fn download_plan(&self, completed: u64, total: Option<u64>) -> Result<()> {
+        crate::update::RestartOwner::download_plan(&self.controller, completed, total)
+    }
     fn progress(&self, phase: &str, message: &str) -> Result<()> {
         self.controller.publish(phase, message)
     }
@@ -3451,6 +3786,15 @@ impl crate::update::RestartOwner for RealRestartOwner {
                     let pid = child.pid();
                     (pid, process_start(pid).or(recorded.process_start))
                 });
+            }
+            let ready_phase = if candidate {
+                RestartPhase::CandidateReady
+            } else {
+                RestartPhase::PreviousReady
+            };
+            if result.is_ok() && self.interrupt_after_ready == Some(ready_phase) {
+                crate::update::finish_ready_restart(transaction)?;
+                panic!("fixture lost its controller at {ready_phase:?}");
             }
             result.with_context(|| fixture_home_diagnostics(&self.controller))
         })
@@ -3586,7 +3930,7 @@ use crate::install_transaction::shell_quote;
 /// Shell lines that export `settings` and exec the real fixture Home below.
 fn fixture_home_exec(settings: &str) -> String {
     format!(
-        "export {settings}\nexec {} --exact {} --ignored --nocapture\n",
+        "[ \"$1\" = home ] && [ \"$2\" = --browser ] && [ \"$#\" = 2 ] || exit 64\nprintf '%s %s %s\\n' \"$ELASTOS_UPDATE_RESTART\" \"${{ELASTOS_SERVICE-unset}}\" \"$*\" >> launch-observations\nexport {settings}\nexport RESTART_FIXTURE_EXECUTABLE=\"$0\"\nexec {} --exact {} --ignored --nocapture\n",
         shell_quote(std::env::current_exe().unwrap().to_str().unwrap()),
         shell_quote(&format!(
             "{}::restart_home_fixture",
@@ -3601,9 +3945,20 @@ fn fixture_home_exec(settings: &str) -> String {
 /// seconds. The previous wrapper runs under the `previous-interpreter` link, so
 /// a test can make its spawn fail.
 async fn restart_scenario(
+    _heavy: &crate::test_support::HeavyTestPermit,
     candidate: impl FnOnce(&PrivateFixture) -> String,
     previous_delay: u64,
     candidate_budget: Option<Duration>,
+) -> RestartScenario {
+    restart_scenario_with_no_open(_heavy, candidate, previous_delay, candidate_budget, false).await
+}
+
+async fn restart_scenario_with_no_open(
+    _heavy: &crate::test_support::HeavyTestPermit,
+    candidate: impl FnOnce(&PrivateFixture) -> String,
+    previous_delay: u64,
+    candidate_budget: Option<Duration>,
+    no_open: bool,
 ) -> RestartScenario {
     let fixture = PrivateFixture::new();
     let interpreter = fixture.data.join("previous-interpreter");
@@ -3611,7 +3966,9 @@ async fn restart_scenario(
     let previous = format!(
         "#!{}\n{}",
         interpreter.display(),
-        fixture_home_exec(&format!("RESTART_FIXTURE_READY_DELAY={previous_delay}"))
+        fixture_home_exec(&format!(
+            "RESTART_FIXTURE_ROLE=previous RESTART_FIXTURE_READY_DELAY={previous_delay}"
+        ))
     );
     crate::test_support::write_from_child(&fixture.binary, &previous, 0o755);
     let home = fixture.data.join("capsules/home");
@@ -3652,18 +4009,26 @@ async fn restart_scenario(
     };
     fixture.publish_installed_release_with_components(&components(b"old support"));
     publish_retained_receipt(&fixture);
+    let path = fixture.directory.join(RECEIPT);
+    let mut receipt: Receipt = read_private_json(&path).unwrap();
+    receipt.launch = LaunchPlan::capture_environment([], fixture.data.clone(), no_open);
+    receipt.launch_sha256 = receipt.launch.sha256().unwrap();
+    write_private(&path, &receipt).unwrap();
 
     let candidate = candidate(&fixture);
     let candidate_components = components(b"new support");
     let descriptor =
         |bytes: &[u8]| json!({"cid":raw_cid(bytes),"sha256":digest(bytes),"size":bytes.len()});
     let release = signed(
-        json!({
-            "schema":"elastos.release/v1", "version":"0.7.1", "channel":"stable",
-            "platforms":{(crate::update::detect_release_platform()):{
-                "binary":descriptor(candidate.as_bytes()), "components":descriptor(&candidate_components)
-            }}
-        }),
+        crate::capsule_record::with_record_fields(
+            json!({
+                "schema":"elastos.release/v1", "version":"0.7.1", "channel":"stable",
+                "platforms":{(crate::update::detect_release_platform()):{
+                    "binary":descriptor(candidate.as_bytes()), "components":descriptor(&candidate_components)
+                }}
+            }),
+            crate::capsule_record::records_matching_components(&candidate_components, &test_key()),
+        ),
         "elastos.release.v1",
     );
     let head = signed(
@@ -3702,6 +4067,7 @@ async fn restart_scenario(
             host_ready: false,
             carrier: None,
             carrier_close: None,
+            download_meter: Default::default(),
             test_readiness: Some(ReadinessClock::new(candidate_budget)),
         },
         starts: Vec::new(),
@@ -3709,6 +4075,7 @@ async fn restart_scenario(
         candidate_process: None,
         candidate_exit: None,
         candidate_phase: None,
+        interrupt_after_ready: None,
     };
     owner
         .controller
@@ -3751,13 +4118,14 @@ fn crash_candidate(_: &PrivateFixture) -> String {
 }
 
 async fn real_controller_restart_failure(failure: &str, previous_delay: u64) {
+    let _heavy = crate::test_support::enter_heavy_test().await;
     let RestartScenario {
         fixture,
         mut owner,
         request,
         fetch,
         old,
-    } = restart_scenario(
+    } = restart_scenario(&_heavy,
         |fixture| match failure {
             // A real interpreter admits --version, then disappears before the Home exec.
             // Signed candidate bytes remain unchanged throughout activation and rollback.
@@ -3932,13 +4300,14 @@ fn assert_no_recovery_files(fixture: &PrivateFixture) {
 /// A new release whose Home needs 45 s, like Home on a busy Jetson, is accepted.
 #[tokio::test]
 async fn real_controller_accepts_a_new_home_ready_after_45_seconds() {
+    let _heavy = crate::test_support::enter_heavy_test().await;
     let RestartScenario {
         fixture,
         mut owner,
         request,
         fetch,
         ..
-    } = restart_scenario(
+    } = restart_scenario(&_heavy,
         |_| {
             format!(
                 "#!/bin/sh\nif [ \"$1\" = --version ]; then printf 'elastos 0.7.1\\n'; exit 0; fi\n{}",
@@ -3957,7 +4326,13 @@ async fn real_controller_accepts_a_new_home_ready_after_45_seconds() {
         crate::update::run_restarting_update(&fixture.data, &fetch, request.head_cid, &mut owner)
             .await;
     owner.controller.publish_apply_result(&result).unwrap();
-    result.unwrap();
+    if let Err(error) = &result {
+        // Each fixture Home writes its own output to the controller's start log.
+        panic!(
+            "{error:#}\n--- start log ---\n{}",
+            fs::read_to_string(fixture.directory.join(RUNTIME_LOG)).unwrap_or_default()
+        );
+    }
     assert!(clock.now() - started >= Duration::from_secs(45));
     assert_eq!(owner.starts, [RestartPhase::CandidateStartClaimed]);
     assert!(owner.controller.host_ready);
@@ -3982,16 +4357,433 @@ async fn real_controller_accepts_a_new_home_ready_after_45_seconds() {
     owner.controller.stop_child().await.unwrap();
 }
 
+#[tokio::test]
+async fn stalled_apply_carrier_close_keeps_completed_update_successful() {
+    let _heavy = crate::test_support::enter_heavy_test().await;
+    let RestartScenario {
+        fixture,
+        owner,
+        request,
+        fetch,
+        ..
+    } = restart_scenario(&_heavy,
+        |_| format!("#!/bin/sh\nif [ \"$1\" = --version ]; then printf 'elastos 0.7.1\\n'; exit 0; fi\n{}",
+            fixture_home_exec("RESTART_FIXTURE_ROLE=candidate RESTART_FIXTURE_VERSION=0.7.1")),
+        0, None,
+    ).await;
+    let mut items = std::collections::HashMap::new();
+    for cid in [&request.head_cid, &request.release_cid] {
+        items.insert(cid.clone(), fetch(cid.clone()).await.unwrap());
+    }
+    let release: Value = serde_json::from_slice(&items[&request.release_cid]).unwrap();
+    let platform = &release["payload"]["platforms"][crate::update::detect_release_platform()];
+    for cid in [
+        platform["binary"]["cid"].as_str().unwrap().to_owned(),
+        platform["components"]["cid"].as_str().unwrap().to_owned(),
+        raw_cid(b"new support"),
+    ] {
+        items.insert(cid.clone(), fetch(cid).await.unwrap());
+    }
+    let source = installed_source(&fixture.data).unwrap();
+    let (_, endpoint, serving) =
+        crate::setup::tests::carrier_cid_source(&fixture.data, &source, items).await;
+    let mut controller = owner.controller;
+    controller.finish_request().unwrap();
+    controller.request = None;
+    queue_update(&fixture.data, request).unwrap();
+    let (started, starting) = tokio::sync::oneshot::channel();
+    let mut applying = tokio::spawn(async move {
+        let result = crate::carrier::with_test_client_close(
+            async move {
+                let _ = started.send(());
+                std::future::pending::<()>().await;
+            },
+            controller.process_request(),
+        )
+        .await;
+        (controller, result)
+    });
+    tokio::time::timeout(Duration::from_secs(30), starting)
+        .await
+        .unwrap()
+        .unwrap();
+    // The new Home is already ready and its transaction has finished.
+    assert!(fixture.data.join("candidate-ready").exists());
+    assert!(!InstallTransaction::has_pending_recovery(&fixture.binary));
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(5)).await;
+    let completed = tokio::time::timeout(Duration::from_millis(1), &mut applying).await;
+    tokio::time::resume();
+    let (mut controller, result) = completed
+        .expect("completed update must finish bounded cleanup")
+        .unwrap();
+    let status = status(&fixture.data).unwrap().unwrap();
+    controller.stop_child().await.unwrap();
+    endpoint.close().await;
+    serving.await.unwrap();
+    assert!(result.unwrap());
+    assert_eq!(status.current_version, "0.7.1");
+    assert_eq!(status.phase, "updated");
+    assert!(!fixture.directory.join(ACTIVE_REQUEST).exists());
+}
+
+#[tokio::test]
+async fn home_browser_no_open_survives_installed_update() {
+    let _heavy = crate::test_support::enter_heavy_test().await;
+    for no_open in [false, true] {
+        let RestartScenario { fixture, mut owner, request, fetch, .. } = restart_scenario_with_no_open(&_heavy,
+            |_| format!("#!/bin/sh\nif [ \"$1\" = --version ]; then printf 'elastos 0.7.1\\n'; exit 0; fi\n{}",
+                fixture_home_exec("RESTART_FIXTURE_ROLE=candidate RESTART_FIXTURE_VERSION=0.7.1")),
+            0, None, no_open,
+        ).await;
+        let result = crate::update::run_restarting_update(
+            &fixture.data,
+            &fetch,
+            request.head_cid,
+            &mut owner,
+        )
+        .await;
+        owner.controller.publish_apply_result(&result).unwrap();
+        result.unwrap();
+        assert_eq!(status(&fixture.data).unwrap().unwrap().phase, "updated");
+        assert_launch_observations(&fixture, no_open, 2);
+        owner.controller.stop_child().await.unwrap();
+        assert_no_recovery_files(&fixture);
+    }
+}
+
+#[tokio::test]
+async fn home_browser_no_open_survives_previous_release_and_cold_recovery() {
+    let _heavy = crate::test_support::enter_heavy_test().await;
+    for no_open in [false, true] {
+        let RestartScenario {
+            fixture,
+            mut owner,
+            request,
+            fetch,
+            ..
+        } = restart_scenario_with_no_open(
+            &_heavy,
+            crash_candidate,
+            0,
+            Some(Duration::from_secs(3)),
+            no_open,
+        )
+        .await;
+        fixture.file(&fixture.data.join("previous-fail"), b"", 0o600);
+        let result = crate::update::run_restarting_update(
+            &fixture.data,
+            &fetch,
+            request.head_cid,
+            &mut owner,
+        )
+        .await;
+        owner.controller.publish_apply_result(&result).unwrap();
+        assert!(result.is_err());
+        assert_eq!(
+            InstallTransaction::acquire(&fixture.data, &fixture.binary)
+                .unwrap()
+                .restart_record()
+                .unwrap()
+                .phase,
+            RestartPhase::PreviousRunning
+        );
+        assert!(owner.controller.child.is_none());
+        fs::remove_file(fixture.data.join("previous-fail")).unwrap();
+        let mut recovered = retained_controller(&fixture);
+        recovered.reconcile_pending().await.unwrap();
+        recovered.complete_reconciliation().await.unwrap();
+        assert_eq!(status(&fixture.data).unwrap().unwrap().phase, "restored");
+        assert_launch_observations(&fixture, no_open, 3);
+        recovered.stop_child().await.unwrap();
+        assert_no_recovery_files(&fixture);
+    }
+}
+
+async fn quiet_ready_recovery_fixture(
+    _heavy: &crate::test_support::HeavyTestPermit,
+    previous: bool,
+) -> PrivateFixture {
+    let RestartScenario {
+        fixture,
+        mut owner,
+        request,
+        fetch,
+        ..
+    } = restart_scenario_with_no_open(_heavy,
+        |fixture| {
+            if previous {
+                crash_candidate(fixture)
+            } else {
+                format!(
+                    "#!/bin/sh\nif [ \"$1\" = --version ]; then printf 'elastos 0.7.1\\n'; exit 0; fi\n{}",
+                    fixture_home_exec("RESTART_FIXTURE_ROLE=candidate RESTART_FIXTURE_VERSION=0.7.1")
+                )
+            }
+        },
+        0,
+        Some(Duration::from_secs(3)),
+        true,
+    )
+    .await;
+    let ready_phase = if previous {
+        RestartPhase::PreviousReady
+    } else {
+        RestartPhase::CandidateReady
+    };
+    owner.interrupt_after_ready = Some(ready_phase);
+    let data = fixture.data.clone();
+    let stopped = tokio::spawn(async move {
+        let _ =
+            crate::update::run_restarting_update(&data, &fetch, request.head_cid, &mut owner).await;
+    })
+    .await
+    .expect_err("fixture controller must stop before retiring its Ready journal");
+    assert!(stopped.is_panic());
+    let transaction = InstallTransaction::acquire(&fixture.data, &fixture.binary).unwrap();
+    let record = transaction.restart_record().unwrap();
+    assert_eq!(record.phase, ready_phase);
+    assert!(child::generation_gone(
+        record.pid.unwrap(),
+        record.process_start.as_deref().unwrap()
+    )
+    .unwrap());
+    assert_launch_observations(&fixture, true, 2);
+    fixture
+}
+
+#[tokio::test]
+async fn home_browser_no_open_ready_recovery_handoff_keeps_quiet_receipt() {
+    let _heavy = crate::test_support::enter_heavy_test().await;
+    for previous in [false, true] {
+        let fixture = quiet_ready_recovery_fixture(&_heavy, previous).await;
+        let path = fixture.directory.join(RECEIPT);
+        let before = fs::read(&path).unwrap();
+        // This is the handoff resume_restart_recovery uses, including its lease.
+        let handoff = restart_recovery_handoff(&fixture.data, &fixture.binary)
+            .unwrap()
+            .unwrap();
+        assert_eq!(handoff.controller, fixture.controller());
+        assert_eq!(handoff.receipt, path);
+        assert!(acquire_lease(&fixture.directory).is_err());
+        let receipt: Receipt = read_private_json(&handoff.receipt).unwrap();
+        assert!(receipt.launch.args.contains(&BASE64.encode(b"--no-open")));
+        assert_eq!(receipt.launch.sha256().unwrap(), receipt.launch_sha256);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        drop(handoff);
+        let mut recovered = retained_controller(&fixture);
+        recovered.reconcile_pending().await.unwrap();
+        assert!(recovered.child.is_none());
+        assert_no_recovery_files(&fixture);
+    }
+}
+
+#[tokio::test]
+async fn home_browser_no_open_ready_recovery_initial_start_keeps_choice() {
+    let _heavy = crate::test_support::enter_heavy_test().await;
+    for previous in [false, true] {
+        let fixture = quiet_ready_recovery_fixture(&_heavy, previous).await;
+        let mut recovered = retained_controller(&fixture);
+        recovered.reconcile_pending().await.unwrap();
+        assert!(recovered.child.is_none());
+        assert_no_recovery_files(&fixture);
+        // Ready-phase reconciliation retires the journal, then takes start_initial.
+        recovered.complete_reconciliation().await.unwrap();
+        assert!(recovered.host_ready);
+        assert_eq!(
+            status(&fixture.data).unwrap().unwrap().phase,
+            if previous { "restored" } else { "updated" }
+        );
+        assert_launch_observations(&fixture, true, 3);
+        recovered.stop_child().await.unwrap();
+    }
+}
+
+#[test]
+fn installed_home_low_space_faults_exit_nonzero() {
+    let _heavy = crate::test_support::enter_heavy_test_blocking();
+    let scratch = tempfile::tempdir().unwrap();
+    for step in ["bootstrap", "prepare", "receipt"] {
+        for no_open in [false, true] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "update_controller::tests::installed_home_low_space_retry_fixture",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env("TMPDIR", scratch.path())
+                .env("QUIET_START_SPACE_STEP", step)
+                .env("QUIET_START_SPACE_NO_OPEN", if no_open { "1" } else { "0" })
+                .env("QUIET_START_SPACE_EXIT", "1")
+                .output()
+                .unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(1),
+                "{step}, no_open={no_open}: {output:?}"
+            );
+            assert!(
+                !String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .any(|line| line == "controller started with receipt"),
+                "{step}, no_open={no_open}: low space must stop before the controller: {output:?}"
+            );
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            let quiet_flag = if no_open { " --no-open" } else { "" };
+            assert!(
+                stderr.contains(&format!(
+                    "Free some disk space and run `elastos home --browser{quiet_flag}` again."
+                )),
+                "{step}, no_open={no_open}: {stderr}"
+            );
+        }
+    }
+}
+
+#[test]
+fn installed_home_refuses_low_space_then_retries_through_controller() {
+    let _heavy = crate::test_support::enter_heavy_test_blocking();
+    let scratch = tempfile::tempdir().unwrap();
+    for step in ["bootstrap", "prepare", "receipt"] {
+        for no_open in [false, true] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "update_controller::tests::installed_home_low_space_retry_fixture",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env("TMPDIR", scratch.path())
+                .env("QUIET_START_SPACE_STEP", step)
+                .env("QUIET_START_SPACE_NO_OPEN", if no_open { "1" } else { "0" })
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{step}, no_open={no_open}: {output:?}"
+            );
+            assert!(String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .any(|line| line == "controller started with receipt"));
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            let quiet_flag = if no_open { " --no-open" } else { "" };
+            assert!(
+                stderr.contains(&format!(
+                    "Free some disk space and run `elastos home --browser{quiet_flag}` again."
+                )),
+                "{step}, no_open={no_open}: {stderr}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "isolated process for the real installed-start low-space branches"]
+fn installed_home_low_space_retry_fixture() {
+    let step = std::env::var("QUIET_START_SPACE_STEP").unwrap();
+    let no_open = std::env::var("QUIET_START_SPACE_NO_OPEN").unwrap() == "1";
+    let fixture = PrivateFixture::new();
+    fs::write(
+        &fixture.binary,
+        br#"#!/bin/sh
+set -eu
+test "$#" -eq 3
+test "$1" = __update-controller
+test "$2" = --receipt
+test "${3##*/}" = receipt.json
+test -s "$3"
+test -n "$ELASTOS_UPDATE_CONTROLLER_LEASE"
+printf '\ncontroller started with receipt\n'
+"#,
+    )
+    .unwrap();
+    let source = fixture.publish_installed_release();
+    let launch = |low_space| {
+        enter_browser_home_controller(
+            no_open,
+            &fixture.data,
+            &fixture.binary,
+            &source,
+            || {
+                bootstrap_controller(
+                    &fixture.data,
+                    &fixture.binary,
+                    &source,
+                    |data| {
+                        if low_space && step == "bootstrap" {
+                            return Err(storage_full_error().into());
+                        }
+                        controller_directory(data)
+                    },
+                    acquire_lease,
+                    crate::install_transaction::InstallationGuard::acquire,
+                )
+            },
+            |directory, binary, expected| {
+                prepare_controller(directory, binary, expected, |path, needed| {
+                    if low_space && step == "prepare" {
+                        return Err(storage_full_error().into());
+                    }
+                    crate::install_transaction::require_controller_update_space(path, needed)
+                })
+            },
+            |path, receipt| {
+                assert_eq!(
+                    receipt.launch.args.contains(&BASE64.encode(b"--no-open")),
+                    no_open
+                );
+                if low_space {
+                    assert_eq!(step, "receipt");
+                    return Err(storage_full_error().into());
+                }
+                write_private(path, receipt)
+            },
+        )
+    };
+    let error = launch(true).expect_err("low space must stop the installed launch");
+    assert!(controller_space_error(&error), "{error:#}");
+    eprintln!("{error:#}");
+    assert!(!fixture.directory.join(RECEIPT).exists());
+    assert!(acquire_lease(&fixture.directory).is_ok());
+    // The failed launch ends here. A later start, after the fault is gone,
+    // is the recovery below.
+    if std::env::var("QUIET_START_SPACE_EXIT").as_deref() == Ok("1") {
+        std::process::exit(1);
+    }
+    // Clear the injected fault and retry the same installation. A successful
+    // controller exec replaces this fixture process.
+    panic!("retry did not execute the controller: {:?}", launch(false));
+}
+
+fn assert_launch_observations(fixture: &PrivateFixture, no_open: bool, starts: usize) {
+    let observed = fs::read_to_string(fixture.data.join("launch-observations")).unwrap();
+    let mut expected = vec![format!(
+        "{} unset home --browser",
+        if no_open { "1" } else { "0" }
+    )];
+    expected.extend((1..starts).map(|_| "1 unset home --browser".to_string()));
+    assert_eq!(observed.lines().collect::<Vec<_>>(), expected);
+    let receipt: Receipt = read_private_json(&fixture.directory.join(RECEIPT)).unwrap();
+    assert_eq!(
+        receipt.launch.args.contains(&BASE64.encode(b"--no-open")),
+        no_open
+    );
+    validate_retained_receipt(&receipt).unwrap();
+}
+
 /// The candidate crashes and the in-process rollback start exits while `previous-fail`
 /// exists: the journal is left at previous_running with a dead pid, as on the Jetson.
-async fn dead_previous_start() -> (PrivateFixture, Vec<(PathBuf, Vec<u8>)>) {
+async fn dead_previous_start(
+    _heavy: &crate::test_support::HeavyTestPermit,
+) -> (PrivateFixture, Vec<(PathBuf, Vec<u8>)>) {
     let RestartScenario {
         fixture,
         mut owner,
         request,
         fetch,
         old,
-    } = restart_scenario(crash_candidate, 0, Some(Duration::from_secs(3))).await;
+    } = restart_scenario(_heavy, crash_candidate, 0, Some(Duration::from_secs(3))).await;
     fixture.file(&fixture.data.join("previous-fail"), b"", 0o600);
     let result =
         crate::update::run_restarting_update(&fixture.data, &fetch, request.head_cid, &mut owner)
@@ -4044,11 +4836,13 @@ fn retained_controller(fixture: &PrivateFixture) -> Controller {
         host_ready: false,
         carrier: None,
         carrier_close: None,
+        download_meter: Default::default(),
         test_readiness: Some(ReadinessClock::new(None)),
     }
 }
 
 async fn assert_recovered(
+    _heavy: &crate::test_support::HeavyTestPermit,
     fixture: &PrivateFixture,
     mut controller: Controller,
     old: &[(PathBuf, Vec<u8>)],
@@ -4065,6 +4859,7 @@ async fn assert_recovered(
         .unwrap()
         .is_none());
     assert!(!fixture.directory.join(ACTIVE_REQUEST).exists());
+    assert!(!fixture.directory.join(RECOVERY_ATTEMPTS).exists());
     assert_eq!(
         fs::read_to_string(fixture.data.join("previous-starts"))
             .unwrap()
@@ -4088,13 +4883,14 @@ async fn assert_recovered(
 /// so it returns to `restored` and the next run starts the previous release.
 #[tokio::test]
 async fn unspawnable_rollback_start_is_started_by_the_next_run() {
+    let _heavy = crate::test_support::enter_heavy_test().await;
     let RestartScenario {
         fixture,
         mut owner,
         request,
         fetch,
         old,
-    } = restart_scenario(
+    } = restart_scenario(&_heavy,
         |_| "#!/bin/sh\nif [ \"$1\" = --version ]; then printf 'elastos 0.7.1\\n'; exit 0; fi\nprintf 'candidate\\n' >> candidate-starts\n/bin/rm previous-interpreter\nexit 7\n".into(),
         0,
         Some(Duration::from_secs(3)),
@@ -4120,14 +4916,15 @@ async fn unspawnable_rollback_start_is_started_by_the_next_run() {
     assert!(!fixture.data.join("previous-starts").exists());
     symlink("/bin/sh", fixture.data.join("previous-interpreter")).unwrap();
     let controller = retained_controller(&fixture);
-    assert_recovered(&fixture, controller, &old, 1).await;
+    assert_recovered(&_heavy, &fixture, controller, &old, 1).await;
 }
 
 /// A previous start claimed without a process receipt may still have a child, so
 /// recovery keeps every file for operator repair.
 #[tokio::test]
 async fn unreceipted_previous_claim_keeps_recovery_files() {
-    let (fixture, _) = dead_previous_start().await;
+    let _heavy = crate::test_support::enter_heavy_test().await;
+    let (fixture, _) = dead_previous_start(&_heavy).await;
     {
         let transaction = InstallTransaction::acquire(&fixture.data, &fixture.binary).unwrap();
         transaction.retire_previous_start().unwrap();
@@ -4149,10 +4946,11 @@ async fn unreceipted_previous_claim_keeps_recovery_files() {
 
 #[tokio::test]
 async fn home_recovers_the_previous_release_after_its_start_died() {
-    let (fixture, old) = dead_previous_start().await;
+    let _heavy = crate::test_support::enter_heavy_test().await;
+    let (fixture, old) = dead_previous_start(&_heavy).await;
     fs::remove_file(fixture.data.join("previous-fail")).unwrap();
     let controller = retained_controller(&fixture);
-    assert_recovered(&fixture, controller, &old, 2).await;
+    assert_recovered(&_heavy, &fixture, controller, &old, 2).await;
 }
 
 #[test]
@@ -4203,48 +5001,122 @@ fn home_starts_when_record_started_replaces_its_open_journal() {
     result.unwrap();
 }
 
+fn recovery_reset_path(error: &str) -> &Path {
+    let (_, instruction) = error
+        .split_once("After you fix the failure, remove only the file at \"")
+        .expect("the limit message must name the file to remove");
+    let (path, _) = instruction
+        .split_once("\". Then run `elastos home --browser`.")
+        .expect("the limit message must say how to reopen Home");
+    Path::new(path)
+}
+
+#[test]
+fn recovery_attempt_budget_persists_and_is_scoped_to_a_request() {
+    let fixture = PrivateFixture::new();
+    let controller = download_progress_controller(&fixture);
+    let id = "a".repeat(32);
+    for _ in 0..PREVIOUS_START_ATTEMPTS {
+        controller.reserve_previous_start(&id).unwrap();
+    }
+    drop(controller);
+    let mut controller = fixture_controller_from_receipt(&fixture);
+    let error = controller.reserve_previous_start(&id).unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("PreviousStartLimitExceeded"));
+    let path = recovery_reset_path(&message);
+    assert_eq!(path, fixture.directory.join(RECOVERY_ATTEMPTS));
+    assert_eq!(controller.previous_start_count(&"b".repeat(32)).unwrap(), 0);
+    fs::remove_file(path).unwrap();
+    controller.reserve_previous_start(&id).unwrap();
+    assert_eq!(controller.previous_start_count(&id).unwrap(), 1);
+    controller.finish_request().unwrap();
+    assert!(!fixture.directory.join(RECOVERY_ATTEMPTS).exists());
+}
+
 #[tokio::test]
-async fn repeated_previous_start_failure_keeps_recovery_files_and_says_so() {
-    let (fixture, old) = dead_previous_start().await;
+async fn repeated_previous_start_failure_requires_the_owner_to_reset_attempts() {
+    let _heavy = crate::test_support::enter_heavy_test().await;
+    let (fixture, old) = dead_previous_start(&_heavy).await;
     let mut controller = retained_controller(&fixture);
     let error = format!("{:#}", controller.reconcile_pending().await.unwrap_err());
-    assert!(
-        error
-            .contains("The previous Home did not start after 2 attempts. Recovery files are kept.")
-            && error.contains("`elastos home --browser`"),
-        "{error}"
-    );
+    assert!(error.contains("PreviousStartLimitExceeded"), "{error}");
     assert!(controller.child.is_none());
     assert!(InstallTransaction::has_pending_recovery(&fixture.binary));
     assert!(fixture.directory.join(ACTIVE_REQUEST).exists());
+
+    // A fresh controller cannot spend the same request's budget again.
+    fs::remove_file(fixture.data.join("previous-fail")).unwrap();
+    let mut controller = retained_controller(&fixture);
+    let error = format!("{:#}", controller.reconcile_pending().await.unwrap_err());
+    assert!(error.contains("PreviousStartLimitExceeded"), "{error}");
+    assert!(controller.child.is_none());
+    assert!(InstallTransaction::has_pending_recovery(&fixture.binary));
+    assert!(fixture.directory.join(ACTIVE_REQUEST).exists());
+    let log = fs::read_to_string(fixture.directory.join(RUNTIME_LOG)).unwrap();
+    assert_eq!(
+        log.matches("=== Home 0.7.0 rollback start;").count(),
+        PREVIOUS_START_ATTEMPTS,
+        "{log}"
+    );
     assert_eq!(
         fs::read_to_string(fixture.data.join("previous-starts"))
             .unwrap()
             .lines()
             .count(),
-        3
+        PREVIOUS_START_ATTEMPTS,
+        "{log}"
     );
-    let log = fs::read_to_string(fixture.directory.join(RUNTIME_LOG)).unwrap();
-    assert_eq!(log.matches("=== Home 0.7.0 rollback start;").count(), 3);
-    assert_eq!(log.matches("fixture previous start refused").count(), 3);
     for (path, bytes) in &old {
         assert_eq!(&fs::read(path).unwrap(), bytes, "{}", path.display());
     }
-    // Not a dead end: once the cause is gone, the next run recovers.
-    fs::remove_file(fixture.data.join("previous-fail")).unwrap();
+
+    let path = recovery_reset_path(&error);
+    assert_eq!(path, fixture.directory.join(RECOVERY_ATTEMPTS));
+    fs::remove_file(path).unwrap();
     let controller = retained_controller(&fixture);
-    assert_recovered(&fixture, controller, &old, 4).await;
+    assert_recovered(
+        &_heavy,
+        &fixture,
+        controller,
+        &old,
+        PREVIOUS_START_ATTEMPTS + 1,
+    )
+    .await;
 }
 
-// Reach the fixture's real readiness wait, then stop before releasing it.
-// This exercises SIGTERM with no listener and no controller grace-period wait.
-#[tokio::test]
-async fn restart_home_fixture_exits_on_sigterm_before_readiness_release() {
-    let fixture = PrivateFixture::new();
-    fixture.publish_installed_release();
-    let generation = "11223344556677889900aabbccddeeff";
-    let log_path = fixture.directory.join(RUNTIME_LOG);
-    let log = fs::File::create(&log_path).unwrap();
+/// Image `restart_home_fixture` admits. The shell wrapper exports `$0` after the
+/// controller execs the checked bytes. The SIGTERM parent spawns the harness
+/// directly, so it passes that path itself. macOS admits the private exec copy.
+/// Other platforms admit the installed runtime.
+struct RestartFixtureImage {
+    path: PathBuf,
+    #[cfg(target_os = "macos")]
+    _checked: crate::setup::verified_executable::VerifiedExecutable,
+}
+
+fn restart_fixture_image(binary: &Path) -> RestartFixtureImage {
+    #[cfg(target_os = "macos")]
+    {
+        let checksum = format!("sha256:{}", digest(&fs::read(binary).unwrap()));
+        let checked =
+            crate::setup::verified_executable::VerifiedExecutable::prepare(binary, &checksum)
+                .unwrap();
+        let path = checked.exec_path().to_path_buf();
+        RestartFixtureImage {
+            path,
+            _checked: checked,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        RestartFixtureImage {
+            path: binary.to_path_buf(),
+        }
+    }
+}
+
+fn restart_home_fixture_command(data: &Path, generation: &str) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
     command
         .args([
@@ -4256,9 +5128,50 @@ async fn restart_home_fixture_exits_on_sigterm_before_readiness_release() {
             "--ignored",
             "--nocapture",
         ])
-        .current_dir(&fixture.data)
+        .current_dir(data)
         .env("ELASTOS_UPDATE_GENERATION", generation)
-        .env("ELASTOS_UPDATE_RESTART", "1")
+        .env("ELASTOS_UPDATE_RESTART", "1");
+    command
+}
+
+#[tokio::test]
+async fn restart_home_fixture_refuses_missing_role() {
+    let fixture = PrivateFixture::new();
+    let output = restart_home_fixture_command(&fixture.data, "11223344556677889900aabbccddeeff")
+        .env_remove("RESTART_FIXTURE_ROLE")
+        .env_remove("ELASTOS_UPDATE_GENERATION")
+        .output()
+        .await
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stdout}\n{stderr}");
+    assert!(
+        stderr.contains("RESTART_FIXTURE_ROLE is required"),
+        "{stdout}\n{stderr}"
+    );
+}
+
+// Reach the fixture's real readiness wait, then stop before releasing it.
+// This exercises SIGTERM with no listener and no controller grace-period wait.
+#[tokio::test]
+async fn restart_home_fixture_exits_on_sigterm_before_readiness_release() {
+    let _heavy = crate::test_support::enter_heavy_test().await;
+    let fixture = PrivateFixture::new();
+    fixture.publish_installed_release_listing(
+        br#"{"schema":"elastos.components/v1","external":{},"capsules":{},"profiles":{}}"#,
+        json!({"capsule_records": [], "capsule_records_v2": []}),
+    );
+    let generation = "11223344556677889900aabbccddeeff";
+    let log_path = fixture.directory.join(RUNTIME_LOG);
+    let log = fs::File::create(&log_path).unwrap();
+    // Hold the checked image until the child has admitted it. Dropping the
+    // macOS private copy removes the directory the fixture stats.
+    let image = restart_fixture_image(&fixture.binary);
+    let mut command = restart_home_fixture_command(&fixture.data, generation);
+    command
+        .env("RESTART_FIXTURE_ROLE", "candidate")
+        .env("RESTART_FIXTURE_EXECUTABLE", &image.path)
         .stdout(log.try_clone().unwrap())
         .stderr(log);
     let mut child = child::OwnedChild::spawn(&mut command).unwrap();
@@ -4301,6 +5214,35 @@ async fn restart_home_fixture_exits_on_sigterm_before_readiness_release() {
     );
 }
 
+#[cfg(target_os = "macos")]
+fn restart_fixture_uses_installed_image(data: &Path, running: &Path) -> bool {
+    let installed = data.join("installed-runtime");
+    running.file_name() == installed.file_name()
+        && fs::canonicalize(running.parent().unwrap()).unwrap()
+            == fs::canonicalize(installed.parent().unwrap()).unwrap()
+        && fs::metadata(running).unwrap().permissions().mode() & 0o7777 == 0o755
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn linked_previous_restart_requires_installed_path_and_mode() {
+    let fixture = PrivateFixture::new();
+    let alias = fixture.data.join("linked-bin");
+    symlink(&fixture.data, &alias).unwrap();
+    let linked = alias.join("installed-runtime");
+    assert!(restart_fixture_uses_installed_image(&fixture.data, &linked));
+    let copy = restart_fixture_image(&fixture.binary);
+    assert!(!restart_fixture_uses_installed_image(
+        &fixture.data,
+        &copy.path
+    ));
+    fs::set_permissions(&fixture.binary, fs::Permissions::from_mode(0o500)).unwrap();
+    assert!(!restart_fixture_uses_installed_image(
+        &fixture.data,
+        &linked
+    ));
+}
+
 #[tokio::test]
 #[ignore = "real child Home for controller restart failure tests"]
 async fn restart_home_fixture() {
@@ -4308,19 +5250,62 @@ async fn restart_home_fixture() {
         routing::{get, post},
         Json, Router,
     };
+    let role = std::env::var("RESTART_FIXTURE_ROLE").expect("RESTART_FIXTURE_ROLE is required");
+    assert!(
+        matches!(role.as_str(), "candidate" | "previous"),
+        "RESTART_FIXTURE_ROLE must be candidate or previous"
+    );
     let data = std::env::current_dir().unwrap();
     let generation = std::env::var("ELASTOS_UPDATE_GENERATION").unwrap();
     let restarting = std::env::var("ELASTOS_UPDATE_RESTART").unwrap() == "1";
     let setting =
         |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.into());
-    let role = setting("RESTART_FIXTURE_ROLE", "previous");
     let version = setting("RESTART_FIXTURE_VERSION", "0.7.0");
     let delay: u64 = setting("RESTART_FIXTURE_READY_DELAY", "0").parse().unwrap();
     let mut term =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
     child::watch_parent().unwrap();
-    crate::install_transaction::authorize_host_start(&data, &data.join("installed-runtime"))
-        .unwrap();
+    let journal = data.join(".elastos.update-journal.json");
+    if restarting && journal.exists() {
+        // spawn returns before record_started replaces the claim with the child's
+        // PID. Observe that replacement before startup admission reads the journal;
+        // otherwise its open descriptor can be unlinked by the controller.
+        tokio::select! {
+            _ = wait_for_fixture(
+                "controller did not record fixture Home's running PID and generation",
+                || {
+                    fs::read(&journal)
+                        .ok()
+                        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                        .is_some_and(|record| {
+                            let restart = &record["restart"];
+                            restart["generation"].as_str() == Some(generation.as_str())
+                                && restart["pid"].as_u64()
+                                    == Some(u64::from(std::process::id()))
+                                && matches!(
+                                    restart["phase"].as_str(),
+                                    Some("previous_running" | "candidate_running")
+                                )
+                        })
+                },
+            ) => {},
+            _ = term.recv() => return,
+        }
+    }
+    #[cfg(target_os = "macos")]
+    let running = PathBuf::from(std::env::var_os("RESTART_FIXTURE_EXECUTABLE").unwrap());
+    #[cfg(not(target_os = "macos"))]
+    let running = data.join("installed-runtime");
+    #[cfg(target_os = "macos")]
+    if restarting && journal.exists() && role == "previous" {
+        assert!(
+            restart_fixture_uses_installed_image(&data, &running),
+            "Home start differs from the installation retained for recovery."
+        );
+    } else {
+        assert!(crate::setup::verified_executable::private_exec_dir(&running).is_some());
+    }
+    crate::install_transaction::authorize_host_start(&data, &running).unwrap();
     // DID admission reads release signers while the update journal still owns
     // this Home. This restart fixture has no DID row, so it starts no helper.
     if restarting {
@@ -4352,7 +5337,7 @@ async fn restart_home_fixture() {
     )
     .unwrap();
     host_lock.sync_all().unwrap();
-    if restarting {
+    if restarting && journal.exists() {
         OpenOptions::new()
             .append(true)
             .create(true)
@@ -4365,7 +5350,7 @@ async fn restart_home_fixture() {
         eprintln!("fixture previous start refused");
         std::process::exit(9);
     }
-    // Delay only readiness; startup journal reads run concurrently with the controller.
+    // Delay readiness after startup admission observes the controller's running receipt.
     write_private(
         &data.join(format!("readiness-step-{generation}")),
         &if restarting { delay } else { 0 },
@@ -4513,6 +5498,7 @@ fn migration_space_refusal_reuses_only_the_exact_current_signed_controller() {
 
 #[tokio::test]
 async fn stopped_home_with_unreconciled_child_record_reports_failure_and_retains_custody() {
+    let _heavy = crate::test_support::enter_heavy_test().await;
     let fixture = PrivateFixture::new();
     publish_retained_receipt(&fixture);
     crate::sources::save_trusted_sources(&fixture.data, &source_config(&fixture.binary)).unwrap();
@@ -4525,16 +5511,23 @@ async fn stopped_home_with_unreconciled_child_record_reports_failure_and_retains
     let owned = child::OwnedChild::spawn(&mut command).unwrap();
     let pid = owned.pid();
     let birth = process_start(pid).expect("live owned child has a kernel identity");
+    // A record naming the stopped Home is swept once Home is reaped, so the
+    // unreconciled record names a live runtime in its own process group.
+    let mut command = tokio::process::Command::new("/bin/sleep");
+    command.arg("60");
+    let mut runtime = child::OwnedChild::spawn(&mut command).unwrap();
+    let runtime_pid = runtime.pid();
+    let runtime_birth = process_start(runtime_pid).expect("live runtime has a kernel identity");
     let generation = "e".repeat(32);
     let records = fixture
         .data
         .join("gateway-owned-runtimes")
         .join("a".repeat(64));
     fs::create_dir_all(&records).unwrap();
-    let record = records.join(format!("{pid}.json"));
+    let record = records.join(format!("{runtime_pid}.json"));
     write_private(
         &record,
-        &json!({"pid":pid, "process_start":birth,
+        &json!({"pid":runtime_pid, "process_start":runtime_birth,
         "coords_path":fixture.data.join("retained-child-coords.json")}),
     )
     .unwrap();
@@ -4550,6 +5543,7 @@ async fn stopped_home_with_unreconciled_child_record_reports_failure_and_retains
         host_ready: true,
         carrier: None,
         carrier_close: None,
+        download_meter: Default::default(),
         test_readiness: None,
     };
     let stopped = controller.stop_child().await;
@@ -4564,6 +5558,7 @@ async fn stopped_home_with_unreconciled_child_record_reports_failure_and_retains
     assert_eq!(retained.pid(), pid);
     assert!(retained.observed_exit().unwrap().is_some());
     assert!(child::generation_gone(pid, &birth).unwrap());
+    assert!(runtime.observed_exit().unwrap().is_none());
     assert_eq!(fs::read(&record).unwrap(), record_bytes);
     assert_eq!(fs::read(&active).unwrap(), active_bytes);
     assert!(controller.publish_ready_result().is_err());
@@ -4579,9 +5574,12 @@ async fn stopped_home_with_unreconciled_child_record_reports_failure_and_retains
     assert!(queue_update(&fixture.data, next_request).is_err());
     assert!(!fixture.directory.join(REQUEST).exists());
     assert_eq!(fs::read(&active).unwrap(), active_bytes);
-    // Once the test-owned record is reconciled, retry releases the already reaped host.
-    fs::remove_file(&record).unwrap();
+    // Once the recorded runtime is gone, retry sweeps its record and releases
+    // the already reaped host.
+    runtime.stop().await.unwrap();
+    assert!(child::generation_gone(runtime_pid, &runtime_birth).unwrap());
     controller.stop_child().await.unwrap();
+    assert!(!record.exists());
     assert!(controller.child.is_none());
     assert!(!controller.host_ready);
     assert!(controller.generation.is_empty());
@@ -4598,6 +5596,9 @@ struct StagingRestartOwner {
 }
 
 impl crate::update::RestartOwner for StagingRestartOwner {
+    fn download_plan(&self, completed: u64, total: Option<u64>) -> Result<()> {
+        crate::update::RestartOwner::download_plan(&self.controller, completed, total)
+    }
     fn progress(&self, phase: &str, message: &str) -> Result<()> {
         self.controller.publish(phase, message)
     }
@@ -4704,9 +5705,9 @@ async fn home_launch_and_browser_paths_refuse_a_release_whose_record_differs_bef
     .unwrap();
     let did = crate::crypto::encode_signing_key_did(&test_key());
     let record = |size: usize| {
-        crate::capsule_record::signed_record(
+        crate::capsule_record::signed_record_v2(
             &test_key(),
-            json!({"schema":"elastos.capsule.record/v1", "name":"fixture-app", "platform":"*",
+            json!({"schema":"elastos.capsule.record/v2", "bundle_cid": "bafkreid46p2l75p47opclbxhh56vvq2355cg3ohh7ruypnygjuy2p52ibu", "name":"fixture-app", "platform":"*",
                 "capsule_version":null, "sha256":digest(app), "size":size, "cid":raw_cid(app),
                 "release_path":"fixture-app.tar.gz", "signer_did":did}),
         )
@@ -4714,7 +5715,7 @@ async fn home_launch_and_browser_paths_refuse_a_release_whose_record_differs_bef
     let fixture = PrivateFixture::new();
     fixture.publish_installed_release_listing(
         &components,
-        json!({"capsule_records":[record(app.len() + 1)]}),
+        crate::capsule_record::record_release_fields(&test_key(), vec![record(app.len() + 1)]),
     );
     // The refusal names the record, so it comes before any Carrier fetch.
     let error =
@@ -4740,7 +5741,7 @@ async fn home_launch_and_browser_paths_refuse_a_release_whose_record_differs_bef
     let fixture = PrivateFixture::new();
     fixture.publish_installed_release_listing(
         &components,
-        json!({"capsule_records":[record(app.len())]}),
+        crate::capsule_record::record_release_fields(&test_key(), vec![record(app.len())]),
     );
     let admitted = crate::setup::admit_installed_components(
         &fixture.data,
@@ -4870,11 +5871,113 @@ fn host_start_signed_reader_refuses_unclaimed_or_invalid_installations() {
     );
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn installed_private_exec_copy_update_rollback_and_recovery_pass_host_start() {
+    use crate::install_transaction::authorize_host_start_with_generation;
+    use crate::setup::verified_executable::VerifiedExecutable;
+
+    let fixture = PrivateFixture::new();
+    fixture.publish_installed_release();
+    publish_retained_receipt(&fixture);
+    let mut writer = prepare_host_fence_release(&fixture, &fixture.binary, true);
+    writer.commit_checked(|| Ok(())).unwrap();
+    let mut previous_generation = None;
+    for journey in ["update", "rollback", "recovery"] {
+        let claim = writer.claim_start(journey != "update").unwrap();
+        let expected = format!("sha256:{}", digest(&fs::read(&fixture.binary).unwrap()));
+        let held = VerifiedExecutable::prepare(&fixture.binary, &expected).unwrap();
+        assert_ne!(held.exec_path(), fixture.binary);
+        assert_eq!(
+            fs::metadata(held.exec_path()).unwrap().mode() & 0o777,
+            0o500
+        );
+        authorize_host_start_with_generation(
+            &fixture.data,
+            held.exec_path(),
+            Some(&claim.generation),
+            std::process::id(),
+        )
+        .unwrap_or_else(|error| panic!("{journey}: {error:#}"));
+        assert!(authorize_host_start_with_generation(
+            &fixture.data,
+            held.exec_path(),
+            previous_generation.as_deref(),
+            std::process::id(),
+        )
+        .is_err());
+        // A private directory grants location ownership, not byte authority.
+        fs::set_permissions(held.exec_path(), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(held.exec_path(), b"replacement image").unwrap();
+        fs::set_permissions(held.exec_path(), fs::Permissions::from_mode(0o500)).unwrap();
+        let error = authorize_host_start_with_generation(
+            &fixture.data,
+            held.exec_path(),
+            Some(&claim.generation),
+            std::process::id(),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("claimed Runtime binary changed"),
+            "{error:#}"
+        );
+        writer
+            .record_started(
+                &claim.generation,
+                std::process::id(),
+                "fixture birth".into(),
+            )
+            .unwrap();
+        match journey {
+            "update" => writer.restore_for_restart().unwrap(),
+            "rollback" => {
+                writer.retire_previous_start().unwrap();
+                drop(writer);
+                writer = InstallTransaction::acquire(&fixture.data, &fixture.binary).unwrap();
+            }
+            "recovery" => {
+                let journal_name = ".elastos.update-journal.json";
+                let mut copy_journal: Value =
+                    read_private_json(&fixture.data.join(journal_name)).unwrap();
+                writer
+                    .record_ready(&claim.generation, std::process::id())
+                    .unwrap();
+                writer.finish_restart().unwrap();
+                // Only the installation's journal can admit a private copy.
+                let unowned = VerifiedExecutable::prepare(&fixture.binary, &expected).unwrap();
+                copy_journal["binary_basename"] = json!("executable");
+                write_private(
+                    &unowned.exec_path().parent().unwrap().join(journal_name),
+                    &copy_journal,
+                )
+                .unwrap();
+                let error = authorize_host_start_with_generation(
+                    &fixture.data,
+                    unowned.exec_path(),
+                    Some(&claim.generation),
+                    std::process::id(),
+                )
+                .unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("differs from the installation retained"),
+                    "{error:#}"
+                );
+            }
+            _ => unreachable!(),
+        }
+        previous_generation = Some(claim.generation);
+    }
+    assert_no_recovery_files(&fixture);
+}
+
 /// A claimed update restart reads its signed pair while that update's own
 /// private scratch folders still sit beside it in `installation/`. Nothing
 /// else is admitted there, and without a claimed restart the folders refuse.
 #[tokio::test]
 async fn host_start_reader_admits_only_the_claimed_updates_private_scratch_folders() {
+    let _heavy = crate::test_support::enter_heavy_test().await;
     let installation = |fixture: &PrivateFixture| fixture.data.join("installation");
     let read = |fixture: &PrivateFixture, generation: Option<&str>, pid: u32| {
         let source = crate::setup::installed_release_source(&fixture.data)
@@ -4910,7 +6013,7 @@ async fn host_start_reader_admits_only_the_claimed_updates_private_scratch_folde
     }
 
     // (a) The real update's restart hop leaves both folders until finalize.
-    let (fixture, _) = dead_previous_start().await;
+    let (fixture, _) = dead_previous_start(&_heavy).await;
     let record = InstallTransaction::acquire(&fixture.data, &fixture.binary)
         .unwrap()
         .restart_record()
@@ -4969,9 +6072,9 @@ fn installed_release_signers_name_only_rows_their_signed_record_matches() {
     .unwrap();
     let did = crate::crypto::encode_signing_key_did(&test_key());
     let record = |size: usize| {
-        crate::capsule_record::signed_record(
+        crate::capsule_record::signed_record_v2(
             &test_key(),
-            json!({"schema":"elastos.capsule.record/v1", "name":"fixture-app", "platform":"*",
+            json!({"schema":"elastos.capsule.record/v2", "bundle_cid": "bafkreid46p2l75p47opclbxhh56vvq2355cg3ohh7ruypnygjuy2p52ibu", "name":"fixture-app", "platform":"*",
                 "capsule_version":null, "sha256":digest(app), "size":size, "cid":raw_cid(app),
                 "release_path":"fixture-app.tar.gz", "signer_did":did}),
         )
@@ -4981,41 +6084,55 @@ fn installed_release_signers_name_only_rows_their_signed_record_matches() {
     assert!(crate::setup::installed_release_signers(&fixture.data)
         .unwrap()
         .is_empty());
-    // Nor does a release that lists no records.
+    // A signed release needs records before it can name any signer.
     fixture.publish_installed_release_listing(&components, json!({}));
-    assert!(crate::setup::installed_release_signers(&fixture.data)
-        .unwrap()
-        .is_empty());
+    assert!(crate::setup::installed_release_signers(&fixture.data).is_err());
 
     let fixture = PrivateFixture::new();
     fixture.publish_installed_release_listing(
         &components,
-        json!({"capsule_records":[record(app.len())]}),
+        crate::capsule_record::record_release_fields(&test_key(), vec![record(app.len())]),
     );
     assert_eq!(
         crate::setup::installed_release_signers(&fixture.data).unwrap(),
         std::collections::BTreeMap::from([("fixture-app".to_owned(), did.clone())])
     );
 
+    // A signed record also requires the archive CID on its components row.
+    let fixture = PrivateFixture::new();
+    let mut missing_cid: Value = serde_json::from_slice(&components).unwrap();
+    missing_cid["external"]["fixture-app"]["platforms"]["*"]
+        .as_object_mut()
+        .unwrap()
+        .remove("cid");
+    fixture.publish_installed_release_listing(
+        &serde_json::to_vec(&missing_cid).unwrap(),
+        crate::capsule_record::record_release_fields(&test_key(), vec![record(app.len())]),
+    );
+    assert!(crate::setup::installed_release_signers(&fixture.data).is_err());
+
     // A record that differs from its row names nobody.
     let fixture = PrivateFixture::new();
     fixture.publish_installed_release_listing(
         &components,
-        json!({"capsule_records":[record(app.len() + 1)]}),
+        crate::capsule_record::record_release_fields(&test_key(), vec![record(app.len() + 1)]),
     );
     assert!(crate::setup::installed_release_signers(&fixture.data).is_err());
 
     // Nor does a record signed by a key the Home does not trust.
     let fixture = PrivateFixture::new();
     let other = ed25519_dalek::SigningKey::from_bytes(&[44; 32]);
-    let foreign = crate::capsule_record::signed_record(
+    let foreign = crate::capsule_record::signed_record_v2(
         &other,
-        json!({"schema":"elastos.capsule.record/v1", "name":"fixture-app", "platform":"*",
+        json!({"schema":"elastos.capsule.record/v2", "bundle_cid": "bafkreid46p2l75p47opclbxhh56vvq2355cg3ohh7ruypnygjuy2p52ibu", "name":"fixture-app", "platform":"*",
             "capsule_version":null, "sha256":digest(app), "size":app.len(), "cid":raw_cid(app),
             "release_path":"fixture-app.tar.gz",
             "signer_did":crate::crypto::encode_signing_key_did(&other)}),
     );
-    fixture.publish_installed_release_listing(&components, json!({"capsule_records":[foreign]}));
+    fixture.publish_installed_release_listing(
+        &components,
+        crate::capsule_record::record_release_fields(&test_key(), vec![foreign]),
+    );
     assert!(crate::setup::installed_release_signers(&fixture.data).is_err());
 }
 
@@ -5035,6 +6152,7 @@ async fn staged_support_skips_linux_only_home_component_on_darwin() {
         host_ready: false,
         carrier: None,
         carrier_close: None,
+        download_meter: Default::default(),
         test_readiness: None,
     };
     let components = serde_json::to_vec(&json!({
@@ -5055,7 +6173,10 @@ async fn staged_support_skips_linux_only_home_component_on_darwin() {
         &fs::read(fixture.data.join("components.json")).unwrap(),
         &components,
         "darwin-arm64",
-        &crate::capsule_record::UpdateRecords::default(),
+        &crate::capsule_record::UpdateRecords {
+            installed: None,
+            next: crate::capsule_record::test_release_admission(&components, 71),
+        },
         &fetch,
         &mut owner,
     )
@@ -5080,6 +6201,7 @@ async fn staged_support_replaces_a_component_left_by_an_interrupted_undo() {
         host_ready: false,
         carrier: None,
         carrier_close: None,
+        download_meter: Default::default(),
         test_readiness: None,
     };
     // The description is unchanged; the installed bytes are another release's.
@@ -5107,7 +6229,10 @@ async fn staged_support_replaces_a_component_left_by_an_interrupted_undo() {
         &components,
         &components,
         &crate::setup::detect_platform(),
-        &crate::capsule_record::UpdateRecords::default(),
+        &crate::capsule_record::UpdateRecords {
+            installed: None,
+            next: crate::capsule_record::test_release_admission(&components, 71),
+        },
         &fetch,
         &mut owner,
     )
@@ -5181,7 +6306,11 @@ async fn system_update_and_undo_repair_the_installed_release_before_admission() 
         let result = admit_for_update(&fixture.data, &fixture.binary, &source, &fetch).await;
         if let Some((endpoint, serving)) = server {
             endpoint.close().await;
-            assert_eq!(serving.await.unwrap(), [raw_cid(&provider)]);
+            // Repair downloads the provider, then checks the signed record by the same CID.
+            assert_eq!(
+                serving.await.unwrap(),
+                [raw_cid(&provider), raw_cid(&provider)]
+            );
         }
         if offline {
             let error = result.unwrap_err();
@@ -5333,8 +6462,8 @@ async fn stage_before_stop_preserves_home_on_fetch_or_verify_failure_and_restart
             flate2::Compression::fast(),
         ));
         for (name, bytes) in [
-            ("capsule.json", new_app.as_slice()),
-            ("payload.bin", b"app".as_slice()),
+            ("fixture-app/capsule.json", new_app.as_slice()),
+            ("fixture-app/payload.bin", b"app".as_slice()),
         ] {
             let mut header = tar::Header::new_gnu();
             header.set_size(bytes.len() as u64);
@@ -5344,9 +6473,6 @@ async fn stage_before_stop_preserves_home_on_fetch_or_verify_failure_and_restart
         }
         let app = archive.into_inner().unwrap().finish().unwrap();
         let mut old_value: Value = serde_json::from_slice(&manifest(b"old support")).unwrap();
-        old_value["capsules"]["fixture-app"] = json!({
-            "cid":raw_cid(b"old app"), "sha256":digest(b"old app"), "size":7
-        });
         let candidate_support = if outcome.starts_with("moved") {
             PathBuf::from("bin/new-parent/fixture-provider")
         } else if outcome.starts_with("bundle") {
@@ -5356,11 +6482,19 @@ async fn stage_before_stop_preserves_home_on_fetch_or_verify_failure_and_restart
         };
         let mut value: Value = serde_json::from_slice(&manifest(b"new support")).unwrap();
         if outcome.starts_with("optional") {
+            // A records release signs every row that has a release path, including
+            // an optional support file the planner leaves unfetched while it is absent.
+            let optional_bytes = b"optional support".as_slice();
             let optional = json!({
-                "install_path":"libexec/optional/v2/runner",
-                "platforms":{(crate::setup::detect_platform()):{
-                    "release_path":"optional", "cid":raw_cid(b"optional support"), "checksum":format!("sha256:{}", digest(b"optional support"))
-                }}
+                "install_path": "libexec/optional/v2/runner",
+                "platforms": {
+                    (crate::setup::detect_platform()): {
+                        "release_path": "optional",
+                        "cid": raw_cid(optional_bytes),
+                        "checksum": format!("sha256:{}", digest(optional_bytes)),
+                        "size": optional_bytes.len()
+                    }
+                }
             });
             if outcome == "optional moved restored" {
                 old_value["external"]["optional"] = optional.clone();
@@ -5396,15 +6530,13 @@ async fn stage_before_stop_preserves_home_on_fetch_or_verify_failure_and_restart
         } else {
             b"new support".to_vec()
         };
-        if outcome.starts_with("support path") {
-            // Only a descriptor without a signed CID is fetched by release name.
-            value["external"]["fixture-provider"]["platforms"][crate::setup::detect_platform()]
-                .as_object_mut()
-                .unwrap()
-                .remove("cid");
-        }
-        value["capsules"]["fixture-app"] = json!({
-            "cid":raw_cid(&app), "sha256":digest(&app), "size":app.len()
+        value["external"]["fixture-app"] = json!({
+            "install_path":"capsules/fixture-app",
+            "platforms":{(crate::setup::detect_platform()):{
+                "release_path":"fixture-app.tar.gz", "cid":raw_cid(&app),
+                "checksum":format!("sha256:{}", digest(&app)), "size":app.len(),
+                "extract_path":"fixture-app"
+            }}
         });
         if outcome == "missing checksum" {
             value["external"]["fixture-provider"]["platforms"][crate::setup::detect_platform()]
@@ -5449,11 +6581,37 @@ async fn stage_before_stop_preserves_home_on_fetch_or_verify_failure_and_restart
         };
         let descriptor =
             |bytes: &[u8]| json!({"cid":raw_cid(bytes),"sha256":digest(bytes),"size":bytes.len()});
+        let app_bundle = {
+            let scratch = tempfile::tempdir().unwrap();
+            tar::Archive::new(flate2::read::GzDecoder::new(app.as_slice()))
+                .unpack(scratch.path())
+                .unwrap();
+            let folder = scratch.path().join("fixture-app");
+            fs::write(folder.join(".elastos-cid"), format!("{}\n", raw_cid(&app))).unwrap();
+            fs::write(
+                folder.join(".elastos-artifact-sha256"),
+                format!("{}\n", digest(&app)),
+            )
+            .unwrap();
+            elastos_bundle_identity::folder_cid_within(
+                &folder,
+                crate::bundle_admission::BUNDLE_WALK_BUDGET,
+            )
+            .unwrap()
+            .to_string()
+        };
         let release = signed(
-            json!({
-                "schema":"elastos.release/v1","version":"0.7.1","channel":"stable",
-                "platforms":{(crate::update::detect_release_platform()):{"binary":descriptor(binary),"components":descriptor(&components)}}
-            }),
+            crate::capsule_record::with_record_fields(
+                json!({
+                    "schema":"elastos.release/v1","version":"0.7.1","channel":"stable",
+                    "platforms":{(crate::update::detect_release_platform()):{"binary":descriptor(binary),"components":descriptor(&components)}}
+                }),
+                crate::capsule_record::records_matching_components_with(
+                    &components,
+                    &test_key(),
+                    |name, _| (name == "fixture-app").then(|| app_bundle.clone()),
+                ),
+            ),
             "elastos.release.v1",
         );
         let head = signed(
@@ -5494,6 +6652,7 @@ async fn stage_before_stop_preserves_home_on_fetch_or_verify_failure_and_restart
                 host_ready: true,
                 carrier: None,
                 carrier_close: None,
+                download_meter: Default::default(),
                 test_readiness: None,
             },
             host: Some(
@@ -5512,16 +6671,13 @@ async fn stage_before_stop_preserves_home_on_fetch_or_verify_failure_and_restart
         let data = fixture.data.clone();
         let original_binary = fixture.binary.clone();
         let binary_cid = raw_cid(binary);
-        let support_cid = if outcome.starts_with("support path") {
-            "release-path:fixture-provider".into()
-        } else {
-            raw_cid(&support)
-        };
+        let support_cid = raw_cid(&support);
         let head_cid = request.head_cid.clone();
         let release_cid = request.release_cid.clone();
         let components_cid = raw_cid(&components);
         let app_cid = raw_cid(&app);
         let original_sources = fs::read(fixture.data.join("sources.json")).unwrap();
+        let expected_total = (binary.len() + components.len() + support.len() + app.len()) as u64;
         let items = std::collections::BTreeMap::from([
             (request.head_cid.clone(), head),
             (request.release_cid.clone(), release),
@@ -5582,9 +6738,8 @@ async fn stage_before_stop_preserves_home_on_fetch_or_verify_failure_and_restart
                 if binary_fetch || support_fetch || app_fetch {
                     let status = status(&data)?.unwrap();
                     assert_eq!(status.phase, "downloading");
-                    assert_eq!(status.message, format!(
-                        "Downloading the update ({} B). Home restarts when the update is ready.", bytes.len()
-                    ));
+                    assert_eq!(status.message, crate::update::DOWNLOAD_MESSAGE);
+                    assert_eq!(status.total_bytes, Some(expected_total), "one signed-size plan for binary, components, support and cached app: {outcome}");
                 }
                 if outcome.ends_with("fetch") && failure_target {
                     return Err(crate::update::UpdateSourceUnavailable.into());
@@ -5640,8 +6795,8 @@ async fn stage_before_stop_preserves_home_on_fetch_or_verify_failure_and_restart
                 .unwrap();
             }
         } else if outcome.ends_with("restored") {
-            assert!(result.is_err());
-            assert_eq!((owner.stops, owner.starts), (2, 2));
+            assert!(result.is_err(), "{outcome}");
+            assert_eq!((owner.stops, owner.starts), (2, 2), "{outcome}");
             assert_eq!(status.phase, "restored");
             assert!(owner.controller.child.is_some(), "previous Home is running");
             if outcome.starts_with("optional") {
@@ -5681,9 +6836,13 @@ async fn stage_before_stop_preserves_home_on_fetch_or_verify_failure_and_restart
                 original_sources
             );
             if outcome.ends_with("fetch") {
-                assert!(status
-                    .message
-                    .contains("Connect to the internet and select Update again."));
+                assert!(
+                    status
+                        .message
+                        .contains("Connect to the internet and select Update again."),
+                    "{outcome}: {}",
+                    status.message
+                );
                 assert!(!fixture.directory.join(REFUSED).exists(), "{outcome}");
             }
             if [
@@ -5770,6 +6929,1397 @@ async fn stage_before_stop_preserves_home_on_fetch_or_verify_failure_and_restart
 
 #[tokio::test]
 async fn system_update_fetches_the_pinned_network_before_stop_and_joins_after_activation() {
+    restarting_network_update(false).await;
+}
+
+#[tokio::test]
+async fn system_update_with_symlinked_binary_parent() {
+    restarting_network_update(true).await;
+}
+
+#[test]
+fn linked_path_helper_linked_parent() {
+    let fixture = PrivateFixture::new();
+    let parent = fixture.data.join("linked-parent");
+    symlink(&fixture.data, &parent).unwrap();
+    let linked = parent.join("installed-runtime");
+    for (saved, current) in [(&fixture.binary, &linked), (&linked, &fixture.binary)] {
+        assert_eq!(
+            installed_runtime(saved.to_str().unwrap(), Ok(current.clone())),
+            Some(fixture.binary.clone())
+        );
+    }
+}
+
+#[test]
+fn linked_path_helper_link_from_elsewhere() {
+    let fixture = PrivateFixture::new();
+    fs::create_dir(fixture.data.join("elsewhere")).unwrap();
+    let linked = fixture.data.join("elsewhere/runtime");
+    symlink(&fixture.binary, &linked).unwrap();
+    assert_eq!(
+        installed_runtime(fixture.binary.to_str().unwrap(), Ok(linked)),
+        Some(fixture.binary.clone())
+    );
+}
+
+#[test]
+fn linked_path_helper_refuses_a_hard_link_at_another_path() {
+    let fixture = PrivateFixture::new();
+    let other = fixture.data.join("hard-link");
+    fs::hard_link(&fixture.binary, &other).unwrap();
+    assert_eq!(
+        installed_runtime(fixture.binary.to_str().unwrap(), Ok(other)),
+        None
+    );
+}
+
+#[test]
+fn linked_path_helper_normalizes_parent_segments() {
+    let fixture = PrivateFixture::new();
+    fs::create_dir(fixture.data.join("child")).unwrap();
+    let dotted = fixture.data.join("child/../installed-runtime");
+    assert_eq!(
+        installed_runtime(fixture.binary.to_str().unwrap(), Ok(dotted)),
+        Some(fixture.binary.clone())
+    );
+}
+
+#[test]
+fn linked_path_helper_missing_saved_path_keeps_controller_off() {
+    let fixture = PrivateFixture::new();
+    assert_eq!(
+        installed_runtime(
+            fixture.data.join("missing").to_str().unwrap(),
+            Ok(fixture.binary.clone())
+        ),
+        None
+    );
+    assert_eq!(installed_runtime("", Ok(fixture.binary.clone())), None);
+}
+
+#[test]
+fn linked_path_helper_unresolvable_current_keeps_controller_off() {
+    let fixture = PrivateFixture::new();
+    assert_eq!(
+        installed_runtime(
+            fixture.binary.to_str().unwrap(),
+            Ok(fixture.data.join("missing"))
+        ),
+        None
+    );
+    assert_eq!(
+        installed_runtime(
+            fixture.binary.to_str().unwrap(),
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        ),
+        None
+    );
+    let inaccessible = fixture.data.join("unsearchable");
+    fs::create_dir(&inaccessible).unwrap();
+    fixture.file(&inaccessible.join("runtime"), b"fixture", 0o755);
+    fs::set_permissions(&inaccessible, fs::Permissions::from_mode(0o0)).unwrap();
+    let decision = installed_runtime(
+        inaccessible.join("runtime").to_str().unwrap(),
+        Ok(fixture.binary.clone()),
+    );
+    fs::set_permissions(&inaccessible, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(decision, None);
+}
+
+// The integration runner passes its outer selection. Direct library runs have
+// no prebuilt binary guarantee and use package shape when the variable is unset.
+fn linked_workspace_shape() -> bool {
+    std::env::var("ELASTOS_LINKED_JOURNEYS_SHAPE").as_deref() == Ok("workspace")
+}
+
+// The outer cargo test and this example must select the same compile units.
+// `cargo test` uses the test profile. `cargo build` defaults to dev, and a
+// package-scoped example resolves a smaller feature set than
+// `cargo test --workspace`. Either difference is a new serde_json unit: Cargo
+// compiles it, and the freshness check rejects that build. The example
+// therefore uses the test profile and, on the workspace lane, `--workspace`.
+// Directories and compiler flags are inherited, so the units stay in the
+// build directory the outer test already filled.
+// Use the compiled lane's features: CARGO_FEATURE_* is only set for build scripts.
+fn linked_cargo_command(
+    ready_binary: bool,
+    workspace: bool,
+    profile: &OsStr,
+) -> std::process::Command {
+    let mut command = std::process::Command::new(env!("CARGO"));
+    command.arg(if ready_binary { "test" } else { "build" });
+    command
+        .arg("--manifest-path")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join(if workspace {
+            "../../Cargo.toml"
+        } else {
+            "Cargo.toml"
+        }));
+    if workspace {
+        // Include every workspace member so resolver 2 enables the same dev
+        // features the outer `cargo test --workspace` already compiled.
+        command.arg("--workspace");
+        if ready_binary {
+            command.arg("--no-run");
+        } else {
+            command.args(["--example", "linked_start_fixture"]);
+        }
+    } else if ready_binary {
+        command.args(["-p", "elastos-server", "--bin", "elastos", "--no-run"]);
+    } else {
+        command.args(["-p", "elastos-server", "--example", "linked_start_fixture"]);
+    }
+    command
+        .args([
+            "--message-format=json",
+            "--locked",
+            "--offline",
+            "--jobs",
+            "1",
+        ])
+        .env_remove("CARGO_MAKEFLAGS")
+        .env_remove("MAKEFLAGS")
+        .env_remove("MFLAGS");
+    // Cargo's package/build-script context describes this test, not the next
+    // build. ring tracks these variables and otherwise flips its fingerprint
+    // between outer and nested Cargo even when features and flags are equal.
+    for key in [
+        "CARGO_MANIFEST_DIR",
+        "CARGO_MANIFEST_PATH",
+        "CARGO_MANIFEST_LINKS",
+        "CARGO_CRATE_NAME",
+        "CARGO_BIN_NAME",
+        "CARGO_PRIMARY_PACKAGE",
+        "CARGO_TARGET_TMPDIR",
+        "OUT_DIR",
+    ] {
+        command.env_remove(key);
+    }
+    for (key, _) in std::env::vars_os() {
+        let name = key.to_string_lossy();
+        if ["CARGO_PKG_", "CARGO_CFG_", "CARGO_FEATURE_"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        {
+            command.env_remove(key);
+        }
+    }
+
+    if !cfg!(feature = "product-bundle") {
+        command.arg("--no-default-features");
+    }
+    if cfg!(feature = "prototype-agents") {
+        command.args([
+            "--features",
+            if workspace {
+                "elastos-server/prototype-agents"
+            } else {
+                "prototype-agents"
+            },
+        ]);
+    }
+    if !ready_binary && profile == "debug" {
+        // `cargo build` would otherwise select dev. The harness directory
+        // `debug` is the test profile's output directory.
+        command.args(["--profile", "test"]);
+    } else if profile != "debug" {
+        command.arg("--profile").arg(profile);
+    }
+    eprintln!("nested fixture Cargo: {command:?}; profile={profile:?}");
+    for key in [
+        "CARGO_TARGET_DIR",
+        "CARGO_BUILD_TARGET_DIR",
+        "CARGO_BUILD_BUILD_DIR",
+        "RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "CARGO_INCREMENTAL",
+        "RUSTC_WRAPPER",
+    ] {
+        let pinned = command
+            .get_envs()
+            .find(|(name, _)| *name == key)
+            .map(|(_, value)| value.map(OsString::from));
+        match pinned {
+            Some(value) => eprintln!("{key}={value:?} (command)"),
+            None => eprintln!("{key}={:?}", std::env::var_os(key)),
+        }
+    }
+    command
+}
+
+#[test]
+fn linked_cargo_commands_match_workspace_lane() {
+    for (ready_binary, workspace) in [(true, true), (true, false), (false, true), (false, false)] {
+        let command = linked_cargo_command(ready_binary, workspace, OsStr::new("debug"));
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_str().unwrap())
+            .collect();
+        assert_eq!(args[0], if ready_binary { "test" } else { "build" });
+        for flag in ["--locked", "--offline"] {
+            assert!(args.contains(&flag), "{args:?}");
+        }
+        let manifest = args
+            .windows(2)
+            .find(|pair| pair[0] == "--manifest-path")
+            .expect("manifest path")[1];
+        assert_eq!(
+            Path::new(manifest).ends_with("elastos-server/Cargo.toml"),
+            !workspace,
+            "{manifest}"
+        );
+        for context in ["CARGO_MANIFEST_DIR", "CARGO_PKG_NAME", "OUT_DIR"] {
+            assert!(command
+                .get_envs()
+                .any(|(key, value)| key == context && value.is_none()));
+        }
+        assert_eq!(args.contains(&"--workspace"), workspace);
+        assert_eq!(args.contains(&"--example"), !ready_binary);
+        assert_eq!(args.contains(&"-p"), !workspace);
+        assert_eq!(args.contains(&"--no-run"), ready_binary);
+        assert_eq!(args.contains(&"--bin"), ready_binary && !workspace);
+        assert!(
+            !args.contains(&"-C") && !args.contains(&"strip=debuginfo"),
+            "example rustc flags would be a different unit from the outer test: {args:?}"
+        );
+        assert_eq!(
+            args.contains(&"--no-default-features"),
+            !cfg!(feature = "product-bundle")
+        );
+        let feature = if workspace {
+            "elastos-server/prototype-agents"
+        } else {
+            "prototype-agents"
+        };
+        assert_eq!(
+            args.windows(2).any(|pair| pair == ["--features", feature]),
+            cfg!(feature = "prototype-agents")
+        );
+        // A debug harness is the test profile. `cargo test` selects it by
+        // default; `cargo build` must name it or it selects dev.
+        assert_eq!(
+            args.windows(2).any(|pair| pair == ["--profile", "test"]),
+            !ready_binary,
+            "{args:?}"
+        );
+        let env_value = |command: &std::process::Command, name| {
+            command
+                .get_envs()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.map(PathBuf::from))
+        };
+        assert!(command
+            .get_envs()
+            .any(|(key, value)| key == "MAKEFLAGS" && value.is_none()));
+        for name in [
+            "CARGO_TARGET_DIR",
+            "CARGO_BUILD_BUILD_DIR",
+            "CARGO_BUILD_TARGET_DIR",
+            "RUSTFLAGS",
+            "CARGO_ENCODED_RUSTFLAGS",
+            "RUSTC_WRAPPER",
+        ] {
+            assert_eq!(
+                env_value(&command, name),
+                None,
+                "{name} must be inherited so the example reuses the outer units"
+            );
+        }
+        let custom = linked_cargo_command(ready_binary, workspace, OsStr::new("release"));
+        let args: Vec<_> = custom.get_args().collect();
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == [OsStr::new("--profile"), OsStr::new("release")]));
+        assert!(!args
+            .windows(2)
+            .any(|pair| pair == [OsStr::new("--profile"), OsStr::new("test")]));
+    }
+}
+
+fn linked_dependencies_are_fresh(output: &std::process::Output) -> bool {
+    !String::from_utf8_lossy(&output.stdout).lines().any(|line| {
+        serde_json::from_str::<Value>(line)
+            .ok()
+            .is_some_and(|message| {
+                message["reason"] == "compiler-artifact"
+                    && message["target"]["name"] != "linked_start_fixture"
+                    && message["fresh"].as_bool() != Some(true)
+            })
+    })
+}
+
+fn assert_linked_dependencies_fresh(output: &std::process::Output) {
+    // Cargo prints "Compiling elastos-server" for the small example itself, too.
+    // JSON distinguishes that expected rebuild (fixture settings change) from
+    // rebuilding the large library or test executables we intend to reuse.
+    for message in String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+    {
+        if message["reason"] == "compiler-artifact"
+            && message["target"]["name"] != "linked_start_fixture"
+        {
+            assert_eq!(
+                message["fresh"].as_bool(),
+                Some(true),
+                "linked fixture rebuilt a dependency: {message}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+}
+
+#[test]
+fn linked_freshness_check_accepts_example_rebuild_but_rejects_library_rebuild() {
+    use std::os::unix::process::ExitStatusExt;
+    let output = |name: &str, fresh: bool| std::process::Output {
+        status: std::process::ExitStatus::from_raw(0),
+        stdout: serde_json::to_vec(&json!({
+            "reason": "compiler-artifact",
+            "target": { "name": name },
+            "fresh": fresh,
+        }))
+        .unwrap(),
+        stderr: Vec::new(),
+    };
+    assert_linked_dependencies_fresh(&output("linked_start_fixture", false));
+    assert!(linked_dependencies_are_fresh(&output(
+        "linked_start_fixture",
+        false
+    )));
+    for name in [
+        "elastos_server",
+        "elastos_runtime",
+        "elastos_provider_fence",
+        "ring",
+        "rustls",
+        "serde_json",
+    ] {
+        assert_linked_dependencies_fresh(&output(name, true));
+        assert!(linked_dependencies_are_fresh(&output(name, true)));
+        assert!(!linked_dependencies_are_fresh(&output(name, false)));
+        assert!(std::panic::catch_unwind(|| {
+            assert_linked_dependencies_fresh(&output(name, false));
+        })
+        .is_err());
+    }
+}
+
+fn linked_ready_test_binary(
+    repository: &Path,
+    workspace: bool,
+    profile: &OsStr,
+) -> &'static PathBuf {
+    static BINARY: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BINARY.get_or_init(|| {
+        if let Some(executable) = std::env::var_os("ELASTOS_LINKED_READY_TEST_EXE") {
+            let executable = PathBuf::from(executable);
+            assert!(
+                executable.is_absolute() && executable.is_file(),
+                "invalid ready test executable: {executable:?}"
+            );
+            return executable;
+        }
+        let output = linked_cargo_command(true, workspace, profile)
+            .current_dir(repository)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        print!("{}", String::from_utf8_lossy(&output.stderr));
+        if workspace {
+            assert_linked_dependencies_fresh(&output);
+        }
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find_map(|message| {
+                if message["reason"] == "compiler-artifact"
+                    && message["target"]["name"] == "elastos"
+                    && message["profile"]["test"].as_bool() == Some(true)
+                {
+                    message["executable"].as_str().map(PathBuf::from)
+                } else {
+                    None
+                }
+            })
+            .expect("Cargo built the real ready-callback test binary")
+    })
+}
+
+struct LinkedExampleRequest<'a> {
+    repository: &'a Path,
+    workspace: bool,
+    profile: &'a OsStr,
+    harness: &'a Path,
+    version: &'a str,
+    role: &'a str,
+    controller_test: &'a str,
+    home_test: &'a str,
+}
+
+impl LinkedExampleRequest<'_> {
+    fn output(&self) -> std::process::Output {
+        let ready = linked_ready_test_binary(self.repository, self.workspace, self.profile);
+        let output = linked_cargo_command(false, self.workspace, self.profile)
+            .current_dir(self.repository)
+            .env("ELASTOS_LINKED_FIXTURE_READY_TEST_EXE", ready)
+            .env("ELASTOS_LINKED_FIXTURE_VERSION", self.version)
+            .env("ELASTOS_LINKED_FIXTURE_ROLE", self.role)
+            .env("ELASTOS_LINKED_FIXTURE_TEST_EXE", self.harness)
+            .env(
+                "ELASTOS_LINKED_FIXTURE_CONTROLLER_TEST",
+                self.controller_test,
+            )
+            .env("ELASTOS_LINKED_FIXTURE_HOME_TEST", self.home_test)
+            .output()
+            .unwrap();
+        print!("{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if self.workspace {
+            assert_linked_dependencies_fresh(&output);
+        }
+        output
+    }
+}
+
+/// Cargo reports the candidate native executable. Omit debug information so
+/// its signed payload fits the same Carrier content bound as a release.
+fn linked_start_binary(directory: &Path, version: &str, role: &str) -> Vec<u8> {
+    static BUILD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _build = BUILD.lock().unwrap_or_else(|error| error.into_inner());
+    let workspace = linked_workspace_shape();
+    let harness = std::env::current_exe().unwrap();
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(3)
+        .unwrap();
+    let profile = harness
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .file_name()
+        .unwrap();
+    let test = |name: &str| format!("{}::{name}", module_path!().split_once("::").unwrap().1);
+    let controller_test = test("linked_start_controller_fixture");
+    let home_test = test("restart_home_fixture");
+    let output = LinkedExampleRequest {
+        repository,
+        workspace,
+        profile,
+        harness: &harness,
+        version,
+        role,
+        controller_test: &controller_test,
+        home_test: &home_test,
+    }
+    .output();
+    fs::write(directory.join("fixture-cargo.log"), &output.stderr).unwrap();
+    let executable = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find_map(|message| {
+            if message["reason"] == "compiler-artifact"
+                && message["target"]["name"] == "linked_start_fixture"
+                && message["profile"]["test"].as_bool() == Some(false)
+            {
+                message["executable"].as_str().map(PathBuf::from)
+            } else {
+                None
+            }
+        })
+        .expect("Cargo built the linked startup fixture executable");
+    let binary = strip_linked_fixture_debuginfo(&executable, directory);
+    assert!(
+        binary.len() <= elastos_common::MAX_WHOLE_CONTENT_BYTES,
+        "linked-start fixture exceeds Carrier's whole-content bound ({} bytes)",
+        binary.len()
+    );
+    binary
+}
+
+// `-C strip=debuginfo` on `cargo rustc` is a compiler flag the outer test
+// build does not use. Strip the fixture copy instead, so dependency units
+// stay the ones Cargo already compiled.
+fn strip_linked_fixture_debuginfo(executable: &Path, directory: &Path) -> Vec<u8> {
+    let stripped = directory.join("linked-start-fixture.stripped");
+    fs::copy(executable, &stripped).unwrap();
+    let status = std::process::Command::new("strip")
+        .arg("-S")
+        .arg(&stripped)
+        .status()
+        .expect("strip is required to drop debug information from the linked fixture");
+    assert!(
+        status.success(),
+        "strip -S failed for the linked startup fixture: {status}"
+    );
+    fs::read(stripped).unwrap()
+}
+
+// A package-scoped example resolves a smaller feature set than
+// `cargo test --workspace`, so serde_json is a different unit. The freshness
+// check must reject that unit. The workspace example command must not.
+// The stand-in is a path crate. The fixture lock names no registry package,
+// so a clean runner does not resolve the index or download a crate.
+#[test]
+fn linked_package_scoped_features_rebuild_serde_json() {
+    let root = tempfile::tempdir().unwrap();
+    let member = root.path().join("member");
+    let other = root.path().join("other");
+    let serde_json_crate = root.path().join("serde_json");
+    fs::create_dir_all(member.join("src")).unwrap();
+    fs::create_dir_all(member.join("examples")).unwrap();
+    fs::create_dir_all(other.join("src")).unwrap();
+    fs::create_dir_all(serde_json_crate.join("src")).unwrap();
+    fs::write(
+        root.path().join("Cargo.toml"),
+        r#"[workspace]
+members = ["member", "other"]
+resolver = "2"
+
+[profile.dev]
+opt-level = 0
+debug = false
+
+[profile.dev.package."*"]
+opt-level = 1
+
+[profile.test]
+opt-level = 0
+debug = false
+"#,
+    )
+    .unwrap();
+    fs::write(
+        serde_json_crate.join("Cargo.toml"),
+        r#"[package]
+name = "serde_json"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+preserve_order = []
+"#,
+    )
+    .unwrap();
+    fs::write(
+        serde_json_crate.join("src/lib.rs"),
+        "pub fn marker() -> u8 {\n    1\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        member.join("Cargo.toml"),
+        r#"[package]
+name = "probe"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+serde_json = { path = "../serde_json" }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        member.join("src/lib.rs"),
+        "pub fn value() -> u8 {\n    serde_json::marker()\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        member.join("examples/ex.rs"),
+        "fn main() {\n    let _ = probe::value();\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        other.join("Cargo.toml"),
+        r#"[package]
+name = "other"
+version = "0.1.0"
+edition = "2021"
+
+[dev-dependencies]
+serde_json = { path = "../serde_json", features = ["preserve_order"] }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        other.join("src/lib.rs"),
+        "pub fn other() -> u8 {\n    1\n}\n",
+    )
+    .unwrap();
+
+    let target = root.path().join("target");
+    let cargo = |args: &[&str]| {
+        let mut command = std::process::Command::new(env!("CARGO"));
+        command
+            .current_dir(root.path())
+            .env("CARGO_TARGET_DIR", &target)
+            .env("CARGO_BUILD_BUILD_DIR", &target)
+            .env("RUSTUP_TOOLCHAIN", "1.95.0")
+            .env_remove("CARGO_BUILD_TARGET_DIR")
+            .env_remove("CARGO_MAKEFLAGS")
+            .env_remove("MAKEFLAGS")
+            .env_remove("MFLAGS")
+            .args(args);
+        for key in [
+            "CARGO_MANIFEST_DIR",
+            "CARGO_MANIFEST_PATH",
+            "CARGO_MANIFEST_LINKS",
+            "CARGO_CRATE_NAME",
+            "CARGO_BIN_NAME",
+            "CARGO_PRIMARY_PACKAGE",
+            "CARGO_TARGET_TMPDIR",
+            "OUT_DIR",
+        ] {
+            command.env_remove(key);
+        }
+        for (key, _) in std::env::vars_os() {
+            let name = key.to_string_lossy();
+            if ["CARGO_PKG_", "CARGO_CFG_", "CARGO_FEATURE_"]
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+            {
+                command.env_remove(key);
+            }
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    };
+    cargo(&["generate-lockfile", "--offline"]);
+    let lock = fs::read_to_string(root.path().join("Cargo.lock")).unwrap();
+    assert!(
+        lock.contains("name = \"serde_json\""),
+        "fixture lock is missing the path crate: {lock}"
+    );
+    assert!(
+        !lock.contains("source = "),
+        "fixture lock resolved a registry package: {lock}"
+    );
+    cargo(&[
+        "test",
+        "--offline",
+        "--locked",
+        "--workspace",
+        "--no-run",
+        "--message-format=json",
+    ]);
+    let package_scoped = cargo(&[
+        "build",
+        "--offline",
+        "--locked",
+        "-p",
+        "probe",
+        "--example",
+        "ex",
+        "--profile",
+        "test",
+        "--message-format=json",
+    ]);
+    let package_json = serde_json_artifact(&package_scoped);
+    assert_eq!(
+        package_json["fresh"].as_bool(),
+        Some(false),
+        "{package_json}"
+    );
+    assert!(
+        !feature_enabled(&package_json, "preserve_order"),
+        "{package_json}"
+    );
+    let rejected = std::panic::catch_unwind(|| assert_linked_dependencies_fresh(&package_scoped));
+    let rejected = rejected.expect_err("a rebuilt serde_json must fail the freshness check");
+    let rejected = panic_text(rejected);
+    eprintln!("falsifier package-scoped serde_json: {package_json}");
+    eprintln!("falsifier freshness rejection: {rejected}");
+    assert!(
+        rejected.contains("rebuilt a dependency"),
+        "freshness failure was not the rebuild check: {rejected}"
+    );
+    assert!(
+        rejected.contains("serde_json"),
+        "freshness failure did not name serde_json: {rejected}"
+    );
+
+    let workspace_example = cargo(&[
+        "build",
+        "--offline",
+        "--locked",
+        "--workspace",
+        "--example",
+        "ex",
+        "--profile",
+        "test",
+        "--message-format=json",
+    ]);
+    let workspace_json = serde_json_artifact(&workspace_example);
+    eprintln!("falsifier workspace serde_json: {workspace_json}");
+    assert_eq!(
+        workspace_json["fresh"].as_bool(),
+        Some(true),
+        "{workspace_json}"
+    );
+    assert!(
+        feature_enabled(&workspace_json, "preserve_order"),
+        "{workspace_json}"
+    );
+    assert_linked_dependencies_fresh(&workspace_example);
+}
+
+fn feature_enabled(message: &Value, feature: &str) -> bool {
+    message["features"]
+        .as_array()
+        .is_some_and(|features| features.iter().any(|item| item == feature))
+}
+
+fn panic_text(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(message) = payload.downcast_ref::<String>() {
+        return message.clone();
+    }
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        return (*message).to_owned();
+    }
+    String::new()
+}
+
+fn serde_json_artifact(output: &std::process::Output) -> Value {
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|message| {
+            message["reason"] == "compiler-artifact" && message["target"]["name"] == "serde_json"
+        })
+        .expect("cargo reported serde_json")
+}
+
+pub(crate) struct LinkedStartFixture {
+    fixture: PrivateFixture,
+    alias: PathBuf,
+    listener: tokio::net::UnixListener,
+    process: Option<child::OwnedChild>,
+    stream: Option<tokio::net::UnixStream>,
+    _heavy: crate::test_support::HeavyTestPermit,
+}
+
+impl Drop for LinkedStartFixture {
+    fn drop(&mut self) {
+        self.stream.take();
+        self.process.take();
+    }
+}
+
+impl LinkedStartFixture {
+    pub(crate) fn new(record_link: bool) -> Self {
+        let heavy = crate::test_support::enter_heavy_test_blocking();
+        let fixture = PrivateFixture::new();
+        let binary = linked_start_binary(&fixture.data, "0.7.0", "previous");
+        crate::test_support::write_from_child(&fixture.binary, binary, 0o755);
+        let home = fixture.data.join("capsules/home");
+        fs::create_dir_all(home.join("browser")).unwrap();
+        fixture.file(&home.join("capsule.json"), br#"{"schema":"elastos.capsule/v1","name":"home","version":"0.1.0","description":"Linked start fixture","author":"fixture","role":"app","type":"data","entrypoint":"browser/index.html"}"#, 0o600);
+        fixture.file(
+            &home.join("browser/index.html"),
+            b"linked start Home",
+            0o600,
+        );
+        fixture.publish_installed_release_listing(br#"{"schema":"elastos.components/v1","capsules":{},"profiles":{},"external":{"home":{"install_path":"capsules/home","platforms":{}}}}"#, json!({ "capsule_records": [], "capsule_records_v2": [] }));
+        let alias = fixture.data.join("linked-bin");
+        symlink(&fixture.data, &alias).unwrap();
+        let alias = alias.join("installed-runtime");
+        if record_link {
+            let mut sources = load_trusted_sources(&fixture.data).unwrap();
+            sources.sources[0].install_path = alias.to_str().unwrap().into();
+            crate::sources::save_trusted_sources(&fixture.data, &sources).unwrap();
+        }
+        let listener =
+            tokio::net::UnixListener::bind(fixture.data.join("linked-start.sock")).unwrap();
+        Self {
+            fixture,
+            alias,
+            listener,
+            process: None,
+            stream: None,
+            _heavy: heavy,
+        }
+    }
+
+    pub(crate) fn data(&self) -> &Path {
+        &self.fixture.data
+    }
+
+    fn command(&self, binary: &Path, platform: &str) -> tokio::process::Command {
+        let suffix = match platform {
+            "macos" => "Library/Application Support/elastos",
+            "linux" => "xdg/elastos",
+            other => panic!("unsupported linked-start fixture platform: {other}"),
+        };
+        let data_link = self.fixture.data.join(suffix);
+        fs::create_dir_all(data_link.parent().unwrap()).unwrap();
+        if !data_link.exists() {
+            symlink(&self.fixture.data, data_link).unwrap();
+        }
+        let mut command = tokio::process::Command::new(binary);
+        command
+            .env_remove(HOST_ENV)
+            .env("HOME", &self.fixture.data)
+            .env("XDG_DATA_HOME", self.fixture.data.join("xdg"))
+            .current_dir(&self.fixture.data);
+        command
+    }
+
+    pub(crate) async fn start(&mut self) {
+        self.start_with_choice(false).await;
+    }
+
+    async fn start_with_choice(&mut self, no_open: bool) {
+        use tokio::io::AsyncReadExt;
+        let mut exited =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child()).unwrap();
+        let mut command = self.command(&self.alias, std::env::consts::OS);
+        command.args(["home", "--browser"]);
+        if no_open {
+            command.arg("--no-open");
+        }
+        self.process = Some(child::OwnedChild::spawn(&mut command).unwrap());
+        let accepted = tokio::time::timeout(READY_TIMEOUT, async {
+            loop {
+                tokio::select! {
+                    accepted = self.listener.accept() => break accepted,
+                    _ = exited.recv() => {
+                        assert!(self.process.as_ref().unwrap().observed_exit().unwrap().is_none(),
+                            "linked startup exited before the controller handshake");
+                    }
+                }
+            }
+        })
+        .await;
+        let (mut stream, _) = accepted
+            .expect("fresh linked start must reach the controller")
+            .unwrap();
+        assert_eq!(stream.read_u8().await.unwrap(), b'R');
+        self.stream = Some(stream);
+        assert!(status(self.data()).unwrap().is_some());
+    }
+
+    pub(crate) async fn stop(&mut self) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        if let Some(mut stream) = self.stream.take() {
+            stream.write_all(b"S").await.unwrap();
+            assert_eq!(stream.read_u8().await.unwrap(), b'S');
+        }
+        if let Some(mut process) = self.process.take() {
+            process.stop().await.unwrap();
+        }
+    }
+
+    pub(crate) async fn update(&mut self, version: &str) {
+        self.update_with_outcome(version, "updated").await;
+    }
+
+    fn stage_update(&self, version: &str) {
+        let binary = linked_start_binary(&self.fixture.data, version, "candidate");
+        let components = fs::read(self.fixture.data.join("components.json")).unwrap();
+        let descriptor =
+            |bytes: &[u8]| json!({"cid":raw_cid(bytes),"sha256":digest(bytes),"size":bytes.len()});
+        let release = signed(
+            json!({"schema":"elastos.release/v1","version":version,"channel":"stable","capsule_records": [], "capsule_records_v2": [],"platforms":{(crate::update::detect_release_platform()):{"binary":descriptor(&binary),"components":descriptor(&components)}}}),
+            "elastos.release.v1",
+        );
+        let head = signed(
+            json!({"schema":"elastos.release.head/v1","version":version,"channel":"stable","latest_release_cid":raw_cid(&release),"release_sha256":digest(&release)}),
+            "elastos.release.head.v1",
+        );
+        let (_, mut request, _) = choice_fixture();
+        request.current_version = load_trusted_sources(self.data()).unwrap().sources[0]
+            .installed_version
+            .clone();
+        request.new_version = version.into();
+        request.head_cid = raw_cid(&head);
+        request.release_cid = raw_cid(&release);
+        let items = std::collections::BTreeMap::from([
+            (raw_cid(&head), head),
+            (raw_cid(&release), release),
+            (raw_cid(&binary), binary),
+            (raw_cid(&components), components),
+        ]);
+        let payloads = self.data().join("linked-start-payloads");
+        fs::create_dir_all(&payloads).unwrap();
+        for (cid, bytes) in items {
+            fs::write(payloads.join(cid), bytes).unwrap();
+        }
+        write_private(&self.data().join("linked-start-update.json"), &request).unwrap();
+    }
+
+    async fn update_with_outcome(&mut self, version: &str, phase: &str) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let previous = load_trusted_sources(self.data()).unwrap().sources[0]
+            .installed_version
+            .clone();
+        self.stage_update(version);
+        let stream = self.stream.as_mut().unwrap();
+        stream.write_all(b"U").await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(READY_TIMEOUT, stream.read_u8())
+                .await
+                .unwrap()
+                .unwrap(),
+            b'U'
+        );
+        let source = load_trusted_sources(self.data()).unwrap().sources.remove(0);
+        assert_eq!(status(self.data()).unwrap().unwrap().phase, phase);
+        assert_eq!(
+            source.installed_version,
+            if phase == "updated" {
+                version
+            } else {
+                &previous
+            }
+        );
+        if phase == "updated" {
+            assert_eq!(Path::new(&source.install_path), self.fixture.binary);
+        }
+    }
+
+    async fn interrupt_update(&mut self, version: &str) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        self.stage_update(version);
+        let mut stream = self.stream.take().unwrap();
+        stream.write_all(b"I").await.unwrap();
+        let mut byte = [0];
+        assert_eq!(
+            tokio::time::timeout(READY_TIMEOUT, stream.read(&mut byte))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        let mut process = self.process.take().unwrap();
+        tokio::time::timeout(READY_TIMEOUT, async {
+            while process.observed_exit().unwrap().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        process.stop().await.unwrap();
+        let transaction = InstallTransaction::acquire(self.data(), &self.fixture.binary).unwrap();
+        assert_eq!(
+            transaction.restart_record().unwrap().phase,
+            RestartPhase::CandidateReady
+        );
+    }
+
+    fn assert_quiet_launches(&self, versions: &[&str]) {
+        let receipt: Receipt = read_private_json(&self.fixture.directory.join(RECEIPT)).unwrap();
+        assert_eq!(receipt.binary, fs::canonicalize(&self.alias).unwrap());
+        assert!(
+            receipt.launch.args.contains(&BASE64.encode(b"--no-open")),
+            "quiet choice lost from receipt"
+        );
+        assert_eq!(receipt.launch.sha256().unwrap(), receipt.launch_sha256);
+        let events: Vec<Value> =
+            fs::read_to_string(self.data().join("linked-start-launches.jsonl"))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+        assert_eq!(events.len(), versions.len(), "{events:?}");
+        for (event, version) in events.iter().zip(versions) {
+            assert_eq!(event["version"], *version);
+            assert_eq!(
+                event["marker"], "1",
+                "quiet launch lost suppression: {event}"
+            );
+            assert_eq!(event["args"], json!(["home", "--browser"]));
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "controller process for linked startup tests"]
+async fn linked_start_controller_fixture() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let path = PathBuf::from(std::env::var_os("LINKED_START_RECEIPT").unwrap());
+    child::watch_parent().unwrap();
+    let receipt: Receipt = read_private_json(&path).unwrap();
+    let directory = receipt.data_dir.join(DIRECTORY);
+    let _lease = inherited_or_new_lease(&directory).unwrap();
+    // The native image recorded its executable before execing this libtest helper.
+    let native = PathBuf::from(std::env::var_os("LINKED_START_CONTROLLER").unwrap());
+    #[cfg(not(target_os = "macos"))]
+    assert_eq!(fs::canonicalize(&native).unwrap(), receipt.controller);
+    #[cfg(target_os = "macos")]
+    let _private_copy = {
+        let directory = crate::setup::verified_executable::private_exec_dir(&native).unwrap();
+        // The native fixture execs libtest, so current_exe now names the harness.
+        // Keep cleanup tied to the original native image across every return.
+        struct PrivateCopy(PathBuf);
+        impl Drop for PrivateCopy {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        PrivateCopy(directory)
+    };
+    assert_eq!(
+        crate::runtime_control::sha256_file(&native).unwrap(),
+        receipt.controller_sha256
+    );
+    validate_retained_receipt(&receipt).unwrap();
+    let mut controller = Controller {
+        receipt,
+        directory,
+        child: None,
+        request: None,
+        previous_binary_sha256: String::new(),
+        previous_version: String::new(),
+        generation: String::new(),
+        host_ready: false,
+        carrier: None,
+        carrier_close: None,
+        download_meter: Default::default(),
+        // The fixture Home it starts waits for this clock to release readiness.
+        test_readiness: Some(ReadinessClock::new(None)),
+    };
+    if InstallTransaction::has_pending_recovery(&controller.receipt.binary) {
+        controller.reconcile_pending().await.unwrap();
+        controller.complete_reconciliation().await.unwrap();
+    } else if let Err(error) = controller.start_initial().await {
+        // Each fixture Home writes its own output to the controller's start log.
+        panic!(
+            "{error:#}\n--- start log ---\n{}",
+            fs::read_to_string(controller.directory.join(RUNTIME_LOG)).unwrap_or_default()
+        );
+    }
+    let initial_launch_sha256 = controller.receipt.launch.sha256().unwrap();
+    let data = controller.receipt.data_dir.clone();
+    let mut stream = tokio::net::UnixStream::connect(data.join("linked-start.sock"))
+        .await
+        .unwrap();
+    stream.write_all(b"R").await.unwrap();
+    loop {
+        let action = stream.read_u8().await.unwrap();
+        if action == b'S' {
+            break;
+        }
+        assert!(matches!(action, b'U' | b'I'));
+        let request: UpdateRequest =
+            read_private_json(&data.join("linked-start-update.json")).unwrap();
+        let payloads = data.join("linked-start-payloads");
+        let items: std::collections::HashMap<String, Vec<u8>> = fs::read_dir(payloads)
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                (
+                    path.file_name().unwrap().to_str().unwrap().to_owned(),
+                    fs::read(path).unwrap(),
+                )
+            })
+            .collect();
+        let source = installed_source(&data).unwrap();
+        if action == b'I' {
+            let items = Arc::new(items);
+            let fetch: crate::update::FetchFn = Box::new(move |cid| {
+                let bytes = items.get(&cid).cloned();
+                Box::pin(async move { bytes.context("linked interrupted-update payload missing") })
+            });
+            queue_update(&data, request.clone()).unwrap();
+            fs::rename(
+                controller.directory.join(REQUEST),
+                controller.directory.join(ACTIVE_REQUEST),
+            )
+            .unwrap();
+            controller.request = Some(request.clone());
+            controller.previous_binary_sha256 =
+                admit_for_update(&data, &controller.receipt.binary, &source, &fetch)
+                    .await
+                    .unwrap();
+            controller.previous_version = source.installed_version;
+            let mut owner = RealRestartOwner {
+                controller,
+                starts: Vec::new(),
+                stops: 0,
+                candidate_process: None,
+                candidate_exit: None,
+                candidate_phase: None,
+                interrupt_after_ready: Some(RestartPhase::CandidateReady),
+            };
+            let stopped = tokio::spawn(async move {
+                crate::update::on_heap(|| {
+                    crate::update::run_restarting_update(
+                        &data,
+                        &fetch,
+                        request.head_cid,
+                        &mut owner,
+                    )
+                })
+                .await
+            })
+            .await
+            .expect_err("linked interruption fixture must stop at CandidateReady");
+            assert!(stopped.is_panic());
+            let panic = stopped.into_panic();
+            assert_eq!(
+                panic.downcast_ref::<String>().map(String::as_str),
+                Some("fixture lost its controller at CandidateReady")
+            );
+            eprintln!("linked fixture observed expected controller loss at CandidateReady");
+            return;
+        }
+        let (_, server, serving) =
+            crate::setup::tests::carrier_cid_source(&data, &source, items).await;
+        queue_update(&data, request).unwrap();
+        let processed = controller.process_request().await;
+        let update_status = status(&data);
+        let keep_running = processed.unwrap_or_else(|error| {
+            panic!(
+                "linked fixture process_request failed: {error:#}; published status: {update_status:#?}"
+            )
+        });
+        assert!(keep_running, "published status: {update_status:#?}");
+        let update_status = update_status.unwrap().unwrap();
+        assert!(
+            matches!(update_status.phase.as_str(), "updated" | "restored"),
+            "{update_status:#?}"
+        );
+        assert_eq!(
+            controller.receipt.launch.sha256().unwrap(),
+            initial_launch_sha256,
+            "controller lost its stored start choice"
+        );
+        server.close().await;
+        serving.await.unwrap();
+        stream.write_all(b"U").await.unwrap();
+    }
+    controller.stop_child().await.unwrap();
+    stream.write_all(b"S").await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "run by the Cargo linked_path_journeys integration target"]
+async fn linked_start_journey_first_start_keeps_controller() {
+    let mut fixture = LinkedStartFixture::new(true);
+    fixture.start().await;
+    fixture.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "run by the Cargo linked_path_journeys integration target"]
+async fn linked_start_journey_quiet_first_start() {
+    let mut fixture = LinkedStartFixture::new(true);
+    fixture.start_with_choice(true).await;
+    fixture.assert_quiet_launches(&["0.7.0"]);
+    fixture.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "run by the Cargo linked_path_journeys integration target"]
+async fn linked_start_journey_quiet_update() {
+    let mut fixture = LinkedStartFixture::new(true);
+    fixture.start_with_choice(true).await;
+    fixture.update("0.7.1").await;
+    fixture.assert_quiet_launches(&["0.7.0", "0.7.1"]);
+    // On macOS the fixture records this only after admitting the private copy.
+    assert_eq!(
+        fs::read(fixture.data().join("candidate-starts")).unwrap(),
+        b"start\n"
+    );
+    fixture.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "run by the Cargo linked_path_journeys integration target"]
+async fn linked_start_journey_quiet_restores_previous() {
+    let mut fixture = LinkedStartFixture::new(true);
+    fixture.start_with_choice(true).await;
+    fs::write(fixture.data().join("linked-start-candidate-fail"), b"").unwrap();
+    fixture.update_with_outcome("0.7.1", "restored").await;
+    fixture.assert_quiet_launches(&["0.7.0", "0.7.1", "0.7.0"]);
+    // On macOS the fixture records this only after checking the installed path and mode.
+    assert_eq!(
+        fs::read(fixture.data().join("previous-starts")).unwrap(),
+        b"start\n"
+    );
+    fixture.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "run by the Cargo linked_path_journeys integration target"]
+async fn linked_start_journey_quiet_restart_recovery() {
+    let mut fixture = LinkedStartFixture::new(true);
+    fixture.start_with_choice(true).await;
+    fixture.interrupt_update("0.7.1").await;
+    // The update saved the physical path; recovery still launches through linked-bin.
+    fixture.start_with_choice(true).await;
+    assert!(!InstallTransaction::has_pending_recovery(
+        &fixture.fixture.binary
+    ));
+    assert_eq!(status(fixture.data()).unwrap().unwrap().phase, "updated");
+    fixture.assert_quiet_launches(&["0.7.0", "0.7.1", "0.7.1"]);
+    fixture.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "run by the Cargo linked_path_journeys integration target"]
+async fn linked_start_journey_different_binary_is_refused() {
+    let fixture = LinkedStartFixture::new(true);
+    let other = fixture.data().join("different-runtime");
+    crate::test_support::write_from_child(
+        &other,
+        fs::read(&fixture.fixture.binary).unwrap(),
+        0o755,
+    );
+    // If startup reaches controller admission, this unsafe directory is an error.
+    // A successful refusal therefore cannot be a later low-space skip.
+    fs::set_permissions(
+        &fixture.fixture.directory,
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    // Even identical signed bytes at another path do not own this installation.
+    let output = fixture
+        .command(&other, std::env::consts::OS)
+        .env("LINKED_START_EXPECT_REFUSAL", "1")
+        .args(["home", "--browser"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(42),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("fixture different executable refused")
+    );
+    assert!(!fixture.fixture.directory.join(RECEIPT).exists());
+    assert!(status(fixture.data()).unwrap().is_none());
+}
+
+#[tokio::test]
+#[ignore = "run by the Cargo linked_path_journeys integration target"]
+async fn linked_start_journey_restart_recovery_keeps_controller() {
+    use crate::install_transaction::ReleaseFile;
+    let fixture = LinkedStartFixture::new(false);
+    publish_retained_receipt(&fixture.fixture);
+    let binary = fs::read(&fixture.fixture.binary).unwrap();
+    let components = fs::read(fixture.data().join("components.json")).unwrap();
+    let sources = fs::read(fixture.data().join("sources.json")).unwrap();
+    let head = fs::read(installation_release_head_path(fixture.data())).unwrap();
+    let release = fs::read(installation_release_manifest_path(fixture.data())).unwrap();
+    let transaction = InstallTransaction::acquire(fixture.data(), &fixture.fixture.binary).unwrap();
+    transaction
+        .prepare(&[
+            (ReleaseFile::RuntimeBinary, &binary),
+            (ReleaseFile::Components, &components),
+            (ReleaseFile::Sources, &sources),
+            (ReleaseFile::ReleaseHead, &head),
+            (ReleaseFile::ReleaseManifest, &release),
+        ])
+        .unwrap();
+    let receipt: Receipt = read_private_json(&fixture.fixture.directory.join(RECEIPT)).unwrap();
+    transaction
+        .prepare_restart(RestartPlan {
+            request_id: "c".repeat(32),
+            controller_sha256: receipt.controller_sha256,
+            launch_plan_sha256: receipt.launch_sha256,
+            support_sha256: digest(b"fixture support"),
+            support_paths: Default::default(),
+            previous_version: "0.7.0".into(),
+            candidate_version: "0.7.0".into(),
+            previous_binary_sha256: digest(&binary),
+        })
+        .unwrap();
+    drop(transaction);
+    let output = fixture
+        .command(&fixture.alias, std::env::consts::OS)
+        .args(["home", "--browser"])
+        .env("LINKED_START_RECOVERY_ONLY", "1")
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("retained recovery controller entered")
+    );
+}
+
+#[tokio::test]
+#[ignore = "run by the Cargo linked_path_journeys integration target"]
+async fn linked_start_journey_missing_saved_path_opens_home() {
+    let fixture = LinkedStartFixture::new(false);
+    let mut sources = load_trusted_sources(fixture.data()).unwrap();
+    sources.sources[0].install_path = fixture
+        .data()
+        .join("missing-runtime")
+        .to_str()
+        .unwrap()
+        .into();
+    crate::sources::save_trusted_sources(fixture.data(), &sources).unwrap();
+    let output = fixture
+        .command(&fixture.alias, std::env::consts::OS)
+        .args(["home", "--browser"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(42),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout)
+        .contains("fixture ordinary Home startup continued without controller"));
+    assert!(!fixture.fixture.directory.join(RECEIPT).exists());
+}
+
+#[tokio::test]
+#[ignore = "run by the Cargo linked_path_journeys integration target"]
+async fn linked_start_journey_unresolvable_current_opens_home() {
+    let fixture = LinkedStartFixture::new(false);
+    let other = fixture.data().join("removed-running-runtime");
+    crate::test_support::write_from_child(
+        &other,
+        fs::read(&fixture.fixture.binary).unwrap(),
+        0o755,
+    );
+    let output = fixture
+        .command(&other, std::env::consts::OS)
+        .env("LINKED_START_REMOVE_CURRENT", "1")
+        .args(["home", "--browser"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(42),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout)
+        .contains("fixture ordinary Home startup continued without controller"));
+    assert!(!fixture.fixture.directory.join(RECEIPT).exists());
+}
+
+async fn restarting_network_update(symlinked_parent: bool) {
     let config_file = crate::collaboration_startup::COLLABORATION_STARTUP_CONFIG_FILE;
     for outcome in [
         "joined",
@@ -5808,6 +8358,14 @@ async fn system_update_fetches_the_pinned_network_before_stop_and_joins_after_ac
         let components = serde_json::to_vec(&value).unwrap();
         fixture.publish_installed_release_with_components(&old_components);
         publish_retained_receipt(&fixture);
+        if symlinked_parent {
+            let alias = fixture.data.join("linked-bin");
+            symlink(&fixture.data, &alias).unwrap();
+            let mut sources = crate::sources::load_trusted_sources(&fixture.data).unwrap();
+            sources.sources[0].install_path =
+                alias.join("installed-runtime").to_str().unwrap().into();
+            crate::sources::save_trusted_sources(&fixture.data, &sources).unwrap();
+        }
         if outcome == "isolated" {
             crate::collaboration_release_network::choose_isolated(&fixture.data).unwrap();
         }
@@ -5819,10 +8377,13 @@ async fn system_update_fetches_the_pinned_network_before_stop_and_joins_after_ac
         let descriptor =
             |bytes: &[u8]| json!({"cid":raw_cid(bytes),"sha256":digest(bytes),"size":bytes.len()});
         let release = signed(
-            json!({
-                "schema":"elastos.release/v1","version":"0.7.1","channel":"stable",
-                "platforms":{(crate::update::detect_release_platform()):{"binary":descriptor(binary),"components":descriptor(&components)}}
-            }),
+            crate::capsule_record::with_record_fields(
+                json!({
+                    "schema":"elastos.release/v1","version":"0.7.1","channel":"stable",
+                    "platforms":{(crate::update::detect_release_platform()):{"binary":descriptor(binary),"components":descriptor(&components)}}
+                }),
+                crate::capsule_record::records_matching_components(&components, &test_key()),
+            ),
             "elastos.release.v1",
         );
         let head = signed(
@@ -5852,6 +8413,7 @@ async fn system_update_fetches_the_pinned_network_before_stop_and_joins_after_ac
                 host_ready: true,
                 carrier: None,
                 carrier_close: None,
+                download_meter: Default::default(),
                 test_readiness: None,
             },
             host: Some(
@@ -5872,6 +8434,9 @@ async fn system_update_fetches_the_pinned_network_before_stop_and_joins_after_ac
         } else {
             network.clone()
         };
+        let components_count = components.len() as u64;
+        let payload_completed = (binary.len() + components.len()) as u64;
+        let payload_total = payload_completed + b"new support".len() as u64;
         let items = std::collections::BTreeMap::from([
             (request.head_cid.clone(), head),
             (request.release_cid.clone(), release),
@@ -5886,11 +8451,24 @@ async fn system_update_fetches_the_pinned_network_before_stop_and_joins_after_ac
         let fetch: crate::update::FetchFn = Box::new(move |cid| {
             let bytes = items.get(&cid).cloned();
             let network_fetch = cid == network_cid;
+            let support_fetch = cid == raw_cid(b"new support");
             let observed = observed.clone();
             let birth = birth.clone();
             let data = data.clone();
             Box::pin(async move {
                 if network_fetch {
+                    let progress = status(&data)?.unwrap();
+                    assert_eq!(
+                        progress.total_bytes,
+                        Some(payload_total),
+                        "metadata holds the signed payload total"
+                    );
+                    assert!(progress.completed_bytes >= components_count);
+                    assert!(progress.completed_bytes <= payload_completed);
+                    assert_eq!(
+                        progress.message,
+                        "Checking the update. Home restarts when the update is ready."
+                    );
                     observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     // The network comes with the other downloads, while the
                     // current Home still runs on the current release.
@@ -5899,6 +8477,20 @@ async fn system_update_fetches_the_pinned_network_before_stop_and_joins_after_ac
                         fs::read(data.join("bin/fixture-provider")).unwrap(),
                         b"old support"
                     );
+                }
+                if support_fetch {
+                    let progress = status(&data)?.unwrap();
+                    assert_eq!(
+                        progress.total_bytes,
+                        Some(payload_total),
+                        "the signed payload total resumes unchanged"
+                    );
+                    assert!(progress.completed_bytes >= components_count);
+                    assert!(
+                        progress.completed_bytes <= payload_completed,
+                        "metadata bytes are outside the payload count"
+                    );
+                    assert_eq!(progress.message, crate::update::DOWNLOAD_MESSAGE);
                 }
                 bytes.ok_or_else(|| anyhow::anyhow!("content {cid} is not published"))
             })
@@ -6226,6 +8818,7 @@ async fn serve_does_not_rename_request_json_while_the_file_move_claim_is_held() 
         host_ready: false,
         carrier: None,
         carrier_close: None,
+        download_meter: Default::default(),
         test_readiness: None,
     };
     let request_path = fixture.directory.join(REQUEST);
@@ -6269,4 +8862,841 @@ async fn serve_does_not_rename_request_json_while_the_file_move_claim_is_held() 
     );
     let active: UpdateRequest = read_private_json(&active_path).unwrap();
     assert_eq!(active.id, request.id);
+}
+
+#[tokio::test]
+async fn installed_folder_differs_from_record_bundle_cid_is_refused() {
+    // Keep the archive, folder, receipts and release descriptors consistent.
+    // Only the publisher's signed folder CID differs in the second run.
+    for wrong_cid in [false, true] {
+        let fixture = PrivateFixture::new();
+        let folder = fixture.data.join("capsules/fixture-app");
+        fs::create_dir_all(&folder).unwrap();
+        let mut manifest: Value = serde_json::from_slice(include_bytes!(
+            "../../../../tests/fixtures/components/bus-v1/capsule.json"
+        ))
+        .unwrap();
+        manifest["name"] = json!("fixture-app");
+        fs::write(
+            folder.join("capsule.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            folder.join("bus-v1-conformance.component.wasm"),
+            b"fixture component",
+        )
+        .unwrap();
+        let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let mut archive = tar::Builder::new(encoder);
+        archive.append_dir_all("fixture-app", &folder).unwrap();
+        let bytes = archive.into_inner().unwrap().finish().unwrap();
+        let row = json!({"install_path":"capsules/fixture-app", "extract_path":"fixture-app",
+            "release_path":"fixture-app.tar.gz", "cid":raw_cid(&bytes),
+            "checksum":format!("sha256:{}", digest(&bytes)), "size":bytes.len()});
+        let info = serde_json::from_value(row.clone()).unwrap();
+        crate::setup::write_platform_cache_metadata(&info, &folder).unwrap();
+        let actual = crate::stage_cmd::bundle_cid(&folder).unwrap();
+        let claimed = if wrong_cid {
+            raw_cid(b"another folder")
+        } else {
+            actual.clone()
+        };
+        let did = crate::crypto::encode_signing_key_did(&test_key());
+        let record = crate::capsule_record::signed_record_v2(
+            &test_key(),
+            json!({
+                "schema":"elastos.capsule.record/v2", "name":"fixture-app", "platform":"*",
+                "capsule_version":null, "sha256":digest(&bytes), "size":bytes.len(), "cid":raw_cid(&bytes),
+                "bundle_cid":claimed, "release_path":"fixture-app.tar.gz", "signer_did":did
+            }),
+        );
+        let components = serde_json::to_vec(&json!({"profiles":{}, "capsules":{},
+            "external":{"fixture-app":{"platforms":{"*":row}}}}))
+        .unwrap();
+        fixture.publish_installed_release_listing(
+            &components,
+            crate::capsule_record::record_release_fields(&test_key(), vec![record]),
+        );
+        let archives = fixture.data.join("capsules/.archives");
+        fs::create_dir_all(&archives).unwrap();
+        fs::write(archives.join(digest(&bytes)), bytes).unwrap();
+        let closure =
+            crate::setup::verify_installed_launch_closure(&fixture.data, "fixture-app").await;
+        let capsule =
+            crate::setup::verify_installed_release_capsule(&fixture.data, "fixture-app", &folder);
+        let results = [closure, capsule];
+        if wrong_cid {
+            assert!(
+                results.iter().all(|result| result
+                    .as_ref()
+                    .is_err_and(
+                        |error| format!("{error:#}").contains("signed capsule record bundle CID")
+                    )),
+                "both launch entries must refuse: {results:?}"
+            );
+        } else {
+            for result in results {
+                result.unwrap();
+            }
+        }
+        assert_eq!(crate::stage_cmd::bundle_cid(&folder).unwrap(), actual);
+    }
+}
+
+#[tokio::test]
+async fn release_without_records_is_refused_at_both_launch_entries() {
+    let fixture = PrivateFixture::new();
+    fixture.publish_installed_release();
+    let folder = fixture.data.join("capsules/fixture-app");
+    for result in [
+        crate::setup::verify_installed_launch_closure(&fixture.data, "fixture-app").await,
+        crate::setup::verify_installed_release_capsule(&fixture.data, "fixture-app", &folder),
+    ] {
+        let error = result.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("capsule records"),
+            "{error:#}"
+        );
+    }
+    // No signed release is a source Home, not a pre-records install.
+    let unsigned = PrivateFixture::new();
+    assert!(
+        crate::setup::verify_installed_launch_closure(&unsigned.data, "fixture-app")
+            .await
+            .is_ok()
+    );
+    assert!(
+        crate::setup::verify_installed_release_capsule(&unsigned.data, "fixture-app", &folder)
+            .is_err()
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn rollback_launch_keeps_the_legacy_images_installed_path_and_mode() {
+    let fixture = PrivateFixture::new();
+    let wrapper = br#"#!/bin/sh
+set -eu
+printf 'attempt\n' >> rollback-attempts
+installed_dir=$(pwd -P)
+running_dir=$(cd "$(/usr/bin/dirname "$0")" && pwd -P)
+if [ "$running_dir" != "$installed_dir" ] ||
+   [ "$(/usr/bin/basename "$0")" != installed-runtime ] ||
+   [ "$(/usr/bin/stat -f '%Lp' "$0")" != 755 ]; then
+    echo 'Home start differs from the installation retained for recovery.' >&2
+    exit 1
+fi
+exit 0
+"#;
+    fs::write(&fixture.binary, wrapper).unwrap();
+    let mut controller = download_progress_controller(&fixture);
+    let expected = digest(wrapper);
+    let (generation, purpose) = ("a".repeat(32), "legacy rollback test");
+    let error = controller
+        .spawn(&generation, true, true, &digest(b"unrelated"), purpose)
+        .unwrap_err();
+    assert!(error.to_string().contains("digest"), "{error:#}");
+    assert!(controller.child.is_none());
+    assert!(!fixture.data.join("rollback-attempts").exists());
+
+    controller
+        .spawn(&generation, true, true, &expected, purpose)
+        .unwrap();
+    let child = controller.child.as_ref().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while child.observed_exit().unwrap().is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        child.observed_exit().unwrap().unwrap().code(),
+        Some(0),
+        "{}",
+        fs::read_to_string(fixture.directory.join(RUNTIME_LOG)).unwrap()
+    );
+    controller.stop_child().await.unwrap();
+    assert_eq!(
+        fs::read(fixture.data.join("rollback-attempts")).unwrap(),
+        b"attempt\n"
+    );
+}
+
+#[tokio::test]
+async fn restart_refuses_runtime_replaced_after_admission_before_child_effect() {
+    let fixture = PrivateFixture::new();
+    fixture.publish_installed_release();
+    publish_retained_receipt(&fixture);
+    let expected = digest(&fs::read(&fixture.binary).unwrap());
+    let marker = fixture.data.join("child-effect");
+    fs::write(
+        &fixture.binary,
+        format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+    )
+    .unwrap();
+    let mut controller = Controller {
+        receipt: read_private_json(&fixture.directory.join(RECEIPT)).unwrap(),
+        directory: fixture.directory.clone(),
+        child: None,
+        request: None,
+        previous_binary_sha256: String::new(),
+        previous_version: String::new(),
+        generation: String::new(),
+        host_ready: false,
+        carrier: None,
+        carrier_close: None,
+        download_meter: Default::default(),
+        test_readiness: None,
+    };
+    let error = controller
+        .spawn(&"a".repeat(32), true, false, &expected, "replacement test")
+        .unwrap_err();
+    assert!(error.to_string().contains("digest"), "{error:#}");
+    assert!(controller.child.is_none());
+    assert!(!marker.exists());
+}
+
+#[test]
+fn recovery_exec_refuses_controller_replaced_after_admission() {
+    if !crate::binaries::run_isolated(
+        "update_controller::tests::recovery_exec_refuses_controller_replaced_after_admission",
+    ) {
+        return;
+    }
+    let fixture = PrivateFixture::new();
+    // The verified image cannot exec: its interpreter is absent. A replacement
+    // can exec and write the marker, so reopening the checked path fails this test.
+    let original = b"#!/elastos-fixture-missing-interpreter\n";
+    fs::write(&fixture.binary, original).unwrap();
+    fixture.publish_installed_release();
+    publish_retained_receipt(&fixture);
+    let receipt = fixture.directory.join(RECEIPT);
+    let record: Receipt = read_private_json(&receipt).unwrap();
+    validate_retained_receipt(&record).unwrap();
+    let marker = fixture.data.join("controller-effect");
+    fs::write(
+        fixture.controller(),
+        format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+    )
+    .unwrap();
+    let lease = acquire_lease(&fixture.directory).unwrap();
+    let error = exec_controller(&fixture.controller(), &receipt, &lease);
+    assert!(error.to_string().contains("signed receipt"), "{error:#}");
+    assert!(!marker.exists());
+
+    let restored = fixture.directory.join("restored-controller");
+    fixture.file(&restored, original, 0o700);
+    fs::rename(restored, fixture.controller()).unwrap();
+    let replacement = fixture.directory.join("replacement-controller");
+    fixture.file(
+        &replacement,
+        format!("#!/bin/sh\ntouch '{}'\n", marker.display()).as_bytes(),
+        0o700,
+    );
+    let controller = fixture.controller();
+    let replacement_for_hook = replacement.clone();
+    CONTROLLER_EXEC_PREPARED_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            fs::rename(replacement_for_hook, controller).unwrap();
+        }));
+    });
+    let error = exec_controller(&fixture.controller(), &receipt, &lease);
+    assert!(!replacement.exists(), "replacement ran after preparation");
+    assert_eq!(
+        error
+            .downcast_ref::<std::io::Error>()
+            .unwrap()
+            .raw_os_error(),
+        Some(libc::ENOENT),
+        "only the held image has the absent interpreter: {error:#}"
+    );
+    assert!(!marker.exists());
+}
+
+/// `update_controller::run` adopts the macOS private exec copy created by
+/// `VerifiedExecutable::prepare`, holds `.exec-copy.lock` against
+/// `reap_dead_exec_copies` while it runs, and removes the private directory
+/// when `run` returns.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_controller_run_holds_and_cleans_private_exec_copy() {
+    use crate::setup::verified_executable::{reap_dead_exec_copies, VerifiedExecutable};
+
+    const TEST_NAME: &str =
+        "update_controller::tests::macos_controller_run_holds_and_cleans_private_exec_copy";
+    const RECEIPT_ENV: &str = "ELASTOS_TEST_CONTROLLER_EXEC_COPY_RECEIPT";
+
+    if let Some(receipt) = std::env::var_os(RECEIPT_ENV) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = runtime.block_on(run(PathBuf::from(receipt)));
+        result.expect("update_controller::run should return cleanly on SIGTERM");
+        return;
+    }
+
+    struct CleanupChild {
+        pgid: libc::pid_t,
+        reaped: bool,
+        private_dir: PathBuf,
+    }
+
+    impl Drop for CleanupChild {
+        fn drop(&mut self) {
+            if !self.reaped {
+                unsafe {
+                    libc::kill(-self.pgid, libc::SIGKILL);
+                    libc::waitpid(self.pgid, std::ptr::null_mut(), 0);
+                }
+            }
+            let _ = fs::remove_dir_all(&self.private_dir);
+        }
+    }
+
+    let fixture = PrivateFixture::new();
+    let started = fixture.data.join("home-started");
+    let script = b"#!/bin/sh\n: > home-started\nexec sleep 60\n";
+    fs::write(&fixture.binary, script).unwrap();
+    let capsule = fixture.data.join("capsules/home");
+    fs::create_dir_all(capsule.join("web")).unwrap();
+    let manifest = json!({
+        "schema": "elastos.capsule/v1",
+        "name": "home",
+        "version": "0.1.0",
+        "description": "Controller exec copy fixture",
+        "author": "fixture",
+        "role": "app",
+        "type": "data",
+        "entrypoint": "web/home.html"
+    });
+    fixture.file(
+        &capsule.join("capsule.json"),
+        &serde_json::to_vec(&manifest).unwrap(),
+        0o600,
+    );
+    fixture.file(&capsule.join("web/home.html"), b"fixture home", 0o600);
+    let components_json = json!({
+        "schema": "elastos.components/v1",
+        "external": {"home": {"install_path": "capsules/home", "platforms": {}}},
+        "capsules": {},
+        "profiles": {}
+    });
+    let components = serde_json::to_vec(&components_json).unwrap();
+    fixture.publish_installed_release_with_components(&components);
+
+    let exe = std::env::current_exe().unwrap();
+    let controller = fixture.controller();
+    fs::copy(&exe, &controller).unwrap();
+    fs::set_permissions(&controller, fs::Permissions::from_mode(0o700)).unwrap();
+    let controller_sha256 = crate::runtime_control::sha256_file(&controller).unwrap();
+    let launch = LaunchPlan {
+        args: Vec::new(),
+        environment: vec![(BASE64.encode(b"PATH"), BASE64.encode(b"/usr/bin:/bin"))],
+        cwd: BASE64.encode(fixture.data.as_os_str().as_bytes()),
+    };
+    let receipt = Receipt {
+        schema: "elastos.update-controller/v1".into(),
+        data_dir: fixture.data.clone(),
+        binary: fixture.binary.clone(),
+        controller: controller.clone(),
+        controller_sha256: controller_sha256.clone(),
+        signed_controller_release: BASE64.encode(signed_release(&controller_sha256)),
+        trusted_source: source_config(&fixture.binary).sources.remove(0),
+        launch_sha256: launch.sha256().unwrap(),
+        launch,
+    };
+    let receipt_path = fixture.directory.join(RECEIPT);
+    write_private(&receipt_path, &receipt).unwrap();
+    validate_retained_receipt(&receipt).unwrap();
+
+    let checksum = format!("sha256:{controller_sha256}");
+    let mut prepared = VerifiedExecutable::prepare(&controller, &checksum).unwrap();
+    let exec_path = prepared.exec_path().to_path_buf();
+    let private_dir = exec_path.parent().unwrap().to_path_buf();
+    assert!(
+        private_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("elastos-exec-")),
+        "private copy path {}",
+        exec_path.display()
+    );
+
+    let mut command = std::process::Command::new(&exec_path);
+    command
+        .arg("--exact")
+        .arg(TEST_NAME)
+        .env(RECEIPT_ENV, &receipt_path)
+        .env_remove(LEASE_ENV)
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .process_group(0);
+    let mut child = command.spawn().unwrap();
+    let mut cleanup = CleanupChild {
+        pgid: child.id() as libc::pid_t,
+        reaped: false,
+        private_dir: private_dir.clone(),
+    };
+
+    let start_deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !started.exists() {
+        if let Some(status) = child.try_wait().unwrap() {
+            cleanup.reaped = true;
+            panic!("controller child exited before starting Home: {status}");
+        }
+        assert!(
+            std::time::Instant::now() < start_deadline,
+            "controller child did not start fixture Home within 60s"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // Release the parent's copy lock and TempDir cleanup, matching exec_controller.
+    prepared.persist_private_copy();
+    drop(prepared);
+
+    let lock_path = private_dir.join(".exec-copy.lock");
+    let old = std::time::SystemTime::now() - Duration::from_secs(120);
+    File::open(&private_dir).unwrap().set_modified(old).unwrap();
+    File::open(&lock_path).unwrap().set_modified(old).unwrap();
+
+    let probe = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    assert!(
+        matches!(probe.try_lock(), Err(fs::TryLockError::WouldBlock)),
+        "update_controller::run did not hold .exec-copy.lock"
+    );
+    drop(probe);
+
+    reap_dead_exec_copies();
+    assert!(
+        private_dir.exists() && exec_path.exists(),
+        "reap_dead_exec_copies removed the running controller's private copy"
+    );
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "controller child exited while running"
+    );
+
+    let kill_rc = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+    assert_eq!(
+        kill_rc,
+        0,
+        "failed to send SIGTERM to controller child: {}",
+        std::io::Error::last_os_error()
+    );
+    let exit_deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            cleanup.reaped = true;
+            break status;
+        }
+        assert!(
+            std::time::Instant::now() < exit_deadline,
+            "controller child did not exit after SIGTERM"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(status.success(), "controller child failed: {status}");
+    assert!(
+        !private_dir.exists(),
+        "private exec copy directory {} remained after update_controller::run returned",
+        private_dir.display()
+    );
+}
+
+fn download_progress_controller(fixture: &PrivateFixture) -> Controller {
+    fixture.publish_installed_release();
+    publish_retained_receipt(fixture);
+    fixture_controller_from_receipt(fixture)
+}
+
+fn fixture_controller_from_receipt(fixture: &PrivateFixture) -> Controller {
+    Controller {
+        receipt: read_private_json(&fixture.directory.join(RECEIPT)).unwrap(),
+        directory: fixture.directory.clone(),
+        child: None,
+        request: None,
+        previous_binary_sha256: String::new(),
+        previous_version: String::new(),
+        generation: String::new(),
+        host_ready: false,
+        carrier: None,
+        carrier_close: None,
+        download_meter: Default::default(),
+        test_readiness: None,
+    }
+}
+
+#[test]
+fn download_status_reads_both_legacy_directions_and_binds_progress_to_its_owner() {
+    use crate::update::RestartOwner;
+    let fixture = PrivateFixture::new();
+    let mut controller = download_progress_controller(&fixture);
+    let (_, request, _) = choice_fixture();
+    controller.request = Some(request.clone());
+    controller.download_plan(250, Some(1000)).unwrap();
+    controller
+        .publish("downloading", crate::update::DOWNLOAD_MESSAGE)
+        .unwrap();
+    // The old reader rejects unknown fields. Keep its exact pinned wire shape.
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct LegacyStatus {
+        id: Option<String>,
+        phase: String,
+        current_version: String,
+        new_version: Option<String>,
+        message: String,
+        controller_pid: u32,
+        controller_start: String,
+        host_pid: Option<u32>,
+        generation: String,
+    }
+    let bytes = fs::read(fixture.directory.join(STATUS)).unwrap();
+    let legacy: LegacyStatus = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(legacy.phase, "downloading", "new writer -> old reader");
+    let old_bytes = serde_json::to_vec(&legacy).unwrap();
+    let next: UpdateStatus = serde_json::from_slice(&old_bytes).unwrap();
+    assert_eq!(
+        (next.completed_bytes, next.total_bytes),
+        (0, None),
+        "old writer -> new reader"
+    );
+    let joined = status(&fixture.data).unwrap().unwrap();
+    assert_eq!(
+        (joined.completed_bytes, joined.total_bytes),
+        (250, Some(1000))
+    );
+    let saved_progress = fs::read(fixture.directory.join(DOWNLOAD_PROGRESS)).unwrap();
+    controller
+        .publish("updated", "Home is up to date.")
+        .unwrap();
+    assert!(!fixture.directory.join(DOWNLOAD_PROGRESS).exists());
+    assert_eq!(status(&fixture.data).unwrap().unwrap().total_bytes, None);
+    fixture.file(
+        &fixture.directory.join(DOWNLOAD_PROGRESS),
+        &saved_progress,
+        0o600,
+    );
+    controller.request.as_mut().unwrap().id = "e".repeat(32);
+    controller
+        .publish("downloading", crate::update::DOWNLOAD_MESSAGE)
+        .unwrap();
+    assert_eq!(
+        status(&fixture.data).unwrap().unwrap().total_bytes,
+        None,
+        "previous request cannot supply progress"
+    );
+    controller.request = Some(request);
+    let mut progress: DownloadProgress =
+        read_private_json(&fixture.directory.join(DOWNLOAD_PROGRESS)).unwrap();
+    progress.controller_start = "previous controller".into();
+    write_private(&fixture.directory.join(DOWNLOAD_PROGRESS), &progress).unwrap();
+    controller
+        .publish("downloading", crate::update::DOWNLOAD_MESSAGE)
+        .unwrap();
+    assert_eq!(
+        status(&fixture.data).unwrap().unwrap().total_bytes,
+        None,
+        "previous process cannot supply progress"
+    );
+}
+
+#[tokio::test]
+async fn update_fetch_reports_monotonic_bytes_against_one_total_over_carrier() {
+    use crate::update::RestartOwner;
+    let fixture = PrivateFixture::new();
+    let mut controller = download_progress_controller(&fixture);
+    let (_, request, _) = choice_fixture();
+    controller.request = Some(request.clone());
+    let items: Vec<Vec<u8>> = [262_144, 524_288, 1_048_576]
+        .into_iter()
+        .enumerate()
+        .map(|(index, size)| vec![index as u8; size])
+        .collect();
+    let total: u64 = items.iter().map(|bytes| bytes.len() as u64).sum();
+    use tokio::io::AsyncBufReadExt;
+    let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .clear_ip_transports()
+        .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
+        .alpns(vec![b"elastos/carrier/1".to_vec()])
+        .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
+        .unwrap()
+        .bind()
+        .await
+        .unwrap();
+    let address = crate::carrier::tests::wait_for_direct_endpoint_addr(&endpoint).await;
+    let serving_endpoint = endpoint.clone();
+    let serving_items = items.clone();
+    let data = fixture.data.clone();
+    let observed = Arc::new(std::sync::Mutex::new(vec![0]));
+    let intermediate = observed.clone();
+    let serving = tokio::spawn(async move {
+        let connection = serving_endpoint.accept().await.unwrap().await.unwrap();
+        let mut base = 0;
+        for bytes in serving_items {
+            let (mut send, recv) = connection.accept_bi().await.unwrap();
+            let mut request = String::new();
+            tokio::io::BufReader::new(recv)
+                .read_line(&mut request)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&request).unwrap()["cid"],
+                raw_cid(&bytes)
+            );
+            send.write_all(&(bytes.len() as u64).to_be_bytes())
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(110)).await;
+            let half = bytes.len() / 2;
+            send.write_all(&bytes[..half]).await.unwrap();
+            // With no Carrier progress scope this waits for an impossible
+            // mid-reply observation and fails before the reply can complete.
+            tokio::time::timeout(Duration::from_millis(500), async {
+                loop {
+                    let progress = status(&data).unwrap().unwrap();
+                    assert_eq!(progress.total_bytes, Some(total));
+                    if progress.completed_bytes > base
+                        && progress.completed_bytes <= base + half as u64
+                    {
+                        intermediate.lock().unwrap().push(progress.completed_bytes);
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .expect("controller must publish bytes before fetch returns");
+            send.write_all(&bytes[half..]).await.unwrap();
+            send.finish().unwrap();
+            base += bytes.len() as u64;
+        }
+        connection.closed().await;
+    });
+    let client = crate::carrier::CarrierClient::connect_endpoint_addr(address, 15)
+        .await
+        .unwrap();
+    controller.download_plan(0, Some(total)).unwrap();
+    controller
+        .publish("downloading", crate::update::DOWNLOAD_MESSAGE)
+        .unwrap();
+    for bytes in &items {
+        // Rate limiting has its own elapsed-time test. Make this transport
+        // observation eligible without exceeding Carrier's one-second idle limit.
+        controller.download_meter.lock().unwrap().last_write =
+            std::time::Instant::now().checked_sub(Duration::from_secs(1));
+        let received = track_update_fetch(
+            &fixture.directory,
+            &request.id,
+            &controller.download_meter,
+            client.fetch_content(&raw_cid(bytes), None),
+        )
+        .await
+        .unwrap();
+        assert_eq!(&received, bytes);
+        let meter = controller.download_meter.lock().unwrap();
+        let progress = meter.progress.as_ref().unwrap();
+        assert_eq!(progress.total_bytes, Some(total));
+        observed.lock().unwrap().push(progress.completed_bytes);
+    }
+    let observed = observed.lock().unwrap().clone();
+    assert_eq!(observed.len(), 7);
+    assert_eq!(observed[0], 0);
+    assert_eq!(*observed.last().unwrap(), total);
+    assert!(observed.windows(2).all(|pair| pair[0] < pair[1]));
+    client.close().await;
+    endpoint.close().await;
+    serving.await.unwrap();
+}
+
+#[tokio::test]
+async fn advisory_progress_errors_preserve_status_and_fetch() {
+    use crate::update::RestartOwner;
+    for record in [b"broken".as_slice(), br#"{"future_shape":true}"#, b""] {
+        let fixture = PrivateFixture::new();
+        let mut controller = download_progress_controller(&fixture);
+        let (_, request, _) = choice_fixture();
+        controller.request = Some(request.clone());
+        controller.download_plan(250, Some(1000)).unwrap();
+        controller
+            .publish("downloading", crate::update::DOWNLOAD_MESSAGE)
+            .unwrap();
+        fs::write(fixture.directory.join(DOWNLOAD_PROGRESS), record).unwrap();
+        let current = status(&fixture.data).unwrap().unwrap();
+        assert_eq!(current.message, crate::update::DOWNLOAD_MESSAGE);
+        assert_eq!((current.completed_bytes, current.total_bytes), (0, None));
+        assert_eq!(
+            track_update_fetch(
+                &fixture.directory,
+                &request.id,
+                &controller.download_meter,
+                async { Ok(vec![1, 2]) }
+            )
+            .await
+            .unwrap(),
+            vec![1, 2]
+        );
+    }
+}
+
+#[test]
+fn future_progress_fields_are_optional_and_terminal_phases_remove_progress() {
+    use crate::update::RestartOwner;
+    for phase in ["updated", "failed", "restored", "recovery_required", "idle"] {
+        let fixture = PrivateFixture::new();
+        let mut controller = download_progress_controller(&fixture);
+        let (_, request, _) = choice_fixture();
+        controller.request = Some(request);
+        controller.download_plan(250, Some(1000)).unwrap();
+        controller
+            .publish("downloading", crate::update::DOWNLOAD_MESSAGE)
+            .unwrap();
+        let path = fixture.directory.join(DOWNLOAD_PROGRESS);
+        let mut record: Value = read_private_json(&path).unwrap();
+        record["future_field"] = json!(true);
+        write_private(&path, &record).unwrap();
+        assert_eq!(
+            status(&fixture.data).unwrap().unwrap().total_bytes,
+            Some(1000)
+        );
+        controller.publish(phase, "Update ended.").unwrap();
+        assert!(!path.exists(), "{phase} must remove advisory progress");
+    }
+}
+
+#[test]
+fn progress_plan_writes_at_most_once_per_second() {
+    use crate::update::RestartOwner;
+    let fixture = PrivateFixture::new();
+    let mut controller = download_progress_controller(&fixture);
+    controller.request = Some(choice_fixture().1);
+    controller.download_plan(250, Some(1000)).unwrap();
+    let path = fixture.directory.join(DOWNLOAD_PROGRESS);
+    let before = fs::read(&path).unwrap();
+    controller.download_plan(500, Some(1000)).unwrap();
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        before,
+        "rapid plan writes are coalesced"
+    );
+    std::thread::sleep(Duration::from_millis(1050));
+    controller.download_plan(750, Some(1000)).unwrap();
+    let progress: DownloadProgress = read_private_json(&path).unwrap();
+    assert_eq!(progress.completed_bytes, 750);
+}
+
+#[test]
+fn terminal_status_write_failure_keeps_the_last_progress_record() {
+    use crate::update::RestartOwner;
+    let fixture = PrivateFixture::new();
+    let mut controller = download_progress_controller(&fixture);
+    controller.request = Some(choice_fixture().1);
+    controller.download_plan(250, Some(1000)).unwrap();
+    controller
+        .publish("downloading", crate::update::DOWNLOAD_MESSAGE)
+        .unwrap();
+    let progress_path = fixture.directory.join(DOWNLOAD_PROGRESS);
+    let before = fs::read(&progress_path).unwrap();
+    // Refuse the terminal status write after the current progress exists.
+    let status_path = fixture.directory.join(STATUS);
+    fs::remove_file(&status_path).unwrap();
+    fs::create_dir(&status_path).unwrap();
+    assert!(controller
+        .publish("updated", "Home is up to date.")
+        .is_err());
+    assert_eq!(fs::read(&progress_path).unwrap(), before);
+}
+
+#[test]
+fn verifying_flushes_final_download_progress_before_its_status() {
+    use crate::update::RestartOwner;
+    let fixture = PrivateFixture::new();
+    let mut controller = download_progress_controller(&fixture);
+    controller.request = Some(choice_fixture().1);
+    controller.download_plan(250, Some(1000)).unwrap();
+    controller
+        .publish("downloading", crate::update::DOWNLOAD_MESSAGE)
+        .unwrap();
+    controller.download_plan(1000, Some(1000)).unwrap();
+    let path = fixture.directory.join(DOWNLOAD_PROGRESS);
+    let coalesced: DownloadProgress = read_private_json(&path).unwrap();
+    assert_eq!(coalesced.completed_bytes, 250);
+    // Refuse the phase write: the final download record must already be visible.
+    let status_path = fixture.directory.join(STATUS);
+    fs::remove_file(&status_path).unwrap();
+    fs::create_dir(&status_path).unwrap();
+    assert!(controller
+        .publish("verifying", "Verifying the update.")
+        .is_err());
+    let final_progress: DownloadProgress = read_private_json(&path).unwrap();
+    assert_eq!(final_progress.completed_bytes, 1000);
+    assert_eq!(final_progress.total_bytes, Some(1000));
+    fs::remove_dir(&status_path).unwrap();
+    controller
+        .publish("verifying", "Verifying the update.")
+        .unwrap();
+    let current = status(&fixture.data).unwrap().unwrap();
+    assert_eq!(current.phase, "verifying");
+    assert_eq!(current.completed_bytes, 1000);
+    assert_eq!(current.total_bytes, Some(1000));
+}
+
+#[tokio::test]
+async fn download_progress_startup_removes_only_stale_private_temp_files_under_lease() {
+    let fixture = PrivateFixture::new();
+    publish_retained_receipt(&fixture);
+    let receipt_path = fixture.directory.join(RECEIPT);
+    // Stop startup after lease acquisition, before it can start a Home.
+    let mut receipt: Receipt = read_private_json(&receipt_path).unwrap();
+    receipt.schema = "invalid fixture".into();
+    write_private(&receipt_path, &receipt).unwrap();
+    let stale = fixture
+        .directory
+        .join("download-progress.0123456789abcdef0123456789abcdef.tmp");
+    fixture.file(&stale, b"interrupted progress", 0o600);
+    let unrelated = fixture
+        .directory
+        .join("status.0123456789abcdef0123456789abcdef.tmp");
+    fixture.file(&unrelated, b"keep", 0o600);
+    let malformed = fixture.directory.join("download-progress.other.tmp");
+    fixture.file(&malformed, b"keep", 0o600);
+    let target = fixture.data.join("outside-progress");
+    fixture.file(&target, b"keep target", 0o600);
+    let linked = fixture
+        .directory
+        .join("download-progress.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.tmp");
+    symlink(&target, &linked).unwrap();
+    let nested = fixture
+        .directory
+        .join("download-progress.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.tmp");
+    fs::create_dir(&nested).unwrap();
+    let current = fixture.directory.join(DOWNLOAD_PROGRESS);
+    fixture.file(&current, b"keep current", 0o600);
+
+    let lease = acquire_lease(&fixture.directory).unwrap();
+    assert!(run(receipt_path.clone()).await.is_err());
+    assert!(stale.exists(), "live controller's write stays protected");
+    drop(lease);
+    assert!(run(receipt_path).await.is_err());
+    assert!(
+        !stale.exists(),
+        "orphan progress temporary removed at startup"
+    );
+    for path in [&unrelated, &malformed, &target, &linked, &nested, &current] {
+        assert!(
+            fs::symlink_metadata(path).is_ok(),
+            "kept {}",
+            path.display()
+        );
+    }
+    assert_eq!(fs::read(target).unwrap(), b"keep target");
 }

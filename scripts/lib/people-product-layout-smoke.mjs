@@ -399,9 +399,19 @@ async function openPeople(page, port, scenario, width) {
 }
 
 // People, Profile and Public are three pages; `discovery` is Public's id.
+// activateSection() marks the page it shows with aria-current="page"; the
+// static markup carries none, so one present means this document's sidebar
+// handlers are bound. The page is open once its own item is current and its
+// section is shown.
 async function openSection(frame, id) {
+  await frame.locator('[data-section-target][aria-current="page"]').waitFor({ state: "attached" });
   await frame.locator(`[data-section-target="${id}"]`).click();
-  await frame.waitForFunction((section) => document.getElementById(section)?.hidden === false, id);
+  await frame.waitForFunction((section) => document.querySelector(`[data-section-target="${section}"]`)
+    ?.getAttribute("aria-current") === "page" && document.getElementById(section)?.hidden === false, id)
+    .catch(async (error) => {
+      error.message += ` (shown: ${await shownSection(frame).catch(() => "?")})`;
+      throw error;
+    });
 }
 
 function shownSection(frame) {

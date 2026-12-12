@@ -613,6 +613,14 @@ fn managed_runtime_child_data_dir(child_home: &Path) -> PathBuf {
     managed_runtime_child_data_dir_for_os(child_home, std::env::consts::OS)
 }
 
+#[cfg(unix)]
+pub(crate) fn managed_home_child_data_dir(parent: &Path) -> PathBuf {
+    managed_runtime_child_data_dir(&managed_runtime_child_home_dir(
+        parent,
+        RUNTIME_KIND_MANAGED_HOME,
+    ))
+}
+
 #[cfg(any(unix, test))]
 fn sync_managed_runtime_child_components_manifest(
     parent_data_dir: &Path,
@@ -686,11 +694,20 @@ fn sync_managed_runtime_child_components_manifest(
         std::fs::copy(parent_binary, child_bin_dir.join(name))?;
     }
     match crate::setup::installed_release_source(parent_data_dir)? {
-        Some(source) => crate::installed_release::project_verified_release(
-            parent_data_dir,
-            &child_data_dir,
-            &source,
-        )?,
+        Some(source) => {
+            crate::installed_release::project_verified_release(
+                parent_data_dir,
+                &child_data_dir,
+                &source,
+            )?;
+            #[cfg(unix)]
+            if child_data_dir == managed_home_child_data_dir(parent_data_dir) {
+                crate::installed_release::configure_managed_home_capsule_parent(
+                    parent_data_dir,
+                    &child_data_dir,
+                )?;
+            }
+        }
         None => crate::installed_release::clear_projected_release(&child_data_dir)?,
     }
     Ok(())
@@ -938,6 +955,15 @@ async fn validate_runtime_coords(
         }
         return None;
     }
+    // A blank attach secret never proves a runtime (upstream 2.0.2). Unlike a
+    // failed health or attach read it is not transient, so the file goes, and
+    // still only while it holds the bytes this call judged.
+    if coords.attach_secret.is_empty() {
+        if std::fs::read(path).ok().as_deref() == Some(judged) {
+            let _ = std::fs::remove_file(path);
+        }
+        return None;
+    }
     let api_base = LoopbackHttpBaseUrl::parse(&coords.api_url).ok()?;
     let client = crate::tls_provider::reqwest_client_builder()
         .timeout(std::time::Duration::from_secs(2))
@@ -961,7 +987,7 @@ async fn attach_secret_matches(
     attach_secret: &str,
 ) -> bool {
     if attach_secret.is_empty() {
-        return true;
+        return false;
     }
 
     client
@@ -1131,9 +1157,7 @@ pub async fn operator_runtime_staleness_reason(
         }
     }
 
-    let self_exe = std::env::current_exe()
-        .map_err(|e| anyhow::anyhow!("Failed to determine runtime binary: {}", e))?;
-    let expected_binary_sha256 = sha256_file(&self_exe)?;
+    let expected_binary_sha256 = crate::running_executable::RunningExecutable::current()?.sha256;
     if coords.binary_sha256.is_empty() {
         return Ok(Some(
             "local operator runtime fingerprint is missing. Restart it with `elastos serve`."
@@ -1267,9 +1291,7 @@ async fn ensure_managed_runtime(
     allow_resources: &[&str],
     surface_name: &str,
 ) -> anyhow::Result<RuntimeCoords> {
-    let self_exe = std::env::current_exe()
-        .map_err(|e| anyhow::anyhow!("Failed to determine runtime binary: {}", e))?;
-    let admitted = crate::binaries::checked_running_runtime(data_dir, &self_exe)?;
+    let admitted = crate::binaries::checked_running_runtime(data_dir)?;
     // Reuse keeps this digest. Holding waits until a spawn.
     let signed_sha = admitted.signed_checksum().ok().map(|checksum| {
         checksum
@@ -1337,7 +1359,9 @@ async fn ensure_managed_runtime(
                         Some(actual) if actual == expected => {
                             let binary_sha256 = match &signed_sha {
                                 Some(sha) => sha.clone(),
-                                None => sha256_file(&self_exe)?,
+                                None => {
+                                    crate::running_executable::RunningExecutable::current()?.sha256
+                                }
                             };
                             if coords.binary_sha256 == binary_sha256
                                 && coords.policy_sha256 == policy_sha256
@@ -1626,7 +1650,7 @@ async fn ensure_managed_runtime_refuses_a_changed_runtime_before_exec() {
         body.find(needle)
             .unwrap_or_else(|| panic!("ensure_managed_runtime lost {needle}"))
     };
-    let door = pos("checked_running_runtime(data_dir, &self_exe)");
+    let door = pos("checked_running_runtime(data_dir)");
     let lock = pos("acquire_managed_runtime_start_lock(data_dir)?");
     let identity = pos("load_or_create_did(data_dir)?");
     let prerequisite = pos("prerequisites not installed");
@@ -1699,15 +1723,21 @@ async fn reuse_makes_no_private_copy() {
     let fixture = crate::installed_release::tests::Fixture::bound_to(&install.path);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let app = axum::Router::new().route(
-        "/api/health",
-        axum::routing::get(|| async {
-            axum::Json(serde_json::json!({
-                "status": "ok",
-                "version": env!("ELASTOS_VERSION"),
-            }))
-        }),
-    );
+    let app = axum::Router::new()
+        .route(
+            "/api/health",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({
+                    "status": "ok",
+                    "version": env!("ELASTOS_VERSION"),
+                }))
+            }),
+        )
+        // A reused runtime proves itself by its attach secret (a blank one never does).
+        .route(
+            "/api/auth/attach",
+            axum::routing::post(|| async { axum::Json(serde_json::json!({ "token": "t" })) }),
+        );
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let health = format!("http://{addr}/api/health");
     let client = reqwest::Client::new();
@@ -1742,7 +1772,7 @@ async fn reuse_makes_no_private_copy() {
     );
     let coords = RuntimeCoords {
         api_url: format!("http://{addr}"),
-        attach_secret: String::new(),
+        attach_secret: "reuse-fixture-secret".to_string(),
         pid: sleeper.0.id(),
         runtime_kind: RUNTIME_KIND_MANAGED_HOME.to_string(),
         binary_sha256: fixture.binary_sha256(),
@@ -2176,6 +2206,43 @@ mod tests {
         }
         server.abort();
         assert!(ready.is_some());
+    }
+
+    #[tokio::test]
+    async fn read_runtime_coords_rejects_an_empty_attach_secret() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/api/health",
+            get(|| async { Json(serde_json::json!({"status": "ok"})) }),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let temp_dir = tempfile::tempdir().unwrap();
+        let coords_path = temp_dir.path().join("runtime-coords.json");
+        std::fs::write(
+            &coords_path,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "api_url": format!("http://{addr}"),
+                "attach_secret": "",
+                "pid": std::process::id(),
+                "runtime_kind": RUNTIME_KIND_OPERATOR,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let coords = read_runtime_coords(&coords_path).await;
+        server.abort();
+        assert!(
+            coords.is_none(),
+            "an empty attach secret is not this runtime"
+        );
+        assert!(
+            !coords_path.exists(),
+            "a blank secret does not stay as proof"
+        );
     }
 
     #[test]
@@ -2700,6 +2767,36 @@ mod tests {
             message.contains("No trusted source configured"),
             "{message}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_home_capsule_parent_must_own_child_and_match_projection() {
+        let mut parent = sign_managed_provider_home();
+        let child = sync_managed_child(&parent.data);
+        let resolve = crate::installed_release::verified_managed_home_capsule_parent;
+        assert_eq!(resolve(&child).unwrap(), Some(parent.data.clone()));
+
+        let foreign = sign_managed_provider_home();
+        assert!(
+            crate::installed_release::configure_managed_home_capsule_parent(&foreign.data, &child,)
+                .is_err()
+        );
+
+        let components = parent.data.join("components.json");
+        let mut bytes = std::fs::read(&components).unwrap();
+        bytes.push(b' ');
+        std::fs::write(components, bytes).unwrap();
+        parent.bind_components();
+        assert!(
+            resolve(&child).is_err(),
+            "child projects the previous release"
+        );
+        assert_eq!(sync_managed_child(&parent.data), child);
+        assert_eq!(resolve(&child).unwrap(), Some(parent.data.clone()));
+
+        crate::installed_release::clear_projected_release(&child).unwrap();
+        assert_eq!(resolve(&child).unwrap(), None);
     }
 
     #[cfg(unix)]

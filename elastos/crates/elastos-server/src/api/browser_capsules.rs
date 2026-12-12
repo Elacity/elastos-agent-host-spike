@@ -40,6 +40,16 @@ pub(crate) struct LaunchableBrowserCapsule {
     pub entrypoint: String,
     /// Capsule-relative icon directory as declared in the manifest.
     pub icon: Option<String>,
+    /// True only for Bus v2 component capsules attached as a Home typed frame.
+    pub typed_frame: bool,
+}
+
+pub(in crate::api) fn is_typed_frame_contract(
+    runtime_abi: Option<&elastos_common::CapsuleRuntimeAbi>,
+    bus_contract: Option<&str>,
+) -> bool {
+    runtime_abi == Some(&elastos_common::CapsuleRuntimeAbi::ElastosComponentV1)
+        && bus_contract == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
 }
 
 #[derive(Clone, Debug)]
@@ -100,6 +110,9 @@ pub async fn serve_home_asset(
 }
 
 pub async fn serve_browser_app_root(AxumPath(app): AxumPath<String>) -> Response {
+    if app == "documents" {
+        return (StatusCode::NOT_FOUND, "web_projection_removed: documents").into_response();
+    }
     if app == "home-agent" {
         return Redirect::to(&format!("{HOME_ROUTE}#")).into_response();
     }
@@ -212,7 +225,13 @@ async fn serve_browser_capsule_asset(
     requested_path: Option<&str>,
     raw_query: Option<&str>,
 ) -> Response {
-    if !capsule_is_offered(data_dir, app) {
+    if app == "documents"
+        && requested_path
+            .is_none_or(|path| resolve_declared_asset_capsule(data_dir, app, path).is_err())
+    {
+        return (StatusCode::NOT_FOUND, "web_projection_removed: documents").into_response();
+    }
+    if !super::gateway::capsule_is_offered_async(data_dir, app).await {
         return (StatusCode::NOT_FOUND, "Browser capsule not found").into_response();
     }
 
@@ -248,8 +267,31 @@ async fn serve_browser_capsule_asset(
         return (StatusCode::NOT_FOUND, "File not found").into_response();
     }
 
-    let asset_path = match tokio::fs::canonicalize(capsule_root.join(relative_path)).await {
-        Ok(path) if path.starts_with(&capsule_root) => path,
+    // The connector's locked SDK is a sibling of browser/. This one asset has
+    // a browser route; the rest of the executable capsule stays private.
+    let asset_root = if app == super::gateway::WALLET_WALLETCONNECT_CAPSULE_ID
+        && relative_path == "vendor/reown-appkit.js"
+        && capsule.root.ends_with("browser")
+    {
+        let Some(root) = capsule.root.parent() else {
+            return (StatusCode::NOT_FOUND, "File not found").into_response();
+        };
+        let root = match tokio::fs::canonicalize(root).await {
+            Ok(path) if path.starts_with(&installed_root) => path,
+            _ => return (StatusCode::NOT_FOUND, "File not found").into_response(),
+        };
+        if strict_declared_content_icon_path(&root, relative_path)
+            .await
+            .is_err()
+        {
+            return (StatusCode::NOT_FOUND, "File not found").into_response();
+        }
+        root
+    } else {
+        capsule_root.clone()
+    };
+    let asset_path = match tokio::fs::canonicalize(asset_root.join(relative_path)).await {
+        Ok(path) if path.starts_with(&asset_root) => path,
         _ => return (StatusCode::NOT_FOUND, "File not found").into_response(),
     };
     let Ok(bytes) = tokio::fs::read(&asset_path).await else {
@@ -423,6 +465,24 @@ fn shell_content_security_policy(
     } else {
         String::new()
     };
+    // Runtime owns the viewer policy, including the limits formerly in CSP
+    // meta tags. Exact Home sources also work for WebKit's opaque origins.
+    let viewer_limits = match app {
+        "gba-emulator" => Some((
+            " 'wasm-unsafe-eval'",
+            "worker-src 'none'; media-src 'none'".to_string(),
+        )),
+        // The Player attaches its MediaSource with `srcObject` where the
+        // engine accepts one (WebKit); Chromium accepts only a `blob:` URL
+        // for it, so `blob:` stays here and nowhere wider.
+        "elacity-player" => Some(("", format!("media-src {home_source} blob:"))),
+        _ => None,
+    };
+    if let Some((script_eval, media)) = viewer_limits {
+        return Some(format!(
+            "sandbox allow-scripts allow-forms allow-downloads; default-src {home_source}; script-src 'self'{script_eval} {home_source}; style-src {home_source}; img-src {home_source} data:; connect-src {home_source}; {media}; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
+        ));
+    }
     let (default_source, style_source) = if is_home_host {
         ("'self'".to_string(), "'self'".to_string())
     } else {
@@ -431,10 +491,10 @@ fn shell_content_security_policy(
             format!("{home_source} 'unsafe-inline'"),
         )
     };
-    let connect_source = if !is_home_host {
-        format!("{default_source} {}", home_websocket_origin(&home_source)?)
-    } else {
+    let connect_source = if is_home_host {
         default_source.clone()
+    } else {
+        format!("{default_source} {}", home_websocket_origin(&home_source)?)
     };
     // No allow-popups: a new window escapes connect-src and frame-src. Home
     // opens web links for its apps (`home:open-external`).
@@ -444,9 +504,10 @@ fn shell_content_security_policy(
         "sandbox allow-scripts allow-forms allow-downloads; "
     };
     let script_source = if is_home_host {
-        "'self'"
+        "'self'".to_string()
     } else {
-        "'self' 'wasm-unsafe-eval'"
+        // WebKit does not match 'self' after the sandbox makes the origin opaque.
+        format!("'self' 'wasm-unsafe-eval' {home_source}")
     };
     Some(format!(
         "{sandbox}default-src {default_source}; script-src {script_source}; style-src {style_source}; img-src {default_source} blob: data:; connect-src {connect_source}; frame-src {default_source}; object-src 'none'; base-uri 'none'; form-action {default_source}{frame_ancestors}"
@@ -479,6 +540,14 @@ fn home_document_origin(headers: &axum::http::HeaderMap) -> Option<String> {
     ))
 }
 
+pub(crate) async fn list_launchable_browser_capsules_async(
+    data_dir: &Path,
+) -> Vec<LaunchableBrowserCapsule> {
+    let data = data_dir.to_path_buf();
+    super::gateway::blocking_capsule_inventory(move || list_launchable_browser_capsules(&data))
+        .await
+}
+
 pub(crate) fn list_launchable_browser_capsules(data_dir: &Path) -> Vec<LaunchableBrowserCapsule> {
     list_launchable_browser_capsules_for(data_dir, &crate::setup::detect_platform())
 }
@@ -498,18 +567,39 @@ pub(super) fn list_launchable_browser_capsules_for(
         if manifest.name == "browser" && !crate::setup::browser_available(platform) {
             continue;
         }
-        let Ok(capsule) = resolve_browser_capsule(data_dir, &manifest.name) else {
-            continue;
+        let manifest_typed_frame = manifest.is_component_capsule()
+            && is_typed_frame_contract(
+                manifest.runtime_abi.as_ref(),
+                manifest.bus_contract.as_deref(),
+            );
+        let manifest = match resolve_browser_capsule(data_dir, &manifest.name) {
+            Ok(capsule) => capsule.manifest,
+            Err(_) if manifest_typed_frame && manifest.role != CapsuleRole::Shell => {
+                let Some(dir) = installed_active_capsule_dir(data_dir, &manifest.name) else {
+                    continue;
+                };
+                if !dir.join(&manifest.entrypoint).is_file() {
+                    continue;
+                }
+                manifest
+            }
+            Err(_) => continue,
         };
+        let typed_frame = manifest.is_component_capsule()
+            && is_typed_frame_contract(
+                manifest.runtime_abi.as_ref(),
+                manifest.bus_contract.as_deref(),
+            );
         capsules.insert(
-            capsule.manifest.name.clone(),
+            manifest.name.clone(),
             LaunchableBrowserCapsule {
-                name: capsule.manifest.name,
-                window_policy: capsule.manifest.window_policy,
-                description: capsule.manifest.description,
-                role: capsule.manifest.role,
-                entrypoint: capsule.manifest.entrypoint,
-                icon: capsule.manifest.icon,
+                name: manifest.name,
+                window_policy: manifest.window_policy,
+                description: manifest.description,
+                role: manifest.role,
+                entrypoint: manifest.entrypoint,
+                icon: manifest.icon,
+                typed_frame,
             },
         );
     }
@@ -641,7 +731,7 @@ fn asset_serving_root(capsule_dir: &Path, entrypoint: &str) -> PathBuf {
 fn declared_content_icon_paths(manifest: &CapsuleManifest) -> Vec<String> {
     let content_data =
         manifest.role == CapsuleRole::Content && manifest.capsule_type == CapsuleType::Data;
-    if !content_data && manifest.role != CapsuleRole::Provider {
+    if !content_data && manifest.role != CapsuleRole::Provider && !manifest.is_component_capsule() {
         return Vec::new();
     }
     let prefix = format!("/apps/{}/", manifest.name);
@@ -711,6 +801,10 @@ fn load_browser_capsule(dir: &Path, expected_name: &str) -> Option<BrowserCapsul
         });
     }
 
+    if manifest.is_component_capsule() {
+        return None;
+    }
+
     let browser_root = dir.join("browser");
     let browser_entrypoint = browser_root.join("index.html");
     if browser_entrypoint.is_file() {
@@ -727,6 +821,33 @@ fn load_browser_capsule(dir: &Path, expected_name: &str) -> Option<BrowserCapsul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn component_capsule_web_path_is_named_404() {
+        let dir = tempfile::tempdir().unwrap();
+        for path in [None, Some("documents.js")] {
+            let response = serve_browser_capsule_path(
+                dir.path(),
+                &axum::http::HeaderMap::new(),
+                "documents",
+                path,
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            assert_eq!(
+                axum::body::to_bytes(response.into_body(), 1024)
+                    .await
+                    .unwrap(),
+                "web_projection_removed: documents"
+            );
+        }
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capsules/documents");
+        assert!(!source.join("browser").exists());
+        let manifest = load_capsule_manifest(&source, "documents").unwrap();
+        assert!(manifest.is_component_capsule());
+        assert!(load_browser_capsule(&source, "documents").is_none());
+    }
+
     use crate::api::gateway::WALLET_WALLETCONNECT_CAPSULE_ID;
     use std::fs;
 
@@ -1053,6 +1174,42 @@ mod tests {
         );
     }
 
+    /// DEMO-ISSUES A: the Elacity Player attaches every protected video
+    /// through `URL.createObjectURL(MediaSource)` (player.js:1041-1043). Its
+    /// document is served by the viewer branch, not the generic app path
+    /// above, so it needs `blob:` in its own `media-src` or the browser
+    /// refuses the load and the Player shows "Playback failed.".
+    #[tokio::test]
+    async fn player_document_lets_media_play_from_blob_urls() {
+        let data_dir = tempfile::tempdir().unwrap();
+        write_test_wasm_browser_capsule(data_dir.path(), "elacity-player", "Viewer", "viewer");
+        let response = serve_browser_capsule_path(
+            data_dir.path(),
+            &test_request_headers(),
+            "elacity-player",
+            None,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let policy = response.headers()["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .to_string();
+        let media = policy
+            .split(';')
+            .map(str::trim)
+            .find(|directive| directive.starts_with("media-src "))
+            .unwrap_or_else(|| panic!("player policy has no media-src: {policy}"));
+        assert!(
+            media.split_whitespace().any(|source| source == "blob:"),
+            "the Player's media-src must allow blob: for its MediaSource: {media}"
+        );
+        assert!(
+            !media.contains('*') && !media.contains("data:"),
+            "media-src must stay narrow: {media}"
+        );
+    }
+
     #[tokio::test]
     async fn cached_svg_documents_keep_the_opaque_script_policy_on_revalidation() {
         let data_dir = tempfile::tempdir().unwrap();
@@ -1073,6 +1230,10 @@ mod tests {
         .await;
         assert_eq!(first.status(), StatusCode::OK);
         let policy = first.headers()["content-security-policy"].clone();
+        assert!(policy
+            .to_str()
+            .unwrap()
+            .contains("script-src 'self' 'wasm-unsafe-eval' http://localhost:61180;"));
         assert!(policy.to_str().unwrap().starts_with("sandbox "));
         assert!(!policy.to_str().unwrap().contains("allow-same-origin"));
         assert!(policy
@@ -1692,7 +1853,7 @@ mod tests {
                 .unwrap();
             assert!(csp.contains("frame-src http://localhost:61180"));
             assert!(csp.contains("frame-ancestors http://localhost:61180"));
-            assert!(csp.contains("script-src 'self'"));
+            assert!(csp.contains("script-src 'self' 'wasm-unsafe-eval' http://localhost:61180;"));
             assert!(csp.starts_with("sandbox "));
             assert!(!csp.contains("allow-same-origin"));
             assert!(csp.contains("connect-src http://localhost:61180 ws://localhost:61180"));
@@ -1715,8 +1876,69 @@ mod tests {
             .get("content-security-policy")
             .and_then(|value| value.to_str().ok())
             .unwrap();
+        assert!(csp.contains("script-src 'self' 'wasm-unsafe-eval' https://home.example.test;"));
         assert!(csp.contains("connect-src https://home.example.test wss://home.example.test"));
         assert!(!csp.contains("ws://home.example.test"));
+    }
+
+    #[test]
+    fn opaque_document_policy_changes_only_the_script_source() {
+        let expected = "sandbox allow-scripts allow-forms allow-downloads; default-src http://localhost:61180; script-src 'self' 'wasm-unsafe-eval' http://localhost:61180; style-src http://localhost:61180 'unsafe-inline'; img-src http://localhost:61180 blob: data:; connect-src http://localhost:61180 ws://localhost:61180; frame-src http://localhost:61180; object-src 'none'; base-uri 'none'; form-action http://localhost:61180";
+        for (app, entrypoint, shell, ancestors) in [
+            ("documents", true, false, ""),
+            ("home", false, false, ""),
+            (
+                "home-gui",
+                true,
+                true,
+                "; frame-ancestors http://localhost:61180",
+            ),
+        ] {
+            assert_eq!(
+                shell_content_security_policy(&test_request_headers(), app, entrypoint, shell)
+                    .unwrap(),
+                format!("{expected}{ancestors}"),
+                "{app}: all other directives stay fixed"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn viewer_documents_keep_their_stricter_policy_on_each_document_route() {
+        let data_dir = tempfile::tempdir().unwrap();
+        for (app, script_eval, media) in [
+            (
+                "gba-emulator",
+                " 'wasm-unsafe-eval'",
+                "worker-src 'none'; media-src 'none'",
+            ),
+            ("elacity-player", "", "media-src HOME blob:"),
+        ] {
+            write_test_wasm_browser_capsule(data_dir.path(), app, "Viewer", "viewer");
+            fs::write(
+                data_dir
+                    .path()
+                    .join("capsules")
+                    .join(app)
+                    .join("browser/details.html"),
+                "<p>Details</p>",
+            )
+            .unwrap();
+            for (host, scheme) in [("localhost:61180", "http"), ("home.example.test", "https")] {
+                let origin = format!("{scheme}://{host}");
+                let mut headers = test_request_headers();
+                headers.insert("host", host.parse().unwrap());
+                headers.insert("origin", origin.parse().unwrap());
+                let media = media.replace("HOME", &origin);
+                let expected = format!("sandbox allow-scripts allow-forms allow-downloads; default-src {origin}; script-src 'self'{script_eval} {origin}; style-src {origin}; img-src {origin} data:; connect-src {origin}; {media}; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'");
+                for path in [None, Some("index.html"), Some("details.html")] {
+                    let response =
+                        serve_browser_capsule_path(data_dir.path(), &headers, app, path).await;
+                    assert_eq!(response.status(), StatusCode::OK, "{app}: {path:?}");
+                    assert_eq!(response.headers()["content-security-policy"], expected);
+                }
+            }
+        }
     }
 
     #[test]
@@ -1975,6 +2197,123 @@ mod tests {
         )
         .await;
         assert_eq!(escape_file_response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn walletconnect_serves_exact_pinned_sdk_without_exposing_capsule_root() {
+        use super::super::gateway::{
+            WALLETCONNECT_CONFIG_PATH, WALLETCONNECT_CONFIG_SCHEMA, WALLETCONNECT_SDK_PACKAGE,
+        };
+        let data_dir = tempfile::tempdir().unwrap();
+        write_test_wasm_browser_capsule(
+            data_dir.path(),
+            WALLET_WALLETCONNECT_CAPSULE_ID,
+            "WalletConnect",
+            "app",
+        );
+        let capsule = data_dir.path().join("capsules/wallet-walletconnect");
+        let sdk = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../capsules/wallet-walletconnect/vendor/reown-appkit.js"
+        ));
+        let hash = hex::encode(Sha256::digest(sdk));
+        let adapter: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../capsules/wallet-walletconnect/vendor/adapter.json"
+        )))
+        .unwrap();
+        assert_eq!(Some(hash.as_str()), adapter["sdk_sha256"].as_str());
+        fs::create_dir_all(capsule.join("vendor")).unwrap();
+        fs::write(capsule.join("vendor/reown-appkit.js"), sdk).unwrap();
+        fs::write(capsule.join("vendor/adapter.json"), "private provenance").unwrap();
+        fs::write(capsule.join("vendor/package-lock.json"), "private lock").unwrap();
+        fs::write(
+            capsule.join("wallet-walletconnect.wasm"),
+            "private executable",
+        )
+        .unwrap();
+        let config = data_dir.path().join(WALLETCONNECT_CONFIG_PATH);
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        fs::write(
+            config,
+            serde_json::to_vec(&serde_json::json!({
+                "schema": WALLETCONNECT_CONFIG_SCHEMA,
+                "project_id": "fixture-project",
+                "sdk_package": WALLETCONNECT_SDK_PACKAGE,
+                "sdk_version": "2.23.9",
+                "sdk_sha256": hash,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let response = serve_browser_capsule_path(
+            data_dir.path(),
+            &test_request_headers(),
+            WALLET_WALLETCONNECT_CAPSULE_ID,
+            Some("vendor/reown-appkit.js"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["access-control-allow-origin"], "null");
+        assert_eq!(response.headers()["content-type"], "application/javascript");
+        let bytes = axum::body::to_bytes(response.into_body(), sdk.len())
+            .await
+            .unwrap();
+        assert_eq!(hex::encode(Sha256::digest(&bytes)), hash);
+        assert_eq!(bytes.as_ref(), sdk);
+        for path in [
+            "capsule.json",
+            "wallet-walletconnect.wasm",
+            "vendor/adapter.json",
+            "vendor/package-lock.json",
+            "vendor/../capsule.json",
+            "../wallet/wallet.wasm",
+        ] {
+            let response = serve_browser_capsule_path(
+                data_dir.path(),
+                &test_request_headers(),
+                WALLET_WALLETCONNECT_CAPSULE_ID,
+                Some(path),
+            )
+            .await;
+            assert!(
+                matches!(
+                    response.status(),
+                    StatusCode::NOT_FOUND | StatusCode::BAD_REQUEST
+                ),
+                "capsule path was exposed: {path}"
+            );
+        }
+
+        write_test_wasm_browser_capsule(data_dir.path(), "other-app", "Other app", "app");
+        let other = data_dir.path().join("capsules/other-app/vendor");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("reown-appkit.js"), sdk).unwrap();
+        let response = serve_browser_capsule_path(
+            data_dir.path(),
+            &test_request_headers(),
+            "other-app",
+            Some("vendor/reown-appkit.js"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+        #[cfg(unix)]
+        {
+            // A directory link must be refused even when its bytes match the pin.
+            fs::rename(capsule.join("vendor"), capsule.join("private-vendor")).unwrap();
+            std::os::unix::fs::symlink(capsule.join("private-vendor"), capsule.join("vendor"))
+                .unwrap();
+            let response = serve_browser_capsule_path(
+                data_dir.path(),
+                &test_request_headers(),
+                WALLET_WALLETCONNECT_CAPSULE_ID,
+                Some("vendor/reown-appkit.js"),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
     }
 
     #[tokio::test]

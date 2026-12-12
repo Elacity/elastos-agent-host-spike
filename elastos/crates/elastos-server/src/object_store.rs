@@ -424,6 +424,53 @@ pub(crate) struct ObjectStore<'a> {
     pub path: &'a Path,
 }
 
+#[derive(Debug)]
+pub(crate) struct ProtectedObjectTooLarge;
+
+impl std::fmt::Display for ProtectedObjectTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("protected object exceeds size limit")
+    }
+}
+
+impl std::error::Error for ProtectedObjectTooLarge {}
+
+/// Resolve current ownership and protection under the mutation lock, then bound
+/// the opened envelope before key acquisition and decryption.
+pub(crate) fn read_protected_principal_root_object_bounded(
+    data_dir: &Path,
+    principal_id: &str,
+    localhost_root: &str,
+    object_uri: &str,
+    path: &Path,
+    max_envelope_bytes: u64,
+) -> anyhow::Result<Vec<u8>> {
+    #[cfg(test)]
+    auth::principal_object_io::record_read(data_dir, path);
+    let _guard = auth::PrincipalRootObjectMutation::acquire(data_dir)?;
+    let resolved = auth::ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal_id)?;
+    anyhow::ensure!(
+        resolved.localhost_root() == localhost_root,
+        "principal root changed"
+    );
+    auth::validate_principal_root_object_path(data_dir, object_uri, path)?;
+    let protection = auth::load_principal_root_protection(data_dir, principal_id, localhost_root)?
+        .ok_or_else(|| anyhow!("protected principal root unavailable"))?;
+    let store = ObjectStore {
+        data_dir,
+        path,
+        expected: PrincipalRootObjectExpectation {
+            principal_id,
+            localhost_root,
+            object_uri,
+            data_key_id: Some(&protection.data_key_id),
+        },
+    };
+    let opened = store.open_protected_bounded(max_envelope_bytes)?;
+    let key = auth::principal_root_data_key_from_protection(data_dir, &protection)?;
+    opened.read(&key)
+}
+
 /// Read an owned agent document under the existing object mutation lock.
 /// Bound the opened envelope before decrypting and the returned plaintext.
 pub(crate) fn read_protected_agent_document(
@@ -535,7 +582,9 @@ impl ObjectStore<'_> {
         self.guard_read()?;
         let path = self.path;
         let (mut file, len) = auth::open_principal_root_object_file(path)?;
-        anyhow::ensure!(len <= max_bytes, "protected object exceeds size limit");
+        if len > max_bytes {
+            return Err(ProtectedObjectTooLarge.into());
+        }
         let mut whole_read_budget = auth::MAX_MIGRATION_OBJECT_BYTES;
         let probe = auth::classify_principal_root_object_file(
             &mut file,
@@ -577,6 +626,27 @@ impl ObjectStore<'_> {
         ))
     }
 
+    /// Launch admission refuses only labels that the viewer can never open.
+    /// Plaintext stays eligible for migration; unreadable and unchecked labels
+    /// defer full content and authenticity checks to the viewer's open path.
+    pub(crate) fn validate_viewer_header(&self) -> anyhow::Result<()> {
+        self.guard_read()?;
+        let (mut file, len) = auth::open_principal_root_object_file(self.path)?;
+        let mut no_whole_reads = 0;
+        let probe = auth::classify_principal_root_object_file(
+            &mut file,
+            len,
+            &self.expected,
+            &mut no_whole_reads,
+        )?;
+        if let PrincipalRootObjectFileClass::Damaged(damage) = probe.class {
+            if auth::principal_root_object_label_never_opens(&damage) {
+                return Err(self.damaged(damage));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn content_bound(&self) -> anyhow::Result<u64> {
         self.guard_read()?;
         let path = self.path;
@@ -603,14 +673,13 @@ impl ObjectStore<'_> {
         let too_large = || {
             anyhow!(
                 "{}: {} is not encrypted and is larger \
-             than 16 MiB, so Home will not encrypt it in place. Move it out of {}, then upload \
-             it again in Library.",
+             than 16 MiB, so Home will not encrypt it in place. Move it out of your Home's \
+             data folder, then upload it again in Library.",
                 auth::PROTECTED_PRINCIPAL_ROOT_OBJECT_NOT_ENCRYPTED,
                 auth::principal_root_home_relative_path(
                     self.expected.localhost_root,
                     self.expected.object_uri
                 ),
-                auth::principal_root_disk_folder(self.data_dir, self.expected.object_uri),
             )
         };
         let (file, len) = auth::open_principal_root_object_file(path)?;
@@ -674,6 +743,16 @@ impl ObjectStore<'_> {
     }
 }
 
+#[cfg(all(test, unix))]
+thread_local! {
+    static PROTECTED_READ_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn take_protected_read_bytes() -> u64 {
+    PROTECTED_READ_BYTES.with(|slot| slot.replace(0))
+}
+
 impl ProtectedRead<'_> {
     pub(crate) fn read(mut self, data_key: &[u8; 32]) -> anyhow::Result<Vec<u8>> {
         let path = self.store.path;
@@ -688,12 +767,17 @@ impl ProtectedRead<'_> {
                 .take(self.max_bytes.saturating_sub(bytes.len() as u64) + 1)
                 .read_to_end(&mut bytes)
                 .with_context(|| format!("failed to read {path:?}"))?;
-            anyhow::ensure!(
-                bytes.len() as u64 <= self.max_bytes,
-                "protected object exceeds size limit"
-            );
+            #[cfg(all(test, unix))]
+            PROTECTED_READ_BYTES.with(|slot| slot.set(slot.get() + bytes.len() as u64));
+            if bytes.len() as u64 > self.max_bytes {
+                return Err(ProtectedObjectTooLarge.into());
+            }
             bytes
         };
+        #[cfg(all(test, unix))]
+        if self.max_bytes == u64::MAX {
+            PROTECTED_READ_BYTES.with(|slot| slot.set(slot.get() + bytes.len() as u64));
+        }
         auth::decrypt_principal_root_object_envelope_bytes(data_key, &self.store.expected, &bytes)
             .map_err(|_| self.store.damaged(self.damage))
     }

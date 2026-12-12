@@ -181,7 +181,7 @@ pub(crate) fn note_agent_lock_wait(elapsed: std::time::Duration) {
     LOCK_WAIT.with(|slot| slot.set(Some(elapsed)));
 }
 
-fn take_agent_lock_wait() -> Option<std::time::Duration> {
+pub(crate) fn take_agent_lock_wait() -> Option<std::time::Duration> {
     LOCK_WAIT.with(|slot| slot.take())
 }
 
@@ -426,6 +426,7 @@ fn stored_agent(owner: &str, id: &str) -> StoredAgent {
             proof_binding: binding,
             display_name: "Helper".to_string(),
             initial_profile_display_name: None,
+            passkey_added_from: None,
             role: RuntimePrincipalRole::Guest,
             localhost_root: root.clone(),
             kind: PrincipalKind::Agent,
@@ -3557,11 +3558,17 @@ fn demote_passkey_to_guest_is_only_reached_through_the_stop() {
         &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
         &mut files,
     );
+    // Both forms of the auth demote: the approved one the route uses and
+    // the plain one tests use.
+    let needles = [
+        ["demote_passkey_to_guest", "("].concat(),
+        ["demote_passkey_to_guest", "_approved("].concat(),
+    ];
     let mut callers: Vec<String> = files
         .iter()
         .filter(|path| {
-            let needle = ["demote_passkey_to_guest", "("].concat();
-            std::fs::read_to_string(path).unwrap().contains(&needle)
+            let text = std::fs::read_to_string(path).unwrap();
+            needles.iter().any(|needle| text.contains(needle.as_str()))
         })
         .map(|path| path.file_name().unwrap().to_string_lossy().to_string())
         .collect();
@@ -4726,7 +4733,8 @@ fn capture_warns(body: impl FnOnce()) -> String {
         .without_time()
         .with_writer(move || writer.clone())
         .finish();
-    tracing::subscriber::with_default(subscriber, body);
+    let _subscriber = crate::isolated_test_subscriber::with_isolated_test_subscriber(subscriber);
+    body();
     let text = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
     text
 }
@@ -5284,7 +5292,7 @@ fn a_lock_wait_on_a_home_without_agents_leaves_no_lock_file() {
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
         "the home has an agents file"
     );
-    let _waited = wait_agent_file_lock(dir.path()).expect("the wait takes the lock");
+    wait_agent_file_lock(dir.path()).expect("the wait takes the lock");
     let path = records.with_file_name("agent-records.json.lock");
     assert!(
         path.symlink_metadata()

@@ -51,39 +51,36 @@ impl AdmittedRuntime {
 /// Admit the running Runtime before this process starts it again.
 /// An installed Home admits only bytes that match its signed release.
 /// A source Home with no release continues only through `dev_mode = true`.
-pub fn checked_running_runtime(data_dir: &Path, exe: &Path) -> anyhow::Result<AdmittedRuntime> {
+pub fn checked_running_runtime(data_dir: &Path) -> anyhow::Result<AdmittedRuntime> {
+    admit_runtime(
+        data_dir,
+        || Ok(crate::running_executable::RunningExecutable::current()?.sha256),
+        || Ok(std::env::current_exe()?),
+    )
+}
+
+fn admit_runtime(
+    data_dir: &Path,
+    running_digest: impl FnOnce() -> anyhow::Result<String>,
+    dev_path: impl FnOnce() -> anyhow::Result<PathBuf>,
+) -> anyhow::Result<AdmittedRuntime> {
     let Some((install, sha256)) = signed_runtime_install(data_dir)? else {
         if !setup::source_home_dev_mode(data_dir) {
             return Err(setup::missing_trusted_source_error());
         }
         return Ok(AdmittedRuntime {
-            path: exe.to_path_buf(),
+            path: dev_path()?,
             checksum: None,
         });
     };
-    let running =
-        std::fs::canonicalize(exe).map_err(|error| anyhow::anyhow!("running binary: {error}"))?;
-    let checksum = format!("sha256:{sha256}");
-    // A different path is admitted only when that file's own bytes match.
-    if running != install {
-        anyhow::ensure!(
-            running_file_matches_digest(&running, &checksum)?,
-            "running binary is not the installed release"
-        );
-    }
+    anyhow::ensure!(
+        running_digest()? == sha256,
+        "running binary is not the installed release"
+    );
     Ok(AdmittedRuntime {
         path: install,
-        checksum: Some(checksum),
+        checksum: Some(format!("sha256:{sha256}")),
     })
-}
-
-fn running_file_matches_digest(path: &Path, checksum: &str) -> anyhow::Result<bool> {
-    let expected = checksum
-        .strip_prefix("sha256:")
-        .filter(|hex_digits| hex_digits.len() == 64)
-        .ok_or_else(|| anyhow::anyhow!("signed runtime digest is malformed"))?;
-    let (actual, _) = crate::installed_release::file_digest(path)?;
-    Ok(actual == expected.to_ascii_lowercase())
 }
 
 /// Bind a native provider start to the current publisher-signed release.
@@ -910,6 +907,102 @@ mod tests {
         .is_err());
     }
 
+    // The custody harness is signed only inside the Linux custody-host image
+    // (deploy/custody-host/Dockerfile), where OpenSSL 3 is present; a stock Mac
+    // ships LibreSSL, so this proof runs where the harness runs.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn harness_release_admits_records_and_refuses_a_resigned_pre_records_release() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../..")
+            .canonicalize()
+            .unwrap();
+        let temp = tempfile::tempdir_in(&root).unwrap();
+        let data = temp.path().join("data");
+        std::fs::create_dir_all(data.join("bin")).unwrap();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for name in ["elastos", "chain-provider"] {
+            let path = data.join("bin").join(name);
+            std::fs::write(&path, format!("{name} fixture bytes")).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join("components.json")).unwrap()).unwrap();
+        manifest["profiles"]["custody-host"] =
+            serde_json::json!({"components": ["chain-provider"]});
+        std::fs::write(
+            data.join("components.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            data.join("components.json"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        let script = root.join("deploy/custody-host/sign-harness-release.py");
+        let sign = |remove_records: bool| {
+            let mut command = std::process::Command::new("python3");
+            command.arg("-I").env("TMPDIR", temp.path());
+            if remove_records {
+                // Re-sign release, head and source pin, so admission reaches the named refusal.
+                command.args([
+                    "-c",
+                    r#"import runpy, sys
+ns = runpy.run_path(sys.argv[1])
+original = ns['Publisher'].envelope
+def envelope(self, payload, domain):
+    if domain == 'elastos.release.v1':
+        payload.pop('capsule_records', None)
+        payload.pop('capsule_records_v2', None)
+    return original(self, payload, domain)
+ns['Publisher'].envelope = envelope
+sys.argv = sys.argv[1:]
+ns['main']()
+"#,
+                ]);
+            }
+            let output = command
+                .arg(&script)
+                .arg("--data-root")
+                .arg(&data)
+                .arg("--platform")
+                .arg(crate::update::detect_release_platform())
+                .args(["--version", "9.8.7"])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        sign(false);
+        let path = data.join("bin/chain-provider");
+        let admitted = AdmittedProvider::admit_path(&data, "chain-provider", &path)
+            .expect("the harness release must carry signed capsule records")
+            .expect("installed provider");
+        assert!(admitted.signer_did().is_some_and(|did| !did.is_empty()));
+        sign(true);
+        let error = AdmittedProvider::admit_path(&data, "chain-provider", &path)
+            .err()
+            .expect("pre-records release refused");
+        assert!(
+            error
+                .downcast_ref::<crate::capsule_record::UpdateRequired>()
+                .is_some(),
+            "{error:#}"
+        );
+        assert_eq!(
+            error.to_string(),
+            "update required: this Home's release predates signed capsule records"
+        );
+    }
+
     /// A Home whose `did-provider` row, binary and manifest all verify.
     fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
         let temp = tempfile::tempdir().unwrap();
@@ -1045,7 +1138,7 @@ mod tests {
             .with_max_level(tracing::Level::WARN)
             .with_writer(move || writer.clone())
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = crate::isolated_test_subscriber::with_isolated_test_subscriber(subscriber);
         let value = body();
         let text = String::from_utf8(log.lock().unwrap().clone()).unwrap();
         (value, text)
@@ -1350,6 +1443,15 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn admit_fixture_runtime(data_dir: &Path, exe: &Path) -> anyhow::Result<AdmittedRuntime> {
+        admit_runtime(
+            data_dir,
+            || Ok(crate::installed_release::file_digest(exe)?.0),
+            || Ok(exe.to_path_buf()),
+        )
+    }
+
+    #[cfg(unix)]
     #[test]
     fn source_home_running_runtime_keeps_the_named_dev_opt_in() {
         if !run_isolated("binaries::tests::source_home_running_runtime_keeps_the_named_dev_opt_in")
@@ -1360,7 +1462,7 @@ mod tests {
         let exe = temp.path().join("dev-runtime");
         std::fs::write(&exe, b"source runtime").unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let refused = checked_running_runtime(temp.path(), &exe).unwrap_err();
+        let refused = admit_fixture_runtime(temp.path(), &exe).unwrap_err();
         let message = format!("{refused:#}");
         assert!(
             message.contains("No trusted source configured"),
@@ -1369,7 +1471,7 @@ mod tests {
         assert!(message.contains("dev_mode = true"), "{message}");
         std::fs::write(temp.path().join("config.toml"), "dev_mode = true\n").unwrap();
         let _readonly = ReadonlyTemp::enter();
-        let admitted = checked_running_runtime(temp.path(), &exe).expect("dev admit must not copy");
+        let admitted = admit_fixture_runtime(temp.path(), &exe).expect("dev admit must not copy");
         drop(_readonly);
         assert!(admitted.signed_checksum().is_err());
         let held = admitted.prepare().unwrap();
@@ -1387,8 +1489,7 @@ mod tests {
         let binary = fixture.data.join("runtime");
         let digest = hex::encode(sha2::Sha256::digest(b"installed signed runtime"));
         let _readonly = ReadonlyTemp::enter();
-        let admitted =
-            checked_running_runtime(&fixture.data, &binary).expect("admit must not copy");
+        let admitted = admit_fixture_runtime(&fixture.data, &binary).expect("admit must not copy");
         drop(_readonly);
         assert_eq!(
             admitted.signed_checksum().unwrap(),
@@ -1413,7 +1514,7 @@ mod tests {
         std::fs::set_permissions(&same, std::fs::Permissions::from_mode(0o755)).unwrap();
         let _env = RuntimePathEnv::point_at(&binary);
         let _readonly = ReadonlyTemp::enter();
-        let admitted = checked_running_runtime(&fixture.data, &same).unwrap();
+        let admitted = admit_fixture_runtime(&fixture.data, &same).unwrap();
         drop(_readonly);
         drop(_env);
         std::fs::write(&same, b"tampered caller path").unwrap();
@@ -1437,7 +1538,7 @@ mod tests {
         std::fs::write(&other, b"not the signed runtime").unwrap();
         std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o755)).unwrap();
         let _env = RuntimePathEnv::point_at(&binary);
-        let error = checked_running_runtime(&fixture.data, &other).unwrap_err();
+        let error = admit_fixture_runtime(&fixture.data, &other).unwrap_err();
         drop(_env);
         assert!(
             error
@@ -1473,7 +1574,7 @@ mod tests {
                 eprintln!("child current_exe is still the install path");
                 std::process::exit(3);
             }
-            match checked_running_runtime(std::path::Path::new(&data), &exe) {
+            match checked_running_runtime(std::path::Path::new(&data)) {
                 Ok(admitted) => {
                     if admitted.signed_checksum().is_err() {
                         eprintln!("child admission has no signed digest");
@@ -1493,7 +1594,7 @@ mod tests {
         let install = InstallableRuntime::of(&exe);
         let fixture = crate::installed_release::tests::Fixture::bound_to(&install.path);
         let marker = fixture.data.join("child-admitted");
-        let admitted = checked_running_runtime(&fixture.data, &exe).unwrap();
+        let admitted = checked_running_runtime(&fixture.data).unwrap();
         let prepared = admitted.prepare().unwrap();
         let output = std::process::Command::new(prepared.exec_path())
             .arg("--exact")
@@ -1523,8 +1624,7 @@ mod tests {
         const TEST_NAME: &str = "binaries::tests::macos_detached_copy_outlives_prepared_and_yields_when_the_install_changes";
         if std::env::var_os("ELASTOS_S5A_GRANDCHILD").is_some() {
             let data = std::env::var("ELASTOS_S5A_DATA").unwrap();
-            let exe = std::env::current_exe().unwrap();
-            match checked_running_runtime(std::path::Path::new(&data), &exe) {
+            match checked_running_runtime(std::path::Path::new(&data)) {
                 Ok(admitted) => {
                     if admitted.signed_checksum().is_err() {
                         eprintln!("grandchild admission has no signed digest");
@@ -1558,7 +1658,7 @@ mod tests {
         let ready = fixture.data.join("detached-ready");
         let go = fixture.data.join("detached-go");
         let grand = fixture.data.join("grandchild-admitted");
-        let admitted = checked_running_runtime(&fixture.data, &exe).unwrap();
+        let admitted = checked_running_runtime(&fixture.data).unwrap();
         let mut prepared = admitted.prepare().unwrap();
         let exec_path = prepared.exec_path().to_path_buf();
         assert!(

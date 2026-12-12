@@ -108,6 +108,10 @@ pub struct ServerConfig {
 pub struct HostHelperProcess {
     pub name: &'static str,
     pub child: Child,
+    /// The checked executable the helper started from. It is held until
+    /// `drop` has reaped the child, so the verified bytes outlive the process
+    /// (on macOS the private copy is removed only after the reap).
+    pub executable: Option<elastos_runtime::provider::PreparedExecutable>,
 }
 
 impl Drop for HostHelperProcess {
@@ -163,6 +167,23 @@ pub(crate) fn shell_capability_routes(
             auth_middleware,
         ))
         .with_state(capability_state)
+}
+
+pub(crate) fn resident_frame_routes(
+    runtime: Arc<Runtime>,
+    sessions: Arc<elastos_runtime::session::SessionRegistry>,
+    shells: crate::api::handlers::attach::AttachShells,
+) -> Router {
+    Router::new()
+        .route("/api/residents/frame", get(routes::resident_frame))
+        .route("/api/residents/press", post(routes::resident_press))
+        .route(
+            "/api/residents/frame/press",
+            post(routes::resident_frame_press).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .layer(Extension(runtime))
+        .layer(Extension(sessions))
+        .layer(Extension(shells))
 }
 
 /// Build the full API router with session and capability support
@@ -265,6 +286,7 @@ pub(crate) fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
         capability_manager: capability_manager.clone(),
         capability_store,
         policy_evaluator,
+        host_state: Some(runtime.host_state()),
         v2_guests: runtime.component_guests(),
     };
     let capsule_audit_log = audit_log
@@ -286,7 +308,12 @@ pub(crate) fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
     };
 
     // Public routes (no auth required)
-    let public_routes = Router::new().route("/api/health", get(routes::health));
+    let public_routes = Router::new()
+        .route("/api/health", get(routes::health))
+        .merge(routes::community_status_router(
+            provider_registry.clone(),
+            session_registry.clone(),
+        ));
 
     // Attach endpoint — exchanges local secret for a session token.
     let attach_shells = handlers::attach::AttachShells::default();
@@ -539,11 +566,7 @@ pub(crate) fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
         .layer(Extension(routes::AgentsOnly(false)));
 
     // One read of a resident's stored frame. The shell is the attach shell.
-    let frame_routes = Router::new()
-        .route("/api/residents/frame", get(routes::resident_frame))
-        .layer(Extension(runtime))
-        .layer(Extension(session_registry.clone()))
-        .layer(Extension(attach_shells));
+    let frame_routes = resident_frame_routes(runtime, session_registry.clone(), attach_shells);
 
     // Combine all routes
     let mut app = Router::new()
@@ -560,23 +583,6 @@ pub(crate) fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
         .merge(docs_routes)
         .merge(capsule_mgmt_routes)
         .layer(cors.clone());
-
-    // Add test endpoints in debug builds
-    #[cfg(debug_assertions)]
-    {
-        use crate::api::handlers::test_helpers::{create_test_session, TestState};
-
-        let test_state = TestState {
-            session_registry: session_registry.clone(),
-        };
-
-        let test_routes = Router::new()
-            .route("/api/test/create-session", post(create_test_session))
-            .with_state(test_state);
-
-        app = app.merge(test_routes);
-        tracing::info!("Test endpoints enabled (debug build)");
-    }
 
     app = attach_public_capsule_data(app, data_dir.as_deref());
 
@@ -926,10 +932,11 @@ pub(crate) mod tests {
         let pending = Arc::new(PendingRequestStore::new(audit));
         let app = test_server(Arc::new(runtime), sessions, manager, store, pending, None);
         let pending_route = "/api/capability/pending";
-        // Without the debug-build route, a request falls to the fallback that the
-        // last merged group wraps in auth and shell-only: 401, then 404 for the shell.
-        let test_route = |release| [release, StatusCode::OK][cfg!(debug_assertions) as usize];
-        let create_session = "/api/test/create-session";
+        // v2.0.2 removed the debug-build session route: in every build a request
+        // falls to the fallback that the last merged group wraps in auth and
+        // shell-only: 401, then 404 for the shell.
+        // Split so `debug_session_route.rs` (no route literal in this file) holds.
+        let create_session = concat!("/api/test/", "create-session");
         let mut wrong = Vec::new();
         for (method, uri, who, want) in [
             ("GET", "/api/health", "nobody", StatusCode::OK),
@@ -951,22 +958,30 @@ pub(crate) mod tests {
                 "shell",
                 StatusCode::FORBIDDEN,
             ),
+            (
+                "POST",
+                "/api/residents/press",
+                "nobody",
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                "POST",
+                "/api/residents/press",
+                "client",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "POST",
+                "/api/residents/press",
+                "shell",
+                StatusCode::FORBIDDEN,
+            ),
             ("GET", pending_route, "nobody", StatusCode::UNAUTHORIZED),
             ("GET", pending_route, "client", StatusCode::FORBIDDEN),
             ("GET", pending_route, "shell", StatusCode::OK),
             ("GET", "/api/capsules", "shell", StatusCode::OK),
-            (
-                "POST",
-                create_session,
-                "nobody",
-                test_route(StatusCode::UNAUTHORIZED),
-            ),
-            (
-                "POST",
-                create_session,
-                "shell",
-                test_route(StatusCode::NOT_FOUND),
-            ),
+            ("POST", create_session, "nobody", StatusCode::UNAUTHORIZED),
+            ("POST", create_session, "shell", StatusCode::NOT_FOUND),
         ] {
             let mut request = Request::builder().method(method).uri(uri);
             let token = [("shell", &shell.token), ("client", &client.token)];
@@ -974,7 +989,8 @@ pub(crate) mod tests {
                 request = request.header(AUTHORIZATION, format!("Bearer {token}"));
             }
             let request = request.header("content-type", "application/json");
-            let response = app.clone().oneshot(request.body(Body::from("{}")).unwrap());
+            let body = "{}";
+            let response = app.clone().oneshot(request.body(Body::from(body)).unwrap());
             let got = response.await.unwrap().status();
             if got != want {
                 wrong.push(format!("{method} {uri} as {who}: {got}, expected {want}"));

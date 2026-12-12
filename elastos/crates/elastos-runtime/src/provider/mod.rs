@@ -19,7 +19,13 @@ mod checked_executable;
 #[cfg(windows)]
 #[path = "checked_executable_windows.rs"]
 mod checked_executable;
+#[cfg(unix)]
+pub mod child;
 pub mod dispatch;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod engine_owner;
+#[cfg(unix)]
+pub mod engine_plan;
 #[cfg(all(
     not(elastos_unsupported_os_check),
     any(
@@ -31,12 +37,12 @@ pub mod dispatch;
     )
 ))]
 mod landlock_plan;
-#[cfg(target_os = "linux")]
-mod linux_model_seccomp;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod local_model_broker;
 #[cfg(unix)]
 mod macos_profile;
+#[cfg(unix)]
+mod model_plan;
 #[cfg(unix)]
 mod os_entry;
 #[cfg(all(
@@ -72,21 +78,30 @@ mod seccomp_list;
 mod seccomp_program;
 
 pub use bridge::{
-    CapsuleProvider, Confined, ProviderBridge, ProviderConfig as BridgeProviderConfig,
+    is_bridge_transport_failure, CapsuleProvider, Confined, ProviderBridge,
+    ProviderConfig as BridgeProviderConfig,
 };
 pub use bridge_protocol::{provider_scheme_interned, reserve_provider_scheme};
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 pub use checked_executable::recover_verified_copies;
-pub use checked_executable::CheckedExecutable;
+pub use checked_executable::{CheckedExecutable, PreparedExecutable};
+pub use registry::STAGED_CONTENT_PUBLISH_OP;
 pub use registry::{
     decode_provider_stream_payload, scheme_is_reserved, EntryType, LocalIpfsCapacityObservation,
-    Provider, ProviderByteRange, ProviderCarrierInvoker, ProviderCarrierRoute, ProviderError,
-    ProviderInvocation, ProviderInvocationTransport, ProviderProgress, ProviderRegistration,
-    ProviderRegistry, ProviderStreamOptions, ProviderStreamRead, ProviderStreamSession,
-    ProviderTransfer, ResourceAction, ResourceResponse, RESERVED_RUNTIME_PROVIDER_TARGETS,
-    RESERVED_SCHEMES, RESERVED_SUB_NAMES,
+    ModelRefreshError, Provider, ProviderByteRange, ProviderCarrierInvoker, ProviderCarrierRoute,
+    ProviderError, ProviderInvocation, ProviderInvocationTransport, ProviderProgress,
+    ProviderRegistration, ProviderRegistry, ProviderStreamOptions, ProviderStreamRead,
+    ProviderStreamSession, ProviderTransfer, PublicIpfsOp, ResourceAction, ResourceResponse,
+    PUBLIC_IPFS_TARGET, RESERVED_RUNTIME_PROVIDER_TARGETS, RESERVED_SCHEMES, RESERVED_SUB_NAMES,
 };
 
 // Re-export for use by external provider implementations
 #[allow(unused_imports)]
 pub use registry::{ResourceEntry, ResourceRequest};
+
+#[cfg(unix)]
+pub mod host_executable;
+#[cfg(unix)]
+pub mod installed_release;
+
+pub mod release_admission;

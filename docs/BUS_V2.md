@@ -11,9 +11,7 @@ not permission to add unnamed operations.
 
 The following decisions remain OPEN:
 
-- Short human-friendly numbers mapped to DIDs.
 - Whether call audio and live streams are WebSpace files or separate Carrier operations.
-- Whether typed DID invoke qualifies as a Carrier operation.
 - The provider edge-adapter boundary.
 
 A decision comes before implementation. Each newly required host operation gets
@@ -21,6 +19,33 @@ its own later slice under about 180 changed lines after that decision. Runtime
 enforces the v2 refusal before provider dispatch. Runtime-internal services retain
 their named local owner. New general provider calls, network locators, sockets and routing operations
 are outside the agreed capsule scope.
+
+## Addressing decision (8 December 2026)
+
+Sash and the CTO decided on 8 December 2026 how a Bus call is addressed.
+This closes the two former OPEN items on short numbers and on typed DID invoke.
+
+- A Bus call is addressed to a DID in the general sense: any issuer. Runtime
+  checks the DID's shape only (`did:`, a lowercase method, `:`, an id, at most
+  240 bytes), never its issuer.
+- One built-in carrier resolves the DID through a resolver chosen by the DID method.
+- v3 routes `did:key` only. Any other method is refused as unavailable before
+  any provider effect.
+- The Elastos Number is a later alias layer: a number resolves to a DID, and the
+  DID stays the address.
+- A DID-addressed call is a Carrier operation: the planned `carrier` / `call`
+  below. `providers.invoke` stays for WebSpace files.
+- Resolving a DID grants no authority. The resolver returns a key, and the
+  peer reached is checked against that key before the call proceeds (today's
+  check: `Route::endpoint_matches_peer` in
+  `elastos/crates/elastos-server/src/carrier_peer_route.rs`).
+- Routing addresses never reach the guest.
+  The capsule keeps the DID; grants and audit record it.
+- Agent ids are not Bus addresses in v3. An agent is reached through its
+  Home's DID.
+
+The WIT details (`type did = string`, `identity-context.principal-did`, and the
+refusing stubs for P2-8 and P2-12) are decided in the later slices P3-d and P3-f.
 
 ## Closed inventory
 
@@ -50,6 +75,8 @@ Runtime refuses every `peer/*` call from a v2 guest with typed `Unavailable`:
 "Carrier-by-DID is not yet available", before provider or network work. This
 refusal stays until the Carrier-by-DID mapping lands. The dated v1 compatibility
 surface keeps its existing behavior, including peer topic calls.
+Upstream v2.0.2 retired the `drm`, `rights`, `key` and `decrypt` schemes: they
+have no mapped operations and stay reserved names that a capsule cannot claim.
 
 | Layer | Class | Owner / reason | Interface or resource scheme | Action | Operations |
 | --- | --- | --- | --- | --- | --- |
@@ -60,7 +87,6 @@ surface keeps its existing behavior, including peer topic calls.
 | wit | internal | Clock owner; local time and scheduling, not a transport | clock | - | now-ms sleep-until-ms |
 | wit | internal | Random owner; byte generation, not a transport | random | - | fill |
 | wit | internal | Presentation/UI owner; renders documents, not a transport | ui | - | present |
-| wit | internal | Credential owner; returns launch credentials, not a transport | credentials | - | presented |
 | mapped | file | WebSpace owner; named file access | webspace | Read | read list stat exists resolve |
 | mapped | file | WebSpace owner; named file changes | webspace | Write | write mkdir |
 | mapped | file | WebSpace owner; named file removal | webspace | Delete | delete |
@@ -79,10 +105,6 @@ surface keeps its existing behavior, including peer topic calls.
 | mapped | legacy | 2026-12-03 v1 compatibility; chain provider | chain | Admin | broadcast_transaction node_lifecycle |
 | mapped | legacy | 2026-12-03 v1 compatibility; content provider | content | Read | status fetch |
 | mapped | legacy | 2026-12-03 v1 compatibility; content provider | content | Write | publish ensure repair unpublish |
-| mapped | legacy | 2026-12-03 v1 compatibility; DRM provider | drm | Read | status open has_access_by_content_id is_subscription_active can_stream can_download release open_session render |
-| mapped | legacy | 2026-12-03 v1 compatibility; rights provider | rights | Read | status open has_access_by_content_id is_subscription_active can_stream can_download release open_session render |
-| mapped | legacy | 2026-12-03 v1 compatibility; key provider | key | Read | status open has_access_by_content_id is_subscription_active can_stream can_download release open_session render |
-| mapped | legacy | 2026-12-03 v1 compatibility; decrypt provider | decrypt | Read | status open has_access_by_content_id is_subscription_active can_stream can_download release open_session render |
 | mapped | legacy | 2026-12-03 v1 compatibility; Runtime Net owns network locators | net | Read | status resolve |
 | mapped | legacy | 2026-12-03 v1 compatibility; Runtime Net owns network transport | net | Write | connect stream http |
 | mapped | legacy | 2026-12-03 v1 compatibility; Runtime Exit owns exit selection | exit | Read | status discover_remote_carrier_exits quote |
@@ -93,12 +115,12 @@ surface keeps its existing behavior, including peer topic calls.
 | mapped | legacy | 2026-12-03 v1 compatibility; wallet provider | wallet | Read | status |
 | mapped | legacy | 2026-12-03 v1 compatibility; DID/model provider, not Carrier DID messaging | did | Execute | chat_completions list_backends ping status health list_models get_did resolve sign_chat_message verify verify_did_recovery get_nickname set_nickname get_persona_did |
 | mapped | legacy | 2026-12-03 v1 compatibility; IPFS provider owns content transport | ipfs | Read | cat get_bytes ls health status |
-| mapped | legacy | 2026-12-03 v1 compatibility; IPFS provider owns content transport | ipfs | Write | cat_to_path download_directory add_bytes add_path add_directory pin |
+| mapped | legacy | 2026-12-03 v1 compatibility; IPFS provider owns content transport | ipfs | Write | cat_to_path download_directory add_bytes add_path add_directory pin ensure_started |
 | mapped | legacy | 2026-12-03 v1 compatibility; IPFS provider | ipfs | Delete | unpin |
 | mapped | legacy | 2026-12-03 v1 compatibility; model provider | model | Read | offers_list runs_get runs_events |
 | mapped | legacy | 2026-12-03 v1 compatibility; model provider | model | Execute | runs_create runs_cancel |
 | mapped | legacy | 2026-12-03 v1 compatibility; object provider | object | Read | roots list stat read download status events list_runtime_custody open_viewer read_viewer close_viewer |
-| mapped | legacy | 2026-12-03 v1 compatibility; object provider | object | Write | import_runtime_custody write mkdir rename move copy trash restore publish unpublish repair share buy |
+| mapped | legacy | 2026-12-03 v1 compatibility; object provider | object | Write | import_runtime_custody write mkdir rename move copy trash restore publish unpublish repair share buy download_owned_copy |
 | mapped | legacy | 2026-12-03 v1 compatibility; object provider | object | Delete | delete_permanently empty_trash |
 | mapped | legacy | 2026-12-03 v1 compatibility; Drive adapter owner; provider edge-adapter decision stays separate | operator-drive-adapter | Read | status metadata_index read_bytes |
 | mapped | legacy | 2026-12-03 v1 compatibility; Drive adapter owner; provider edge-adapter decision stays separate | operator-drive-adapter | Write | write_bytes |
@@ -106,3 +128,16 @@ surface keeps its existing behavior, including peer topic calls.
 | mapped | legacy | 2026-12-03 v1 compatibility; Runtime tunnel lifecycle | tunnel | Admin | start stop status ping |
 | mapped | legacy | 2026-12-03 v1 compatibility; inspector provider | inspect | Read | capsules capsule self plan |
 | mapped | legacy | 2026-12-03 v1 compatibility; inspector provider | inspect | Write | submit_agent_plan revoke |
+
+## Planned operations
+
+Planned operations are decided but not shipped. They are not closed-inventory
+rows: neither the WIT nor the resource map carries them yet, and
+`bus_closed_list.rs` fails if one ships while still listed here. When one
+ships, it moves into the table above.
+
+- `carrier` / `call` (class `carrier`, decided 2026-12-08): call a service on
+  the peer named by a DID through the one built-in carrier, as
+  `call(to: did, service, operation, grant, params, body)`, answered in the same
+  shape as `providers.invoke`. Until it ships, v2 guests keep the `peer/*`
+  refusal above.

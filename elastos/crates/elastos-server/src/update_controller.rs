@@ -44,6 +44,7 @@ use crate::sources::{load_trusted_sources, TrustedSource};
 const DIRECTORY: &str = "update-controller";
 const RECEIPT: &str = "receipt.json";
 const STATUS: &str = "status.json";
+const DOWNLOAD_PROGRESS: &str = "download-progress.json";
 const REQUEST: &str = "request.json";
 const ACTIVE_REQUEST: &str = "active-request.json";
 const REFUSED: &str = "refused-releases.json";
@@ -55,12 +56,20 @@ const HOST_ENV: &str = "ELASTOS_UPDATE_CONTROLLER_HOST";
 #[cfg(unix)]
 const FILE_MOVE_LOCK: &str = "localhost-file-move.lock";
 const MAX_PRIVATE_JSON: u64 = 256 * 1024;
+const UPDATE_CARRIER_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 // Every Home start shares runtime_control::RUNTIME_READY_TIMEOUT. One update is
 // bounded by a candidate start plus one rollback start.
 use crate::runtime_control::RUNTIME_READY_TIMEOUT as READY_TIMEOUT;
-// A recovery run starts the restored previous release at most this often, so it
-// stays within the same bound as one update's candidate and rollback starts.
+// This budget covers the original rollback and every later recovery run.
 const PREVIOUS_START_ATTEMPTS: usize = 2;
+const RECOVERY_ATTEMPTS: &str = "recovery-attempts.json";
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryAttempts {
+    request_id: String,
+    count: usize,
+}
 const RUNTIME_LOG: &str = "runtime.log";
 const PREVIOUS_RUNTIME_LOG: &str = "runtime.previous.log";
 // Each start appends to runtime.log; past this size the next start moves it aside once.
@@ -98,6 +107,7 @@ const LAUNCH_ENVIRONMENT: &[&str] = &[
     "ELASTOS_CARRIER_NETWORK",
     "ELASTOS_CARRIER_MDNS",
     "ELASTOS_RELAY_URL",
+    "ELASTOS_RELAY_SPKI_SHA256",
     "ELASTOS_HOME_LAUNCH_TRUSTED_SIGNER_DID",
     "ELASTOS_HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR",
     "ELASTOS_HOME_CLI_AUTH_CONTEXT_PRINCIPAL_ID",
@@ -119,6 +129,12 @@ fn allowed_launch_key(key: &std::ffi::OsStr) -> bool {
         .any(|allowed| key == std::ffi::OsStr::new(allowed))
 }
 
+fn installed_runtime(install_path: &str, current: std::io::Result<PathBuf>) -> Option<PathBuf> {
+    let current = fs::canonicalize(current.ok()?).ok()?;
+    let installed = fs::canonicalize(install_path).ok()?;
+    (installed == current).then_some(current)
+}
+
 /// `elastos home --browser` hands a pending Home restart recovery to the retained
 /// update controller, which proves the old generation gone before starting Home.
 pub fn resume_restart_recovery() -> Result<()> {
@@ -129,12 +145,10 @@ pub fn resume_restart_recovery() -> Result<()> {
     let Some(source) = load_trusted_sources(&data)?.default_source().cloned() else {
         return Ok(());
     };
-    let current = std::env::current_exe()?;
-    if source.install_path.is_empty() || Path::new(&source.install_path) != current {
+    let Some(binary) = installed_runtime(&source.install_path, std::env::current_exe()) else {
         return Ok(());
-    }
+    };
     let data = fs::canonicalize(data)?;
-    let binary = fs::canonicalize(current)?;
     let Some(handoff) = restart_recovery_handoff(&data, &binary)? else {
         return Ok(());
     };
@@ -178,15 +192,45 @@ fn restart_recovery_handoff(data: &Path, binary: &Path) -> Result<Option<Recover
 /// Returns only on failure.
 #[cfg(unix)]
 fn exec_controller(controller: &Path, receipt: &Path, lease: &FileLock) -> anyhow::Error {
+    let prepared = (|| -> Result<_> {
+        let record: Receipt = read_private_json(receipt)?;
+        validate_retained_receipt(&record)?;
+        anyhow::ensure!(
+            record.controller == controller,
+            "Controller path differs from receipt"
+        );
+        crate::setup::verified_executable::VerifiedExecutable::prepare(
+            controller,
+            &format!("sha256:{}", record.controller_sha256),
+        )
+    })();
+    let prepared = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => return error,
+    };
+    #[cfg(test)]
+    CONTROLLER_EXEC_PREPARED_HOOK.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().take() {
+            hook();
+        }
+    });
     let inherited = unsafe { libc::fcntl(lease.as_raw_fd(), libc::F_DUPFD, 3) };
     if inherited < 0 {
         return std::io::Error::last_os_error().into();
     }
-    let mut command = std::process::Command::new(controller);
+    let mut command = std::process::Command::new(prepared.exec_path());
     command
         .args(["__update-controller", "--receipt"])
         .arg(receipt)
         .env(LEASE_ENV, inherited.to_string());
+    if let Err(error) = prepared.attach_std(&mut command, false) {
+        unsafe {
+            libc::close(inherited);
+        }
+        return error;
+    }
+    // Successful exec skips destructors and run() adopts the copy's lock.
+    // Failed exec drops prepared and removes its private copy.
     // exec returns only on failure; retry a controller copy that was just written.
     let error = crate::install_transaction::retry_text_file_busy(|| Err::<(), _>(command.exec()))
         .unwrap_err();
@@ -194,6 +238,12 @@ fn exec_controller(controller: &Path, receipt: &Path, lease: &FileLock) -> anyho
         libc::close(inherited);
     }
     error.into()
+}
+
+#[cfg(all(test, unix))]
+thread_local! {
+    static CONTROLLER_EXEC_PREPARED_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(windows)]
@@ -211,15 +261,16 @@ struct LaunchPlan {
 
 impl LaunchPlan {
     #[cfg(unix)]
-    fn capture() -> Result<Self> {
+    fn capture(no_open: bool) -> Result<Self> {
         Ok(Self::capture_environment(
             std::env::vars_os(),
             std::env::current_dir()?,
+            no_open,
         ))
     }
 
     #[cfg(windows)]
-    fn capture() -> Result<Self> {
+    fn capture(_no_open: bool) -> Result<Self> {
         Err(unsupported_windows("update controller launch plan capture"))
     }
 
@@ -227,13 +278,18 @@ impl LaunchPlan {
     fn capture_environment(
         environment: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
         cwd: PathBuf,
+        no_open: bool,
     ) -> Self {
         let encode = |value: &std::ffi::OsStr| BASE64.encode(value.as_bytes());
+        let mut args = vec![
+            encode(std::ffi::OsStr::new("home")),
+            encode(std::ffi::OsStr::new("--browser")),
+        ];
+        if no_open {
+            args.push(encode(std::ffi::OsStr::new("--no-open")));
+        }
         Self {
-            args: vec![
-                encode(std::ffi::OsStr::new("home")),
-                encode(std::ffi::OsStr::new("--browser")),
-            ],
+            args,
             environment: environment
                 .into_iter()
                 .filter(|(key, _)| allowed_launch_key(key))
@@ -258,8 +314,12 @@ impl LaunchPlan {
             .env_clear()
             .current_dir(decode(&self.cwd)?)
             .stdin(Stdio::null());
+        let no_open_arg = BASE64.encode(b"--no-open");
+        let no_open = self.args.contains(&no_open_arg);
         for arg in &self.args {
-            command.arg(decode(arg)?);
+            if arg != &no_open_arg {
+                command.arg(decode(arg)?);
+            }
         }
         for (key, value) in &self.environment {
             let key = decode(key)?;
@@ -270,7 +330,16 @@ impl LaunchPlan {
         command
             .env(HOST_ENV, "1")
             .env("ELASTOS_UPDATE_GENERATION", generation)
-            .env("ELASTOS_UPDATE_RESTART", if restart { "1" } else { "0" });
+            // Older releases can read the unchanged receipt schema and accept
+            // home --browser with this controller-owned marker. The retained
+            // controller consumes --no-open before previous-release restoration.
+            // Invariant: gateway_entry::report_browser_home_ready is its only
+            // production reader, solely to suppress the opener and notices.
+            // Quiet initial starts set it too; never use it for restart-only work.
+            .env(
+                "ELASTOS_UPDATE_RESTART",
+                if restart || no_open { "1" } else { "0" },
+            );
         Ok(command)
     }
 
@@ -404,6 +473,87 @@ pub struct UpdateStatus {
     pub controller_start: String,
     pub host_pid: Option<u32>,
     pub generation: String,
+    // status.json keeps the legacy wire shape: retained older controllers and
+    // restored older Homes both read it with deny_unknown_fields.
+    #[serde(default, skip_serializing)]
+    pub completed_bytes: u64,
+    #[serde(default, skip_serializing)]
+    pub total_bytes: Option<u64>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct DownloadProgress {
+    id: String,
+    controller_start: String,
+    completed_bytes: u64,
+    total_bytes: Option<u64>,
+}
+
+/// Exact counters stay in memory across files. The disk record is advisory and
+/// follows the UI's one-second polling interval, including file boundaries.
+#[derive(Default)]
+struct DownloadMeter {
+    progress: Option<DownloadProgress>,
+    last_write: Option<std::time::Instant>,
+    paused: bool,
+}
+
+impl DownloadMeter {
+    fn flush(&mut self, path: &Path) {
+        if self
+            .last_write
+            .is_some_and(|last| last.elapsed() < Duration::from_secs(1))
+        {
+            return;
+        }
+        if let Some(progress) = &self.progress {
+            // A full disk or damaged progress record cannot stop an update.
+            let _ = write_advisory_progress(path, progress);
+            self.last_write = Some(std::time::Instant::now());
+        }
+    }
+}
+
+/// Transport progress is scoped to one controller fetch. Metadata fetches hold
+/// the last payload position; their bytes have no signed size in the plan.
+async fn track_update_fetch(
+    directory: &Path,
+    id: &str,
+    meter: &Arc<std::sync::Mutex<DownloadMeter>>,
+    future: impl std::future::Future<Output = Result<Vec<u8>>>,
+) -> Result<Vec<u8>> {
+    let path = directory.join(DOWNLOAD_PROGRESS);
+    let base = {
+        let state = meter.lock().unwrap_or_else(|error| error.into_inner());
+        state
+            .progress
+            .as_ref()
+            .filter(|progress| !state.paused && progress.id == id)
+            .map(|progress| progress.completed_bytes)
+    };
+    let Some(base) = base else {
+        return future.await;
+    };
+    let captured = meter.clone();
+    let sink: crate::carrier::ReplyProgress = Arc::new(move |read, _declared| {
+        // Carrier reports zero at the reply header. Save the next write slot
+        // for body bytes, which can advance the displayed count.
+        if read == 0 {
+            return;
+        }
+        let mut state = captured.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(progress) = &mut state.progress {
+            let next = base.saturating_add(read);
+            let next = progress.total_bytes.map_or(next, |total| next.min(total));
+            progress.completed_bytes = progress.completed_bytes.max(next);
+        }
+        state.flush(&path);
+    });
+    let result = crate::carrier::with_reply_progress(sink.clone(), future).await;
+    if let Ok(bytes) = &result {
+        sink(bytes.len() as u64, bytes.len() as u64);
+    }
+    result
 }
 
 #[derive(Serialize, Deserialize)]
@@ -630,7 +780,7 @@ fn bootstrap_controller(
     directory: impl FnOnce(&Path) -> Result<PathBuf>,
     lease: impl FnOnce(&Path) -> Result<FileLock>,
     writer: impl FnOnce(&Path) -> Result<crate::install_transaction::InstallationGuard>,
-) -> Result<Option<ControllerBootstrap>> {
+) -> Result<ControllerBootstrap> {
     crate::install_transaction::refuse_pending_home_start(data, binary)?;
     crate::installed_release::read_without_migration(data, binary, source)?;
     let result = (|| {
@@ -652,16 +802,13 @@ fn bootstrap_controller(
         })
     })();
     match result {
-        Ok(bootstrap) => Ok(Some(bootstrap)),
         Err(error) if controller_space_error(&error) => {
             crate::install_transaction::refuse_pending_home_start(data, binary)?;
-            if first_start_without_controller_authority(data)? {
-                Ok(None)
-            } else {
-                Err(error)
-            }
+            // Keep existing controller or lease refusals ahead of the space error.
+            recheck_first_start_controller_lease(data)?;
+            Err(error)
         }
-        Err(error) => Err(error),
+        result => result,
     }
 }
 
@@ -693,40 +840,60 @@ fn reuse_home_inputs_after_space_refusal(
     match result {
         Err(error) if controller_space_error(&error) => {
             let installed = crate::installed_release::read_without_migration(data, binary, source)?;
-            if prepare_controller(directory, binary, &installed.binary_sha256, |_, _| {
+            match prepare_controller(directory, binary, &installed.binary_sha256, |_, _| {
                 Err(storage_full_error().into())
-            })? {
-                Ok(installed)
-            } else {
-                Err(error)
+            }) {
+                Ok(()) => Ok(installed),
+                Err(check) if controller_space_error(&check) => Err(error),
+                Err(check) => Err(check),
             }
         }
         result => result,
     }
 }
 
-fn first_start_without_controller_authority(data: &Path) -> Result<bool> {
+fn recheck_first_start_controller_lease(data: &Path) -> Result<()> {
     let directory = data.join(DIRECTORY);
     if !path_present(&directory)? {
-        return Ok(true);
+        return Ok(());
     }
     check_controller_directory(&directory)?;
     let mut lease = None;
     for entry in fs::read_dir(&directory)? {
         let entry = entry?;
         if entry.file_name() != "controller.lock" {
-            return Ok(false);
+            return Ok(());
         }
         // An empty safe lock carries no receipt authority, but an active lease
         // still owns startup even before its first controller copy.
         lease = Some(acquire_lease(&directory)?);
     }
     drop(lease);
-    Ok(true)
+    Ok(())
+}
+
+/// When `ELASTOS_HOME_LOW_SPACE_FAULT` names this step, the step returns ENOSPC.
+/// Any other value leaves the step on its normal path.
+///
+/// `cargo test` builds this binary with debug assertions, so the real-binary
+/// exit test can inject the fault. A release build does not compile the read.
+#[cfg(debug_assertions)]
+fn injected_home_low_space_fault(step: &str) -> Result<()> {
+    if std::env::var("ELASTOS_HOME_LOW_SPACE_FAULT").as_deref() == Ok(step) {
+        Err(storage_full_error().into())
+    } else {
+        Ok(())
+    }
+}
+
+/// Release builds have no environment fault injection for this step.
+#[cfg(not(debug_assertions))]
+fn injected_home_low_space_fault(_step: &str) -> Result<()> {
+    Ok(())
 }
 
 /// Used by the existing Home browser entry. Source Homes keep their current launcher.
-pub async fn enter_browser_home() -> Result<()> {
+pub async fn enter_browser_home(no_open: bool) -> Result<()> {
     if std::env::var(HOST_ENV).as_deref() == Ok("1") {
         return Ok(());
     }
@@ -734,62 +901,93 @@ pub async fn enter_browser_home() -> Result<()> {
     let Some(source) = load_trusted_sources(&data)?.default_source().cloned() else {
         return Ok(());
     };
-    let current = std::env::current_exe()?;
-    if source.install_path.is_empty() || Path::new(&source.install_path) != current {
+    let Some(binary) = installed_runtime(&source.install_path, std::env::current_exe()) else {
         return Ok(());
-    }
+    };
     let data = fs::canonicalize(data)?;
-    let binary = fs::canonicalize(current)?;
     if !crate::install_transaction::InstallTransaction::has_pending_recovery(&binary) {
         repair_installed_support(&data, &binary, &source).await?;
     }
-    let Some(ControllerBootstrap {
+    enter_browser_home_controller(
+        no_open,
+        &data,
+        &binary,
+        &source,
+        || {
+            bootstrap_controller(
+                &data,
+                &binary,
+                &source,
+                |root| {
+                    injected_home_low_space_fault("bootstrap")?;
+                    controller_directory(root)
+                },
+                acquire_lease,
+                crate::install_transaction::InstallationGuard::acquire,
+            )
+        },
+        |directory, binary, expected| {
+            prepare_controller(directory, binary, expected, |path, needed| {
+                injected_home_low_space_fault("prepare")?;
+                crate::install_transaction::require_controller_update_space(path, needed)
+            })
+        },
+        |path, receipt| {
+            injected_home_low_space_fault("receipt")?;
+            write_private(path, receipt)
+        },
+    )
+}
+
+fn enter_browser_home_controller(
+    no_open: bool,
+    data: &Path,
+    binary: &Path,
+    source: &TrustedSource,
+    bootstrap: impl FnOnce() -> Result<ControllerBootstrap>,
+    prepare: impl FnOnce(&Path, &Path, &str) -> Result<()>,
+    write_receipt: impl FnOnce(&Path, &Receipt) -> Result<()>,
+) -> Result<()> {
+    let ControllerBootstrap {
         directory,
         lease,
         writer,
         signed,
         expected,
-    }) = bootstrap_controller(
-        &data,
-        &binary,
-        &source,
-        controller_directory,
-        acquire_lease,
-        crate::install_transaction::InstallationGuard::acquire,
-    )?
-    else {
-        eprintln!("Home will open. Free disk space before updating.");
-        return Ok(());
-    };
+    } = bootstrap().map_err(|error| home_start_error(error, no_open))?;
     let controller = directory.join("runtime");
-    if !prepare_controller(&directory, &binary, &expected, |path, needed| {
-        crate::install_transaction::require_controller_update_space(path, needed)
-    })? {
-        eprintln!("Home will open. Free disk space before updating.");
-        return Ok(());
-    }
-    let launch = LaunchPlan::capture()?;
+    prepare(&directory, binary, &expected).map_err(|error| home_start_error(error, no_open))?;
+    let launch = LaunchPlan::capture(no_open)?;
     let receipt = Receipt {
         schema: "elastos.update-controller/v1".into(),
-        data_dir: data,
-        binary,
+        data_dir: data.to_path_buf(),
+        binary: binary.to_path_buf(),
         controller: controller.clone(),
         controller_sha256: expected,
         signed_controller_release: BASE64.encode(signed),
-        trusted_source: source,
+        trusted_source: source.clone(),
         launch_sha256: launch.sha256()?,
         launch,
     };
     let path = directory.join(RECEIPT);
-    if let Err(error) = write_private(&path, &receipt) {
-        if controller_space_error(&error) {
-            eprintln!("Home will open. Free disk space before updating.");
-            return Ok(());
-        }
-        return Err(error);
-    }
+    write_receipt(&path, &receipt).map_err(|error| home_start_error(error, no_open))?;
     drop(writer);
     Err(exec_controller(&controller, &path, &lease))
+}
+
+fn home_start_error(error: anyhow::Error, no_open: bool) -> anyhow::Error {
+    if controller_space_error(&error) {
+        let command = if no_open {
+            "elastos home --browser --no-open"
+        } else {
+            "elastos home --browser"
+        };
+        error.context(format!(
+            "Home needs more free disk space. Free some disk space and run `{command}` again."
+        ))
+    } else {
+        error
+    }
 }
 
 /// An older updater or an interrupted Undo can leave this release's support
@@ -839,11 +1037,13 @@ async fn admit_for_update(
         crate::setup::CatalogueRepair::Required(fetch),
         crate::setup::FirstPartyCarrierContext::Runtime,
     )
-    .await?;
+    .await
+    .or_else(crate::update::allow_pre_records_update)?;
     Ok(crate::installed_release::load_or_migrate(data, binary, source, &writer)?.binary_sha256)
 }
 
 pub async fn run(receipt_path: PathBuf) -> Result<()> {
+    let _private_exec = crate::host_lock::hold_running_exec_copy()?;
     let receipt: Receipt = read_private_json(&receipt_path)?;
     let directory = controller_directory(&receipt.data_dir)?;
     anyhow::ensure!(
@@ -851,6 +1051,8 @@ pub async fn run(receipt_path: PathBuf) -> Result<()> {
         "controller receipt path differs from its data root"
     );
     let _lease = inherited_or_new_lease(&directory)?;
+    // The lease excludes every live progress writer. Cleanup is advisory too.
+    let _ = remove_stale_download_progress(&directory);
     validate_receipt(&receipt)?;
     let mut controller = Controller {
         receipt,
@@ -863,6 +1065,7 @@ pub async fn run(receipt_path: PathBuf) -> Result<()> {
         host_ready: false,
         carrier: None,
         carrier_close: None,
+        download_meter: Default::default(),
         #[cfg(all(test, unix))]
         test_readiness: None,
     };
@@ -897,9 +1100,21 @@ pub fn status(data_dir: &Path) -> Result<Option<UpdateStatus>> {
     if !path_present(&path)? {
         return Ok(None);
     }
-    let status: UpdateStatus = read_private_json(&path)?;
+    let mut status: UpdateStatus = read_private_json(&path)?;
     if process_start(status.controller_pid).as_deref() != Some(status.controller_start.as_str()) {
         return Ok(None);
+    }
+    let progress_path = data_dir.join(DIRECTORY).join(DOWNLOAD_PROGRESS);
+    if let (true, Ok(progress)) = (
+        matches!(status.phase.as_str(), "downloading" | "verifying"),
+        read_private_json::<DownloadProgress>(&progress_path),
+    ) {
+        if status.id.as_deref() == Some(progress.id.as_str())
+            && status.controller_start == progress.controller_start
+        {
+            status.completed_bytes = progress.completed_bytes;
+            status.total_bytes = progress.total_bytes;
+        }
     }
     Ok(Some(status))
 }
@@ -1005,7 +1220,8 @@ struct Controller {
     generation: String,
     host_ready: bool,
     carrier: Option<Arc<crate::carrier::CarrierClient>>,
-    carrier_close: Option<tokio::task::JoinHandle<()>>,
+    carrier_close: Option<tokio::task::JoinHandle<Result<()>>>,
+    download_meter: Arc<std::sync::Mutex<DownloadMeter>>,
     /// Test-only readiness clock and optional candidate budget. Fixture Homes
     /// report their ephemeral port and request clock steps by generation.
     #[cfg(all(test, unix))]
@@ -1025,13 +1241,17 @@ impl Controller {
         if self.carrier_close.is_none() {
             if let Some(client) = self.carrier.take() {
                 // Keep the same drain task when a signal cancels apply's await.
-                self.carrier_close = Some(tokio::spawn(async move { client.close().await }));
+                self.carrier_close = Some(tokio::spawn(async move {
+                    client
+                        .close_update_check(UPDATE_CARRIER_CLOSE_TIMEOUT)
+                        .await
+                }));
             }
         }
         if let Some(task) = self.carrier_close.as_mut() {
             let result = task.await.context("Carrier cleanup task failed");
             self.carrier_close = None;
-            result?;
+            result??;
         }
         Ok(())
     }
@@ -1047,6 +1267,11 @@ impl Controller {
                 "Consumed update request identity changed."
             );
             fs::remove_file(path)?;
+            File::open(&self.directory)?.sync_all()?;
+        }
+        let attempts = self.directory.join(RECOVERY_ATTEMPTS);
+        if path_present(&attempts)? {
+            fs::remove_file(attempts)?;
             File::open(&self.directory)?.sync_all()?;
         }
         Ok(())
@@ -1101,6 +1326,8 @@ impl Controller {
             self.spawn(
                 &generation,
                 false,
+                false,
+                &expected,
                 &format!("Home {} start", source.installed_version),
             )?;
             let ready = self.wait_ready(
@@ -1129,18 +1356,33 @@ impl Controller {
 
     /// Every start appends to one private log under a header, so a failed update
     /// start keeps its evidence through the rollback start that follows it.
-    fn spawn(&mut self, generation: &str, restarting: bool, purpose: &str) -> Result<()> {
+    fn spawn(
+        &mut self,
+        generation: &str,
+        restarting: bool,
+        in_place: bool,
+        expected: &str,
+        purpose: &str,
+    ) -> Result<()> {
         anyhow::ensure!(
             self.child.is_none(),
             "controller already owns a Home process"
         );
+        use crate::setup::verified_executable::VerifiedExecutable;
+
+        let checksum = format!("sha256:{expected}");
+        let prepared = if in_place {
+            VerifiedExecutable::prepare_in_place(&self.receipt.binary, &checksum)?
+        } else {
+            VerifiedExecutable::prepare(&self.receipt.binary, &checksum)?
+        };
         let log = open_start_log(&self.directory, purpose, generation)?;
         let mut command =
             self.receipt
                 .launch
-                .command(&self.receipt.binary, generation, restarting)?;
+                .command(prepared.exec_path(), generation, restarting)?;
         command.stdout(log.try_clone()?).stderr(log);
-        self.child = Some(child::OwnedChild::spawn(&mut command)?);
+        self.child = Some(child::OwnedChild::spawn_checked(&mut command, prepared)?);
         self.generation = generation.into();
         self.host_ready = false;
         Ok(())
@@ -1260,6 +1502,19 @@ impl Controller {
     }
 
     fn publish(&self, phase: &str, message: &str) -> Result<()> {
+        {
+            let mut meter = self
+                .download_meter
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            meter.paused = phase != "downloading";
+            if phase == "verifying" {
+                // Publish the exact final count before leaving the download phase,
+                // even when its last bytes arrived inside the coalescing interval.
+                meter.last_write = None;
+                meter.flush(&self.directory.join(DOWNLOAD_PROGRESS));
+            }
+        }
         let source = installed_source(&self.receipt.data_dir)?;
         write_private(
             &self.directory.join(STATUS),
@@ -1277,8 +1532,22 @@ impl Controller {
                     .context("controller identity unavailable")?,
                 host_pid: self.child.as_ref().map(|child| child.pid()),
                 generation: self.generation.clone(),
+                completed_bytes: 0,
+                total_bytes: None,
             },
-        )
+        )?;
+        // Readers see the terminal phase before its advisory progress is removed.
+        if matches!(
+            phase,
+            "updated" | "failed" | "restored" | "recovery_required" | "idle"
+        ) {
+            *self
+                .download_meter
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = DownloadMeter::default();
+            let _ = fs::remove_file(self.directory.join(DOWNLOAD_PROGRESS));
+        }
+        Ok(())
     }
 
     fn publish_apply_result(&self, result: &Result<()>) -> Result<()> {
@@ -1325,36 +1594,43 @@ impl Controller {
             {
                 bail!("Home stopped. Start Home again.");
             }
-            let path = self.directory.join(REQUEST);
-            if path_present(&path)? {
-                let request: UpdateRequest = read_private_json(&path)?;
-                anyhow::ensure!(
-                    !path_present(&self.directory.join(ACTIVE_REQUEST))?,
-                    "An earlier update requires recovery."
-                );
-                // The walk holds this lock across a file replace and the marker write.
-                let Some(move_guard) = try_claim_file_move(&self.receipt.data_dir)? else {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    continue;
-                };
-                fs::rename(&path, self.directory.join(ACTIVE_REQUEST))?;
-                File::open(&self.directory)?.sync_all()?;
-                drop(move_guard);
-                self.request = Some(request);
-                self.publish("staging", "Checking the signed update.")?;
-                let result = self.apply().await;
-                self.publish_apply_result(&result)?;
-                if !self.host_ready {
-                    return result;
-                }
-                // A pre-activation refusal keeps the current Home and recovery owner
-                // alive. Only a settled transaction can retire its consumed request.
-                if !InstallTransaction::has_pending_recovery(&self.receipt.binary) {
-                    self.finish_request()?;
-                }
+            if !self.process_request().await? {
+                return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    }
+
+    /// Process one queued request; false ends the controller's serving loop.
+    async fn process_request(&mut self) -> Result<bool> {
+        let path = self.directory.join(REQUEST);
+        if path_present(&path)? {
+            let request: UpdateRequest = read_private_json(&path)?;
+            anyhow::ensure!(
+                !path_present(&self.directory.join(ACTIVE_REQUEST))?,
+                "An earlier update requires recovery."
+            );
+            // The walk holds this lock across a file replace and the marker write.
+            let Some(move_guard) = try_claim_file_move(&self.receipt.data_dir)? else {
+                return Ok(true);
+            };
+            fs::rename(&path, self.directory.join(ACTIVE_REQUEST))?;
+            File::open(&self.directory)?.sync_all()?;
+            drop(move_guard);
+            self.request = Some(request);
+            self.publish("staging", "Checking the signed update.")?;
+            let result = self.apply().await;
+            self.publish_apply_result(&result)?;
+            if !self.host_ready {
+                return result.map(|()| false);
+            }
+            // A pre-activation refusal keeps the current Home and recovery owner
+            // alive. Only a settled transaction can retire its consumed request.
+            if !InstallTransaction::has_pending_recovery(&self.receipt.binary) {
+                self.finish_request()?;
+            }
+        }
+        Ok(true)
     }
 
     async fn apply(&mut self) -> Result<()> {
@@ -1377,17 +1653,24 @@ impl Controller {
         let fetch_client = client.clone();
         let choice = request.clone();
         let trusted = source.clone();
+        let progress_directory = self.directory.clone();
+        let progress_meter = self.download_meter.clone();
         let fetch: crate::update::FetchFn = Box::new(move |cid| {
             let client = fetch_client.clone();
             let choice = choice.clone();
             let trusted = trusted.clone();
+            let directory = progress_directory.clone();
+            let meter = progress_meter.clone();
             Box::pin(async move {
-                let bytes = if let Some(path) = cid.strip_prefix("release-path:") {
-                    client.fetch_file(path).await
-                } else {
-                    client.fetch_content(&cid, None).await
-                }
-                .context(crate::update::UpdateSourceUnavailable)?;
+                let bytes = track_update_fetch(&directory, &choice.id, &meter, async {
+                    if let Some(path) = cid.strip_prefix("release-path:") {
+                        client.fetch_file(path).await
+                    } else {
+                        client.fetch_content(&cid, None).await
+                    }
+                    .context(crate::update::UpdateSourceUnavailable)
+                })
+                .await?;
                 if cid == choice.head_cid {
                     // Bytes that differ from the chosen CID may be transport damage: retryable.
                     crate::update::mismatched(crate::update::verify_release_metadata_cid(
@@ -1415,6 +1698,15 @@ impl Controller {
         // A refusal before activation still needs exactly the unchanged Home.
         if self.child.is_none() && !InstallTransaction::has_pending_recovery(&self.receipt.binary) {
             self.start_initial().await?;
+        }
+        // A settled update stays successful when only endpoint cleanup times out.
+        // The drain already warns; the new Home has passed readiness.
+        if result.is_ok()
+            && closed
+                .as_ref()
+                .is_err_and(|error| error.is::<crate::update::UpdateSourceUnavailable>())
+        {
+            return Ok(());
         }
         result.and(closed)
     }
@@ -1524,31 +1816,71 @@ impl Controller {
         Ok(())
     }
 
-    /// The restored previous release gets the full budget, at most
-    /// PREVIOUS_START_ATTEMPTS times. Each retry follows a stop that proved the failed
-    /// generation gone. The failed new release is never started again.
+    fn previous_start_count(&self, request_id: &str) -> Result<usize> {
+        let path = self.directory.join(RECOVERY_ATTEMPTS);
+        if !path_present(&path)? {
+            return Ok(0);
+        }
+        let attempts: RecoveryAttempts = read_private_json(&path)?;
+        Ok(if attempts.request_id == request_id {
+            attempts.count
+        } else {
+            0
+        })
+    }
+
+    fn reserve_previous_start(&self, request_id: &str) -> Result<()> {
+        let count = self.previous_start_count(request_id)?;
+        anyhow::ensure!(
+            count < PREVIOUS_START_ATTEMPTS,
+            "{}",
+            self.previous_start_limit_message()
+        );
+        // Persist before spawn so an interrupted controller still spends its
+        // attempt. Older releases only read the install journal.
+        write_private(
+            &self.directory.join(RECOVERY_ATTEMPTS),
+            &RecoveryAttempts {
+                request_id: request_id.to_owned(),
+                count: count + 1,
+            },
+        )
+    }
+
+    fn previous_start_limit_message(&self) -> String {
+        format!(
+            "PreviousStartLimitExceeded: The previous Home did not start after {PREVIOUS_START_ATTEMPTS} attempts. Recovery files are kept. Check {} for the start failure. After you fix the failure, remove only the file at \"{}\". Then run `elastos home --browser`.",
+            self.directory.join(RUNTIME_LOG).display(),
+            self.directory.join(RECOVERY_ATTEMPTS).display()
+        )
+    }
+
+    /// Each retry follows a stop that proved the failed generation gone.
+    /// The failed new release is never started again.
     async fn start_restored_previous(&mut self, transaction: &InstallTransaction) -> Result<()> {
-        let mut attempt = 1;
+        let request_id = transaction.restart_record()?.plan.request_id;
         loop {
+            let count = self.previous_start_count(&request_id)?;
+            anyhow::ensure!(
+                count < PREVIOUS_START_ATTEMPTS,
+                "{}",
+                self.previous_start_limit_message()
+            );
             let record = transaction.claim_start(true)?;
             let Err(error) = crate::update::RestartOwner::start(self, transaction, record).await
             else {
                 return Ok(());
             };
             self.stop_child().await?;
-            let last = attempt == PREVIOUS_START_ATTEMPTS;
-            // No later owner can prove a claim without a process receipt gone.
-            if !last || transaction.restart_record()?.phase == RestartPhase::PreviousStartClaimed {
-                crate::update::retire_stopped_previous_start(transaction)?;
+            crate::update::retire_stopped_previous_start(transaction)?;
+            let updated = self.previous_start_count(&request_id)?;
+            if updated == count {
+                return Err(error);
             }
-            if last {
-                return Err(error.context(format!(
-                    "The previous Home did not start after {PREVIOUS_START_ATTEMPTS} attempts. Recovery files are kept. Check {}, then run `elastos home --browser` to try again.",
-                    self.directory.join(RUNTIME_LOG).display()
-                )));
+            if updated >= PREVIOUS_START_ATTEMPTS {
+                return Err(error.context(self.previous_start_limit_message()));
             }
             eprintln!("The previous Home did not start ({error:#}). Trying again.");
-            attempt += 1;
         }
     }
 }
@@ -1574,6 +1906,25 @@ async fn note_while_starting<T>(
 }
 
 impl crate::update::RestartOwner for Controller {
+    fn download_plan(&self, completed: u64, total: Option<u64>) -> Result<()> {
+        let Some(request) = &self.request else {
+            return Ok(());
+        };
+        let mut meter = self
+            .download_meter
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        meter.progress = Some(DownloadProgress {
+            id: request.id.clone(),
+            controller_start: process_start(std::process::id())
+                .context("controller identity unavailable")?,
+            completed_bytes: completed,
+            total_bytes: total,
+        });
+        meter.flush(&self.directory.join(DOWNLOAD_PROGRESS));
+        Ok(())
+    }
+
     fn progress(&self, phase: &str, message: &str) -> Result<()> {
         self.publish(phase, message)
     }
@@ -1630,9 +1981,14 @@ impl crate::update::RestartOwner for Controller {
                     "Previous Runtime differs from verified rollback"
                 );
             }
+            if previous {
+                self.reserve_previous_start(&record.plan.request_id)?;
+            }
             self.spawn(
                 &record.generation,
                 true,
+                previous,
+                &expected,
                 &format!(
                     "Home {version} {} start",
                     if previous { "rollback" } else { "update" }
@@ -1746,7 +2102,7 @@ fn admit_release_digest(signed: &[u8], source: &TrustedSource) -> Result<String>
 fn validate_receipt(receipt: &Receipt) -> Result<()> {
     validate_retained_receipt(receipt)?;
     anyhow::ensure!(
-        crate::runtime_control::sha256_file(&std::env::current_exe()?)?
+        crate::running_executable::RunningExecutable::current()?.sha256
             == receipt.controller_sha256,
         "Controller process differs from its signed receipt."
     );
@@ -1904,7 +2260,7 @@ fn prepare_controller(
     binary: &Path,
     expected: &str,
     require_space: impl FnOnce(&Path, u64) -> Result<()>,
-) -> Result<bool> {
+) -> Result<()> {
     crate::install_transaction::refuse_pending_home_start(directory.parent().unwrap(), binary)?;
     let controller = directory.join("runtime");
     controller_file_digest(&controller.with_extension("partial"))?;
@@ -1929,15 +2285,11 @@ fn prepare_controller(
     }
     if existing.as_deref() == Some(expected) {
         // Also repairs a crash after current signed bytes replaced an older receipt's bytes.
-        return Ok(true);
+        return Ok(());
     }
-    let result = require_space(directory, fs::metadata(binary)?.len() + MAX_PRIVATE_JSON)
-        .and_then(|()| copy_controller(binary, &controller, expected));
-    match result {
-        Ok(()) => Ok(true),
-        Err(error) if controller_space_error(&error) => Ok(false),
-        Err(error) => Err(error),
-    }
+    require_space(directory, fs::metadata(binary)?.len() + MAX_PRIVATE_JSON)?;
+    copy_controller(binary, &controller, expected)?;
+    Ok(())
 }
 
 /// Held while pass two replaces localhost files. `None` means that pass holds it.
@@ -2355,6 +2707,84 @@ fn write_new_private(_path: &Path, _bytes: &[u8], _mode: u32) -> Result<()> {
 }
 
 #[cfg(unix)]
+fn remove_stale_download_progress(directory: &Path) -> Result<()> {
+    check_controller_directory(directory)?;
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(random) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix("download-progress."))
+            .and_then(|name| name.strip_suffix(".tmp"))
+        else {
+            continue;
+        };
+        if random.len() != 32 || !random.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            continue;
+        }
+        let path = entry.path();
+        let before = fs::symlink_metadata(&path)?;
+        if !before.is_file() || before.file_type().is_symlink() {
+            continue;
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)?;
+        if check_private_file(&file).is_err() {
+            continue;
+        }
+        let opened = file.metadata()?;
+        let current = fs::symlink_metadata(&path)?;
+        if before.dev() == opened.dev()
+            && before.ino() == opened.ino()
+            && current.dev() == opened.dev()
+            && current.ino() == opened.ino()
+        {
+            fs::remove_file(path)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn remove_stale_download_progress(_directory: &Path) -> Result<()> {
+    Err(unsupported_windows(
+        "update controller download progress cleanup",
+    ))
+}
+
+#[cfg(unix)]
+fn write_advisory_progress(path: &Path, progress: &DownloadProgress) -> Result<()> {
+    let temporary = path.with_extension(format!("{}.tmp", hex::encode(rand::random::<[u8; 16]>())));
+    let result = (|| {
+        let bytes = serde_json::to_vec(progress)?;
+        anyhow::ensure!(
+            bytes.len() as u64 <= MAX_PRIVATE_JSON,
+            "progress record is too large"
+        );
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&temporary)?;
+        file.write_all(&bytes)?;
+        fs::rename(&temporary, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result
+}
+
+#[cfg(windows)]
+fn write_advisory_progress(_path: &Path, _progress: &DownloadProgress) -> Result<()> {
+    Err(unsupported_windows("update controller download progress"))
+}
+
+#[cfg(unix)]
 fn write_private(path: &Path, value: &impl Serialize) -> Result<()> {
     if fs::symlink_metadata(path).is_ok() {
         let file = OpenOptions::new()
@@ -2739,4 +3169,46 @@ fn windows_refuses_controller_before_creating_state() {
         Some(std::io::ErrorKind::Unsupported)
     );
     assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn release_hook_does_not_read_the_low_space_fault_env() {
+    let source = include_str!("update_controller.rs");
+    let production = source
+        .split("#[cfg(test)]\npub(crate) mod tests;")
+        .next()
+        .expect("production source");
+    let name = "ELASTOS_HOME_LOW_SPACE_FAULT";
+    let debug_at = production
+        .find("#[cfg(debug_assertions)]\nfn injected_home_low_space_fault")
+        .expect("debug fault hook");
+    let release_at = production
+        .find("#[cfg(not(debug_assertions))]\nfn injected_home_low_space_fault")
+        .expect("release fault hook");
+    assert!(debug_at < release_at);
+    let debug_fn = &production[debug_at..release_at];
+    assert_eq!(debug_fn.matches(name).count(), 1);
+    assert_eq!(
+        debug_fn.matches("std::env::var").count(),
+        1,
+        "debug hook must read the fault variable once"
+    );
+    let release = &production[release_at..];
+    let release_end = release.find("\n}\n").expect("release fault hook end");
+    let release_fn = &release[..release_end];
+    assert!(
+        !release_fn.contains(name),
+        "release hook names the fault variable"
+    );
+    assert!(
+        !release_fn.contains("env::"),
+        "release hook reads the environment"
+    );
+    assert!(
+        !release[release_end..].contains(name),
+        "fault variable appears after the release hook"
+    );
+    let read = format!("std::env::var(\"{name}\")");
+    assert_eq!(production.matches(read.as_str()).count(), 1);
 }

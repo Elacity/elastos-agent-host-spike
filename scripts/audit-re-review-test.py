@@ -270,8 +270,8 @@ class AuditReReviewTest(unittest.TestCase):
 
     def test_todays_file_passes_on_a_fixed_today(self):
         text = REAL.read_text(encoding="utf-8")
-        self.assertIn("Reviewed 2026-10-23 and 2026-11-25", text)
-        self.assertIn("re-review by 2026-12-09 at the latest.", text)
+        self.assertIn("Reviewed 2026-10-23, 2026-11-23 (upstream) and 2026-11-25", text)
+        self.assertIn("re-review by 2027-01-08 at the latest.", text)
         status, errors = self.run_check(text, FIXED_TODAY)
         self.assertEqual(status, 0, errors)
         self.assertEqual(errors, "")
@@ -279,12 +279,12 @@ class AuditReReviewTest(unittest.TestCase):
     def test_todays_ids_keep_their_own_dates(self):
         module = load_checker()
         text = REAL.read_text(encoding="utf-8")
-        self.assertEqual(module.failures(text, datetime.date(2026, 12, 9)), [])
+        self.assertEqual(module.failures(text, datetime.date(2027, 1, 8)), [])
         self.assertEqual(
-            module.failures(text, datetime.date(2026, 12, 10)),
+            module.failures(text, datetime.date(2027, 1, 9)),
             [
-                "RUSTSEC-2026-0381: re-review date 2026-12-09 has passed",
-                "RUSTSEC-2026-0387: re-review date 2026-12-09 has passed",
+                "RUSTSEC-2026-0381: re-review date 2027-01-08 has passed",
+                "RUSTSEC-2026-0387: re-review date 2027-01-08 has passed",
             ],
         )
 
