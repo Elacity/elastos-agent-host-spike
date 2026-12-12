@@ -4464,6 +4464,20 @@ mod tests {
         let init_elapsed = started.elapsed();
         // Init may find this machine's own Kubo; keep the stand-in.
         provider.kubo_binary = Some(kubo);
+        // Init has refused this daemon and closed its startup lock. A child
+        // forked while that fd was open can keep the flock, and a loaded
+        // runner keeps it past LOCKFILE_POLL_TIMEOUT. The waiter then looks
+        // only for an offline coord, which this daemon never writes, so the
+        // start ends in "timed out waiting for another process" after the
+        // refusal is already decided. Drop that inode. This start locks a
+        // new file, refuses, and does not start a daemon. A hang that never
+        // locks and never publishes an offline coord still fails at
+        // LOCKFILE_POLL_TIMEOUT.
+        if let Err(error) = fs::remove_file(root.path().join("ipfs-startup.lock")) {
+            if error.kind() != io::ErrorKind::NotFound {
+                panic!("startup lock: {error}");
+            }
+        }
         let result = provider.ensure_kubo();
         let still_running = online.running();
         let coord = read_coord_file(root.path());
