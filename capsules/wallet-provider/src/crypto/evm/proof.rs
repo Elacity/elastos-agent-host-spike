@@ -344,7 +344,8 @@ mod uf_evm_proof_tests {
     #[test]
     fn siwe_refuses_message_text_mismatch() {
         let (challenge, parsed, message) = binding();
-        let resaid = message.replace("Sign in to ElastOS Runtime.", "Sign in to ElastOS Runtime!");
+        let statement = elastos_auth::WALLET_LINK_STATEMENT;
+        let resaid = message.replace(statement, &statement.replace('.', "!"));
         assert_ne!(resaid, challenge.siwe_message());
         assert_eq!(
             refuse_siwe(&challenge, &parsed, &resaid, NOW),

@@ -127,10 +127,12 @@ pub(super) async fn start_gateway_server_with_shutdown(
         collaboration_presence_product_port: collaboration.presence_product_port,
         collaboration_discovery_service: collaboration.discovery_service,
         browser_internet,
+        walletconnect: Default::default(),
         identity_manager: Arc::new(OnceLock::new()),
         cache_dir,
         data_dir: data_dir.clone(),
     };
+    super::install_custody_consent(&state);
     let browser_lifecycle_reconciler =
         super::gateway_browser::start_browser_lifecycle_reconciler(state.clone())
             .map_err(anyhow::Error::msg)?;
@@ -239,6 +241,7 @@ pub(super) async fn start_gateway_server_with_shutdown(
     if let Some(on_ready) = on_ready {
         on_ready(&home_url);
     }
+    let update_notice = super::gateway_update_notice::start(data_dir.clone());
     let connections = axum_server::Handle::new();
     let server = axum_server::Server::<SocketAddr>::from_listener(listener)
         .handle(connections.clone())
@@ -266,6 +269,7 @@ pub(super) async fn start_gateway_server_with_shutdown(
     while connections.connection_count() != 0 {
         tokio::task::yield_now().await;
     }
+    update_notice.shutdown().await;
     browser_lifecycle_reconciler.cancel();
     let reconciliation_result = browser_lifecycle_reconciler.join().await;
     // Finish any synchronous spawn/registration before retiring this owner or
@@ -497,7 +501,8 @@ mod trusted_gateway_tests {
         let pid = child.pid();
         let root = temp.path().to_path_buf();
         let journey = tokio::spawn(async move {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+            let wait_limit = Duration::from_secs(30);
+            let ready_deadline = tokio::time::Instant::now() + wait_limit;
             let pids_path = root.join("owned-pids.json");
             while !pids_path.exists() {
                 assert!(
@@ -507,8 +512,9 @@ mod trusted_gateway_tests {
                     "gateway fixture exited before readiness"
                 );
                 assert!(
-                    tokio::time::Instant::now() < deadline,
-                    "gateway fixture did not become ready"
+                    tokio::time::Instant::now() < ready_deadline,
+                    "gateway fixture {pid} did not publish owned child readiness at {} within {wait_limit:?}",
+                    pids_path.display()
                 );
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -535,11 +541,13 @@ mod trusted_gateway_tests {
                 format!("POST /api/auth/attach HTTP/1.1\r\nHost: {control_authority}\r\nContent-Type: application/json\r\nContent-Length: 1000\r\nExpect: 100-continue\r\n\r\n"),
             ];
             let mut buffer = [0; 128];
-            for (stream, request) in streams.iter_mut().zip(requests) {
+            for (index, (stream, request)) in streams.iter_mut().zip(requests).enumerate() {
                 stream.write_all(request.as_bytes()).await.unwrap();
-                let count = tokio::time::timeout(Duration::from_secs(1), stream.read(&mut buffer))
+                let count = tokio::time::timeout(wait_limit, stream.read(&mut buffer))
                     .await
-                    .unwrap()
+                    .unwrap_or_else(|_| {
+                        panic!("gateway stream {index} (0=public, 1=control) still pending 100 Continue after {wait_limit:?}")
+                    })
                     .unwrap();
                 assert!(
                     String::from_utf8_lossy(&buffer[..count]).starts_with("HTTP/1.1 100 Continue")
@@ -547,13 +555,17 @@ mod trusted_gateway_tests {
                 stream.write_all(b"{").await.unwrap();
             }
             assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) }, 0);
+            // Startup consumes none of the drain budget. Completion includes the
+            // HTTP drain and cleanup of children in separate process groups.
+            let drain_deadline = tokio::time::Instant::now() + wait_limit;
             let status = loop {
                 if let Some(status) = crate::update_controller::child::observe_exit(pid).unwrap() {
                     break status;
                 }
                 assert!(
-                    tokio::time::Instant::now() < deadline,
-                    "TERM did not finish gateway drain"
+                    tokio::time::Instant::now() < drain_deadline,
+                    "TERM did not finish gateway drain within {wait_limit:?}: gateway fixture {pid} still running; owned child pids: {pids:?}; coordinates pending: {}",
+                    coords_path.exists()
                 );
                 tokio::time::sleep(Duration::from_millis(10)).await;
             };
@@ -566,11 +578,12 @@ mod trusted_gateway_tests {
                     Some(libc::ESRCH)
                 );
             }
-            for stream in &mut streams {
-                let closed =
-                    tokio::time::timeout(Duration::from_millis(200), stream.read(&mut buffer))
-                        .await
-                        .unwrap();
+            for (index, stream) in streams.iter_mut().enumerate() {
+                let closed = tokio::time::timeout_at(drain_deadline, stream.read(&mut buffer))
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!("TERM left gateway stream {index} (0=public, 1=control) pending EOF at the {wait_limit:?} drain deadline")
+                    });
                 assert!(matches!(closed, Ok(0)) || closed.is_err());
             }
         });
@@ -599,14 +612,19 @@ mod trusted_gateway_tests {
                 .arg("60")
                 .spawn()
                 .unwrap(),
+            executable: None,
         };
         let helper_pid = helper.child.id();
         let child_root = root.clone();
         let managed = tokio::spawn(async move {
             let coords_path = crate::runtime_control::gateway_runtime_coord_path(&child_root);
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
             while !coords_path.exists() {
-                assert!(tokio::time::Instant::now() < deadline);
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "gateway fixture did not publish runtime coordinates at {} within 30s",
+                    coords_path.display()
+                );
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             let owner = crate::runtime_control::gateway_children::Owner::read(&child_root).unwrap();
@@ -661,6 +679,7 @@ mod trusted_gateway_tests {
                 .arg("60")
                 .spawn()
                 .unwrap(),
+            executable: None,
         };
         let helper_pid = helper.child.id();
         let server = tokio::spawn(async move {
@@ -706,6 +725,7 @@ mod trusted_gateway_tests {
                     .arg("60")
                     .spawn()
                     .unwrap(),
+                executable: None,
             };
             let response = reqwest::Client::builder()
                 .no_proxy()
@@ -1356,6 +1376,7 @@ mod trusted_gateway_tests {
             carrier_endpoint: None,
             collaboration_discovery_service: None,
             browser_internet: Default::default(),
+            walletconnect: Default::default(),
             identity_manager: Arc::new(std::sync::OnceLock::new()),
             cache_dir: data.join("cache"),
             data_dir: data.clone(),

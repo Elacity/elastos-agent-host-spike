@@ -17,7 +17,6 @@
 
 use capsule_identity::{checked_bundle, sign_bundle, NameSignature};
 use ed25519_dalek::SigningKey;
-use rand::rngs::OsRng;
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -86,7 +85,7 @@ impl SignedBundle {
     fn from_files(files: &[(&str, &[u8])]) -> Self {
         let bundle = TempDir::new().expect("make a bundle tempdir");
         write_files(bundle.path(), files);
-        let key = SigningKey::generate(&mut OsRng);
+        let key = SigningKey::generate(&mut rand10::rng());
         let accepted = vec![elastos_identity::encode_signing_key_did(&key)];
         SignedBundle {
             bundle,

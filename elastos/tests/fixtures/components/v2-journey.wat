@@ -18,7 +18,8 @@
     (type $grant-id string)
     (export "grant-id" (type (eq $grant-id)))
     (type $event (variant (case "stop-requested") (case "user-input" (list u8))
-      (case "message" (list u8)) (case "grant-revoked" $grant-id)))
+      (case "message" (list u8)) (case "grant-revoked" $grant-id)
+      (case "opened") (case "closed") (case "pressed" string)))
     (export "event" (type (eq $event)))))
   (alias export $types "invoke-request" (type $request))
   (alias export $types "invoke-status" (type $status))
@@ -44,9 +45,37 @@
     (export "bus-error" (type (eq $error)))
     (export "request" (func (type $cap-request)))))
   (alias export $caps "request" (func $request-f))
-  (type $present (func async (param "media-type" string) (param "document" (list u8)) (result $unit-result)))
+  ;; Name exported types explicitly; inline option types also consume indices.
   (import "elastos:bus/ui@2.0.0" (instance $ui
-    (export "bus-error" (type (eq $error)))
+    (type $span-record (variant
+      (case "plain" string) (case "strong" string)
+      (case "emphasis" string) (case "code" string)))
+    (export "span" (type $span (eq $span-record)))
+    (type $spans (list $span))
+    (type $heading (tuple u8 $spans))
+    (type $rows (list $spans))
+    (type $nested-list (tuple bool $rows))
+    (type $image-record (record (field "grant" string) (field "alt" string)))
+    (export "image" (type $image (eq $image-record)))
+    (type $button-record (record (field "action" string) (field "label" $spans) (field "grant" (option string))))
+    (export "button" (type $button (eq $button-record)))
+    (type $nested-record (variant
+      (case "heading" $heading) (case "paragraph" $spans) (case "code-block" string)
+      (case "quote" $rows) (case "list" $nested-list) (case "rule") (case "image" $image) (case "button" $button)))
+    (export "nested" (type $nested (eq $nested-record)))
+    (type $nested-blocks (list $nested))
+    (type $item-record (variant (case "spans" $spans) (case "blocks" $nested-blocks)))
+    (export "item" (type $item (eq $item-record)))
+    (type $items (list $item))
+    (type $block-list (tuple bool $items))
+    (type $block-record (variant
+      (case "heading" $heading) (case "paragraph" $spans) (case "code-block" string)
+      (case "quote" $rows) (case "list" $block-list) (case "rule") (case "image" $image) (case "button" $button)))
+    (export "block" (type $block (eq $block-record)))
+    (type $document (list $block))
+    (export "bus-error" (type $ui-error (eq $error)))
+    (type $present-result (result (error $ui-error)))
+    (type $present (func async (param "document" $document) (result $present-result)))
     (export "present" (func (type $present)))))
   (alias export $ui "present" (func $present-f))
   (type $events (stream $event))
@@ -60,7 +89,7 @@
     (type $new-set (func (result i32)))
     (type $join (func (param i32 i32)))
     (type $request-call (func (param i32 i32) (result i32)))
-    (type $present-call (func (param i32 i32 i32 i32 i32) (result i32)))
+    (type $present-call (func (param i32 i32 i32) (result i32)))
     (table (export "table") 10 funcref)
     (func (export "invoke") (type $call)
       local.get 0 local.get 1 i32.const 0 call_indirect (type $call))
@@ -79,7 +108,7 @@
     (func (export "request") (type $request-call)
       local.get 0 local.get 1 i32.const 7 call_indirect (type $request-call))
     (func (export "present") (type $present-call)
-      local.get 0 local.get 1 local.get 2 local.get 3 local.get 4 i32.const 8 call_indirect (type $present-call))
+      local.get 0 local.get 1 local.get 2 i32.const 8 call_indirect (type $present-call))
     (func (export "eread") (type $read)
       local.get 0 local.get 1 local.get 2 i32.const 9 call_indirect (type $read)))
   (core instance $shim-i (instantiate $shim))
@@ -108,12 +137,12 @@
     (import "host" "new-set" (func $new-set (result i32)))
     (import "host" "join" (func $join (param i32 i32)))
     (import "host" "request" (func $request (param i32 i32) (result i32)))
-    (import "host" "present" (func $present (param i32 i32 i32 i32 i32) (result i32)))
+    (import "host" "present" (func $present (param i32 i32 i32) (result i32)))
     (import "host" "eread" (func $eread (param i32 i32 i32) (result i32)))
     (memory (export "memory") 1)
     ;; 128 resource (57), 192 "read", 208 reason, 224 params, 400 one action.
     ;; 1536 request result. 8192 holds the grant id. 10240 is the document.
-    ;; 2300 is the document prefix, 2340 the suffix, 2500 the media type.
+    ;; The typed document is built by the guest, not from these bytes.
     (data (i32.const 128) "localhost://Local/SharedByLocalUsersAndBots/Home/note.txt")
     (data (i32.const 192) "read")
     (data (i32.const 208) "to read")
@@ -121,9 +150,6 @@
     (data (i32.const 400) "\c0\00\00\00\04\00\00\00")
     (data (i32.const 720) "s1s2s3s4s5s6s7s8s9sa")
     (data (i32.const 856) "ok")
-    (data (i32.const 2300) "{\"frame\":[{\"image\":{\"grant\":\"")
-    (data (i32.const 2340) "\"}}]}")
-    (data (i32.const 2500) "application/vnd.elastos.ui+json;v=0")
     (global $heap (mut i32) (i32.const 24576))
     (global $set (mut i32) (i32.const 0))
     (global $kind (mut i32) (i32.const 0))
@@ -134,6 +160,7 @@
     (global $glen (mut i32) (i32.const 0))
     (global $events (mut i32) (i32.const 0))
     (global $dlen (mut i32) (i32.const 0))
+    (global $denied (mut i32) (i32.const 0))
     (func (export "realloc") (param i32 i32 i32 i32) (result i32)
       (local $ptr i32) (local $mask i32)
       local.get 2 i32.const 1 i32.sub local.set $mask
@@ -285,15 +312,17 @@
         local.get $i i32.const 1 i32.add local.set $i
         br $bytes)
       unreachable)
-    (func $build-doc
-      i32.const 10240 i32.const 2300 i32.const 29 call $put
-      i32.const 10240 i32.const 29 i32.add i32.const 8192 global.get $glen call $put
-      i32.const 10240 i32.const 29 i32.add global.get $glen i32.add i32.const 2340 i32.const 5 call $put
-      i32.const 34 global.get $glen i32.add global.set $dlen)
+    (func $present-image (result i32)
+      ;; One image block at 10240. The grant id already sits at 8192.
+      i32.const 10240 i32.const 6 i32.store8
+      i32.const 10244 i32.const 8192 i32.store
+      i32.const 10248 global.get $glen i32.store
+      i32.const 10252 i32.const 0 i32.store
+      i32.const 10256 i32.const 0 i32.store
+      i32.const 10240 i32.const 1 i32.const 4608 call $present)
     (func $begin-present (result i32)
       (local $code i32)
-      call $build-doc
-      i32.const 2500 i32.const 35 i32.const 10240 global.get $dlen i32.const 4608 call $present local.set $code
+      call $present-image local.set $code
       local.get $code i32.const 15 i32.and i32.const 2 i32.eq
       if call $after-present return end
       i32.const 3 global.set $kind
@@ -314,12 +343,17 @@
       end
       local.get $code call $on-event)
     (func $on-event (param $code i32) (result i32)
-      local.get $code i32.const 15 i32.and i32.eqz
-      if call $begin-present2 return end
-      i32.const 8 call $fail)
+      ;; The second present was denied. Any later event, including the close,
+      ;; ends the guest. The empty place stays until then.
+      global.get $denied i32.eqz if else call $finish return end
+      local.get $code i32.const 15 i32.and i32.const 0 i32.ne if i32.const 8 call $fail return end
+      ;; opened and closed carry no text. Only grant-revoked (tag 3) continues.
+      i32.const 22000 i32.load8_u i32.const 3 i32.ne
+      if call $begin-event return end
+      call $begin-present2)
     (func $begin-present2 (result i32)
       (local $code i32)
-      i32.const 2500 i32.const 35 i32.const 10240 global.get $dlen i32.const 4608 call $present local.set $code
+      i32.const 10240 i32.const 1 i32.const 4608 call $present local.set $code
       local.get $code i32.const 15 i32.and i32.const 2 i32.eq
       if call $after-present2 return end
       i32.const 6 global.set $kind
@@ -327,7 +361,8 @@
       local.get $code i32.const 4 i32.shr_u call $park)
     (func $after-present2 (result i32)
       i32.const 4608 i32.load8_u i32.const 0 i32.eq if i32.const 7 call $fail return end
-      call $finish)
+      i32.const 1 global.set $denied
+      call $begin-event)
     (func (export "run") (param $events i32) (result i32)
       local.get $events global.set $events
       call $new-set global.set $set
@@ -384,7 +419,7 @@
     (import "" "5" (func $new-set (result i32)))
     (import "" "6" (func $join (param i32 i32)))
     (import "" "7" (func $request (param i32 i32) (result i32)))
-    (import "" "8" (func $present (param i32 i32 i32 i32 i32) (result i32)))
+    (import "" "8" (func $present (param i32 i32 i32) (result i32)))
     (import "" "9" (func $eread (param i32 i32 i32) (result i32)))
     (import "" "$imports" (table 10 funcref))
     (elem (i32.const 0) func $invoke $read $future $drop $done $new-set $join $request $present $eread))

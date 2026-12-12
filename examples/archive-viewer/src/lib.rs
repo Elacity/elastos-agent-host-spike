@@ -26,18 +26,24 @@
 //! (`examples/capsule-kit/guest`).
 
 mod listing;
+#[cfg(feature = "preview")]
 mod preview;
+#[cfg(feature = "preview")]
 mod request;
 mod tar;
 mod zip;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "preview"))]
 mod tests;
 
-use capsule_kit_guest::{bus, grant, read_bounded, App};
+use capsule_kit_guest::App;
+#[cfg(feature = "preview")]
+use capsule_kit_guest::{bus, grant, read_bounded};
 
+pub use capsule_kit_guest::uri::check_object_uri;
 pub use capsule_kit_guest::{Bus, BusFailure, CallError, InvokeReply, Refusal};
 pub use listing::{Entry, Kind, Listing, Reason, Refused, Status};
+#[cfg(feature = "preview")]
 pub use request::{Request, REQUEST_SCHEMA};
 pub use zip::check_local_header;
 
@@ -136,29 +142,20 @@ fn detect(reader: &mut zip::Reader<'_>) -> Result<Format, zip::ParseError> {
     .into())
 }
 
-/// Reads the request and the archive, checks a local header for each entry the
-/// request names, inflates the listed files within the caps, and writes the
-/// view. Returns the view text.
-pub fn run(bus: &mut dyn Bus) -> Result<String, Refusal> {
-    let request_grant = grant(bus, REQUEST_URI, "read", "read which archive to show")?;
-    let request_bytes = read_bounded(
-        bus,
-        REQUEST_URI,
-        &request_grant,
-        Vec::new(),
-        MAX_REQUEST_BYTES,
-    )?
-    .ok_or(Refusal::InputTooLarge)?;
-    let request = request::parse(&request_bytes).map_err(Refusal::Input)?;
-
-    let archive_grant = grant(bus, &request.uri, "read", "read the archive to list")?;
-    let mut left = MAX_READ_BYTES;
+/// Detects ZIP or ustar tar and lists its entries through the counted
+/// offset/length read window.
+fn list_with_format(
+    bus: &mut dyn Bus,
+    uri: &str,
+    archive_grant: &str,
+    left: &mut u64,
+) -> Result<(Format, Listing), Refusal> {
     // The format `detect` chose also picks the per-entry check the preview
     // pass runs. A refused archive lists no entry, so the fallback is never
     // asked to show one.
     let mut format = Format::Zip;
     let listing = {
-        let mut reader = zip::Reader::new(bus, &request.uri, &archive_grant, &mut left);
+        let mut reader = zip::Reader::new(bus, uri, archive_grant, left);
         match detect(&mut reader) {
             Ok(Format::Zip) => zip::listing(&mut reader)?,
             Ok(Format::Tar) => {
@@ -174,6 +171,36 @@ pub fn run(bus: &mut dyn Bus) -> Result<String, Refusal> {
             Err(zip::ParseError::Refusal(refusal)) => return Err(refusal),
         }
     };
+    Ok((format, listing))
+}
+
+/// Detects ZIP or ustar tar and lists its entries through the counted
+/// offset/length read window, within [`MAX_READ_BYTES`].
+pub fn list_archive(bus: &mut dyn Bus, uri: &str, archive_grant: &str) -> Result<Listing, Refusal> {
+    let mut left = MAX_READ_BYTES;
+    let (_, listing) = list_with_format(bus, uri, archive_grant, &mut left)?;
+    Ok(listing)
+}
+
+/// Reads the request and the archive, checks a local header for each entry the
+/// request names, inflates the listed files within the caps, and writes the
+/// view. Returns the view text.
+#[cfg(feature = "preview")]
+pub fn run(bus: &mut dyn Bus) -> Result<String, Refusal> {
+    let request_grant = grant(bus, REQUEST_URI, "read", "read which archive to show")?;
+    let request_bytes = read_bounded(
+        bus,
+        REQUEST_URI,
+        &request_grant,
+        Vec::new(),
+        MAX_REQUEST_BYTES,
+    )?
+    .ok_or(Refusal::InputTooLarge)?;
+    let request = request::parse(&request_bytes).map_err(Refusal::Input)?;
+
+    let archive_grant = grant(bus, &request.uri, "read", "read the archive to list")?;
+    let mut left = MAX_READ_BYTES;
+    let (format, listing) = list_with_format(bus, &request.uri, &archive_grant, &mut left)?;
 
     let (previews, skipped, _) = previews_for(
         bus,
@@ -217,6 +244,7 @@ pub fn run(bus: &mut dyn Bus) -> Result<String, Refusal> {
 
 /// The previews and skips of the entries a request names, and the budget they
 /// used. `run` writes the view; the tests read the budget to prove the total.
+#[cfg(feature = "preview")]
 pub(crate) fn previews_for(
     bus: &mut dyn Bus,
     uri: &str,
@@ -280,6 +308,7 @@ pub(crate) fn previews_for(
 }
 
 /// The view, keys in sorted order so the text is deterministic.
+#[cfg(feature = "preview")]
 pub fn view_json(
     uri: &str,
     listing: &Listing,
@@ -343,6 +372,7 @@ pub fn view_json(
     out
 }
 
+#[cfg(feature = "preview")]
 fn push_entry(out: &mut String, entry: &Entry) {
     out.push_str(r#"{"compressed_size":"#);
     out.push_str(&entry.compressed_size.to_string());
@@ -367,19 +397,20 @@ fn push_entry(out: &mut String, entry: &Entry) {
 
 /// One JSON string, escaped. Names come from the archive, so nothing here
 /// trusts them beyond being text.
+#[cfg(feature = "preview")]
 fn push_str(out: &mut String, text: &str) {
     out.push_str(&serde_json::to_string(text).expect("a string always serializes"));
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(feature = "wit", target_arch = "wasm32"))]
 struct ArchiveViewer;
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(feature = "wit", target_arch = "wasm32"))]
 impl capsule_kit_guest::wit::exports::elastos::bus::lifecycle::Guest for ArchiveViewer {
     fn run() -> Result<(), capsule_kit_guest::wit::elastos::bus::types::BusError> {
         capsule_kit_guest::component::lifecycle_run(&APP, |bus| run(bus).map(|_| ()))
     }
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(feature = "wit", target_arch = "wasm32"))]
 capsule_kit_guest::wit::export_lifecycle!(ArchiveViewer with_types_in capsule_kit_guest::wit);

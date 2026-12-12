@@ -152,6 +152,7 @@ fn header_budget(files: usize) -> u64 {
 #[cfg(unix)]
 #[test]
 fn start_ready_with_100_mib_envelope_over_64_mib_total_and_1100_files() {
+    let _heavy = crate::test_support::enter_heavy_test_blocking();
     let home = Home::new("person:local:scan-large-home");
     home.write_envelope("Documents/film.mov", &vec![0x11; 100 * MIB]);
     for index in 0..5 {
@@ -286,6 +287,7 @@ fn start_refuses_plaintext_with_names() {
 #[cfg(unix)]
 #[test]
 fn migration_refusals_name_the_file_before_any_write() {
+    let _heavy = crate::test_support::enter_heavy_test_blocking();
     let assert_untouched = |home: &Home, backup_dir: &Path| {
         assert!(!home.journal_exists());
         assert!(!backup_dir.exists());
@@ -569,11 +571,8 @@ fn linked_declared_folder_is_refused_by_name() {
     std::os::unix::fs::symlink(elsewhere.path(), &documents).unwrap();
     assert_eq!(
         home.ready().unwrap_err().to_string(),
-        format!(
-            "Documents is a link. Protected Home folders hold only regular files and folders. \
-             Move it out of {}, then try again.",
-            documents.parent().unwrap().display()
-        )
+        "Documents is a link. Protected Home folders hold only regular files and folders. \
+         Move it out of your Home's data folder, then try again."
     );
 
     // A link above an exact declaration.
@@ -591,11 +590,8 @@ fn linked_declared_folder_is_refused_by_name() {
         verify_declared_principal_roots_ready(home.data_dir(), &declarations)
             .unwrap_err()
             .to_string(),
-        format!(
-            "Documents/notes is a link. Protected Home folders hold only regular files and \
-             folders. Move it out of {}, then try again.",
-            notes.parent().unwrap().display()
-        )
+        "Documents/notes is a link. Protected Home folders hold only regular files and \
+         folders. Move it out of your Home's data folder, then try again."
     );
 }
 
@@ -631,7 +627,7 @@ fn names_with_line_breaks_or_bidi_render_on_one_line() {
         "{message}"
     );
     assert!(
-        message.contains("/Documents/x\\u{2066}\\u{a}Error: y, then try again."),
+        message.ends_with("Move it out of your Home's data folder, then try again."),
         "{message}"
     );
 }
@@ -684,4 +680,52 @@ fn writer_depth_rule_matches_the_start_walk() {
     // Outside every declared root nothing is refused.
     let outside = deepest.replacen("Documents", "Elsewhere", 1);
     refusal(&format!("{outside}/16/17"), true).unwrap();
+}
+
+#[test]
+fn a_missing_device_key_refuses_readiness_and_stays_absent() {
+    let data_dir = tempfile::tempdir().unwrap();
+    append_audit_event(
+        data_dir.path(),
+        elastos_runtime::auth::RuntimeAuditEventV1 {
+            schema: elastos_runtime::auth::RuntimeAuditEventV1::SCHEMA.to_string(),
+            event_id: "audit:missing-device-key".to_string(),
+            event_type: "test.audit".to_string(),
+            principal_id: Some("person:local:test".to_string()),
+            proof_binding_id: None,
+            session_id: Some("session:test".to_string()),
+            challenge_id: None,
+            capsule_id: Some("system".to_string()),
+            result: "allowed".to_string(),
+            reason: "signed chain".to_string(),
+            occurred_at: 1,
+            signer_did: None,
+            signature: None,
+        },
+    )
+    .unwrap();
+    let activation_path = super::audit_chain_activation_path(data_dir.path()).unwrap();
+    assert!(activation_path.is_file());
+    let auth_path = auth_state_path(data_dir.path()).unwrap();
+    let auth_bytes = std::fs::read(&auth_path).unwrap();
+    let activation_bytes = std::fs::read(&activation_path).unwrap();
+    let key_path = elastos_identity::device_key_path(data_dir.path());
+    std::fs::remove_file(&key_path).unwrap();
+
+    let err = verify_auth_audit_chain_ready(data_dir.path()).unwrap_err();
+    let text = format!("{err:#}");
+    assert!(
+        text.contains("identity device.key is missing"),
+        "readiness refused with {text}"
+    );
+    assert!(!key_path.exists());
+    assert_eq!(std::fs::read(&auth_path).unwrap(), auth_bytes);
+    assert_eq!(std::fs::read(&activation_path).unwrap(), activation_bytes);
+}
+
+#[test]
+fn a_fresh_root_with_no_key_and_no_activation_is_ready() {
+    let data_dir = tempfile::tempdir().unwrap();
+    verify_auth_audit_chain_ready(data_dir.path()).unwrap();
+    assert!(!elastos_identity::device_key_path(data_dir.path()).exists());
 }

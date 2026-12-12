@@ -14,6 +14,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { withBrowserLaunchRecovery } from "./lib/browser-launch-recovery.mjs";
 import {
   CARRIER_MODE,
   FULL_MODE_NOTICE,
@@ -143,7 +144,7 @@ function sleep(ms) {
 }
 
 async function call(method, urlPath, token, body) {
-  const capsule = urlPath.startsWith("/api/apps/system/") || urlPath.startsWith("/api/apps/inbox/");
+  const capsule = urlPath.startsWith("/api/apps/system/") || urlPath.startsWith("/api/apps/inbox/") || urlPath.startsWith("/api/provider/");
   const headers = capsule
     ? { origin: "null" }
     : {
@@ -185,7 +186,7 @@ function loadPlaywright() {
   ].filter(Boolean);
   for (const candidate of candidates) {
     if (!fs.existsSync(candidate)) continue;
-    return createRequire(candidate)(candidate);
+    return withBrowserLaunchRecovery(createRequire(candidate)(candidate));
   }
   return null;
 }
@@ -329,6 +330,22 @@ async function stepUp(appToken, operation, request) {
   }
   return done.json.step_up_token;
 }
+
+// Shared passkey and capsule helpers for the focused A4-R installed runner.
+export async function bookingOwner() {
+  const playwright = loadPlaywright();
+  if (!playwright) throw new Error("Set A15R_PLAYWRIGHT_DIR to the pinned Playwright installation");
+  browser = await playwright.chromium.launch({ headless: true });
+  const context = await browser.newContext();
+  adminPage = await context.newPage();
+  await addAuthenticator(context, adminPage);
+  const owner = await enroll(adminPage, "A4-R Owner", false);
+  state.homeToken = owner.home_token;
+  if (!state.homeToken) throw new Error("Owner enrollment returned no Home token");
+  return owner;
+}
+export { call, launchApp, stepUp, auditEvents, runtimeToken, runtimeIdentityDid, homeExecutables };
+export async function closeBookingBrowser() { if (browser) await browser.close(); }
 
 function readJson(file) {
   return JSON.parse(fs.readFileSync(file, "utf8"));

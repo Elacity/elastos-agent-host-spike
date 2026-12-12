@@ -12,7 +12,7 @@ run cargo and it does not apply a mutation to the repository. It checks:
 - capsule.json declares asks: each ask is a resource and Runtime actions.
 - capsule.json has a closed schema, and each resource stays in the allowed
   localhost scope, names the exact plan submit operation, or names one of the
-  pinned model resources exactly.
+  pinned model resources exactly, or the exact booking task read.
 
 Whether a named test exists is task 004's check. This probe does not lex
 Rust and does not walk falsify.py's AST.
@@ -81,6 +81,15 @@ MODEL_ASK_ACTIONS = {
     "elastos://model/runs/sha256/*": (
         ("read",), "model runs ask requires read only"),
 }
+# Booking keeps the task read literal and the hosted offer exact. These are
+# the resources used by booking_run in examples/agent-host/src/lib.rs.
+BOOKING_TASK_RESOURCE = "localhost://UsersAI/self/Documents/task.txt"
+BOOKING_MODEL_DIGEST = hashlib.sha256(
+    b"model:hosted-f574ed93bde0d6ba918744f8261a6d28").hexdigest()
+BOOKING_RUN_CREATE_RESOURCE = (
+    f"elastos://model/offers/sha256/{BOOKING_MODEL_DIGEST}/runs")
+MODEL_ASK_ACTIONS[BOOKING_RUN_CREATE_RESOURCE] = (
+    ("execute",), "booking model run create ask requires execute only")
 CAPSULE_SCHEMA = "elastos.capsule/v1"
 MANIFEST_KEYS = set("schema name version description author role agent type runtime_abi bus_contract wit_world_sha256 execution projections entrypoint asks resources".split())
 MANIFEST_ACTIONS = set(ASK_ACTIONS)
@@ -102,6 +111,7 @@ PROBES = (
     "test_asks_json_conforms_to_schema",
     "test_manifest_asks_conforms_to_schema",
     "test_plan_submit_ask_is_exact",
+    "test_booking_asks_are_exact",
     "test_source_pin_matches_snapshot",
     "test_clean_report_pins_commit_and_merge",
     "test_probe_refusal_reasons",
@@ -254,8 +264,9 @@ def asks_problems(read):
     The capsule has only its declared manifest fields and schema. ``asks`` is
     a non-empty list of closed resource/action entries. Resources stay under
     the principal's localhost area, name the exact plan submit operation, or
-    name one of the pinned model resources exactly (the offers list, the
-    pinned model's run create, the run list). Actions are Runtime ask
+    name one of the pinned model resources exactly (the offers list, each
+    pinned model's run create, the run list), or read the exact booking task
+    file. Actions are Runtime ask
     actions, and a pinned model ask carries exactly its pinned actions.
     """
     def problem(entry, reason):
@@ -310,7 +321,7 @@ def ask_reason(ask):
     if not isinstance(resource, str) or not resource:
         return f"resource {resource!r} is not a non-empty string"
     model_ask = MODEL_ASK_ACTIONS.get(resource)
-    if resource != PLAN_SUBMIT_RESOURCE and model_ask is None:
+    if resource not in (PLAN_SUBMIT_RESOURCE, BOOKING_TASK_RESOURCE) and model_ask is None:
         if resource.startswith("elastos://model/"):
             return "model ask is not a pinned model resource"
         if not resource.startswith("localhost://"):
@@ -332,6 +343,8 @@ def ask_reason(ask):
         seen.add(action)
     if resource == PLAN_SUBMIT_RESOURCE and actions != ["write"]:
         return "plan submit ask requires write only"
+    if resource == BOOKING_TASK_RESOURCE and actions != ["read"]:
+        return "booking task ask requires read only"
     if model_ask is not None and actions != list(model_ask[0]):
         return model_ask[1]
     return None
@@ -622,6 +635,31 @@ class AgentHostFalsifierHonesty(unittest.TestCase):
         ):
             with self.subTest(changed=changed):
                 self.assertEqual(ask_reason(dict(ask, **changed)), expected)
+
+    def test_booking_asks_are_exact(self):
+        """Booking adds two exact asks; nearby resources and wider actions fail."""
+        for resource, actions, refusal in (
+            (BOOKING_TASK_RESOURCE, ["read"], "booking task ask requires read only"),
+            (BOOKING_RUN_CREATE_RESOURCE, ["execute"],
+             "booking model run create ask requires execute only"),
+        ):
+            self.assertIsNone(ask_reason({"resource": resource, "actions": actions}))
+            for changed in (["write"], ["read", "execute"], actions * 2):
+                with self.subTest(resource=resource, actions=changed):
+                    reason = ask_reason({"resource": resource, "actions": changed})
+                    self.assertIsNotNone(reason)
+                    if changed != actions * 2:
+                        self.assertEqual(reason, refusal)
+        for resource in (
+            BOOKING_TASK_RESOURCE + "/extra",
+            BOOKING_TASK_RESOURCE.replace("UsersAI/self", "UsersAI/other"),
+            BOOKING_TASK_RESOURCE.replace("task.txt", "other.txt"),
+            BOOKING_RUN_CREATE_RESOURCE.replace(BOOKING_MODEL_DIGEST, "0" * 64),
+            BOOKING_RUN_CREATE_RESOURCE + "/*",
+        ):
+            for actions in (["read"], ["execute"]):
+                with self.subTest(resource=resource, actions=actions):
+                    self.assertIsNotNone(ask_reason({"resource": resource, "actions": actions}))
 
     def test_source_pin_matches_snapshot(self):
         snapshot = merged_base()[0]

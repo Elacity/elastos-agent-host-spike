@@ -6,7 +6,6 @@ use super::{
 };
 use custody_provider::load_state_from_root;
 use ed25519_dalek::{Signer as _, SigningKey};
-use elastos_auth::ethereum_signed_message_hash;
 use elastos_protected_content_contracts::{
     CanonicalContract, ContentAccessIdV1, CustodyApprovedSuitesV1,
     CustodyCommitteeAuthorizationStatementV1, CustodyEpochIssuerKeyV1, CustodyEpochStatementV1,
@@ -30,8 +29,7 @@ use elastos_protected_content_custody::{
     provision_custody_envelope, ContentEncryptionKeyV1, NodeCustodySecretKeyV1,
 };
 use k256::ecdsa::SigningKey as WalletSigningKey;
-use sha2::Digest as _;
-use sha3::Keccak256;
+use sha3::{Digest as _, Keccak256};
 use std::path::Path;
 use zeroize::Zeroizing;
 
@@ -247,9 +245,7 @@ pub(crate) fn signed_rights_request(
     .unwrap();
     let key = WalletSigningKey::from_slice(&[7; 32]).unwrap();
     let (signature, recovery_id) = key
-        .sign_prehash_recoverable(&ethereum_signed_message_hash(
-            &request.canonical_bytes().unwrap(),
-        ))
+        .sign_prehash_recoverable(&request.signing_hash().unwrap())
         .unwrap();
     let mut signature_bytes = signature.to_bytes().to_vec();
     signature_bytes.push(recovery_id.to_byte());
@@ -363,11 +359,17 @@ pub(crate) fn signed_decision_with_provider(
     provider: &ProvisionedProviderNode,
     decision: RightsDecisionV1,
 ) -> SignedNodeRightsDecisionV1 {
+    signed_decision_with_provider_at(operation, provider, decision, now_unix_seconds())
+}
+
+pub(crate) fn signed_decision_with_provider_at(
+    operation: &SignedRuntimeReleaseOperationV1,
+    provider: &ProvisionedProviderNode,
+    decision: RightsDecisionV1,
+    signed_at: u64,
+) -> SignedNodeRightsDecisionV1 {
     let authenticated = operation
-        .verify(
-            operation.statement().runtime_operation_issuer(),
-            now_unix_seconds(),
-        )
+        .verify(operation.statement().runtime_operation_issuer(), signed_at)
         .unwrap();
     let statement = elastos_protected_content_contracts::NodeRightsDecisionStatementV1::new(
         authenticated.release_request_hash(),
@@ -402,13 +404,27 @@ pub(crate) fn signed_provisioning_with_runtime_seed(
     record: &CustodyNodeProvisioningRecordV1,
     runtime_seed: u8,
 ) -> SignedRuntimeCustodyProvisioningV1 {
+    signed_provisioning_valid_between(
+        record,
+        runtime_seed,
+        issued_unix_seconds(),
+        expires_unix_seconds(),
+    )
+}
+
+pub(crate) fn signed_provisioning_valid_between(
+    record: &CustodyNodeProvisioningRecordV1,
+    runtime_seed: u8,
+    issued_unix_seconds: u64,
+    expires_unix_seconds: u64,
+) -> SignedRuntimeCustodyProvisioningV1 {
     let runtime_key = node_signing_key(runtime_seed);
     let statement = RuntimeCustodyProvisioningStatementV1::new(
         RuntimeOperationIssuerKeyV1::new(runtime_key.verifying_key().to_bytes()).unwrap(),
         record.record_identity().unwrap(),
         RuntimeCustodyProvisioningIdV1::new(digest(0xa5)).unwrap(),
-        issued_unix_seconds(),
-        expires_unix_seconds(),
+        issued_unix_seconds,
+        expires_unix_seconds,
     )
     .unwrap();
     SignedRuntimeCustodyProvisioningV1::new(

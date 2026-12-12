@@ -8,9 +8,10 @@
 #       publishes on stable, needs all three platforms, tag vX.Y.Z on the
 #       source, the source on main with main's tree, and that version in
 #       elastos/Cargo.toml. Canary Homes accept the stable head too.
-#   scripts/release-publish.sh policy VERSION SIGNER KEY OPENSSL
+#   scripts/release-publish.sh policy VERSION SIGNER KEY OPENSSL BUNDLE_CID
 #       Write the exact signer policy for that unsigned input and print the
 #       signing command. SIGNER is the installed release-signer.py copy.
+#       BUNDLE_CID is the private tools/bundle-cid copy printed by prepare.
 #   scripts/release-publish.sh seed VERSION SIGNED_DIR
 #       Print the seed import sequence for that signed set. It uses the seed's
 #       installed Runtime and provider.
@@ -27,6 +28,8 @@
 # RELEASE_APPROVAL names a pre-existing operator-owned approval outside RELEASE_WORK.
 # It pins source H, trusted builder W/tree/ref, the public delivery tuple and gh.
 # Historical packages need a new attested build; this tool creates no approval.
+# RELEASE_CARRIER_RELAY_URL is the approved release carrier_relay_url input;
+# set it explicitly to empty for direct-only. Pins are read at the source commit.
 # RELEASE_COMMUNITY_DIR (prepare) names the custodian's community-profile output
 # for the Community network the approved source pins; unset, the release names none.
 set -euo pipefail
@@ -47,6 +50,17 @@ need_seed_data() {
         || die "RELEASE_SEED_DATA must be an absolute path ending in /elastos, because the Runtime reads \$XDG_DATA_HOME/elastos"
 }
 sha() { shasum -a 256 "$1" | cut -d ' ' -f 1; }
+# The clean source worktree has no target directory. The helper is the one built
+# in this clone, unless ELASTOS_BUNDLE_CID_BIN names a copy installed outside it.
+bundle_cid_helper() {
+    local helper="${ELASTOS_BUNDLE_CID_BIN:-$ROOT/elastos/target/debug/bundle-cid}" canonical
+    [[ -f "$helper" && ! -L "$helper" && -x "$helper" ]] \
+        || die "bundle CID helper is missing: from this clone run '(cd elastos && cargo build --locked -p elastos-bundle-identity --bin bundle-cid)', or set ELASTOS_BUNDLE_CID_BIN to that executable"
+    canonical=$(realpath "$helper")
+    [[ -n "$canonical" && -f "$canonical" && ! -L "$canonical" && -x "$canonical" ]] \
+        || die "bundle CID helper is missing"
+    printf '%s\n' "$canonical"
+}
 # One shell word in printed commands, whatever the value holds.
 q() { printf '%q' "$1"; }
 artifact_prefix() {
@@ -67,6 +81,87 @@ checked_artifact() {
     [[ "$(gh api "repos/$REPO/compare/$commit...develop" --jq .status)" =~ ^(ahead|identical)$ ]] \
         || die "source $commit is not on develop"
     echo "$found"
+}
+
+# The publish input names the approved origin; pins come from the exact source commit.
+# An explicit empty origin approves a direct-only release, whose receipts carry null.
+checked_relay_receipts() {
+    [[ "${RELEASE_CARRIER_RELAY_URL+x}" ]] || die "set RELEASE_CARRIER_RELAY_URL (empty for direct-only)"
+    python3 -I -S - "$ROOT" "$@" <<'RELAY'
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+from urllib.parse import urlsplit
+
+root, commit, *paths = sys.argv[1:]
+try:
+    origin = os.environ["RELEASE_CARRIER_RELAY_URL"]
+    expected = None
+    if origin:
+        parsed = urlsplit(origin)
+        if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
+                or parsed.password is not None or parsed.path not in ("", "/")
+                or parsed.query or parsed.fragment or any(c.isspace() for c in origin)):
+            raise ValueError("approved carrier_relay requires an HTTPS origin")
+        _ = parsed.port
+        raw = subprocess.check_output(["git", "-C", root, "show",
+                                       commit + ":carrier-relay-spki-sha256.txt"], timeout=30, text=True)
+        pins = [line.split("#", 1)[0].strip() for line in raw.splitlines()]
+        pins = [pin.lower() for pin in pins if pin]
+        if not 1 <= len(pins) <= 2 or any(not re.fullmatch(r"[0-9a-f]{64}", pin) for pin in pins):
+            raise ValueError("approved carrier_relay requires repository SPKI pins")
+        expected = {"origin": origin, "spki_sha256": pins}
+    if not paths:
+        raise ValueError("carrier_relay receipts required")
+    for name in paths:
+        path = Path(name)
+        if path.stat().st_size > 1024 * 1024:
+            raise ValueError(f"{path.name}: carrier_relay receipt exceeds size limit")
+        receipt = json.loads(path.read_text())
+        if "carrier_relay" not in receipt or receipt["carrier_relay"] != expected:
+            raise ValueError(f"{path.name}: carrier_relay differs from approved source pair or is missing")
+except (ValueError, OSError, subprocess.SubprocessError) as error:
+    sys.exit(f"release-publish: carrier_relay refused: {error}")
+RELAY
+}
+
+# Name each expected receipt explicitly so removal cannot shrink the comparison set.
+checked_prepared_relay() {
+    local work="$1" platform name
+    local receipts=("$work/relay-receipts/seed-input.json")
+    name=$(jq -er .input "$work/run.json")
+    while read -r platform; do
+        receipts+=("$work/relay-receipts/$platform.N.platform-input.json"
+                   "$work/relay-receipts/$platform.N1.platform-input.json"
+                   "$work/inputs/$platform/$name/platform-input.json"
+                   "$work/unsigned/provenance/$platform.receipt.json")
+    done < <(jq -er '.platforms[]' "$work/run.json")
+    checked_relay_receipts "$(jq -er .source.commit "$work/unsigned/signing-input.json")" "${receipts[@]}"
+}
+
+# Verify the seed's attested receipt and payload before comparing its relay identity.
+stage_seed_receipt() {
+    local run="$1" destination="$2" id digest commit attempt proof_id proof_digest proof_attempt artifact
+    artifact=$(checked_artifact "$run" release-seed) || die "seed receipt required; build with seed_package enabled"
+    read -r id digest commit attempt <<< "$artifact"
+    python3 -I -S -c 'import subprocess, sys; subprocess.run(["gh", "api", sys.argv[1]], stdout=sys.stdout.buffer, check=True, timeout=600)' \
+        "repos/$REPO/actions/artifacts/$id/zip" > "$destination/seed.zip" || die "seed artifact download failed or timed out"
+    [[ "$(sha "$destination/seed.zip")" == "$digest" ]] || die "seed artifact digest differs"
+    python3 -I -S "$ROOT/scripts/release-provenance-seal.py" unzip --input "$destination/seed.zip" --output "$destination/seed-package"
+    artifact=$(checked_artifact "$run" release-proof-seed) || die "attested seed proof required"
+    read -r proof_id proof_digest _ proof_attempt <<< "$artifact"
+    python3 -I -S -c 'import subprocess, sys; subprocess.run(["gh", "api", sys.argv[1]], stdout=sys.stdout.buffer, check=True, timeout=600)' \
+        "repos/$REPO/actions/artifacts/$proof_id/zip" > "$destination/seed-proof.zip" || die "seed proof download failed or timed out"
+    [[ "$(sha "$destination/seed-proof.zip")" == "$proof_digest" ]] || die "seed proof digest differs"
+    python3 -I -S "$ROOT/scripts/release-provenance-seal.py" unzip --input "$destination/seed-proof.zip" --output "$destination/seed-proof"
+    provenance seed --run "$run" --prefix release-seed --receipt "$destination/seed-proof/seed-input.json" \
+        --payload-root "$destination/seed-package" --bundle "$destination/seed-proof/provenance.jsonl" > /dev/null \
+        || die "attested seed receipt refused"
+    cp "$destination/seed-proof/seed-input.json" "$destination/relay-receipts/seed-input.json"
+    rm -r "$destination/seed.zip" "$destination/seed-proof.zip" "$destination/seed-package" "$destination/seed-proof"
 }
 
 # Bind the package source to successful CI on develop or its merge queue.
@@ -166,7 +261,7 @@ work_dir() { printf '%s/%s\n' "$WORK_ROOT" "$1"; }
 
 prepare() {
     [[ $# -ge 2 && "$1" =~ ^[1-9][0-9]*$ ]] || die "usage: prepare RUN_ID VERSION [PLATFORM ...]"
-    local run="$1" version="$2" work id digest name commit="" tree="" did state platform input artifact_commit pair="" ci_run approval_json run_attempt artifact_attempt proof_id proof_digest proof_attempt receipts='[]' channel tag='null'
+    local run="$1" version="$2" work id digest name commit="" tree="" did state platform input artifact_commit pair="" ci_run approval_json run_attempt artifact_attempt proof_id proof_digest proof_attempt receipts='[]' channel tag='null' bundle_cid="" bundle_cid_sha="" source_helper=""
     channel=$(release_channel "$version")
     shift 2
     local platforms=("$@") args=() seen=" "
@@ -179,17 +274,24 @@ prepare() {
     [[ "$seen" == *" aarch64-darwin "* ]] || die "operator Mac inputs must include aarch64-darwin"
     [[ "$channel" == canary || ${#platforms[@]} == 3 ]] || die "stable $version needs all three platforms"
     need_env RELEASE_SEED RELEASE_SEED_DATA
+    source_helper=$(bundle_cid_helper)
     local community=()
     if [[ -n "${RELEASE_COMMUNITY_DIR:-}" ]]; then
         [[ -d "$RELEASE_COMMUNITY_DIR" ]] || die "RELEASE_COMMUNITY_DIR is not a directory: $RELEASE_COMMUNITY_DIR"
         community=(--community "$(realpath "$RELEASE_COMMUNITY_DIR")")
     fi
     approval_json=$(provenance approval) || die "independent approval refused"
+    provenance check-bundle-cid --source "$source_helper" || die "bundle CID source helper refused"
     checked_update_pin "$run" "$version" "$(jq -r .source.commit <<< "$approval_json")"
     run_attempt=$(provenance run --run "$run") || die "package producer refused"
     work=$(work_dir "$version")
     [[ ! -e "$work" ]] || die "$work exists; remove it to prepare again"
-    mkdir -p "$work/state" "$work/data"
+    mkdir -p "$work/state" "$work/data" "$work/relay-receipts"
+    local staged_helper
+    staged_helper=$(provenance stage-bundle-cid --source "$source_helper" --dest "$work/tools/bundle-cid") \
+        || die "bundle CID helper staging refused"
+    bundle_cid_sha=${staged_helper##* }
+    bundle_cid=${staged_helper% *}
     # Check the delivery identities first: seconds, while the platform inputs below
     # take hours to download (#319).
     curl -fsS --max-time 20 "$ORIGIN/.well-known/elastos/carrier-bootstrap.json?role=publisher" > "$work/bootstrap.json"
@@ -229,6 +331,11 @@ prepare() {
             --receipt "$work/proof/$name.platform-input.json" --bundle "$work/proof/provenance.jsonl" \
             --payload-root "$input/$name" --platform "$platform" --version "$version" > /dev/null \
             || die "$platform attested receipt refused"
+        checked_relay_receipts "$commit" "$work/proof/"*.platform-input.json
+        local relay_receipt
+        for relay_receipt in "$work/proof/"*.platform-input.json; do
+            cp "$relay_receipt" "$work/relay-receipts/$platform.${relay_receipt##*/}"
+        done
         cp "$work/proof/$name.platform-input.json" "$input/$name/platform-input.json"
         cp "$work/proof/provenance.jsonl" "$input/provenance.jsonl"
         rm -rf "$work/proof" "$work/proof.zip"
@@ -240,6 +347,8 @@ prepare() {
               proof_artifact: {id: $proof_id, digest: $proof_digest, name: $proof_name, attempt: $proof_attempt}}]' )
         args+=(--platform-input "$platform=$input/$name")
     done
+    stage_seed_receipt "$run" "$work"
+    checked_relay_receipts "$commit" "$work/relay-receipts/"*.json
     name="$pair"
     ci_run=$(checked_ci "$commit")
     echo "# Develop CI run: $(jq -r '[(.id | tostring), .url] | join(" ")' <<< "$ci_run")"
@@ -263,10 +372,13 @@ prepare() {
     printf '%s\n' "${platforms[@]}" | jq -Rn --arg run "$run" --arg name "$name" --argjson ci_run "$ci_run" \
         --argjson run_attempt "$run_attempt" --arg approval "$RELEASE_APPROVAL" --arg approval_sha256 "$(jq -r .sha256 <<< "$approval_json")" \
         --argjson receipts "$receipts" --arg channel "$channel" --argjson tag "$tag" \
+        --arg bundle_path "$bundle_cid" --arg bundle_sha "$bundle_cid_sha" \
         '{run: $run, run_attempt: $run_attempt, approval: {path: $approval, sha256: $approval_sha256}, receipts: $receipts,
-          ci_run: $ci_run, input: $name, platforms: [inputs], channel: $channel, tag: $tag}' > "$work/run.json"
+          ci_run: $ci_run, input: $name, platforms: [inputs], channel: $channel, tag: $tag,
+          bundle_cid: {path: $bundle_path, sha256: $bundle_sha}}' > "$work/run.json"
     (cd "$work/source" && env ELASTOS_DATA_DIR="$work/data" ELASTOS_PUBLISH_STATE_DIR="$work/state" \
         ELASTOS_IPFS_KUBO_PATH="$work/kubo/ipfs" \
+        ELASTOS_BUNDLE_CID_BIN="$bundle_cid" \
         ELASTOS_SOURCE_CONNECT_TICKET="$(jq -er .ticket "$work/bootstrap.json")" \
         ELASTOS_PUBLISHER_NODE_ID="$(jq -er .node_id "$work/bootstrap.json")" \
         ELASTOS_PUBLISHER_GATEWAY="$(jq -er .delivery.PUBLISHER_GATEWAY <<< "$approval_json")" \
@@ -281,11 +393,12 @@ prepare() {
         || die "Community network admission refused"
     provenance bind --work "$work" || die "unsigned input differs from approved source/delivery"
     echo "Unsigned input: $work/unsigned (signing-input.json sha256 $(sha "$work/unsigned/signing-input.json"))"
+    echo "Bundle CID helper: $bundle_cid (sha256 $bundle_cid_sha)"
 }
 
 policy() {
-    [[ $# == 4 ]] || die "usage: policy VERSION SIGNER KEY OPENSSL"
-    local work input python signer key openssl develop approval_json approval_sha256 tag
+    [[ $# == 5 ]] || die "usage: policy VERSION SIGNER KEY OPENSSL BUNDLE_CID"
+    local work input python signer key openssl develop approval_json approval_sha256 tag bundle_cid bundle_cid_sha
     work=$(work_dir "$1") input="$(work_dir "$1")/unsigned"
     [[ -f "$input/signing-input.json" ]] || die "prepare $1 first"
     # Bind is prepare's last step; an unbound input means prepare refused or stopped.
@@ -294,10 +407,17 @@ policy() {
     approval_sha256=$(jq -r .sha256 <<< "$approval_json")
     [[ "$(jq -r '[.approval.path, .approval.sha256] | join(" ")' "$work/run.json")" == "$RELEASE_APPROVAL $approval_sha256" ]] \
         || die "prepared independent approval changed"
+    checked_prepared_relay "$work"
     publication_record "$work"
     python=$(python3 -c 'import os, sys; print(os.path.realpath(sys.executable))')
-    signer=$(realpath "$2") key=$(realpath "$3") openssl=$(realpath "$4")
+    signer=$(realpath "$2") key=$(realpath "$3") openssl=$(realpath "$4") bundle_cid=$(realpath "$5")
     [[ "$signer" == "$2" && "$key" == "$3" ]] || die "SIGNER and KEY must be canonical absolute paths"
+    [[ "$bundle_cid" == "$5" && -f "$bundle_cid" && ! -L "$bundle_cid" && -x "$bundle_cid" ]] \
+        || die "BUNDLE_CID must be a canonical absolute executable"
+    bundle_cid_sha=$(provenance verify-bundle-cid --source "$bundle_cid" --work "$work") \
+        || die "BUNDLE_CID protection refused"
+    [[ "$(jq -r '[.bundle_cid.path, .bundle_cid.sha256] | join(" ")' "$work/run.json")" == "$bundle_cid $bundle_cid_sha" ]] \
+        || die "BUNDLE_CID differs from the helper prepare used"
     develop=$(gh api "repos/$REPO/git/ref/heads/develop" --jq .object.sha)
     tag=$(jq -c .tag "$work/run.json")
     if [[ "$(jq -r .channel "$work/run.json")" == stable ]]; then
@@ -311,7 +431,8 @@ policy() {
         --arg manifest_sha256 "$(sha "$input/signing-input.json")" --arg key "$key" \
         --arg signer "$signer" --arg signer_sha256 "$(sha "$signer")" \
         --arg python "$python" --arg python_sha256 "$(sha "$python")" \
-        --arg openssl "$openssl" --arg openssl_sha256 "$(sha "$openssl")" '
+        --arg openssl "$openssl" --arg openssl_sha256 "$(sha "$openssl")" \
+        --arg bundle_cid "$bundle_cid" --arg bundle_sha "$bundle_cid_sha" '
         $manifest[0] as $m | [$m.files[].size] as $sizes |
         {repository: $repo, commit: $m.source.commit, tree: $m.source.tree,
          version: $m.version, channel: $m.channel,
@@ -319,6 +440,7 @@ policy() {
          approval: {path: $approval, sha256: $approval_sha256},
          tool: {path: $signer, sha256: $signer_sha256}, python: {path: $python, sha256: $python_sha256},
          openssl: {path: $openssl, sha256: $openssl_sha256}, key_path: $key,
+         bundle_cid: {path: $bundle_cid, sha256: $bundle_sha},
          max_file_bytes: ($sizes | max), max_snapshot_bytes: ($sizes | add)}
         + if $tag == null then {develop_oid: $develop} else {tag: $tag.name, tag_oid: $tag.oid} end' > "$work/policy.json"
     echo "Policy: $work/policy.json (sha256 $(sha "$work/policy.json")). Sign, typing the DID when asked:"
@@ -352,6 +474,7 @@ seed() {
         [[ "$(jq -Sc . <<< "$candidate")" == "$(jq -Sc . <<< "$recorded")" ]] \
             || die "$platform package changed after preparation; prepare and sign the new candidate"
     done < <(jq -er '.platforms[]' "$work/run.json")
+    checked_prepared_relay "$work"
     publication_record "$work"
     stage="$RELEASE_SEED_STAGE/$version"
     (cd "$signed" && shasum -a 256 -- *) > "$work/signed.SHA256SUMS"
@@ -429,6 +552,7 @@ seed_upgrade() {
     python3 -I -S "$ROOT/scripts/release-provenance-seal.py" unzip --input "$seed_proof_dir/proof.zip" --output "$seed_proof_dir/proof"
     receipt=$(provenance seed --run "$1" --prefix release-seed --receipt "$seed_proof_dir/proof/seed-input.json" \
         --payload-root "$seed_proof_dir/package" --bundle "$seed_proof_dir/proof/provenance.jsonl") || die "attested seed receipt refused"
+    checked_relay_receipts "$commit" "$seed_proof_dir/proof/seed-input.json"
     source_tree=$(jq -er .source.tree <<< "$receipt")
     echo "# Approved source: $commit tree $source_tree; package run $1"
     seed_preamble "$RELEASE_SEED_STAGE/seed-upgrade-$1"

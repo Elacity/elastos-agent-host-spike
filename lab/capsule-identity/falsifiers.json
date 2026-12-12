@@ -1368,7 +1368,7 @@
       "edits": [
         {
           "file": "../../lab/capsule-identity/tests/common/mod.rs",
-          "old": "    SigningKey::generate(&mut OsRng)\n",
+          "old": "    SigningKey::generate(&mut rand10::rand_core::UnwrapErr(rand10::rngs::SysRng))\n",
           "new": "    SigningKey::from_bytes(&[4u8; 32])\n"
         }
       ],

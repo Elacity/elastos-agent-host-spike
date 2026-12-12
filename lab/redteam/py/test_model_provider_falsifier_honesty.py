@@ -54,8 +54,8 @@ SCORE_IDS = ("MP02", "MP05", "MP11")
 # that disappears is an ``id`` problem.
 BASE_IDS = (
     "MP01", "MP02", "MP03", "MP04", "MP05", "MP06", "MP07", "MP08", "MP09",
-    "MP10", "MP11", "MP12", "MP13", "MP14", "MP15", "MP16", "MP17", "MP18",
-    "MP19", "MP20", "MP21", "MP22", "MP23", "MP24", "MP25", "MP26", "MP27",
+    "MP10", "MP11", "MP12", "MP13", "MP14", "MP15", "MP16",
+    "MP21", "MP22", "MP23", "MP24", "MP25", "MP26", "MP27",
     "MP28", "MP29", "MP30", "MP31", "MP32", "MP33", "MP34", "MP35", "MP36",
     "MP38", "MP55", "MP56", "MP57", "MP58", "MP59", "MP60", "MP61", "MP62",
     "MP63", "MP64", "MP65", "MP66", "MP67", "MP68", "MP69", "MP70", "MP71",

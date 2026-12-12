@@ -8,16 +8,22 @@ publish = false
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = ["wit", "preview"]
+wit = ["preview", "capsule-kit-guest/wit"]
+preview = ["dep:docs-model", "dep:miniz_oxide"]
+
 [dependencies]
 # The capsule kit's guest crate: the Bus calls, refusals, reads, URI check and
-# the Bus v1 WIT glue.
-capsule-kit-guest = { path = "../capsule-kit/guest", features = ["wit"] }
+# the Bus v1 WIT glue (the `wit` feature only, so a Bus v2 guest never carries
+# Bus v1 bindings).
+capsule-kit-guest = { path = "../capsule-kit/guest", default-features = false, features = ["bus"] }
 # The typed blocks of a preview: the documents model's, so the page draws one
 # shape (DESIGN.md, "What the kit gives", M2).
-docs-model = { path = "../docs-viewer/model" }
+docs-model = { path = "../docs-viewer/model", optional = true }
 # The decompressor (DESIGN.md, "Crates"): streaming inflate into the caller's
 # fixed window, so every output byte is counted and the caps are in the loop.
-miniz_oxide = "0.9.1"
+miniz_oxide = { version = "0.9.1", optional = true }
 serde_json = "1.0.151"
 
 [dev-dependencies]
@@ -29,3 +35,4 @@ lto = true
 
 # Keep this manual example outside the main ElastOS Cargo workspace.
 [workspace]
+exclude = ["bus2"]

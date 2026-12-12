@@ -67,7 +67,7 @@ async fn run_update_command_for_data_dir(
     force: bool,
     current_version: &'static str,
 ) -> anyhow::Result<()> {
-    if !check {
+    if !check && rollback_to.is_none() {
         update::recover_pending_installation(data_dir)?;
     }
     let sources = elastos_server::sources::load_trusted_sources(data_dir)?;
@@ -312,7 +312,8 @@ mod tests {
     async fn update_cleanup_case(reply: Reply) {
         let release = signed_envelope(
             serde_json::json!({
-                "schema": "elastos.release/v1", "version": "0.7.1", "channel": "stable"
+                "schema": "elastos.release/v1", "version": "0.7.1", "channel": "stable",
+                "capsule_records": [], "capsule_records_v2": []
             }),
             "elastos.release.v1",
         );

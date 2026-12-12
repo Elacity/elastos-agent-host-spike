@@ -122,6 +122,10 @@ pub enum Action {
     Message,
     Delete,
     Admin,
+    /// Spend the user's money. Distinct from `Write` so that generic write
+    /// authority on a resource (e.g. `elastos://object/*`) never doubles as
+    /// authority to purchase against it.
+    Buy,
 }
 
 impl fmt::Display for Action {
@@ -133,6 +137,7 @@ impl fmt::Display for Action {
             Action::Message => write!(f, "message"),
             Action::Delete => write!(f, "delete"),
             Action::Admin => write!(f, "admin"),
+            Action::Buy => write!(f, "buy"),
         }
     }
 }
@@ -420,7 +425,7 @@ mod tests {
     use crate::primitives::time::SecureTimestamp;
 
     fn create_test_token() -> CapabilityToken {
-        let signing_key = SigningKey::generate(&mut rand::thread_rng());
+        let signing_key = SigningKey::generate(&mut rand10::rng());
         let verifying_key = signing_key.verifying_key();
 
         let mut token = CapabilityToken::new(
@@ -447,7 +452,7 @@ mod tests {
 
     #[test]
     fn test_token_signature() {
-        let signing_key = SigningKey::generate(&mut rand::thread_rng());
+        let signing_key = SigningKey::generate(&mut rand10::rng());
         let verifying_key = signing_key.verifying_key();
 
         let mut token = CapabilityToken::new(
@@ -604,7 +609,7 @@ mod tests {
     fn test_no_hash_collision_on_variable_length_fields() {
         // capsule="abc", resource="def" vs capsule="ab", resource="cdef"
         // These must produce different hashes (length-prefix prevents collision).
-        let signing_key = SigningKey::generate(&mut rand::thread_rng());
+        let signing_key = SigningKey::generate(&mut rand10::rng());
         let vk = signing_key.verifying_key();
 
         let t1 = CapabilityToken::new(
@@ -637,7 +642,7 @@ mod tests {
     #[test]
     fn test_no_hash_collision_on_option_none_vs_some_zero() {
         // max_classification: None vs Some(0) — semantically different
-        let signing_key = SigningKey::generate(&mut rand::thread_rng());
+        let signing_key = SigningKey::generate(&mut rand10::rng());
         let vk = signing_key.verifying_key();
         let now = SecureTimestamp::now();
 
@@ -670,7 +675,7 @@ mod tests {
 
     #[test]
     fn test_no_hash_collision_on_max_uses_none_vs_some_zero() {
-        let signing_key = SigningKey::generate(&mut rand::thread_rng());
+        let signing_key = SigningKey::generate(&mut rand10::rng());
         let vk = signing_key.verifying_key();
         let now = SecureTimestamp::now();
 
@@ -703,7 +708,7 @@ mod tests {
 
     #[test]
     fn test_tampered_token_fails_signature() {
-        let signing_key = SigningKey::generate(&mut rand::thread_rng());
+        let signing_key = SigningKey::generate(&mut rand10::rng());
         let verifying_key = signing_key.verifying_key();
 
         let mut token = CapabilityToken::new(
@@ -737,7 +742,7 @@ mod tests {
 
     /// A manifest's `asks` use the Runtime's action words. The manifest crate
     /// cannot name `Action` (this crate depends on it, not the other way), so
-    /// it spells the six words itself; this test fails if the lists differ.
+    /// it spells the seven words itself; this test fails if the lists differ.
     /// The `match` has no wildcard arm: a new `Action` stops it compiling.
     #[test]
     fn manifest_ask_actions_are_exactly_the_runtime_actions() {
@@ -749,6 +754,7 @@ mod tests {
             Action::Message => AskAction::Message,
             Action::Delete => AskAction::Delete,
             Action::Admin => AskAction::Admin,
+            Action::Buy => AskAction::Buy,
         };
         let runtime_actions = [
             Action::Read,
@@ -757,6 +763,7 @@ mod tests {
             Action::Message,
             Action::Delete,
             Action::Admin,
+            Action::Buy,
         ];
         assert_eq!(runtime_actions.len(), AskAction::ALL.len());
         for (action, expected) in runtime_actions.into_iter().zip(AskAction::ALL) {

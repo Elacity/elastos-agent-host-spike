@@ -50,6 +50,8 @@ std::thread_local! {
         std::cell::RefCell::new(None);
     static BEFORE_SIGNATURE_RENAME: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         std::cell::RefCell::new(None);
+    static BEFORE_SIGNATURE_PARENT_SWAP: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
 }
 
 #[cfg(all(test, unix))]
@@ -72,6 +74,11 @@ fn set_before_signature_rename(callback: Option<Box<dyn FnOnce()>>) {
     BEFORE_SIGNATURE_RENAME.with(|slot| *slot.borrow_mut() = callback);
 }
 
+#[cfg(all(test, unix))]
+fn set_before_signature_parent_swap(callback: Option<Box<dyn FnOnce()>>) {
+    BEFORE_SIGNATURE_PARENT_SWAP.with(|slot| *slot.borrow_mut() = callback);
+}
+
 #[cfg(unix)]
 fn run_before_publisher_key_open() {
     #[cfg(test)]
@@ -86,6 +93,18 @@ fn run_before_publisher_key_open() {
 fn run_before_signature_rename() {
     #[cfg(test)]
     BEFORE_SIGNATURE_RENAME.with(|slot| {
+        if let Some(callback) = slot.borrow_mut().take() {
+            callback();
+        }
+    });
+}
+
+/// Runs after the signature directory has been checked and before the write.
+/// A test uses this to swap that directory. Production has no callback.
+#[cfg(unix)]
+fn run_before_signature_parent_swap() {
+    #[cfg(test)]
+    BEFORE_SIGNATURE_PARENT_SWAP.with(|slot| {
         if let Some(callback) = slot.borrow_mut().take() {
             callback();
         }
@@ -145,6 +164,20 @@ impl PublisherKey {
 /// `<data_dir>/publisher/signing.key`.
 pub fn publisher_key_path(data_dir: &Path) -> PathBuf {
     data_dir.join("publisher").join("signing.key")
+}
+
+fn publisher_key_dir_from(data_dir: Option<PathBuf>) -> anyhow::Result<PathBuf> {
+    let Some(data_dir) = data_dir else {
+        anyhow::bail!("the publisher key stays out of the temporary data folder");
+    };
+    Ok(data_dir.join("elastos"))
+}
+
+/// The ElastOS data folder for the publisher key.
+///
+/// A computer with no data folder has nowhere private to keep this key.
+pub fn publisher_key_data_dir() -> anyhow::Result<PathBuf> {
+    publisher_key_dir_from(dirs::data_dir())
 }
 
 /// Lower-case hex of the first eight bytes of SHA-256 over the Ed25519
@@ -656,7 +689,21 @@ fn write_signature_file(
     }
     #[cfg(unix)]
     {
-        write_signature_file_unix(signature, bytes).map_err(SignBundleError::Io)
+        // One open of the directory that will hold the file. The containment
+        // check and the write both use this descriptor, so a later swap of
+        // the path cannot redirect the write into the bundle.
+        let (directory, parent, file_name) =
+            open_signature_directory(signature).map_err(SignBundleError::Io)?;
+        if opened_parent_is_inside(folder, &directory) {
+            return Err(SignBundleError::SignatureInsideBundle);
+        }
+        run_before_signature_parent_swap();
+        if opened_parent_is_inside(folder, &directory)
+            || !signature_parent_is_still(&parent, &directory)
+        {
+            return Err(SignBundleError::SignatureInsideBundle);
+        }
+        write_signature_file_unix(folder, &directory, &file_name, bytes)
     }
     #[cfg(not(unix))]
     {
@@ -684,36 +731,72 @@ fn signature_temp_name(file_name: &std::ffi::OsStr) -> std::io::Result<std::ffi:
     std::ffi::CString::new(temp_owned.as_bytes()).map_err(std::io::Error::other)
 }
 
+/// Open the directory named by `path`'s parent. The returned descriptor is
+/// the one the signature is written through.
 #[cfg(unix)]
-fn write_signature_file_unix(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+fn open_signature_directory(
+    path: &Path,
+) -> std::io::Result<(std::fs::File, PathBuf, std::ffi::OsString)> {
     let parent = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
         _ => std::env::current_dir()?,
     };
-    let file_name = path.file_name().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "the signature file has no name",
-        )
-    })?;
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the signature file has no name",
+            )
+        })?
+        .to_os_string();
     let directory = open_directory(&parent)?;
-    let temp_name = signature_temp_name(file_name)?;
-    let dest_name = std::ffi::CString::new(file_name.as_bytes())
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+    Ok((directory, parent, file_name))
+}
+
+/// `parent` still names the directory that was checked.
+#[cfg(unix)]
+fn signature_parent_is_still(parent: &Path, directory: &std::fs::File) -> bool {
+    let Ok(opened) = open_directory(parent) else {
+        return false;
+    };
+    match (directory.metadata(), opened.metadata()) {
+        (Ok(held), Ok(current)) => held.dev() == current.dev() && held.ino() == current.ino(),
+        _ => false,
+    }
+}
+
+#[cfg(unix)]
+fn write_signature_file_unix(
+    folder: &Path,
+    directory: &std::fs::File,
+    file_name: &std::ffi::OsStr,
+    bytes: &[u8],
+) -> Result<(), SignBundleError> {
+    let temp_name = signature_temp_name(file_name).map_err(SignBundleError::Io)?;
+    let dest_name = std::ffi::CString::new(file_name.as_bytes()).map_err(|error| {
+        SignBundleError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, error))
+    })?;
     let mut temp = open_at(
-        &directory,
+        directory,
         &temp_name,
         libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
-    )?;
-    fchmod_fd(&temp, 0o644)?;
+    )
+    .map_err(SignBundleError::Io)?;
+    fchmod_fd(&temp, 0o644).map_err(SignBundleError::Io)?;
     let stored = (|| {
-        temp.write_all(bytes)?;
-        temp.sync_all()?;
+        temp.write_all(bytes).map_err(SignBundleError::Io)?;
+        temp.sync_all().map_err(SignBundleError::Io)?;
         #[cfg(test)]
         if publisher_key_fault_is(PublisherKeyFault::BeforeSignatureRename) {
-            return Err(std::io::Error::other("the signature file was not stored"));
+            return Err(SignBundleError::Io(std::io::Error::other(
+                "the signature file was not stored",
+            )));
         }
         run_before_signature_rename();
+        if opened_parent_is_inside(folder, directory) {
+            return Err(SignBundleError::SignatureInsideBundle);
+        }
         // SAFETY: both names are NUL-terminated and live in `directory`.
         if unsafe {
             libc::renameat(
@@ -724,9 +807,9 @@ fn write_signature_file_unix(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
             )
         } != 0
         {
-            return Err(std::io::Error::last_os_error());
+            return Err(SignBundleError::Io(std::io::Error::last_os_error()));
         }
-        directory.sync_all()?;
+        directory.sync_all().map_err(SignBundleError::Io)?;
         Ok(())
     })();
     if stored.is_err() {
@@ -763,10 +846,31 @@ fn opened_signature_is_inside(folder: &Path, signature: &Path) -> bool {
     let Ok(parent_dir) = open_directory(parent) else {
         return false;
     };
-    let parent_path_inside = canonical_path_of(&parent_dir)
-        .map(|path| path == bundle_path || path.starts_with(&bundle_path))
+    opened_dirs_overlap(&bundle_dir, &bundle_path, &parent_dir)
+}
+
+/// The opened signature directory is the bundle directory, or sits inside it.
+#[cfg(unix)]
+fn opened_parent_is_inside(folder: &Path, parent_dir: &std::fs::File) -> bool {
+    let Ok(bundle_dir) = open_directory(folder) else {
+        return std::fs::metadata(folder).is_ok();
+    };
+    let Ok(bundle_path) = canonical_path_of(&bundle_dir) else {
+        return true;
+    };
+    opened_dirs_overlap(&bundle_dir, &bundle_path, parent_dir)
+}
+
+#[cfg(unix)]
+fn opened_dirs_overlap(
+    bundle_dir: &std::fs::File,
+    bundle_path: &Path,
+    parent_dir: &std::fs::File,
+) -> bool {
+    let parent_path_inside = canonical_path_of(parent_dir)
+        .map(|path| path == bundle_path || path.starts_with(bundle_path))
         .unwrap_or(true);
-    parent_path_inside || opened_dir_is_inside(&bundle_dir, &parent_dir)
+    parent_path_inside || opened_dir_is_inside(bundle_dir, parent_dir)
 }
 
 #[cfg(not(unix))]
@@ -1014,6 +1118,14 @@ mod tests {
     impl Drop for CallbackGuard {
         fn drop(&mut self) {
             set_before_publisher_key_open(None);
+        }
+    }
+
+    struct SignatureParentGuard;
+
+    impl Drop for SignatureParentGuard {
+        fn drop(&mut self) {
+            set_before_signature_parent_swap(None);
         }
     }
 
@@ -1623,6 +1735,89 @@ mod tests {
         );
     }
 
+    #[test]
+    fn publisher_key_custody_refuses_the_temporary_data_folder() {
+        let missing = publisher_key_dir_from(None).unwrap_err();
+        assert!(
+            missing.to_string().contains("temporary data folder"),
+            "{missing}"
+        );
+        let home = tempfile::tempdir().unwrap();
+        let chosen = publisher_key_dir_from(Some(home.path().to_path_buf())).unwrap();
+        assert_eq!(chosen, home.path().join("elastos"));
+        assert_ne!(chosen, PathBuf::from("/tmp/elastos"));
+        if let Some(located) = dirs::data_dir() {
+            let folder = publisher_key_data_dir().unwrap();
+            assert_eq!(folder, located.join("elastos"));
+            assert_eq!(folder, crate::sources::default_data_dir());
+        }
+
+        let decision = function_source("publisher_key_dir_from");
+        assert!(!decision.contains("/tmp"), "{decision}");
+        assert!(!decision.contains("default_data_dir"), "{decision}");
+        assert!(!decision.contains("create_dir"), "{decision}");
+        let selected = function_source("publisher_key_data_dir");
+        assert!(selected.contains("dirs::data_dir"), "{selected}");
+        assert!(selected.contains("publisher_key_dir_from"), "{selected}");
+        assert!(!selected.contains("default_data_dir"), "{selected}");
+        assert!(!selected.contains("/tmp"), "{selected}");
+
+        let sources = std::fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sources.rs"),
+        )
+        .unwrap();
+        let start = sources
+            .find("pub fn default_data_dir")
+            .expect("missing default_data_dir");
+        let rest = &sources[start..];
+        let end = rest[1..]
+            .find("\npub ")
+            .map(|offset| offset + 1)
+            .unwrap_or(rest.len());
+        let fallback = &rest[..end];
+        assert!(fallback.contains("unwrap_or_else"), "{fallback}");
+        assert!(fallback.contains("\"/tmp\""), "{fallback}");
+        assert!(fallback.contains("join(\"elastos\")"), "{fallback}");
+
+        let trust = std::fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/trust_cmd.rs"),
+        )
+        .unwrap();
+        let publisher = command_arm(&trust, "KeysCommand::Publisher =>");
+        assert!(publisher.contains("publisher_key_data_dir"), "{publisher}");
+        assert!(!publisher.contains("default_data_dir"), "{publisher}");
+        let node = command_arm(&trust, "KeysCommand::NodeId =>");
+        assert!(node.contains("default_data_dir"), "{node}");
+        let sign = command_fn(&trust, "run_sign_bundle");
+        assert!(sign.contains("publisher_key_data_dir"), "{sign}");
+        assert!(!sign.contains("default_data_dir"), "{sign}");
+    }
+
+    fn command_arm(source: &str, marker: &str) -> String {
+        let start = source
+            .find(marker)
+            .unwrap_or_else(|| panic!("missing {marker}"));
+        let rest = &source[start + marker.len()..];
+        let end = rest
+            .find("KeysCommand::")
+            .or_else(|| rest.find("\n    }\n"))
+            .unwrap_or(rest.len());
+        rest[..end].to_string()
+    }
+
+    fn command_fn(source: &str, name: &str) -> String {
+        let marker = format!("fn {name}(");
+        let start = source
+            .find(&marker)
+            .unwrap_or_else(|| panic!("missing {name}"));
+        let rest = &source[start..];
+        let end = rest[marker.len()..]
+            .find("\npub fn ")
+            .map(|offset| marker.len() + offset)
+            .unwrap_or(rest.len());
+        rest[..end].to_string()
+    }
+
     fn plant_key_bytes(data: &Path, bytes: &[u8]) -> PathBuf {
         let path = publisher_key_path(data);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1827,6 +2022,58 @@ mod tests {
         let body = function_source("store_new_publisher_key");
         assert!(body.contains("generated_publisher_key_notice"), "{body}");
         assert!(!body.contains("share signing key"), "{body}");
+    }
+
+    #[test]
+    fn sign_bundle_refuses_a_signature_parent_swapped_before_the_write() {
+        let _guard = SignatureParentGuard;
+        let data = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let bundle = work.path().join("MyApp");
+        copy_tree(&web_app(), &bundle);
+        let parent = work.path().join("sigs");
+        std::fs::create_dir(&parent).unwrap();
+        let out = parent.join("app.sig.json");
+        let saved = work.path().join("sigs-kept");
+        let swap_parent = parent.clone();
+        let swap_bundle = bundle.clone();
+        let swap_saved = saved.clone();
+        set_before_signature_parent_swap(Some(Box::new(move || {
+            std::fs::rename(&swap_parent, &swap_saved).unwrap();
+            std::os::unix::fs::symlink(&swap_bundle, &swap_parent).unwrap();
+        })));
+        let error = sign_bundle(data.path(), &bundle, Some(&out)).unwrap_err();
+        assert!(
+            matches!(error, SignBundleError::SignatureInsideBundle),
+            "{error}"
+        );
+        assert!(parent.symlink_metadata().unwrap().file_type().is_symlink());
+        assert!(!bundle.join("app.sig.json").exists());
+        assert!(!saved.join("app.sig.json").exists());
+        assert!(std::fs::read_dir(&saved).unwrap().next().is_none());
+        let body = function_source("write_signature_file");
+        let checked = body
+            .find("opened_parent_is_inside")
+            .expect("the held directory is not checked");
+        let swapped = body
+            .find("run_before_signature_parent_swap")
+            .expect("missing the swap point");
+        let still = body
+            .find("signature_parent_is_still")
+            .expect("a swapped parent is not compared");
+        let write = body
+            .find("write_signature_file_unix")
+            .expect("missing the write");
+        assert!(
+            checked < swapped && swapped < still && still < write,
+            "the swap sits outside the check and the write: {body}"
+        );
+        let unix = function_source("write_signature_file_unix");
+        assert!(
+            !unix.contains("open_directory"),
+            "the write opens its directory by path: {unix}"
+        );
+        assert!(unix.contains("renameat"), "{unix}");
     }
 
     #[test]

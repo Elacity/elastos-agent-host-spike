@@ -60,8 +60,12 @@ test("profile receipts require real measured storage completion and retain earli
 test("profile binding uses accepted Runtime principal, lifecycle profile and actual Engine; phase pair rejects changed identity", () => {
   const hash = s => createHash("sha256").update(s).digest("hex"), short = s => `sha256:${hash(s).slice(0, 16)}`;
   const principal = "person:local:test123", pageId = "profile-page-123", config = browserJourneyTargetConfig(profileEnv);
-  const token = Buffer.from(JSON.stringify({ signer_did: "did:key:runtime123", payload: {
-    schema: "elastos.home.launch-token/v4", principal_id: principal, launch_context: { executable_actor: "browser" } } })).toString("base64url");
+  const encode = value => Buffer.from(JSON.stringify(value)).toString("base64url");
+  const payload = { schema: "elastos.home.launch-token/v4", principal_id: principal,
+    launch_context: { executable_actor: "browser" } };
+  const legacy = { signer_did: "did:key:runtime123", payload };
+  const v1 = { v: 1, payload_b64: encode(payload), signatures: [], signer_did: legacy.signer_did };
+  const token = encode(legacy);
   const summary = { schema: "elastos.browser.runtime/v1", principal_id: principal, sessions: {
     lifecycle: { schema: "elastos.browser.lifecycle-status/v1", sessions: [{ phase: "ACTIVE_SESSION", page_id: short(pageId),
       principal_id: short(principal), profile_key_hash: short(`profile-${hash(principal)}`) }] },
@@ -73,6 +77,12 @@ test("profile binding uses accepted Runtime principal, lifecycle profile and act
   assert.equal(binding.profile_key_hash, summary.sessions.lifecycle.sessions[0].profile_key_hash);
   assert.equal(binding.engine_id, "", "Automatic keeps its actual empty Runtime selection");
   assert.ok(!JSON.stringify(binding).includes(principal)); assert.ok(!JSON.stringify(binding).includes(token));
+  const versioned = encode(v1);
+  assert.deepEqual(browserJourneyProfileBinding(config, summary, pageId, "http://localhost:8090/apps/browser/", versioned), binding);
+  for (const envelope of [{ ...legacy, v: 1 }, { ...legacy, v: null }, { ...v1, v: 2 }]) {
+    assert.throws(() => browserJourneyProfileBinding(config, summary, pageId, "http://localhost:8090", encode(envelope)),
+      /Browser profile Runtime\/principal authority mismatch/);
+  }
   for (const change of [s => { s.principal_id = "other-principal"; }, s => { s.sessions.lifecycle.sessions[0].profile_key_hash = short("other"); },
     s => { s.sessions.lifecycle.sessions[0].phase = "RETIRING"; }, s => { s.sessions.lifecycle.sessions.push(s.sessions.lifecycle.sessions[0]); },
     s => { s.sessions.lifecycle.sessions[0].principal_id = short("other"); }, s => { s.sessions.recoverable_page.page_id = "other"; },

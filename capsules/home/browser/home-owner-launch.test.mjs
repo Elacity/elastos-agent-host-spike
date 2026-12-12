@@ -92,7 +92,7 @@ test("a passkey owner trusts a publisher, starts a staged capsule, and sees its 
   const timers = new Map();
   let timerId = 0;
   let releaseCredential = () => {};
-  globalThis.window = {
+  globalThis.window = Object.assign(new EventTarget(), {
     PublicKeyCredential: function PublicKeyCredential() {},
     location: { protocol: "http:", origin: "http://localhost:61180" },
     sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
@@ -101,7 +101,7 @@ test("a passkey owner trusts a publisher, starts a staged capsule, and sees its 
     setTimeout: () => 8,
     clearTimeout() {},
     atob, btoa,
-  };
+  });
   Object.defineProperty(globalThis, "navigator", {
     configurable: true,
     value: { credentials: { get: () => new Promise((done) => { releaseCredential = done; }) } },
@@ -213,7 +213,7 @@ test("a passkey owner trusts a publisher, starts a staged capsule, and sees its 
   const pageText = () => [...elements.values()].map((item) => `${item.textContent}\n${item.value}`).join("\n");
   try {
     const { setHomeAuthorityToken, clearHomeAuthorityToken, fetchJson } = await import("./shell-core.js?v=home-owner-launch-r1");
-    const shellAuth = await import("./shell-auth.js?v=home-owner-launch-r1");
+    const shellAuth = await import("./shell-auth.js?v=home-sync202-2");
     setHomeAuthorityToken(HOME);
     shellAuth.startHomeCliMintWatch();
     await settle();

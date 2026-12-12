@@ -1,3 +1,6 @@
+// Home and the component compile the same document model, without a new package.
+use elastos_common::document_model as model;
+
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
@@ -12,6 +15,8 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+
+pub(crate) const DOCUMENT_URI_MAX_BYTES: usize = 4096;
 
 const DOCUMENTS_SCHEMA: &str = "elastos.document/v2";
 const DOCUMENTS_DEFAULT_TITLE: &str = "Untitled";
@@ -67,25 +72,10 @@ pub struct DocumentsDocumentView {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct DocumentsCreateRequest {
-    #[serde(default)]
-    pub title: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
 pub struct DocumentsSaveRequest {
     pub title: String,
     pub body: String,
     pub if_revision: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct DocumentsSaveAsRequest {
-    #[serde(default)]
-    pub title: Option<String>,
-    #[serde(default)]
-    pub file_name: Option<String>,
-    pub body: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -554,21 +544,7 @@ async fn documents_publish_via_provider_plane(
 ) -> anyhow::Result<DocumentsPublishResponse> {
     let export = documents_export_publish(data_dir, principal_id, doc_did)?;
 
-    let publish_input = tempfile::Builder::new()
-        .prefix("elastos-documents-publish-")
-        .tempdir()?;
-    let input_path = publish_input.path().join(&export.file_name);
-    std::fs::write(&input_path, export.body.as_bytes())?;
-
-    let viewer_dir = documents_viewer_dir(data_dir)?;
-    let (bundle, share_meta) = crate::shares::build_share_bundle_with_viewer_dir(
-        &input_path,
-        &export.doc_did,
-        export.next_version,
-        export.latest_published_cid.as_deref(),
-        Some(&export.owner_did),
-        &viewer_dir,
-    )?;
+    let (bundle, share_meta) = documents_static_bundle(&export)?;
     let content_digest = share_meta.content_digest.clone();
     if let Some(existing) = documents_existing_publish_response(&export, &content_digest) {
         return Ok(existing);
@@ -703,18 +679,149 @@ fn documents_operation_error_message(err: anyhow::Error) -> String {
     text
 }
 
-fn documents_viewer_dir(data_dir: &Path) -> anyhow::Result<PathBuf> {
-    let viewer_dir = data_dir.join("capsules").join("documents");
-    if crate::shares::check_viewer_entrypoint(&viewer_dir).is_ok() {
-        return Ok(viewer_dir);
-    }
-
-    bail!(
-        "Viewer 'documents' not installed.\n\n\
-         Run first:\n\n\
-         \x20 elastos setup --with documents\n\n\
-         Then try again."
+fn documents_bundle_name_reserved(file_name: &str) -> bool {
+    matches!(
+        file_name.to_ascii_lowercase().as_str(),
+        "index.html" | "_share.json" | "_elastos_object.json"
     )
+}
+
+fn documents_raw_publish_allowed(file_name: &str) -> bool {
+    !file_name.is_empty()
+        && !file_name.contains(['/', '\\', '\0'])
+        && !file_name.contains("..")
+        && (file_name.to_ascii_lowercase().ends_with(".md")
+            || file_name.to_ascii_lowercase().ends_with(".txt"))
+}
+
+fn documents_static_bundle(
+    export: &DocumentsPublishExport,
+) -> anyhow::Result<(tempfile::TempDir, crate::shares::ShareMeta)> {
+    if documents_bundle_name_reserved(&export.file_name) {
+        bail!("reserved document bundle file name");
+    }
+    let page = documents_static_page(&export.body)?;
+    let bundle = tempfile::Builder::new()
+        .prefix("elastos-documents-share-")
+        .tempdir()?;
+    std::fs::write(bundle.path().join("index.html"), &page)?;
+    let mut contents = vec![("index.html".to_string(), page.into_bytes())];
+    if documents_raw_publish_allowed(&export.file_name) {
+        std::fs::write(bundle.path().join(&export.file_name), &export.body)?;
+        contents.push((export.file_name.clone(), export.body.as_bytes().to_vec()));
+    }
+    let meta = crate::shares::ShareMeta {
+        schema: "elastos.share.meta/v1".to_string(),
+        share_id: export.doc_did.clone(),
+        version: export.next_version,
+        prev: export.latest_published_cid.clone(),
+        created_at: now_ts(),
+        content_digest: crate::shares::compute_content_digest(&contents)?,
+        author_did: Some(export.owner_did.clone()),
+    };
+    std::fs::write(
+        bundle.path().join("_share.json"),
+        serde_json::to_string_pretty(&meta)? + "\n",
+    )?;
+    Ok((bundle, meta))
+}
+
+fn documents_escape_html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn documents_static_spans(spans: &[model::Span]) -> String {
+    spans
+        .iter()
+        .map(|span| {
+            let text = documents_escape_html(&span.text);
+            match span.style {
+                model::Style::Plain => text,
+                model::Style::Strong => format!("<strong>{text}</strong>"),
+                model::Style::Em => format!("<em>{text}</em>"),
+                model::Style::Code => format!("<code>{text}</code>"),
+            }
+        })
+        .collect()
+}
+
+fn documents_static_html(content: &str) -> String {
+    include_str!("documents-static.html").replace("{{content}}", content)
+}
+
+/// Renders one Markdown body and counts its blocks against `remaining`.
+/// The shared cap is [`model::MAX_BLOCKS`] across every file in one page.
+fn documents_static_blocks(body: &str, remaining: &mut usize) -> anyhow::Result<String> {
+    use model::Block;
+    let blocks = model::blocks(model::Kind::Markdown, body)
+        .map_err(|_| anyhow!("Document is too long to publish."))?;
+    if blocks.len() > *remaining {
+        anyhow::bail!("Document is too long to publish.");
+    }
+    *remaining -= blocks.len();
+    let mut content = String::new();
+    for block in blocks {
+        content.push_str(&match block {
+            Block::Heading { level, spans } => {
+                let level = level.clamp(1, 6);
+                format!("<h{level}>{}</h{level}>", documents_static_spans(&spans))
+            }
+            Block::Paragraph { spans } => format!("<p>{}</p>", documents_static_spans(&spans)),
+            Block::List { ordered, items } => {
+                let tag = if ordered { "ol" } else { "ul" };
+                let items: String = items
+                    .iter()
+                    .map(|spans| format!("<li>{}</li>", documents_static_spans(spans)))
+                    .collect();
+                format!("<{tag}>{items}</{tag}>")
+            }
+            Block::Code { text } => {
+                format!("<pre><code>{}</code></pre>", documents_escape_html(&text))
+            }
+            Block::Quote { spans } => format!(
+                "<blockquote><p>{}</p></blockquote>",
+                documents_static_spans(&spans)
+            ),
+            Block::Rule => "<hr>".to_string(),
+        });
+        content.push('\n');
+    }
+    Ok(content)
+}
+
+fn documents_static_page(body: &str) -> anyhow::Result<String> {
+    let mut remaining = model::MAX_BLOCKS;
+    let content = documents_static_blocks(body, &mut remaining)?;
+    Ok(documents_static_html(&content))
+}
+
+/// Static page for `elastos share`. One file is the same page as a published
+/// document. Several files share one [`model::MAX_BLOCKS`] cap. Each file's
+/// heading counts as one block, then its body. Non-UTF-8 input never reaches here.
+pub(crate) fn documents_static_share_page(files: &[(String, String)]) -> anyhow::Result<String> {
+    if files.is_empty() {
+        anyhow::bail!("No markdown files to share");
+    }
+    if files.len() == 1 {
+        return documents_static_page(&files[0].1);
+    }
+    let mut remaining = model::MAX_BLOCKS;
+    let mut content = String::new();
+    for (path, body) in files {
+        if remaining == 0 {
+            anyhow::bail!("Document is too long to publish.");
+        }
+        remaining -= 1;
+        content.push_str("<h2>");
+        content.push_str(&documents_escape_html(path));
+        content.push_str("</h2>\n");
+        content.push_str(&documents_static_blocks(body, &mut remaining)?);
+    }
+    Ok(documents_static_html(&content))
 }
 
 fn now_ts() -> u64 {
@@ -1221,6 +1328,95 @@ impl DocumentsFolderScan<'_> {
     }
 }
 
+/// A selection checked by Gateway before signing. Its private fields keep the
+/// transport signer on the checked path, for the same Home and principal.
+#[derive(Debug)]
+pub(crate) struct AuthorizedDocumentLaunch {
+    data_dir: PathBuf,
+    principal_id: String,
+    /// The URI the person selected. The launch token carries this, because
+    /// the runtime authorizes it again. A managed name is not a readable root.
+    requested: String,
+    /// The object the guest reads. For a managed document this is its working
+    /// copy; a Library path is already that object.
+    uri: String,
+}
+
+impl AuthorizedDocumentLaunch {
+    fn same_home(&self, data_dir: &Path, principal_id: &str) -> anyhow::Result<()> {
+        if self.data_dir != data_dir || self.principal_id != principal_id {
+            bail!("document_launch_uri_unauthorized");
+        }
+        Ok(())
+    }
+
+    /// The URI a launch token may carry. The runtime authorizes this string.
+    pub(crate) fn grant_uri(&self, data_dir: &Path, principal_id: &str) -> anyhow::Result<&str> {
+        self.same_home(data_dir, principal_id)?;
+        Ok(&self.requested)
+    }
+
+    /// The object the guest reads after the token is authorized.
+    pub(crate) fn selection(&self, data_dir: &Path, principal_id: &str) -> anyhow::Result<&str> {
+        self.same_home(data_dir, principal_id)?;
+        Ok(&self.uri)
+    }
+}
+
+/// Check managed metadata or the owner's Library viewer eligibility, then
+/// inspect the file binding and envelope header. The body stays with the viewer.
+pub(crate) fn authorize_launch_uri(
+    data_dir: &Path,
+    principal_id: &str,
+    uri: &str,
+) -> anyhow::Result<AuthorizedDocumentLaunch> {
+    if uri.len() > DOCUMENT_URI_MAX_BYTES {
+        bail!("document_launch_uri_too_long");
+    }
+    let checked = || -> anyhow::Result<String> {
+        if uri.contains('*') || uri.bytes().any(|byte| byte.is_ascii_control()) {
+            bail!("invalid document URI character");
+        }
+        if uri.split('/').any(|part| part == "." || part == "..") {
+            bail!("invalid document path");
+        }
+        let require_viewer_extension;
+        let object_uri = if let Some(doc_did) = uri.strip_prefix("localhost://ElastOS/Documents/") {
+            let objects = crate::auth::PrincipalRootObjectMutation::acquire(data_dir)?;
+            let metadata = documents_load_metadata_for_principal(&objects, principal_id, doc_did)?;
+            if metadata.doc_did != doc_did
+                || metadata.working_copy_uri
+                    != documents_working_copy_uri(
+                        data_dir,
+                        principal_id,
+                        &documents_validate_import_file_name(&metadata.file_name)?,
+                    )?
+            {
+                bail!("invalid document metadata binding");
+            }
+            require_viewer_extension = false;
+            metadata.working_copy_uri
+        } else {
+            require_viewer_extension = true;
+            uri.to_string()
+        };
+        crate::library::authorize_document_launch_object(
+            data_dir,
+            principal_id,
+            &object_uri,
+            require_viewer_extension,
+        )?;
+        Ok(object_uri)
+    };
+    let readable = checked().map_err(|_| anyhow!("document_launch_uri_unauthorized"))?;
+    Ok(AuthorizedDocumentLaunch {
+        data_dir: data_dir.to_path_buf(),
+        principal_id: principal_id.to_string(),
+        requested: uri.to_string(),
+        uri: readable,
+    })
+}
+
 pub fn documents_load_document(
     data_dir: &Path,
     principal_id: &str,
@@ -1709,6 +1905,318 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn document_launch_metadata_and_library_binding_refuse_links() {
+        let dir = test_home();
+        let document = documents_create_local(dir.path(), TEST_PRINCIPAL, Some("Launch")).unwrap();
+        let opens = crate::auth::principal_root_object_opens(dir.path());
+        for uri in [&document.document_uri, &document.working_copy_uri] {
+            let approved = authorize_launch_uri(dir.path(), TEST_PRINCIPAL, uri).unwrap();
+            let readable = if uri.as_str() == document.document_uri {
+                document.working_copy_uri.as_str()
+            } else {
+                uri.as_str()
+            };
+            assert_eq!(
+                approved.selection(dir.path(), TEST_PRINCIPAL).unwrap(),
+                readable
+            );
+            let (root, _) = elastos_common::localhost::parse_localhost_uri(readable).unwrap();
+            assert!(
+                elastos_common::localhost::v2_read_offers(root),
+                "{readable}"
+            );
+            assert!(approved.selection(dir.path(), OTHER_PRINCIPAL).is_err());
+            assert!(approved
+                .selection(&dir.path().join("other-home"), TEST_PRINCIPAL)
+                .is_err());
+            assert_eq!(
+                authorize_launch_uri(dir.path(), "person:local:foreign", uri)
+                    .unwrap_err()
+                    .to_string(),
+                "document_launch_uri_unauthorized"
+            );
+        }
+        assert_eq!(crate::auth::principal_root_object_opens(dir.path()), opens);
+        assert_eq!(
+            authorize_launch_uri(
+                dir.path(),
+                TEST_PRINCIPAL,
+                &"x".repeat(DOCUMENT_URI_MAX_BYTES + 1)
+            )
+            .unwrap_err()
+            .to_string(),
+            "document_launch_uri_too_long"
+        );
+        let path = documents_body_path(dir.path(), TEST_PRINCIPAL, &document.file_name).unwrap();
+        let held = path.with_extension("held");
+        std::fs::rename(&path, &held).unwrap();
+        std::os::unix::fs::symlink(&held, &path).unwrap();
+        for uri in [&document.document_uri, &document.working_copy_uri] {
+            assert_eq!(
+                authorize_launch_uri(dir.path(), TEST_PRINCIPAL, uri)
+                    .unwrap_err()
+                    .to_string(),
+                "document_launch_uri_unauthorized"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn document_launch_library_roots_ignore_summary_limits_and_accept_legacy_plaintext() {
+        let dir = test_home();
+        let protection =
+            crate::auth::store_test_principal_root_protection(dir.path(), TEST_PRINCIPAL);
+        let root = protection.localhost_root;
+        for folder in [
+            "",
+            "Downloads/",
+            "Desktop/",
+            "Public/",
+            "WebSpaces/",
+            "Documents/",
+        ] {
+            let uri = format!("{root}/{folder}note.md");
+            let path =
+                rooted_localhost_fs_path(dir.path(), uri.strip_prefix("localhost://").unwrap())
+                    .unwrap();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"legacy plaintext").unwrap();
+            authorize_launch_uri(dir.path(), TEST_PRINCIPAL, &uri).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"legacy plaintext");
+            assert!(authorize_launch_uri(dir.path(), OTHER_PRINCIPAL, &uri).is_err());
+        }
+        let docs = documents_root(dir.path(), TEST_PRINCIPAL).unwrap();
+        for n in 0..501 {
+            std::fs::write(docs.join(format!("{n}.txt")), b"plain").unwrap();
+        }
+        for n in 0..501 {
+            authorize_launch_uri(
+                dir.path(),
+                TEST_PRINCIPAL,
+                &format!("{root}/Documents/{n}.txt"),
+            )
+            .unwrap();
+        }
+        // A sparse large plaintext file exercises the bounded head/tail probe.
+        let path = docs.join("large.txt");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(100 * 1024 * 1024)
+            .unwrap();
+        authorize_launch_uri(
+            dir.path(),
+            TEST_PRINCIPAL,
+            &format!("{root}/Documents/large.txt"),
+        )
+        .unwrap();
+        for relative in [
+            "Downloads/missing.md",
+            "Downloads/",
+            "Downloads/image.png",
+            "Documents/../Downloads/note.md",
+        ] {
+            assert!(authorize_launch_uri(
+                dir.path(),
+                TEST_PRINCIPAL,
+                &format!("{root}/{relative}")
+            )
+            .is_err());
+        }
+        assert!(crate::auth::principal_root_object_opens(dir.path()).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn document_launch_unprotected_notes_with_envelope_words_open() {
+        let dir = test_home();
+        let root = documents_principal_root_uri(dir.path(), TEST_PRINCIPAL).unwrap();
+        for (name, text) in [
+            ("ciphertext.md", "A note about \"ciphertext\"."),
+            ("data-key.txt", "A note about \"data_key_id\"."),
+        ] {
+            let uri = format!("{root}/Documents/{name}");
+            let path =
+                rooted_localhost_fs_path(dir.path(), uri.strip_prefix("localhost://").unwrap())
+                    .unwrap();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            crate::auth::write_principal_root_object(
+                dir.path(),
+                TEST_PRINCIPAL,
+                &root,
+                &uri,
+                &path,
+                text.as_bytes(),
+            )
+            .unwrap();
+            authorize_launch_uri(dir.path(), TEST_PRINCIPAL, &uri).unwrap();
+            assert_eq!(
+                crate::auth::read_principal_root_object(
+                    dir.path(),
+                    TEST_PRINCIPAL,
+                    &root,
+                    &uri,
+                    &path,
+                )
+                .unwrap(),
+                text.as_bytes(),
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn document_launch_noncanonical_protected_envelope_opens() {
+        let dir = test_home();
+        let root = crate::auth::store_test_principal_root_protection(dir.path(), TEST_PRINCIPAL)
+            .localhost_root;
+        let uri = format!("{root}/Documents/note.md");
+        let path = rooted_localhost_fs_path(dir.path(), uri.strip_prefix("localhost://").unwrap())
+            .unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        crate::auth::write_principal_root_object(
+            dir.path(),
+            TEST_PRINCIPAL,
+            &root,
+            &uri,
+            &path,
+            b"protected note",
+        )
+        .unwrap();
+        let envelope: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        std::fs::write(&path, serde_json::to_vec_pretty(&envelope).unwrap()).unwrap();
+        authorize_launch_uri(dir.path(), TEST_PRINCIPAL, &uri).unwrap();
+        assert_eq!(
+            crate::auth::read_principal_root_object(
+                dir.path(), TEST_PRINCIPAL, &root, &uri, &path,
+            )
+            .unwrap(),
+            b"protected note",
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn document_launch_imported_extensions_require_managed_metadata() {
+        let dir = test_home();
+        for file_name in ["config.json", "notes.markdown", "report.csv"] {
+            let imported = documents_import_chat_attachment_local(
+                dir.path(),
+                TEST_PRINCIPAL,
+                DocumentsImportChatAttachmentRequest {
+                    attachment_id: file_name.into(),
+                    file_name: file_name.into(),
+                    mime: None,
+                    body: "from chat".into(),
+                },
+            )
+            .unwrap();
+            let approved =
+                authorize_launch_uri(dir.path(), TEST_PRINCIPAL, &imported.document_uri).unwrap();
+            assert_eq!(
+                approved.selection(dir.path(), TEST_PRINCIPAL).unwrap(),
+                imported.working_copy_uri
+            );
+            assert_ne!(imported.working_copy_uri, imported.document_uri);
+            let (root, _) =
+                elastos_common::localhost::parse_localhost_uri(&imported.working_copy_uri).unwrap();
+            assert!(elastos_common::localhost::v2_read_offers(root));
+            assert!(
+                authorize_launch_uri(dir.path(), TEST_PRINCIPAL, &imported.working_copy_uri)
+                    .is_err()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn document_launch_refuses_private_places_and_ascii_controls() {
+        let dir = test_home();
+        let root = crate::auth::store_test_principal_root_protection(dir.path(), TEST_PRINCIPAL)
+            .localhost_root;
+        let mut paths = vec![
+            ".Trash/note.md".to_string(),
+            ".AppData/note.md".to_string(),
+            "Documents/.hidden/note.md".to_string(),
+            "Documents/.hidden.md".to_string(),
+        ];
+        paths.extend(
+            (1u8..=31)
+                .chain(std::iter::once(127))
+                .map(|byte| format!("Documents/note{}.md", char::from(byte))),
+        );
+        for relative in paths {
+            let uri = format!("{root}/{relative}");
+            let path =
+                rooted_localhost_fs_path(dir.path(), uri.strip_prefix("localhost://").unwrap())
+                    .unwrap();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"private or control character").unwrap();
+            assert!(
+                authorize_launch_uri(dir.path(), TEST_PRINCIPAL, &uri).is_err(),
+                "{uri:?}"
+            );
+        }
+        assert!(authorize_launch_uri(
+            dir.path(),
+            TEST_PRINCIPAL,
+            &format!("{root}/Documents/nul\0.md")
+        )
+        .is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn document_launch_refuses_mismatched_envelope_header() {
+        let dir = test_home();
+        crate::auth::store_test_principal_root_protection(dir.path(), TEST_PRINCIPAL);
+        let document = documents_create_local(dir.path(), TEST_PRINCIPAL, Some("Bound")).unwrap();
+        let source = documents_body_path(dir.path(), TEST_PRINCIPAL, &document.file_name).unwrap();
+        let root = documents_principal_root_uri(dir.path(), TEST_PRINCIPAL).unwrap();
+        let uri = format!("{root}/Documents/copied.md");
+        std::fs::copy(
+            source,
+            documents_root(dir.path(), TEST_PRINCIPAL)
+                .unwrap()
+                .join("copied.md"),
+        )
+        .unwrap();
+        assert!(authorize_launch_uri(dir.path(), TEST_PRINCIPAL, &uri).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn document_launch_managed_metadata_binds_principal_document_and_working_copy() {
+        let dir = test_home();
+        let document =
+            documents_create_local(dir.path(), TEST_PRINCIPAL, Some("Metadata")).unwrap();
+        let path = documents_metadata_path(dir.path(), &document.doc_did).unwrap();
+        let original: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for (field, value) in [
+            ("principal_id", OTHER_PRINCIPAL),
+            ("doc_did", "did:elastos:other"),
+            (
+                "working_copy_uri",
+                "localhost://Users/foreign/Documents/metadata.md",
+            ),
+            ("file_name", "../metadata.md"),
+        ] {
+            let mut metadata = original.clone();
+            metadata[field] = json!(value);
+            std::fs::write(&path, serde_json::to_vec(&metadata).unwrap()).unwrap();
+            assert!(
+                authorize_launch_uri(dir.path(), TEST_PRINCIPAL, &document.document_uri).is_err(),
+                "{field}"
+            );
+        }
+        std::fs::write(path, serde_json::to_vec(&original).unwrap()).unwrap();
+        authorize_launch_uri(dir.path(), TEST_PRINCIPAL, &document.document_uri).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn documents_save_revision_covers_title_and_body_changes() {
         let dir = test_home();
         let original =
@@ -1934,6 +2442,7 @@ mod tests {
         cid: String,
         add_count: tokio::sync::Mutex<usize>,
         published_paths: tokio::sync::Mutex<Vec<String>>,
+        published_files: tokio::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>,
         unpinned: tokio::sync::Mutex<Vec<String>>,
     }
 
@@ -1943,6 +2452,7 @@ mod tests {
                 cid: cid.to_string(),
                 add_count: tokio::sync::Mutex::new(0),
                 published_paths: tokio::sync::Mutex::new(Vec::new()),
+                published_files: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
                 unpinned: tokio::sync::Mutex::new(Vec::new()),
             }
         }
@@ -1977,6 +2487,20 @@ mod tests {
                         .flatten()
                         .filter_map(|file| file["path"].as_str().map(str::to_string))
                         .collect();
+                    use base64::Engine as _;
+                    *self.published_files.lock().await = request["files"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|file| {
+                            (
+                                file["path"].as_str().unwrap().to_string(),
+                                base64::engine::general_purpose::STANDARD
+                                    .decode(file["data"].as_str().unwrap())
+                                    .unwrap(),
+                            )
+                        })
+                        .collect();
                     Ok(json!({
                         "status": "ok",
                         "data": {
@@ -2002,21 +2526,6 @@ mod tests {
                 )),
             }
         }
-    }
-
-    /// Installs the repository's real Documents capsule (manifest plus its
-    /// `browser/` entrypoint directory), the layout setup installs.
-    fn install_test_documents_viewer(data_dir: &Path) {
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capsules/documents");
-        let viewer_dir = data_dir.join("capsules").join("documents");
-        let mut files = Vec::new();
-        crate::ipfs::collect_files_for_ipfs(&source, &source, &mut files).unwrap();
-        for rel in files {
-            let dest = viewer_dir.join(&rel);
-            std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
-            std::fs::copy(source.join(&rel), dest).unwrap();
-        }
-        assert!(!viewer_dir.join("index.html").exists());
     }
 
     #[cfg(unix)]
@@ -2484,11 +2993,153 @@ mod tests {
         assert!(valid.ends_with("did:key:z6Mkdoc/document.json"));
     }
 
+    #[test]
+    fn documents_static_bundle_rejects_reserved_file_names() {
+        let export = |file_name: &str| DocumentsPublishExport {
+            doc_did: "did:key:z6Mkdoc".to_string(),
+            title: "Notes".to_string(),
+            file_name: file_name.to_string(),
+            owner_did: "did:key:z6Mkowner".to_string(),
+            body: "<script>alert(1)</script>\n".to_string(),
+            next_version: 1,
+            latest_published_cid: None,
+            latest_published_content_digest: None,
+            latest_published_at: None,
+        };
+        for name in [
+            "index.html",
+            "Index.html",
+            "INDEX.HTML",
+            "_share.json",
+            "_Share.json",
+            "_elastos_object.json",
+            "_Elastos_Object.json",
+        ] {
+            let err = documents_static_bundle(&export(name)).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("reserved document bundle file name"),
+                "{name}: {err}"
+            );
+        }
+        let (bundle, _) = documents_static_bundle(&export("notes.md")).unwrap();
+        let page = std::fs::read_to_string(bundle.path().join("index.html")).unwrap();
+        assert!(page.contains("default-src 'none'"), "{page}");
+        assert!(!page.contains("<script"), "{page}");
+        let raw = std::fs::read_to_string(bundle.path().join("notes.md")).unwrap();
+        assert!(raw.contains("<script>alert(1)</script>"), "{raw}");
+    }
+
+    #[test]
+    fn documents_static_bundle_publishes_only_safe_raw_names() {
+        for name in [
+            "x.html",
+            "x.HTML",
+            "x.htm",
+            "x.svg",
+            "x.SVG",
+            "x.js",
+            "../x.md",
+            "sub/x.md",
+            "sub\\x.txt",
+            "x..md",
+            "",
+            "x\0.md",
+            "notes.md",
+            "notes.MD",
+            "notes.txt",
+            "notes.TXT",
+        ] {
+            let export = DocumentsPublishExport {
+                doc_did: "did:key:z6Mkdoc".into(),
+                title: "Notes".into(),
+                file_name: name.into(),
+                owner_did: "did:key:z6Mkowner".into(),
+                body: "<script>alert(1)</script>\n".into(),
+                next_version: 1,
+                latest_published_cid: None,
+                latest_published_content_digest: None,
+                latest_published_at: None,
+            };
+            let (bundle, meta) = documents_static_bundle(&export).unwrap();
+            let raw_expected = ["notes.md", "notes.MD", "notes.txt", "notes.TXT"].contains(&name);
+            let mut files = vec![(
+                "index.html".to_string(),
+                std::fs::read(bundle.path().join("index.html")).unwrap(),
+            )];
+            if raw_expected {
+                let raw = std::fs::read(bundle.path().join(name)).unwrap();
+                assert_eq!(raw, export.body.as_bytes(), "{name}");
+                files.push((name.into(), raw));
+            }
+            assert_eq!(
+                std::fs::read_dir(bundle.path()).unwrap().count(),
+                if raw_expected { 3 } else { 2 },
+                "{name}"
+            );
+            assert_eq!(
+                meta.content_digest,
+                crate::shares::compute_content_digest(&files).unwrap(),
+                "{name}"
+            );
+            let (_, repeated) = documents_static_bundle(&export).unwrap();
+            assert_eq!(meta.content_digest, repeated.content_digest, "{name}");
+        }
+    }
+
+    #[test]
+    fn documents_static_publish_uses_escaped_model_blocks() {
+        let body = "# Heading & <tag>\n\n**Strong** and *em* and `inline`\n\n- one\n- two\n\n1. first\n2. second\n\n> quoted & text\n\n---\n\n```html\n<script>alert('x')</script>\n```\n\n[link](https://evil.example) ![image](https://evil.example/i.png)\n";
+        let html = documents_static_page(body).unwrap();
+        for expected in [
+            "<h1>Heading &amp; &lt;tag&gt;</h1>",
+            "<strong>Strong</strong>",
+            "<em>em</em>",
+            "<code>inline</code>",
+            "<ul><li>one</li>",
+            "<ol><li>first</li>",
+            "<blockquote><p>quoted &amp; text</p></blockquote>",
+            "<hr>",
+            "<pre><code>&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt;</code></pre>",
+            "[image: image]",
+            "default-src 'none'",
+        ] {
+            assert!(html.contains(expected), "missing {expected}: {html}");
+        }
+        for forbidden in ["<script", "<img", "<a ", " src=", " href=", "{{content}}"] {
+            assert!(!html.contains(forbidden), "unexpected {forbidden}: {html}");
+        }
+        assert!(documents_static_page(&"x\n\n".repeat(model::MAX_BLOCKS + 1)).is_err());
+    }
+
+    #[test]
+    fn documents_static_share_counts_file_headings_against_the_block_cap() {
+        let one = documents_static_share_page(&[("only.md".into(), "# Title\n\nBody.\n".into())])
+            .unwrap();
+        assert!(!one.contains("<h2>"), "{one}");
+        assert!(one.contains("<h1>Title</h1>"), "{one}");
+
+        let empty: Vec<_> = (0..model::MAX_BLOCKS)
+            .map(|index| (format!("n{index}.md"), String::new()))
+            .collect();
+        let page = documents_static_share_page(&empty).unwrap();
+        assert_eq!(page.matches("<h2>").count(), model::MAX_BLOCKS);
+        let mut over = empty;
+        over.push(("over.md".into(), String::new()));
+        let err = documents_static_share_page(&over).unwrap_err();
+        assert!(err.to_string().contains("too long"), "{err}");
+
+        let almost = "x\n\n".repeat(model::MAX_BLOCKS - 1);
+        let err =
+            documents_static_share_page(&[("a.md".into(), almost), ("b.md".into(), String::new())])
+                .unwrap_err();
+        assert!(err.to_string().contains("too long"), "{err}");
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn documents_publish_and_unpublish_use_provider_plane() {
         let dir = test_home();
-        install_test_documents_viewer(dir.path());
         let registry = Arc::new(ProviderRegistry::new());
         let content_provider = Arc::new(crate::content::ContentProvider::new(
             dir.path().to_path_buf(),
@@ -2542,18 +3193,32 @@ mod tests {
         assert_eq!(published.route, format!("/s/{TEST_CID}/"));
         assert_eq!(*ipfs_provider.add_count.lock().await, 1);
         let paths = ipfs_provider.published_paths.lock().await.clone();
-        for expected in [
-            "index.html",
-            "documents.js",
-            "elastos-ui.css",
-            "_share.json",
-        ] {
-            assert!(
-                paths.iter().any(|path| path == expected),
-                "{expected} missing from {paths:?}"
-            );
-        }
-        assert!(!paths.iter().any(|path| path.starts_with("browser/")));
+        let loaded = client.get(&document.doc_did).await.unwrap();
+        let mut expected = vec![
+            "index.html".to_string(),
+            "_share.json".to_string(),
+            "_elastos_object.json".to_string(),
+            loaded.file_name.clone(),
+        ];
+        expected.sort();
+        let mut actual = paths.clone();
+        actual.sort();
+        assert_eq!(
+            actual, expected,
+            "share contains only the static page, markdown and share/object metadata"
+        );
+        assert!(!paths.iter().any(|path| path.ends_with(".js")
+            || path.ends_with(".wasm")
+            || path == "capsule.json"
+            || path.starts_with("src/")
+            || path.ends_with(".rs")));
+        let files = ipfs_provider.published_files.lock().await;
+        assert_eq!(files[&loaded.file_name], loaded.body.as_bytes());
+        let html = String::from_utf8(files["index.html"].clone()).unwrap();
+        assert!(html.contains("<h1>Provider Plane</h1>"));
+        assert!(html.contains("<p>Runtime-owned publish.</p>"));
+        assert!(!html.contains("<script") && !html.contains("src=") && !html.contains("href="));
+        drop(files);
 
         let republished = client.publish(&document.doc_did).await.unwrap();
         assert_eq!(republished.cid, TEST_CID);
@@ -2590,6 +3255,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires ELASTOS_LIVE_IPFS_PROVIDER_BIN and ELASTOS_LIVE_IPFS_DATA_DIR"]
     async fn documents_live_ipfs_publish_provider_route_smoke() {
+        let heavy = crate::test_support::enter_heavy_test().await;
         let Ok(ipfs_provider_bin) = std::env::var("ELASTOS_LIVE_IPFS_PROVIDER_BIN") else {
             eprintln!(
                 "skipping live Documents publish smoke: ELASTOS_LIVE_IPFS_PROVIDER_BIN unset"
@@ -2613,21 +3279,28 @@ mod tests {
             ipfs_data_dir.display()
         );
 
-        let dir = test_home();
-        install_test_documents_viewer(dir.path());
+        let dir = Arc::new(test_home());
         let registry = Arc::new(ProviderRegistry::new());
         let ipfs_config = elastos_runtime::provider::BridgeProviderConfig {
             base_path: ipfs_data_dir.to_string_lossy().to_string(),
             ..Default::default()
         };
         let bridge = Arc::new(
-            elastos_runtime::provider::ProviderBridge::spawn(
-                &crate::test_support::fixture_executable(&ipfs_provider_bin),
-                ipfs_config,
+            crate::test_support::on_provider_runtime(
+                elastos_runtime::provider::ProviderBridge::spawn(
+                    &crate::test_support::fixture_executable(&ipfs_provider_bin),
+                    ipfs_config,
+                ),
             )
             .await
             .expect("spawn live ipfs-provider"),
         );
+        let settling = bridge.clone();
+        let dir_hold = dir.clone();
+        heavy.on_release(async move {
+            let _ = settling.shutdown().await;
+            drop(dir_hold);
+        });
         let ipfs_provider: Arc<dyn Provider> = Arc::new(
             elastos_runtime::provider::CapsuleProvider::with_scheme(Arc::clone(&bridge), "ipfs"),
         );
@@ -2691,7 +3364,6 @@ mod tests {
     #[tokio::test]
     async fn documents_publish_requires_content_provider() {
         let dir = test_home();
-        install_test_documents_viewer(dir.path());
         let registry = Arc::new(ProviderRegistry::new());
         crate::provider_claims::replace_builtin(
             &registry,

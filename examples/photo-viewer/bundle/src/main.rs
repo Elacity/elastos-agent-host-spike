@@ -34,6 +34,19 @@ fn main() {
             )
             .map(|(cid, _)| cid)
         }
+        [command, bundle, flag, key, rest @ ..] if command == "sign" && flag == "--key" => {
+            let out = match rest {
+                [] => None,
+                [flag, out] if flag == "--out" => Some(std::path::Path::new(out)),
+                _ => usage(),
+            };
+            capsule_bundle::sign_bundle(bundle.as_ref(), key.as_ref(), out)
+                .map(|claim| String::from_utf8(claim.to_bytes()).unwrap())
+        }
+        [command, bundle, claim] if command == "verify" => {
+            capsule_bundle::verify_bundle_claim(bundle.as_ref(), claim.as_ref())
+                .map(|claim| claim.cid)
+        }
         _ => usage(),
     };
     match result {
@@ -48,5 +61,7 @@ fn main() {
 fn usage() -> ! {
     eprintln!("usage: capsule-bundle cid|listing <capsule-dir>");
     eprintln!("       capsule-bundle pack <source> <into> [--require <name>=<cid> ...]");
+    eprintln!("       capsule-bundle sign <bundle> --key <hex-seed-file> [--out <claim-file>]");
+    eprintln!("       capsule-bundle verify <bundle> <claim-file>");
     std::process::exit(2);
 }
