@@ -2538,7 +2538,7 @@
     },
     {
       "id": "F-WC1-TRAP-STATUS",
-      "title": "the cleanup trap goes back to a plain rm -rf, so a set -u error after it exits 0 on /bin/bash 3.2.57",
+      "title": "the cleanup trap goes back to a plain rm -rf, so an exit 0 while it is armed stays 0 on every bash",
       "command": "lab",
       "expect": "caught",
       "edits": [

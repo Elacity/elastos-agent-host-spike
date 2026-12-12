@@ -13975,6 +13975,7 @@ pub(crate) mod tests {
         let capsule_manifest: elastos_common::CapsuleManifest =
             serde_json::from_slice(&capsule).unwrap();
         capsule_manifest.validate().unwrap();
+        let prepared = tempfile::tempdir().unwrap();
         let mut bundle = tar::Builder::new(flate2::write::GzEncoder::new(
             Vec::new(),
             flate2::Compression::default(),
@@ -13987,6 +13988,11 @@ pub(crate) mod tests {
                 )
             }))
         {
+            let file = prepared
+                .path()
+                .join(path.strip_prefix("good-fixture/").unwrap());
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, &bytes).unwrap();
             let mut header = tar::Header::new_gnu();
             header.set_size(bytes.len() as u64);
             header.set_mode(0o644);
@@ -14007,6 +14013,13 @@ pub(crate) mod tests {
                 "cid": crate::setup::catalog_head_cid(&metadata).unwrap()
             }}
         })).unwrap());
+        let metadata_row = &mut updated.capsule_metadata.as_mut().unwrap().platforms;
+        let metadata_row = metadata_row.get_mut("*").unwrap();
+        crate::setup::write_platform_cache_metadata(metadata_row, prepared.path()).unwrap();
+        metadata_row.extra.insert(
+            "bundle_cid".to_owned(),
+            serde_json::json!(crate::stage_cmd::bundle_cid(prepared.path()).unwrap()),
+        );
         let new_components = serde_json::to_vec(&update_manifest).unwrap();
         let key = elastos_runtime::signature::SigningKey::from_bytes(&[0x72; 32]);
         let did = crate::crypto::encode_signing_key_did(&key);
@@ -14023,29 +14036,36 @@ pub(crate) mod tests {
         next_records.admit_manifest(&update_manifest).unwrap();
         let records = crate::capsule_record::UpdateRecords {
             installed: Some(installed_records),
-            next: crate::capsule_record::Admission::listing(Some(next_records)),
+            next: crate::capsule_record::test_admit_components(
+                Some(next_records),
+                &update_manifest,
+                &did,
+            )
+            .unwrap(),
         };
         let server_endpoint = server.clone();
         let serving = tokio::spawn(async move {
-            for index in 0..5 {
+            // Two supervisor downloads, the refresh preflight and install
+            // (each fetching the executable and metadata), then the owner.
+            for index in 0..7 {
                 let incoming = server_endpoint.accept().await.unwrap();
                 let iroh::endpoint::IncomingAddr::Ip(client_addr) = incoming.remote_addr() else {
                     panic!("fixture fetch must use the configured loopback IP");
                 };
                 assert_eq!(client_addr.ip(), bind_addr.ip());
-                assert_eq!(client_addr == bind_addr, index == 4);
+                assert_eq!(client_addr == bind_addr, index == 6);
                 let conn = incoming.await.unwrap();
-                assert_eq!(conn.remote_id() == runtime_id, index == 4);
+                assert_eq!(conn.remote_id() == runtime_id, index == 6);
                 let (mut send, recv) = conn.accept_bi().await.unwrap();
                 let mut request = String::new();
                 BufReader::new(recv).read_line(&mut request).await.unwrap();
-                let bytes = if index == 3 {
+                let bytes = if matches!(index, 3 | 5) {
                     metadata.as_slice()
                 } else {
                     b"fixture"
                 };
                 let request: serde_json::Value = serde_json::from_str(&request).unwrap();
-                if index == 4 {
+                if index == 6 {
                     assert_eq!(request, serde_json::json!({"op":"file", "path":"artifact"}));
                 } else {
                     assert_eq!(
@@ -14060,7 +14080,7 @@ pub(crate) mod tests {
                     .unwrap();
                 send.write_all(bytes).await.unwrap();
                 send.finish().unwrap();
-                if index == 4 {
+                if index == 6 {
                     // Keep the final fixture connection alive until its queued
                     // reply has reached the owner's borrowed client.
                     tokio::time::timeout(Duration::from_secs(2), send.stopped())
@@ -14068,7 +14088,7 @@ pub(crate) mod tests {
                         .expect("owner reply must finish before fixture connection release")
                         .ok();
                 }
-                if index < 4 {
+                if index < 6 {
                     assert!(matches!(
                         conn.closed().await,
                         iroh::endpoint::ConnectionError::ApplicationClosed(_)
@@ -14790,7 +14810,8 @@ pub(crate) mod tests {
             .with_max_level(tracing::Level::WARN)
             .with_writer(std::sync::Mutex::new(warning.reopen().unwrap()))
             .finish();
-        let _subscriber = tracing::subscriber::set_default(subscriber);
+        let _subscriber =
+            crate::isolated_test_subscriber::with_isolated_test_subscriber(subscriber);
         let (started, starting) = tokio::sync::oneshot::channel();
         let (dropped, stopped) = tokio::sync::oneshot::channel::<()>();
         let drain = Arc::new(CarrierEndpointDrain::new(async move {

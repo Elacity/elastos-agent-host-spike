@@ -16,7 +16,7 @@ pub(super) enum AuditArch {
 /// and the child's fixed failure record. The other names are the root-read and
 /// launch calls every provider already had. They live here so dropping a row,
 /// including `storage`, cannot drop the reply channel.
-const BASELINE: &str = concat!(
+pub(super) const BASELINE: &str = concat!(
     "read readv write writev ",
     "faccessat fstat getdents64 lseek newfstatat openat openat2 pread64 readlinkat statx ",
     "uname sysinfo ",
@@ -25,9 +25,20 @@ const BASELINE: &str = concat!(
 
 // Linux probe rows follow the original model names. `socket` is absent from
 // this model list: the model program admits it only for AF_UNIX, in the
-// argument rules. `connect`, `sendto` and `bind` stay, because the probe
-// measured them and they do not carry an address family.
-const MODEL: &str = "epoll_create1 epoll_ctl epoll_pwait epoll_wait eventfd2 exit flock geteuid munmap rename renameat rseq accept4 bind connect dup2 getpgrp getpid getsockopt listen pipe2 readlink recvfrom rt_sigprocmask sendto setpgid waitid";
+// argument rules. The engine gets bind/listen/accept from its admitted rights;
+// the provider keeps rename/renameat for its journal publication.
+pub(super) const ENGINE_MODEL: &str = "epoll_create1 epoll_ctl epoll_pwait epoll_wait eventfd2 exit flock geteuid munmap rseq connect getpid getsockopt readlink recvfrom rt_sigprocmask sendto";
+
+/// The engine accepts Runtime connections and has no outbound socket authority.
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        not(elastos_unsupported_os_check)
+    ),
+    test
+))]
+pub(super) const ENGINE_ONLY: &str = "epoll_create1 epoll_ctl epoll_pwait epoll_wait eventfd2 exit flock geteuid munmap rseq getpid readlink rt_sigprocmask shutdown";
 
 /// Names the provider declares, before an unlisted name is dropped.
 ///
@@ -53,7 +64,10 @@ pub(super) fn declared_linux_names(
         | RuntimeProviderId::Object
         | RuntimeProviderId::Chain => {}
         RuntimeProviderId::Wallet => names.extend(["rename", "renameat"]),
-        RuntimeProviderId::Model => names.extend(MODEL.split_whitespace()),
+        RuntimeProviderId::Model => {
+            names.extend(ENGINE_MODEL.split_whitespace());
+            names.extend(["rename", "renameat"]);
+        }
     }
     names
 }
@@ -77,7 +91,7 @@ mod tests {
     use super::*;
     use std::collections::BTreeSet;
 
-    const MODEL_PROBE_NAMES: &str = "accept4 bind connect dup2 getpgrp getpid getsockopt listen pipe2 readlink recvfrom rt_sigprocmask sendto setpgid waitid";
+    const MODEL_PROBE_NAMES: &str = "set_tid_address open stat lstat accept4 bind connect dup2 getpgrp getpid getsockopt listen pipe2 readlink recvfrom rt_sigprocmask sendto setpgid waitid";
 
     // Normalization: only LAB_BASELINE is subtracted from the crate side. The pin set stays as derived.
     // `did` has none. A mismatch prints the symmetric difference. The baseline check does not apply that delta.

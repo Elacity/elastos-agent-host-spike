@@ -72,6 +72,40 @@ def private_json(path, value=None):
     return json.loads(encoded)
 
 
+class NoPrivateJson:
+    """No control file is waiting at this path."""
+
+
+NO_PRIVATE_JSON = NoPrivateJson()
+
+
+def take_private_json(path):
+    """Consume a validated request object before its writer can submit the next one."""
+    try:
+        value = private_json(path)
+    except FileNotFoundError:
+        return NO_PRIVATE_JSON
+    if not isinstance(value, dict):
+        raise RuntimeError("finite journey control must be an object")
+    os.unlink(path)
+    return value
+
+
+def handle_two_home_request(control, last, actions, entered, prove):
+    value = take_private_json(control / "request.json")
+    if value is NO_PRIVATE_JSON:
+        return last
+    assert (isinstance(value, dict) and set(value) == {"id", "action"}
+            and type(value["id"]) is int and value["id"] == last + 1
+            and value["action"] in actions)
+    reply = actions[value["action"]]() or {}
+    # The browser exchanges messages after the Homes have their peers back.
+    if value["action"] in entered:
+        prove(entered[value["action"]])
+    private_json(control / "response.json", {"id": value["id"], "status": "passed", **reply})
+    return value["id"]
+
+
 # Error type names that may leave the runner. Any other type name (a class a
 # library or a test made) is saved as "redacted".
 PUBLIC_ERROR_TYPES = {
@@ -180,7 +214,12 @@ FINITE_OBSERVER_MESSAGES = frozenset({
     'finite journey child executable is outside installed artifacts',
     'finite journey control exceeds its bound',
     'finite journey control ownership differs',
+    'finite journey control must be an object',
     'finite journey engine group exit is unconfirmed',
+    'finite journey observed retired guard process',
+    'finite journey engine parent differs',
+    'finite journey engine artifact binding differs',
+    'finite journey model-provider owns a child process',
     'finite journey engine stage deadline',
     'finite journey engine stage interrupted',
     'finite journey idle engine closed early',
@@ -685,15 +724,16 @@ class FiniteRuntime:
                 raise RuntimeError("finite journey live child observation is unavailable")
             if membership != self.binding["ControlGroup"]:
                 raise RuntimeError("finite journey child escaped its finite unit")
+            if "--internal-local-llama-guard" in command:
+                raise RuntimeError("finite journey observed retired guard process")
             executable = Path(identity["executable"])
-            native = any(executable.is_relative_to(self.data / name) for name in ("bin", "libexec"))
+            native = is_installed_native(executable, self.data)
             if not native and (pid != int(self.binding["MainPID"]) or executable != Path(sys.executable).resolve()):
                 raise RuntimeError("finite journey child executable is outside installed artifacts")
             if retained is None or not same_process(retained, identity):
                 identity["exe_sha256"] = digest(Path(identity["executable"]))
                 identity["role"] = ("runtime" if pid == self.pid else
                                     "helper" if pid == int(self.binding["MainPID"]) else
-                                    "guard" if "--internal-local-llama-guard" in command else
                                     "model_provider" if executable == (self.data / "bin/model-provider").resolve() else
                                     "llama_server" if executable.name == "llama-server" else "other")
                 self.known[pid] = identity
@@ -702,7 +742,7 @@ class FiniteRuntime:
                 "state": identity["state"], "cmdline": command, "cgroup": membership,
                 "sampled_at": time.monotonic(),
             }
-            current[pid] = self.known[pid]
+            current[pid] = dict(self.known[pid], parent=identity["parent"])
         for pid, fd in self.fds.items():
             if pid not in current and not pidfd_exited(fd):
                 if self.exiting_outside_census(pid, fd):
@@ -711,6 +751,7 @@ class FiniteRuntime:
                 raise RuntimeError("finite journey live child left its unit census")
         if require_runtime and self.pid not in current:
             raise RuntimeError("finite journey Runtime left its unit")
+        self.engines(current, require_runtime=require_runtime)
         memory = [self.metric(name) for name in ("memory.current", "memory.peak")]
         if any(not value.isdecimal() or int(value) > self.budget for value in memory):
             raise RuntimeError("finite journey memory exceeded its kernel boundary")
@@ -739,22 +780,34 @@ class FiniteRuntime:
                 pass
         return False
 
-    def engines(self, current):
-        _, _, info, bundle = engine_paths(self.data)
-        executable = str((bundle / info["binary_path"]).resolve())
-        provider = str((self.data / "bin/model-provider").resolve())
-        found = []
-        for pid, row in current.items():
-            guard = current.get(row["parent"])
-            adapter = current.get(guard["parent"]) if guard else None
-            if row["executable"] == executable and guard and adapter and guard.get("role") == "guard" and guard["executable"] == provider and adapter["executable"] == provider and adapter["parent"] == self.pid:
-                found.append(pid)
+    def engines(self, current, *, require_runtime=True):
+        if any(row["role"] == "guard" for row in current.values()):
+            raise RuntimeError("finite journey observed retired guard process")
+        providers = {pid for pid, row in current.items() if row["role"] == "model_provider"}
+        if any(row["parent"] in providers for row in current.values()):
+            raise RuntimeError("finite journey model-provider owns a child process")
+        found = [pid for pid, row in current.items() if row["role"] == "llama_server"]
         if len(found) > 1:
             raise RuntimeError("finite journey observed a second local engine")
+        if found:
+            row = current[found[0]]
+            if require_runtime and row["parent"] != self.pid:
+                raise RuntimeError("finite journey engine parent differs")
+            if getattr(self, "engine_artifact", None) is None:
+                self.engine_artifact = installed_engine_artifact(self.data)
+            path, expected = self.engine_artifact
+            # The census checks UID and cgroup membership even after Runtime reap.
+            if require_runtime:
+                runtime = current.get(self.pid)
+                if not runtime or row["uid"] != runtime["uid"]:
+                    raise RuntimeError("finite journey engine artifact binding differs")
+            if (row["executable"] != str(path) or row["exe_sha256"] != expected
+                    or not is_installed_native(path, self.data)):
+                raise RuntimeError("finite journey engine artifact binding differs")
         return found
 
     def action(self, request):
-        if len(self.actions) >= 16 or set(request) != {"id", "action"} or type(request["id"]) is not int or request["id"] != self.last_action + 1:
+        if not isinstance(request, dict) or len(self.actions) >= 16 or set(request) != {"id", "action"} or type(request["id"]) is not int or request["id"] != self.last_action + 1:
             raise RuntimeError("finite journey stage binding differs")
         action = request["action"]
         if action not in ("engine_running", "engine_stopped", "idle_stopped", "crash_engine"):
@@ -783,9 +836,7 @@ class FiniteRuntime:
                 if (self.engine is None or self.engine not in self.engine_members
                         or any(pid not in self.fds for pid in self.engine_members)):
                     raise RuntimeError("finite journey engine group exit is unconfirmed")
-                # Engine exit before the idle minimum remains a failure even
-                # when its guard takes longer to exit. Parent-chain absence
-                # alone does not prove the retained engine process has exited.
+                # Check the selected engine before waiting for the rest of its group.
                 if (action == "idle_stopped" and pidfd_exited(self.fds[self.engine])
                         and time.monotonic() - began < 50):
                     raise RuntimeError("finite journey idle engine closed early")
@@ -818,14 +869,13 @@ class FiniteRuntime:
             while not self.stop.is_set() and time.monotonic() - self.started < 1800:
                 phase = "census"
                 self.observe_once()
-                path = self.control / "request.json"
-                if path.exists():
-                    phase = "stage_request"
-                    request = private_json(path)
-                    if request.get("id") != self.last_action:
-                        if request.get("action") in ("engine_running", "engine_stopped", "idle_stopped", "crash_engine"):
-                            phase = "stage_" + request["action"]
-                        self.action(request)
+                phase = "stage_request"
+                request = take_private_json(self.control / "request.json")
+                if request is not NO_PRIVATE_JSON:
+                    if isinstance(request, dict) and request.get("action") in ("engine_running", "engine_stopped", "idle_stopped", "crash_engine"):
+                        phase = "stage_" + request["action"]
+                    self.action(request)
+                phase = "census"
                 self.stop.wait(.1)
             if not self.stop.is_set():
                 phase = "deadline"
@@ -991,7 +1041,7 @@ def finite_receipt_valid(row, gib):
                 or type(process["uid"]) is not int or process["uid"] != os.getuid()
                 or type(process["start_ticks"]) is not int or process["start_ticks"] <= 0
                 or not isinstance(process["exe_sha256"], str) or not re.fullmatch("[0-9a-f]{64}", process["exe_sha256"])
-                or process["role"] not in ("runtime", "helper", "guard", "model_provider", "llama_server", "other")):
+                or process["role"] not in ("runtime", "helper", "model_provider", "llama_server", "other")):
             return False
         seen[process["pid"]] = process
     if (seen.get(runtime, {}).get("role") != "runtime" or seen.get(helper, {}).get("role") != "helper"
@@ -1002,7 +1052,7 @@ def finite_receipt_valid(row, gib):
         return False
     for process in processes:
         role = process["role"]
-        expected = (row.get("installed_model_provider_sha256") if role in ("guard", "model_provider") else
+        expected = (row.get("installed_model_provider_sha256") if role == "model_provider" else
                     installed_engine.get("executable_sha256") if role == "llama_server" else process["exe_sha256"])
         if process["exe_sha256"] != expected:
             return False
@@ -1028,7 +1078,7 @@ def finite_receipt_valid(row, gib):
         return (row.get("results", {}).get("memory_refusal") == "passed"
                 and row.get("results", {}).get("finite_home_recovery") == "passed"
                 and actions == []
-                and not any(value.get("role") in ("guard", "llama_server") for value in finite.get("processes", [])))
+                and not any(value.get("role") == "llama_server" for value in finite.get("processes", [])))
     return (all(row.get("results", {}).get(name) == "passed" for name in
                 ("model_busy", "model_stop", "model_stop_recovery", "model_idle_release", "model_idle_recovery",
                  "model_engine_crash", "model_crash_recovery", "finite_home_recovery"))
@@ -1066,6 +1116,15 @@ def engine_paths(data):
     info = component["platforms"][platform]
     bundle = data / UPSTREAM["relative"](info["install_path"])
     return platform, component, info, bundle
+
+
+def is_installed_native(path, data):
+    return any(path.is_relative_to(data / name) for name in ("bin", "libexec"))
+
+
+def installed_engine_artifact(data):
+    _, _, info, bundle = engine_paths(data)
+    return (bundle / info["binary_path"]).resolve(), engine_receipt(data)["executable_sha256"]
 
 
 def engine_receipt(data):
@@ -1269,10 +1328,12 @@ def serve_as_seed(data):
         path.mkdir(mode=0o700, exist_ok=True)
 
 
-def sign_fixture_install(home, data, bundle_cid_bin=None):
+def sign_fixture_install(home, data, bundle_cid_bin=None, *, package_documents=False):
     """Bind this journey's final component bytes to its disposable publisher."""
     command = [sys.executable, str(Path(__file__).with_name("holder-canary-fixture.py")),
                "sign-install", str(home), str(data), str(data / "bin/elastos"), "--freeze-installed"]
+    if package_documents:
+        command.append("--package-documents")
     if bundle_cid_bin is not None:
         command.extend(["--bundle-cid-bin", str(bundle_cid_bin)])
     subprocess.run(command, check=True, timeout=60)
@@ -1335,9 +1396,10 @@ def consumer_root_block(data, cid):
 
 class RepairRuntime:
     """Own the installed Home and its one deliberate interrupted-Get restart."""
-    def __init__(self, home, data, address, environment, evidence=None):
+    def __init__(self, home, data, address, environment, *, provider_sha, evidence=None):
         self.home, self.data, self.address, self.environment = home, data, address, environment
         self.evidence = evidence
+        self.provider_sha = provider_sha
         self.control = home / "repair-control"
         self.control.mkdir(mode=0o700)
         self.log = (home / "journey-runtime.private.log").open("wb")
@@ -1383,24 +1445,40 @@ class RepairRuntime:
         deadline = time.monotonic() + 20
         while time.monotonic() < deadline and not self.stop.is_set():
             rows = owned_processes(process_rows(), self.pid, self.data)
-            engines = [(pid, row) for pid, row in rows.items() if row["role"] == "llama_server"]
-            if len(engines) == 1:
-                pid, engine = engines[0]
-                guard = rows.get(engine["ppid"])
-                provider = rows.get(guard["ppid"]) if guard else None
-                if not guard or guard["role"] != "guard" or not provider or provider["role"] != "model_provider" or provider["ppid"] != self.pid:
-                    raise RuntimeError("repair journey requires the production guard chain")
+            if any(row["role"] == "guard" for row in rows.values()):
+                raise RuntimeError("repair journey observed retired guard process")
+            providers = [pid for pid, row in rows.items() if row["role"] == "model_provider"]
+            if any(row["ppid"] in providers for row in rows.values()):
+                raise RuntimeError("repair journey model-provider owns a child process")
+            engines = [pid for pid, row in rows.items() if row["role"] == "llama_server"]
+            if len(engines) > 1:
+                raise RuntimeError("repair journey observed a second local engine")
+            if engines:
+                pid, = engines
+                if rows[pid]["ppid"] != self.pid:
+                    raise RuntimeError("repair journey engine parent differs")
+                if len(providers) != 1 or rows[providers[0]]["ppid"] != self.pid:
+                    raise RuntimeError("repair journey model-provider parent differs")
                 native, fds = [], {}
                 try:
-                    for member, role in ((pid, "llama_server"), (engine["ppid"], "guard"), (guard["ppid"], "model_provider")):
+                    for member, role in ((pid, "llama_server"), (providers[0], "model_provider")):
                         row = linux_process_identity(member)
-                        if member != guard["ppid"]:
+                        if row["uid"] != os.getuid() or row["parent"] != self.pid:
+                            raise RuntimeError("repair journey native process ownership differs")
+                        if member == pid:
                             fds[member] = os.pidfd_open(member, 0)
                             if pidfd_exited(fds[member]) or not same_process(row, linux_process_identity(member)):
                                 raise RuntimeError("repair journey native process changed during pidfd binding")
-                        expected = digest(self.data / "bin/model-provider") if member != pid else engine_receipt(self.data)["executable_sha256"]
-                        if digest(Path(row["executable"])) != expected or not same_process(row, linux_process_identity(member)):
+                            path, expected = installed_engine_artifact(self.data)
+                        else:
+                            path = (self.data / "bin/model-provider").resolve()
+                            expected = self.provider_sha
+                        if (row["executable"] != str(path) or not is_installed_native(path, self.data)
+                                or digest(path) != expected):
                             raise RuntimeError("repair journey native artifact binding differs")
+                        latest = linux_process_identity(member)
+                        if not same_process(row, latest) or latest["parent"] != self.pid:
+                            raise RuntimeError("repair journey native process ownership differs")
                         native.append({"role": role, "pid": member, "start_ticks": row["start_ticks"], "exe_sha256": expected})
                 except BaseException:
                     for fd in fds.values():
@@ -1408,7 +1486,7 @@ class RepairRuntime:
                     raise
                 self.engine_fds = fds
                 self.record["native_processes"] = native
-                return {"engine_pid": pid, "engine_start_ticks": native[0]["start_ticks"], "production_guard": True}
+                return {"engine_pid": pid, "engine_start_ticks": native[0]["start_ticks"], "runtime_owned_engine": True}
             time.sleep(.05)
         raise RuntimeError("repair journey engine deadline")
 
@@ -1472,13 +1550,12 @@ class RepairRuntime:
         previous, phase = 0, "control_request"
         try:
             while not self.stop.wait(.05):
-                try:
-                    request = private_json(self.control / "request.json")
-                except FileNotFoundError:
+                request = take_private_json(self.control / "request.json")
+                if request is NO_PRIVATE_JSON:
                     continue
-                if request.get("id") == previous:
-                    continue
-                if set(request) != {"id", "action"} or request["id"] != previous + 1 or len(self.record["actions"]) >= 4:
+                if (not isinstance(request, dict) or set(request) != {"id", "action"}
+                        or type(request["id"]) is not int or request["id"] != previous + 1
+                        or len(self.record["actions"]) >= 4):
                     raise RuntimeError("repair journey control binding differs")
                 action = request["action"]
                 if action not in ("engine_running", "engine_stopped", "restart_get") or action in self.record["actions"]:
@@ -1569,8 +1646,9 @@ def run(home, data, evidence, model=True, carrier=False, memory_gib=0, repair=Fa
     assert receipt["runtime"]["built_sha256"] == receipt["runtime"]["installed_sha256"]
     assert "sha256:" + digest(data / "components.json") == receipt["components_sha256"]
     manifest = json.loads((data / "components.json").read_text())
-    provider_sha = digest(data / "bin/model-provider")
-    assert "sha256:" + provider_sha == manifest["external"]["model-provider"]["platforms"][receipt["platform"]]["checksum"]
+    provider_checksum = manifest["external"]["model-provider"]["platforms"][receipt["platform"]]["checksum"]
+    assert provider_checksum == "sha256:" + digest(data / "bin/model-provider")
+    provider_sha = provider_checksum.removeprefix("sha256:")
     record = {"candidate": candidate, "source_tree": source_tree,
               "installed_runtime_sha256": runtime_sha, "installation_receipt_sha256": digest(data / "receipts/source-home-installation.json"),
               "installed_model_provider_sha256": provider_sha,
@@ -1631,7 +1709,7 @@ def run(home, data, evidence, model=True, carrier=False, memory_gib=0, repair=Fa
     try:
         if repair:
             repair_runtime = RepairRuntime(home, data, f"127.0.0.1:{number}", environment,
-                                              evidence=evidence / "installed-journeys.json")
+                                           provider_sha=provider_sha, evidence=evidence / "installed-journeys.json")
             child = repair_runtime
         elif memory_gib:
             finite = FiniteRuntime(home, data, f"127.0.0.1:{number}", environment, memory_gib)
@@ -1807,6 +1885,15 @@ def fresh_fixture(home, data, destination, include_engine=True):
     shutil.copy2(data / "components.json", target / "components.json")
     (target / "config.toml").write_text("dev_mode = true\ntrusted_keys = []\n")
     return target
+
+
+def prepare_documents_fixture(home, data, destination):
+    """Keep the source receipt intact and sign Documents only in its journey copy."""
+    copied = fresh_fixture(home, data, destination, include_engine=False)
+    receipt = json.loads((copied / "receipts/source-home-installation.json").read_text())
+    assert receipt["components_sha256"] == "sha256:" + digest(copied / "components.json")
+    sign_fixture_install(destination, copied, package_documents=True)
+    return copied
 
 
 def installed_message_identity(data, repo=None):
@@ -2388,17 +2475,7 @@ def two_home_messages(home_build, evidence, network="same-host", fixture_root=No
                 if time.monotonic() >= next_census:
                     remember_message_processes(browser, browser_processes, "--two-home-fixture=" + str(control))
                     next_census = time.monotonic() + 1
-                request = control / "request.json"
-                if request.exists():
-                    value = private_json(request)
-                    if value["id"] > last:
-                        assert value["id"] == last + 1 and value["action"] in actions
-                        reply = actions[value["action"]]() or {}
-                        # The browser half exchanges messages only after the Homes have their peers back.
-                        if value["action"] in entered:
-                            prove(entered[value["action"]])
-                        last = value["id"]
-                        private_json(control / "response.json", {"id": last, "status": "passed", **reply})
+                last = handle_two_home_request(control, last, actions, entered, prove)
                 time.sleep(.1)
             observed = json.loads((evidence / "two-home-ui.json").read_text())
             for name, exchange in observed.pop("exchanges", {}).items():

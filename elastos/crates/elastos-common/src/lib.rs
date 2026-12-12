@@ -1,5 +1,6 @@
 //! Common types and utilities for ElastOS
 
+pub mod access_proof;
 pub mod browser_protocol;
 #[cfg(unix)]
 pub mod browser_vm_seed;
@@ -18,10 +19,12 @@ pub mod chat_protocol;
 mod cid_form;
 pub mod collaboration_protocol;
 mod did_shape;
+pub mod document_model;
 pub mod elf_needed;
 mod error;
 mod free_space;
 pub mod host_memory;
+pub mod local_engine;
 pub mod localhost;
 mod manifest;
 #[cfg(unix)]
@@ -39,6 +42,7 @@ pub mod test_fixtures;
 pub mod timestamp;
 mod types;
 
+pub use access_proof::{AccessProof, AccessProofError};
 pub use cid_form::cid_form;
 pub use did_shape::{parse_did_shape, DidShape, DidShapeError, MAX_DID_LEN};
 pub use error::{ElastosError, Result};

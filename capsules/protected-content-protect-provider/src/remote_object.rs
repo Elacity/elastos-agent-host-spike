@@ -8,7 +8,7 @@ use elastos_protected_content_contracts::{
     CanonicalContract, ClearPartIndexV1, ContentAccessIdV1, Digest32, EncryptedContentIdentityV1,
     MintPieceAadV1, NodePublicKey, PoolDidV1, RuntimeOperationIssuerKeyV1,
     SealSessionAttestationV1, SignedMintRequestV1, SignedPoolDescriptorAnyV1,
-    DEFAULT_MAX_SEALS_PER_SEALER_V1, MAX_SIGNED_POOL_DESCRIPTOR_BYTES_V1,
+    DEFAULT_MAX_SEALS_PER_SEALER_V1, MAX_SIGNED_POOL_DESCRIPTOR_BYTES_V1, RIGHTS_CLOCK_SKEW_SECS,
     SEAL_PIECE_MAX_CLEAR_BYTES, SEAL_PIECE_OVERHEAD_BYTES,
 };
 use elastos_protected_content_custody::{CustodyError, RemoteObjectSealerV1, RemoteSealedObjectV1};
@@ -427,8 +427,11 @@ impl PrivateRemoteUploads {
                 upload.statement.seal_session_id == session_id
                     && upload.endpoint == endpoint
                     && upload.kind == kind
-                    && now >= upload.statement.issued_at
-                    && now < upload.statement.expires_at
+                    && session_window_active(
+                        upload.statement.issued_at,
+                        upload.statement.expires_at,
+                        now,
+                    )
             })
             .ok_or(CustodyError::BindingMismatch("remote_object_session"))
     }
@@ -719,13 +722,16 @@ impl<W: Read + Write + Seek> RemoteObjectReceiverV1<W> {
     fn check_session(&self, peer: &str, session: [u8; 16], now: u64) -> Result<(), CustodyError> {
         if peer != self.owner
             || session != self.attestation.seal_session_id
-            || now < self.attestation.issued_at
-            || now >= self.attestation.expires_at
+            || !session_window_active(self.attestation.issued_at, self.attestation.expires_at, now)
         {
             return Err(CustodyError::BindingMismatch("remote_object_session"));
         }
         Ok(())
     }
+}
+
+fn session_window_active(issued_at: u64, expires_at: u64, now: u64) -> bool {
+    now.saturating_add(RIGHTS_CLOCK_SKEW_SECS) >= issued_at && now < expires_at
 }
 
 fn check_owner(
@@ -823,6 +829,231 @@ mod tests {
     use elastos_protected_content_custody::seal_mint_piece_v1;
 
     use super::*;
+
+    fn clock_request(issued_at: u64) -> (SignedPoolDescriptorAnyV1, SignedMintRequestV1) {
+        let now = 2_000_000_000;
+        let bundle = pool_bundle(pool_custody_key, now);
+        let descriptor = pool_descriptor_signed_by(&bundle, 1, now, POOL_AUTHORITY_SEED).into();
+        let request = MintRequestV1 {
+            pool: pool_did(),
+            epoch: bundle.epoch_identity().unwrap(),
+            minter_issuer: runtime_issuer(POOL_AUTHORITY_SEED),
+            content_access_id: ContentAccessIdV1::new([0x41; 16]).unwrap(),
+            clear_layout: ClearLayoutV1::Object {
+                content_type: "application/octet-stream".into(),
+                length: 1,
+            },
+            request_nonce: [0x42; 16],
+            issued_at,
+            expires_at: issued_at + 60,
+        };
+        let signature = signing_key(POOL_AUTHORITY_SEED)
+            .sign(&request.canonical_bytes().unwrap())
+            .to_bytes();
+        (
+            descriptor,
+            SignedMintRequestV1::new(request, signature).unwrap(),
+        )
+    }
+
+    fn assert_session_lost<T>(result: Result<T, CustodyError>) {
+        assert!(matches!(
+            result,
+            Err(CustodyError::BindingMismatch("remote_object_session"))
+        ));
+    }
+
+    #[test]
+    fn private_remote_uploads_clock_window() {
+        use elastos_protected_content_contracts::CustodyEnvelopeV1;
+
+        let now = 2_000_000_000;
+        for ahead in [3, RIGHTS_CLOCK_SKEW_SECS, RIGHTS_CLOCK_SKEW_SECS + 1] {
+            let (descriptor, request) = clock_request(now + ahead);
+            let command = OpenRemoteObjectSealRequestV1::OpenRemoteObjectSeal {
+                endpoint: "did:key:zMinter".into(),
+                minter_issuer: *request.statement().minter_issuer.as_bytes(),
+                sealer_node: *node_public_key(1).as_bytes(),
+                descriptor: descriptor.canonical_bytes().unwrap(),
+                mint_request: request.canonical_bytes().unwrap(),
+            };
+            let mut uploads = PrivateRemoteUploads::default();
+            let opened = uploads.open(command, true, now);
+            if ahead > RIGHTS_CLOCK_SKEW_SECS {
+                assert!(opened.is_err());
+                continue;
+            }
+            let opened = opened.unwrap();
+            let statement =
+                SealSessionAttestationV1::from_canonical_bytes(&opened.statement).unwrap();
+            assert_eq!(statement.issued_at, now + ahead);
+            let id = statement.seal_session_id;
+            let aad = MintPieceAadV1 {
+                mint_request_hash: request.canonical_hash().unwrap(),
+                part: ClearPartIndexV1::ObjectChunk { index: 0 },
+                piece: 0,
+                piece_count: 1,
+            };
+            let sealed =
+                seal_mint_piece_v1(&statement.seal_session_public_key, &aad, b"x").unwrap();
+            let transfer =
+                |sequence, transfer| TransferRemoteObjectSealRequestV1::TransferRemoteObjectSeal {
+                    endpoint: "did:key:zMinter".into(),
+                    session_id: id,
+                    sequence,
+                    transfer,
+                };
+            let part = || RemoteObjectSealTransferV1::Part {
+                part: aad.part,
+                piece: 0,
+                piece_count: 1,
+                part_clear_sha256: Sha256::digest(b"x").into(),
+                sealed: base64::engine::general_purpose::STANDARD.encode(&sealed),
+            };
+            let finalize =
+                |hash, bytes| FinalizeRemoteObjectSealRequestV1::FinalizeRemoteObjectSeal {
+                    endpoint: "did:key:zMinter".into(),
+                    session_id: id,
+                    sequence: 2,
+                    ciphertext_sha256: hash,
+                    ciphertext_bytes: bytes,
+                };
+            // Check the opened session itself after a clock step back, and at expiry.
+            for invalid_now in [
+                statement.issued_at - RIGHTS_CLOCK_SKEW_SECS - 1,
+                statement.expires_at,
+            ] {
+                assert_session_lost(
+                    uploads.transfer(transfer(1, RemoteObjectSealTransferV1::Resume), invalid_now),
+                );
+                assert_session_lost(uploads.transfer(transfer(1, part()), invalid_now));
+                assert_session_lost(uploads.finalize(finalize([1; 32], 1), invalid_now));
+            }
+            let resumed = uploads
+                .transfer(transfer(1, RemoteObjectSealTransferV1::Resume), now)
+                .unwrap();
+            assert_eq!(resumed.last_protected, None);
+            let reply = uploads.transfer(transfer(2, part()), now).unwrap();
+            assert_eq!(reply.last_protected, Some(aad.part));
+            let mut ciphertext = opened.framed_header;
+            ciphertext.extend(
+                base64::engine::general_purpose::STANDARD
+                    .decode(reply.framed_chunk.unwrap())
+                    .unwrap(),
+            );
+            let identity = EncryptedContentIdentityV1::new(
+                Digest32::new(Sha256::digest(&ciphertext).into()),
+                ciphertext.len() as u64,
+            )
+            .unwrap();
+            let reply = uploads
+                .finalize(
+                    finalize(
+                        *identity.ciphertext_sha256().as_bytes(),
+                        ciphertext.len() as u64,
+                    ),
+                    now,
+                )
+                .unwrap();
+            let envelope =
+                CustodyEnvelopeV1::from_canonical_bytes(&reply.custody_envelope).unwrap();
+            assert_eq!(envelope.manifest().encrypted_content(), &identity);
+        }
+    }
+
+    #[test]
+    fn remote_object_receiver_clock_window() {
+        let now = 2_000_000_000;
+        let owner = "did:key:zMinter";
+        let issuer = runtime_issuer(POOL_AUTHORITY_SEED);
+        let base64 = base64::engine::general_purpose::STANDARD;
+        for ahead in [3, RIGHTS_CLOCK_SKEW_SECS, RIGHTS_CLOCK_SKEW_SECS + 1] {
+            let (descriptor, request) = clock_request(now + ahead);
+            let frame = serde_json::to_vec(&RemoteSealOpenFieldsV1 {
+                mint_request: base64.encode(request.canonical_bytes().unwrap()),
+                descriptor: base64.encode(descriptor.canonical_bytes().unwrap()),
+            })
+            .unwrap();
+            let mut uploads = RemoteObjectUploadsV1::new(pool_did(), node_public_key(1));
+            let opened = uploads.open_wire(owner, issuer, &descriptor, &frame, now, || {
+                Ok(Cursor::new(Vec::new()))
+            });
+            if ahead > RIGHTS_CLOCK_SKEW_SECS {
+                assert!(opened.is_err());
+                continue;
+            }
+            let statement = opened.unwrap();
+            assert_eq!(statement.issued_at, now + ahead);
+            let id = statement.seal_session_id;
+            let aad = MintPieceAadV1 {
+                mint_request_hash: request.canonical_hash().unwrap(),
+                part: ClearPartIndexV1::ObjectChunk { index: 0 },
+                piece: 0,
+                piece_count: 1,
+            };
+            let hash = Digest32::new(Sha256::digest(b"x").into());
+            let sealed =
+                seal_mint_piece_v1(&statement.seal_session_public_key, &aad, b"x").unwrap();
+            let session = serde_json::to_vec(&RemoteSealSessionFieldsV1 {
+                seal_session_id: hex::encode(id),
+            })
+            .unwrap();
+            // Keep the receiver so expiry is checked directly, before collection expiry removes it.
+            let receiver = uploads.sessions.first_mut().unwrap();
+            for invalid_now in [
+                statement.issued_at - RIGHTS_CLOCK_SKEW_SECS - 1,
+                statement.expires_at,
+            ] {
+                assert_session_lost(receiver.upload(owner, id, &aad, hash, &sealed, invalid_now));
+                assert_session_lost(receiver.resume(owner, id, invalid_now));
+                assert_session_lost(receiver.finish(owner, id, invalid_now));
+            }
+            assert_session_lost(uploads.session(
+                owner,
+                id,
+                statement.issued_at - RIGHTS_CLOCK_SKEW_SECS - 1,
+            ));
+            let receiver = uploads.session(owner, id, now).unwrap();
+            assert_eq!(
+                receiver
+                    .resume_wire(owner, &session, now)
+                    .unwrap()
+                    .last_acked,
+                None
+            );
+            let part = serde_json::to_vec(&RemoteSealPartFieldsV1 {
+                seal_session_id: hex::encode(id),
+                part: aad.part,
+                piece: 0,
+                piece_count: 1,
+                part_clear_sha256: hex::encode(hash.as_bytes()),
+                sealed: base64.encode(&sealed),
+            })
+            .unwrap();
+            assert_eq!(
+                receiver.upload_wire(owner, &part, now).unwrap().last_acked,
+                Some(aad.part)
+            );
+            assert_eq!(
+                receiver
+                    .resume_wire(owner, &session, now)
+                    .unwrap()
+                    .last_acked,
+                Some(aad.part)
+            );
+            let expected = staged_identity(&mut receiver.staged, receiver.staged_bytes).unwrap();
+            assert_eq!(
+                receiver
+                    .finish_wire(owner, &session, now)
+                    .unwrap()
+                    .custody_envelope
+                    .manifest()
+                    .encrypted_content(),
+                &expected
+            );
+            assert_session_lost(uploads.session(owner, id, statement.expires_at));
+        }
+    }
 
     #[test]
     fn remote_object_uploads_replay_open_for_the_same_peer_even_at_capacity() {

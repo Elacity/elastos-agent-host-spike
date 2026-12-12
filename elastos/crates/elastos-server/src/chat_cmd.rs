@@ -1832,8 +1832,7 @@ fn return_to_home_if_requested(data_dir: &Path, home_requested: bool) -> anyhow:
     if std::env::var("ELASTOS_PARENT_SURFACE").ok().as_deref() == Some("home") {
         return Ok(());
     }
-    let exe = std::env::current_exe()?;
-    let admitted = elastos_server::binaries::checked_running_runtime(data_dir, &exe)?;
+    let admitted = elastos_server::binaries::checked_running_runtime(data_dir)?;
     let prepared = admitted.prepare()?;
     let mut command = std::process::Command::new(prepared.exec_path());
     command.arg("home");

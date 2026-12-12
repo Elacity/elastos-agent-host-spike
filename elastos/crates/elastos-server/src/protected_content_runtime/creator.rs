@@ -3491,12 +3491,18 @@ pub struct RemoteSealedPublication {
 }
 
 impl RemoteSealedPublication {
+    /// The completion statement for the seal session this node attested.
+    /// `session_opened_at` is that attestation's `issued_at`. The minter's
+    /// clock may run up to the allowed skew ahead of this node, so the session
+    /// can start after `now`; the completion closes the session and never
+    /// starts before it. The checks here keep the actual reading `now`.
     pub fn prepare_completion(
         &self,
         descriptor: &elastos_protected_content_contracts::SignedPoolDescriptorAnyV1,
         request: &elastos_protected_content_contracts::SignedMintRequestV1,
         sealer: NodePublicKey,
         now: u64,
+        session_opened_at: u64,
     ) -> anyhow::Result<elastos_protected_content_contracts::SealCompletedV1> {
         use elastos_protected_content_contracts::{ClearLayoutV1, SealCompletedV1};
 
@@ -3549,7 +3555,7 @@ impl RemoteSealedPublication {
             package_cid: self.availability.content_cid().to_string(),
             file_cids: self.file_cids.clone(),
             availability_receipt: self.availability_receipt.clone(),
-            completed_at: now,
+            completed_at: now.max(session_opened_at),
         })
     }
 }

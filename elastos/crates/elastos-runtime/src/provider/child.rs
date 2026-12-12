@@ -9,46 +9,117 @@ use elastos_provider_fence::ForkChild;
 use std::os::fd::OwnedFd;
 
 /// Runtime constructs this only after admission and directory checks.
-/// This seam has no model or engine caller in this slice.
+/// Runtime may supply an engine plan in place of the provider storage renderer.
 pub struct ChildSpec<'a> {
+    pub(super) model: Option<&'a super::model_plan::ModelInputs>,
+    pub(super) engine: Option<(
+        &'a elastos_common::ProviderAuthority,
+        &'a super::engine_plan::EngineInputs,
+        &'a super::engine_plan::StagedLibraries,
+        std::os::fd::BorrowedFd<'a>,
+    )>,
     pub(super) root: CheckedDirectory<'a>,
     pub(super) provider: RuntimeProviderId,
     pub(super) admitted: AdmittedRights,
     pub(super) executable: CheckedExecutable,
-    #[cfg(any(
-        test,
-        all(
-            not(elastos_unsupported_os_check),
-            any(
-                target_os = "macos",
-                all(
-                    target_os = "linux",
-                    any(target_arch = "x86_64", target_arch = "aarch64")
-                )
-            )
-        )
-    ))]
     pub(super) args: Vec<std::ffi::CString>,
     pub(super) stdio: ChildStdio,
 }
 
 pub(super) struct Started {
     pub launched: Launched,
+    pub network: super::engine_plan::NetworkIsolation,
     #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
     pub owner: OwnerGuard,
 }
 
 /// The process handle owns termination; its background task owns waitpid.
 pub struct Child {
+    #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
+    stop_channel: std::sync::Arc<std::sync::Mutex<Option<std::fs::File>>>,
     pub process: ForkChild,
+    pub payload_generation: (u32, u64),
+    /// Linux engines start only with a confirmed private network namespace.
+    /// Runtime confirms private Linux network isolation before accepting an engine.
+    pub network: super::engine_plan::NetworkIsolation,
     pub to_child: OwnedFd,
     pub from_child: OwnedFd,
 }
 
+impl Child {
+    #[cfg(test)]
+    pub(super) fn with_test_reaper(process: ForkChild, payload_generation: (u32, u64)) -> Self {
+        let null = std::fs::File::open("/dev/null").unwrap();
+        Self {
+            #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
+            stop_channel: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            process,
+            payload_generation,
+            network: Default::default(),
+            to_child: null.try_clone().unwrap().into(),
+            from_child: null.into(),
+        }
+    }
+
+    /// The watcher retains its one reap on macOS; Linux signals its owned child.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn request_stop(&self) {
+        #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
+        self.stop_channel
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take();
+        #[cfg(not(all(target_os = "macos", not(elastos_unsupported_os_check))))]
+        self.process.signal_kill();
+    }
+}
+
+#[cfg(test)]
+thread_local! { pub(in crate::provider) static CHECKED_STARTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+#[cfg(test)]
+fn note_checked_start() {
+    CHECKED_STARTS.with(|starts| starts.set(starts.get() + 1));
+}
+#[cfg(not(test))]
+fn note_checked_start() {}
+
 pub fn start(spec: ChildSpec<'_>) -> Result<Child, String> {
     tokio::runtime::Handle::try_current()
         .map_err(|_| "child start refused: a Runtime reaper is required")?;
+    if let Some(inputs) = spec.model {
+        inputs.check()?;
+    }
+    if let Some((_, inputs, _, _)) = spec.engine {
+        super::engine_plan::socket_path(&inputs.bind_dir)?;
+    }
+    note_checked_start();
     let started = os_entry::start_generic_child(spec)?;
+    let network = started.network;
+    #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
+    let payload_generation = {
+        let (pid, birth) = started
+            .owner
+            .child
+            .ok_or("child start refused: payload generation unavailable")?;
+        (pid.get() as u32, birth)
+    };
+    #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
+    let stop_channel = started.owner.pipe.clone();
+    #[cfg(all(
+        any(target_os = "macos", target_os = "linux"),
+        not(all(target_os = "macos", not(elastos_unsupported_os_check)))
+    ))]
+    let payload_generation = {
+        let pid = started.launched.pid as u32;
+        let Some(birth) = super::local_model_broker::process_birth(pid) else {
+            drop(ForkChild::start_with_guard(started.launched.pid, started));
+            return Err("child start refused: payload generation unavailable".into());
+        };
+        (pid, birth)
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let payload_generation = (0, 0);
     #[cfg(all(
         not(elastos_unsupported_os_check),
         any(target_os = "linux", target_os = "macos")
@@ -64,7 +135,11 @@ pub fn start(spec: ChildSpec<'_>) -> Result<Child, String> {
     let process = ForkChild::start_with_guard(started.launched.pid, guard)
         .map_err(|error| error.to_string())?;
     Ok(Child {
+        #[cfg(all(target_os = "macos", not(elastos_unsupported_os_check)))]
+        stop_channel,
         process,
+        payload_generation,
+        network,
         to_child: started.launched.to_child,
         from_child: started.launched.from_child,
     })
@@ -107,6 +182,10 @@ pub(in crate::provider) mod tests {
         },
         path::{Path, PathBuf},
     };
+
+    /// The fence's reap hold is one process-wide slot, so its tests take turns.
+    pub(in crate::provider) static REAP_HOLD_LOCK: tokio::sync::Mutex<()> =
+        tokio::sync::Mutex::const_new(());
 
     #[test]
     fn watch_reexec_fixture() {
@@ -340,6 +419,8 @@ int main(int argc, char **argv) {
                 Sha256::digest(std::fs::read(&self.executable).unwrap())
             );
             ChildSpec {
+                model: None,
+                engine: None,
                 root: CheckedDirectory {
                     path: &self.root,
                     dev: meta.dev(),
@@ -637,6 +718,44 @@ int main(int argc, char **argv) {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn model_child_executes_verified_installed_inode() {
+        let mut fixture = Fixture::new();
+        let base = std::fs::canonicalize(fixture.dir.path()).unwrap();
+        std::fs::create_dir(base.join("bin")).unwrap();
+        let installed = base.join("bin/model-provider");
+        std::fs::rename(&fixture.executable, &installed).unwrap();
+        fixture.executable = installed.clone();
+        let config = super::super::bridge::ProviderConfig {
+            base_path: base.to_str().unwrap().into(),
+            extra: serde_json::json!({"journal_dir":base.join("providers/model-provider/journal")}),
+            ..Default::default()
+        };
+        let inputs = super::super::model_plan::ModelInputs::new(&config, Vec::new()).unwrap();
+        let mut spec = fixture.spec();
+        spec.provider = RuntimeProviderId::Model;
+        spec.admitted = super::super::rights::admit_runtime_grant(RuntimeProviderId::Model);
+        spec.root = inputs.root();
+        spec.model = Some(&inputs);
+        spec.args.push(CString::new("stay").unwrap());
+        let mut child = start(spec).unwrap();
+        wait_ready(&child.from_child);
+        let actual =
+            std::fs::read_link(format!("/proc/{}/exe", child.process.pid().get())).unwrap();
+        child.request_stop();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            child.process.status_mut(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        child.process.mark_reaped();
+        assert_eq!(actual, std::fs::canonicalize(installed).unwrap());
+        assert!(!base.join("provider-copies").exists());
+    }
+
     #[tokio::test]
     async fn changed_digest_and_stale_directory_refuse_before_pid() {
         let fixture = Fixture::new();
@@ -654,7 +773,11 @@ int main(int argc, char **argv) {
         assert!(error.contains("checked directory"), "{error}");
     }
 
-    #[cfg(all(target_os = "linux", not(elastos_unsupported_os_check)))]
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     #[tokio::test]
     async fn missing_landlock_and_old_abi_refuse_before_launch() {
         let fixture = Fixture::new();

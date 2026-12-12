@@ -192,7 +192,10 @@ pub(crate) const NOT_AN_AGENT: &str =
 pub(crate) fn walk_launch(capsule_dir: &Path) -> anyhow::Result<WalkedLaunch> {
     let mut report = elastos_bundle_identity::WalkReport::default();
     let bundle = checked_bundle_within_reported(capsule_dir, BUNDLE_WALK_BUDGET, &mut report)
-        .map_err(|refusal| anyhow::anyhow!("walk the launching capsule: {refusal}"))?;
+        .map_err(|refusal| {
+            let message = format!("walk the launching capsule: {refusal}");
+            anyhow::Error::new(crate::bundle_admission::walk_refusal(refusal)).context(message)
+        })?;
     let manifest_bytes = bundle
         .entry(MANIFEST_FILE)
         .ok_or_else(|| anyhow::anyhow!("the launching capsule has no manifest"))?;
