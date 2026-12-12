@@ -92,6 +92,86 @@ async fn home_launch_refuses_installed_capsule_without_signed_records() {
     );
 }
 
+#[cfg(unix)]
+async fn home_launch_refusal_before_token(
+    state: GatewayState,
+    target: &str,
+    expected: StatusCode,
+) -> Value {
+    let data = state.data_dir.clone();
+    let token = granted_home_app_token(&data);
+    let signatures = super::gateway_home_token::home_launch_signature_calls_for_test;
+    let before = signatures(&data);
+    let response = gateway_router(state)
+        .oneshot(
+            test_browser_request("localhost:61180", "http://localhost:61180")
+                .method("POST")
+                .uri("/api/apps/home/launch")
+                .header("x-elastos-home-token", token)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "target": target }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), expected, "{target}");
+    assert_eq!(signatures(&data), before, "{target} signed a launch token");
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn home_launch_refuses_local_app_and_viewer_outside_the_signed_release() {
+    for (target, local) in [
+        (LIBRARY_CAPSULE_ID, LIBRARY_CAPSULE_ID),
+        ("gba-ucity", GBA_EMULATOR_CAPSULE_ID),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let data = home.path();
+        let state = test_state_without_source_mode(data);
+        // The game is signed. Its viewer and the standalone app are local only.
+        crate::setup::release_closure_tests::sign_installed_route_capsules(data, &["gba-ucity"]);
+        assert!(data
+            .join("capsules")
+            .join(local)
+            .join("capsule.json")
+            .is_file());
+        assert!(!crate::setup::capsule_component_has_release_identity(
+            data, local
+        ));
+        let refusal = home_launch_refusal_before_token(state, target, StatusCode::FORBIDDEN).await;
+        assert_eq!(refusal["code"], "capsule_admission_refused");
+        assert!(
+            refusal["error"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("{local} is not in the signed release")),
+            "{refusal}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn home_launch_reports_package_refusal_for_an_unavailable_platform() {
+    let home = tempfile::tempdir().unwrap();
+    let state = test_state_without_source_mode(home.path());
+    activate_test_capsule(home.path(), "unavailable");
+    let refusal =
+        home_launch_refusal_before_token(state, "unavailable", StatusCode::CONFLICT).await;
+    assert_eq!(refusal["code"], "launch_package_refused");
+    assert!(
+        refusal["error"]
+            .as_str()
+            .unwrap()
+            .contains("capsule component 'unavailable' is not available for"),
+        "{refusal}"
+    );
+}
+
 // Real CIDs that pass cid crate validation
 const TEST_CIDV0: &str = "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG";
 const TEST_CIDV1: &str = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";

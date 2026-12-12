@@ -1278,23 +1278,6 @@ pub(super) async fn ensure_home_target_package(
     use anyhow::Context as _;
 
     if !required && !crate::setup::capsule_component_has_release_identity(data_dir, target) {
-        // A local capsule the signed release cannot resolve keeps the runtime
-        // signature and install-record checks. A resolvable member, and a
-        // name with no local tree, still take the shared admission check.
-        #[cfg(unix)]
-        if let Some(pins) = crate::setup::installed_launch_release_pins(data_dir)
-            .map_err(crate::setup::capsule_admission_error)?
-        {
-            let release_member = pins.resolve(target, false).is_ok();
-            let local_capsule = data_dir
-                .join("capsules")
-                .join(target)
-                .join("capsule.json")
-                .is_file();
-            if !release_member && local_capsule {
-                return Ok(());
-            }
-        }
         return crate::setup::verify_installed_launch_closure(data_dir, target)
             .await
             .map_err(crate::setup::capsule_admission_error);
