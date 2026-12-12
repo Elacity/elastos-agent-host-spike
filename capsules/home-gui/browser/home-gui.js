@@ -1,3 +1,4 @@
+import { refuseDocumentsAttachment } from "../home/documents-open-refusal.js";
 import {fitWindowBounds} from './shell-window-geometry.js?v=home-20261101d';
 import {
   desktop,
@@ -71,7 +72,6 @@ import {
 import {
   attachAuthorizedTarget,
   closeWindow,
-  closeDocumentsWindowsBeforeSessionEnd,
   cleanupBeforeUnload,
   configureWindowHooks,
   handleShellResize,
@@ -423,6 +423,9 @@ export function deliverMessageToHomeGuiTargetFrame(target, payload, options = nu
 }
 
 export function openHomeGuiTargetWithPayload(target, payload) {
+  if (target === "documents") {
+    return refuseDocumentsAttachment();
+  }
   let deliveredCount = 0;
   if (deliverMessageToHomeGuiTargetFrame(target, payload, { focus: true })) {
     deliveredCount += 1;
@@ -698,7 +701,7 @@ export function renewHomeGuiFrameAuthority(homeToken, launched, homeOrigin, appl
   let route;
   try { route = new URL(launched?.route, homeOrigin); } catch { return false; }
   if (!entry || entry.targetId !== launched?.target || !frame?.contentWindow
-    || !["chat-room", "people", "documents", "assistant", "library",
+    || !["chat-room", "people", "assistant", "library",
       "creator", "custody", "marketplace", "elacity-player", "elacity-reader"].includes(launched?.target)
     || launched.attach_kind !== "iframe"
     || (launched.launch_status && launched.launch_status !== "launched")
@@ -1122,26 +1125,6 @@ function bindLauncherViewToggle() {
   });
 }
 
-// Lock and sign-out both unload this desktop (Home's host clears the shell
-// frame, home-shell-host.js enterHostAuthGate), so unsaved Documents edits are
-// settled first, while the session still works. Returns whether it went on.
-let sessionEndPending = false;
-async function endHomeSessionAfterDocuments(end) {
-  if (sessionEndPending) {
-    return false;
-  }
-  sessionEndPending = true;
-  try {
-    if (!(await closeDocumentsWindowsBeforeSessionEnd())) {
-      return false;
-    }
-  } finally {
-    sessionEndPending = false;
-  }
-  end();
-  return true;
-}
-
 export function bindHomeGuiInteractions(options = {}) {
   if (homeGuiInteractionsBound) {
     return;
@@ -1217,22 +1200,20 @@ export function bindHomeGuiInteractions(options = {}) {
   });
 
   document.querySelector("#identity-menu-lock")?.addEventListener("click", () => {
-    void endHomeSessionAfterDocuments(() => homeGuiHostActions.requestHomeUnlock?.());
+    homeGuiHostActions.requestHomeUnlock?.();
   });
 
   bindAboutOverlay();
 
   toolbarSignOutButton?.addEventListener("click", () => {
-    void endHomeSessionAfterDocuments(() => {
-      document.body.dataset.homeStatus = "booting";
-      signOut()
-        .catch((error) => {
-          console.error("home-gui sign out failed", error);
-        })
-        .finally(() => {
-          window.location.reload();
-        });
-    });
+    document.body.dataset.homeStatus = "booting";
+    signOut()
+      .catch((error) => {
+        console.error("home-gui sign out failed", error);
+      })
+      .finally(() => {
+        window.location.reload();
+      });
   });
 
   document.querySelector("#toolbar-spotlight")?.addEventListener("click", () => {

@@ -1460,6 +1460,7 @@ fn gateway_router_with_api_url(state: GatewayState, gateway_api_url: String) -> 
         )
         .route("/api/apps/home/summary", get(home_summary))
         .route("/api/apps/home/frame", get(home_v2_frame))
+        .route("/api/apps/home/press", post(home_v2_press))
         .route(
             "/api/apps/home/frame/press",
             post(home_v2_frame_press).layer(axum::extract::DefaultBodyLimit::max(4096)),
@@ -1788,8 +1789,7 @@ fn gateway_router_with_api_url(state: GatewayState, gateway_api_url: String) -> 
         .route(
             "/api/viewers/:viewer/library-object",
             get(super::viewer_gateway::viewer_library_object_get)
-                .post(super::viewer_gateway::viewer_library_object_post)
-                .put(super::viewer_gateway::viewer_library_object_put),
+                .post(super::viewer_gateway::viewer_library_object_post),
         )
         .route(
             "/api/viewers/:viewer/library-roots",
@@ -2103,7 +2103,17 @@ fn home_error_response(err: anyhow::Error) -> Response {
         .or_else(|| appearance_request.map(str::to_string))
         .unwrap_or_else(|| err.to_string());
     let shown = gateway_shown_text("home", text.clone(), &err);
-    if text.contains("home launch token") || text.contains("gateway identity") {
+    if text.contains("home launch token")
+        || text.contains("gateway identity")
+        || text.contains("Home browser request")
+        || text.contains("conflicting Home launch-token")
+        || text.contains("browser request has")
+        || text.contains("auth session grant is not authorized")
+        || text.contains("duplicate Cookie headers")
+        || text.contains("invalid Cookie header")
+        || (text.starts_with("duplicate ") && text.ends_with(" cookies"))
+        || text.contains("request Host header is")
+    {
         return (StatusCode::FORBIDDEN, shown).into_response();
     }
     if text.contains("admin passkey required") {

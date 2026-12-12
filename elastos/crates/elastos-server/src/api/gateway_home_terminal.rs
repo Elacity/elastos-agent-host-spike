@@ -832,7 +832,7 @@ async fn start_home_terminal_session(
         None
     } else {
         Some(
-            crate::binaries::checked_running_runtime(data_dir, FsPath::new(&command_spec.program))
+            crate::binaries::checked_running_runtime(data_dir)
                 .and_then(|runtime| runtime.prepare())
                 .map_err(HomeTerminalStartError::ExecutableRefused)?,
         )
