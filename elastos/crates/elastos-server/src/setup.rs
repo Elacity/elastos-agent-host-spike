@@ -1075,7 +1075,13 @@ pub(crate) fn missing_trusted_source_error() -> anyhow::Error {
 pub(crate) fn installed_release_source(
     data_dir: &Path,
 ) -> anyhow::Result<Option<crate::sources::TrustedSource>> {
-    let sources = crate::sources::load_trusted_sources(data_dir)?;
+    installed_release_source_from(data_dir, crate::sources::load_trusted_sources(data_dir)?)
+}
+
+fn installed_release_source_from(
+    data_dir: &Path,
+    sources: crate::sources::TrustedSourcesConfig,
+) -> anyhow::Result<Option<crate::sources::TrustedSource>> {
     let source = sources.default_source();
     let has_consumed = match fs::symlink_metadata(data_dir.join("installation")) {
         Ok(_) => true,
@@ -1290,7 +1296,9 @@ pub(crate) fn verify_installed_component_catalogue(
     name: &str,
     path: &Path,
 ) -> anyhow::Result<verified_executable::VerifiedExecutable> {
-    let Some(source) = installed_release_source(data_dir)? else {
+    let Some(source) =
+        installed_release_source_from(data_dir, crate::sources::load_catalogue_sources(data_dir)?)?
+    else {
         return verify_installed_component_start(data_dir, name, path);
     };
     let runtime = fs::canonicalize(&source.install_path)?;
@@ -7025,15 +7033,58 @@ fn sync_tree(path: &Path) -> std::io::Result<()> {
 
 #[cfg(unix)]
 pub(crate) fn atomic_write_file(dest: &Path, data: &[u8]) -> anyhow::Result<()> {
-    let (parent, tmp) = sibling_scratch(dest)?;
-    {
-        let mut file = fs::File::create(&tmp)?;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    // One scratch name per call, removed on every failure, so a failed save
+    // never leaves a file that makes the next create_new fail with EEXIST.
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let (parent, base) = sibling_scratch(dest)?;
+    let mut name = base.into_os_string();
+    name.push(format!("-{}", SEQ.fetch_add(1, Ordering::Relaxed)));
+    let tmp = PathBuf::from(name);
+    let written = (|| -> anyhow::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
         file.write_all(data)?;
         file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, dest)?;
+        Ok(())
+    })();
+    if let Err(error) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
     }
-    fs::rename(&tmp, dest)?;
     sync_path(&parent)?;
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod atomic_write_file_tests {
+    use super::atomic_write_file;
+    use std::fs;
+
+    #[test]
+    fn a_failed_write_leaves_no_scratch_and_the_retry_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("manifest.json");
+        // A non-empty directory at the destination makes the rename fail.
+        fs::create_dir(&dest).unwrap();
+        fs::write(dest.join("keep"), b"x").unwrap();
+        assert!(atomic_write_file(&dest, b"first").is_err());
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|n| n.to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "scratch left behind: {leftovers:?}");
+        fs::remove_dir_all(&dest).unwrap();
+        atomic_write_file(&dest, b"second").unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"second");
+    }
 }
 
 #[cfg(windows)]
@@ -7337,6 +7388,18 @@ pub(crate) mod tests {
     use elastos_storage::providers::LocalFSProvider;
     use std::collections::BTreeMap;
     use std::sync::Arc;
+
+    #[test]
+    fn atomic_metadata_publication_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("components.json");
+        atomic_write_file(&path, b"{}").unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+            0o600
+        );
+    }
 
     fn replacement_manifest(targets: &[(&str, &str)]) -> ComponentsManifest {
         let external: serde_json::Map<_, _> = targets

@@ -613,6 +613,14 @@ fn managed_runtime_child_data_dir(child_home: &Path) -> PathBuf {
     managed_runtime_child_data_dir_for_os(child_home, std::env::consts::OS)
 }
 
+#[cfg(unix)]
+pub(crate) fn managed_home_child_data_dir(parent: &Path) -> PathBuf {
+    managed_runtime_child_data_dir(&managed_runtime_child_home_dir(
+        parent,
+        RUNTIME_KIND_MANAGED_HOME,
+    ))
+}
+
 #[cfg(any(unix, test))]
 fn sync_managed_runtime_child_components_manifest(
     parent_data_dir: &Path,
@@ -686,11 +694,20 @@ fn sync_managed_runtime_child_components_manifest(
         std::fs::copy(parent_binary, child_bin_dir.join(name))?;
     }
     match crate::setup::installed_release_source(parent_data_dir)? {
-        Some(source) => crate::installed_release::project_verified_release(
-            parent_data_dir,
-            &child_data_dir,
-            &source,
-        )?,
+        Some(source) => {
+            crate::installed_release::project_verified_release(
+                parent_data_dir,
+                &child_data_dir,
+                &source,
+            )?;
+            #[cfg(unix)]
+            if child_data_dir == managed_home_child_data_dir(parent_data_dir) {
+                crate::installed_release::configure_managed_home_capsule_parent(
+                    parent_data_dir,
+                    &child_data_dir,
+                )?;
+            }
+        }
         None => crate::installed_release::clear_projected_release(&child_data_dir)?,
     }
     Ok(())
@@ -2752,6 +2769,36 @@ mod tests {
             message.contains("No trusted source configured"),
             "{message}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_home_capsule_parent_must_own_child_and_match_projection() {
+        let mut parent = sign_managed_provider_home();
+        let child = sync_managed_child(&parent.data);
+        let resolve = crate::installed_release::verified_managed_home_capsule_parent;
+        assert_eq!(resolve(&child).unwrap(), Some(parent.data.clone()));
+
+        let foreign = sign_managed_provider_home();
+        assert!(
+            crate::installed_release::configure_managed_home_capsule_parent(&foreign.data, &child,)
+                .is_err()
+        );
+
+        let components = parent.data.join("components.json");
+        let mut bytes = std::fs::read(&components).unwrap();
+        bytes.push(b' ');
+        std::fs::write(components, bytes).unwrap();
+        parent.bind_components();
+        assert!(
+            resolve(&child).is_err(),
+            "child projects the previous release"
+        );
+        assert_eq!(sync_managed_child(&parent.data), child);
+        assert_eq!(resolve(&child).unwrap(), Some(parent.data.clone()));
+
+        crate::installed_release::clear_projected_release(&child).unwrap();
+        assert_eq!(resolve(&child).unwrap(), None);
     }
 
     #[cfg(unix)]

@@ -19,6 +19,7 @@ pub mod chat_protocol;
 mod cid_form;
 pub mod collaboration_protocol;
 mod did_shape;
+pub mod document_model;
 pub mod elf_needed;
 mod error;
 mod free_space;
