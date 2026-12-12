@@ -20,6 +20,7 @@ pub(crate) mod capsule_record;
 pub mod carrier;
 #[cfg(test)]
 mod carrier_contract_tests;
+pub mod carrier_module;
 pub mod carrier_service;
 pub mod collaboration_carrier;
 pub mod collaboration_config;

@@ -314,4 +314,5 @@
 # storage and bound execution only. scripts/core-size.py measured 17340 -> 17348.
 # +84 for Carrier-only IP socket rules, confined module startup and bounded
 # replies. python3 scripts/core-size.py measured 17774 -> 17858.
-17858
+# +3 for transferring the confined Carrier bridge to the Runtime peer invoker.
+17861

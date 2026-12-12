@@ -9008,3 +9008,57 @@ async fn provider_install_stage_names_operation_count_limit() {
         .is_empty());
     assert!(home.calls().is_empty());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn carrier_use_preserves_config_until_readmission() -> anyhow::Result<()> {
+    use crate::carrier_module::{
+        select,
+        CarrierCommand::{Install, Use},
+    };
+    use elastos_runtime::provider::ProviderError;
+    let publisher = key(219);
+    let home = Home::trusting(&[&publisher]).await;
+    let data = home.data();
+    fs::create_dir_all(&data)?;
+    let config = data.join("config.toml");
+    let trusted = format!(
+        "trusted_keys = [\"{}\"]\n# preserve bytes on refusal\n",
+        hex::encode(publisher.verifying_key().to_bytes())
+    );
+    fs::write(&config, &trusted)?;
+    let binary = b"carrier";
+    let record = module_record(
+        "carrier",
+        &did(&publisher.verifying_key()),
+        &sha256_hex(binary),
+    );
+    let dir = write_bundle(&home, "carrier", &carrier_manifest(), binary, Some(&record));
+    let cid = bundle_cid(&dir)?;
+    fs::write(dir.with_extension("sig.json"), signed(&cid, &publisher))?;
+    assert_eq!(select(&data, Install { dir }).await?, cid);
+    assert!(crate::provider_install::pending(&data)?.is_empty());
+    assert_eq!(crate::carrier_module::configured(&data)?, Some(cid.clone()));
+    let signature = bundle_signature_path(&data, &cid.parse()?);
+    fs::write(&signature, b"invalid")?;
+    let registry = ProviderRegistry::new();
+    let builtin = async { panic!("module failure started the built-in Carrier") };
+    let error = crate::carrier_module::start(&data, &registry, None, builtin)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref(),
+        Some(ProviderError::Unavailable(_))
+    ));
+    assert!(!registry.carrier_invoker_registered().await);
+    fs::write(&config, &trusted)?;
+    assert!(matches!(
+        select(&data, Use { cid: cid.clone() }).await,
+        Err(ProviderError::Unavailable(_))
+    ));
+    assert_eq!(fs::read(&config)?, trusted.as_bytes());
+    fs::write(signature, signed(&cid, &publisher))?;
+    select(&data, Use { cid: cid.clone() }).await?;
+    assert_eq!(crate::carrier_module::configured(&data)?, Some(cid));
+    Ok(())
+}

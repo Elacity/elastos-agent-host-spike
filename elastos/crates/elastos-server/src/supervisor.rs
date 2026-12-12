@@ -110,6 +110,18 @@ enum ProviderRoute {
 
 // ── Supervisor ──────────────────────────────────────────────────────
 
+#[derive(Debug)]
+pub struct RuntimeOwnedRefusal {
+    pub name: String,
+}
+
+impl std::fmt::Display for RuntimeOwnedRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "runtime_owned: Runtime starts {}", self.name)
+    }
+}
+impl std::error::Error for RuntimeOwnedRefusal {}
+
 /// The capsule supervisor manages lifecycle for all capsule VMs.
 pub struct Supervisor {
     /// Where capsule artifacts are stored (~/.local/share/elastos/capsules/)
@@ -894,7 +906,9 @@ impl Supervisor {
                 .as_ref()
                 .map(crate::resource_bridge::BridgePrincipal::principal_str),
         )?;
-        // Built-in Carrier owns this service. No capsule code starts here.
+        if name == "peer-provider" && crate::carrier_module::configured(&self.data_dir)?.is_some() {
+            return Err(RuntimeOwnedRefusal { name: name.into() }.into());
+        }
         if name == "peer-provider" && self.provider_registry.is_some() {
             tracing::debug!("peer-provider handled by built-in Carrier");
             return Ok((String::new(), 0));
@@ -3819,6 +3833,24 @@ mod claim_lifecycle_tests {
         supervisor.set_provider_registry(registry);
         supervisor
     }
+    #[tokio::test]
+    async fn peer_provider_launch_refuses_a_selected_module() {
+        let home = tempfile::tempdir().unwrap();
+        let supervisor = fixture_supervisor(home.path(), Arc::new(ProviderRegistry::new()));
+        let name = "peer-provider";
+        let launch =
+            || supervisor.launch_capsule(name, serde_json::Value::Null, false, vec![], None);
+        assert_eq!(launch().await.unwrap(), (String::new(), 0));
+        let config = home.path().join("config.toml");
+        std::fs::write(config, r#"carrier_module = "selected""#).unwrap();
+        let err = launch().await.unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<RuntimeOwnedRefusal>().unwrap().name,
+            name
+        );
+        assert!(err.to_string().starts_with("runtime_owned:"));
+    }
+
     #[test]
     fn launch_handles_are_distinct_for_the_same_provider() {
         let handles: HashSet<_> = (0..1000)

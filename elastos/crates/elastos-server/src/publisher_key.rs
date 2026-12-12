@@ -650,7 +650,7 @@ pub fn sign_bundle_json(signed: &SignedBundle) -> anyhow::Result<String> {
     })?)
 }
 
-fn default_signature_path(folder: &Path) -> Result<PathBuf, SignBundleError> {
+pub(crate) fn default_signature_path(folder: &Path) -> Result<PathBuf, SignBundleError> {
     let folder = normalized(folder)?;
     let name = folder.file_name().ok_or_else(|| {
         SignBundleError::Io(std::io::Error::new(

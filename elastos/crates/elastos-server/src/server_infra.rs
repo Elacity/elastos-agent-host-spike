@@ -2500,12 +2500,10 @@ async fn setup_server_infrastructure_impl(
         }
     }
 
-    // Built-in Carrier node — ALWAYS starts, not conditional on spawn_host_providers.
-    // Carrier is fundamental infrastructure: gossip, content, identity.
-    // Identity is DID (derived from device_key), not raw device_key.
-    let (carrier_signing_key, carrier_did) = elastos_identity::derive_did(&device_key);
-    let mut collaboration_carrier_provider: Option<Arc<dyn provider::Provider>> = None;
-    {
+    let mut collaboration_service = None;
+    let builtin = async {
+        let (carrier_signing_key, carrier_did) = elastos_identity::derive_did(&device_key);
+        let mut collaboration_carrier_provider: Option<Arc<dyn provider::Provider>> = None;
         tracing::info!("collaboration startup: starting Carrier");
         match start_carrier_plane(
             &provider_registry,
@@ -2564,19 +2562,19 @@ async fn setup_server_infrastructure_impl(
                 tracing::warn!("Carrier node failed: {:#}", e);
             }
         }
-    }
-
-    tracing::info!("collaboration startup: entering configured collaboration setup");
-    let collaboration_service =
-        elastos_server::collaboration_startup::start_collaboration_runtime_service(
-            &data_dir,
-            carrier_signing_key,
-            collaboration_configuration,
-            collaboration_carrier_provider,
-            provider_registry.clone(),
-            Some(capability_manager.clone()),
-        )
-        .await?;
+        collaboration_service =
+            elastos_server::collaboration_startup::start_collaboration_runtime_service(
+                &data_dir,
+                carrier_signing_key,
+                collaboration_configuration,
+                collaboration_carrier_provider,
+                provider_registry.clone(),
+                Some(capability_manager.clone()),
+            )
+            .await?;
+        Ok(())
+    };
+    elastos_server::carrier_module::start(&data_dir, &provider_registry, runtime, builtin).await?;
     if let (Some(collaboration), Some(carrier)) =
         (collaboration_service.as_ref(), carrier_service.as_ref())
     {
