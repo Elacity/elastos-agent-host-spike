@@ -278,6 +278,7 @@
 # ahead of dispatch locks. Round 2 folds duplicate admission, preparation, and
 # restart checks. Measured 6 Dec 2026: 14,916 -> 14,957 (84 below round 1).
 # +422: P2-13 S1 confined key-free worker launch and supervision, measured on the merged tree.
+# +431: P2-13 S3a worker pipe channel and Linux launcher recovery, #1961's 15,379 plus this branch's own measured growth. Measured 10 Dec 2026.
 # Merge of B3-R slices 2-3 with main (8 Dec 2026): measured 16874 with scripts/core-size.py on the merged tree.
 # +1: restores main's #[cfg(any(test, not(elastos_unsupported_os_check)))] on close_step, removed by
 # branch parent 26159cd40 and inherited by the refresh merge. Measured 9 Dec 2026: 16875.
@@ -310,4 +311,5 @@
 # +2: the engine's macOS GPU right names the paravirtual Metal client used by
 # macOS virtual machines (GitHub's macos-15). Measured with scripts/core-size.py (16940 -> 16942).
 # #1961: P2-13 S1 confined key-free worker launch, supervision, and the worker flag in the Linux filter. Measured 17340 -> 17764 (+424) with python3 scripts/core-size.py.
-17766
+# #2023: P2-13 S3a worker pipe channel and Linux launcher recovery add 431 lines; main is now 17766. Measured 17766 -> 18197 with python3 scripts/core-size.py.
+18197

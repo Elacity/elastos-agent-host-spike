@@ -61,6 +61,18 @@ impl CarrierServiceBridge {
     }
 
     fn spawn(&self) -> Result<ChildIo, ProviderError> {
+        let capsule_dir = self.data_dir.join("capsules").join(&self.component);
+        crate::setup::verify_installed_release_capsule(
+            &self.data_dir,
+            &self.component,
+            &capsule_dir,
+        )
+        .map_err(Self::refused)?;
+        if self.binary_path != capsule_dir.join(&self.component) {
+            return Err(Self::refused(anyhow::anyhow!(
+                "carrier executable is outside its signed capsule destination"
+            )));
+        }
         let prepared = crate::setup::verify_installed_component_start(
             &self.data_dir,
             &self.component,
@@ -441,63 +453,32 @@ printf '%s\n' '{"status":"ok"}'
     }
 
     fn install_signed(data: &Path, script: &[u8]) -> PathBuf {
+        // Pack the Carrier record with the executable before signing the fixture.
         let binary = service_path(data);
-        std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
-        crate::test_support::write_from_child(&binary, script, 0o755);
-        let digest = hex::encode(sha2::Sha256::digest(script));
-        let checksum = format!("sha256:{digest}");
-        let platform = crate::setup::detect_platform();
-        let relative = format!("capsules/{SERVICE}/{SERVICE}");
         let folder = binary.parent().unwrap();
-        let capsule = serde_json::json!({
-            "schema":"elastos.capsule/v1", "name": SERVICE, "version":"0.1.0",
-            "role":"provider", "type":"microvm", "entrypoint": SERVICE,
-            "provides":"elastos://carrier/*",
-            "authority":{
-                "reason":"Fixture for signed Carrier service start",
-                "capabilities":[{"resource":"elastos://carrier/*","actions":["execute"],"operations":["ping"]}],
-                "audit_events":["carrier.fixture"]
-            }
-        });
-        std::fs::write(
-            folder.join("capsule.json"),
-            serde_json::to_vec(&capsule).unwrap(),
-        )
-        .unwrap();
+        std::fs::create_dir_all(folder).unwrap();
+        let digest = hex::encode(sha2::Sha256::digest(script));
         let publisher = crate::installed_release::tests::test_install_key();
         let creator = crate::crypto::encode_signing_key_did(&publisher);
         let record = crate::bundle_start_tests::module_record(SERVICE, &creator, &digest);
-        std::fs::write(folder.join("record.json"), &record).unwrap();
-        let archive = crate::setup::tests::pack_manifest(
-            &capsule,
-            &[(SERVICE, script), ("record.json", record.as_bytes())],
-        );
-        let metadata =
-            crate::installed_release::tests::cache_native_capsule(data, folder, &archive);
-        let manifest = serde_json::json!({
-            "external": {
-                SERVICE: {
-                    "install_path": relative,
-                    "capsule_metadata": {"install_path": format!("capsules/{SERVICE}"), "platforms": {"*": metadata}},
-                    "platforms": {
-                        platform: {
-                            "checksum": checksum,
-                            "release_path": SERVICE, "size": script.len(),
-                            "cid": crate::installed_release::tests::raw_cid(script),
-                            "install_path": relative.clone()
-                        }
-                    }
-                }
-            },
-            "capsules": {},
-            "profiles": {}
+        std::fs::write(folder.join("record.json"), record).unwrap();
+        let mut manifest =
+            crate::setup::release_closure_tests::supervisor_carrier_manifest(SERVICE);
+        manifest["provides"] = "elastos://carrier/*".into();
+        manifest["authority"] = serde_json::json!({
+            "reason": "Fixture for signed Carrier service start",
+            "capabilities": [{
+                "resource": "elastos://carrier/*",
+                "actions": ["execute"],
+                "operations": ["ping"]
+            }],
+            "audit_events": ["carrier.fixture"]
         });
-        std::fs::write(
-            data.join("components.json"),
-            serde_json::to_vec(&manifest).unwrap(),
-        )
-        .unwrap();
-        crate::installed_release::tests::sign_native_test_install(data);
+        crate::setup::release_closure_tests::install_supervisor_capsules(
+            data,
+            &[manifest],
+            Some(script),
+        );
         binary
     }
 
@@ -532,8 +513,41 @@ printf '%s\n' '{"status":"ok"}'
             .send_raw(&serde_json::json!({"op": "ping"}))
             .await
             .unwrap_err();
+        assert!(error.to_string().contains("bundle_cid_mismatch"), "{error}");
         assert!(error.to_string().contains("differs"), "{error}");
         assert!(!swapped.exists(), "swapped service handled a request");
+    }
+
+    #[tokio::test]
+    async fn lazy_carrier_start_and_respawn_check_capsule_bytes() {
+        for respawn in [false, true] {
+            let (_root, data) = home();
+            let binary = install_signed(&data, SERVICE_SCRIPT);
+            let requests = data.join("requests");
+            let service = provider(&data, &binary, &requests);
+            let ping = serde_json::json!({"op": "ping"});
+            if respawn {
+                assert_eq!(service.send_raw(&ping).await.unwrap()["status"], "ok");
+                assert_eq!(std::fs::read(&requests).unwrap(), b"xx");
+                // Lost pipes make the next request enter the normal spawn path.
+                *service.bridge.io.lock().unwrap() = None;
+            }
+            let manifest = binary.with_file_name("capsule.json");
+            let mut bytes = std::fs::read(&manifest).unwrap();
+            // Keep the executable and the signed native digest intact.
+            bytes.push(b' ');
+            std::fs::write(&manifest, bytes).unwrap();
+            let error = service.send_raw(&ping).await.unwrap_err();
+            assert!(error.to_string().contains("bundle_cid_mismatch"), "{error}");
+            if respawn {
+                assert_eq!(std::fs::read(&requests).unwrap(), b"xx");
+            } else {
+                assert!(
+                    !requests.exists(),
+                    "the service started after its capsule changed"
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -548,10 +562,7 @@ printf '%s\n' '{"status":"ok"}'
             .send_raw(&serde_json::json!({"op": "ping"}))
             .await
             .unwrap_err();
-        assert!(
-            error.to_string().contains("no signed release digest"),
-            "{error}"
-        );
+        assert!(error.to_string().contains("bundle_unsigned"), "{error}");
         assert!(!requests.exists());
     }
 }

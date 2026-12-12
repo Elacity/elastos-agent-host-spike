@@ -367,6 +367,16 @@ fn columns() -> Vec<TrustColumn> {
             os_path: "",
         },
         TrustColumn {
+            file: "elastos-server/src/carrier_service.rs",
+            function: "spawn",
+            call: "release capsule",
+            class: "release-component",
+            trust_root: "release-signature",
+            verified_when: "at-every-start",
+            evidence: ["verify_installed_release_", "capsule("].concat(),
+            os_path: "",
+        },
+        TrustColumn {
             file: "elastos-server/src/init.rs",
             function: "init_component_capsule_in",
             call: "command",
@@ -1181,8 +1191,8 @@ fn columns() -> Vec<TrustColumn> {
             function: "handle_request",
             call: "launch_capsule",
             class: "n/a",
-            trust_root: "none",
-            verified_when: "never",
+            trust_root: "release-signature",
+            verified_when: "at-every-start",
             evidence: ["launch_", "capsule"].concat(),
             os_path: "",
         },
@@ -1191,9 +1201,9 @@ fn columns() -> Vec<TrustColumn> {
             function: "launch_capsule",
             call: "vm.start",
             class: "n/a",
-            trust_root: "none",
-            verified_when: "never",
-            evidence: ["vm.s", "tart"].concat(),
+            trust_root: "release-signature",
+            verified_when: "at-every-start",
+            evidence: ["admit_installed_release_", "capsule("].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -2125,15 +2135,19 @@ fn trust_column_counts_and_chokepoint_queue() {
     // CORE-1 S7 adds three native start rows. On Windows those starts
     // refuse before folder verification. Eleven manifest-only rows and
     // three unchecked provider rows now verify the release at each start.
+    // The bridge replacement keeps its classification. The supervisor adds
+    // one release-component row for carrier spawn and moves its two VM rows
+    // from none/never to release-signature/at-every-start on both platforms.
+    // The two VM rows stay class n/a, so the gate queue is unchanged.
     assert_eq!(roots.get("caller-pinned-checksum"), Some(&2));
-    assert_eq!(columns.len(), 140);
+    assert_eq!(columns.len(), 141);
     assert_eq!(roots.get("fixed-os-tool"), Some(&6));
     assert_eq!(times.get("fixed-absolute-path"), Some(&6));
     assert_eq!(classes.get("n/a"), Some(&68));
     assert_eq!(classes.get("os-tool"), Some(&9));
     assert_eq!(classes.get("other"), Some(&40));
     assert_eq!(classes.get("own-binary"), Some(&5));
-    assert_eq!(classes.get("release-component"), Some(&18));
+    assert_eq!(classes.get("release-component"), Some(&19));
     assert_eq!(roots.get("components-json-in-data-dir"), Some(&1));
     assert_eq!(roots.get("content-cid"), Some(&3));
     assert_eq!(roots.get("publisher-did-signature"), Some(&13));
@@ -2143,13 +2157,13 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     #[cfg(not(windows))]
     {
-        assert_eq!(roots.get("none"), Some(&35));
-        assert_eq!(roots.get("release-signature"), Some(&63));
+        assert_eq!(roots.get("none"), Some(&33));
+        assert_eq!(roots.get("release-signature"), Some(&66));
     }
     #[cfg(windows)]
     {
-        assert_eq!(roots.get("none"), Some(&48));
-        assert_eq!(roots.get("release-signature"), Some(&50));
+        assert_eq!(roots.get("none"), Some(&46));
+        assert_eq!(roots.get("release-signature"), Some(&53));
     }
     assert_eq!(
         roots.get("release-signature or source Home dev-pinned image"),
@@ -2163,10 +2177,10 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     assert_eq!(roots.get("running-runtime-sha256"), None);
     #[cfg(not(windows))]
-    assert_eq!(times.get("at-every-start"), Some(&80));
+    assert_eq!(times.get("at-every-start"), Some(&83));
     #[cfg(windows)]
     {
-        assert_eq!(times.get("at-every-start"), Some(&67));
+        assert_eq!(times.get("at-every-start"), Some(&70));
         assert_eq!(
             times.get("signed capsule launch verification is unavailable"),
             Some(&3)
@@ -2177,7 +2191,7 @@ fn trust_column_counts_and_chokepoint_queue() {
     }
     assert_eq!(times.get("at-install-only"), Some(&7));
     assert_eq!(times.get("at-stage-and-start"), Some(&9));
-    assert_eq!(times.get("never"), Some(&35));
+    assert_eq!(times.get("never"), Some(&33));
     #[cfg(not(windows))]
     assert_eq!(to_gate, 18);
     #[cfg(windows)]
@@ -2185,10 +2199,10 @@ fn trust_column_counts_and_chokepoint_queue() {
 }
 
 #[test]
-fn slice_4b_vm_image_rows_are_still_unchecked_at_load() {
+fn vm_image_rows_distinguish_admitted_supervisor_launches() {
     let vm_rows: Vec<_> = rows()
         .into_iter()
-        .filter(|row| row.kind == "VM capsule; image check pending 4b-2")
+        .filter(|row| row.kind.starts_with("VM capsule;"))
         .collect();
     assert_eq!(vm_rows.len(), 4);
     let columns = columns();
@@ -2200,8 +2214,14 @@ fn slice_4b_vm_image_rows_are_still_unchecked_at_load() {
                     == (row.file, row.function, row.call.as_str())
             })
             .unwrap();
-        assert_eq!(column.trust_root, "none");
-        assert_eq!(column.verified_when, "never");
+        if row.file == "elastos-server/src/supervisor.rs" {
+            assert_eq!(row.checks, "CID+DID+closure");
+            assert_eq!(column.trust_root, "release-signature");
+            assert_eq!(column.verified_when, "at-every-start");
+        } else {
+            assert_eq!(column.trust_root, "none");
+            assert_eq!(column.verified_when, "never");
+        }
     }
 }
 

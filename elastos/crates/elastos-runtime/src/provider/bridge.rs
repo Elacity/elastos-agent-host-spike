@@ -6,11 +6,13 @@
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::pin::Pin;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 #[cfg(target_os = "macos")]
 use std::sync::Mutex as StdMutex;
+use std::task::{ready, Context, Poll};
 
 use elastos_common::ProviderAuthority;
 
@@ -139,6 +141,8 @@ pub struct BridgeTail {
     /// protocol shutdown was delivered on a childless bridge). Later
     /// shutdown() calls are idempotent no-ops.
     shutdown_completed: std::sync::atomic::AtomicBool,
+    /// A shutdown attempt makes worker pipe transfer terminal, even if cancelled.
+    shutdown_started: std::sync::atomic::AtomicBool,
     /// Provider transport has ended; retries only owe engine settlement.
     fork_reaped: std::sync::atomic::AtomicBool,
     /// Timeout applied to each shutdown settle stage (protocol request,
@@ -572,11 +576,110 @@ impl Confined {
     pub fn bridge(&self) -> &Arc<ProviderBridge> {
         &self.bridge
     }
+
+    /// Move a verified worker's pipes once into its duplex owner.
+    ///
+    /// Ready is verified by `spawn_path_allow` before it returns `Confined`.
+    /// The transfer has no suspension point. A shared bridge is refused so
+    /// the channel alone controls the lifetime of the existing child owner.
+    ///
+    /// ```compile_fail
+    /// use elastos_runtime::provider::bridge::Confined;
+    /// fn take_twice(worker: Confined) {
+    ///     let first = worker.into_worker_channel();
+    ///     let second = worker.into_worker_channel(); // worker was moved
+    /// }
+    /// ```
+    pub fn into_worker_channel(self) -> Result<WorkerChannel, BridgeError> {
+        let mut bridge = Arc::try_unwrap(self.bridge)
+            .map_err(|_| BridgeError::Refused("worker bridge is shared".into()))?;
+        if !bridge.worker
+            || *bridge.tail.shutdown_started.get_mut()
+            || *bridge.tail.shutdown_completed.get_mut()
+        {
+            return Err(BridgeError::Refused(
+                "channel requires a ready worker".into(),
+            ));
+        }
+        let io = Arc::get_mut(&mut bridge.io)
+            .ok_or_else(|| BridgeError::Refused("worker pipes are shared".into()))?
+            .get_mut();
+        let io = std::mem::replace(
+            io,
+            ProviderIo {
+                writer: Box::new(tokio::io::sink()),
+                reader: Box::new(tokio::io::empty()),
+            },
+        );
+        Ok(WorkerChannel {
+            io,
+            input_closed: false,
+            _owner: bridge,
+        })
+    }
+
+    /// Test launches build the bridge; production uses the confined entries.
+    #[cfg(test)]
+    fn from_ready_worker(bridge: ProviderBridge) -> Self {
+        Self {
+            bridge: Arc::new(bridge),
+        }
+    }
 }
 
 impl std::fmt::Debug for Confined {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Confined")
+    }
+}
+
+/// One admitted worker's duplex channel. Tokio may split this value for a
+/// future pump; both halves then keep this owner alive. Dropping the channel
+/// closes both pipe ends and drops the bridge's existing child/reaper owner.
+/// Shutdown flushes and closes worker stdin while stdout remains readable.
+/// The channel has no cloning or second-take operation.
+pub struct WorkerChannel {
+    io: ProviderIo,
+    input_closed: bool,
+    _owner: ProviderBridge,
+}
+
+impl tokio::io::AsyncRead for WorkerChannel {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io.reader).poll_read(cx, buffer)
+    }
+}
+
+impl AsyncWrite for WorkerChannel {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        if self.input_closed {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "worker stdin is closed",
+            )));
+        }
+        Pin::new(&mut self.io.writer).poll_write(cx, bytes)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io.writer).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        // File::poll_shutdown only flushes a pipe. Settle buffered writes,
+        // then drop the write end so the worker sees EOF with the reader alive.
+        let result = ready!(Pin::new(&mut self.io.writer).poll_flush(cx));
+        self.io.writer = Box::new(tokio::io::sink());
+        self.input_closed = true;
+        Poll::Ready(result)
     }
 }
 
@@ -2953,6 +3056,8 @@ impl ProviderBridge {
 
     /// Deliver the protocol shutdown on the transport alone.
     async fn protocol_shutdown(&self) -> Result<(), BridgeError> {
+        self.shutdown_started
+            .store(true, std::sync::atomic::Ordering::Release);
         if self.worker {
             // Dropping the pipe writer sends EOF; File::shutdown alone keeps
             // its descriptor open and cannot deliver EOF to a native pipe.
@@ -2987,6 +3092,8 @@ impl ProviderBridge {
 
     /// Gracefully shut down the provider.
     pub async fn shutdown(&self) -> Result<(), BridgeError> {
+        self.shutdown_started
+            .store(true, std::sync::atomic::Ordering::Release);
         let _shutdown = self.shutdown_lock.lock().await;
         if self
             .shutdown_completed
