@@ -121,6 +121,7 @@ show_help() {
     echo "  --maintainer-did DID Override maintainer DID trust anchor"
     echo "  --publisher-gateway URL  Bootstrap publisher URL (stamped for normal installs)"
     echo "  --install-dir PATH    Binary install directory (default: ~/.local/bin)"
+    echo "  --managed             Mark this install for the system service without opening Home"
     echo "  --install-only        Install Runtime without setup or opening Home"
     echo "  --isolated            Keep this Home out of the shared Community room"
     echo "  --uninstall           Remove the Runtime and its components; keep your data"
@@ -1237,8 +1238,25 @@ show_remote_open_hint() {
     printf '  ssh -L 8090:localhost:8090 %s@%s\n' "$(id -un)" "$host"
 }
 
+# Runtime treats the presence of this entry as managed, even without sources.json.
+installer_is_managed() {
+    [[ -e "$1/managed-install" || -L "$1/managed-install" ]]
+}
+
+# Only explicit installer enrollment creates the marker. Ordinary installs keep it.
+installer_mark_managed() {
+    [[ "$2" == true ]] || return 0
+    local marker="$1/managed-install"
+    (umask 077; mkdir -- "$marker" 2>/dev/null) || [[ -d "$marker" && ! -L "$marker" ]]
+}
+
 finish_install() {
     local runtime_bin="${INSTALL_DIR}/elastos"
+    if installer_is_managed "$DATA_DIR"; then
+        info "Managed Runtime installed: ${runtime_bin}"
+        info "Ask your administrator to set up the ElastOS system service before opening Home."
+        return 0
+    fi
     if [[ "$INSTALL_ONLY" == true || "$INSTALL_ONLY" == 1 ]]; then
         info "Runtime installed: ${runtime_bin}"
         return 0
@@ -1284,7 +1302,8 @@ import sys
 
 # What a release installs in the data directory: the Runtime writer's
 # destinations, its support roots, the release scripts, the Browser image set
-# and the Home update controller. Browser profiles live under Users/ and stay.
+# and the Home update controller. Keep Browser profiles and managed enrollment
+# with the retained data root.
 RELEASE_FILES = ("bin", "capsules", "libexec", "tools", "scripts", "browser-vm/image-set",
                  "model-catalog.json", "components.json", "sources.json", "installation",
                  "update-controller")
@@ -1422,6 +1441,7 @@ uninstall_installation() {
 # helpers source this file for its definitions only.
 main() {
 ISOLATED=false
+MANAGED_INSTALL=false
 INSTALL_DIR="${HOME}/.local/bin"
 INSTALL_ONLY="${ELASTOS_INSTALL_ONLY:-false}"
 UNINSTALL=false
@@ -1439,6 +1459,7 @@ while [[ $# -gt 0 ]]; do
         --publisher-gateway)
             [[ -z "${2:-}" ]] && die "Usage: --publisher-gateway https://<url>"
             PUBLISHER_GATEWAY="${2%/}"; shift 2 ;;
+        --managed) MANAGED_INSTALL=true; INSTALL_ONLY=true; shift ;;
         --install-only) INSTALL_ONLY=true; shift ;;
         --isolated) ISOLATED=true; shift ;;
         --uninstall) UNINSTALL=true; shift ;;
@@ -1767,13 +1788,17 @@ step 4 "Install"
 info "Stopping verified Runtime processes for this installation so the new version can be installed..."
 installer_runtime_control "$DATA_DIR" "${INSTALL_DIR}/elastos" true \
     || die "Close this installation's Runtime and retry; its existing files were preserved"
-if [[ "${EXISTING_INSTALL:-true}" == true ]]; then
-    info "Open Home again after installation to reconnect."
-fi
 
 # One journaled transaction replaces the Runtime, trusted sources and the
 # verified release pair; an interrupted run restores the previous set.
 info "Installing binary to $(display_path "${INSTALL_DIR}/elastos")..."
+# Record managed intent before replacing the executable. If installation
+# stops here, the root stays reserved for managed setup on the next retry.
+installer_mark_managed "$DATA_DIR" "$MANAGED_INSTALL" \
+    || die "Cannot mark this installation as managed. Check the Runtime data directory and retry."
+if [[ "${EXISTING_INSTALL:-true}" == true ]] && ! installer_is_managed "$DATA_DIR"; then
+    info "Open Home again after installation to reconnect."
+fi
 "${INSTALL_RELEASE[@]}" || die "The previous installation was preserved"
 ok "Installed ElastOS ${RELEASE_VERSION} to $(display_path "${INSTALL_DIR}/elastos")"
 
