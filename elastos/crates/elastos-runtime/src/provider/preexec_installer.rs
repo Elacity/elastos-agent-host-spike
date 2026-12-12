@@ -89,6 +89,7 @@ struct PathAttr {
 }
 
 pub(super) struct Prepared {
+    pub(super) worker: bool,
     plan: landlock_plan::Plan,
     filters: Vec<libc::sock_filter>,
     /// The held rule descriptors, sorted before fork.
@@ -193,10 +194,15 @@ fn assemble(
     assemble_filter(
         plan,
         seccomp_program::program(provider, admitted, host_audit_arch()),
+        matches!(provider, RuntimeProviderId::Worker),
     )
 }
 
-fn assemble_filter(plan: landlock_plan::Plan, filter: Vec<[u32; 4]>) -> Result<Prepared, String> {
+fn assemble_filter(
+    plan: landlock_plan::Plan,
+    filter: Vec<[u32; 4]>,
+    worker: bool,
+) -> Result<Prepared, String> {
     // Refuse a NUL path before fork. The child never reads these strings.
     let _paths = plan
         .rules
@@ -214,6 +220,7 @@ fn assemble_filter(plan: landlock_plan::Plan, filter: Vec<[u32; 4]>) -> Result<P
         plan,
         filters,
         fds,
+        worker,
         isolate_netns: None,
     })
 }
@@ -240,6 +247,7 @@ pub(super) fn prepare_engine(
     let mut prepared = assemble_filter(
         plan,
         seccomp_program::engine_program(&admitted, host_audit_arch()),
+        false,
     )?;
     // Abstract Unix sockets belong to a network namespace, and neither Landlock
     // nor the bind rule reaches them. Only the engine may bind and listen.
@@ -373,10 +381,13 @@ pub(super) fn prepare_path_allow(
     // Each helper's filter comes from the admitted grant. Did's list is not reused.
     if !matches!(
         provider,
-        RuntimeProviderId::Localhost | RuntimeProviderId::Object | RuntimeProviderId::Chain
+        RuntimeProviderId::Localhost
+            | RuntimeProviderId::Object
+            | RuntimeProviderId::Chain
+            | RuntimeProviderId::Worker
     ) {
         return Err(
-            "provider start is refused: the path allow-list filter is only for localhost, object, and chain"
+            "provider start is refused: the path allow-list filter is only for localhost, object, chain, and worker"
                 .into(),
         );
     }

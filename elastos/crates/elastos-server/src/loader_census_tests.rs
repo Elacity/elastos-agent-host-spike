@@ -86,8 +86,8 @@ fn rows() -> Vec<Row> {
             "elastos-runtime/src/provider/failure_record.rs",
             "launch",
             "libc::fexecve",
-            "confined provider",
-            "admitted rights+checked directory+bound executable",
+            "confined provider or key-free worker",
+            "admitted rights+bound executable+OS confinement",
             "B3 S10",
             1,
         ),
@@ -127,7 +127,7 @@ fn rows() -> Vec<Row> {
             "P2-8",
             1,
         ),
-        // Both model wrappers delegate to spawn_model_checked. Keep the retired
+        // The current model wrappers delegate to spawn_model_checked. Keep the retired
         // command rows at zero: a direct Command builder makes them fail. The
         // checked OS launch sites retain their own rows below and above.
         row(
@@ -150,6 +150,15 @@ fn rows() -> Vec<Row> {
         ),
         row(
             "elastos-runtime/src/provider/bridge.rs",
+            "spawn_confined_model_with_engine_bundle",
+            "command",
+            "host process",
+            "admitted rights+checked directory+bound executable",
+            "B3 S10",
+            0,
+        ),
+        row(
+            "elastos-runtime/src/provider/bridge.rs",
             "spawn_with_owned_helpers",
             "command",
             "host process",
@@ -163,6 +172,15 @@ fn rows() -> Vec<Row> {
             "command",
             "host process",
             "CID+DID",
+            "P2-8",
+            1,
+        ),
+        row(
+            "elastos-runtime/src/provider/bridge.rs",
+            "spawn_path_allow_with",
+            "confined start",
+            "confined provider or key-free worker",
+            "admitted rights+bound executable+OS confinement",
             "P2-8",
             1,
         ),
@@ -328,6 +346,15 @@ fn rows() -> Vec<Row> {
             "spawn()",
             "host process",
             "checksum",
+            "P2-8",
+            1,
+        ),
+        row(
+            "elastos-server/src/carrier_service.rs",
+            "spawn",
+            "release capsule",
+            "host process",
+            "CID+DID+closure",
             "P2-8",
             1,
         ),
@@ -1053,8 +1080,8 @@ fn rows() -> Vec<Row> {
             "elastos-server/src/supervisor.rs",
             "handle_request",
             "launch_capsule",
-            "VM capsule; image check pending 4b-2",
-            "none",
+            "VM capsule; signed release closure",
+            "CID+DID+closure",
             "P2-8",
             1,
         ),
@@ -1062,8 +1089,8 @@ fn rows() -> Vec<Row> {
             "elastos-server/src/supervisor.rs",
             "launch_capsule",
             "vm.start",
-            "VM capsule; image check pending 4b-2",
-            "none",
+            "VM capsule; signed release closure",
+            "CID+DID+closure",
             "P2-8",
             1,
         ),
@@ -1217,6 +1244,7 @@ fn found(sources: &BTreeMap<String, String>) -> BTreeMap<(String, String, String
         let staged_folder = ["::run_staged", "_folder("].concat();
         for (label, needle) in [
             ("command", "Command::new("),
+            ("confined start", "super::os_entry::start_path_allow("),
             ("content import", "prepare_capsule_from_content_provider("),
             ("bundle start", bundle_start.as_str()),
             ("bundle start", bundle_run.as_str()),
@@ -1282,6 +1310,8 @@ fn every_executable_loader_has_an_authority_row() {
                 | "admitted Runtime or OS-owned shell"
                 | "protected resolved path+held descriptor"
                 | "admitted rights+checked directory+bound executable"
+                | "admitted rights+bound executable+OS confinement"
+                | "signed bundle+exact signed install grant+bound executable"
                 | "signed bundle+closure+exact signed install grant+bound executable"
         ));
         assert!(!row.kind.is_empty());
@@ -1411,6 +1441,51 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
             "libc::fexecve(executable_fd, argv.as_ptr(), envp.as_ptr())",
         ),
         (
+            "elastos-runtime/src/provider/bridge.rs",
+            "spawn_path_allow_with",
+            "super::os_entry::admit_path_allow(component_key, authority)",
+        ),
+        (
+            "elastos-runtime/src/provider/bridge.rs",
+            "spawn_path_allow_with",
+            "super::os_entry::prepare_executable(binary_path)",
+        ),
+        (
+            "elastos-runtime/src/provider/bridge.rs",
+            "spawn_path_allow_with",
+            "super::os_entry::start_path_allow(admission, binary_path, prepared, data_dir, stdio)",
+        ),
+        (
+            "elastos-runtime/src/provider/os_entry.rs",
+            "prepare_executable",
+            "executable.verify_at_spawn_blocking().await",
+        ),
+        (
+            "elastos-runtime/src/provider/os_entry.rs",
+            "start_path_allow",
+            "let verified = prepared;",
+        ),
+        (
+            "elastos-runtime/src/provider/os_entry.rs",
+            "start_path_allow",
+            "failure_record::with_launch_fd(verified.fd(), ||",
+        ),
+        (
+            "elastos-runtime/src/provider/os_entry.rs",
+            "start_path_allow",
+            "launch_macos_path_allow(&confinement, &plan, prepared, data_dir, stdio, matches!(provider, RuntimeProviderId::Worker),)",
+        ),
+        (
+            "elastos-runtime/src/provider/os_entry.rs",
+            "launch_macos_path_allow",
+            "std::fs::canonicalize(prepared.exec_path())",
+        ),
+        (
+            "elastos-runtime/src/provider/os_entry.rs",
+            "launch_macos_path_allow",
+            "macos_launch(command, stdio, prepared, omitted_libraries, worker)",
+        ),
+        (
             "elastos-server/src/binaries.rs",
             "checked_native_provider_with_data_dir",
             "verify_installed_component_start(",
@@ -1487,9 +1562,15 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
     ] {
         let text = &sources[file];
         let code = source::code_only(text);
+        // Match the complete call across rustfmt changes, then use the original
+        // byte offset to bind the call to its owning production function.
+        let offsets: Vec<_> = text.bytes().enumerate()
+            .filter_map(|(at, byte)| (!byte.is_ascii_whitespace()).then_some(at)).collect();
+        let compact = String::from_utf8(offsets.iter().map(|&at| text.as_bytes()[at]).collect()).unwrap();
+        let needle: String = needle.chars().filter(|c| !c.is_whitespace()).collect();
         assert!(
-            text.match_indices(needle)
-                .any(|(at, _)| source::enclosing_fn(&code, at) == function),
+            compact.match_indices(&needle)
+                .any(|(at, _)| source::enclosing_fn(&code, offsets[at]) == function),
             "checked executable route missing: {file}::{function} -> {needle}"
         );
     }
@@ -1713,7 +1794,15 @@ fn binds() -> Vec<Bind> {
                 "refresh_support",
                 "run_with_data_dir",
             ];
-            let needle = if row.function == "verify_capsule_signature" {
+            let needle = if row.file == "elastos-server/src/supervisor.rs" {
+                if row.function == "handle_request" {
+                    ".launch_capsule("
+                } else {
+                    "admit_installed_release_capsule("
+                }
+            } else if row.function == "verify_capsule_signature"
+                || (row.file == "elastos-server/src/carrier_service.rs" && row.function == "spawn")
+            {
                 "verify_installed_release_capsule("
             } else if row.function == "stage_bundle" {
                 "close_staged_bundle("
@@ -1740,7 +1829,7 @@ fn binds() -> Vec<Bind> {
     });
     for (function, needle) in [
         (
-            "verify_installed_release_capsule",
+            "admit_installed_release_capsule",
             "judge_installed_closure(",
         ),
         (
@@ -1756,6 +1845,20 @@ fn binds() -> Vec<Bind> {
             function,
             call: String::new(),
             needle: needle.to_string(),
+        });
+    }
+    for (file, function) in [
+        (
+            "elastos-server/src/setup.rs",
+            "verify_installed_release_capsule",
+        ),
+        ("elastos-server/src/supervisor.rs", "launch_carrier_service"),
+    ] {
+        binds.push(Bind {
+            file,
+            function,
+            call: String::new(),
+            needle: "admit_installed_release_capsule(".to_string(),
         });
     }
     // Explicit Undo uses the release gate and the same capsule closure
@@ -1905,6 +2008,8 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
             "verify_installed_release_capsule("
                 | "judge_installed_closure("
                 | "admit_capsule("
+                | "admit_installed_release_capsule("
+                | ".launch_capsule("
                 | "admit_pinned_closure("
         ) || bind.needle == start_pin
             || bind.needle == install_pin
@@ -1913,7 +2018,7 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
     };
     let binds = binds();
     let closure = binds.iter().filter(|bind| is_closure(bind)).count();
-    assert_eq!(closure, 22, "a closure row was added or dropped");
+    assert_eq!(closure, 27, "a closure row was added or dropped");
     let closure_calls: BTreeSet<_> = binds
         .iter()
         .filter(|bind| is_closure(bind))
@@ -1921,7 +2026,7 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
         .collect();
     assert_eq!(
         closure_calls.len(),
-        22,
+        27,
         "a closure bind dropped its call key: {closure_calls:?}"
     );
     assert_eq!(
@@ -1981,7 +2086,7 @@ fn each_bound_needle_stripped_from_a_copy_makes_the_binder_refuse() {
     let binds = binds();
     assert_eq!(
         binds.len(),
-        37,
+        42,
         "a bound row or needle was added or dropped"
     );
     for bind in &binds {

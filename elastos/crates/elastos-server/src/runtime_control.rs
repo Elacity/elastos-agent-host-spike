@@ -1157,9 +1157,7 @@ pub async fn operator_runtime_staleness_reason(
         }
     }
 
-    let self_exe = std::env::current_exe()
-        .map_err(|e| anyhow::anyhow!("Failed to determine runtime binary: {}", e))?;
-    let expected_binary_sha256 = sha256_file(&self_exe)?;
+    let expected_binary_sha256 = crate::running_executable::RunningExecutable::current()?.sha256;
     if coords.binary_sha256.is_empty() {
         return Ok(Some(
             "local operator runtime fingerprint is missing. Restart it with `elastos serve`."
@@ -1293,9 +1291,7 @@ async fn ensure_managed_runtime(
     allow_resources: &[&str],
     surface_name: &str,
 ) -> anyhow::Result<RuntimeCoords> {
-    let self_exe = std::env::current_exe()
-        .map_err(|e| anyhow::anyhow!("Failed to determine runtime binary: {}", e))?;
-    let admitted = crate::binaries::checked_running_runtime(data_dir, &self_exe)?;
+    let admitted = crate::binaries::checked_running_runtime(data_dir)?;
     // Reuse keeps this digest. Holding waits until a spawn.
     let signed_sha = admitted.signed_checksum().ok().map(|checksum| {
         checksum
@@ -1363,7 +1359,9 @@ async fn ensure_managed_runtime(
                         Some(actual) if actual == expected => {
                             let binary_sha256 = match &signed_sha {
                                 Some(sha) => sha.clone(),
-                                None => sha256_file(&self_exe)?,
+                                None => {
+                                    crate::running_executable::RunningExecutable::current()?.sha256
+                                }
                             };
                             if coords.binary_sha256 == binary_sha256
                                 && coords.policy_sha256 == policy_sha256
@@ -1652,7 +1650,7 @@ async fn ensure_managed_runtime_refuses_a_changed_runtime_before_exec() {
         body.find(needle)
             .unwrap_or_else(|| panic!("ensure_managed_runtime lost {needle}"))
     };
-    let door = pos("checked_running_runtime(data_dir, &self_exe)");
+    let door = pos("checked_running_runtime(data_dir)");
     let lock = pos("acquire_managed_runtime_start_lock(data_dir)?");
     let identity = pos("load_or_create_did(data_dir)?");
     let prerequisite = pos("prerequisites not installed");

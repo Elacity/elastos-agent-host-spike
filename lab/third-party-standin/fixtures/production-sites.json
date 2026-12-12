@@ -467,7 +467,7 @@
       "label": ".provides"
     },
     {
-      "count": 1,
+      "count": 2,
       "file": "elastos/crates/elastos-server/src/supervisor.rs",
       "function": "launch_carrier_service",
       "label": ".provides"

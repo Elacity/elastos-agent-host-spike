@@ -7033,6 +7033,14 @@ fn linked_workspace_shape() -> bool {
     std::env::var("ELASTOS_LINKED_JOURNEYS_SHAPE").as_deref() == Ok("workspace")
 }
 
+// The outer cargo test and this example must select the same compile units.
+// `cargo test` uses the test profile. `cargo build` defaults to dev, and a
+// package-scoped example resolves a smaller feature set than
+// `cargo test --workspace`. Either difference is a new serde_json unit: Cargo
+// compiles it, and the freshness check rejects that build. The example
+// therefore uses the test profile and, on the workspace lane, `--workspace`.
+// Directories and compiler flags are inherited, so the units stay in the
+// build directory the outer test already filled.
 // Use the compiled lane's features: CARGO_FEATURE_* is only set for build scripts.
 fn linked_cargo_command(
     ready_binary: bool,
@@ -7040,19 +7048,23 @@ fn linked_cargo_command(
     profile: &OsStr,
 ) -> std::process::Command {
     let mut command = std::process::Command::new(env!("CARGO"));
-    command.arg(if ready_binary { "test" } else { "rustc" });
+    command.arg(if ready_binary { "test" } else { "build" });
     command
         .arg("--manifest-path")
-        .arg(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join(if ready_binary && workspace {
-                "../../Cargo.toml"
-            } else {
-                "Cargo.toml"
-            }),
-        );
-    if ready_binary && workspace {
-        // Include all test targets so resolver 2 includes workspace dev features.
-        command.args(["--workspace", "--no-run"]);
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join(if workspace {
+            "../../Cargo.toml"
+        } else {
+            "Cargo.toml"
+        }));
+    if workspace {
+        // Include every workspace member so resolver 2 enables the same dev
+        // features the outer `cargo test --workspace` already compiled.
+        command.arg("--workspace");
+        if ready_binary {
+            command.arg("--no-run");
+        } else {
+            command.args(["--example", "linked_start_fixture"]);
+        }
     } else if ready_binary {
         command.args(["-p", "elastos-server", "--bin", "elastos", "--no-run"]);
     } else {
@@ -7066,7 +7078,9 @@ fn linked_cargo_command(
             "--jobs",
             "1",
         ])
-        .env_remove("CARGO_MAKEFLAGS");
+        .env_remove("CARGO_MAKEFLAGS")
+        .env_remove("MAKEFLAGS")
+        .env_remove("MFLAGS");
     // Cargo's package/build-script context describes this test, not the next
     // build. ring tracks these variables and otherwise flips its fingerprint
     // between outer and nested Cargo even when features and flags are equal.
@@ -7098,14 +7112,18 @@ fn linked_cargo_command(
     if cfg!(feature = "prototype-agents") {
         command.args([
             "--features",
-            if ready_binary && workspace {
+            if workspace {
                 "elastos-server/prototype-agents"
             } else {
                 "prototype-agents"
             },
         ]);
     }
-    if profile != "debug" {
+    if !ready_binary && profile == "debug" {
+        // `cargo build` would otherwise select dev. The harness directory
+        // `debug` is the test profile's output directory.
+        command.args(["--profile", "test"]);
+    } else if profile != "debug" {
         command.arg("--profile").arg(profile);
     }
     eprintln!("nested fixture Cargo: {command:?}; profile={profile:?}");
@@ -7118,7 +7136,14 @@ fn linked_cargo_command(
         "CARGO_INCREMENTAL",
         "RUSTC_WRAPPER",
     ] {
-        eprintln!("{key}={:?}", std::env::var_os(key));
+        let pinned = command
+            .get_envs()
+            .find(|(name, _)| *name == key)
+            .map(|(_, value)| value.map(OsString::from));
+        match pinned {
+            Some(value) => eprintln!("{key}={value:?} (command)"),
+            None => eprintln!("{key}={:?}", std::env::var_os(key)),
+        }
     }
     command
 }
@@ -7131,22 +7156,38 @@ fn linked_cargo_commands_match_workspace_lane() {
             .get_args()
             .map(|arg| arg.to_str().unwrap())
             .collect();
+        assert_eq!(args[0], if ready_binary { "test" } else { "build" });
         for flag in ["--locked", "--offline"] {
             assert!(args.contains(&flag), "{args:?}");
         }
+        let manifest = args
+            .windows(2)
+            .find(|pair| pair[0] == "--manifest-path")
+            .expect("manifest path")[1];
+        assert_eq!(
+            Path::new(manifest).ends_with("elastos-server/Cargo.toml"),
+            !workspace,
+            "{manifest}"
+        );
         for context in ["CARGO_MANIFEST_DIR", "CARGO_PKG_NAME", "OUT_DIR"] {
             assert!(command
                 .get_envs()
                 .any(|(key, value)| key == context && value.is_none()));
         }
-        assert_eq!(args.contains(&"--workspace"), ready_binary && workspace);
+        assert_eq!(args.contains(&"--workspace"), workspace);
+        assert_eq!(args.contains(&"--example"), !ready_binary);
+        assert_eq!(args.contains(&"-p"), !workspace);
         assert_eq!(args.contains(&"--no-run"), ready_binary);
         assert_eq!(args.contains(&"--bin"), ready_binary && !workspace);
+        assert!(
+            !args.contains(&"-C") && !args.contains(&"strip=debuginfo"),
+            "example rustc flags would be a different unit from the outer test: {args:?}"
+        );
         assert_eq!(
             args.contains(&"--no-default-features"),
             !cfg!(feature = "product-bundle")
         );
-        let feature = if ready_binary && workspace {
+        let feature = if workspace {
             "elastos-server/prototype-agents"
         } else {
             "prototype-agents"
@@ -7155,16 +7196,57 @@ fn linked_cargo_commands_match_workspace_lane() {
             args.windows(2).any(|pair| pair == ["--features", feature]),
             cfg!(feature = "prototype-agents")
         );
-        assert!(
-            !args.windows(2).any(|pair| pair == ["--profile", "test"]),
+        // A debug harness is the test profile. `cargo test` selects it by
+        // default; `cargo build` must name it or it selects dev.
+        assert_eq!(
+            args.windows(2).any(|pair| pair == ["--profile", "test"]),
+            !ready_binary,
             "{args:?}"
         );
+        let env_value = |command: &std::process::Command, name| {
+            command
+                .get_envs()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.map(PathBuf::from))
+        };
+        assert!(command
+            .get_envs()
+            .any(|(key, value)| key == "MAKEFLAGS" && value.is_none()));
+        for name in [
+            "CARGO_TARGET_DIR",
+            "CARGO_BUILD_BUILD_DIR",
+            "CARGO_BUILD_TARGET_DIR",
+            "RUSTFLAGS",
+            "CARGO_ENCODED_RUSTFLAGS",
+            "RUSTC_WRAPPER",
+        ] {
+            assert_eq!(
+                env_value(&command, name),
+                None,
+                "{name} must be inherited so the example reuses the outer units"
+            );
+        }
         let custom = linked_cargo_command(ready_binary, workspace, OsStr::new("release"));
         let args: Vec<_> = custom.get_args().collect();
         assert!(args
             .windows(2)
             .any(|pair| pair == [OsStr::new("--profile"), OsStr::new("release")]));
+        assert!(!args
+            .windows(2)
+            .any(|pair| pair == [OsStr::new("--profile"), OsStr::new("test")]));
     }
+}
+
+fn linked_dependencies_are_fresh(output: &std::process::Output) -> bool {
+    !String::from_utf8_lossy(&output.stdout).lines().any(|line| {
+        serde_json::from_str::<Value>(line)
+            .ok()
+            .is_some_and(|message| {
+                message["reason"] == "compiler-artifact"
+                    && message["target"]["name"] != "linked_start_fixture"
+                    && message["fresh"].as_bool() != Some(true)
+            })
+    })
 }
 
 fn assert_linked_dependencies_fresh(output: &std::process::Output) {
@@ -7202,14 +7284,21 @@ fn linked_freshness_check_accepts_example_rebuild_but_rejects_library_rebuild() 
         stderr: Vec::new(),
     };
     assert_linked_dependencies_fresh(&output("linked_start_fixture", false));
+    assert!(linked_dependencies_are_fresh(&output(
+        "linked_start_fixture",
+        false
+    )));
     for name in [
         "elastos_server",
         "elastos_runtime",
         "elastos_provider_fence",
         "ring",
         "rustls",
+        "serde_json",
     ] {
         assert_linked_dependencies_fresh(&output(name, true));
+        assert!(linked_dependencies_are_fresh(&output(name, true)));
+        assert!(!linked_dependencies_are_fresh(&output(name, false)));
         assert!(std::panic::catch_unwind(|| {
             assert_linked_dependencies_fresh(&output(name, false));
         })
@@ -7263,6 +7352,46 @@ fn linked_ready_test_binary(
     })
 }
 
+struct LinkedExampleRequest<'a> {
+    repository: &'a Path,
+    workspace: bool,
+    profile: &'a OsStr,
+    harness: &'a Path,
+    version: &'a str,
+    role: &'a str,
+    controller_test: &'a str,
+    home_test: &'a str,
+}
+
+impl LinkedExampleRequest<'_> {
+    fn output(&self) -> std::process::Output {
+        let ready = linked_ready_test_binary(self.repository, self.workspace, self.profile);
+        let output = linked_cargo_command(false, self.workspace, self.profile)
+            .current_dir(self.repository)
+            .env("ELASTOS_LINKED_FIXTURE_READY_TEST_EXE", ready)
+            .env("ELASTOS_LINKED_FIXTURE_VERSION", self.version)
+            .env("ELASTOS_LINKED_FIXTURE_ROLE", self.role)
+            .env("ELASTOS_LINKED_FIXTURE_TEST_EXE", self.harness)
+            .env(
+                "ELASTOS_LINKED_FIXTURE_CONTROLLER_TEST",
+                self.controller_test,
+            )
+            .env("ELASTOS_LINKED_FIXTURE_HOME_TEST", self.home_test)
+            .output()
+            .unwrap();
+        print!("{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if self.workspace {
+            assert_linked_dependencies_fresh(&output);
+        }
+        output
+    }
+}
+
 /// Cargo reports the candidate native executable. Omit debug information so
 /// its signed payload fits the same Carrier content bound as a release.
 fn linked_start_binary(directory: &Path, version: &str, role: &str) -> Vec<u8> {
@@ -7282,36 +7411,20 @@ fn linked_start_binary(directory: &Path, version: &str, role: &str) -> Vec<u8> {
         .file_name()
         .unwrap();
     let test = |name: &str| format!("{}::{name}", module_path!().split_once("::").unwrap().1);
-    let output = linked_cargo_command(false, workspace, profile)
-        .current_dir(repository)
-        .args(["--", "-C", "strip=debuginfo"])
-        .env(
-            "ELASTOS_LINKED_FIXTURE_READY_TEST_EXE",
-            linked_ready_test_binary(repository, workspace, profile),
-        )
-        .env("ELASTOS_LINKED_FIXTURE_VERSION", version)
-        .env("ELASTOS_LINKED_FIXTURE_ROLE", role)
-        .env("ELASTOS_LINKED_FIXTURE_TEST_EXE", &harness)
-        .env(
-            "ELASTOS_LINKED_FIXTURE_CONTROLLER_TEST",
-            test("linked_start_controller_fixture"),
-        )
-        .env(
-            "ELASTOS_LINKED_FIXTURE_HOME_TEST",
-            test("restart_home_fixture"),
-        )
-        .output()
-        .unwrap();
-    fs::write(directory.join("fixture-cargo.log"), &output.stderr).unwrap();
-    print!("{}", String::from_utf8_lossy(&output.stderr));
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    if workspace {
-        assert_linked_dependencies_fresh(&output);
+    let controller_test = test("linked_start_controller_fixture");
+    let home_test = test("restart_home_fixture");
+    let output = LinkedExampleRequest {
+        repository,
+        workspace,
+        profile,
+        harness: &harness,
+        version,
+        role,
+        controller_test: &controller_test,
+        home_test: &home_test,
     }
+    .output();
+    fs::write(directory.join("fixture-cargo.log"), &output.stderr).unwrap();
     let executable = String::from_utf8(output.stdout)
         .unwrap()
         .lines()
@@ -7327,13 +7440,269 @@ fn linked_start_binary(directory: &Path, version: &str, role: &str) -> Vec<u8> {
             }
         })
         .expect("Cargo built the linked startup fixture executable");
-    let binary = fs::read(executable).unwrap();
+    let binary = strip_linked_fixture_debuginfo(&executable, directory);
     assert!(
         binary.len() <= elastos_common::MAX_WHOLE_CONTENT_BYTES,
         "linked-start fixture exceeds Carrier's whole-content bound ({} bytes)",
         binary.len()
     );
     binary
+}
+
+// `-C strip=debuginfo` on `cargo rustc` is a compiler flag the outer test
+// build does not use. Strip the fixture copy instead, so dependency units
+// stay the ones Cargo already compiled.
+fn strip_linked_fixture_debuginfo(executable: &Path, directory: &Path) -> Vec<u8> {
+    let stripped = directory.join("linked-start-fixture.stripped");
+    fs::copy(executable, &stripped).unwrap();
+    let status = std::process::Command::new("strip")
+        .arg("-S")
+        .arg(&stripped)
+        .status()
+        .expect("strip is required to drop debug information from the linked fixture");
+    assert!(
+        status.success(),
+        "strip -S failed for the linked startup fixture: {status}"
+    );
+    fs::read(stripped).unwrap()
+}
+
+// A package-scoped example resolves a smaller feature set than
+// `cargo test --workspace`, so serde_json is a different unit. The freshness
+// check must reject that unit. The workspace example command must not.
+// The stand-in is a path crate. The fixture lock names no registry package,
+// so a clean runner does not resolve the index or download a crate.
+#[test]
+fn linked_package_scoped_features_rebuild_serde_json() {
+    let root = tempfile::tempdir().unwrap();
+    let member = root.path().join("member");
+    let other = root.path().join("other");
+    let serde_json_crate = root.path().join("serde_json");
+    fs::create_dir_all(member.join("src")).unwrap();
+    fs::create_dir_all(member.join("examples")).unwrap();
+    fs::create_dir_all(other.join("src")).unwrap();
+    fs::create_dir_all(serde_json_crate.join("src")).unwrap();
+    fs::write(
+        root.path().join("Cargo.toml"),
+        r#"[workspace]
+members = ["member", "other"]
+resolver = "2"
+
+[profile.dev]
+opt-level = 0
+debug = false
+
+[profile.dev.package."*"]
+opt-level = 1
+
+[profile.test]
+opt-level = 0
+debug = false
+"#,
+    )
+    .unwrap();
+    fs::write(
+        serde_json_crate.join("Cargo.toml"),
+        r#"[package]
+name = "serde_json"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+preserve_order = []
+"#,
+    )
+    .unwrap();
+    fs::write(
+        serde_json_crate.join("src/lib.rs"),
+        "pub fn marker() -> u8 {\n    1\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        member.join("Cargo.toml"),
+        r#"[package]
+name = "probe"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+serde_json = { path = "../serde_json" }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        member.join("src/lib.rs"),
+        "pub fn value() -> u8 {\n    serde_json::marker()\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        member.join("examples/ex.rs"),
+        "fn main() {\n    let _ = probe::value();\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        other.join("Cargo.toml"),
+        r#"[package]
+name = "other"
+version = "0.1.0"
+edition = "2021"
+
+[dev-dependencies]
+serde_json = { path = "../serde_json", features = ["preserve_order"] }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        other.join("src/lib.rs"),
+        "pub fn other() -> u8 {\n    1\n}\n",
+    )
+    .unwrap();
+
+    let target = root.path().join("target");
+    let cargo = |args: &[&str]| {
+        let mut command = std::process::Command::new(env!("CARGO"));
+        command
+            .current_dir(root.path())
+            .env("CARGO_TARGET_DIR", &target)
+            .env("CARGO_BUILD_BUILD_DIR", &target)
+            .env("RUSTUP_TOOLCHAIN", "1.95.0")
+            .env_remove("CARGO_BUILD_TARGET_DIR")
+            .env_remove("CARGO_MAKEFLAGS")
+            .env_remove("MAKEFLAGS")
+            .env_remove("MFLAGS")
+            .args(args);
+        for key in [
+            "CARGO_MANIFEST_DIR",
+            "CARGO_MANIFEST_PATH",
+            "CARGO_MANIFEST_LINKS",
+            "CARGO_CRATE_NAME",
+            "CARGO_BIN_NAME",
+            "CARGO_PRIMARY_PACKAGE",
+            "CARGO_TARGET_TMPDIR",
+            "OUT_DIR",
+        ] {
+            command.env_remove(key);
+        }
+        for (key, _) in std::env::vars_os() {
+            let name = key.to_string_lossy();
+            if ["CARGO_PKG_", "CARGO_CFG_", "CARGO_FEATURE_"]
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+            {
+                command.env_remove(key);
+            }
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    };
+    cargo(&["generate-lockfile", "--offline"]);
+    let lock = fs::read_to_string(root.path().join("Cargo.lock")).unwrap();
+    assert!(
+        lock.contains("name = \"serde_json\""),
+        "fixture lock is missing the path crate: {lock}"
+    );
+    assert!(
+        !lock.contains("source = "),
+        "fixture lock resolved a registry package: {lock}"
+    );
+    cargo(&[
+        "test",
+        "--offline",
+        "--locked",
+        "--workspace",
+        "--no-run",
+        "--message-format=json",
+    ]);
+    let package_scoped = cargo(&[
+        "build",
+        "--offline",
+        "--locked",
+        "-p",
+        "probe",
+        "--example",
+        "ex",
+        "--profile",
+        "test",
+        "--message-format=json",
+    ]);
+    let package_json = serde_json_artifact(&package_scoped);
+    assert_eq!(
+        package_json["fresh"].as_bool(),
+        Some(false),
+        "{package_json}"
+    );
+    assert!(
+        !feature_enabled(&package_json, "preserve_order"),
+        "{package_json}"
+    );
+    let rejected = std::panic::catch_unwind(|| assert_linked_dependencies_fresh(&package_scoped));
+    let rejected = rejected.expect_err("a rebuilt serde_json must fail the freshness check");
+    let rejected = panic_text(rejected);
+    eprintln!("falsifier package-scoped serde_json: {package_json}");
+    eprintln!("falsifier freshness rejection: {rejected}");
+    assert!(
+        rejected.contains("rebuilt a dependency"),
+        "freshness failure was not the rebuild check: {rejected}"
+    );
+    assert!(
+        rejected.contains("serde_json"),
+        "freshness failure did not name serde_json: {rejected}"
+    );
+
+    let workspace_example = cargo(&[
+        "build",
+        "--offline",
+        "--locked",
+        "--workspace",
+        "--example",
+        "ex",
+        "--profile",
+        "test",
+        "--message-format=json",
+    ]);
+    let workspace_json = serde_json_artifact(&workspace_example);
+    eprintln!("falsifier workspace serde_json: {workspace_json}");
+    assert_eq!(
+        workspace_json["fresh"].as_bool(),
+        Some(true),
+        "{workspace_json}"
+    );
+    assert!(
+        feature_enabled(&workspace_json, "preserve_order"),
+        "{workspace_json}"
+    );
+    assert_linked_dependencies_fresh(&workspace_example);
+}
+
+fn feature_enabled(message: &Value, feature: &str) -> bool {
+    message["features"]
+        .as_array()
+        .is_some_and(|features| features.iter().any(|item| item == feature))
+}
+
+fn panic_text(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(message) = payload.downcast_ref::<String>() {
+        return message.clone();
+    }
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        return (*message).to_owned();
+    }
+    String::new()
+}
+
+fn serde_json_artifact(output: &std::process::Output) -> Value {
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|message| {
+            message["reason"] == "compiler-artifact" && message["target"]["name"] == "serde_json"
+        })
+        .expect("cargo reported serde_json")
 }
 
 pub(crate) struct LinkedStartFixture {
