@@ -40,37 +40,62 @@ pub trait ByteStream {
     fn read(&mut self, limit: usize) -> impl std::future::Future<Output = (StreamEnd, Vec<u8>)>;
 }
 
+/// Identifies who refused the read so guests can keep their own display text
+/// for a local limit or cancellation without rewriting a provider's error.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReadFailure {
+    OverLimit,
+    Cancelled,
+    Trailer(BusError),
+}
+
 /// Reads a whole object of at most `cap` bytes in reads of at most `chunk`
 /// bytes, then awaits its trailer. Bytes are returned only after the stream
 /// closed and the trailer succeeded; overflow, cancellation or a failed
 /// trailer return the error, and the bytes that arrived are dropped unused.
 pub async fn read_bounded<S: ByteStream>(
-    mut stream: S,
+    stream: S,
     trailer: impl std::future::Future<Output = Result<(), BusError>>,
     cap: usize,
     chunk: usize,
 ) -> Result<Vec<u8>, BusError> {
+    read_bounded_with_failure(stream, trailer, cap, chunk)
+        .await
+        .map_err(|failure| match failure {
+            ReadFailure::OverLimit => BusError::Invalid(format!(
+                "more than the {cap} bytes asked for arrived; none are used"
+            )),
+            ReadFailure::Cancelled => BusError::Unavailable("the read was cancelled".into()),
+            ReadFailure::Trailer(error) => error,
+        })
+}
+
+/// The same bounded reader, with local failures distinct from trailer errors.
+pub async fn read_bounded_with_failure<S: ByteStream>(
+    mut stream: S,
+    trailer: impl std::future::Future<Output = Result<(), BusError>>,
+    cap: usize,
+    chunk: usize,
+) -> Result<Vec<u8>, ReadFailure> {
     let mut bytes = Vec::new();
     loop {
         // One byte past the cap is enough to see an overflow.
         let limit = chunk.max(1).min((cap - bytes.len()).saturating_add(1));
         let (end, part) = stream.read(limit).await;
         if part.len() > cap - bytes.len() {
-            return Err(BusError::Invalid(format!(
-                "more than the {cap} bytes asked for arrived; none are used"
-            )));
+            return Err(ReadFailure::OverLimit);
         }
         bytes.extend_from_slice(&part);
         match end {
             StreamEnd::More => {}
             StreamEnd::Closed => break,
             StreamEnd::Cancelled => {
-                return Err(BusError::Unavailable("the read was cancelled".into()))
+                return Err(ReadFailure::Cancelled);
             }
         }
     }
     // Only the trailer says whether these bytes are the whole object.
-    trailer.await?;
+    trailer.await.map_err(ReadFailure::Trailer)?;
     Ok(bytes)
 }
 
@@ -110,3 +135,38 @@ macro_rules! v2_error_conversions {
 
 /// The resident loop: events until the host closes them, then one cleanup.
 pub mod resident;
+
+/// Adapt a guest-owned byte reader without importing its generated bindings.
+#[macro_export]
+macro_rules! v2_byte_stream {
+    ($name:ident, $reader:ty, $result:path) => {
+        struct $name($reader);
+        impl $crate::v2::ByteStream for $name {
+            async fn read(&mut self, limit: usize) -> ($crate::v2::StreamEnd, Vec<u8>) {
+                use $crate::v2::StreamEnd;
+                use $result as Result;
+                let (result, chunk) = self.0.read(Vec::with_capacity(limit)).await;
+                let end = match result {
+                    Result::Complete(_) => StreamEnd::More,
+                    Result::Dropped => StreamEnd::Closed,
+                    Result::Cancelled => StreamEnd::Cancelled,
+                };
+                (end, chunk)
+            }
+        }
+    };
+}
+
+/// Adapt a guest-owned event reader to the resident loop.
+#[macro_export]
+macro_rules! v2_event_stream {
+    ($name:ident, $reader:ty, $event:ty) => {
+        struct $name($reader);
+        impl $crate::v2::resident::Events for $name {
+            type Event = $event;
+            async fn next(&mut self) -> Option<Self::Event> {
+                self.0.next().await
+            }
+        }
+    };
+}

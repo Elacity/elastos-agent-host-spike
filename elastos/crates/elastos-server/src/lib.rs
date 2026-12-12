@@ -92,6 +92,9 @@ pub mod inspect_provider;
 mod install_transaction;
 pub(crate) mod installed_release;
 pub mod ipfs;
+#[cfg(test)]
+#[path = "../../elastos-runtime/src/isolated_test_subscriber.rs"]
+mod isolated_test_subscriber;
 pub(crate) mod jev_approval_lens;
 pub mod library;
 pub mod local_apps;
@@ -122,6 +125,7 @@ pub mod release_publication;
 pub mod release_publication;
 pub mod resource_bridge;
 pub mod room_service;
+pub mod running_executable;
 pub mod runtime;
 pub mod runtime_control;
 pub mod setup;

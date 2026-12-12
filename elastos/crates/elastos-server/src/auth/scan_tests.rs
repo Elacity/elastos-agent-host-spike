@@ -681,3 +681,51 @@ fn writer_depth_rule_matches_the_start_walk() {
     let outside = deepest.replacen("Documents", "Elsewhere", 1);
     refusal(&format!("{outside}/16/17"), true).unwrap();
 }
+
+#[test]
+fn a_missing_device_key_refuses_readiness_and_stays_absent() {
+    let data_dir = tempfile::tempdir().unwrap();
+    append_audit_event(
+        data_dir.path(),
+        elastos_runtime::auth::RuntimeAuditEventV1 {
+            schema: elastos_runtime::auth::RuntimeAuditEventV1::SCHEMA.to_string(),
+            event_id: "audit:missing-device-key".to_string(),
+            event_type: "test.audit".to_string(),
+            principal_id: Some("person:local:test".to_string()),
+            proof_binding_id: None,
+            session_id: Some("session:test".to_string()),
+            challenge_id: None,
+            capsule_id: Some("system".to_string()),
+            result: "allowed".to_string(),
+            reason: "signed chain".to_string(),
+            occurred_at: 1,
+            signer_did: None,
+            signature: None,
+        },
+    )
+    .unwrap();
+    let activation_path = super::audit_chain_activation_path(data_dir.path()).unwrap();
+    assert!(activation_path.is_file());
+    let auth_path = auth_state_path(data_dir.path()).unwrap();
+    let auth_bytes = std::fs::read(&auth_path).unwrap();
+    let activation_bytes = std::fs::read(&activation_path).unwrap();
+    let key_path = elastos_identity::device_key_path(data_dir.path());
+    std::fs::remove_file(&key_path).unwrap();
+
+    let err = verify_auth_audit_chain_ready(data_dir.path()).unwrap_err();
+    let text = format!("{err:#}");
+    assert!(
+        text.contains("identity device.key is missing"),
+        "readiness refused with {text}"
+    );
+    assert!(!key_path.exists());
+    assert_eq!(std::fs::read(&auth_path).unwrap(), auth_bytes);
+    assert_eq!(std::fs::read(&activation_path).unwrap(), activation_bytes);
+}
+
+#[test]
+fn a_fresh_root_with_no_key_and_no_activation_is_ready() {
+    let data_dir = tempfile::tempdir().unwrap();
+    verify_auth_audit_chain_ready(data_dir.path()).unwrap();
+    assert!(!elastos_identity::device_key_path(data_dir.path()).exists());
+}

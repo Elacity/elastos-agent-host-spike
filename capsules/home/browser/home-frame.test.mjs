@@ -3,9 +3,11 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { paintFrame, startHomeFrame } from "./home-frame.js";
 
-function element(tag) {
-  return {
+function element(tag, doc = null) {
+  const listeners = new Map();
+  const node = {
     tag,
+    ownerDocument: doc,
     textContent: "",
     children: [],
     style: {},
@@ -13,36 +15,94 @@ function element(tag) {
     alt: "",
     src: "",
     id: "",
+    type: "",
+    disabled: false,
     dataset: {},
+    focusCalls: [],
     appendChild(child) {
+      const idx = this.children.indexOf(child);
+      if (idx !== -1) this.children.splice(idx, 1);
       this.children.push(child);
       return child;
     },
+    insertBefore(child, ref) {
+      const existing = this.children.indexOf(child);
+      if (existing !== -1) this.children.splice(existing, 1);
+      if (ref == null) {
+        this.children.push(child);
+        return child;
+      }
+      const idx = this.children.indexOf(ref);
+      if (idx === -1) this.children.push(child);
+      else this.children.splice(idx, 0, child);
+      return child;
+    },
+    removeChild(child) {
+      const idx = this.children.indexOf(child);
+      if (idx !== -1) this.children.splice(idx, 1);
+      if (
+        node.ownerDocument &&
+        node.ownerDocument.activeElement &&
+        child.contains(node.ownerDocument.activeElement)
+      ) {
+        node.ownerDocument.activeElement = null;
+      }
+      return child;
+    },
+    contains(target) {
+      if (this === target) return true;
+      return this.children.some((child) => child.contains(target));
+    },
     replaceChildren() {
+      if (
+        node.ownerDocument &&
+        node.ownerDocument.activeElement &&
+        this.children.some((child) => child.contains(node.ownerDocument.activeElement))
+      ) {
+        node.ownerDocument.activeElement = null;
+      }
       this.children.length = 0;
     },
     setAttribute(name, value) {
       this[name] = value;
     },
+    getAttribute(name) {
+      return Object.prototype.hasOwnProperty.call(this, name) ? this[name] : null;
+    },
     removeAttribute(name) {
       delete this[name];
     },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    click() {
+      if (this.disabled) return undefined;
+      const pending = [];
+      for (const fn of listeners.get("click") || []) pending.push(fn({ target: this }));
+      return pending.length ? Promise.all(pending) : undefined;
+    },
+    focus(options) {
+      if (this.disabled) return;
+      this.focusCalls.push(options);
+      if (node.ownerDocument) node.ownerDocument.activeElement = this;
+    },
   };
+  return node;
 }
 
 function root() {
-  const panel = element("section");
-  panel.ownerDocument = { createElement: (tag) => element(tag) };
-  panel.replaceChildren = () => {
-    panel.children.length = 0;
+  const byId = new Map();
+  const doc = {
+    activeElement: null,
+    createElement: (tag) => element(tag, doc),
+    getElementById: (id) => byId.get(id) || null,
+    registerElement: (el) => {
+      if (el && el.id) byId.set(el.id, el);
+      return el;
+    },
   };
-  panel.setAttribute = (name, value) => {
-    panel[name] = value;
-  };
-  panel.removeAttribute = (name) => {
-    delete panel[name];
-  };
-  return panel;
+  return element("section", doc);
 }
 
 function texts(node) {
@@ -89,35 +149,92 @@ test("a typed button sends its app, revision and action once", async () => {
     { kind: "button", action: "remove", spans: [{ text: "Remove" }], disabled: true },
   ];
   paintFrame(panel, { revision: 7, nodes }, undefined, send);
-  const [save, remove] = panel.children[1].children.map((row) => row.children[0]);
+  const [save, remove] = panel.children[1].children;
   assert.equal(save.tag, "button");
   assert.equal(save.type, "button");
   assert.deepEqual(texts(save), ["<Save>"]);
   assert.equal(remove.disabled, true);
-  await remove.onclick();
-  await save.onclick();
-  await save.onclick();
+  await remove.click();
+  await save.click();
+  await save.click();
   assert.deepEqual(presses, [{ app: "notes", revision: 7, action: "save" }]);
   paintFrame(panel, { revision: 8, nodes }, undefined, send);
-  const next = panel.children[1].children[0].children[0];
+  const next = panel.children[1].children[0];
+  assert.equal(next, save);
   assert.equal(next.disabled, false);
-  await next.onclick();
+  await next.click();
   assert.equal(presses[1].revision, 8);
 });
 
-test("a button from an earlier paint or sign-in cannot send a press", async () => {
+test("a fast double-click sends one press", async () => {
   const panel = root();
   panel.dataset.app = "notes";
+  const presses = [];
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const send = async (press) => {
+    presses.push(press);
+    await gate;
+    return { handled: true };
+  };
+  const nodes = [
+    { kind: "button", action: "save", spans: [{ text: "Save" }], disabled: false },
+  ];
+  paintFrame(panel, { revision: 7, nodes }, undefined, send);
+  const button = panel.children[1].children[0];
+  const first = button.click();
+  const second = button.click();
+  assert.deepEqual(presses, [{ app: "notes", revision: 7, action: "save" }]);
+  assert.equal(button.disabled, true);
+  release();
+  await first;
+  await second;
+  assert.equal(button.disabled, false);
+  await button.click();
+  assert.equal(presses.length, 2);
+  assert.equal(presses[1].revision, 7);
+});
+
+test("a button from an earlier paint or sign-in cannot send a press", async () => {
   const nodes = [{ kind: "button", action: "save", spans: [{ text: "Save" }], disabled: false }];
+  const kept = root();
+  kept.dataset.app = "notes";
+  const presses = [];
+  paintFrame(kept, { revision: 7, nodes }, undefined, async (press) => {
+    presses.push(press);
+  });
+  const keptButton = kept.children[1].children[0];
+  paintFrame(kept, { revision: 8, nodes }, undefined, async (press) => {
+    presses.push(press);
+  });
+  assert.equal(kept.children[1].children[0], keptButton);
+  await keptButton.click();
+  assert.deepEqual(presses, [{ app: "notes", revision: 8, action: "save" }]);
+
+  const panel = root();
+  panel.dataset.app = "notes";
   const send = async () => { assert.fail("an old button sent a press"); };
   let authorized = true;
   paintFrame(panel, { revision: 7, nodes }, undefined, send, () => authorized);
-  const first = panel.children[1].children[0].children[0];
-  paintFrame(panel, { revision: 8, nodes }, undefined, send, () => authorized);
-  const current = panel.children[1].children[0].children[0];
-  await first.onclick();
+  const first = panel.children[1].children[0];
+  paintFrame(
+    panel,
+    {
+      revision: 8,
+      nodes: [{ kind: "button", action: "save", spans: [{ text: "Save again" }], disabled: false }],
+    },
+    undefined,
+    send,
+    () => authorized,
+  );
+  const current = panel.children[1].children[0];
+  assert.notEqual(first, current);
+  assert.equal(first.disabled, false);
+  await first.click();
   authorized = false;
-  await current.onclick();
+  await current.click();
 });
 
 test("an uncertain press can be retried only by the user on the same revision", async () => {
@@ -131,12 +248,14 @@ test("an uncertain press can be retried only by the user on the same revision", 
     presses.push(press);
     if (presses.length === 1) throw new Error("connection lost");
   });
-  const [button, status] = panel.children[1].children[0].children;
-  await button.onclick();
+  const button = panel.children[1].children[0];
+  await button.click();
   assert.equal(presses.length, 1);
   assert.equal(button.disabled, false);
+  const status = button.children[button.children.length - 1];
+  assert.equal(status.getAttribute("role"), "status");
   assert.match(status.textContent, /Try again/);
-  await button.onclick();
+  await button.click();
   assert.equal(button.disabled, true);
   assert.deepEqual(presses, [
     { app: "notes", revision: 7, action: "save" },
@@ -486,6 +605,450 @@ test("a frame that answers after an app switch is dropped", async () => {
   }
 });
 
+test("button blocks render as native buttons with action, spans and disabled state", () => {
+  const panel = root();
+  panel.dataset.app = "docs-v2";
+  panel.id = "home-v2-frame";
+  paintFrame(panel, {
+    revision: 3,
+    nodes: [
+      {
+        kind: "button",
+        action: "save",
+        spans: [
+          { style: "strong", text: "Save" },
+          { style: "plain", text: " draft" },
+        ],
+        disabled: false,
+      },
+      {
+        kind: "button",
+        action: "delete",
+        spans: [{ style: "plain", text: "Delete" }],
+        disabled: true,
+      },
+    ],
+  });
+  const body = panel.children[1];
+  const saveButton = body.children[0];
+  const deleteButton = body.children[1];
+  assert.equal(saveButton.tag, "button");
+  assert.equal(saveButton.type, "button");
+  assert.equal(saveButton.dataset.action, "save");
+  assert.equal(saveButton.disabled, false);
+  assert.equal(saveButton["aria-label"], undefined);
+  assert.equal(texts(saveButton).join(""), "Save draft");
+  assert.deepEqual(
+    saveButton.children.map((child) => child.tag),
+    ["strong", "span"],
+  );
+  assert.equal(deleteButton.tag, "button");
+  assert.equal(deleteButton.type, "button");
+  assert.equal(deleteButton.dataset.action, "delete");
+  assert.equal(deleteButton.disabled, true);
+  assert.equal(deleteButton["aria-label"], undefined);
+  assert.equal(texts(deleteButton).join(""), "Delete");
+});
+
+test("pressing a button posts app, revision and action and skips disabled buttons", () => {
+  const panel = root();
+  panel.dataset.app = "docs-v2";
+  const presses = [];
+  paintFrame(
+    panel,
+    {
+      revision: 7,
+      nodes: [
+        {
+          kind: "button",
+          action: "save",
+          spans: [{ style: "plain", text: "Save" }],
+          disabled: false,
+        },
+        {
+          kind: "button",
+          action: "locked",
+          spans: [{ style: "plain", text: "Locked" }],
+          disabled: true,
+        },
+      ],
+    },
+    undefined,
+    (payload) => presses.push(payload),
+  );
+  const body = panel.children[1];
+  body.children[0].click();
+  body.children[1].click();
+  assert.deepEqual(presses, [{ app: "docs-v2", revision: 7, action: "save" }]);
+});
+
+test("a 409 revision refusal shows status and immediately repolls, and already-pressed reports status", async () => {
+  const panel = root();
+  panel.dataset.app = "docs-v2";
+  panel.id = "home-v2-frame";
+  panel.setAttribute("aria-describedby", "home-v2-frame-status");
+  // Give the status line its id before registering it, as the fake document indexes by id.
+  const status = element("p", panel.ownerDocument);
+  status.id = "home-v2-frame-status";
+  panel.ownerDocument.registerElement(status);
+
+  let reads = 0;
+  let revision = 7;
+  const presses = [];
+  const answers = [
+    { ok: false, status: 409, text: "the frame revision is stale" },
+    { ok: false, status: 409, text: "the button was already pressed" },
+    { ok: true, status: 204, text: "" },
+  ];
+  const timer = startHomeFrame(
+    panel,
+    async () => {
+      reads += 1;
+      return {
+        revision,
+        nodes: [
+          {
+            kind: "button",
+            action: "save",
+            spans: [{ style: "plain", text: "Save" }],
+            disabled: false,
+          },
+        ],
+      };
+    },
+    60_000,
+    {
+      press: async (payload) => {
+        presses.push(payload);
+        const next = answers.shift();
+        if (next.status === 409 && next.text.includes("revision")) {
+          revision = 8;
+        }
+        return next;
+      },
+    },
+  );
+  const until = async (done) => {
+    const start = Date.now();
+    while (!done()) {
+      if (Date.now() - start > 1000) throw new Error("timed out waiting for frame condition");
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+  };
+  try {
+    await until(() => reads >= 1 && panel.children.length === 2);
+    const button = panel.children[1].children[0];
+    button.click();
+    await until(() => status.textContent === "This document changed; it will refresh." && reads >= 2);
+    assert.deepEqual(presses, [{ app: "docs-v2", revision: 7, action: "save" }]);
+
+    // After repoll, revision advanced to 8 without replacing the button.
+    button.click();
+    await until(() => status.textContent === "That button was already pressed.");
+    assert.deepEqual(presses[1], { app: "docs-v2", revision: 8, action: "save" });
+
+    // A 204 clears status and triggers an immediate repoll.
+    const readsBeforeOk = reads;
+    button.click();
+    await until(() => status.textContent === "" && reads > readsBeforeOk);
+  } finally {
+    clearInterval(timer);
+  }
+});
+
+test("focus stays on the pressed action across in-place repaints", () => {
+  const panel = root();
+  panel.dataset.app = "docs-v2";
+  paintFrame(panel, {
+    revision: 1,
+    nodes: [
+      {
+        kind: "button",
+        action: "save",
+        spans: [{ style: "plain", text: "Save" }],
+        disabled: false,
+      },
+      { kind: "paragraph", spans: [{ style: "plain", text: "Draft 1" }] },
+    ],
+  });
+  const body = panel.children[1];
+  const originalButton = body.children[0];
+  originalButton.focus();
+  assert.equal(panel.ownerDocument.activeElement, originalButton);
+
+  // Unchanged button stays the exact same DOM node when a sibling changes.
+  paintFrame(panel, {
+    revision: 2,
+    nodes: [
+      {
+        kind: "button",
+        action: "save",
+        spans: [{ style: "plain", text: "Save" }],
+        disabled: false,
+      },
+      { kind: "paragraph", spans: [{ style: "plain", text: "Draft 2" }] },
+    ],
+  });
+  assert.equal(body.children[0], originalButton);
+  assert.equal(panel.ownerDocument.activeElement, originalButton);
+  assert.equal(texts(body.children[1]).join(""), "Draft 2");
+
+  // When the focused button itself changes, focus restores to the matching action with preventScroll.
+  paintFrame(panel, {
+    revision: 3,
+    nodes: [
+      { kind: "paragraph", spans: [{ style: "plain", text: "Draft 3" }] },
+      {
+        kind: "button",
+        action: "save",
+        spans: [{ style: "plain", text: "Save again" }],
+        disabled: false,
+      },
+    ],
+  });
+  const movedButton = body.children[1];
+  assert.notEqual(movedButton, originalButton);
+  assert.equal(panel.ownerDocument.activeElement, movedButton);
+  assert.deepEqual(movedButton.focusCalls, [{ preventScroll: true }]);
+});
+
+test("Home's Close control stays when the document is painted and when it is cleared", () => {
+  const panel = root();
+  panel.dataset.app = "documents";
+  panel.id = "home-v2-frame";
+  const close = panel.ownerDocument.createElement("button");
+  close.dataset.framePart = "close";
+  close.textContent = "Close";
+  panel.appendChild(close);
+  paintFrame(panel, trip);
+  assert.equal(panel.children[0], close);
+  assert.equal(panel.children[1].tag, "h2");
+  assert.equal(panel.children[1].textContent, "documents");
+  assert.equal(panel.children[2].tag, "div");
+  assert.equal(texts(panel.children[2].children[0]).join(""), "Trip notes");
+  paintFrame(panel, {
+    nodes: [{ kind: "paragraph", spans: [{ style: "plain", text: "next" }] }],
+  });
+  assert.equal(panel.children[0], close);
+  assert.equal(panel.children[2].children[0].children[0].textContent, "next");
+  delete panel.dataset.app;
+  paintFrame(panel, { nodes: [] });
+  assert.deepEqual(panel.children, [close]);
+  assert.equal(close.textContent, "Close");
+});
+
+test("a new revision with identical nodes updates the press revision without repainting", () => {
+  const panel = root();
+  panel.dataset.app = "docs-v2";
+  const presses = [];
+  const press = (payload) => presses.push(payload);
+  const nodes = [
+    {
+      kind: "button",
+      action: "save",
+      spans: [{ style: "plain", text: "Save" }],
+      disabled: false,
+    },
+  ];
+  paintFrame(panel, { revision: 7, nodes }, undefined, press);
+  const body = panel.children[1];
+  const button = body.children[0];
+  button.focus();
+
+  paintFrame(panel, { revision: 9, nodes: JSON.parse(JSON.stringify(nodes)) }, undefined, press);
+  assert.equal(body.children[0], button, "identical nodes are not repainted");
+  assert.equal(panel.ownerDocument.activeElement, button);
+  button.click();
+  assert.deepEqual(presses, [{ app: "docs-v2", revision: 9, action: "save" }]);
+});
+
+function closeButton(panel) {
+  const close = panel.ownerDocument.createElement("button");
+  close.dataset.framePart = "close";
+  close.textContent = "Close";
+  panel.appendChild(close);
+  return close;
+}
+
+const hello = {
+  revision: 1,
+  nodes: [{ kind: "paragraph", spans: [{ style: "plain", text: "Hello" }] }],
+};
+
+test("Close regains focus when an empty frame paints its first document", () => {
+  const panel = root();
+  panel.dataset.app = "documents";
+  panel.id = "home-v2-frame";
+  const close = closeButton(panel);
+  close.focus();
+  paintFrame(panel, { revision: 0, nodes: [] });
+  assert.equal(panel.hidden, "");
+  // A browser blurs the focused control when the frame is hidden.
+  panel.ownerDocument.activeElement = null;
+  paintFrame(panel, hello);
+  assert.equal(panel.hidden, undefined);
+  assert.equal(panel.ownerDocument.activeElement, close);
+  assert.deepEqual(close.focusCalls.at(-1), { preventScroll: true });
+});
+
+test("Close stays focused when the first paint opens the region", () => {
+  const panel = root();
+  panel.dataset.app = "documents";
+  panel.id = "home-v2-frame";
+  const close = closeButton(panel);
+  close.focus();
+  paintFrame(panel, hello);
+  assert.equal(panel.children[0], close);
+  assert.equal(panel.ownerDocument.activeElement, close);
+  assert.deepEqual(close.focusCalls.at(-1), { preventScroll: true });
+});
+
+test("a later paint leaves focus on an action or outside the frame", () => {
+  const panel = root();
+  panel.dataset.app = "documents";
+  panel.id = "home-v2-frame";
+  const close = closeButton(panel);
+  paintFrame(panel, hello);
+  const body = panel.children[2];
+  paintFrame(panel, {
+    revision: 2,
+    nodes: [
+      {
+        kind: "button",
+        action: "save",
+        spans: [{ style: "plain", text: "Save" }],
+        disabled: false,
+      },
+      { kind: "paragraph", spans: [{ style: "plain", text: "Draft" }] },
+    ],
+  });
+  const button = body.children[0];
+  button.focus();
+  paintFrame(panel, {
+    revision: 3,
+    nodes: [
+      {
+        kind: "button",
+        action: "save",
+        spans: [{ style: "plain", text: "Save" }],
+        disabled: false,
+      },
+      { kind: "paragraph", spans: [{ style: "plain", text: "Draft 2" }] },
+    ],
+  });
+  assert.equal(panel.ownerDocument.activeElement, button);
+  assert.notEqual(panel.ownerDocument.activeElement, close);
+
+  const outside = panel.ownerDocument.createElement("button");
+  outside.textContent = "Library";
+  outside.focus();
+  paintFrame(panel, {
+    revision: 4,
+    nodes: [
+      {
+        kind: "button",
+        action: "save",
+        spans: [{ style: "plain", text: "Save" }],
+        disabled: false,
+      },
+      { kind: "paragraph", spans: [{ style: "plain", text: "Draft 3" }] },
+    ],
+  });
+  assert.equal(panel.ownerDocument.activeElement, outside);
+});
+
+test("typed display blocks preserve headers, labels, and state as literal text", () => {
+  const panel = root();
+  const markup = "<img src=x onerror=alert(1)>";
+  panel.ownerDocument.createElement = (tag) => {
+    const node = element(tag);
+    Object.defineProperty(node, "innerHTML", {
+      set() { assert.fail("display blocks use textContent"); },
+    });
+    return node;
+  };
+  paintFrame(panel, { nodes: [
+    { kind: "table", headers: ["Name", "State"], rows: [[markup, "Ready"]] },
+    { kind: "list", ordered: true, items: [{ spans: [{ style: "plain", text: markup }] }] },
+    { kind: "card", title: "Booking", body: markup },
+    { kind: "status_badge", label: markup, state: "Ready" },
+  ] });
+  const [region, list, card, badge] = panel.children;
+  const [table] = region.children;
+  assert.equal(table.tag, "table");
+  const [head, body] = table.children;
+  assert.equal(head.tag, "thead");
+  assert.deepEqual(head.children[0].children.map((cell) => [cell.tag, cell.scope, cell.textContent]),
+    [["th", "col", "Name"], ["th", "col", "State"]]);
+  assert.equal(body.tag, "tbody");
+  assert.deepEqual(texts(body), [markup, "Ready"]);
+  assert.equal(list.tag, "ol");
+  assert.deepEqual(texts(list), [markup]);
+  assert.deepEqual(texts(card), ["Booking", markup]);
+  assert.deepEqual(texts(badge), [markup, "Ready"]);
+});
+
+test("display blocks cap rows, columns, items and UTF-8 text with a visible note", () => {
+  const panel = root();
+  const long = "😀".repeat(251);
+  paintFrame(panel, { nodes: [
+    { kind: "table", headers: Array(9).fill(long), rows: Array(33).fill(Array(9).fill(long)) },
+    { kind: "list", items: Array(33).fill({ spans: [{ style: "plain", text: long }] }) },
+    { kind: "card", title: long, body: long },
+    { kind: "status_badge", label: long, state: long },
+  ] });
+  const [region, listBlock, card, badge] = panel.children;
+  const [head, body] = region.children[0].children;
+  assert.equal(head.children[0].children.length, 8);
+  assert.equal(body.children.length, 32);
+  assert.equal(body.children[0].children.length, 8);
+  assert.equal(listBlock.children[0].children.length, 32);
+  for (const block of [region, listBlock, card, badge]) {
+    const content = texts(block);
+    assert.equal(content.at(-1), "Some content was shortened.");
+    for (const value of content.slice(0, -1)) assert.equal(value, "😀".repeat(250));
+  }
+});
+
+test("wide tables keep a bounded scroll area and wrap long headers", () => {
+  const panel = root();
+  panel.style.width = "375px";
+  paintFrame(panel, { nodes: [
+    { kind: "table", headers: Array(8).fill("LongUnbrokenHeader"), rows: [] },
+  ] });
+  const [region] = panel.children;
+  const [table] = region.children;
+  assert.equal(region.style.maxWidth, "100%");
+  assert.equal(region.style.overflowX, "auto");
+  assert.equal(region.tabindex, "0");
+  assert.equal(table.style.minWidth, "48rem");
+  assert.equal(table.style.tableLayout, "fixed");
+  assert.equal(table.children[0].children[0].children[0].style.overflowWrap, "anywhere");
+});
+
+test("a card renders its title and body", () => {
+  const panel = root();
+  paintFrame(panel, { nodes: [{ kind: "card", title: "Booking", body: "Two guests" }] });
+  assert.equal(panel.children[0].tag, "article");
+  assert.deepEqual(texts(panel.children[0]), ["Booking", "Two guests"]);
+});
+
+test("a status badge renders its label and state without a color cue", () => {
+  const panel = root();
+  paintFrame(panel, { nodes: [{ kind: "status_badge", label: "Booking", state: "Pending" }] });
+  assert.deepEqual(texts(panel.children[0]), ["Booking", "Pending"]);
+});
+
+test("a list keeps the first 32 ordered items and reports the omitted item", () => {
+  const panel = root();
+  const items = Array.from({ length: 33 }, (_, index) => ({ spans: [{ text: String(index) }] }));
+  paintFrame(panel, { nodes: [{ kind: "list", ordered: true, items }] });
+  const [list, note] = panel.children[0].children;
+  assert.equal(list.tag, "ol");
+  assert.deepEqual(texts(list), items.slice(0, 32).map((item) => item.spans[0].text));
+  assert.equal(note.textContent, "Some content was shortened.");
+});
+
 test("a composer keeps its draft on repaint and Enter submits one typed value", async () => {
   const panel = root();
   panel.dataset.app = "notes";
@@ -587,7 +1150,7 @@ for (const scope of ["same app and sign-in", "another app", "another sign-in"]) 
   });
 }
 
-function widgets() {
+function widgets(press) {
   const panel = root();
   panel.id = "frame";
   panel.dataset.app = "notes";
@@ -603,8 +1166,9 @@ function widgets() {
   const sent = [];
   const paint = (revision, nodes, picker) => paintFrame(panel, { revision, nodes }, undefined, async (body) => {
     sent.push(body);
+    return press?.(body);
   }, undefined, undefined, picker);
-  return { doc, sent, paint, find: (match) => find(panel, match) };
+  return { panel, doc, sent, paint, find: (match) => find(panel, match) };
 }
 
 const label = (text) => [{ text }];
@@ -637,17 +1201,48 @@ test("tabs switch locally with roving focus and send one declared selection", as
   await second.onclick();
   await third.onclick();
   await third.onclick();
+  // A delivered press stays locked. Walking away and back must not send it again.
+  await second.onclick();
+  await third.onclick();
+  assert.deepEqual(w.sent, [
+    { app: "notes", revision: 7, action: "second" },
+    { app: "notes", revision: 7, action: "third" },
+  ]);
   w.paint(8, nodes);
-  const [currentFirst, , currentThird] = w.find((n) => n.role === "tablist").children;
+  const reusedList = w.find((n) => n.role === "tablist");
+  const [currentFirst, currentSecond, currentThird] = reusedList.children;
+  assert.equal(currentThird, third, "identical tabs stay in place");
   assert.equal(currentThird["aria-selected"], "true");
   assert.equal(w.doc.activeElement, currentThird);
   await currentFirst.onclick();
   assert.equal(currentFirst["aria-selected"], "true");
   assert.equal(secondPanel.hidden, true);
+  // The revision rearm unlocks the press that revision 7 already delivered.
+  await currentSecond.onclick();
+  assert.equal(currentSecond["aria-selected"], "true");
   assert.deepEqual(w.sent, [
     { app: "notes", revision: 7, action: "second" },
     { app: "notes", revision: 7, action: "third" },
+    { app: "notes", revision: 8, action: "second" },
   ]);
+  const revised = [{
+    kind: "tabs",
+    tabs: [
+      nodes[0].tabs[0],
+      { ...nodes[0].tabs[1], content: label("Second panel revised") },
+      nodes[0].tabs[2],
+    ],
+  }];
+  w.paint(9, revised);
+  const rebuilt = w.find((n) => n.role === "tablist");
+  assert.notEqual(rebuilt, reusedList);
+  const [, rebuiltSecond] = rebuilt.children;
+  assert.notEqual(rebuiltSecond, currentSecond);
+  assert.equal(rebuiltSecond["aria-selected"], "true");
+  assert.equal(w.doc.activeElement, rebuiltSecond);
+  const rebuiltPanel = w.find((n) => n.id === rebuiltSecond["aria-controls"]);
+  assert.equal(rebuiltPanel.hidden, false);
+  assert.match(texts(rebuiltPanel).join(""), /Second panel revised/);
 });
 
 for (const how of ["confirm", "cancel", "escape", "outside", "stale"]) {
@@ -665,6 +1260,17 @@ for (const how of ["confirm", "cancel", "escape", "outside", "stale"]) {
     assert.equal(w.doc.activeElement, cancel);
     if (how === "stale") {
       w.paint(8, [confirmBlock]);
+      const still = w.find((n) => n.tag === "button" && n["aria-haspopup"] === "dialog");
+      assert.equal(still, opener);
+      assert.equal(w.doc.activeElement, opener);
+      await confirm.onclick();
+      opener.onclick();
+      assert.equal(dialog.open, true);
+      w.paint(9, [{ ...confirmBlock, prompt: label("Remove the renamed note?") }]);
+      const current = w.find((n) => n.tag === "button" && n["aria-haspopup"] === "dialog");
+      assert.notEqual(current, opener);
+      assert.equal(w.doc.activeElement, current);
+      assert.match(texts(w.find((n) => n.tag === "p")).join(""), /renamed/);
       await confirm.onclick();
     } else {
       if (how === "confirm") {
@@ -748,6 +1354,219 @@ test("the Home picker browses owner folders and pages without settling the reque
     { kind: "browse" },
   ]);
   assert.deepEqual(w.sent, []);
+});
+
+for (const change of ["reorder", "remove earlier"]) {
+  test(`a confirmation follows its action when openers change (${change})`, () => {
+    const w = widgets();
+    const archive = { ...confirmBlock, action: "archive", spans: label("Archive") };
+    const opener = (name) => w.find((n) => n["aria-haspopup"] === "dialog" && texts(n).join("") === name);
+    w.paint(7, change === "reorder" ? [confirmBlock, archive] : [archive, confirmBlock]);
+    const old = opener("Remove");
+    old.onclick();
+    assert.equal(w.doc.activeElement.textContent, "Cancel");
+    const renamed = { ...confirmBlock, spans: label("Remove note") };
+    w.paint(8, change === "reorder" ? [archive, renamed] : [renamed]);
+    const current = opener("Remove note");
+    assert.ok(current);
+    assert.notEqual(current, old);
+    assert.equal(w.doc.activeElement, current);
+  });
+}
+
+const retryTabs = { kind: "tabs", tabs: [
+  { spans: label("One"), content: label("One panel") },
+  { spans: label("Two"), content: label("Two panel"), action: "two", disabled: false },
+] };
+
+for (const [kind, action] of [["tab", "two"], ["confirmation", "remove"]]) {
+  const nodes = [kind === "tab" ? retryTabs : confirmBlock];
+  const send = (w) => {
+    if (kind === "tab") return w.find((n) => n.role === "tablist").children[1].onclick();
+    w.find((n) => n["aria-haspopup"] === "dialog").onclick();
+    return w.find((n) => n.textContent === "Confirm").onclick();
+  };
+  for (const failure of ["retry response", "rejection"]) {
+    test(`a late ${failure} cannot unlock a delivered ${kind} press`, async () => {
+      let fail;
+      const pending = new Promise((resolve, reject) => {
+        fail = () => failure === "rejection" ? reject(new Error("lost")) : resolve({ retry: true });
+      });
+      const w = widgets(({ revision }) => revision === 7 ? pending : { handled: true });
+      w.paint(7, nodes);
+      const first = send(w);
+      w.paint(8, nodes);
+      if (kind === "tab") await w.find((n) => n.role === "tablist").children[0].onclick();
+      await send(w);
+      fail();
+      await first;
+      await send(w);
+      assert.deepEqual(w.sent, [7, 8].map((revision) => ({ app: "notes", revision, action })));
+      assert.equal(w.find((n) => n.role === "status").textContent, "");
+    });
+  }
+
+  test(`a rejected ${kind} press can be retried until the revision changes`, async () => {
+    const w = widgets(() => { throw Object.assign(new Error("failed"), { status: 500 }); });
+    w.paint(7, nodes);
+    await send(w);
+    const status = w.find((n) => n.role === "status");
+    assert.match(status.textContent, /Try again/);
+    w.paint(7, nodes);
+    assert.match(status.textContent, /Try again/);
+    await send(w);
+    assert.deepEqual(w.sent.map((body) => body.revision), [7, 7]);
+    w.paint(8, nodes);
+    assert.equal(status.textContent, "");
+  });
+}
+
+function frameStatus(panel) {
+  const status = element("p", panel.ownerDocument);
+  status.id = "home-v2-frame-status";
+  panel.ownerDocument.registerElement(status);
+  panel.id = "home-v2-frame";
+  panel.setAttribute("aria-describedby", status.id);
+  return status;
+}
+
+test("the frame drops retry messages from earlier revisions, including late replies", async () => {
+  const w = widgets();
+  const status = frameStatus(w.panel);
+  let revision = 7;
+  let poll;
+  let fail;
+  const pending = new Promise((resolve) => { fail = resolve; });
+  startHomeFrame(w.panel, async () => ({ revision, nodes: [retryTabs] }), 60000, {
+    hidden: () => !poll,
+    setInterval(callback) { poll = callback; },
+    press: ({ revision }) => revision === 7 ? { status: 500 } : pending,
+  });
+  await poll();
+  const [one, two] = w.find((n) => n.role === "tablist").children;
+  await two.onclick();
+  assert.match(status.textContent, /Try again/);
+  assert.match(w.find((n) => n.role === "status").textContent, /Try again/);
+  revision = 8;
+  await poll();
+  assert.equal(status.textContent, "");
+  assert.equal(w.find((n) => n.role === "status").textContent, "");
+  await one.onclick();
+  const second = two.onclick();
+  revision = 9;
+  await poll();
+  // A repeated revision number cannot make a retired press current again.
+  revision = 8;
+  await poll();
+  fail({ status: 500 });
+  await second;
+  assert.equal(status.textContent, "");
+  assert.equal(w.find((n) => n.role === "status").textContent, "");
+});
+
+for (const failure of ["throw", "status"]) {
+  test(`a ${failure === "throw" ? "lost" : "refused"} tab or confirmation press can be retried`, async () => {
+    const panel = root();
+    panel.dataset.app = "notes";
+    const doc = panel.ownerDocument;
+    const status = frameStatus(panel);
+    doc.createElement = (tag) => {
+      const node = element(tag);
+      node.focus = () => { doc.activeElement = node; };
+      node.showModal = () => { node.open = true; };
+      node.close = () => { node.open = false; };
+      return node;
+    };
+    const find = (node, match) => match(node) ? node : node.children.map((child) => find(child, match)).find(Boolean);
+    const presses = [];
+    const timer = startHomeFrame(panel, async () => ({
+      revision: 7,
+      nodes: [
+        { kind: "tabs", tabs: [
+          { spans: label("One"), content: label("One panel") },
+          { spans: label("Two"), content: label("Two panel"), action: "two", disabled: false },
+        ] },
+        confirmBlock,
+      ],
+    }), 60000, {
+      hidden: () => false,
+      setInterval() { return 0; },
+      press: async (body) => {
+        presses.push(body);
+        if (failure === "throw") throw new Error("connection lost");
+        return { ok: false, status: 500, text: "" };
+      },
+    });
+    const until = async (done) => {
+      const start = Date.now();
+      while (!done()) {
+        if (Date.now() - start > 1000) throw new Error("timed out waiting for frame");
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+    };
+    try {
+      await until(() => find(panel, (n) => n.role === "tablist"));
+      const two = find(panel, (n) => n.role === "tablist").children[1];
+      await two.onclick();
+      assert.match(status.textContent, /Try again/);
+      await two.onclick();
+      status.textContent = "";
+      const opener = find(panel, (n) => n.tag === "button" && n["aria-haspopup"] === "dialog");
+      const confirm = find(panel, (n) => n.textContent === "Confirm");
+      opener.onclick();
+      await confirm.onclick();
+      assert.match(status.textContent, /Try again/);
+      opener.onclick();
+      await confirm.onclick();
+      assert.deepEqual(presses.map((press) => press.action), ["two", "two", "remove", "remove"]);
+    } finally {
+      clearInterval(timer);
+    }
+  });
+}
+
+test("a delivered tab press stays locked until a new revision", async () => {
+  const panel = root();
+  panel.dataset.app = "notes";
+  const doc = panel.ownerDocument;
+  doc.createElement = (tag) => {
+    const node = element(tag);
+    node.focus = () => { doc.activeElement = node; };
+    return node;
+  };
+  const find = (node, match) => match(node) ? node : node.children.map((child) => find(child, match)).find(Boolean);
+  const presses = [];
+  const timer = startHomeFrame(panel, async () => ({
+    revision: 7,
+    nodes: [{ kind: "tabs", tabs: [
+      { spans: label("One"), content: label("One panel"), action: "one", disabled: false },
+      { spans: label("Two"), content: label("Two panel"), action: "two", disabled: false },
+    ] }],
+  }), 60000, {
+    hidden: () => false,
+    setInterval() { return 0; },
+    press: async (body) => {
+      presses.push(body);
+      return { ok: true, status: 204, text: "" };
+    },
+  });
+  const until = async (done) => {
+    const start = Date.now();
+    while (!done()) {
+      if (Date.now() - start > 1000) throw new Error("timed out waiting for frame");
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+  };
+  try {
+    await until(() => find(panel, (n) => n.role === "tablist"));
+    const [one, two] = find(panel, (n) => n.role === "tablist").children;
+    await two.onclick();
+    await one.onclick();
+    await two.onclick();
+    assert.deepEqual(presses.map((press) => press.action), ["two", "one"]);
+  } finally {
+    clearInterval(timer);
+  }
 });
 
 const pixelPng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";

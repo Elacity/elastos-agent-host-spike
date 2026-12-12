@@ -4983,6 +4983,7 @@ fn library_target_from_root(
 /// Refuses an object reached through a link anywhere from the data root down
 /// to the object itself, so a viewer that opens or saves by URI stays inside
 /// the principal's own folders.
+#[cfg(test)]
 pub(crate) fn refuse_linked_library_object(
     data_dir: &Path,
     principal_id: &str,
@@ -14803,9 +14804,9 @@ mod r5a_tests {
             .without_time()
             .with_writer(move || writer.clone())
             .finish();
-        tracing::subscriber::with_default(subscriber, || {
-            assert!(publish_records(absent.path(), r4_fixture::ID).is_empty());
-        });
+        let _subscriber =
+            crate::isolated_test_subscriber::with_isolated_test_subscriber(subscriber);
+        assert!(publish_records(absent.path(), r4_fixture::ID).is_empty());
         // An unresolved principal returns before this directory is read.
         assert!(!runtime_json_dir_reads(absent.path()).contains(&dir_uri));
         let warning = String::from_utf8(warnings.lock().unwrap().clone()).unwrap();

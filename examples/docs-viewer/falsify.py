@@ -287,16 +287,16 @@ BUNDLE = [
 BUS2 = [
     (
         "the reader does not count what arrives",
-        "bus2/guests/docs/src/lib.rs",
-        "        if bytes.len() + chunk.len() > MAX_DOCUMENT_BYTES {",
-        "        if false && bytes.len() + chunk.len() > MAX_DOCUMENT_BYTES {",
+        "../capsule-kit/guest/src/v2.rs",
+        "        if part.len() > cap - bytes.len() {",
+        "        if false && part.len() > cap - bytes.len() {",
         ["the_reader_refuses_more_bytes_than_it_asked_for_even_if_they_arrive"],
     ),
     (
         "the reader uses the bytes before the trailing future",
-        "bus2/guests/docs/src/lib.rs",
-        "    match trailer.await {",
-        "    let _ = trailer;\n    match Ok::<(), BusError>(()) {",
+        "../capsule-kit/guest/src/v2.rs",
+        "    trailer.await?;",
+        "    let _ = trailer;",
         ["nothing_partial_is_shown_when_a_read_fails_at_the_end"],
     ),
     (
@@ -316,8 +316,8 @@ BUS2 = [
     (
         "any refused present is a more line",
         "bus2/guests/docs/src/lib.rs",
-        "                        BusError::Invalid(why) if why == ANSWER_DOES_NOT_FIT => {",
-        "                        BusError::Invalid(_) => {",
+        '                    BusError::Invalid(why) if why == ANSWER_DOES_NOT_FIT => "… more is not shown",',
+        '                    BusError::Invalid(_) => "… more is not shown",',
         ["a_present_refused_for_another_reason_is_a_plain_line"],
     ),
     (
