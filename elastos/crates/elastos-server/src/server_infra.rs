@@ -5679,9 +5679,26 @@ fn main() {
     #[cfg(unix)]
     async fn browser_helper_pipe_closes_with_runtime_provider_shutdown() {
         let _heavy = crate::test_support::enter_heavy_test().await;
-        let temp = Arc::new(tempfile::tempdir().unwrap());
-        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../scripts/browser-helper-parent-lifetime.test.py");
+        // Give Python, Node and the fence the same path through macOS's /var link.
+        let temp_root = std::env::temp_dir().canonicalize().unwrap();
+        let temp = Arc::new(tempfile::tempdir_in(temp_root).unwrap());
+        let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts");
+        let driver = "browser-helper-parent-lifetime.test.py";
+        // A Git archive under HOME has no .git marker for the source-tree
+        // check. Keep the driver's relative imports inside the existing grant.
+        #[cfg(target_os = "macos")]
+        let scripts = {
+            let staged = temp.path().join("scripts");
+            fs::create_dir(&staged).unwrap();
+            for name in [
+                driver,
+                "browser-vm-engine-supervisor.mjs",
+                "browser-vm-control-service.mjs",
+            ] {
+                fs::copy(scripts.join(name), staged.join(name)).unwrap();
+            }
+            staged
+        };
         let binary = temp.path().join("browser-provider.sh");
         let node = String::from_utf8(
             std::process::Command::new("/usr/bin/which")
@@ -5697,7 +5714,6 @@ fn main() {
         // so the interpreter and the fence both resolve the same file.
         let node = fs::canonicalize(node).expect("resolve node executable");
         let node_dir = node.parent().expect("node parent");
-        let scripts = script.parent().expect("scripts directory");
         #[cfg(target_os = "linux")]
         let config = {
             use std::os::unix::fs::PermissionsExt;
@@ -5718,12 +5734,12 @@ fn main() {
 #!/bin/sh
 PATH=\"/bin:/usr/bin:{dir}\"
 export PATH
-exec /usr/bin/python3 '{py}' --provider '{temp}'
+workdir='{temp}'
+exec /usr/bin/python3 '{scripts}/{driver}' --provider \"$workdir\"
 # {node}
 # {scripts}
 ",
                 dir = node_dir.display(),
-                py = script.display(),
                 temp = temp.path().display(),
                 node = node.display(),
                 scripts = scripts.display(),
