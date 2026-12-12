@@ -47,15 +47,6 @@ pub struct ViewerLibraryObjectQuery {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct ViewerLibraryObjectWrite {
-    data: String,
-    #[serde(default)]
-    mime: Option<String>,
-    #[serde(default)]
-    if_revision: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
 pub struct ViewerLibraryArchiveExtractEntries {
     destination_uri: String,
     entries: Vec<String>,
@@ -72,7 +63,6 @@ struct ViewerLibraryObjectRequest {
     stat_only: bool,
     entries: bool,
     preview_entry: Option<String>,
-    write: Option<ViewerLibraryObjectWrite>,
 }
 
 pub async fn viewer_library_summary(
@@ -202,48 +192,6 @@ pub async fn viewer_library_object_get(
             stat_only: query.stat_only,
             entries: query.entries,
             preview_entry: query.preview_entry,
-            write: None,
-        },
-    )
-    .await
-    {
-        Ok(response) => Json(response).into_response(),
-        Err(err) => viewer_error_response(err),
-    }
-}
-
-pub async fn viewer_library_object_put(
-    State(state): State<GatewayState>,
-    Path(viewer): Path<String>,
-    Query(query): Query<ViewerLibraryObjectQuery>,
-    headers: HeaderMap,
-    Json(input): Json<ViewerLibraryObjectWrite>,
-) -> Response {
-    let viewer = match clean_capsule_ref(&viewer, "viewer") {
-        Ok(viewer) => viewer,
-        Err(err) => return viewer_error_response(err),
-    };
-    if viewer != "documents" {
-        return (
-            StatusCode::FORBIDDEN,
-            "viewer does not support Library object writes",
-        )
-            .into_response();
-    }
-    let context = match require_documents_viewer_context(&state.data_dir, &headers, &viewer) {
-        Ok(context) => context,
-        Err(err) => return viewer_error_response(err),
-    };
-    match viewer_library_object(
-        &state,
-        &context,
-        &viewer,
-        ViewerLibraryObjectRequest {
-            uri: query.uri,
-            stat_only: false,
-            entries: false,
-            preview_entry: None,
-            write: Some(input),
         },
     )
     .await
@@ -420,15 +368,6 @@ async fn viewer_library_object(
     viewer: &str,
     request: ViewerLibraryObjectRequest,
 ) -> anyhow::Result<Value> {
-    // Documents opens and saves files by URI, including the plain files its
-    // list shows from the Documents folder: never through a link.
-    if viewer == "documents" {
-        crate::library::refuse_linked_library_object(
-            &state.data_dir,
-            context.principal_id(),
-            &request.uri,
-        )?;
-    }
     let stat = viewer_object_provider_request(
         state,
         context,
@@ -467,24 +406,7 @@ async fn viewer_library_object(
         )
         .await;
     }
-    if viewer != "documents" {
-        anyhow::bail!("viewer supports Library object metadata only");
-    }
-    let payload = match request.write {
-        Some(write) => json!({
-            "uri": &request.uri,
-            "data": write.data,
-            "mime": write.mime,
-            "if_revision": write.if_revision,
-        }),
-        None => json!({ "uri": &request.uri }),
-    };
-    let op = if payload.get("data").is_some() {
-        "write"
-    } else {
-        "read"
-    };
-    viewer_object_provider_request(state, context, viewer, op, payload).await
+    anyhow::bail!("viewer supports Library object metadata only")
 }
 
 async fn viewer_object_provider_request(
@@ -631,18 +553,6 @@ fn require_library_object_viewer_context(
 ) -> anyhow::Result<HomeLaunchTokenContext> {
     let viewer = clean_capsule_ref(viewer, "viewer")?;
     if !super::browser_capsules::is_viewer_capsule(data_dir, &viewer) {
-        anyhow::bail!("viewer capsule not found");
-    }
-    require_viewer_library_launch_context(data_dir, headers, &viewer).map(|(_, context)| context)
-}
-
-fn require_documents_viewer_context(
-    data_dir: &FsPath,
-    headers: &HeaderMap,
-    viewer: &str,
-) -> anyhow::Result<HomeLaunchTokenContext> {
-    let viewer = clean_capsule_ref(viewer, "viewer")?;
-    if viewer != "documents" || !super::browser_capsules::is_viewer_capsule(data_dir, &viewer) {
         anyhow::bail!("viewer capsule not found");
     }
     require_viewer_library_launch_context(data_dir, headers, &viewer).map(|(_, context)| context)
@@ -1005,7 +915,7 @@ pub(super) async fn kept_launch_from_runtime(
     let coords = load_live_runtime_coords(data_dir).await?;
     // No redirect is followed: an answer elsewhere would carry the page's
     // token there. Any answer but 200, a 3xx among them, is `None`.
-    let client = reqwest::Client::builder()
+    let client = crate::tls_provider::reqwest_client_builder()
         .timeout(std::time::Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -1105,7 +1015,7 @@ async fn open_at_runtime(
     let coords = load_live_runtime_coords(data_dir)
         .await
         .ok_or_else(|| unavailable("local runtime is not running"))?;
-    let client = reqwest::Client::builder()
+    let client = crate::tls_provider::reqwest_client_builder()
         .timeout(std::time::Duration::from_secs(70))
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -1177,6 +1087,7 @@ pub(super) fn viewer_error_response(err: anyhow::Error) -> Response {
         return response;
     }
     let text = err.to_string();
+    let shown = super::gateway::gateway_shown_text("viewer", text.clone(), &err);
     let status = if text == "home_page_only" || text == "home_cli_launch_grant_mismatch" {
         StatusCode::FORBIDDEN
     } else if text.contains("not found") {
@@ -1196,7 +1107,7 @@ pub(super) fn viewer_error_response(err: anyhow::Error) -> Response {
     } else {
         StatusCode::INTERNAL_SERVER_ERROR
     };
-    (status, text).into_response()
+    (status, shown).into_response()
 }
 
 #[cfg(test)]
@@ -1210,13 +1121,13 @@ mod r4_root_tests {
     use crate::auth::PrincipalKind;
 
     fn active_viewer(data_dir: &FsPath) {
-        let capsule = data_dir.join("capsules/documents");
+        let capsule = data_dir.join("capsules/archive-manager");
         std::fs::create_dir_all(capsule.join("browser")).unwrap();
         std::fs::write(capsule.join("browser/index.html"), "viewer").unwrap();
         std::fs::write(
             capsule.join("capsule.json"),
             serde_json::to_vec(&json!({
-                "schema": "elastos.capsule/v1", "name": "documents", "version": "0.1.0",
+                "schema": "elastos.capsule/v1", "name": "archive-manager", "version": "0.1.0",
                 "author": "elastos", "role": "viewer", "type": "wasm",
                 "entrypoint": "browser/index.html",
                 "permissions": {"storage": ["localhost://Users/self/Documents/*"]}
@@ -1226,8 +1137,8 @@ mod r4_root_tests {
         .unwrap();
         std::fs::write(
             data_dir.join("components.json"),
-            serde_json::to_vec(&json!({"external": {"documents": {
-                "install_path": "capsules/documents", "platforms": {}
+            serde_json::to_vec(&json!({"external": {"archive-manager": {
+                "install_path": "capsules/archive-manager", "platforms": {}
             }}, "capsules": {}, "profiles": {}}))
             .unwrap(),
         )
@@ -1240,7 +1151,7 @@ mod r4_root_tests {
         let dir = tempfile::tempdir().unwrap();
         active_viewer(dir.path());
         let (context, parent_root, child_root, token) =
-            verified_parent_device_context(dir.path(), "documents");
+            verified_parent_device_context(dir.path(), "archive-manager");
         assert_eq!(context.root().localhost_root(), parent_root);
         let state = GatewayState {
             provider_registry: None,
@@ -1249,6 +1160,7 @@ mod r4_root_tests {
             carrier_endpoint: None,
             collaboration_discovery_service: None,
             browser_internet: Default::default(),
+            walletconnect: Default::default(),
             identity_manager: Arc::new(std::sync::OnceLock::new()),
             cache_dir: dir.path().to_path_buf(),
             data_dir: dir.path().to_path_buf(),
@@ -1259,8 +1171,8 @@ mod r4_root_tests {
         headers.insert("x-elastos-home-token", token.parse().unwrap());
         headers.insert("if-none-match", "*".parse().unwrap());
         let route = (
-            "documents".into(),
-            "documents".into(),
+            "archive-manager".into(),
+            "archive-manager".into(),
             "save".into(),
             "note.md".into(),
         );
@@ -1279,8 +1191,8 @@ mod r4_root_tests {
         let target = viewer_storage_target_for_context(
             dir.path(),
             &context,
-            "documents",
-            "documents",
+            "archive-manager",
+            "archive-manager",
             "save",
             "note.md",
         )
@@ -1336,7 +1248,7 @@ mod r4_root_tests {
                 proof_binding_id: proof_binding_id.clone(),
                 issued_at: now,
                 expires_at: now + 600,
-                apps: vec!["documents".into()],
+                apps: vec!["archive-manager".into()],
             },
         );
         let root =
@@ -1349,7 +1261,7 @@ mod r4_root_tests {
         );
         let token = crate::api::gateway::issue_home_launch_token_with_context(
             dir.path(),
-            "documents",
+            "archive-manager",
             &context,
         )
         .unwrap();
@@ -1360,8 +1272,8 @@ mod r4_root_tests {
         let live_target = viewer_storage_target(
             dir.path(),
             &headers,
-            "documents",
-            "documents",
+            "archive-manager",
+            "archive-manager",
             "save",
             "note.md",
         )
@@ -1375,8 +1287,9 @@ mod r4_root_tests {
             live_target.object_uri,
             format!("{AGENT_ROOT}/Documents/note.md")
         );
-        let uri = viewer_storage_root_uri(dir.path(), &context, "documents", "documents")
-            .expect("R4 viewer grant reaches stored Agent root");
+        let uri =
+            viewer_storage_root_uri(dir.path(), &context, "archive-manager", "archive-manager")
+                .expect("R4 viewer grant reaches stored Agent root");
         assert_eq!(
             uri,
             format!("{AGENT_ROOT}/Documents"),
@@ -1385,8 +1298,8 @@ mod r4_root_tests {
         let target = viewer_storage_target_for_context(
             dir.path(),
             &context,
-            "documents",
-            "documents",
+            "archive-manager",
+            "archive-manager",
             "save",
             "note.md",
         )
@@ -1411,7 +1324,7 @@ mod r4_root_tests {
             "grant".into(),
         );
         assert_eq!(
-            viewer_storage_root_uri(dir.path(), &context, "documents", "documents")
+            viewer_storage_root_uri(dir.path(), &context, "archive-manager", "archive-manager")
                 .unwrap_err()
                 .to_string(),
             "invalid viewer storage root"
@@ -1536,7 +1449,7 @@ mod r8d_passkey_rows {
     };
 
     const GBA_VIEWER: &str = "gba-emulator";
-    const DOCUMENTS: &str = "documents";
+    const ARCHIVE: &str = "archive-manager";
     const GBA_RELATIVE: &str = ".AppData/LocalHost/GBA/r8d-note.gba";
 
     /// The `gba-emulator` viewer: the name, role and storage grant that
@@ -1566,17 +1479,17 @@ mod r8d_passkey_rows {
         .unwrap();
     }
 
-    /// The `documents` viewer as `capsules/documents/capsule.json` ships it:
+    /// The `archive-manager` viewer as `capsules/archive-manager/capsule.json` ships it:
     /// a viewer whose manifest declares no storage grant. No capsule bytes
     /// run.
-    fn documents_viewer(data_dir: &FsPath) {
-        let capsule = data_dir.join("capsules/documents");
+    fn archive_viewer(data_dir: &FsPath) {
+        let capsule = data_dir.join("capsules/archive-manager");
         std::fs::create_dir_all(capsule.join("browser")).unwrap();
         std::fs::write(capsule.join("browser/index.html"), "viewer").unwrap();
         std::fs::write(
             capsule.join("capsule.json"),
             serde_json::to_vec(&json!({
-                "schema": "elastos.capsule/v1", "name": "documents", "version": "0.2.0",
+                "schema": "elastos.capsule/v1", "name": "archive-manager", "version": "0.2.0",
                 "author": "elastos", "role": "viewer", "type": "wasm",
                 "entrypoint": "browser/index.html"
             }))
@@ -1585,8 +1498,8 @@ mod r8d_passkey_rows {
         .unwrap();
         std::fs::write(
             data_dir.join("components.json"),
-            serde_json::to_vec(&json!({"external": {"documents": {
-                "install_path": "capsules/documents", "platforms": {}
+            serde_json::to_vec(&json!({"external": {"archive-manager": {
+                "install_path": "capsules/archive-manager", "platforms": {}
             }}, "capsules": {}, "profiles": {}}))
             .unwrap(),
         )
@@ -1638,30 +1551,30 @@ mod r8d_passkey_rows {
     #[cfg(unix)]
     #[test]
     fn r8d_child_viewer_storage_save_is_refused_for_a_viewer_without_a_storage_grant() {
-        let person = passkey_person(DOCUMENTS);
+        let person = passkey_person(ARCHIVE);
         let child = person.child.path();
-        documents_viewer(child);
+        archive_viewer(child);
         assert!(crate::api::browser_capsules::is_viewer_capsule(
-            child, DOCUMENTS
+            child, ARCHIVE
         ));
         let error = viewer_storage_target_for_context(
             child,
             &person.ctx,
-            DOCUMENTS,
-            DOCUMENTS,
+            ARCHIVE,
+            ARCHIVE,
             "save",
             "r8d-note.md",
         )
         .err()
-        .expect("the shipped documents viewer has no storage grant");
+        .expect("the shipped archive-manager viewer has no storage grant");
         assert_eq!(error.to_string(), "viewer capsule has no storage grant");
         assert_eq!(
             viewer_error_response(error).status(),
             StatusCode::BAD_REQUEST
         );
         person.assert_child_holds_only(&[
-            "capsules/documents/browser/index.html",
-            "capsules/documents/capsule.json",
+            "capsules/archive-manager/browser/index.html",
+            "capsules/archive-manager/capsule.json",
             "components.json",
         ]);
     }

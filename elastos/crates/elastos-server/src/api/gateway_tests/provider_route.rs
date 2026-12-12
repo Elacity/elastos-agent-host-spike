@@ -7,9 +7,11 @@ use crate::provider_install::{self as install, InstallRequest};
 const THIRD_PARTY_SCHEME: &str = "sample-swap";
 const THIRD_PARTY_APP: &str = "sample-swap-app";
 const SECOND_CID: &str = "bafybeihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+const THIRD_CID: &str = "bafybeicesjf2ejdmnav65ijpbr3qq2blx4ldp6c5tdtczmv5bwim3ndbsy";
 
 struct RecordingProvider {
     scheme: &'static str,
+    fault: Option<String>,
     calls: Arc<TokioMutex<Vec<Value>>>,
 }
 
@@ -19,6 +21,7 @@ impl RecordingProvider {
         (
             Arc::new(Self {
                 scheme,
+                fault: None,
                 calls: Arc::clone(&calls),
             }),
             calls,
@@ -42,6 +45,9 @@ impl Provider for RecordingProvider {
 
     async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
         self.calls.lock().await.push(request.clone());
+        if let Some(fault) = &self.fault {
+            return Err(ProviderError::Provider(fault.clone()));
+        }
         Ok(json!({
             "status": "ok",
             "data": {
@@ -75,6 +81,7 @@ impl RouteHome {
             carrier_endpoint: None,
             collaboration_discovery_service: None,
             browser_internet: Default::default(),
+            walletconnect: Default::default(),
             identity_manager: Arc::new(std::sync::OnceLock::new()),
             cache_dir: dir.path().join("cache"),
             data_dir: dir.path().to_path_buf(),
@@ -321,7 +328,7 @@ impl RouteHome {
     ) -> Arc<TokioMutex<Vec<Value>>> {
         let (provider, calls) = RecordingProvider::new(scheme);
         let owner = ClaimOwner::Capsule {
-            name: "sample-swap-provider".to_string(),
+            name: cid.to_string(),
             instance: format!("bundle:{cid}"),
         };
         provider_claims::register_capsule(&self.registry, &owner, provider)
@@ -337,6 +344,16 @@ impl RouteHome {
         .await;
         self.running.lock().unwrap().push(running);
         calls
+    }
+
+    async fn withdraw_recording_provider(&self, cid: &str, scheme: &str) {
+        let owner = ClaimOwner::Capsule {
+            name: cid.to_string(),
+            instance: format!("bundle:{cid}"),
+        };
+        provider_claims::unregister(&self.registry, &owner, scheme)
+            .await
+            .unwrap();
     }
 
     async fn post_provider(
@@ -415,14 +432,127 @@ async fn third_party_declared_operation_reaches_provider() {
 }
 
 #[tokio::test]
+async fn gateway_provider_proxy_keeps_capsule_faults_private() {
+    // Match the strings CapsuleProvider::send_raw carries in ProviderError::Provider.
+    const HOST_PATH: &str = "/var/elastos-test/provider/stdout";
+    for fault in [
+        format!("I/O error: failed to read {HOST_PATH}"),
+        "I/O error: broken pipe".to_owned(),
+        "serialization error: expected value at line 1 column 1".to_owned(),
+        format!("could not open {HOST_PATH}"),
+    ] {
+        let home = RouteHome::new();
+        let token = home.install_declaring_app();
+        home.approve_scheme(TEST_CIDV1, THIRD_PARTY_SCHEME, &["quote"])
+            .await;
+        let calls = Arc::new(TokioMutex::new(Vec::new()));
+        let provider = Arc::new(RecordingProvider {
+            scheme: THIRD_PARTY_SCHEME,
+            fault: Some(fault.clone()),
+            calls: Arc::clone(&calls),
+        });
+        let owner = ClaimOwner::Capsule {
+            name: TEST_CIDV1.to_owned(),
+            instance: format!("bundle:{TEST_CIDV1}"),
+        };
+        provider_claims::register_capsule(&home.registry, &owner, provider)
+            .await
+            .unwrap();
+        let _running = install::running_bundle_fixture(
+            home.dir.path(),
+            &home.registry,
+            owner,
+            THIRD_PARTY_SCHEME,
+            TEST_CIDV1,
+        )
+        .await;
+        home.grant_method(&token, "quote").await;
+
+        let (status, bytes) = home
+            .post_provider(THIRD_PARTY_SCHEME, "quote", &token, "null", "{}")
+            .await;
+        assert_eq!(calls.lock().await.len(), 1);
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        let text = std::str::from_utf8(&bytes).unwrap();
+        assert!(!text.contains(HOST_PATH));
+        assert!(!text.contains(&fault));
+        let body: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(body["status"], "error");
+        assert_eq!(body["code"], "provider_error");
+        assert_eq!(
+            body["message"],
+            format!("{THIRD_PARTY_SCHEME} request failed on this Runtime; the Runtime log has the cause")
+        );
+    }
+}
+
+#[tokio::test]
+async fn gateway_provider_proxy_keeps_symlinked_grant_path_private() {
+    let home = RouteHome::new();
+    let token = home.install_declaring_app();
+    home.approve_scheme(TEST_CIDV1, THIRD_PARTY_SCHEME, &["quote"])
+        .await;
+    let calls = home
+        .register_recording_provider(TEST_CIDV1, THIRD_PARTY_SCHEME)
+        .await;
+    let grant = home
+        .dir
+        .path()
+        .join("ElastOS/System/Auth/provider-install-grants.json");
+    // The grant produces a raw OS fault. Its lock adds the host path to the error.
+    for file in [grant.with_extension("json.lock"), grant] {
+        let target = home.dir.path().join("grant-fixture-target");
+        std::fs::rename(&file, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &file).unwrap();
+
+        let (status, bytes) = home
+            .post_provider(THIRD_PARTY_SCHEME, "quote", &token, "null", "{}")
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let text = std::str::from_utf8(&bytes).unwrap();
+        let body: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(body["status"], "error");
+        assert_eq!(body["code"], "provider_not_granted");
+        assert!(!text.contains(home.dir.path().to_str().unwrap()));
+        assert_eq!(
+            body["message"],
+            "provider request failed on this Runtime; the Runtime log has the cause"
+        );
+
+        std::fs::remove_file(&file).unwrap();
+        std::fs::rename(target, file).unwrap();
+    }
+    assert!(calls.lock().await.is_empty());
+}
+
+#[tokio::test]
 async fn undeclared_operation_refused() {
     let home = RouteHome::new();
-    let app_token = home.install_declaring_app();
+    // The app asks for admin_wipe. The provider grant does not. The refusal
+    // has to come from the grant, not from the app's own ask list.
+    let app_token = home.install_app(
+        THIRD_PARTY_APP,
+        json!([
+            {
+                "resource": format!("elastos://{THIRD_PARTY_SCHEME}/quote"),
+                "actions": ["read"]
+            },
+            {
+                "resource": format!("elastos://{THIRD_PARTY_SCHEME}/status"),
+                "actions": ["read"]
+            },
+            {
+                "resource": format!("elastos://{THIRD_PARTY_SCHEME}/admin_wipe"),
+                "actions": ["read"]
+            }
+        ]),
+    );
     home.approve_scheme(TEST_CIDV1, THIRD_PARTY_SCHEME, &["quote", "status"])
         .await;
     let calls = home
         .register_recording_provider(TEST_CIDV1, THIRD_PARTY_SCHEME)
         .await;
+    home.grant_method(&app_token, "quote").await;
 
     for forbidden_op in ["admin_wipe", "init", "shutdown"] {
         let (status, body) = home
@@ -432,6 +562,116 @@ async fn undeclared_operation_refused() {
         assert_eq!(body["status"], "error");
         assert_eq!(body["code"], "provider_operation_not_declared");
     }
+    assert!(calls.lock().await.is_empty());
+    let (status, body) = home
+        .post_json(THIRD_PARTY_SCHEME, "quote", &app_token, json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(calls.lock().await.len(), 1);
+}
+
+#[tokio::test]
+async fn pending_replacement_keeps_the_predecessor_route() {
+    let home = RouteHome::new();
+    let token = home.install_declaring_app();
+    home.approve_scheme(TEST_CIDV1, THIRD_PARTY_SCHEME, &["quote"])
+        .await;
+    let calls = home
+        .register_recording_provider(TEST_CIDV1, THIRD_PARTY_SCHEME)
+        .await;
+    home.grant_method(&token, "quote").await;
+    install::with_store(home.dir.path(), false, |store| {
+        store
+            .replacements
+            .insert(SECOND_CID.to_string(), TEST_CIDV1.to_string());
+        Ok(((), true))
+    })
+    .unwrap();
+    let (status, body) = home
+        .post_json(
+            THIRD_PARTY_SCHEME,
+            "quote",
+            &token,
+            json!({ "pair": "ELA/USDC" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["pair"], "ELA/USDC");
+    assert_eq!(calls.lock().await.len(), 1);
+}
+
+#[tokio::test]
+async fn app_asking_for_one_operation_cannot_call_another_granted_operation() {
+    let home = RouteHome::new();
+    let token = home.install_app(
+        THIRD_PARTY_APP,
+        json!([{ "resource": format!("elastos://{THIRD_PARTY_SCHEME}/quote"), "actions": ["read"] }]),
+    );
+    // Another app's ask cannot authorize this caller's operation.
+    home.install_app(
+        "status-app",
+        json!([{
+            "resource": format!("elastos://{THIRD_PARTY_SCHEME}/status"), "actions": ["read"]
+        }]),
+    );
+    home.approve_scheme(TEST_CIDV1, THIRD_PARTY_SCHEME, &["quote", "status"])
+        .await;
+    let calls = home
+        .register_recording_provider(TEST_CIDV1, THIRD_PARTY_SCHEME)
+        .await;
+    home.grant_method(&token, "quote").await;
+    let (status, body) = home
+        .post_json(THIRD_PARTY_SCHEME, "status", &token, json!({}))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "provider_operation_not_declared");
+    assert!(calls.lock().await.is_empty());
+    let (status, body) = home
+        .post_json(THIRD_PARTY_SCHEME, "quote", &token, json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(calls.lock().await.len(), 1);
+}
+
+#[tokio::test]
+async fn lifecycle_operations_refused_even_when_both_app_and_grant_declare_them() {
+    let home = RouteHome::new();
+    let token = home.install_app(
+        THIRD_PARTY_APP,
+        json!([
+            { "resource": format!("elastos://{THIRD_PARTY_SCHEME}/init"), "actions": ["read"] },
+            { "resource": format!("elastos://{THIRD_PARTY_SCHEME}/shutdown"), "actions": ["read"] }
+        ]),
+    );
+    home.approve_scheme(TEST_CIDV1, THIRD_PARTY_SCHEME, &["init", "shutdown"])
+        .await;
+    let calls = home
+        .register_recording_provider(TEST_CIDV1, THIRD_PARTY_SCHEME)
+        .await;
+    for op in ["init", "shutdown"] {
+        let (status, body) = home
+            .post_json(THIRD_PARTY_SCHEME, op, &token, json!({}))
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["code"], "provider_operation_not_declared");
+    }
+    assert!(calls.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn registered_bundle_must_match_grant() {
+    let home = RouteHome::new();
+    let token = home.install_declaring_app();
+    home.approve_scheme(TEST_CIDV1, THIRD_PARTY_SCHEME, &["quote"])
+        .await;
+    let calls = home
+        .register_recording_provider(SECOND_CID, THIRD_PARTY_SCHEME)
+        .await;
+    let (status, body) = home
+        .post_json(THIRD_PARTY_SCHEME, "quote", &token, json!({}))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "provider_bundle_mismatch");
     assert!(calls.lock().await.is_empty());
 }
 
@@ -763,6 +1003,164 @@ async fn provider_grants_update_window_binds_both_routes_to_exact_running_bundle
 }
 
 #[tokio::test]
+async fn update_window_accepts_only_replacement_pair_and_settles_to_successor() {
+    let home = RouteHome::new();
+    let app_token = home.install_declaring_app();
+    home.approve_scheme(TEST_CIDV1, THIRD_PARTY_SCHEME, &["quote"])
+        .await;
+
+    let successor = InstallRequest {
+        bundle_cid: SECOND_CID.to_string(),
+        publisher_did: "did:key:publisher".to_string(),
+        scheme: THIRD_PARTY_SCHEME.to_string(),
+        operations: vec!["quote".to_string(), "status".to_string()],
+        asks: Vec::new(),
+        rights: vec!["storage".to_string()],
+    };
+    install::with_store(home.dir.path(), false, |store| {
+        store
+            .pending
+            .insert(SECOND_CID.to_string(), successor.clone());
+        store
+            .replacements
+            .insert(SECOND_CID.to_string(), TEST_CIDV1.to_string());
+        Ok(((), true))
+    })
+    .unwrap();
+
+    // Before Inbox approval, a staged successor is not yet an approved bundle.
+    let pending_calls = home
+        .register_recording_provider(SECOND_CID, THIRD_PARTY_SCHEME)
+        .await;
+    let (pending_status, pending_body) = home
+        .post_json(THIRD_PARTY_SCHEME, "quote", &app_token, json!({}))
+        .await;
+    assert_eq!(pending_status, StatusCode::FORBIDDEN, "{pending_body}");
+    assert_eq!(pending_body["code"], "provider_bundle_mismatch");
+    assert!(pending_calls.lock().await.is_empty());
+    home.withdraw_recording_provider(SECOND_CID, THIRD_PARTY_SCHEME)
+        .await;
+
+    let step_request = serde_json::to_value(&successor).unwrap();
+    let step = step_up_token_for_app_context(
+        home.dir.path(),
+        INBOX_CAPSULE_ID,
+        &home.inbox_token,
+        install::APPROVE,
+        &step_request,
+    );
+    let approve_request = test_browser_request("localhost:61180", "null")
+        .method("POST")
+        .uri("/api/apps/inbox/actions")
+        .header("x-elastos-home-token", &home.inbox_token)
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "action_id": format!("provider-install-approve:{SECOND_CID}"),
+                "step_up_token": step,
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let approve_response = home.app.clone().oneshot(approve_request).await.unwrap();
+    assert_eq!(approve_response.status(), StatusCode::OK);
+
+    // During the update window, a third unrelated bundle is refused.
+    let third_calls = home
+        .register_recording_provider(THIRD_CID, THIRD_PARTY_SCHEME)
+        .await;
+    for op in ["quote", "status"] {
+        let (status, body) = home
+            .post_json(
+                THIRD_PARTY_SCHEME,
+                op,
+                &app_token,
+                json!({ "pair": "ELA/USDC" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{op}: {body}");
+        assert_eq!(body["status"], "error");
+        assert_eq!(body["code"], "provider_bundle_mismatch");
+    }
+    assert!(third_calls.lock().await.is_empty());
+    home.withdraw_recording_provider(THIRD_CID, THIRD_PARTY_SCHEME)
+        .await;
+
+    // The successor bundle of the recorded replacement pair is accepted.
+    let second_calls = home
+        .register_recording_provider(SECOND_CID, THIRD_PARTY_SCHEME)
+        .await;
+    home.grant_method(&app_token, "quote").await;
+    home.grant_method(&app_token, "status").await;
+    for op in ["quote", "status"] {
+        let (status, body) = home
+            .post_json(
+                THIRD_PARTY_SCHEME,
+                op,
+                &app_token,
+                json!({ "pair": "ELA/USDC" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{op}: {body}");
+        assert_eq!(body["status"], "ok");
+    }
+    assert_eq!(second_calls.lock().await.len(), 2);
+
+    // A tampered or cross-publisher predecessor record in the pair fails closed.
+    let saved_predecessor = install::with_store(home.dir.path(), false, |store| {
+        let saved = store.grants[TEST_CIDV1].clone();
+        store.grants.get_mut(TEST_CIDV1).unwrap().signed_approval = None;
+        Ok((saved, true))
+    })
+    .unwrap();
+    let (unsigned_status, unsigned_body) = home
+        .post_json(THIRD_PARTY_SCHEME, "quote", &app_token, json!({}))
+        .await;
+    assert_eq!(unsigned_status, StatusCode::FORBIDDEN, "{unsigned_body}");
+    assert_eq!(unsigned_body["code"], "provider_not_granted");
+
+    install::with_store(home.dir.path(), false, |store| {
+        let mut forged = saved_predecessor.clone();
+        forged.request.publisher_did = "did:key:other".to_string();
+        let mut event = forged.signed_approval.take().unwrap();
+        event.reason = serde_json::to_string(&forged.request)?;
+        forged.signed_approval = Some(install::sign_decision(home.dir.path(), event)?);
+        store.grants.insert(TEST_CIDV1.to_string(), forged);
+        Ok(((), true))
+    })
+    .unwrap();
+    let (publisher_status, publisher_body) = home
+        .post_json(THIRD_PARTY_SCHEME, "quote", &app_token, json!({}))
+        .await;
+    assert_eq!(publisher_status, StatusCode::FORBIDDEN, "{publisher_body}");
+    assert_eq!(publisher_body["code"], "provider_not_granted");
+
+    // Once the update settles, successor continues answering and predecessor is refused.
+    install::with_store(home.dir.path(), false, |store| {
+        store.grants.remove(TEST_CIDV1);
+        store.replacements.remove(SECOND_CID);
+        Ok(((), true))
+    })
+    .unwrap();
+    let (settled_status, settled_body) = home
+        .post_json(THIRD_PARTY_SCHEME, "quote", &app_token, json!({}))
+        .await;
+    assert_eq!(settled_status, StatusCode::OK, "{settled_body}");
+
+    home.withdraw_recording_provider(SECOND_CID, THIRD_PARTY_SCHEME)
+        .await;
+    let retired_calls = home
+        .register_recording_provider(TEST_CIDV1, THIRD_PARTY_SCHEME)
+        .await;
+    let (retired_status, retired_body) = home
+        .post_json(THIRD_PARTY_SCHEME, "quote", &app_token, json!({}))
+        .await;
+    assert_eq!(retired_status, StatusCode::FORBIDDEN, "{retired_body}");
+    assert_eq!(retired_body["code"], "provider_bundle_mismatch");
+    assert!(retired_calls.lock().await.is_empty());
+}
+
+#[tokio::test]
 async fn builtin_routes_unchanged() {
     let home = RouteHome::new();
     let wrong_app_token = home.install_declaring_app();
@@ -809,7 +1207,7 @@ async fn principal_mismatch_and_runtime_guards_refused() {
         .await;
     home.grant_method(&owner_app_token, "quote").await;
     let initial_owner = ClaimOwner::Capsule {
-        name: "sample-swap-provider".to_string(),
+        name: TEST_CIDV1.to_string(),
         instance: format!("bundle:{TEST_CIDV1}"),
     };
     provider_claims::unregister(&home.registry, &initial_owner, THIRD_PARTY_SCHEME)

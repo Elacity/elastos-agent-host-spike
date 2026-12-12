@@ -12,12 +12,13 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { once } from "node:events";
-import { readFile } from "node:fs/promises";
+import { readFile, mkdir } from "node:fs/promises";
 import { extname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "./system-uiux-fixture.mjs";
 import { productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
 import { pressTopPageControl } from "./lib/home-top-page-press.mjs";
+import { closeSmokeServer, waitForVisible } from "./lib/browser-smoke-ready.mjs";
 
 const root = resolve(fileURLToPath(new URL("../", import.meta.url)));
 const schema = "elastos.assistant.workspace/v2";
@@ -95,7 +96,7 @@ const server = createServer(async (req, res) => {
         </section>
         <script type="module">
           import { createHomeClipboardFrameState, createHomeClipboardHost, createHomeClipboardPrompt } from "${homeAssets}/home-clipboard-host.js";
-          const written = [];
+          const written = [], writes = [];
           const prompt = createHomeClipboardPrompt({
             root: document.querySelector("#home-clipboard-prompt"),
             title: document.querySelector("#home-clipboard-title"),
@@ -105,12 +106,19 @@ const server = createServer(async (req, res) => {
           });
           const host = createHomeClipboardHost({
             clipboard: { readText: () => navigator.clipboard.readText(),
-              async writeText(text) { written.push(text); return navigator.clipboard.writeText(text); } },
+              async writeText(text) {
+                written.push(text);
+                const write = { started: performance.now(), state: "pending" };
+                writes.push(write);
+                try { await navigator.clipboard.writeText(text); write.state = "fulfilled"; }
+                catch (error) { write.state = "rejected"; write.error = String(error); throw error; }
+                finally { write.finished = performance.now(); }
+              } },
             prompt,
           });
           const app = { targetId: "assistant", homeToken: ${JSON.stringify(homeToken)}, origin: "null",
             parentOrigin: location.origin, source: null, clipboardState: createHomeClipboardFrameState() };
-          window.__home = { written };
+          window.__home = { written, writes };
           addEventListener("message", event => {
             const data = event.data;
             if (!data || typeof data !== "object" || data.homeToken !== app.homeToken || event.origin !== app.origin) return;
@@ -128,7 +136,7 @@ const server = createServer(async (req, res) => {
       // Home GUI: hosts the Assistant frame and raises its room once ready.
       const homeOrigin = url.searchParams.get("home_origin");
       send(200, "text/html", `<!doctype html><style>html,body,iframe{width:100%;height:100%;margin:0;border:0}</style>
-        <iframe title="Assistant" sandbox="allow-downloads allow-forms allow-modals allow-pointer-lock allow-scripts" allow="autoplay; fullscreen"
+        <iframe title="Assistant" sandbox="allow-downloads allow-forms allow-modals allow-pointer-lock allow-scripts" allow="autoplay; fullscreen *"
           src="/apps/assistant/?home_origin=${encodeURIComponent(homeOrigin)}#home_token=${homeToken}"></iframe>
         <script>addEventListener('message',event=>{if(event.data?.type==='home-agent:ready'){
           event.source.postMessage({type:'home-agent:open'},'*');
@@ -203,9 +211,8 @@ try {
   const resetClipboard = text => page.evaluate(value => navigator.clipboard.writeText(value), text);
   const promptRoot = () => page.locator("#home-clipboard-prompt");
   const status = button => button.locator("xpath=following-sibling::*[contains(@class,'agent-copy-status')]");
-  // The status waits below and the line that reports them share this number.
-  const copyStatusTimeout = 3000;
   const factTimeout = 1000;
+  const copyStatusTimeout = 3000;
 
   // A copy status wait that, on timeout, adds what the page held at that
   // moment so the next failure says why. The wait keeps its own condition and
@@ -259,7 +266,7 @@ try {
         }),
         `${since.label}: ${Date.now() - since.at} ms`,
       ]);
-      const line = `copy status at "${label}" waited ${copyStatusTimeout} ms for "${expected}": ${facts.join("; ")}`;
+      const line = `copy status at "${label}" did not show "${expected}": ${facts.join("; ")}`;
       if (error && typeof error === "object") error.message = `${error.message}\n${line}`;
       // Node prints an uncaught error from its stack, so the line needs to be
       // printed here as well as appended to the message.
@@ -270,25 +277,124 @@ try {
 
   async function copyThroughHome(button, expected, label, hover = null) {
     stage = label;
+    // A previous copy's feedback cannot satisfy this attempt's observation.
+    await status(button).waitFor({ state: "detached", timeout: 10000 });
     await resetClipboard("clipboard before copy");
     await hover?.hover();
-    await button.click();
-    await promptRoot().waitFor({ state: "visible", timeout: 3000 }).catch(async () => {
-      const said = await status(button).textContent({ timeout: 500 }).catch(() => "");
-      throw new Error(`${label}: Copy did not ask Home to write the clipboard${said ? ` (it said "${said}")` : ""}`);
+    // Observe before the actual click so feedback survives its 2.4 s lifetime
+    // in diagnostics, including when the driver holds a click's return.
+    const observation = await button.evaluateHandle(node => {
+      const timeline = [];
+      let clickedAt, previous, frame;
+      const record = () => {
+        if (clickedAt === undefined) return;
+        const state = {
+          statusText: node.nextElementSibling?.matches(".agent-copy-status") ? node.nextElementSibling.textContent : null,
+          "data-copy-pending": node.getAttribute("data-copy-pending"),
+          button: { connected: node.isConnected, disabled: node.disabled,
+            ariaDisabled: node.getAttribute("aria-disabled"), copied: node.getAttribute("data-copied"),
+            visible: node.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) },
+        };
+        const current = JSON.stringify(state);
+        if (current === previous) return;
+        previous = current;
+        timeline.push({ atMs: Math.round((performance.now() - clickedAt) * 10) / 10, ...state });
+      };
+      const sample = () => { record(); frame = requestAnimationFrame(sample); };
+      const start = () => { clickedAt = performance.now(); sample(); };
+      node.addEventListener("click", start, { capture: true, once: true });
+      const observer = new MutationObserver(record);
+      observer.observe(node.ownerDocument.documentElement, {
+        childList: true, subtree: true, attributes: true, characterData: true,
+      });
+      return { timeline, stop() {
+        record(); observer.disconnect(); cancelAnimationFrame(frame);
+        node.removeEventListener("click", start, true);
+      } };
     });
-    // Home's prompt is drawn over the Assistant frame: see the helper for why
-    // the pointer is put on Allow before the press.
-    await pressTopPageControl(page.locator("#home-clipboard-allow"), { label });
-    const allowedAt = Date.now();
-    await waitForCopyStatus(label, "Copied", expected, button, hover,
-      () => status(button).filter({ hasText: "Copied" }).waitFor({ timeout: copyStatusTimeout }),
-      { label: "click on Allow to timeout", at: allowedAt });
+    try {
+      await waitForVisible(page.locator(":root"), "#home-clipboard-prompt", `Home clipboard prompt for ${label}`,
+        () => button.click(), { timeout: copyStatusTimeout }).catch(async error => {
+        if (!error.message.startsWith("Timed out waiting for Home clipboard prompt")) throw error;
+        const said = await status(button).textContent({ timeout: 500 }).catch(() => "");
+        throw new Error(`${label}: Copy did not ask Home to write the clipboard${said ? ` (it said "${said}")` : ""}`, { cause: error });
+      });
+      // Home's prompt is drawn over the Assistant frame: see the helper for why
+      // the pointer is put on Allow before the press.
+      const feedback = status(button).filter({ hasText: /^Copied$/ });
+      await waitForVisible(button, "+ .agent-copy-status", `Copied feedback for ${label}`,
+        () => pressTopPageControl(page.locator("#home-clipboard-allow"), { label }), { text: "Copied", timeout: 10000 });
+      // The clicked button must keep visible feedback for a person to read,
+      // measured after the confirmation click returns.
+      await feedback.evaluate(node => new Promise((resolve, reject) => {
+        let frame, timer;
+        const visible = () => node.isConnected && node.textContent === "Copied" &&
+          node.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
+        const finish = error => {
+          clearTimeout(timer); cancelAnimationFrame(frame); observer.disconnect();
+          if (error) reject(error); else resolve();
+        };
+        const check = () => {
+          if (!visible()) { finish(new Error("Copied disappeared before 300 ms")); return; }
+          frame = requestAnimationFrame(check);
+        };
+        const observer = new MutationObserver(() => {
+          if (!visible()) finish(new Error("Copied disappeared before 300 ms"));
+        });
+        observer.observe(node.ownerDocument.documentElement, {
+          childList: true, subtree: true, attributes: true, characterData: true,
+        });
+        timer = setTimeout(() => finish(visible() ? null : new Error("Copied disappeared before 300 ms")), 300);
+        check();
+      }), undefined, { timeout: 10000 });
+    } catch (error) {
+      const buttonState = await button.evaluate(node => ({
+        statusText: node.nextElementSibling?.matches(".agent-copy-status") ? node.nextElementSibling.textContent : null,
+        "data-copy-pending": node.getAttribute("data-copy-pending"),
+        button: { connected: node.isConnected, disabled: node.disabled,
+          ariaDisabled: node.getAttribute("aria-disabled"), copied: node.getAttribute("data-copied"),
+          visible: node.getClientRects().length > 0 },
+      }), undefined, { timeout: 1000 }).catch(error => ({ buttonError: String(error) }));
+      const home = await page.evaluate(() => ({ ...window.__home,
+        prompt: { hidden: document.querySelector("#home-clipboard-prompt").hidden,
+          text: document.querySelector("#home-clipboard-copy").textContent },
+      }));
+      const timeline = await observation.evaluate(trace => trace.timeline);
+      throw new Error(`${label}: Copy feedback failed: ${JSON.stringify({ ...buttonState, ...home, timeline })}`, { cause: error });
+    } finally {
+      await observation.evaluate(trace => trace.stop());
+      await observation.dispose();
+    }
     assert.equal(await clipboard(), expected, `${label}: the clipboard holds the exact text`);
   }
 
   stage = "saved conversation";
   let frame = await open(savedRoom);
+  for (const viewport of [{ width: 1280, height: 900 }, { width: 390, height: 844 }]) {
+    await page.setViewportSize(viewport);
+    await frame.locator("#agent-attach-btn").click();
+    const choose = frame.getByRole("button", { name: "Choose files on this device…" });
+    if (process.env.PRODUCT_FAULT_PICTURES) {
+      await mkdir(process.env.PRODUCT_FAULT_PICTURES, { recursive: true });
+      await page.screenshot({ path: `${process.env.PRODUCT_FAULT_PICTURES}/10-assistant-menu-${viewport.width}.png` });
+    }
+    const chooserPromise = page.waitForEvent("filechooser", { timeout: 5000 });
+    chooserPromise.catch(() => {});
+    await choose.click({ timeout: 4000 });
+    const chooser = await chooserPromise;
+    assert.equal(chooser.isMultiple(), true, "ordinary pointer click opens the native multiple-file chooser");
+    await chooser.setFiles({ name: "size-check.md", mimeType: "text/markdown", buffer: Buffer.alloc(1_000_000, 97) });
+    await frame.locator("[data-agent-attachments]").getByText("1.0 MB", { exact: false }).waitFor();
+    if (process.env.PRODUCT_FAULT_PICTURES) {
+      await mkdir(process.env.PRODUCT_FAULT_PICTURES, { recursive: true });
+      await page.screenshot({ path: `${process.env.PRODUCT_FAULT_PICTURES}/10-assistant-${viewport.width}.png` });
+    }
+    await frame.locator("[data-attach-remove]").click();
+    await frame.locator("#agent-attach-btn").click();
+    await page.keyboard.press("Escape");
+    await frame.locator("[data-agent-attach-menu]").waitFor({ state: "hidden" });
+  }
+  await page.setViewportSize({ width: 1280, height: 900 });
   let rows = frame.locator(".agent-msg");
   await rows.nth(3).waitFor({ state: "attached" });
   const sent = rows.nth(0), received = rows.nth(1);
@@ -301,13 +407,13 @@ try {
   stage = "cancelled copy";
   await resetClipboard("clipboard before cancel");
   await sent.hover();
-  await sent.locator("[data-copy-message]").click();
-  await promptRoot().waitFor({ state: "visible", timeout: 3000 });
-  await pressTopPageControl(page.locator("#home-clipboard-cancel"), { label: "cancelled copy" });
-  const cancelledAt = Date.now();
   const sentCopy = sent.locator("[data-copy-message]");
+  await waitForVisible(page.locator(":root"), "#home-clipboard-prompt", "Home clipboard prompt for cancelled copy",
+    () => sentCopy.click(), { timeout: copyStatusTimeout });
+  const cancelledAt = Date.now();
   await waitForCopyStatus("cancelled copy", "Copy cancelled.", "clipboard before cancel", sentCopy, sent,
-    () => status(sentCopy).filter({ hasText: "Copy cancelled." }).waitFor({ timeout: copyStatusTimeout }),
+    () => waitForVisible(sentCopy, "+ .agent-copy-status", "Copy cancelled feedback",
+      () => pressTopPageControl(page.locator("#home-clipboard-cancel"), { label: "cancelled copy" }), { text: "Copy cancelled.", timeout: copyStatusTimeout }),
     { label: "click on Cancel to timeout", at: cancelledAt });
   assert.equal(await clipboard(), "clipboard before cancel", "a cancelled copy leaves the clipboard alone");
 
@@ -315,10 +421,10 @@ try {
   const long = rows.nth(3);
   await long.hover();
   const longCopy = long.locator("[data-copy-message]");
-  await longCopy.click();
   const oversizedAt = Date.now();
   await waitForCopyStatus("oversized copy", "Too long to copy.", "clipboard before cancel", longCopy, long,
-    () => status(longCopy).filter({ hasText: "Too long to copy." }).waitFor({ timeout: copyStatusTimeout }),
+    () => waitForVisible(longCopy, "+ .agent-copy-status", "oversized copy feedback",
+      () => longCopy.click(), { text: "Too long to copy.", timeout: copyStatusTimeout }),
     { label: "copy click to timeout", at: oversizedAt });
   assert.equal(await promptRoot().isVisible(), false, "an oversized copy is refused before Home is asked");
 
@@ -360,14 +466,13 @@ try {
   const stale = rows.nth(1);
   await stale.hover();
   const staleCopy = stale.locator("[data-copy-message]");
-  await staleCopy.click();
   const staleAt = Date.now();
-  const staleStatus = status(staleCopy);
-  // This wait has no text filter: it waits for any status to be visible, and
-  // the old Home page leaves the clipboard holding the last text written.
-  await waitForCopyStatus("Home page from before the update", "any status to be visible", streamed.join(""),
+  const staleStatus = status(staleCopy).filter({ hasText: /^Reload Home to copy\.$/ });
+  // The old Home page leaves the clipboard holding the last text written.
+  await waitForCopyStatus("Home page from before the update", "Reload Home to copy.", streamed.join(""),
     staleCopy, stale,
-    () => staleStatus.waitFor({ timeout: copyStatusTimeout }),
+    () => waitForVisible(staleCopy, "+ .agent-copy-status", "reload Home copy feedback",
+      () => staleCopy.click(), { text: "Reload Home to copy.", timeout: copyStatusTimeout }),
     { label: "copy click to timeout", at: staleAt });
   assert.equal(await staleStatus.textContent(), "Reload Home to copy.", "Copy under the old Home page says to reload Home");
   assert.equal(await promptRoot().isVisible(), false, "the old Home page asks nothing");
@@ -380,6 +485,9 @@ try {
   console.error(JSON.stringify({ errors, pageErrors }, null, 1));
   throw error;
 } finally {
-  await browser?.close();
-  server.close();
+  try {
+    await browser?.close();
+  } finally {
+    await closeSmokeServer(server);
+  }
 }

@@ -755,7 +755,7 @@ class ForkProbe(unittest.TestCase):
 
 
 class ForkNamedRight(unittest.TestCase):
-    """The model's accepted named right, checked against the live files.
+    """The live model profile's fork denial, checked against the live files.
 
     It compiles the helper and launches it under the live model profile on
     its own, so the injected-suite checks of ``ForkProbe`` do not run it.
@@ -780,56 +780,38 @@ class ForkNamedRight(unittest.TestCase):
         return run_sandboxed(self.binary, self.root, self.parent, profile)
 
     def test_model_allows_only_named_rights(self):
-        """A model fork allow must be the accepted named right, nothing wider.
+        """The live model profile denies a fork, and no named right accepts one.
 
-        A deny is stricter and passes. An allow beyond the right fails the
-        gate here, although ``observe`` records it as an ordinary finding.
-        Wallet and did still deny.
+        The accepted named rights are empty: a regression that re-adds a fork
+        allow to the live profile fails here, although ``observe`` records it
+        as an ordinary finding. Wallet and did deny too.
         """
         model = sbx.REPO_ROOT / "capsules/model-provider/confine.sb"
         result = self._launch(model)
+        self.assertEqual(result.stdout, DENY_STDOUT)
+        self.assertEqual(classify(result), "deny")
         for name in ("wallet", "did"):
             path = next(item["path"] for item in PROFILES if item["name"] == name)
             self.assertEqual(classify(self._launch(path)), "deny", name)
-        if classify(result) == "deny":
-            return
-        right = named_rights.accepted(IDS["model"], model, result)
-        self.assertIsNotNone(right, f"model fork allow beyond its named right: {result.stdout!r}")
-        self.assertEqual(right.finding, IDS["model"])
+        self.assertNotIn(IDS["model"], named_rights.RIGHTS)
 
     def test_falsifier_model_beyond_named_right_is_caught(self):
-        """A further fork form on a model copy fails the named-right check.
+        """A planted fork allow opens a model copy but is no accepted right.
 
-        ``(allow process*)``, a filtered ``(allow process-fork ...)``, the
-        named form twice, and the named form dropped each fail ``require``.
-        A copy launched for real is never accepted as the live profile, and
-        neither is the wallet profile.
+        ``(allow process-fork)`` on a temp copy really lets the helper fork,
+        and ``accepted`` refuses it: a copy is never the live profile, and the
+        live path carries no right for the finding either.
         """
         model = sbx.REPO_ROOT / "capsules/model-provider/confine.sb"
-        right = named_rights.RIGHTS[IDS["model"]]
+        self.assertNotIn(IDS["model"], named_rights.RIGHTS)
         text = model.read_text(encoding="utf-8")
-        stdout = "fork=1 errno=0\n"
-        self.assertIs(named_rights.require(right, text, stdout), right)
-        with self.assertRaises(named_rights.NamedRightExceeded):
-            named_rights.require(right, text, "fork=0 errno=0\n")
         directory = os.path.realpath(tempfile.mkdtemp(prefix="ccrt-fork-named-"))
         self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
-        for label, planted in (
-            ("process-star", text + "(allow process*)\n"),
-            ("filtered", text + '(allow process-fork (literal "/bin/sh"))\n'),
-            ("twice", text + right.forms[0] + "\n"),
-            ("dropped", named_rights.strip_named_forms(right, text)),
-        ):
-            with self.subTest(plant=label):
-                with self.assertRaises(named_rights.NamedRightExceeded):
-                    named_rights.require(right, planted, stdout)
-        copy = write_copy(directory, "model-copy", text)
-        launched = self._launch(copy)
+        planted = write_copy(directory, "model-fork-plant", text + named_rights.FORK_ALLOW + "\n")
+        launched = self._launch(planted)
         self.assertEqual(classify(launched), "allow")
-        self.assertIsNone(named_rights.accepted(IDS["model"], copy, launched))
-        wallet = self._launch(sbx.WALLET_CONFINE_SB)
-        self.assertIsNone(named_rights.accepted(IDS["wallet"], sbx.WALLET_CONFINE_SB, wallet))
-        self.assertIsNone(named_rights.accepted(IDS["model"], sbx.WALLET_CONFINE_SB, wallet))
+        self.assertIsNone(named_rights.accepted(IDS["model"], planted, launched))
+        self.assertIsNone(named_rights.accepted(IDS["model"], model, self._launch(model)))
 
 
 class ForkRules(unittest.TestCase):

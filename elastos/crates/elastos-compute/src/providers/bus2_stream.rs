@@ -130,26 +130,71 @@ impl Drop for ReadHold {
 pub(crate) struct PreparedRead {
     pub bytes: Vec<u8>,
     pub audit: Option<String>,
+    pub revision: Option<String>,
     pub hold: ReadHold,
 }
 
-/// The guest's `params`: `{"max_bytes": N}` and nothing else, then the host cap.
+/// Read params select a legacy whole-object cap or a bounded, revision-checked range.
 /// Params are a few bytes. A larger document is refused before the scan.
 pub(crate) const READ_PARAMS_MAX: usize = 256;
 
+/// (cap, offset, ranged, if_revision).
+pub(crate) type ReadParams = (usize, u64, bool, Option<String>);
+
+#[cfg(test)]
 pub(crate) fn read_cap(params: &[u8]) -> Result<usize, String> {
-    let bad = |why: &str| format!("read params {why}; expected {{\"max_bytes\": N}}");
+    parse_read_params(params).map(|p| p.0)
+}
+
+pub(crate) fn parse_read_params(params: &[u8]) -> Result<ReadParams, String> {
+    let bad = |why: &str| {
+        format!(
+            "read params {why}; expected {{\"offset\": O, \"length\": L}} or {{\"max_bytes\": N}}"
+        )
+    };
     if params.len() > READ_PARAMS_MAX {
         return Err(bad("are over 256 bytes"));
     }
     // A depth cap before serde_json parses.
     // Every scan error is a refusal, including a duplicate or a broken key.
     if let Err(err) = reject_guest_json(params) {
-        return Err(bad(&err));
+        return Err(format!("read params {err}"));
     }
     let value: serde_json::Value =
         serde_json::from_slice(params).map_err(|_| bad("are not JSON"))?;
     let object = value.as_object().ok_or_else(|| bad("are not an object"))?;
+    let bad_range = |why: &str| format!("read params {why}");
+    if object.contains_key("offset") || object.contains_key("length") {
+        if object.get("if_revision").is_some_and(|v| {
+            !v.as_str().is_some_and(|s| {
+                !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| (0x20..=0x7e).contains(&b))
+            })
+        }) {
+            return Err(bad_range("invalid if_revision"));
+        }
+        if object.len() != 2 + usize::from(object.contains_key("if_revision")) {
+            return Err(bad_range("invalid range fields"));
+        }
+        let number = |key| {
+            object
+                .get(key)
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| bad_range("invalid range fields"))
+        };
+        let offset = number("offset")?;
+        let length = number("length")?;
+        if length == 0 || length > HOST_MAX_READ_BYTES as u64 {
+            return Err(bad_range("length is outside 1..=16 MiB"));
+        }
+        offset
+            .checked_add(length)
+            .ok_or_else(|| bad_range("offset + length overflow"))?;
+        let if_revision = object
+            .get("if_revision")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+        return Ok((length as usize, offset, true, if_revision));
+    }
     if object.len() != 1 {
         return Err(bad("have other keys"));
     }
@@ -160,9 +205,11 @@ pub(crate) fn read_cap(params: &[u8]) -> Result<usize, String> {
     if cap == 0 {
         return Err(bad("ask for 0 bytes"));
     }
-    Ok(usize::try_from(cap)
+    let cap = cap
+        .try_into()
         .unwrap_or(usize::MAX)
-        .min(HOST_MAX_READ_BYTES))
+        .min(HOST_MAX_READ_BYTES);
+    Ok((cap, 0, false, None))
 }
 
 /// The read-params scan nests at most this deep.
@@ -502,5 +549,57 @@ mod tests {
         stop.store(true, Ordering::Release);
         assert!(stream.pull(4).is_none(), "a stop gives no more bytes");
         assert!(rx.blocking_recv().expect("trailer").is_err());
+    }
+}
+
+#[cfg(test)]
+mod range_tests {
+    use super::*;
+
+    #[test]
+    fn ranged_parameter_shape_hint_names_both_forms() {
+        let long = serde_json::json!({"offset": 0, "length": 1, "if_revision": "x".repeat(256)});
+        for params in [long.to_string(), "[]".to_string()] {
+            let error = parse_read_params(params.as_bytes()).unwrap_err();
+            for field in ["offset", "length", "max_bytes"] {
+                assert!(error.contains(field), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn ranged_params_and_named_bounds() {
+        let p = parse_read_params(br#"{"offset":4,"length":3,"if_revision":"abc"}"#).unwrap();
+        assert_eq!((p.0, p.1, p.2), (3, 4, true));
+        assert_eq!(p.3.as_deref(), Some("abc"));
+        for (params, name) in [
+            (
+                r#"{"offset":18446744073709551615,"length":1}"#,
+                "offset + length overflow",
+            ),
+            (r#"{"offset":0,"length":0}"#, "length"),
+            (r#"{"offset":0,"length":16777217}"#, "length"),
+            (r#"{"offset":0,"length":1,"max_bytes":1}"#, "range fields"),
+            (r#"{"offset":0,"length":1,"if_revision":""}"#, "if_revision"),
+            (
+                r#"{"offset":0,"length":1,"if_revision":"a\nb"}"#,
+                "if_revision",
+            ),
+            (
+                r#"{"offset":0,"length":1,"if_revision":null}"#,
+                "if_revision",
+            ),
+            (r#"{"offset":0,"length":1,"offset":1}"#, "duplicate"),
+        ] {
+            let error = parse_read_params(params.as_bytes()).expect_err("refused");
+            assert!(error.contains(name), "{params}: {error}");
+            assert!(!error.contains("max_bytes"), "{error}");
+        }
+        let long = serde_json::json!({"offset":0,"length":1,"if_revision":"x".repeat(129)});
+        assert!(parse_read_params(long.to_string().as_bytes()).is_err());
+        assert_eq!(
+            parse_read_params(br#"{"max_bytes":999999999}"#).unwrap().0,
+            HOST_MAX_READ_BYTES
+        );
     }
 }

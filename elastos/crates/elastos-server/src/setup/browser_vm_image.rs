@@ -188,7 +188,7 @@ struct VerifiedSet {
 #[derive(Default)]
 struct ImageVerification {
     // These digests come only from bytes hashed by this Runtime process.
-    result: OnceLock<Result<[String; 3], String>>,
+    result: OnceLock<Result<[String; 3], (bool, String)>>,
     changed: Mutex<()>,
     ready: Condvar,
 }
@@ -199,7 +199,14 @@ impl ImageVerification {
         loop {
             check_cancelled(cancelled)?;
             if let Some(result) = self.result.get() {
-                return result.clone().map_err(anyhow::Error::msg);
+                return result.clone().map_err(|(invalid, message)| {
+                    let error = anyhow::Error::msg(message);
+                    if invalid {
+                        BrowserVmImageInvalid::new(error).into()
+                    } else {
+                        error
+                    }
+                });
             }
             changed = self
                 .ready
@@ -217,7 +224,7 @@ struct VerificationOwner<'a> {
 }
 
 impl VerificationOwner<'_> {
-    fn publish(&self, result: Result<[String; 3], String>) {
+    fn publish(&self, result: Result<[String; 3], (bool, String)>) {
         {
             let _changed = self
                 .verification
@@ -254,10 +261,11 @@ impl VerificationOwner<'_> {
 impl Drop for VerificationOwner<'_> {
     fn drop(&mut self) {
         if self.verification.result.get().is_none() {
-            self.publish(Err(
+            self.publish(Err((
+                false,
                 "Browser image not verified: verification worker stopped; retry Browser open"
                     .into(),
-            ));
+            )));
         }
     }
 }
@@ -409,12 +417,12 @@ fn verify_cached_payload_in_with_cancel(
         );
         Ok(digests)
     })();
-    owner.publish(
-        checked
-            .as_ref()
-            .map(Clone::clone)
-            .map_err(|err| format!("Browser image not verified: {err}")),
-    );
+    owner.publish(checked.as_ref().map(Clone::clone).map_err(|err| {
+        (
+            err.downcast_ref::<BrowserVmImageInvalid>().is_some(),
+            format!("Browser image not verified: {err}"),
+        )
+    }));
     checked
 }
 
@@ -837,15 +845,6 @@ fn verify_installed_with_cancel(
             == super::compute_sha256_checksum(&dest.join(RECEIPT))?,
         "Browser image receipt identity is stale"
     );
-    let paths = FILES.map(|name| dest.join(name));
-    let digests = verify_cached_payload(
-        &paths,
-        platform,
-        &serde_json::to_string(info)?,
-        cancelled,
-        || verify_payload_with_cancel(&dest, platform, cancelled),
-    )?;
-    verify_signed_image(&dest, signed.as_ref(), &digests)?;
     if let Some(entry) = signed.as_ref() {
         let receipt = dest.join(SIGNED_IMAGE);
         let recorded: Value = serde_json::from_slice(
@@ -865,6 +864,19 @@ fn verify_installed_with_cancel(
             "Browser signed image installation receipt differs from signed image"
         );
     }
+    let paths = FILES.map(|name| dest.join(name));
+    let digests = verify_cached_payload(
+        &paths,
+        platform,
+        &serde_json::to_string(info)?,
+        cancelled,
+        || {
+            let digests = verify_payload_with_cancel(&dest, platform, cancelled)?;
+            verify_signed_image(&dest, signed.as_ref(), &digests)?;
+            Ok(digests)
+        },
+    )?;
+    verify_signed_image(&dest, signed.as_ref(), &digests)?;
     Ok(())
 }
 
@@ -1107,6 +1119,7 @@ fn install_archive_reader(
         found.len() == FILES.len(),
         "Browser image archive is missing a required image-set file"
     );
+    let identities = image_identities(&FILES.map(|name| bundle.join(name)))?;
     let digests = verify_payload_with_cancel(&bundle, platform, Some(cancelled))?;
     let signed = signed_image_for_home(data, info)?;
     verify_signed_image(&bundle, signed.as_ref(), &digests)?;
@@ -1149,7 +1162,26 @@ fn install_archive_reader(
         }
     }
     // TempDir removes the old set after exchange, or failed staging before it.
-    outcome
+    outcome?;
+    check_aliases(data, platform, true)?;
+    let paths = FILES.map(|name| dest.join(name));
+    // The rename preserves the verified files. Admit their installed paths
+    // using those hashes only while their identities still match staging.
+    // Cancellation ends at the atomic commit above; a committed set is complete.
+    verify_cached_payload(
+        &paths,
+        platform,
+        &serde_json::to_string(info)?,
+        None,
+        || {
+            ensure!(
+                image_identities(&paths)? == identities,
+                "Browser image set changed during installation; retry preparation"
+            );
+            Ok(digests)
+        },
+    )
+    .map(|_| ())
 }
 
 fn lock_installation(parent: &Path) -> anyhow::Result<crate::host_lock::FileLock> {
@@ -1283,6 +1315,7 @@ fn available_space(path: &Path) -> anyhow::Result<u64> {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use crate::test_support::wait_for_later_ctime;
     use sha2::Digest;
 
     fn sha(bytes: &[u8]) -> String {
@@ -1376,7 +1409,36 @@ pub(super) mod tests {
             "install_path":INSTALL_PATH,"platforms":{(platform.clone()):info}
         });
         fs::write(&manifest_path, serde_json::to_vec(&components).unwrap()).unwrap();
-        crate::installed_release::tests::sign_test_install(data);
+        let record_key = ed25519_dalek::SigningKey::from_bytes(&[0x71; 32]);
+        let checksum = info
+            .checksum
+            .as_deref()
+            .unwrap()
+            .strip_prefix("sha256:")
+            .unwrap();
+        let cid = info.cid.clone().unwrap();
+        let record = crate::capsule_record::signed_record_v2(
+            &record_key,
+            json!({
+                "schema": "elastos.capsule.record/v2",
+                "name": NAME,
+                "platform": platform.clone(),
+                "capsule_version": serde_json::Value::Null,
+                "sha256": checksum,
+                "size": info.size.unwrap(),
+                "cid": cid.clone(),
+                "bundle_cid": cid,
+                "release_path": info.release_path.as_deref().unwrap(),
+                "signer_did": crate::crypto::encode_signing_key_did(&record_key),
+            }),
+        );
+        crate::installed_release::tests::sign_recorded_test_install(
+            data,
+            Some(crate::capsule_record::record_release_fields(
+                &record_key,
+                vec![record],
+            )),
+        );
         install_archive(data, &archive, &info, &platform).unwrap();
         verify_installed(data, &info, &platform).unwrap();
     }
@@ -1930,6 +1992,39 @@ JSON
     }
 
     #[test]
+    fn image_verification_waiter_preserves_invalid_image_error() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let temp = tempfile::tempdir().unwrap();
+        let paths = cache_fixture(temp.path());
+        let cache = Mutex::new(VecDeque::new());
+        let (entered, started) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let (cache_ref, paths_ref) = (&cache, &paths);
+            let owner = scope.spawn(move || {
+                verify_cached_payload_in(cache_ref, paths_ref, "darwin-arm64", "signed", || {
+                    entered.send(()).unwrap();
+                    released.recv_timeout(Duration::from_secs(5)).unwrap();
+                    Err(BrowserVmImageInvalid::new(anyhow::anyhow!("signed image refused")).into())
+                })
+            });
+            started.recv_timeout(Duration::from_secs(5)).unwrap();
+            let verification = cache.lock().unwrap()[0].verification.clone();
+            let waiter = scope.spawn(move || verification.wait(None));
+            release.send(()).unwrap();
+            for error in [
+                owner.join().unwrap().unwrap_err(),
+                waiter.join().unwrap().unwrap_err(),
+            ] {
+                assert!(error.downcast_ref::<BrowserVmImageInvalid>().is_some());
+                assert!(error.to_string().contains("signed image refused"));
+            }
+        });
+        assert!(cache.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn signed_image_install_refuses_changed_bytes_and_missing_entry() {
         let temp = tempfile::tempdir().unwrap();
         let (original, mut info) = archive(&arm64_fixture(b"signed-image"));
@@ -1969,7 +2064,14 @@ JSON
         for (name, role) in [("vmlinux", "kernel"), ("initrd", "initrd")] {
             let path = installed.join(name);
             let original_file = fs::read(&path).unwrap();
-            fs::write(&path, b"forged").unwrap();
+            wait_for_later_ctime(&[
+                path.clone(),
+                installed.join(RECEIPT),
+                installed.join(RECEIPT_HASH),
+            ]);
+            let replacement = installed.join(format!("{name}.replacement"));
+            fs::write(&replacement, b"forged").unwrap();
+            fs::rename(&replacement, &path).unwrap();
             let mut receipt: Value = serde_json::from_slice(&original_receipt).unwrap();
             receipt[role]["sha256"] = json!(sha(b"forged"));
             fs::write(
@@ -1989,7 +2091,16 @@ JSON
                     .contains(name),
                 "{name}"
             );
-            fs::write(&path, original_file).unwrap();
+            assert!(
+                verified_seed_identity(&installed.join("rootfs.ext4"), "darwin-arm64").is_err()
+            );
+            wait_for_later_ctime(&[
+                path.clone(),
+                installed.join(RECEIPT),
+                installed.join(RECEIPT_HASH),
+            ]);
+            fs::write(&replacement, original_file).unwrap();
+            fs::rename(&replacement, &path).unwrap();
             fs::write(installed.join(RECEIPT), &original_receipt).unwrap();
             fs::write(
                 installed.join(RECEIPT_HASH),
@@ -2033,6 +2144,49 @@ JSON
                 "{name}"
             );
             verify_installed(temp.path(), &info, "darwin-arm64").unwrap();
+        }
+    }
+
+    #[test]
+    fn browser_image_cold_install_admits_first_launch_without_rehash() {
+        for platform in ["darwin-arm64", "linux-arm64", "linux-amd64"] {
+            let temp = tempfile::tempdir().unwrap();
+            let data = temp.path();
+            // An unsigned fixture image installs only into a development Home.
+            mark_dev_home(data);
+            let mut files = fixture(b"first-image");
+            let mut receipt: Value = serde_json::from_slice(&files[0].1).unwrap();
+            receipt["target_platform"] = json!(guest_platform(platform).unwrap());
+            files[0].1 = serde_json::to_vec(&receipt).unwrap();
+            let (bytes, info) = archive(&files);
+            let rootfs = data.join(aliases(platform)[0].0);
+            assert!(verified_seed_identity(&rootfs, platform).is_err());
+
+            install_archive(data, &bytes, &info, platform).unwrap();
+            // The gateway requests this identity on the same open, before any
+            // later verify_installed call can populate the process cache.
+            let seed = verified_seed_identity(&rootfs, platform)
+                .expect("cold acquisition must admit the seed for the first Browser open");
+            seed.check(&rootfs).unwrap();
+            let paths = FILES.map(|name| data.join(INSTALL_PATH).join(name));
+            verify_cached_payload(
+                &paths,
+                platform,
+                &serde_json::to_string(&info).unwrap(),
+                None,
+                || panic!("installed bytes already verified in staging must reuse their hashes"),
+            )
+            .unwrap();
+            verify_installed(data, &info, platform).unwrap();
+
+            for path in &paths {
+                // Even identical bytes rewritten after admission change the
+                // file identity; receipt and sibling mutations also revoke it.
+                wait_for_later_ctime(std::slice::from_ref(path));
+                fs::write(path, fs::read(path).unwrap()).unwrap();
+                assert!(verified_seed_identity(&rootfs, platform).is_err());
+                verify_installed(data, &info, platform).unwrap();
+            }
         }
     }
 
@@ -2931,7 +3085,11 @@ JSON
         for (name, bytes) in arm64_fixture(b"working-image") {
             fs::write(path.join(name), bytes).unwrap();
         }
-        FILES.map(|name| path.join(name))
+        let paths = FILES.map(|name| path.join(name));
+        // The image identity detects a same-size, mtime-restored rewrite by
+        // ctime; each test mutation must land in a later ctime tick.
+        wait_for_later_ctime(&paths);
+        paths
     }
 
     #[test]
@@ -3446,6 +3604,7 @@ JSON
             .unwrap();
             let identity = verified_seed_identity_in(&cache, &alias, platform).unwrap();
             identity.check(&alias).unwrap();
+            wait_for_later_ctime(std::slice::from_ref(&alias));
             fs::remove_file(&alias).unwrap();
             symlink(&paths[1], &alias).unwrap();
             assert!(identity
@@ -3581,7 +3740,7 @@ JSON
             image_space(5 * 1024 * 1024 * 1024, archive, UNPACKED_SET_BYTES)
                 .unwrap_err()
                 .to_string(),
-            "the Browser Engine image needs 7.1 GB of free disk space to download and unpack, and 5.0 GB is free"
+            "the Browser Engine image needs 7.62 GB of free disk space to download and unpack, and 5.37 GB is free"
         );
     }
 

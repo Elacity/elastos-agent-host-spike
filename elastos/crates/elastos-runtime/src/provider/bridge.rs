@@ -27,6 +27,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::Mutex;
+use tracing::{instrument::WithSubscriber, Instrument};
 
 use super::checked_executable::PreparedExecutable;
 use super::registry::{
@@ -55,11 +56,15 @@ fn swap_after_verify() {}
 
 /// Timeout for provider requests (30 seconds)
 pub(super) const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Above this, a provider call is slow enough to be worth a DEBUG line even
+/// when it succeeded: it is the kind of thing someone asking "where did the
+/// time go" needs, and it is rare enough not to drown the log.
+const SLOW_PROVIDER_REQUEST_MS: u64 = 1_000;
 /// How often a still-pending raw provider request is named at warn.
 const PENDING_REQUEST_WARN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Timeout for provider init (10 seconds)
-const INIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+pub(super) const INIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Timeout for provider shutdown (5 seconds)
 const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -71,173 +76,6 @@ const HOSTED_RUN_BINDING_TTL: std::time::Duration = std::time::Duration::from_se
 // Bounds unobserved hosted runs as well as active runs. Terminal replies retire
 // entries immediately; an unpolled completion remains until the two-hour TTL.
 const MAX_HOSTED_RUN_BINDINGS: usize = 4096;
-
-#[cfg(target_os = "macos")]
-fn seatbelt_path(path: &Path) -> Result<String, BridgeError> {
-    let value = path
-        .to_str()
-        .filter(|value| !value.chars().any(char::is_control))
-        .ok_or_else(|| BridgeError::InitFailed("invalid model sandbox path".into()))?;
-    Ok(value.replace('\\', "\\\\").replace('"', "\\\""))
-}
-
-#[cfg(target_os = "macos")]
-fn model_journal_for_sandbox(config: &ProviderConfig) -> Result<std::path::PathBuf, BridgeError> {
-    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-
-    let base = Path::new(&config.base_path);
-    if !base.is_absolute() || std::fs::canonicalize(base).ok().as_deref() != Some(base) {
-        return Err(BridgeError::InitFailed("invalid model Runtime root".into()));
-    }
-    let journal = base.join("providers/model-provider/journal");
-    if config.extra["journal_dir"].as_str() != journal.to_str() {
-        return Err(BridgeError::InitFailed("invalid model journal root".into()));
-    }
-    let mut current = base.to_path_buf();
-    for part in ["providers", "model-provider", "journal"] {
-        current.push(part);
-        match std::fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
-            Ok(_) => return Err(BridgeError::InitFailed("unsafe model journal root".into())),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::create_dir(&current).map_err(BridgeError::Spawn)?;
-                std::fs::set_permissions(&current, std::fs::Permissions::from_mode(0o700))
-                    .map_err(BridgeError::Spawn)?;
-            }
-            Err(error) => return Err(BridgeError::Spawn(error)),
-        }
-        let metadata = std::fs::symlink_metadata(&current).map_err(BridgeError::Spawn)?;
-        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
-            return Err(BridgeError::InitFailed(
-                "unsafe model journal permissions".into(),
-            ));
-        }
-    }
-    Ok(journal)
-}
-
-#[cfg(target_os = "macos")]
-fn model_engine_receipt_entries(
-    base: &Path,
-    engine: &Path,
-) -> Result<(std::path::PathBuf, Vec<serde_json::Value>), BridgeError> {
-    use std::io::Read as _;
-    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
-
-    let prefix = base.join("libexec/llama.cpp");
-    let relative = engine
-        .strip_prefix(&prefix)
-        .map_err(|_| BridgeError::InitFailed("model engine bundle is unavailable".into()))?;
-    let mut parts = relative.components();
-    let (Some(std::path::Component::Normal(version)), Some(std::path::Component::Normal(platform))) =
-        (parts.next(), parts.next())
-    else {
-        return Err(BridgeError::InitFailed(
-            "model engine bundle is unavailable".into(),
-        ));
-    };
-    if !parts.all(|part| matches!(part, std::path::Component::Normal(_))) {
-        return Err(BridgeError::InitFailed(
-            "model engine bundle is unavailable".into(),
-        ));
-    }
-    let bundle = prefix.join(version).join(platform);
-    let receipt = bundle.join(".elastos-engine.json");
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&receipt)
-        .map_err(BridgeError::Spawn)?;
-    let before = file.metadata().map_err(BridgeError::Spawn)?;
-    if !before.is_file()
-        || before.uid() != unsafe { libc::geteuid() }
-        || before.nlink() != 1
-        || before.permissions().mode() & 0o7777 != 0o400
-        || before.len() > 256 * 1024
-    {
-        return Err(BridgeError::InitFailed(
-            "unsafe model engine receipt".into(),
-        ));
-    }
-    let mut bytes = Vec::new();
-    (&mut file)
-        .take(256 * 1024 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(BridgeError::Spawn)?;
-    let after = file.metadata().map_err(BridgeError::Spawn)?;
-    if bytes.len() > 256 * 1024
-        || before.len() != after.len()
-        || before.mtime() != after.mtime()
-        || before.mtime_nsec() != after.mtime_nsec()
-        || before.ctime() != after.ctime()
-        || before.ctime_nsec() != after.ctime_nsec()
-        || std::fs::symlink_metadata(&receipt)
-            .map_err(BridgeError::Spawn)?
-            .ino()
-            != after.ino()
-    {
-        return Err(BridgeError::InitFailed(
-            "changed model engine receipt".into(),
-        ));
-    }
-    let value: serde_json::Value = serde_json::from_slice(&bytes)
-        .map_err(|_| BridgeError::InitFailed("invalid model engine receipt".into()))?;
-    if value["schema"] != "elastos.local-model-engine/v2" {
-        return Err(BridgeError::InitFailed(
-            "invalid model engine receipt".into(),
-        ));
-    }
-    let entries = value["entries"]
-        .as_array()
-        .filter(|entries| entries.len() <= 1024)
-        .ok_or_else(|| BridgeError::InitFailed("invalid model engine receipt".into()))?;
-    let mut seen = std::collections::BTreeSet::new();
-    for entry in entries {
-        let path = entry["path"]
-            .as_str()
-            .ok_or_else(|| BridgeError::InitFailed("invalid model engine receipt".into()))?;
-        if path.is_empty()
-            || !Path::new(path)
-                .components()
-                .all(|part| matches!(part, std::path::Component::Normal(_)))
-            || !seen.insert(path)
-        {
-            return Err(BridgeError::InitFailed(
-                "invalid model engine receipt".into(),
-            ));
-        }
-    }
-    Ok((bundle, entries.clone()))
-}
-
-#[cfg(target_os = "macos")]
-fn model_engine_receipt_file_matches(
-    path: &Path,
-    entry: &serde_json::Value,
-) -> Result<bool, BridgeError> {
-    use sha2::{Digest as _, Sha256};
-    use std::io::Read as _;
-
-    if entry["type"] != "file"
-        || !std::fs::symlink_metadata(path)
-            .map_err(BridgeError::Spawn)?
-            .is_file()
-    {
-        return Ok(false);
-    }
-    let mut file = std::fs::File::open(path).map_err(BridgeError::Spawn)?;
-    let mut digest = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        let read = file.read(&mut buffer).map_err(BridgeError::Spawn)?;
-        if read == 0 {
-            break;
-        }
-        digest.update(&buffer[..read]);
-    }
-    let expected = format!("sha256:{:x}", digest.finalize());
-    Ok(entry["sha256"].as_str() == Some(expected.as_str()))
-}
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn local_llama_ids(offers: &[serde_json::Value]) -> Result<Vec<&str>, BridgeError> {
@@ -258,190 +96,9 @@ fn local_llama_ids(offers: &[serde_json::Value]) -> Result<Vec<&str>, BridgeErro
         .collect()
 }
 
-#[cfg(target_os = "macos")]
-fn model_file_policy(
-    binary_path: &Path,
-    config: &ProviderConfig,
-    journal: &Path,
-    pinned_engine_bundle: Option<&Path>,
-) -> Result<String, BridgeError> {
-    let base = Path::new(&config.base_path);
-    let mut files = std::collections::BTreeSet::new();
-    let mut metadata_paths = base
-        .ancestors()
-        .map(Path::to_path_buf)
-        .collect::<std::collections::BTreeSet<_>>();
-    files.insert(binary_path.to_path_buf());
-    metadata_paths.extend(binary_path.ancestors().map(Path::to_path_buf));
-    for offer in config.extra["offers"]
-        .as_array()
-        .ok_or_else(|| BridgeError::InitFailed("model offers unavailable".into()))?
-    {
-        if offer
-            .pointer("/adapter/kind")
-            .and_then(serde_json::Value::as_str)
-            != Some("local_llama_cpp_text")
-        {
-            continue;
-        }
-        let engine = Path::new(
-            offer
-                .pointer("/adapter/engine/path")
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| BridgeError::InitFailed("model engine path unavailable".into()))?,
-        );
-        let model = Path::new(
-            offer
-                .pointer("/adapter/model/path")
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| BridgeError::InitFailed("model weights path unavailable".into()))?,
-        );
-        for path in [engine, model] {
-            if !path.starts_with(base)
-                || std::fs::canonicalize(path).ok().as_deref() != Some(path)
-                || !std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
-            {
-                return Err(BridgeError::InitFailed("unsafe model artifact path".into()));
-            }
-            files.insert(path.to_path_buf());
-            metadata_paths.extend(path.ancestors().skip(1).map(Path::to_path_buf));
-        }
-        let engine_dir = engine
-            .parent()
-            .ok_or_else(|| BridgeError::InitFailed("model engine directory unavailable".into()))?;
-        let mut dylibs = Vec::new();
-        for entry in std::fs::read_dir(engine_dir).map_err(BridgeError::Spawn)? {
-            let path = entry.map_err(BridgeError::Spawn)?.path();
-            if path.extension().and_then(|value| value.to_str()) == Some("dylib") {
-                dylibs.push(path);
-            }
-        }
-        let receipt = if dylibs.is_empty() {
-            None
-        } else {
-            Some(model_engine_receipt_entries(base, engine)?)
-        };
-        for path in dylibs {
-            let (bundle, receipt_entries) = receipt.as_ref().unwrap();
-            let name = path
-                .strip_prefix(bundle)
-                .ok()
-                .and_then(|path| path.to_str())
-                .ok_or_else(|| BridgeError::InitFailed("invalid model engine file".into()))?;
-            let matching = receipt_entries
-                .iter()
-                .filter(|entry| entry["path"].as_str() == Some(name))
-                .collect::<Vec<_>>();
-            if matching.len() != 1 {
-                return Err(BridgeError::InitFailed("unlisted model engine file".into()));
-            }
-            let entry = matching[0];
-            let metadata = std::fs::symlink_metadata(&path).map_err(BridgeError::Spawn)?;
-            if metadata.file_type().is_symlink() {
-                let target = std::fs::read_link(&path).map_err(BridgeError::Spawn)?;
-                if entry["type"] != "symlink"
-                    || entry["target"].as_str() != target.to_str()
-                    || target.components().count() != 1
-                    || !target
-                        .components()
-                        .all(|part| matches!(part, std::path::Component::Normal(_)))
-                {
-                    return Err(BridgeError::InitFailed("changed model engine file".into()));
-                }
-            } else if !model_engine_receipt_file_matches(&path, entry)? {
-                return Err(BridgeError::InitFailed("changed model engine file".into()));
-            }
-            let canonical = std::fs::canonicalize(&path).map_err(BridgeError::Spawn)?;
-            if !canonical.starts_with(engine_dir)
-                || !std::fs::metadata(&canonical).is_ok_and(|metadata| metadata.is_file())
-            {
-                return Err(BridgeError::InitFailed("unsafe model engine file".into()));
-            }
-            if metadata.file_type().is_symlink() {
-                let target = canonical
-                    .strip_prefix(bundle)
-                    .ok()
-                    .and_then(|path| path.to_str())
-                    .ok_or_else(|| BridgeError::InitFailed("unsafe model engine file".into()))?;
-                let matching = receipt_entries
-                    .iter()
-                    .filter(|entry| entry["path"].as_str() == Some(target))
-                    .collect::<Vec<_>>();
-                if matching.len() != 1
-                    || !model_engine_receipt_file_matches(&canonical, matching[0])?
-                {
-                    return Err(BridgeError::InitFailed("changed model engine file".into()));
-                }
-            }
-            files.insert(path);
-            files.insert(canonical);
-        }
-    }
-    let mut policy = String::from(
-        "(version 1)\n(allow default)\n(deny network-outbound)\n(deny file-read*)\n(deny file-write*)\n(allow file-read* (literal \"/\") (subpath \"/System\") (subpath \"/usr/lib\") (literal \"/dev/urandom\") (literal \"/dev/null\"))\n(allow file-write-data (literal \"/dev/null\"))\n",
-    );
-    // Runtime owns admission and descriptor verification. The child can read
-    // admitted payloads created after startup, while staging and inventory stay
-    // outside its file boundary. Seatbelt resolves aliases before this match.
-    let admitted_parent = base.join("model-preparation");
-    let mut admitted_pattern = String::from("^");
-    for character in admitted_parent
-        .to_str()
-        .ok_or_else(|| BridgeError::InitFailed("invalid model sandbox path".into()))?
-        .chars()
-    {
-        if "\\.^$|?*+()[]{}".contains(character) {
-            admitted_pattern.push('\\');
-        }
-        admitted_pattern.push(character);
-    }
-    admitted_pattern.push_str("/admitted-");
-    admitted_pattern.push_str(&"[a-f0-9]".repeat(64));
-    admitted_pattern.push_str("(/|$)");
-    policy.push_str(&format!(
-        "(allow file-read* (regex \"{}\"))\n",
-        seatbelt_path(Path::new(&admitted_pattern))?
-    ));
-    metadata_paths.insert(admitted_parent);
-    if let Some(bundle) = pinned_engine_bundle {
-        let prefix = base.join("libexec/llama.cpp");
-        let relative = bundle
-            .strip_prefix(&prefix)
-            .map_err(|_| BridgeError::InitFailed("unsafe model engine bundle".into()))?;
-        if relative.components().count() != 2
-            || !relative
-                .components()
-                .all(|part| matches!(part, std::path::Component::Normal(_)))
-        {
-            return Err(BridgeError::InitFailed("unsafe model engine bundle".into()));
-        }
-        policy.push_str(&format!(
-            "(allow file-read* (subpath \"{}\"))\n",
-            seatbelt_path(bundle)?
-        ));
-        metadata_paths.extend(bundle.ancestors().map(Path::to_path_buf));
-    }
-    metadata_paths.remove(Path::new("/"));
-    for ancestor in metadata_paths {
-        policy.push_str(&format!(
-            "(allow file-read-metadata (literal \"{}\"))\n",
-            seatbelt_path(&ancestor)?
-        ));
-    }
-    for path in files {
-        policy.push_str(&format!(
-            "(allow file-read* (literal \"{}\"))\n",
-            seatbelt_path(&path)?
-        ));
-    }
-    let journal = seatbelt_path(journal)?;
-    policy.push_str(&format!(
-        "(allow file-read* (subpath \"{journal}\"))\n(allow file-write* (subpath \"{journal}\"))\n"
-    ));
-    Ok(policy)
-}
-
-pub use super::bridge_protocol::{BridgeError, ProviderConfig, ProviderRequest, ProviderResponse};
+pub use super::bridge_protocol::{
+    is_bridge_transport_failure, BridgeError, ProviderConfig, ProviderRequest, ProviderResponse,
+};
 
 // === ProviderBridge ===
 
@@ -477,13 +134,19 @@ pub struct ProviderBridge {
 /// Shared defaults behind [`ProviderBridge`]. Field access goes through `Deref`.
 #[derive(Default)]
 pub struct BridgeTail {
+    shutdown_lock: Mutex<()>,
     /// True once a shutdown attempt has completed (child reaped, or the
     /// protocol shutdown was delivered on a childless bridge). Later
     /// shutdown() calls are idempotent no-ops.
     shutdown_completed: std::sync::atomic::AtomicBool,
+    /// Provider transport has ended; retries only owe engine settlement.
+    fork_reaped: std::sync::atomic::AtomicBool,
     /// Timeout applied to each shutdown settle stage (protocol request,
     /// child wait, force reap). Tests inject a short value.
     shutdown_timeout: std::time::Duration,
+    /// The S1 worker settles on pipe EOF and accepts no provider requests.
+    worker: bool,
+    worker_stderr: std::sync::Mutex<Option<super::os_entry::WorkerStderr>>,
     /// Optional libraries the plan left out. Named when init sees the helper
     /// exit before it answers.
     omitted_libraries: std::sync::Mutex<Vec<String>>,
@@ -493,6 +156,8 @@ pub struct BridgeTail {
     pub(super) resolv_opened: std::sync::OnceLock<Option<(u64, u64)>>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     _local_brokers: Mutex<BrokerTasks>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    model_owner: std::sync::OnceLock<super::engine_owner::EngineOwner>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     _local_ipc_dir: Mutex<Option<tempfile::TempDir>>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -1639,6 +1304,7 @@ impl ProviderBridge {
                 None
             }
         };
+        let worker_stderr = launched.stderr;
         #[cfg(all(not(elastos_unsupported_os_check), target_os = "linux"))]
         let prepared = Some(launched.prepared);
         #[cfg(not(all(not(elastos_unsupported_os_check), target_os = "linux")))]
@@ -1672,6 +1338,7 @@ impl ProviderBridge {
         if let Some(opened) = elastos_common::resolv::take_opened_resolv() {
             bridge.resolv_opened.set(opened).ok();
         }
+        *bridge.worker_stderr.lock().unwrap() = worker_stderr;
         #[cfg(target_os = "macos")]
         bridge.watch_confined_executable_copy();
         Ok(bridge)
@@ -1739,6 +1406,7 @@ impl ProviderBridge {
         let stdio = Self::protocol_pipes()?;
         let launched =
             super::os_entry::start_provider(provider, authority, binary_path, checked, stdio)
+                .await
                 .map_err(BridgeError::Refused)?;
 
         let bridge = Self::bridge_from_launch(launched)?;
@@ -1861,6 +1529,7 @@ impl ProviderBridge {
             data_dir,
             config,
             true,
+            None,
         )
         .await
     }
@@ -1875,30 +1544,35 @@ impl ProviderBridge {
         data_dir: &Path,
         mut config: ProviderConfig,
         attach_resolver: bool,
+        prepared: Option<PreparedExecutable>,
     ) -> Result<Confined, BridgeError> {
-        // Admission is the first refusal, before a chain directory is created.
-        super::os_entry::admit_path_allow(component_key, authority)
+        let admission = super::os_entry::admit_path_allow(component_key, authority)
             .map_err(BridgeError::Refused)?;
         // A symlinked data directory is the real directory it names. The fence
         // and the helper both use that directory, so a read matches the grant.
         let data_dir = &std::fs::canonicalize(data_dir).map_err(BridgeError::Io)?;
-        config.base_path = data_dir.to_string_lossy().into_owned();
+        if component_key != "elastos-component-worker" {
+            config.base_path = data_dir.to_string_lossy().into_owned();
+        }
         if component_key == "chain-provider" {
+            // A refused chain directory is refused before any executable work.
             Self::ensure_chain_provider_root(data_dir)?;
             // Closed list from this process. The helper applies it in Init.
             // The values are not logged.
             insert_chain_operator_settings(&mut config);
         }
+        let prepared = match prepared {
+            Some(prepared) => prepared,
+            None => super::os_entry::prepare_executable(binary_path)
+                .await
+                .map_err(BridgeError::Refused)?,
+        };
         let stdio = Self::protocol_pipes()?;
-        let launched = super::os_entry::start_path_allow(
-            component_key,
-            authority,
-            binary_path,
-            data_dir,
-            stdio,
-        )
-        .map_err(BridgeError::Refused)?;
-        let bridge = Self::bridge_from_launch(launched)?;
+        let launched =
+            super::os_entry::start_path_allow(admission, binary_path, prepared, data_dir, stdio)
+                .map_err(BridgeError::Refused)?;
+        let mut bridge = Self::bridge_from_launch(launched)?;
+        bridge.tail.worker = component_key == "elastos-component-worker";
         if attach_resolver && component_key == "chain-provider" {
             bridge.install_chain_resolver(super::chain_resolver::ChainResolver::prepare(
                 component_key,
@@ -1909,10 +1583,98 @@ impl ProviderBridge {
                 bridge.resolv_opened.get().copied(),
             ));
         }
-        bridge.init_provider(config, INIT_TIMEOUT).await?;
+        if component_key == "elastos-component-worker" {
+            bridge.worker_ready(INIT_TIMEOUT).await?;
+        } else {
+            bridge.init_provider(config, INIT_TIMEOUT).await?;
+        }
         Ok(Confined {
             bridge: Arc::new(bridge),
         })
+    }
+
+    async fn worker_ready(&self, timeout: std::time::Duration) -> Result<(), BridgeError> {
+        let ready = tokio::time::timeout(timeout, async {
+            use tokio::io::AsyncReadExt;
+            let mut io = self.io.lock().await;
+            io.writer
+                .write_all(b"{\"op\":\"launch_verified\"}\n")
+                .await?;
+            io.writer.flush().await?;
+            let mut reply = [0; 16];
+            for length in 1..=reply.len() {
+                io.reader.read_exact(&mut reply[length - 1..length]).await?;
+                if reply[length - 1] == b'\n' {
+                    return Ok::<_, std::io::Error>((reply, length));
+                }
+            }
+            Ok((reply, reply.len()))
+        })
+        .await;
+        let mut detail = match ready {
+            Ok(Ok((reply, length))) if &reply[..length] == b"{\"ready\":true}\n" => {
+                self.worker_stderr
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .take();
+                return Ok(());
+            }
+            Ok(Ok((reply, length))) if &reply[..length] == b"{\"ready\":false}\n" => {
+                "worker Ready was refused".into()
+            }
+            Ok(Ok(_)) => "worker Ready received a wrong reply".into(),
+            Err(_) => "worker Ready timed out".into(),
+            Ok(Err(error)) => {
+                let early = matches!(
+                    error.kind(),
+                    std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::BrokenPipe
+                );
+                let named = Self::early_exit_detail(
+                    &if early {
+                        BridgeError::ProcessExited
+                    } else {
+                        BridgeError::Io(error)
+                    },
+                    &self
+                        .omitted_libraries
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner()),
+                );
+                format!(
+                    "{}: {named}",
+                    if early {
+                        "worker exited early"
+                    } else {
+                        "worker Ready I/O failed"
+                    }
+                )
+            }
+        };
+        self.abandon_child_for_restart().await;
+        let worker_stderr = self
+            .worker_stderr
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take();
+        if let Some(stderr) = worker_stderr {
+            let (bytes, read_error) = tokio::task::spawn_blocking(move || {
+                stderr.take_bounded(std::time::Duration::from_millis(250))
+            })
+            .await
+            .unwrap_or_else(|error| (Vec::new(), Some(error.to_string())));
+            if !bytes.is_empty() {
+                detail.push_str("; worker stderr (up to 16 KiB): ");
+                detail.push_str(String::from_utf8_lossy(&bytes).trim());
+            }
+            if let Some(error) = read_error {
+                detail.push_str(&format!("; stderr read failed: {error}"));
+            }
+        }
+        #[cfg(target_os = "macos")]
+        self.executable_copy.lock().await.take();
+        Err(BridgeError::InitFailed(format!(
+            "worker Ready failed: {detail}"
+        )))
     }
 
     fn install_chain_resolver(&self, resolver: Arc<super::chain_resolver::ChainResolver>) {
@@ -1929,11 +1691,41 @@ impl ProviderBridge {
             .clone()
     }
 
-    #[cfg(test)]
+    #[cfg(all(
+        test,
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
     pub(super) fn chain_resolver_restarts(&self) -> u64 {
         self.chain_resolver()
             .map(|resolver| resolver.restarts())
             .unwrap_or(0)
+    }
+
+    /// What the next chain restart sends: the first Init's `extra`, the
+    /// kept Inits, and whether the log overflowed.
+    #[cfg(all(
+        test,
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
+    pub(super) fn chain_restart_plan(
+        &self,
+    ) -> Option<(serde_json::Value, Vec<serde_json::Value>, bool)> {
+        self.chain_resolver()
+            .map(|resolver| resolver.restart_plan())
     }
 
     /// Kill the forked helper without a protocol shutdown. A call that is
@@ -1959,7 +1751,7 @@ impl ProviderBridge {
     /// Admit only Runtime-selected private engine sockets for the native model provider.
     #[cfg(target_os = "macos")]
     pub async fn spawn_confined_model(
-        binary_path: &CheckedExecutable,
+        binary: &CheckedExecutable,
         config: ProviderConfig,
     ) -> Result<
         (
@@ -1971,253 +1763,200 @@ impl ProviderBridge {
         ),
         BridgeError,
     > {
-        Self::spawn_confined_model_with_engine_bundle(binary_path, config, None).await
+        let (bridge, sockets, vacant, config, listener) =
+            Self::spawn_model_checked(binary, config).await?;
+        Ok((
+            bridge,
+            sockets,
+            vacant,
+            config,
+            listener.expect("macOS hosted listener"),
+        ))
     }
 
-    /// Predeclare the current component-pinned engine bundle for later admission.
-    /// Runtime retains verification and offer authority through every Init.
-    #[cfg(target_os = "macos")]
-    pub async fn spawn_confined_model_with_engine_bundle(
-        binary_path: &CheckedExecutable,
+    #[cfg(target_os = "linux")]
+    pub async fn spawn_confined_model_linux(
+        binary: &CheckedExecutable,
+        config: ProviderConfig,
+    ) -> Result<(Self, BTreeMap<String, String>, Vec<String>, ProviderConfig), BridgeError> {
+        let (bridge, sockets, vacant, config, _listener) =
+            Self::spawn_model_checked(binary, config).await?;
+        Ok((bridge, sockets, vacant, config))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn spawn_model_checked(
+        binary: &CheckedExecutable,
         mut config: ProviderConfig,
-        pinned_engine_bundle: Option<&Path>,
     ) -> Result<
         (
             Self,
             BTreeMap<String, String>,
             Vec<String>,
             ProviderConfig,
-            tokio::net::UnixListener,
+            Option<tokio::net::UnixListener>,
         ),
         BridgeError,
     > {
-        let offers = config
+        let authority: ProviderAuthority = serde_json::from_value(
+            config.extra["runtime_provider_authority"].take(),
+        )
+        .map_err(|_| {
+            BridgeError::Refused("model start refused: signed authority unavailable".into())
+        })?;
+        config
             .extra
-            .get("offers")
-            .and_then(serde_json::Value::as_array)
-            .ok_or_else(|| BridgeError::InitFailed("model offers unavailable".into()))?;
-        let mut sockets = BTreeMap::new();
-        let mut vacant_sockets = Vec::new();
-        let mut brokers = BrokerTasks::default();
-        let provider_pid = Arc::new(AtomicU32::new(0));
-        let provider_birth = Arc::new(AtomicU64::new(0));
+            .as_object_mut()
+            .ok_or_else(|| BridgeError::Refused("model start refused: config unavailable".into()))?
+            .remove("runtime_provider_authority");
+        let admitted = super::rights::check_rights_against_runtime_templates(
+            super::rights_table::RuntimeProviderId::Model,
+            &authority,
+            super::rights_table::RIGHTS,
+        )
+        .map_err(BridgeError::Refused)?;
+        let local_ids = local_llama_ids(
+            config.extra["offers"]
+                .as_array()
+                .ok_or_else(|| BridgeError::InitFailed("model offers unavailable".into()))?,
+        )?;
+        if local_ids.len() > MAX_LOCAL_MODEL_SLOTS {
+            return Err(BridgeError::Refused(
+                "model start refused: slot capacity".into(),
+            ));
+        }
         let ipc_dir = tempfile::Builder::new()
             .prefix("em-")
             .tempdir()
             .map_err(BridgeError::Spawn)?;
-        // Seatbelt resolves /var to /private/var before comparing literal paths.
         let ipc_path = std::fs::canonicalize(ipc_dir.path()).map_err(BridgeError::Spawn)?;
-        let journal = model_journal_for_sandbox(&config)?;
-        let prepared = binary_path
-            .verify_at_spawn()
-            .map_err(BridgeError::Refused)?;
-        let mut policy = model_file_policy(
-            prepared.exec_path(),
-            &config,
-            &journal,
-            pinned_engine_bundle,
-        )?;
-        let local_ids = local_llama_ids(offers)?;
-        if local_ids.len() > MAX_LOCAL_MODEL_SLOTS {
-            return Err(BridgeError::InitFailed(
-                "too many local model offers".into(),
-            ));
-        }
+        let owner = super::engine_owner::EngineOwner::new(authority);
+        let provider_pid = Arc::new(AtomicU32::new(0));
+        let provider_birth = Arc::new(AtomicU64::new(0));
+        let mut sockets = BTreeMap::new();
+        let mut vacant = Vec::new();
+        let mut paths = Vec::new();
+        let mut brokers = BrokerTasks::default();
+        let budget = super::local_model_broker::BrokerBudget::new();
         for index in 0..MAX_LOCAL_MODEL_SLOTS {
             let socket = ipc_path.join(format!("{index}.sock"));
-            let engine_socket = ipc_path.join(format!("{index}.engine.sock"));
-            let socket = socket
+            let path = socket
                 .to_str()
-                .ok_or_else(|| BridgeError::InitFailed("invalid local socket path".into()))?
+                .ok_or_else(|| BridgeError::Refused("model start refused: socket path".into()))?
                 .to_string();
-            if !socket.bytes().all(|byte| {
-                byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'-')
-            }) {
-                return Err(BridgeError::InitFailed("unsafe local socket path".into()));
-            }
-            if socket.len() >= 104 {
-                return Err(BridgeError::InitFailed("local socket path too long".into()));
-            }
-            if engine_socket.as_os_str().len() >= 104 {
-                return Err(BridgeError::InitFailed(
-                    "engine socket path too long".into(),
+            if path.len() >= 104 {
+                return Err(BridgeError::Refused(
+                    "model start refused: socket path too long".into(),
                 ));
             }
             if let Some(id) = local_ids.get(index) {
-                if sockets.insert((*id).to_string(), socket.clone()).is_some() {
-                    return Err(BridgeError::InitFailed("duplicate local offer id".into()));
+                if sockets.insert(id.to_string(), path.clone()).is_some() {
+                    return Err(BridgeError::Refused(
+                        "duplicate local model offer ID".into(),
+                    ));
                 }
             } else {
-                vacant_sockets.push(socket.clone());
+                vacant.push(path.clone());
             }
-            policy.push_str(&format!(
-                "(allow network-outbound (literal \"{socket}\"))\n"
-            ));
-            policy.push_str(&format!(
-                "(allow file-read-metadata (literal \"{0}\"))\n(allow file-write* (literal \"{0}\"))\n",
-                seatbelt_path(Path::new(&engine_socket))?
-            ));
             brokers.0.push(
                 super::local_model_broker::start(
-                    &socket,
-                    engine_socket,
+                    &path,
+                    owner.clone(),
                     provider_pid.clone(),
                     provider_birth.clone(),
+                    budget.clone(),
                 )
                 .map_err(BridgeError::Spawn)?,
             );
+            paths.push(socket);
         }
-        let hosted_socket = ipc_path.join("hosted.sock");
-        let hosted_socket = hosted_socket
-            .to_str()
-            .ok_or_else(|| BridgeError::InitFailed("invalid hosted socket path".into()))?;
-        if hosted_socket.len() >= 104
-            || !hosted_socket.bytes().all(|byte| {
-                byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'-')
-            })
-        {
-            return Err(BridgeError::InitFailed(
-                "hosted socket path too long".into(),
-            ));
-        }
-        policy.push_str(&format!(
-            "(allow network-outbound (literal \"{hosted_socket}\"))\n"
-        ));
-        let hosted_listener =
-            tokio::net::UnixListener::bind(hosted_socket).map_err(BridgeError::Spawn)?;
         config.extra["runtime_local_sockets"] = serde_json::json!(sockets);
-        config.extra["runtime_hosted_socket"] = serde_json::json!(hosted_socket);
-        let mut command = Command::new("/usr/bin/sandbox-exec");
-        command.arg("-p").arg(policy).arg(prepared.exec_path());
-        let mut bridge = Self::spawn_command(
-            prepared,
-            command,
-            config.clone(),
-            INIT_TIMEOUT,
-            SHUTDOWN_TIMEOUT,
-            std::process::Stdio::inherit(),
-            false,
-        )
-        .await?;
-        let pid = bridge
-            .child
-            .lock()
+        owner
+            .refresh(&mut config)
             .await
-            .as_ref()
-            .and_then(|child| child.id())
-            .ok_or_else(|| BridgeError::InitFailed("model provider pid unavailable".into()))?;
-        let birth = match super::local_model_broker::process_birth(pid) {
-            Some(birth) => birth,
-            None => {
-                let _ = bridge.shutdown().await;
-                return Err(BridgeError::InitFailed(
-                    "model provider identity unavailable".into(),
-                ));
+            .map_err(BridgeError::Refused)?;
+        let retained: BTreeMap<String, String> = serde_json::from_value(
+            config.extra["runtime_local_sockets"].clone(),
+        )
+        .map_err(|_| BridgeError::Refused("engine admission refused: slots unavailable".into()))?;
+        for (id, path) in &sockets {
+            if !retained.contains_key(id) {
+                vacant.push(path.clone());
             }
-        };
+        }
+        sockets = retained;
+        #[cfg(target_os = "macos")]
+        let listener = Some({
+            let hosted = ipc_path.join("hosted.sock");
+            let hosted_text = hosted
+                .to_str()
+                .ok_or_else(|| BridgeError::Refused("invalid hosted socket path".into()))?;
+            if hosted_text.len() >= 104
+                || !hosted_text.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'-')
+                })
+            {
+                return Err(BridgeError::Refused("hosted socket path too long".into()));
+            }
+            let listener = tokio::net::UnixListener::bind(&hosted).map_err(BridgeError::Spawn)?;
+            config.extra["runtime_hosted_socket"] = serde_json::json!(hosted);
+            paths.push(hosted);
+            listener
+        });
+        #[cfg(not(target_os = "macos"))]
+        let listener = None;
+        let plan =
+            super::model_plan::ModelInputs::new(&config, paths).map_err(BridgeError::Refused)?;
+        let executable = binary.duplicate();
+        let stdio = Self::protocol_pipes()?;
+        // File verification and fork preparation stay off the executor.
+        let launched = tokio::task::spawn_blocking(move || {
+            super::child::start(super::child::ChildSpec {
+                model: Some(&plan),
+                engine: None,
+                root: plan.root(),
+                provider: super::rights_table::RuntimeProviderId::Model,
+                admitted,
+                executable,
+                args: Vec::new(),
+                stdio,
+            })
+        })
+        .await
+        .map_err(|_| BridgeError::Refused("model start refused: launch worker failed".into()))?
+        .map_err(BridgeError::Refused)?;
+        let (pid, birth) = launched.payload_generation;
+        owner.watch_provider(launched.process.exit_watch());
+        let bridge = Self::from_io(
+            tokio::io::BufReader::new(tokio::fs::File::from_std(std::fs::File::from(
+                launched.from_child,
+            ))),
+            tokio::fs::File::from_std(std::fs::File::from(launched.to_child)),
+        );
+        *bridge.fork.lock().await = Some(launched.process);
         provider_birth.store(birth, Ordering::Release);
         provider_pid.store(pid, Ordering::Release);
+        bridge.init_provider(config.clone(), INIT_TIMEOUT).await?;
         *bridge._local_ipc_dir.lock().await = Some(ipc_dir);
         *bridge._local_brokers.lock().await = brokers;
-        bridge.tail._local_provider_pid = provider_pid;
-        bridge.tail._local_provider_birth = provider_birth;
-        Ok((bridge, sockets, vacant_sockets, config, hosted_listener))
+        bridge.tail.model_owner.set(owner).ok();
+        // The provider peer is the payload, rather than the macOS watch process.
+        bridge
+            .tail
+            ._local_provider_pid
+            .store(pid, Ordering::Release);
+        bridge
+            .tail
+            ._local_provider_birth
+            .store(birth, Ordering::Release);
+        Ok((bridge, sockets, vacant, config, listener))
     }
 
-    /// Start a Linux model provider with private local Unix routes and a
-    /// kernel socket filter inherited by its guard and llama.cpp descendants.
-    #[cfg(target_os = "linux")]
-    pub async fn spawn_confined_model_linux(
-        binary_path: &CheckedExecutable,
-        mut config: ProviderConfig,
-    ) -> Result<(Self, BTreeMap<String, String>, Vec<String>, ProviderConfig), BridgeError> {
-        let offers = config
-            .extra
-            .get("offers")
-            .and_then(serde_json::Value::as_array)
-            .ok_or_else(|| BridgeError::InitFailed("model offers unavailable".into()))?;
-        let ipc_dir = tempfile::Builder::new()
-            .prefix("em-")
-            .tempdir()
-            .map_err(BridgeError::Spawn)?;
-        let ipc_path = std::fs::canonicalize(ipc_dir.path()).map_err(BridgeError::Spawn)?;
-        let mut sockets = BTreeMap::new();
-        let mut vacant_sockets = Vec::new();
-        let mut brokers = BrokerTasks::default();
-        let provider_pid = Arc::new(AtomicU32::new(0));
-        let provider_birth = Arc::new(AtomicU64::new(0));
-        let local_ids = local_llama_ids(offers)?;
-        if local_ids.len() > MAX_LOCAL_MODEL_SLOTS {
-            return Err(BridgeError::InitFailed(
-                "too many local model offers".into(),
-            ));
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub async fn register_local_model_ownership(&self, registry: &super::ProviderRegistry) {
+        if let Some(owner) = self.model_owner.get() {
+            *registry.local_model_owner.write().await = Some(owner.clone());
         }
-        for index in 0..MAX_LOCAL_MODEL_SLOTS {
-            let socket = ipc_path.join(format!("{index}.sock"));
-            let engine_socket = ipc_path.join(format!("{index}.engine.sock"));
-            let socket = socket
-                .to_str()
-                .ok_or_else(|| BridgeError::InitFailed("invalid local socket path".into()))?
-                .to_string();
-            if socket.len() >= 104 || engine_socket.as_os_str().len() >= 104 {
-                return Err(BridgeError::InitFailed("local socket path too long".into()));
-            }
-            if let Some(id) = local_ids.get(index) {
-                if sockets.insert((*id).to_string(), socket.clone()).is_some() {
-                    return Err(BridgeError::InitFailed("duplicate local offer id".into()));
-                }
-            } else {
-                vacant_sockets.push(socket.clone());
-            }
-            brokers.0.push(
-                super::local_model_broker::start(
-                    &socket,
-                    engine_socket,
-                    provider_pid.clone(),
-                    provider_birth.clone(),
-                )
-                .map_err(BridgeError::Spawn)?,
-            );
-        }
-        config.extra["runtime_local_sockets"] = serde_json::json!(sockets);
-        let prepared = binary_path
-            .verify_at_spawn()
-            .map_err(BridgeError::Refused)?;
-        let mut command = Command::new(prepared.exec_path());
-        super::linux_model_seccomp::install_on_command(&mut command).map_err(BridgeError::Spawn)?;
-        let mut bridge = Self::spawn_command(
-            prepared,
-            command,
-            config.clone(),
-            INIT_TIMEOUT,
-            SHUTDOWN_TIMEOUT,
-            std::process::Stdio::null(),
-            false,
-        )
-        .await?;
-        let pid = bridge
-            .child
-            .lock()
-            .await
-            .as_ref()
-            .and_then(|child| child.id())
-            .ok_or_else(|| BridgeError::InitFailed("model provider pid unavailable".into()))?;
-        let birth = match super::local_model_broker::process_birth(pid) {
-            Some(birth) => birth,
-            None => {
-                let _ = bridge.shutdown().await;
-                return Err(BridgeError::InitFailed(
-                    "model provider identity unavailable".into(),
-                ));
-            }
-        };
-        provider_birth.store(birth, Ordering::Release);
-        provider_pid.store(pid, Ordering::Release);
-        *bridge._local_ipc_dir.lock().await = Some(ipc_dir);
-        *bridge._local_brokers.lock().await = brokers;
-        bridge.tail._local_provider_pid = provider_pid;
-        bridge.tail._local_provider_birth = provider_birth;
-        Ok((bridge, sockets, vacant_sockets, config))
     }
 
     #[cfg(target_os = "macos")]
@@ -2521,7 +2260,8 @@ impl ProviderBridge {
         shutdown_timeout: std::time::Duration,
     ) -> Result<Self, BridgeError> {
         let prepared = binary_path
-            .verify_at_spawn()
+            .verify_at_spawn_blocking()
+            .await
             .map_err(BridgeError::Refused)?;
         let command = Command::new(prepared.exec_path());
         Self::spawn_command(
@@ -2542,7 +2282,8 @@ impl ProviderBridge {
         config: ProviderConfig,
     ) -> Result<Self, BridgeError> {
         let prepared = binary_path
-            .verify_at_spawn()
+            .verify_at_spawn_blocking()
+            .await
             .map_err(BridgeError::Refused)?;
         let command = Command::new(prepared.exec_path());
         Self::spawn_command(
@@ -2825,7 +2566,14 @@ impl ProviderBridge {
         } else {
             None
         };
+        // Prepare files before taking the Init order; hold it from dispatch to record.
+        let recorder = accepted.as_ref().and_then(|_| self.chain_resolver());
         let hop = self.prepare_chain_dispatch().await?;
+        let _order = match &recorder {
+            Some(resolver) => Some(resolver.init_order().lock().await),
+            None => None,
+        };
+        let observed = hop.observed;
         let result = match hop.target.clone() {
             Some(bridge) => tokio::time::timeout(REQUEST_TIMEOUT, bridge.request_raw(req)).await,
             None => tokio::time::timeout(REQUEST_TIMEOUT, self.request_raw(req)).await,
@@ -2836,8 +2584,10 @@ impl ProviderBridge {
         };
         let result = self.finish_chain_dispatch(hop, result);
         if matches!(result, Ok(ProviderResponse::Ok { .. })) {
-            if let (Some(config), Some(resolver)) = (accepted, self.chain_resolver()) {
-                resolver.record_accepted(config);
+            if let (Some(config), Some(resolver)) = (accepted, &recorder) {
+                let raw = serde_json::to_value(&config).map_err(BridgeError::Serde)?;
+                self.race_restart_before_record().await?;
+                resolver.record_accepted(observed, &raw).await?;
             }
         }
         result
@@ -2847,6 +2597,20 @@ impl ProviderBridge {
     async fn request_raw(&self, req: ProviderRequest) -> Result<ProviderResponse, BridgeError> {
         let line = self
             .send_json_line(req, None, super::dispatch::current())
+            .await?;
+        serde_json::from_str(line.trim()).map_err(BridgeError::Serde)
+    }
+
+    /// A raw request on this bridge's own pipe, like `request_raw`: no chain
+    /// resolver hop and no Init record. The chain restart replays its kept
+    /// Inits to the replacement through this, which keeps the restart from
+    /// calling back into `send_raw`.
+    pub(super) async fn send_raw_line(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, BridgeError> {
+        let line = self
+            .send_json_line(request, None, super::dispatch::current())
             .await?;
         serde_json::from_str(line.trim()).map_err(BridgeError::Serde)
     }
@@ -2863,6 +2627,11 @@ impl ProviderBridge {
         let dispatch_run = recorded_run.clone();
         #[cfg(not(target_os = "macos"))]
         let dispatch_run = None;
+        // A raw chain Init (the Runtime's refresh) holds the resolver's Init
+        // order from dispatch to record.
+        let recorder = (request["op"] == "init")
+            .then(|| self.chain_resolver())
+            .flatten();
         let hop = match self.prepare_chain_dispatch().await {
             Ok(hop) => hop,
             Err(error) => {
@@ -2872,6 +2641,10 @@ impl ProviderBridge {
                 }
                 return Err(error);
             }
+        };
+        let _order = match &recorder {
+            Some(resolver) => Some(resolver.init_order().lock().await),
+            None => None,
         };
         let line = match hop.target.clone() {
             Some(bridge) => {
@@ -2884,6 +2657,7 @@ impl ProviderBridge {
                     .await
             }
         };
+        let observed = hop.observed;
         let line = match self.finish_chain_dispatch(hop, line) {
             Ok(line) => line,
             Err(error) => {
@@ -2910,6 +2684,17 @@ impl ProviderBridge {
         }
         #[cfg(target_os = "macos")]
         self.retire_terminal_model_run(&response);
+        // A raw Init is the Runtime's chain refresh. The resolver records it
+        // as sent (a flat Init has no `extra`), in the order the helper took
+        // it; a restart since the dispatch is `chain_resolver_changed`.
+        if response["status"] == "ok" {
+            if let Some(resolver) = &recorder {
+                self.race_restart_before_record().await?;
+                resolver
+                    .record_accepted(observed, &request["config"])
+                    .await?;
+            }
+        }
         Ok(response)
     }
 
@@ -2954,6 +2739,30 @@ impl ProviderBridge {
         Ok(())
     }
 
+    /// Test seam: a resolver change after the helper accepted an Init and
+    /// before the Init is recorded.
+    #[cfg(test)]
+    async fn race_restart_before_record(&self) -> Result<(), BridgeError> {
+        if !super::chain_resolver::take_race_before_record() {
+            return Ok(());
+        }
+        if let Some(path) = super::chain_resolver::resolv_override() {
+            let next = path.with_extension("race");
+            let _ = std::fs::write(&next, b"nameserver 192.0.2.98\n");
+            let _ = std::fs::rename(&next, &path);
+        }
+        if let Some(resolver) = self.chain_resolver() {
+            resolver.before(self).await?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(test))]
+    async fn race_restart_before_record(&self) -> Result<(), BridgeError> {
+        let _ = self;
+        Ok(())
+    }
+
     fn finish_chain_dispatch<T>(
         &self,
         hop: ChainHop,
@@ -2981,6 +2790,12 @@ impl ProviderBridge {
         T: Serialize + Send + 'static,
     {
         let io = Arc::clone(&self.io);
+        // Cancellation still detaches the whole write/drain transaction. Carry
+        // only its diagnostic context across that task boundary.
+        let request_span = tracing::Span::current();
+        let action_traced = request_span
+            .metadata()
+            .is_some_and(|metadata| metadata.name() == "action_trace");
         #[cfg(target_os = "macos")]
         let bindings = Arc::clone(&self.hosted_run_bindings);
         tokio::spawn(async move {
@@ -3003,36 +2818,71 @@ impl ProviderBridge {
             // wait while it lasts instead of only after it ends.
             let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
             let pending_op = op.clone();
+            // MAX means the serial pipe is still queued. Once acquired, keep
+            // that fixed wait separately from the subsequent fence/write/read
+            // duration. This is timing only; it never controls dispatch.
+            let queue_wait = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+            let pending_queue_wait = queue_wait.clone();
+            if action_traced {
+                tracing::info!(op = %op, bridge_role = "provider", phase = "queued", "provider request queued");
+            }
             tokio::spawn(async move {
                 loop {
                     tokio::select! {
                         _ = &mut stop_rx => break,
                         _ = tokio::time::sleep(PENDING_REQUEST_WARN_INTERVAL) => {
+                            let elapsed_ms = started.elapsed().as_millis() as u64;
+                            let acquired_ms = pending_queue_wait.load(std::sync::atomic::Ordering::Acquire);
+                            let (phase, queue_wait_ms, execution_ms) = if acquired_ms == u64::MAX {
+                                ("queued", elapsed_ms, 0)
+                            } else {
+                                ("executing", acquired_ms, elapsed_ms.saturating_sub(acquired_ms))
+                            };
                             tracing::warn!(
                                 op = %pending_op,
+                                bridge_role = "provider",
+                                phase,
+                                queue_wait_ms,
+                                execution_ms,
                                 elapsed_secs = started.elapsed().as_secs(),
                                 "provider request still pending"
                             );
                         }
                     }
                 }
-            });
+            }.instrument(tracing::Span::current()).with_current_subscriber());
             let mut io = io.lock().await;
-            tracing::debug!(
-                op = %op,
-                lock_wait_ms = started.elapsed().as_millis() as u64,
-                "provider request sent"
-            );
+            let queue_wait_ms = started.elapsed().as_millis() as u64;
+            queue_wait.store(queue_wait_ms, std::sync::atomic::Ordering::Release);
+            // Give frequent polling operations their own filter without hiding
+            // mint diagnostics or the long-wait warnings above.
+            let polling = matches!(op.as_str(), "events" | "wallet_contract");
+            // TRACE: everything this line carries, the settled line below
+            // repeats with the outcome and the duration attached. Two lines per
+            // request doubles the cost of every polled wait and tells a reader
+            // nothing the second line does not.
+            if polling {
+                tracing::trace!(
+                    target: "elastos_runtime::provider::bridge::polling",
+                    op = %op,
+                    lock_wait_ms = started.elapsed().as_millis() as u64,
+                    "provider request sent"
+                );
+            } else {
+                tracing::trace!(
+                    op = %op,
+                    lock_wait_ms = started.elapsed().as_millis() as u64,
+                    "provider request sent"
+                );
+            }
             let result: Result<String, BridgeError> = async {
                 let dispatch_guard = match fence {
-                    Some(fence) => Some(fence.enter().await.map_err(|message| {
-                        BridgeError::Io(std::io::Error::new(
-                            std::io::ErrorKind::PermissionDenied,
-                            message,
-                        ))
-                    })?),
+                    Some(fence) => Some(fence.enter().await.map_err(BridgeError::DispatchRefused)?),
                     None => None,
                 };
+                if action_traced {
+                    tracing::info!(op = %op, bridge_role = "provider", queue_wait_ms, "provider request dispatched");
+                }
                 io.writer
                     .write_all(json.as_bytes())
                     .await
@@ -3064,20 +2914,52 @@ impl ProviderBridge {
             }
             .await;
             let _ = stop_tx.send(());
-            tracing::debug!(
-                op = %op,
-                elapsed_ms = started.elapsed().as_millis() as u64,
-                ok = result.is_ok(),
-                "provider request settled"
-            );
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            // Includes dispatch-fence wait, write/flush and response read,
+            // not a claim about the child provider's CPU execution time.
+            let execution_ms = elapsed_ms.saturating_sub(queue_wait_ms);
+            let ok = result.is_ok();
+            if action_traced {
+                tracing::info!(op = %op, bridge_role = "provider", queue_wait_ms, execution_ms, elapsed_ms, ok, "provider request completed");
+            }
+            // A request that succeeded quickly is noise. The long waits here
+            // are polled, so the same op settles every few seconds for minutes
+            // and buries the calls that happened once. Worth DEBUG is a call
+            // that failed, or one slow enough to explain where the time went --
+            // which is exactly what a reader chasing a stalled mint is looking
+            // for. The rest stays at TRACE for whoever wants the transcript.
+            let noteworthy = !ok || elapsed_ms >= SLOW_PROVIDER_REQUEST_MS;
+            match (polling, noteworthy) {
+                (true, true) => tracing::debug!(
+                    target: "elastos_runtime::provider::bridge::polling",
+                    op = %op, elapsed_ms, ok, "provider request settled"
+                ),
+                (true, false) => tracing::trace!(
+                    target: "elastos_runtime::provider::bridge::polling",
+                    op = %op, elapsed_ms, ok, "provider request settled"
+                ),
+                (false, true) => {
+                    tracing::debug!(op = %op, elapsed_ms, ok, "provider request settled");
+                }
+                (false, false) => {
+                    tracing::trace!(op = %op, elapsed_ms, ok, "provider request settled");
+                }
+            }
             result
-        })
+        }.instrument(request_span).with_current_subscriber())
         .await
         .map_err(|err| BridgeError::TaskJoin(err.to_string()))?
     }
 
     /// Deliver the protocol shutdown on the transport alone.
     async fn protocol_shutdown(&self) -> Result<(), BridgeError> {
+        if self.worker {
+            // Dropping the pipe writer sends EOF; File::shutdown alone keeps
+            // its descriptor open and cannot deliver EOF to a native pipe.
+            let mut io = self.io.lock().await;
+            io.writer = Box::new(tokio::io::sink());
+            return Ok(());
+        }
         tokio::time::timeout(
             self.shutdown_timeout,
             self.request_raw(ProviderRequest::Shutdown),
@@ -3093,8 +2975,25 @@ impl ProviderBridge {
         })
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn stop_model_engine(&self) -> Result<(), BridgeError> {
+        let result = match self.model_owner.get() {
+            Some(owner) => owner.release(None).await.map_err(BridgeError::Refused),
+            None => Ok(()),
+        };
+        self.stop_local_brokers().await;
+        result
+    }
+
     /// Gracefully shut down the provider.
     pub async fn shutdown(&self) -> Result<(), BridgeError> {
+        let _shutdown = self.shutdown_lock.lock().await;
+        if self
+            .shutdown_completed
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(());
+        }
         if let Some(resolver) = self.chain_resolver() {
             resolver.shutdown_replacement().await;
         }
@@ -3135,20 +3034,31 @@ impl ProviderBridge {
                         }
                     }
                 };
-            self.shutdown_completed
-                .store(true, std::sync::atomic::Ordering::Release);
             drop(fork);
+            self.fork_reaped
+                .store(true, std::sync::atomic::Ordering::Release);
             #[cfg(any(target_os = "macos", target_os = "linux"))]
-            self.stop_local_brokers().await;
+            self.stop_model_engine().await?;
             // The fork is reaped. The verified copy the confined start held
             // goes here, including when the child was already found exited.
             #[cfg(target_os = "macos")]
             self.executable_copy.lock().await.take();
+            self.shutdown_completed
+                .store(true, std::sync::atomic::Ordering::Release);
             return match (protocol_error, status_error) {
                 (Some(error), _) => Err(error),
                 (None, Some(error)) => Err(error),
                 (None, None) => Ok(()),
             };
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        self.stop_model_engine().await?;
+        if self.fork_reaped.load(std::sync::atomic::Ordering::Acquire) {
+            #[cfg(target_os = "macos")]
+            self.executable_copy.lock().await.take();
+            self.shutdown_completed
+                .store(true, std::sync::atomic::Ordering::Release);
+            return Ok(());
         }
         let mut child_guard = self.child.lock().await;
         let Some(child) = child_guard.as_mut() else {
@@ -3526,6 +3436,139 @@ impl Provider for CapsuleProvider {
 
 #[cfg(test)]
 mod tests {
+    async fn check_spawn_progress(route: &str) {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("refused");
+        let executable = CheckedExecutable::refused(&path, "test refusal".into());
+        let base = std::fs::canonicalize(home.path()).unwrap();
+        let mut config = ProviderConfig {
+            base_path: base.to_str().unwrap().into(),
+            extra: serde_json::json!({"offers": [], "journal_dir": base.join("providers/model-provider/journal")}),
+            ..Default::default()
+        };
+        if route == "model" {
+            // The model route admits its signed authority before file verification.
+            config.extra["runtime_provider_authority"] =
+                serde_json::json!(committed_authority("model"));
+        }
+        let work = async {
+            match route {
+                "timeouts" => ProviderBridge::spawn_with_timeouts(
+                    &executable,
+                    config,
+                    INIT_TIMEOUT,
+                    SHUTDOWN_TIMEOUT,
+                )
+                .await
+                .map(|_| ()),
+                "helpers" => ProviderBridge::spawn_with_owned_helpers(&executable, config)
+                    .await
+                    .map(|_| ()),
+                #[cfg(target_os = "macos")]
+                "model" => ProviderBridge::spawn_confined_model(&executable, config)
+                    .await
+                    .map(|_| ()),
+                #[cfg(target_os = "linux")]
+                "model" => ProviderBridge::spawn_confined_model_linux(&executable, config)
+                    .await
+                    .map(|_| ()),
+                _ => panic!("unknown route"),
+            }
+        };
+        let result =
+            super::super::checked_executable::assert_verification_progress(&path, work, || {})
+                .await;
+        assert!(matches!(result, Err(BridgeError::Refused(reason)) if reason == "test refusal"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn spawn_timeouts_progress() {
+        check_spawn_progress("timeouts").await;
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn spawn_owned_helpers_progress() {
+        check_spawn_progress("helpers").await;
+    }
+    #[tokio::test(flavor = "current_thread")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn spawn_model_progress() {
+        check_spawn_progress("model").await;
+    }
+
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
+    async fn check_init_order_progress(raw: bool) {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("refused");
+        let resolver =
+            super::super::chain_resolver::ChainResolver::changed_for_test(&path, home.path());
+        let bridge = ProviderBridge::from_io(
+            tokio::io::BufReader::new(tokio::io::empty()),
+            tokio::io::sink(),
+        );
+        bridge.install_chain_resolver(resolver.clone());
+        let work = async {
+            if raw {
+                bridge
+                    .send_raw(&serde_json::json!({"op": "init"}))
+                    .await
+                    .map(|_| ())
+            } else {
+                bridge
+                    .request(ProviderRequest::Init {
+                        config: ProviderConfig::default(),
+                    })
+                    .await
+                    .map(|_| ())
+            }
+        };
+        let result =
+            super::super::checked_executable::assert_verification_progress(&path, work, || {
+                assert!(
+                    resolver.init_order().try_lock().is_ok(),
+                    "verification keeps Init order available"
+                );
+            })
+            .await;
+        assert!(result.is_err());
+    }
+    #[tokio::test(flavor = "current_thread")]
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
+    async fn request_init_order_progress() {
+        check_init_order_progress(false).await;
+    }
+    #[tokio::test(flavor = "current_thread")]
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )
+    ))]
+    async fn send_raw_init_order_progress() {
+        check_init_order_progress(true).await;
+    }
+
     use super::*;
     #[cfg(target_os = "macos")]
     use elastos_model_contract::{model_input_hash, RUNTIME_CREATE_BINDING_SCHEMA};
@@ -3535,6 +3578,29 @@ mod tests {
     #[cfg(unix)]
     use std::path::{Path, PathBuf};
     use tempfile::TempDir;
+
+    // Every delayed-reap test owns the same process-global fence hook.
+    use super::super::child::tests::REAP_HOLD_LOCK as REAP_TEST_LOCK;
+
+    fn sleeping_reap_child() -> libc::pid_t {
+        // Resolve the bound before fork: only signal-safe syscalls run in the child.
+        let max_fd = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
+        assert!(max_fd > 3 && max_fd <= libc::c_int::MAX.into());
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            unsafe {
+                // Inherited provider pipe writers would keep sibling reads from EOF.
+                for fd in 3..max_fd as libc::c_int {
+                    libc::close(fd);
+                }
+                loop {
+                    libc::sleep(30);
+                }
+            }
+        }
+        assert!(pid > 0, "fork");
+        pid
+    }
 
     #[cfg(unix)]
     fn write_provider_script(tempdir: &TempDir, name: &str, script: &str) -> std::path::PathBuf {
@@ -4113,6 +4179,258 @@ mod tests {
         assert_eq!(call.await.unwrap().unwrap()["status"], "ok");
     }
 
+    #[derive(Clone, Default)]
+    struct BridgeTraceCapture(
+        Arc<std::sync::Mutex<Vec<std::collections::BTreeMap<String, String>>>>,
+    );
+
+    #[derive(Default)]
+    struct BridgeTraceFields(std::collections::BTreeMap<String, String>);
+
+    impl tracing::field::Visit for BridgeTraceFields {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.insert(field.name().into(), format!("{value:?}"));
+        }
+    }
+
+    impl<S> tracing_subscriber::Layer<S> for BridgeTraceCapture
+    where
+        S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+    {
+        fn on_new_span(
+            &self,
+            attrs: &tracing::span::Attributes<'_>,
+            id: &tracing::Id,
+            ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut fields = BridgeTraceFields::default();
+            attrs.record(&mut fields);
+            ctx.span(id).unwrap().extensions_mut().insert(fields);
+        }
+
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut fields = BridgeTraceFields::default();
+            if let Some(span) = ctx.event_span(event) {
+                for ancestor in span.scope().from_root() {
+                    if let Some(parent) = ancestor.extensions().get::<BridgeTraceFields>() {
+                        fields.0.extend(parent.0.clone());
+                    }
+                }
+            }
+            event.record(&mut fields);
+            fields
+                .0
+                .insert("level".into(), event.metadata().level().to_string());
+            self.0.lock().unwrap().push(fields.0);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn action_trace_bridge_detached_queue_and_execution_keep_correlation_without_payloads() {
+        use tracing::{instrument::WithSubscriber, Instrument};
+        use tracing_subscriber::prelude::*;
+        let capture = BridgeTraceCapture::default();
+        let isolated = crate::isolated_test_subscriber::IsolatedTestSubscriber::carried(
+            tracing_subscriber::registry().with(capture.clone()),
+        );
+        let dispatch = isolated.dispatch();
+        let (span, sibling) = tracing::dispatcher::with_default(&dispatch, || {
+            let root = tracing::info_span!(
+                "action_trace",
+                action_id = "fixture-action",
+                request_id = "fixture-request"
+            );
+            let chain = tracing::info_span!(parent: &root, "action_trace", stage = "chain_lookup", provider_id = "chain");
+            let object = tracing::info_span!(parent: &root, "action_trace", stage = "persist", provider_id = "object");
+            (chain, object)
+        });
+        let (read, mut provider_write) = tokio::io::duplex(4096);
+        let (provider_read, write) = tokio::io::duplex(4096);
+        let bridge = Arc::new(ProviderBridge::from_io(
+            tokio::io::BufReader::new(read),
+            write,
+        ));
+        // Hold the actual serial I/O lock, so this request has not reached the provider.
+        let queue_guard = bridge.io.lock().await;
+        let caller_bridge = bridge.clone();
+        let caller = tokio::spawn(async move {
+            caller_bridge.send_raw(&serde_json::json!({
+                "op":"resolve_market_item", "token":"NEVER_LOG_TOKEN", "path":"NEVER_LOG_PATH", "body":"NEVER_LOG_BODY"
+            })).await
+        }.instrument(span).with_subscriber(dispatch.clone()));
+        // Poll the caller, detached send, and slow-warning task before advancing.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        // Production timing uses the monotonic wall clock, independently of
+        // Tokio's paused warning clock. Make the controlled queue nonzero.
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        tokio::time::advance(PENDING_REQUEST_WARN_INTERVAL).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        // An overlapping sibling stage must not relabel the queued chain
+        // operation: both inherit root IDs, each owns its provider fields.
+        async {
+            tracing::info!("sibling stage probe");
+        }
+        .instrument(sibling)
+        .with_subscriber(dispatch)
+        .await;
+        let queued = capture.0.lock().unwrap().clone();
+        assert!(
+            queued
+                .iter()
+                .any(|e| e.get("phase").is_some_and(|v| v == "\"queued\"")
+                    && e.get("request_id")
+                        .is_some_and(|v| v == "\"fixture-request\"")),
+            "queued warning must retain the HTTP action/request span: {queued:?}"
+        );
+        drop(queue_guard);
+        let mut reader = tokio::io::BufReader::new(provider_read);
+        let mut request_line = String::new();
+        reader.read_line(&mut request_line).await.unwrap();
+        assert!(
+            request_line.contains("NEVER_LOG_TOKEN"),
+            "the actual request is preserved"
+        );
+        tokio::time::advance(PENDING_REQUEST_WARN_INTERVAL).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        provider_write
+            .write_all(b"{\"status\":\"ok\"}\n")
+            .await
+            .unwrap();
+        provider_write.flush().await.unwrap();
+        assert_eq!(caller.await.unwrap().unwrap()["status"], "ok");
+        let events = capture.0.lock().unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|e| e.get("phase").is_some_and(|v| v == "\"executing\"")
+                    && e.contains_key("queue_wait_ms")
+                    && e.contains_key("execution_ms")),
+            "execution warning must separate queue and provider wait: {events:?}"
+        );
+        assert!(
+            events.iter().any(|e| e
+                .get("message")
+                .is_some_and(|v| v == "provider request dispatched")
+                && e.get("level").is_some_and(|v| v == "INFO")
+                && e.contains_key("queue_wait_ms")),
+            "traced dispatch timing must be visible at INFO: {events:?}"
+        );
+        for event in events.iter().filter(|e| {
+            e.get("message")
+                .is_some_and(|m| m.starts_with("provider request"))
+        }) {
+            assert_eq!(
+                event.get("action_id").map(String::as_str),
+                Some("\"fixture-action\"")
+            );
+            assert_eq!(
+                event.get("request_id").map(String::as_str),
+                Some("\"fixture-request\"")
+            );
+            assert_eq!(
+                event.get("provider_id").map(String::as_str),
+                Some("\"chain\"")
+            );
+        }
+        let completed = events
+            .iter()
+            .find(|event| {
+                event
+                    .get("message")
+                    .is_some_and(|message| message == "provider request completed")
+            })
+            .expect("a traced completion has separate timings");
+        let millis = |key: &str| completed.get(key).unwrap().parse::<u64>().unwrap();
+        assert!(
+            millis("queue_wait_ms") >= 10,
+            "the controlled queue wait must be measured"
+        );
+        assert_eq!(
+            millis("elapsed_ms"),
+            millis("queue_wait_ms") + millis("execution_ms"),
+            "execution duration must exclude the separately measured queue wait"
+        );
+        let sibling = events
+            .iter()
+            .find(|event| {
+                event
+                    .get("message")
+                    .is_some_and(|message| message == "sibling stage probe")
+            })
+            .unwrap();
+        assert_eq!(
+            sibling.get("provider_id").map(String::as_str),
+            Some("\"object\"")
+        );
+        assert_eq!(
+            sibling.get("action_id").map(String::as_str),
+            Some("\"fixture-action\"")
+        );
+        assert_eq!(
+            sibling.get("request_id").map(String::as_str),
+            Some("\"fixture-request\"")
+        );
+        let rendered = format!("{events:?}");
+        for secret in ["NEVER_LOG_TOKEN", "NEVER_LOG_PATH", "NEVER_LOG_BODY"] {
+            assert!(!rendered.contains(secret), "trace leaked request data");
+        }
+    }
+
+    #[tokio::test]
+    async fn action_trace_bridge_untraced_calls_do_not_add_info_events() {
+        use tracing::instrument::WithSubscriber;
+        use tracing_subscriber::prelude::*;
+        let capture = BridgeTraceCapture::default();
+        let isolated = crate::isolated_test_subscriber::IsolatedTestSubscriber::carried(
+            tracing_subscriber::registry().with(capture.clone()),
+        );
+        let dispatch = isolated.dispatch();
+        let (read, mut provider_write) = tokio::io::duplex(4096);
+        let (provider_read, write) = tokio::io::duplex(4096);
+        let bridge = ProviderBridge::from_io(tokio::io::BufReader::new(read), write);
+        let provider = tokio::spawn(async move {
+            let mut reader = tokio::io::BufReader::new(provider_read);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            provider_write
+                .write_all(b"{\"status\":\"ok\"}\n")
+                .await
+                .unwrap();
+            provider_write.flush().await.unwrap();
+        });
+        bridge
+            .send_raw(&serde_json::json!({"op":"read_part"}))
+            .with_subscriber(dispatch)
+            .await
+            .unwrap();
+        provider.await.unwrap();
+        let events = capture.0.lock().unwrap().clone();
+        assert!(
+            events.iter().any(|event| {
+                event.get("message").is_some_and(|message| {
+                    message == "provider request sent" || message == "provider request settled"
+                })
+            }),
+            "an untraced call must still record its trace line: {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| { event.get("level").is_some_and(|level| level == "INFO") }),
+            "background and playback calls must not gain per-call INFO noise"
+        );
+    }
+
     #[tokio::test]
     async fn test_bridge_request_response() {
         // Simulate a provider using DuplexStream
@@ -4282,6 +4600,29 @@ mod tests {
         );
         std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::rename(&staged, path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn attached_bridge_shutdown_delivers_protocol_shutdown_once_and_is_idempotent() {
+        let (client_reader, server_writer) = tokio::io::duplex(4096);
+        let (server_reader, client_writer) = tokio::io::duplex(4096);
+        let bridge =
+            ProviderBridge::from_io(tokio::io::BufReader::new(client_reader), client_writer);
+        let server = tokio::spawn(async move {
+            let mut lines = tokio::io::BufReader::new(server_reader).lines();
+            let first = lines.next_line().await.unwrap().unwrap();
+            let mut writer = server_writer;
+            // Matches the real wire protocol: ProviderResponse::Ok tagged by
+            // "status" (bridge.rs:88-99), not the sketch's ad hoc {"id","ok"}.
+            writer.write_all(b"{\"status\":\"ok\"}\n").await.unwrap();
+            first
+        });
+        bridge.shutdown().await.unwrap();
+        bridge.shutdown().await.unwrap(); // idempotent
+        assert!(server.await.unwrap().contains("\"shutdown\""));
+        assert!(bridge
+            .shutdown_completed
+            .load(std::sync::atomic::Ordering::Acquire));
     }
 
     #[cfg(unix)]
@@ -5585,8 +5926,16 @@ int main(void) {
             format!("#!/bin/sh\nprintf ran > '{}'\n", marker.display()),
         )
         .unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let authority = serde_json::from_str::<serde_json::Value>(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../capsules/model-provider/capsule.json"
+        )))
+        .unwrap()["authority"]
+            .clone();
         let config = ProviderConfig {
-            extra: serde_json::json!({"offers":[]}),
+            base_path: base.to_string_lossy().into_owned(),
+            extra: serde_json::json!({"offers":[], "journal_dir":base.join("providers/model-provider/journal"), "runtime_provider_authority":authority}),
             ..Default::default()
         };
         let result = ProviderBridge::spawn_confined_model_linux(&checked, config).await;
@@ -5922,252 +6271,6 @@ int main(void) {
         assert_process_absent(pid.trim());
     }
 
-    #[cfg(target_os = "macos")]
-    #[tokio::test]
-    async fn test_confined_model_child_and_descendant_cannot_open_external_socket() {
-        use sha2::{Digest as _, Sha256};
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let temp = tempfile::Builder::new()
-            .prefix("model.[probe]-")
-            .tempdir()
-            .unwrap();
-        let unrelated = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let unrelated_port = unrelated.local_addr().unwrap().port();
-        let base = temp.path().canonicalize().unwrap();
-        let source = base.join("model-seatbelt-probe.c");
-        std::fs::write(
-            &source,
-            include_str!("../../tests/fixtures/model_seatbelt_probe.c"),
-        )
-        .unwrap();
-        let engine_dir = base.join("libexec/llama.cpp/fixture/darwin-arm64");
-        let model_dir = base.join("models");
-        std::fs::create_dir_all(&engine_dir).unwrap();
-        std::fs::create_dir_all(&model_dir).unwrap();
-        let script = engine_dir.join("model-seatbelt-probe");
-        assert!(std::process::Command::new("/usr/bin/clang")
-            .args(["-O2", "-Wall", "-Wextra", "-o"])
-            .arg(&script)
-            .arg(&source)
-            .status()
-            .unwrap()
-            .success());
-        let listed_library = engine_dir.join("libfixture.dylib");
-        std::fs::write(&listed_library, b"listed fixture library").unwrap();
-        let receipt_path = engine_dir.join(".elastos-engine.json");
-        std::fs::write(
-            &receipt_path,
-            serde_json::to_vec(&serde_json::json!({
-                "schema":"elastos.local-model-engine/v2",
-                "entries":[{"path":"libfixture.dylib", "type":"file",
-                    "sha256":format!("sha256:{:x}", Sha256::digest(b"listed fixture library"))}]
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        std::fs::set_permissions(&receipt_path, std::fs::Permissions::from_mode(0o400)).unwrap();
-        let model = model_dir.join("model.gguf");
-        std::fs::write(&model, b"synthetic model").unwrap();
-        let canary = base.join("canary");
-        std::fs::write(&canary, b"synthetic canary").unwrap();
-        let data_alias = format!("/System/Volumes/Data{}", canary.display());
-        assert_eq!(std::fs::read(&data_alias).unwrap(), b"synthetic canary");
-        let journal = base.join("providers/model-provider/journal");
-        let config = ProviderConfig {
-            base_path: base.to_string_lossy().into_owned(),
-            extra: serde_json::json!({
-                "journal_dir": journal,
-                "offers": [{"id":"fixture-local", "adapter":{
-                    "kind":"local_llama_cpp_text",
-                    "engine":{"path":script}, "model":{"path":model}
-                }}],
-            }),
-            ..Default::default()
-        };
-        let policy_config = config.clone();
-        let rust_source = base.join("model-canonicalize-probe.rs");
-        let rust_probe = base.join("model-canonicalize-probe");
-        std::fs::write(
-            &rust_source,
-            include_str!("../../tests/fixtures/model_canonicalize_probe.rs"),
-        )
-        .unwrap();
-        assert!(std::process::Command::new("rustc")
-            .arg(&rust_source)
-            .arg("-o")
-            .arg(&rust_probe)
-            .status()
-            .unwrap()
-            .success());
-        let mut profile = model_file_policy(&script, &config, &journal, None).unwrap();
-        profile.push_str(&format!(
-            "(allow file-read* (literal \"{}\"))\n",
-            seatbelt_path(&rust_probe).unwrap()
-        ));
-        let profile_path = base.join("model-canonicalize-probe.sb");
-        std::fs::write(&profile_path, profile).unwrap();
-        let canonicalized = std::process::Command::new("/usr/bin/sandbox-exec")
-            .arg("-f")
-            .arg(&profile_path)
-            .arg(&rust_probe)
-            .args([&base, &script, &model])
-            .status()
-            .unwrap();
-        assert!(canonicalized.success());
-        let (bridge, sockets, vacant, confined_config, _hosted_listener) =
-            ProviderBridge::spawn_confined_model(&CheckedExecutable::for_test(&script), config)
-                .await
-                .unwrap();
-        assert_eq!(
-            confined_config.extra["runtime_local_sockets"]["fixture-local"],
-            sockets["fixture-local"]
-        );
-        assert_eq!(vacant.len(), MAX_LOCAL_MODEL_SLOTS - 1);
-        let other_socket = format!("{}.other", sockets["fixture-local"]);
-        let _other_listener = std::os::unix::net::UnixListener::bind(&other_socket).unwrap();
-        let response = bridge
-            .request(ProviderRequest::Exists {
-                path: format!(
-                    "{}|{}|{}|{}|{}|{}|{}",
-                    sockets["fixture-local"],
-                    unrelated_port,
-                    other_socket,
-                    model.display(),
-                    canary.display(),
-                    journal.display(),
-                    base.display()
-                ),
-                token: String::new(),
-            })
-            .await
-            .unwrap();
-        let ProviderResponse::Ok { data: Some(data) } = response else {
-            panic!("expected network probe response");
-        };
-        assert_eq!(data["direct_errno"], libc::EPERM);
-        assert_eq!(data["descendant_errno"], libc::EPERM);
-        assert_eq!(data["unrelated_errno"], libc::EPERM);
-        assert_eq!(data["descendant_unrelated_errno"], libc::EPERM);
-        assert_eq!(data["other_socket_errno"], libc::EPERM);
-        assert_eq!(data["descendant_other_socket_errno"], libc::EPERM);
-        assert_eq!(data["selected_socket_errno"], 0);
-        assert_eq!(data["descendant_selected_socket_errno"], 0);
-        assert_eq!(data["engine_preflight_errno"], libc::ENOENT);
-        assert_eq!(data["engine_bind_errno"], 0);
-        assert_eq!(data["engine_stat_errno"], 0);
-        assert_eq!(data["engine_unlink_errno"], 0);
-        assert_eq!(data["system_read_errno"], libc::EPERM);
-        assert_eq!(data["descendant_system_read_errno"], libc::EPERM);
-        assert_eq!(data["model_read_errno"], 0);
-        assert_eq!(data["canary_read_errno"], libc::EPERM);
-        assert_eq!(data["data_alias_read_errno"], libc::EPERM);
-        assert_eq!(data["descendant_canary_read_errno"], libc::EPERM);
-        assert_eq!(data["model_write_errno"], libc::EPERM);
-        assert_eq!(data["descendant_model_write_errno"], libc::EPERM);
-        assert_eq!(data["model_link_errno"], libc::EPERM);
-        assert_eq!(data["descendant_model_link_errno"], libc::EPERM);
-        assert_eq!(data["model_rename_errno"], libc::EPERM);
-        assert_eq!(data["descendant_model_rename_errno"], libc::EPERM);
-        assert_eq!(data["journal_alias_create_errno"], 0);
-        assert_eq!(data["journal_alias_write_errno"], libc::EPERM);
-        assert_eq!(data["journal_write_errno"], 0);
-        assert_eq!(data["base_canonical_errno"], 0);
-        assert_eq!(data["inherited_regular_fds"], 0);
-        assert_eq!(data["inherited_writable_regular_fds"], 0);
-        bridge.shutdown().await.unwrap();
-        assert!(!Path::new(&sockets["fixture-local"]).exists());
-        std::fs::write(&listed_library, b"changed fixture library").unwrap();
-        assert!(model_file_policy(&script, &policy_config, &journal, None).is_err());
-
-        // Keep one confined child through a zero-offer startup and files that
-        // arrive later. The declared read namespace excludes mutable staging,
-        // inventory and other engine versions, even with regex chars in root.
-        let empty_config = ProviderConfig {
-            base_path: base.to_string_lossy().into_owned(),
-            extra: serde_json::json!({"offers":[], "journal_dir":journal}),
-            ..Default::default()
-        };
-        let (empty_bridge, _, vacant, _, _hosted_listener) =
-            ProviderBridge::spawn_confined_model_with_engine_bundle(
-                &CheckedExecutable::for_test(&script),
-                empty_config,
-                Some(&engine_dir),
-            )
-            .await
-            .unwrap();
-        let preparation = base.join("model-preparation");
-        let admitted = preparation.join(format!("admitted-{}", "a".repeat(64)));
-        std::fs::create_dir_all(&admitted).unwrap();
-        let late_model = admitted.join("weights.gguf");
-        std::fs::write(&late_model, b"late synthetic model").unwrap();
-        std::os::unix::fs::symlink(&canary, format!("{}.external", late_model.display())).unwrap();
-        for name in [
-            format!("admitted-{}", "0".repeat(63)),
-            format!("admitted-{}-extra", "0".repeat(64)),
-        ] {
-            let invalid = preparation.join(name);
-            std::fs::create_dir_all(&invalid).unwrap();
-            std::fs::write(invalid.join("canary"), b"outside admission boundary").unwrap();
-        }
-        std::fs::create_dir_all(preparation.join("stage")).unwrap();
-        std::fs::write(preparation.join("stage/canary"), b"unverified").unwrap();
-        std::fs::write(preparation.join("state.json"), b"private inventory").unwrap();
-        std::fs::write(preparation.join("worker"), b"private lock").unwrap();
-        std::fs::write(engine_dir.join("late-engine"), b"pinned engine artifact").unwrap();
-        let other_engine = base.join("libexec/llama.cpp/other/darwin-arm64");
-        std::fs::create_dir_all(&other_engine).unwrap();
-        std::fs::write(other_engine.join("canary"), b"other engine version").unwrap();
-        let other_socket = format!("{}.other", vacant[0]);
-        let _other_listener = std::os::unix::net::UnixListener::bind(&other_socket).unwrap();
-        let response = empty_bridge
-            .request(ProviderRequest::Exists {
-                path: format!(
-                    "{}|{}|{}|{}|{}|{}|{}",
-                    vacant[0],
-                    unrelated_port,
-                    other_socket,
-                    late_model.display(),
-                    canary.display(),
-                    journal.display(),
-                    base.display()
-                ),
-                token: String::new(),
-            })
-            .await
-            .unwrap();
-        let ProviderResponse::Ok { data: Some(data) } = response else {
-            panic!("expected native namespace probe response");
-        };
-        assert_eq!(data["model_read_errno"], 0);
-        assert_eq!(data["late_engine_read_errno"], 0);
-        for denied in [
-            "stage_read_errno",
-            "inventory_read_errno",
-            "worker_read_errno",
-            "other_engine_read_errno",
-            "late_engine_write_errno",
-            "admitted_alias_read_errno",
-            "short_admission_read_errno",
-            "suffixed_admission_read_errno",
-            "canary_read_errno",
-            "model_write_errno",
-            "descendant_model_write_errno",
-            "direct_errno",
-            "descendant_errno",
-        ] {
-            assert_eq!(data[denied], libc::EPERM, "{denied}");
-        }
-        empty_bridge.shutdown().await.unwrap();
-        std::fs::write(&listed_library, b"listed fixture library").unwrap();
-        std::fs::write(
-            engine_dir.join("unlisted.dylib"),
-            b"unlisted fixture library",
-        )
-        .unwrap();
-        assert!(model_file_policy(&script, &policy_config, &journal, None).is_err());
-    }
-
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     #[ignore = "requires ELASTOS_MODEL_BROKER_PROOF_CONFIG with installed provider and admitted local Smol artifacts"]
@@ -6371,30 +6474,32 @@ int main(void) {
             "probe build failed: {}",
             String::from_utf8_lossy(&built.stderr)
         );
-        // The probe reports into `<its own executable path>.observed`, so no
-        // process variable is set while other tests run in this thread pool.
-        let observed = probe.with_extension("observed");
-        let config = ProviderConfig {
-            base_path: tempdir.path().to_string_lossy().into_owned(),
-            extra: serde_json::json!({
-                "offers": [{"id":"fixture-local", "adapter":{"kind":"local_llama_cpp_text"}}],
-            }),
-            ..Default::default()
-        };
+        // Keep a fully admitted local offer so the route still proves its
+        // initial assigned socket as well as the child's confinement.
+        let fixture = super::super::engine_owner::tests::Fixture::new();
+        let mut config = fixture.config.clone();
+        let base = PathBuf::from(&config.base_path);
+        let observed = base.join("providers/model-provider/journal/observed");
+        let authority = serde_json::from_str::<serde_json::Value>(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../capsules/model-provider/capsule.json"
+        )))
+        .unwrap()["authority"]
+            .clone();
+        config.extra["offers"][0]["id"] = serde_json::json!("fixture-local");
+        config.extra["runtime_engine_receipts"]["fixture-local"] =
+            config.extra["runtime_engine_receipts"]["a"].take();
+        config.extra["journal_dir"] =
+            serde_json::json!(base.join("providers/model-provider/journal"));
+        config.extra["runtime_provider_authority"] = authority;
         let spawned = ProviderBridge::spawn_confined_model_linux(
             &CheckedExecutable::for_test(&probe),
             config,
         )
         .await;
         let (bridge, sockets, vacant, _) = spawned.unwrap();
-        let pid = bridge
-            .child
-            .lock()
-            .await
-            .as_ref()
-            .unwrap()
-            .id()
-            .expect("egress-filtered provider pid");
+        let pid = bridge._local_provider_pid.load(Ordering::Acquire);
+        assert_ne!(pid, 0, "egress-filtered provider payload pid");
         // One `name=value` line per kernel observation, each asserted alone.
         let report = std::fs::read_to_string(&observed)
             .expect("probe did not inherit the egress filter from the route");
@@ -6402,9 +6507,14 @@ int main(void) {
             .lines()
             .filter_map(|line| line.split_once('='))
             .collect::<std::collections::BTreeMap<_, _>>();
-        assert_eq!(inherited.get("no_new_privs"), Some(&"1"), "{report:?}");
-        assert_eq!(inherited.get("seccomp"), Some(&"2"), "{report:?}");
-        assert_eq!(inherited.get("inet_socket"), Some(&"EPERM"), "{report:?}");
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+        assert!(
+            status.lines().any(|line| line == "NoNewPrivs:\t1"),
+            "{status}"
+        );
+        assert!(status.lines().any(|line| line == "Seccomp:\t2"), "{status}");
+        assert_eq!(inherited["provider_pid"].parse::<u32>().unwrap(), pid);
+        assert_eq!(inherited.get("inet_socket"), Some(&"EACCES"), "{report:?}");
         assert_eq!(sockets.len(), 1);
         assert!(sockets["fixture-local"].ends_with("/0.sock"));
         assert_eq!(vacant.len(), MAX_LOCAL_MODEL_SLOTS - 1);
@@ -6437,12 +6547,12 @@ int main(void) {
         manifest.authority.unwrap()
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn build_confined_probe(root: &Path, pid_file: &Path, mode: &str) -> PathBuf {
         build_confined_probe_reporting(root, pid_file, mode, "")
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn build_confined_probe_reporting(
         root: &Path,
         pid_file: &Path,
@@ -6476,6 +6586,232 @@ int main(void) {
         binary
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn r27_model_start_returns_rejected_offer_socket_to_vacant_pool() {
+        let fixture = super::super::engine_owner::tests::Fixture::new();
+        let base = Path::new(&fixture.config.base_path);
+        let binary = build_confined_probe(base, Path::new(""), "ok");
+        let mut config = fixture.config.clone();
+        // ModelInputs binds the provider journal, independently of the slot pool.
+        config.extra["journal_dir"] =
+            serde_json::json!(base.join("providers/model-provider/journal"));
+        let mut bad = config.extra["offers"][0].clone();
+        bad["id"] = serde_json::json!("bad");
+        bad["adapter"]["settings"]["parallel"] = serde_json::json!(0);
+        config.extra["offers"].as_array_mut().unwrap().push(bad);
+        config.extra["runtime_engine_receipts"]["bad"] =
+            config.extra["runtime_engine_receipts"]["a"].clone();
+        config.extra["runtime_admitted_offers"] =
+            serde_json::json!([{"offer_id":"a"},{"offer_id":"bad"}]);
+        config.extra["runtime_provider_authority"] =
+            serde_json::to_value(committed_authority("model")).unwrap();
+        let (bridge, sockets, vacant, accepted, listener) =
+            ProviderBridge::spawn_model_checked(&CheckedExecutable::for_test(&binary), config)
+                .await
+                .unwrap();
+        bridge.shutdown().await.unwrap();
+        drop(listener);
+        assert_eq!(sockets.len(), 1);
+        assert!(sockets.contains_key("a"));
+        assert_eq!(vacant.len(), MAX_LOCAL_MODEL_SLOTS - 1);
+        let rejected_socket = vacant
+            .iter()
+            .find(|path| path.ends_with("/1.sock"))
+            .expect("the rejected offer returns slot 1")
+            .clone();
+        assert_eq!(
+            accepted.extra["runtime_local_sockets"],
+            serde_json::json!(sockets)
+        );
+        assert_eq!(
+            accepted.extra["runtime_admitted_offers"],
+            serde_json::json!([{"offer_id":"a"}])
+        );
+
+        let registry = super::super::registry::ProviderRegistry::new();
+        registry
+            .set_local_model_sockets(sockets.clone(), vacant)
+            .await;
+        let mut next = accepted.clone();
+        let mut offer = next.extra["offers"][0].clone();
+        offer["id"] = serde_json::json!("b");
+        next.extra["offers"].as_array_mut().unwrap().push(offer);
+        registry.apply_local_model_sockets(&mut next).await.unwrap();
+        assert_eq!(next.extra["runtime_local_sockets"]["a"], sockets["a"]);
+        assert_eq!(next.extra["runtime_local_sockets"]["b"], rejected_socket);
+        assert!(next.extra["runtime_local_sockets"].get("bad").is_none());
+        assert_eq!(next.extra["journal_dir"], accepted.extra["journal_dir"]);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn r33_model_config(fixture: &super::super::engine_owner::tests::Fixture) -> ProviderConfig {
+        let mut config = fixture.config.clone();
+        config.extra["journal_dir"] = serde_json::json!(
+            Path::new(&config.base_path).join("providers/model-provider/journal")
+        );
+        config.extra["runtime_provider_authority"] =
+            serde_json::to_value(committed_authority("model")).unwrap();
+        config.extra["runtime_admitted_offers"] = serde_json::json!([{"offer_id":"a"}]);
+        config.extra["offers"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "id":"hosted-a", "title":"Hosted model", "operation":"text.generate",
+                "input_modalities":["text/plain"], "output_modalities":["text/plain"], "enabled":true,
+                "policy":{"concurrency_limit":1,"input_bytes_limit":1024,"inline_output_bytes_limit":1024,"event_bytes_limit":1024,"runtime_ms_limit":1000,"retention_secs":60,"cancel_settlement_timeout_ms":1000},
+                "adapter":{"kind":"open_ai_compatible_text", "api_url":"https://example.test/v1/chat/completions", "api_key":"fixture-key", "model":"fixture-model", "hosted":{"backend_provider_label":"Fixture Provider", "selection_mode":"pinned", "privacy_policy_ref":"fixture:privacy:v1", "terms_ref":"fixture:terms:v1", "upstream_routing_fallback_assertion":"operator_asserted_disabled"}}
+            }));
+        config
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn r33_assert_hosted_only(config: &ProviderConfig, hosted_count: usize) {
+        assert_eq!(
+            config.extra["offers"].as_array().unwrap().len(),
+            hosted_count
+        );
+        assert!(config.extra["offers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|offer| offer["adapter"]["kind"] == "open_ai_compatible_text"));
+        assert_eq!(config.extra["runtime_local_sockets"], serde_json::json!({}));
+        assert_eq!(config.extra["runtime_local_aliases"], serde_json::json!({}));
+        assert_eq!(
+            config.extra["runtime_admitted_offers"],
+            serde_json::json!([])
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn r33_hosted_start_prunes_single_drifted_local_offer() {
+        let fixture = super::super::engine_owner::tests::Fixture::new();
+        let base = Path::new(&fixture.config.base_path);
+        let binary = build_confined_probe(base, Path::new(""), "ok");
+        let config = r33_model_config(&fixture);
+        std::fs::write(
+            config.extra["offers"][0]["adapter"]["engine"]["path"]
+                .as_str()
+                .unwrap(),
+            b"drift",
+        )
+        .unwrap();
+        let (bridge, sockets, vacant, accepted, listener) =
+            ProviderBridge::spawn_model_checked(&CheckedExecutable::for_test(&binary), config)
+                .await
+                .unwrap();
+        bridge.shutdown().await.unwrap();
+        drop(listener);
+        assert!(sockets.is_empty());
+        assert_eq!(vacant.len(), MAX_LOCAL_MODEL_SLOTS);
+        assert_eq!(
+            vacant
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            MAX_LOCAL_MODEL_SLOTS
+        );
+        r33_assert_hosted_only(&accepted, 1);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn r33_hosted_save_remove_refresh_reaps_drifted_local_generation() {
+        let fixture = super::super::engine_owner::tests::Fixture::new();
+        let base = Path::new(&fixture.config.base_path);
+        let binary = build_confined_probe(base, Path::new(""), "ok");
+        let config = r33_model_config(&fixture);
+        let (bridge, sockets, vacant, accepted, listener) = ProviderBridge::spawn_model_checked(
+            &CheckedExecutable::for_test(&binary),
+            config.clone(),
+        )
+        .await
+        .unwrap();
+        let bridge = Arc::new(bridge);
+        let registry = super::super::registry::ProviderRegistry::new();
+        bridge.register_local_model_ownership(&registry).await;
+        registry
+            .set_local_model_sockets(sockets.clone(), vacant)
+            .await;
+        registry
+            .register_sub_provider(
+                "model",
+                Arc::new(super::super::CapsuleProvider::with_scheme(
+                    bridge.clone(),
+                    "model",
+                )),
+            )
+            .await
+            .unwrap();
+        let owner = bridge.model_owner.get().unwrap();
+        let (socket, generation) = owner.ensure(&sockets["a"]).await.unwrap();
+        let engine = Path::new(
+            config.extra["offers"][0]["adapter"]["engine"]["path"]
+                .as_str()
+                .unwrap(),
+        );
+        // Replace the configured path without writing to the running executable's inode.
+        let replacement = engine.with_extension("drift");
+        let permissions = std::fs::metadata(engine).unwrap().permissions();
+        std::fs::write(&replacement, b"drift").unwrap();
+        std::fs::set_permissions(&replacement, permissions).unwrap();
+        std::fs::rename(&replacement, engine).unwrap();
+        let mut update = config.clone();
+        update.extra["runtime_hosted_socket"] = accepted.extra["runtime_hosted_socket"].clone();
+        let mut second = update.extra["offers"][1].clone();
+        second["id"] = serde_json::json!("hosted-b");
+        update.extra["offers"].as_array_mut().unwrap().push(second);
+        let saved = registry
+            .refresh_local_model_configuration(&update, false)
+            .await
+            .unwrap();
+        r33_assert_hosted_only(&saved, 2);
+        for _ in 0..250 {
+            if super::super::local_model_broker::process_birth(generation.0) != Some(generation.1) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_ne!(
+            super::super::local_model_broker::process_birth(generation.0),
+            Some(generation.1)
+        );
+        assert!(!socket.exists());
+        assert!(owner.assigned(&sockets["a"]).await.is_err());
+        update.extra["offers"].as_array_mut().unwrap().pop();
+        let removed = registry
+            .refresh_local_model_configuration(&update, false)
+            .await
+            .unwrap();
+        r33_assert_hosted_only(&removed, 1);
+        // The accepted projection returns every slot for later local activation.
+        let mut next = config;
+        let local = next.extra["offers"][0].clone();
+        next.extra["offers"] = serde_json::json!((0..MAX_LOCAL_MODEL_SLOTS)
+            .map(|index| {
+                let mut offer = local.clone();
+                offer["id"] = serde_json::json!(format!("local-{index}"));
+                offer
+            })
+            .collect::<Vec<_>>());
+        registry.apply_local_model_sockets(&mut next).await.unwrap();
+        let assigned: BTreeMap<String, String> =
+            serde_json::from_value(next.extra["runtime_local_sockets"].clone()).unwrap();
+        assert_eq!(
+            assigned
+                .values()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            MAX_LOCAL_MODEL_SLOTS
+        );
+        assert!(assigned.values().any(|socket| socket == &sockets["a"]));
+        registry.unregister_sub_provider("model").await.unwrap();
+        registry.clear_local_model_ownership().await;
+        drop(listener);
+    }
+
     #[cfg(target_os = "linux")]
     fn pid_gone(pid: libc::pid_t) -> bool {
         (unsafe { libc::kill(pid, 0) }) == -1
@@ -6492,6 +6828,63 @@ int main(void) {
             .expect("a confined start keeps its fork handle")
             .pid()
             .get()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_model_init_refresh_keeps_hosted_transport_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let binary = build_confined_probe(&base, Path::new(""), "ok");
+        let config = ProviderConfig {
+            base_path: base.to_string_lossy().into_owned(),
+            extra: serde_json::json!({"offers":[], "journal_dir":base.join("providers/model-provider/journal"), "runtime_provider_authority":committed_authority("model")}),
+            ..Default::default()
+        };
+        let (bridge, _, _, config) = ProviderBridge::spawn_confined_model_linux(
+            &CheckedExecutable::for_test(&binary),
+            config,
+        )
+        .await
+        .unwrap();
+        assert!(
+            config.extra.get("runtime_hosted_socket").is_none(),
+            "Linux initial Init uses its existing hosted transport"
+        );
+        bridge
+            .init_provider(config.clone(), INIT_TIMEOUT)
+            .await
+            .unwrap();
+        bridge.init_provider(config, INIT_TIMEOUT).await.unwrap();
+        bridge.shutdown().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn model_provider_starts_when_the_signed_engine_row_is_removed() {
+        let temp = tempfile::tempdir().unwrap();
+        let binary = build_confined_probe(temp.path(), Path::new(""), "ok");
+        let mut authority = committed_authority("model");
+        authority.engine_rights.clear();
+        assert_eq!(
+            super::super::rights::admit_engine(&authority)
+                .err()
+                .unwrap(),
+            "engine start refused: signed engine right is missing"
+        );
+        let confined = ProviderBridge::spawn_confined(
+            "model-provider",
+            &authority,
+            &CheckedExecutable::for_test(&binary),
+            &temp.path().join("model-root"),
+            ProviderConfig::default(),
+        )
+        .await
+        .unwrap();
+        let pid = fork_pid(confined.bridge());
+        assert!(!pid_gone(pid), "provider must remain alive after Init");
+        confined.bridge().shutdown().await.unwrap();
+        assert_pid_reaped(pid, "provider without engine rights");
     }
 
     #[cfg(target_os = "linux")]
@@ -7196,15 +7589,8 @@ int main(void) {
 
     #[tokio::test]
     async fn dropping_a_live_child_reaps_before_the_root_goes() {
-        let pid = unsafe { libc::fork() };
-        if pid == 0 {
-            unsafe {
-                loop {
-                    libc::sleep(30);
-                }
-            }
-        }
-        assert!(pid > 0, "fork");
+        let _reap_tests = REAP_TEST_LOCK.lock().await;
+        let pid = sleeping_reap_child();
         struct Release(libc::pid_t);
         impl Drop for Release {
             fn drop(&mut self) {
@@ -7285,17 +7671,119 @@ int main(void) {
         assert!(root.join("wrote").is_file());
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn r16_concurrent_shutdown_keeps_engine_until_protocol_completes() {
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            unsafe { libc::_exit(0) }
+        }
+        let (reader, mut reply) = tokio::io::duplex(4096);
+        let (request, writer) = tokio::io::duplex(4096);
+        let bridge = ProviderBridge::from_io(tokio::io::BufReader::new(reader), writer);
+        *bridge.fork.lock().await = Some(ForkChild::start(pid).unwrap());
+        let (owner, calls) =
+            super::super::engine_owner::EngineOwner::release_sequence_for_test(vec![Ok(())]);
+        bridge.tail.model_owner.set(owner).ok().unwrap();
+        let first = bridge.shutdown();
+        tokio::pin!(first);
+        let mut request = tokio::io::BufReader::new(request);
+        let mut line = String::new();
+        tokio::select! {
+            _ = &mut first => panic!("shutdown completed before its reply"),
+            result = request.read_line(&mut line) => { result.unwrap(); }
+        }
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&line).unwrap()["op"],
+            "shutdown"
+        );
+        let second = bridge.shutdown();
+        tokio::pin!(second);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(25), &mut second)
+                .await
+                .is_err()
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        reply.write_all(b"{\"status\":\"ok\"}\n").await.unwrap();
+        first.await.unwrap();
+        second.await.unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn r9_shutdown_retries_engine_cleanup_after_the_provider_is_reaped() {
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            unsafe { libc::_exit(0) }
+        }
+        let bridge = ProviderBridge::from_io(
+            tokio::io::BufReader::new(tokio::io::empty()),
+            tokio::io::sink(),
+        );
+        *bridge.fork.lock().await = Some(ForkChild::start(pid).unwrap());
+        let (owner, calls) =
+            super::super::engine_owner::EngineOwner::release_sequence_for_test(vec![
+                Err("engine release refused: cleanup".into()),
+                Ok(()),
+            ]);
+        bridge.tail.model_owner.set(owner).ok().unwrap();
+        assert!(bridge
+            .shutdown()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("cleanup"));
+        assert!(!bridge
+            .shutdown_completed
+            .load(std::sync::atomic::Ordering::Acquire));
+        bridge.shutdown().await.unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        bridge.shutdown().await.unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn r9_unclean_shutdown_awaits_engine_owner_completion() {
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            unsafe { libc::_exit(0) }
+        }
+        let fork = ForkChild::start(pid).unwrap();
+        let bridge = ProviderBridge::from_io(
+            tokio::io::BufReader::new(tokio::io::empty()),
+            tokio::io::sink(),
+        );
+        *bridge.fork.lock().await = Some(fork);
+        let (owner, entered, resume) =
+            super::super::engine_owner::EngineOwner::release_barrier_for_test();
+        bridge.tail.model_owner.set(owner).ok().unwrap();
+        let shutdown = bridge.shutdown();
+        tokio::pin!(shutdown);
+        tokio::select! {
+            _ = &mut shutdown => panic!("shutdown returned before engine release"),
+            result = tokio::time::timeout(std::time::Duration::from_secs(2), entered) => result.unwrap().unwrap(),
+        }
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(25), &mut shutdown)
+                .await
+                .is_err()
+        );
+        resume.send(()).unwrap();
+        assert!(
+            shutdown.await.is_err(),
+            "the broken provider transport remains an error"
+        );
+    }
+
     #[tokio::test]
     async fn a_second_shutdown_wait_reaps_before_it_returns() {
-        let pid = unsafe { libc::fork() };
-        if pid == 0 {
-            unsafe {
-                loop {
-                    libc::sleep(30);
-                }
-            }
-        }
-        assert!(pid > 0, "fork");
+        let _reap_tests = REAP_TEST_LOCK.lock().await;
+        let pid = sleeping_reap_child();
         struct Release(libc::pid_t);
         impl Drop for Release {
             fn drop(&mut self) {
@@ -7652,4 +8140,51 @@ int main(void) {
         let body = &function[..function.find("\nfn ").unwrap_or(function.len())];
         assert!(!body.contains("tracing") && !body.contains("eprintln") && !body.contains("log::"));
     }
+
+    #[test]
+    fn transport_failure_is_only_an_exited_process_or_pipe_io() {
+        let carried = |error: BridgeError| ProviderError::Provider(error.to_string());
+        assert!(is_bridge_transport_failure(&carried(
+            BridgeError::ProcessExited
+        )));
+        assert!(is_bridge_transport_failure(&carried(BridgeError::Io(
+            std::io::Error::from(std::io::ErrorKind::BrokenPipe)
+        ))));
+        assert!(!is_bridge_transport_failure(&carried(BridgeError::Timeout)));
+        assert!(!is_bridge_transport_failure(&carried(
+            BridgeError::Provider {
+                code: "not_ready".into(),
+                message: "I/O error: inside the provider".into(),
+            }
+        )));
+        assert!(!is_bridge_transport_failure(&ProviderError::NoProvider(
+            "public-ipfs".into()
+        )));
+        assert!(!is_bridge_transport_failure(&carried(
+            BridgeError::DispatchRefused("Browser internet access has stopped".into())
+        )));
+    }
+
+    /// A request its dispatch fence refuses leaves the provider untouched, so
+    /// it is never a transport failure (no respawn).
+    #[tokio::test]
+    async fn a_dispatch_fence_refusal_is_not_a_transport_failure() {
+        let (client_read, _server_write) = tokio::io::duplex(4096);
+        let (_server_read, client_write) = tokio::io::duplex(4096);
+        let bridge = ProviderBridge::from_io(tokio::io::BufReader::new(client_read), client_write);
+        let fence = super::super::dispatch::DispatchFence::new(|| Ok(()));
+        fence.revoke().await;
+        let error = fence
+            .scope(bridge.send_raw(&serde_json::json!({"op": "ensure_started"})))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, BridgeError::DispatchRefused(_)), "{error}");
+        // As CapsuleProvider carries it.
+        let carried = ProviderError::Provider(error.to_string());
+        assert!(!is_bridge_transport_failure(&carried), "{carried}");
+    }
 }
+
+#[cfg(test)]
+#[path = "worker_ready_tests.rs"]
+mod worker_ready_tests;

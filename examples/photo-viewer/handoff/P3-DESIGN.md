@@ -24,7 +24,8 @@ the images it names. In Phase 2 its input is the object the person opened.
 3. **What reaches the page.** The query (for a Library open: `objectUri`, `name`, `mime`, `contentCid`,
    `capsules/library/browser/src/actions.js:115-134`) is appended to the route **in plain text**. The token
    goes in the fragment as `#home_token=` (`gateway_home_runtime.rs:164-187`). Pages read it from
-   `location.hash` (`capsules/library/browser/src/state.js:22`, `capsules/documents/browser/documents.js:7`).
+   `location.hash` (`capsules/library/browser/src/state.js:22`).
+   Documents receives its selected URI through the Runtime Bus launch; its web receiver is retired.
 4. **What the token names.** For a viewer it names a *capsule* (the viewer, or a content capsule bound to it),
    not a Library object. `require_home_viewer_launch_token_context` returns `selected_resource`
    (`gateway_home_token.rs:396-404`), and `require_viewer_library_launch_context` accepts it when it is the

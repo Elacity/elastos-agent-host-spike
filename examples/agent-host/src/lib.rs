@@ -13065,16 +13065,15 @@ mod tests {
     #[test]
     fn local_model_cache_and_idle_release_stay_as_they_are() {
         let llama = include_str!("../../../capsules/model-provider/src/local_llama.rs");
+        let engine = include_str!("../../../elastos/crates/elastos-common/src/local_engine.rs");
         let adapters = include_str!("../../../capsules/model-provider/src/adapters.rs");
         assert!(llama.contains("const IDLE_RELEASE_DELAY: Duration = Duration::from_secs(60);"));
-        assert!(llama.contains("Admission covers the live context only, without cached prompts."));
-        let cache_at = llama
-            .find("\"--cache-ram\"")
-            .expect("local engine cache flag");
-        let zero_at = llama[cache_at..]
-            .find("\"0\"")
-            .expect("local engine cache value");
-        assert!(zero_at < 80);
+        let mut cache_args = engine.lines().map(str::trim).skip_while(|line| {
+            *line != "// Admission covers the live context only, without cached prompts."
+        });
+        assert!(cache_args.next().is_some(), "local engine cache comment");
+        assert_eq!(cache_args.next(), Some("\"--cache-ram\".into(),"));
+        assert_eq!(cache_args.next(), Some("\"0\".into(),"));
         assert!(adapters.contains("{api_url}/input_tokens"));
         assert!(adapters.contains("exceeds context"));
     }

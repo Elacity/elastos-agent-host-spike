@@ -218,6 +218,8 @@ fn hook1_registration_and_provides_sites_are_the_known_set_today() {
         }),
         "CapsuleManifest::validate reads provides"
     );
+    // admit_module_record and manifest_bytes_are_carrier read .provides
+    // to decide the Carrier record check.
     expect_sites("registration", sites_json(&registrations));
     expect_sites("provides_readers", sites_json(&readers));
 }
@@ -290,6 +292,12 @@ fn hook2_wallet_bridge_browser_capsule_uses_are_the_known_set_today() {
     let proxy = "elastos/crates/elastos-server/src/api/gateway_provider_proxy.rs";
     let mut uses = ident_inventory(bridge, &ident);
     uses.extend(ident_inventory(proxy, &ident));
+    // Upstream 2.0.2 split the provider proxy; its parts are read too.
+    for part in ["creator_publish", "custody_buy", "library_transfer"] {
+        let file =
+            format!("elastos/crates/elastos-server/src/api/gateway_provider_proxy/{part}.rs");
+        uses.extend(ident_inventory(&file, &ident));
+    }
     uses.sort();
     assert!(
         uses.iter().any(|site| {
@@ -520,6 +528,7 @@ fn hook6_stage_writes_the_slot_and_run_starts_by_fingerprint_today() {
         &[
             &join(&["with_providers_", "and_component"]),
             &join(&["configure_capsule_", "admission"]),
+            &join(&["configure_home_capsule_", "admission"]),
             &registration_or_answer[0],
             &registration_or_answer[1],
             &registration_or_answer[2],
@@ -532,6 +541,8 @@ fn hook6_stage_writes_the_slot_and_run_starts_by_fingerprint_today() {
         &[
             "check_bundle_signature",
             "configure_capsule_admission",
+            "configure_capsule_admission_at",
+            "configure_home_capsule_admission",
             "run_by_bundle",
             "run_by_bundle_observed",
             "start_by_bundle",

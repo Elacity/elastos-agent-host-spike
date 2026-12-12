@@ -6,7 +6,10 @@ use anyhow::Context;
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use std::sync::OnceLock;
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 #[cfg(unix)]
 const SCHEMA: &str = "elastos.provider.install-grants/v1";
 #[cfg(unix)]
@@ -437,7 +440,8 @@ pub(crate) fn stage_provider<T>(data: &Path, cid: &str, publisher: &str, surface
             })
         });
         if let Some((old, mut grant, previous_surface)) = prior {
-            verify_saved_approval(data, &grant.request, &grant)?;
+            verify_signed_grant(data, &old, &grant)
+                .context("provider_install_approval_invalid")?;
             anyhow::ensure!(!store.replacements.contains_key(&old) && !store.replacements.values().any(|cid| cid == &old), "provider update already pending");
             store.replacements.insert(cid.into(), old.clone());
             anyhow::ensure!(scheme_conflict(store, &request).is_none(), "provider_scheme_held");
@@ -561,6 +565,23 @@ pub(crate) fn scheme_conflict(store: &Store, request: &InstallRequest) -> Option
 pub(crate) struct SchemeGrant {
     pub request: InstallRequest,
     pub granted_by_principal_id: String,
+    pub replaced_bundle_cid: Option<String>,
+}
+
+impl SchemeGrant {
+    pub(crate) fn allows_owner(&self, owner: &str) -> bool {
+        [
+            Some(self.request.bundle_cid.as_str()),
+            self.replaced_bundle_cid.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|cid| {
+            !cid.trim().is_empty()
+                && !cid.contains(':')
+                && owner.starts_with(&format!("capsule:{cid}:"))
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -570,9 +591,42 @@ pub(crate) enum SchemeGrantLookup {
     Unique(SchemeGrant),
 }
 
+fn superseded_predecessors(store: &Store) -> BTreeSet<&str> {
+    store
+        .replacements
+        .iter()
+        .filter(|(successor, predecessor)| {
+            successor != predecessor
+                && store.grants.contains_key(*successor)
+                && store.grants.contains_key(*predecessor)
+        })
+        .map(|(_, predecessor)| predecessor.as_str())
+        .collect()
+}
+
 pub(crate) fn grant_for_scheme(data: &Path, scheme: &str) -> anyhow::Result<SchemeGrantLookup> {
     read_store(data, |store| {
-        let mut matches = claims(store, scheme).into_iter();
+        // Preserve the route's custody check without creating or changing a lock.
+        #[cfg(unix)]
+        {
+            let lock = data.join("ElastOS/System/Auth/provider-install-grants.json.lock");
+            match std::fs::symlink_metadata(&lock) {
+                Ok(meta) if !meta.is_file() => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "provider install lock must be a regular file",
+                    )
+                    .into());
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        let superseded = superseded_predecessors(store);
+        let mut matches = store.grants.iter().filter(|(cid, grant)| {
+            grant.request.scheme.eq_ignore_ascii_case(scheme) && !superseded.contains(cid.as_str())
+        });
         let Some((cid, grant)) = matches.next() else {
             return Ok((SchemeGrantLookup::None, false));
         };
@@ -580,10 +634,38 @@ pub(crate) fn grant_for_scheme(data: &Path, scheme: &str) -> anyhow::Result<Sche
             return Ok((SchemeGrantLookup::Ambiguous, false));
         }
         verify_signed_grant(data, cid, grant).context("provider_install_approval_invalid")?;
+        let replaced_bundle_cid = match store
+            .replacements
+            .get(cid)
+            .map(String::as_str)
+            .filter(|old| *old != cid && !store.replacements.contains_key(*old))
+            .and_then(|old| store.grants.get(old).map(|g| (old, g)))
+            .filter(|(_, g)| g.request.scheme.eq_ignore_ascii_case(scheme))
+        {
+            Some((old, old_grant)) => {
+                anyhow::ensure!(
+                    old_grant.request.publisher_did == grant.request.publisher_did,
+                    "provider_install_approval_invalid"
+                );
+                verify_signed_grant(data, old, old_grant)
+                    .context("provider_install_approval_invalid")?;
+                Some(old.to_owned())
+            }
+            None => None,
+        };
+        let scheme_grants = store
+            .grants
+            .values()
+            .filter(|g| g.request.scheme.eq_ignore_ascii_case(scheme))
+            .count();
+        if scheme_grants > 1 + usize::from(replaced_bundle_cid.is_some()) {
+            return Ok((SchemeGrantLookup::Ambiguous, false));
+        }
         Ok((
             SchemeGrantLookup::Unique(SchemeGrant {
                 request: grant.request.clone(),
                 granted_by_principal_id: grant.granted_by_principal_id.clone(),
+                replaced_bundle_cid,
             }),
             false,
         ))
@@ -680,6 +762,47 @@ mod tests {
         store.replacements.remove("new");
         assert_eq!(approved_start_candidates(&store, false), ["old"]);
         assert!(approved_start_candidates(&store, true).is_empty());
+    }
+    #[test]
+    fn superseded_predecessor_stays_visible_until_its_successor_is_granted() {
+        let mut store = empty();
+        let mut predecessor = request();
+        predecessor.bundle_cid = "old".into();
+        store.grants.insert(
+            "old".into(),
+            Grant {
+                request: predecessor,
+                granted_by_principal_id: "owner".into(),
+                proof_binding_id: "proof".into(),
+                granted_at: 1,
+                signed_approval: None,
+            },
+        );
+        store.replacements.insert("new".into(), "old".into());
+        assert!(
+            superseded_predecessors(&store).is_empty(),
+            "a pending successor must leave the approved predecessor routable"
+        );
+        let mut successor = request();
+        successor.bundle_cid = "new".into();
+        store.grants.insert(
+            "new".into(),
+            Grant {
+                request: successor,
+                granted_by_principal_id: "owner".into(),
+                proof_binding_id: "proof".into(),
+                granted_at: 1,
+                signed_approval: None,
+            },
+        );
+        assert_eq!(
+            superseded_predecessors(&store)
+                .into_iter()
+                .collect::<Vec<_>>(),
+            ["old"]
+        );
+        store.grants.remove("new");
+        assert!(superseded_predecessors(&store).is_empty());
     }
 
     #[test]
@@ -1245,8 +1368,8 @@ fn lifecycle(data: &Path) -> Arc<Mutex<Vec<ProviderHost>>> {
         .clone()
 }
 
-// The registry owner is stable across an atomic replacement. Its served bundle
-// identity belongs to the active runtime entry, including after settlement.
+// The live entry binds the bundle CID to the exact provider and claim owner
+// across a registry handoff and after settlement.
 pub(crate) async fn running_bundle_cid(
     data: &Path,
     registry: &ProviderRegistry,
@@ -1611,20 +1734,6 @@ fn verify_approval(data: &Path, expected: &InstallRequest) -> anyhow::Result<()>
         Ok(((), false))
     })
 }
-/// One approval rule: S5b's call site checks the saved request, then the same
-/// signed-grant verification S6 uses (which also binds the approving principal).
-fn verify_saved_approval(
-    data: &Path,
-    expected: &InstallRequest,
-    grant: &Grant,
-) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        grant.request == *expected,
-        "provider_install_grant_mismatch"
-    );
-    verify_signed_grant(data, &expected.bundle_cid, grant)
-        .context("provider_install_approval_invalid")
-}
 #[rustfmt::skip]
 async fn withdraw(running: &RunningBundleProviders, registry: &ProviderRegistry, scheme: &str, launch_id: u64) {
     let mut running = running.lock().await;
@@ -1698,8 +1807,25 @@ pub async fn start_approved_provider_bundle(
     data_dir: &Path,
     cid: &str,
 ) -> anyhow::Result<ApprovedProviderStart> {
-    use crate::bundle_admission::{self, BundleKind, BUNDLE_WALK_BUDGET};
-    use elastos_bundle_identity::{checked_bundle_within, LabCid};
+    start_approved_provider_bundle_within(
+        runtime,
+        registry,
+        data_dir,
+        cid,
+        crate::bundle_admission::BUNDLE_WALK_BUDGET,
+    )
+    .await
+}
+
+pub(crate) async fn start_approved_provider_bundle_within(
+    runtime: &Runtime,
+    registry: &Arc<ProviderRegistry>,
+    data_dir: &Path,
+    cid: &str,
+    budget: elastos_bundle_identity::Budget,
+) -> anyhow::Result<ApprovedProviderStart> {
+    use crate::bundle_admission::{self, BundleKind};
+    use elastos_bundle_identity::{LabCid, MANIFEST_FILE};
     use sha2::{Digest, Sha256};
     static LAUNCH_ID: AtomicU64 = AtomicU64::new(1);
     let mut held = lock_lifecycle(data_dir).await?;
@@ -1715,18 +1841,32 @@ pub async fn start_approved_provider_bundle(
         .await?;
     let cid: LabCid = cid.parse()?;
     let slot = bundle_admission::bundle_slot(data_dir, &cid);
-    let walked = checked_bundle_within(&slot, BUNDLE_WALK_BUDGET)?;
-    anyhow::ensure!(walked.cid() == cid, "provider_bundle_cid_mismatch");
-    let accepted = runtime
-        .check_bundle_signature(
-            &bundle_admission::bundle_signature_path(data_dir, &cid),
-            &cid,
-        )
-        .await?;
-    let admitted = bundle_admission::admit_bundle_manifest(&walked)?;
+    let walked = bundle_admission::walk_folder(&slot, budget)?;
+    anyhow::ensure!(walked.bundle.cid() == cid, "provider_bundle_cid_mismatch");
+    let trust = runtime.signature_verifier().await;
+    let accepted = bundle_admission::check_bundle_signature(
+        &bundle_admission::bundle_signature_path(data_dir, &cid),
+        &cid,
+        &trust,
+    )?;
+    let admitted = bundle_admission::admit_bundle_manifest(&walked.bundle)?;
     if admitted.kind != BundleKind::Provider {
         return Err(ProviderBundleKindMismatch.into());
     }
+    let manifest_bytes = walked
+        .bundle
+        .entry(MANIFEST_FILE)
+        .context("provider manifest missing")?;
+    bundle_admission::admit_pinned_closure(
+        &cid,
+        &admitted.manifest.name,
+        manifest_bytes,
+        &trust,
+        bundle_admission::budget_after(budget, &walked.report),
+        data_dir,
+    )
+    .await?;
+    drop(trust);
     let cid = cid.to_string();
     let expected = install_request_from_surface(&cid, &accepted.signer_did, &admitted.surface)?;
     let scheme = expected.scheme.clone();
@@ -1736,6 +1876,7 @@ pub async fn start_approved_provider_bundle(
         .as_ref()
         .context("provider authority missing")?;
     let entry = walked
+        .bundle
         .entry(&admitted.manifest.entrypoint)
         .context("provider entrypoint missing")?;
     let checksum = format!("sha256:{}", hex::encode(Sha256::digest(entry)));
@@ -1764,14 +1905,14 @@ pub async fn start_approved_provider_bundle(
     let launch_id = LAUNCH_ID
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
         .map_err(|_| anyhow::anyhow!("provider launch ids exhausted"))?;
-    // The registry transfers this slot atomically under its existing owner.
-    // The launch id fences the predecessor's exit watcher from the successor.
-    let owner = predecessor
-        .map(|entry| entry.owner.clone())
-        .unwrap_or_else(|| ClaimOwner::Capsule {
-            name: cid.clone(),
-            instance: format!("{}:{launch_id}", boot_nonce()),
-        });
+    // The successor owns the scheme under its bundle CID. The predecessor hands
+    // that claim over in one registry write. The route accepts either verified
+    // owner until settlement. The launch id fences the predecessor's exit watcher.
+    let predecessor_owner = predecessor.map(|entry| entry.owner.clone());
+    let owner = ClaimOwner::Capsule {
+        name: cid.clone(),
+        instance: format!("{}:{launch_id}", boot_nonce()),
+    };
     let storage_root = data_dir.join(format!("provider-{cid}"));
     let config = ProviderConfig {
         base_path: storage_root.to_string_lossy().into_owned(),
@@ -1790,8 +1931,13 @@ pub async fn start_approved_provider_bundle(
     let provider: Arc<dyn elastos_runtime::provider::Provider> = Arc::new(
         CapsuleProvider::with_elastos_namespace(bridge.clone(), &scheme),
     );
-    if let Err(error) = provider_claims::register_capsule(registry, &owner, provider.clone()).await
-    {
+    let claimed = if let Some(predecessor_owner) = predecessor_owner.as_ref() {
+        provider_claims::transfer_capsule(registry, predecessor_owner, &owner, provider.clone())
+            .await
+    } else {
+        provider_claims::register_capsule(registry, &owner, provider.clone()).await
+    };
+    if let Err(error) = claimed {
         let _ = bridge.shutdown().await;
         return Err(error.into());
     }
@@ -2064,62 +2210,127 @@ fn approved_start_candidates(store: &Store, updates_only: bool) -> Vec<String> {
 pub async fn start_all_approved_providers(runtime: &Runtime, registry: &Arc<ProviderRegistry>, data_dir: &Path) {
     reconcile_providers(runtime, registry, data_dir, false, None).await;
 }
-#[rustfmt::skip]
-async fn reconcile_providers(runtime: &Runtime, registry: &Arc<ProviderRegistry>, data_dir: &Path, updates_only: bool, stop: Option<&tokio::sync::watch::Receiver<bool>>) -> bool {
+async fn reconcile_providers(
+    runtime: &Runtime,
+    registry: &Arc<ProviderRegistry>,
+    data_dir: &Path,
+    updates_only: bool,
+    stop: Option<&tokio::sync::watch::Receiver<bool>>,
+) -> bool {
     if stop.is_some_and(|stop| *stop.borrow()) {
         return true;
     }
     if !crate::host_lock::process_holds_host_lock(data_dir) {
         if approved_providers_present(data_dir) {
-            tracing::warn!("Approved provider start refused: this process does not hold the host lock");
+            tracing::warn!(
+                "Approved provider start refused: this process does not hold the host lock"
+            );
         }
         return false;
     }
     let mut healthy = true;
-    match read_store(data_dir, |store| Ok((approved_start_candidates(store, updates_only), false))) {
-        Ok(candidates) => for cid in candidates {
-            if stop.is_some_and(|stop| *stop.borrow()) { break; }
-            let old = match read_store(data_dir, |s| Ok((s.replacements.get(&cid).cloned(), false))) { Ok(old) => old, Err(error) => { healthy = false; tracing::warn!(%error, "Provider update store refused"); continue; } };
-            let started = runtime.running_bundle_providers.lock().await.values().any(|entry| entry.cid == cid);
-            if !started {
-                if let Err(error) = start_approved_provider_bundle(runtime, registry, data_dir, &cid).await {
-                    healthy = false;
-                    tracing::warn!(%cid, %error, "Approved provider start refused");
-                    // A concurrent start may have won after the initial snapshot.
-                    // Hold its launch lock through rollback so its grant stays live.
-                    let running = runtime.running_bundle_providers.lock().await;
-                    if running.values().any(|entry| entry.cid == cid) { continue; }
-                    // A refused successor is terminal. Retain the original grant
-                    // unchanged and release the slot for a later fixed bundle.
-                    if let Some(old) = &old {
-                        match with_store(data_dir, false, |s| {
-                            s.grants.remove(&cid); s.replacements.remove(&cid); s.update_cards.remove(&cid); Ok(((), true))
-                        }) {
-                            Err(error) => tracing::warn!(%error, "Provider update rollback could not be saved"),
-                            Ok(()) => {
-                                drop(running);
-                                let running = runtime.running_bundle_providers.lock().await.values().any(|entry| &entry.cid == old);
-                                // On Home restart the predecessor may still need its first start.
-                                if !running {
-                                    if let Err(error) = start_approved_provider_bundle(runtime, registry, data_dir, old).await {
-                                        tracing::warn!(%error, "Previous provider restart refused");
+    match read_store(data_dir, |store| {
+        Ok((approved_start_candidates(store, updates_only), false))
+    }) {
+        Ok(candidates) => {
+            for cid in candidates {
+                if stop.is_some_and(|stop| *stop.borrow()) {
+                    break;
+                }
+                let old = match read_store(data_dir, |s| {
+                    Ok((s.replacements.get(&cid).cloned(), false))
+                }) {
+                    Ok(old) => old,
+                    Err(error) => {
+                        healthy = false;
+                        tracing::warn!(%error, "Provider update store refused");
+                        continue;
+                    }
+                };
+                let started = runtime
+                    .running_bundle_providers
+                    .lock()
+                    .await
+                    .values()
+                    .any(|entry| entry.cid == cid);
+                if !started {
+                    if let Err(error) =
+                        start_approved_provider_bundle(runtime, registry, data_dir, &cid).await
+                    {
+                        healthy = false;
+                        tracing::warn!(%cid, %error, "Approved provider start refused");
+                        // A concurrent start may have won after the initial snapshot.
+                        // Hold its launch lock through rollback so its grant stays live.
+                        let running = runtime.running_bundle_providers.lock().await;
+                        if running.values().any(|entry| entry.cid == cid) {
+                            continue;
+                        }
+                        // A refused successor is terminal. Retain the original grant
+                        // unchanged and release the slot for a later fixed bundle.
+                        if let Some(old) = &old {
+                            match with_store(data_dir, false, |s| {
+                                s.grants.remove(&cid);
+                                s.replacements.remove(&cid);
+                                s.update_cards.remove(&cid);
+                                Ok(((), true))
+                            }) {
+                                Err(error) => {
+                                    tracing::warn!(%error, "Provider update rollback could not be saved")
+                                }
+                                Ok(()) => {
+                                    drop(running);
+                                    let running = runtime
+                                        .running_bundle_providers
+                                        .lock()
+                                        .await
+                                        .values()
+                                        .any(|entry| &entry.cid == old);
+                                    // On Home restart the predecessor may still need its first start.
+                                    if !running {
+                                        if let Err(error) = start_approved_provider_bundle(
+                                            runtime, registry, data_dir, old,
+                                        )
+                                        .await
+                                        {
+                                            tracing::warn!(%error, "Previous provider restart refused");
+                                        }
                                     }
                                 }
                             }
                         }
+                        continue;
                     }
-                    continue;
+                }
+                if let Some(old) = old {
+                    if let Err(error) = stop_approved_provider_bundle(runtime, registry, &old).await
+                    {
+                        healthy = false;
+                        tracing::warn!(%error, "Provider update stop refused");
+                        continue;
+                    }
+                    if let Err(error) = with_store(data_dir, false, |s| {
+                        let age = s
+                            .grants
+                            .get(&cid)
+                            .and_then(|g| claim_age(s, &g.request.scheme, &cid));
+                        if let (Some(age), Some(grant)) = (age, s.grants.get_mut(&cid)) {
+                            grant.granted_at = age;
+                        }
+                        s.grants.remove(&old);
+                        s.replacements.remove(&cid);
+                        s.update_cards.remove(&cid);
+                        Ok(((), true))
+                    }) {
+                        healthy = false;
+                        tracing::warn!(%error, "Provider update record could not be settled");
+                    }
                 }
             }
-            if let Some(old) = old {
-                if let Err(error) = stop_approved_provider_bundle(runtime, registry, &old).await { healthy = false; tracing::warn!(%error, "Provider update stop refused"); continue; }
-                if let Err(error) = with_store(data_dir, false, |s| {
-                    if let Some(age) = s.grants.get(&cid).and_then(|g| claim_age(s, &g.request.scheme, &cid)) { if let Some(g) = s.grants.get_mut(&cid) { g.granted_at = age; } }
-                    s.grants.remove(&old); s.replacements.remove(&cid); s.update_cards.remove(&cid); Ok(((), true))
-                }) { healthy = false; tracing::warn!(%error, "Provider update record could not be settled"); }
-            }
-        },
-        Err(error) => { healthy = false; tracing::warn!(%error, "Approved provider store refused"); }
+        }
+        Err(error) => {
+            healthy = false;
+            tracing::warn!(%error, "Approved provider store refused");
+        }
     }
     healthy
 }
@@ -2566,20 +2777,23 @@ mod startup_wiring_tests {
 
     #[test]
     fn scheme_claim_is_before_spawn() {
-        let text = include_str!("provider_install.rs");
-        let start = text
-            .find("fn start_approved_provider_bundle")
-            .expect("start");
-        let body = &text[start..];
-        let end = body[1..]
-            .find("\nfn ")
-            .or_else(|| body[1..].find("\npub async fn "))
-            .map(|index| index + 1)
-            .unwrap_or(body.len());
-        let body = &body[..end];
+        let body = source_fn(
+            include_str!("provider_install.rs"),
+            "pub(crate) async fn start_approved_provider_bundle_within(",
+        );
+        let closure = body.find("admit_pinned_closure(").expect("closure");
+        let unlock_trust = body.find("drop(trust)").expect("release trust guard");
+        let lock_running = body
+            .find("running_bundle_providers.lock()")
+            .expect("running lock");
         let claim = body.find("claim_scheme_before_spawn(").expect("claim");
         let spawn = body.find("spawn_confined(").expect("spawn");
-        assert!(claim < spawn);
+        assert!(
+            closure < unlock_trust
+                && unlock_trust < lock_running
+                && lock_running < claim
+                && claim < spawn
+        );
     }
 
     #[test]
@@ -2706,7 +2920,7 @@ mod startup_wiring_tests {
     fn approved_bundle_requires_the_private_copy() {
         let body = source_fn(
             include_str!("provider_install.rs"),
-            "pub async fn start_approved_provider_bundle",
+            "pub(crate) async fn start_approved_provider_bundle_within(",
         );
         let home = body.find("with_home_data_dir(").expect("home");
         let copy = body

@@ -662,7 +662,8 @@ mod tests {
             .without_time()
             .with_writer(move || writer.clone())
             .finish();
-        let _subscriber = tracing::subscriber::set_default(subscriber);
+        let _subscriber =
+            crate::isolated_test_subscriber::with_isolated_test_subscriber(subscriber);
         let secret = "VM_PRIVATE_PAYLOAD".repeat(256);
         let config = serde_json::json!({"api_key": secret});
         let request = serde_json::json!({"op": secret, "path": secret, "content": secret});

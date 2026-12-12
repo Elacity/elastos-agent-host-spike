@@ -11,6 +11,7 @@ if [[ $# -lt 3 || $# -gt 4 || ( $# -eq 4 && "$4" != --verify-installed ) ]]; the
 fi
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 python3 - "$REPO_ROOT" "$1" "$2" "$3" "${4:-}" <<'PY'
+import hashlib
 import importlib.util
 import json
 import os
@@ -88,6 +89,30 @@ with tempfile.TemporaryDirectory(prefix='.kubo-package-', dir=cache) as temporar
         upstream.regular(marker)
     marker.write_text(receipt['checksum'].removeprefix('sha256:') + '\n')
     marker.chmod(0o600)
+    # The installer owns this receipt, including upgrades of source Homes
+    # seeded before it existed. Verify the installed bytes above before repair.
+    expected_exec = (hashlib.sha256(binary).hexdigest() + '\n').encode()
+    exec_marker = capsule / '.elastos-executable-sha256'
+    current = None
+    if exec_marker.exists() or exec_marker.is_symlink():
+        upstream.regular(exec_marker)
+        if exec_marker.stat().st_size > 128:
+            raise SystemExit('Installed Kubo executable receipt exceeds its size bound')
+        with exec_marker.open('rb') as stream:
+            current = stream.read(129)
+        if len(current) > 128:
+            raise SystemExit('Installed Kubo executable receipt exceeds its size bound')
+        if verify and current.removeprefix(b'sha256:') != expected_exec:
+            raise SystemExit('Installed Kubo executable receipt differs from its recipe')
+    if current != expected_exec:
+        fd, pending = tempfile.mkstemp(prefix='.elastos-executable-sha256-', dir=capsule)
+        try:
+            with os.fdopen(fd, 'wb') as stream:
+                stream.write(expected_exec)
+            os.chmod(pending, 0o600)
+            os.replace(pending, exec_marker)
+        finally:
+            Path(pending).unlink(missing_ok=True)
     for record in (packages / (receipt['release_path'] + '.json'),
                    upstream.directory(data / 'receipts') / 'kubo-build.json'):
         if record.exists() or record.is_symlink():

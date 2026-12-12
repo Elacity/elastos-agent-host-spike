@@ -427,7 +427,6 @@ const WINDOW_CHROME_BY_TARGET = {
   system: WINDOW_CHROME_UNIFIED_SIDEBAR,
   library: WINDOW_CHROME_UNIFIED_SIDEBAR,
   people: WINDOW_CHROME_UNIFIED_SIDEBAR,
-  documents: WINDOW_CHROME_UNIFIED_SIDEBAR,
   inbox: WINDOW_CHROME_UNIFIED_SIDEBAR,
   chat: WINDOW_CHROME_UNIFIED_SIDEBAR,
   "chat-room": WINDOW_CHROME_UNIFIED_SIDEBAR,
@@ -526,8 +525,6 @@ export function initializeShellLayout(summary) {
     desktopHidden: normalizedDesktopHidden,
     desktopIconsVisible: normalizeDesktopIconsVisible(stored ? stored.desktopIconsVisible : null),
     setupReminderDismissed: stored?.setupReminderDismissed === true,
-    // Documents "Save automatically"; off unless the person turned it on.
-    documentsAutosave: stored?.documentsAutosave === true,
   };
   // The phone arrangement, once the person has made one (shell-phone-home.js).
   const homeDock = normalizePhoneHomeIds(stored?.homeDock);

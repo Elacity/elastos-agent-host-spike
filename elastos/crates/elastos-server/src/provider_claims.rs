@@ -1,5 +1,5 @@
 //! Server policy owns provider claim identities; the registry owns atomic mutation.
-use elastos_runtime::provider::{Provider, ProviderError, ProviderRegistry};
+use elastos_runtime::provider::{ClaimReplace, Provider, ProviderError, ProviderRegistry};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -63,13 +63,14 @@ pub(crate) async fn live_claim(
         return None;
     }
     let normalized = scheme.to_ascii_lowercase();
-    let live = registry.get(&normalized).await?;
+    let (key, live) = registry.get_with_owner(&normalized).await?;
     let claims = live_claims()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     claims.get(&normalized)?.iter().find_map(|(weak, owner)| {
         let held = weak.upgrade()?;
-        Arc::ptr_eq(&held, &live).then(|| (owner.clone(), live.clone()))
+        (Arc::ptr_eq(&held, &live) && owner.key().ok()? == key)
+            .then(|| (owner.clone(), live.clone()))
     })
 }
 
@@ -95,6 +96,25 @@ impl ClaimOwner {
         }
     }
 }
+
+#[derive(Clone, Copy, Debug)]
+pub struct CapsuleClaim<'a> {
+    owner: &'a ClaimOwner,
+    prior: Option<&'a ClaimOwner>,
+}
+
+impl<'a> From<&'a ClaimOwner> for CapsuleClaim<'a> {
+    fn from(owner: &'a ClaimOwner) -> Self {
+        Self { owner, prior: None }
+    }
+}
+
+impl<'a> From<(&'a ClaimOwner, Option<&'a ClaimOwner>)> for CapsuleClaim<'a> {
+    fn from((owner, prior): (&'a ClaimOwner, Option<&'a ClaimOwner>)) -> Self {
+        Self { owner, prior }
+    }
+}
+
 pub async fn register_builtin(
     registry: &ProviderRegistry,
     name: &'static str,
@@ -123,34 +143,68 @@ pub async fn replace_builtin(
     }
     audit(&owner, &schemes, false, result)
 }
+fn require_capsule_owner(owner: &ClaimOwner, schemes: &[&str]) -> Result<(), ProviderError> {
+    if !matches!(owner, ClaimOwner::Capsule { .. }) {
+        return Err(ProviderError::PermissionDenied(
+            "capsule owner required".into(),
+        ));
+    }
+    for scheme in schemes {
+        let normalized = scheme.to_ascii_lowercase();
+        if elastos_runtime::provider::scheme_is_reserved(&normalized) {
+            return Err(ProviderError::PermissionDenied(format!(
+                "reserved scheme '{scheme}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub async fn register_capsule(
     registry: &ProviderRegistry,
-    owner: &ClaimOwner,
+    claim: impl Into<CapsuleClaim<'_>>,
     provider: Arc<dyn Provider>,
 ) -> Result<(), ProviderError> {
-    let schemes = provider.schemes();
+    let CapsuleClaim { owner, prior } = claim.into();
     let retained = Arc::clone(&provider);
+    let schemes = provider.schemes();
     let result = async {
-        if !matches!(owner, ClaimOwner::Capsule { .. }) {
-            return Err(ProviderError::PermissionDenied(
-                "capsule owner required".into(),
-            ));
+        require_capsule_owner(owner, &schemes)?;
+        if let Some(prior) = prior {
+            require_capsule_owner(prior, &schemes)?;
         }
-        for scheme in &schemes {
-            let normalized = scheme.to_ascii_lowercase();
-            if elastos_runtime::provider::scheme_is_reserved(&normalized) {
-                return Err(ProviderError::PermissionDenied(format!(
-                    "reserved scheme '{scheme}'"
-                )));
-            }
-        }
-        registry.register(&owner.key()?, provider, true).await
+        let prior_key = prior.map(ClaimOwner::key).transpose()?;
+        let replace = match prior_key.as_deref() {
+            Some(prior) => ClaimReplace::Holder(prior),
+            None => ClaimReplace::Own,
+        };
+        registry.register(&owner.key()?, provider, replace).await
     }
     .await;
     if result.is_ok() {
         record_live_claim(&schemes, &retained, owner);
     }
     audit(owner, &schemes, false, result)
+}
+
+pub async fn transfer_capsule(
+    registry: &ProviderRegistry,
+    from: &ClaimOwner,
+    to: &ClaimOwner,
+    provider: Arc<dyn Provider>,
+) -> Result<(), ProviderError> {
+    let schemes = provider.schemes();
+    let retained = Arc::clone(&provider);
+    let result = async {
+        require_capsule_owner(from, &schemes)?;
+        require_capsule_owner(to, &schemes)?;
+        registry.transfer(&from.key()?, &to.key()?, provider).await
+    }
+    .await;
+    if result.is_ok() {
+        record_live_claim(&schemes, &retained, to);
+    }
+    audit(to, &schemes, false, result)
 }
 
 pub async fn unregister(
@@ -238,10 +292,11 @@ mod tests {
                 ("provider_claims.rs", "register_builtin", "register", 1),
                 ("provider_claims.rs", "register_capsule", "register", 1),
                 ("provider_claims.rs", "replace_builtin", "register", 1),
+                ("provider_claims.rs", "transfer_capsule", "transfer", 1),
                 ("provider_claims.rs", "unregister", "unregister", 1),
                 ("provider_host.rs", "compose", "register", 1),
             ],
-            "scheme mutations and the two separate cache/host APIs"
+            "a scheme mutation site has no census row, or a row's site is gone"
         );
     }
     #[tokio::test]
@@ -366,6 +421,84 @@ mod tests {
         assert!(Arc::ptr_eq(&registry.get("http").await.unwrap(), &second));
         unregister(&registry, &second_owner, "http").await.unwrap();
         assert!(registry.schemes().await.is_empty());
+    }
+    #[tokio::test]
+    async fn capsule_transfer_moves_the_claim_to_the_successor() {
+        let registry = ProviderRegistry::new();
+        let predecessor = capsule("old-cid", Some("1"));
+        let successor = capsule("new-cid", Some("2"));
+        let first = provider(vec!["example"]);
+        register_capsule(&registry, &predecessor, first.clone())
+            .await
+            .unwrap();
+        let error = transfer_capsule(
+            &registry,
+            &capsule("foreign", Some("9")),
+            &successor,
+            provider(vec!["example"]),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("example"));
+        let (owner, current) = registry.get_with_owner("example").await.unwrap();
+        assert!(owner.starts_with("capsule:old-cid:"), "{owner}");
+        assert!(Arc::ptr_eq(&current, &first));
+        let second = provider(vec!["example"]);
+        transfer_capsule(&registry, &predecessor, &successor, second.clone())
+            .await
+            .unwrap();
+        let (owner, current) = registry.get_with_owner("example").await.unwrap();
+        assert!(owner.starts_with("capsule:new-cid:"), "{owner}");
+        assert!(Arc::ptr_eq(&current, &second));
+        assert!(unregister(&registry, &predecessor, "example")
+            .await
+            .is_err());
+        unregister(&registry, &successor, "example").await.unwrap();
+        assert!(registry.get("example").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn capsule_transfer_refuses_a_builtin_owner_and_a_reserved_scheme() {
+        let registry = ProviderRegistry::new();
+        let predecessor = capsule("old-cid", Some("1"));
+        let successor = capsule("new-cid", Some("2"));
+        let first = provider(vec!["example"]);
+        register_capsule(&registry, &predecessor, first.clone())
+            .await
+            .unwrap();
+        let builtin = ClaimOwner::Builtin("localhost");
+        let refused = [
+            (
+                &builtin,
+                &successor,
+                vec!["example"],
+                "capsule owner required",
+            ),
+            (
+                &predecessor,
+                &builtin,
+                vec!["example"],
+                "capsule owner required",
+            ),
+            (
+                &predecessor,
+                &successor,
+                vec!["example", "documents"],
+                "reserved scheme 'documents'",
+            ),
+        ];
+        for (from, to, schemes, reason) in refused {
+            let error = transfer_capsule(&registry, from, to, provider(schemes))
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains(reason), "{reason}: {error}");
+            let (owner, current) = registry.get_with_owner("example").await.unwrap();
+            assert!(
+                owner.starts_with("capsule:old-cid:"),
+                "{owner} after {reason}"
+            );
+            assert!(Arc::ptr_eq(&current, &first));
+        }
     }
 
     #[tokio::test]
@@ -522,5 +655,41 @@ mod tests {
             capsule("a", None).key().unwrap(),
             ClaimOwner::Builtin("a").key().unwrap()
         );
+    }
+    #[tokio::test]
+    async fn capsule_holder_handoff_transfers_owner_atomically() {
+        let registry = ProviderRegistry::new();
+        let old = capsule("cid-old", Some("1"));
+        let new = capsule("cid-new", Some("2"));
+        let other = capsule("cid-other", Some("3"));
+        let first = provider(vec!["fresh"]);
+        register_capsule(&registry, &old, first.clone())
+            .await
+            .unwrap();
+        for bad_prior in [
+            &other,
+            &ClaimOwner::Builtin("app"),
+            &capsule("bad:name", None),
+        ] {
+            assert!(
+                register_capsule(&registry, (&new, Some(bad_prior)), provider(vec!["fresh"]),)
+                    .await
+                    .is_err()
+            );
+        }
+        let (held_owner, held_provider) = registry.get_with_owner("fresh").await.unwrap();
+        assert_eq!(held_owner, old.key().unwrap());
+        assert!(Arc::ptr_eq(&held_provider, &first));
+
+        let second = provider(vec!["fresh"]);
+        register_capsule(&registry, (&new, Some(&old)), second.clone())
+            .await
+            .unwrap();
+        let (held_owner, held_provider) = registry.get_with_owner("fresh").await.unwrap();
+        assert_eq!(held_owner, new.key().unwrap());
+        assert!(Arc::ptr_eq(&held_provider, &second));
+        assert!(unregister(&registry, &old, "fresh").await.is_err());
+        unregister(&registry, &new, "fresh").await.unwrap();
+        assert!(registry.get("fresh").await.is_none());
     }
 }

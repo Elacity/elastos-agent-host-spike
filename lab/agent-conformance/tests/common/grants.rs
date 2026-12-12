@@ -1,10 +1,11 @@
-//! The fixture's one shell approver. Credentials and HTTP bodies stay in memory.
+//! The fixture's one shell approver. Keep credentials out of refusal diagnostics.
 
 use agent_conformance::build::repository;
 use agent_conformance::harness::{Completion, RunningInstances, ThrowawayHome};
 use agent_conformance::identity::Observation;
 use agent_conformance::report::{render_run, GitIdentity, INSTANCE_GRANTS_SCOPE};
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::fs;
@@ -16,6 +17,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 type Result<T> = std::result::Result<T, &'static str>;
+type HttpResult<T> = std::result::Result<T, Cow<'static, str>>;
 
 pub struct Fixture {
     deny_reason: String,
@@ -505,19 +507,44 @@ impl Controller {
     }
 
     fn call(&self, method: &str, path: &str, body: &Value) -> Result<Value> {
-        require_json(http(
+        self.shell_json(method, path, body)
+            .map_err(|reason| self.report_http_error(reason))
+    }
+
+    fn shell_json(&self, method: &str, path: &str, body: &Value) -> HttpResult<Value> {
+        http(
             self.port,
             method,
             path,
             Some(&self.credentials[1]),
             None,
             body,
-        )?)
+        )
+        .and_then(require_json)
+    }
+
+    fn checked_http_error(&self, reason: Cow<'static, str>) -> Cow<'static, str> {
+        match self.check_bytes(reason.as_bytes(), Surface::Printed) {
+            Ok(()) => reason,
+            Err(redacted) => redacted.into(),
+        }
+    }
+
+    // The polling callbacks take static errors. Print a Runtime refusal at
+    // that boundary, while preserving the fixed errors for malformed replies.
+    fn report_http_error(&self, reason: Cow<'static, str>) -> &'static str {
+        match self.checked_http_error(reason) {
+            Cow::Borrowed(reason) => reason,
+            Cow::Owned(reason) => {
+                eprintln!("{reason}");
+                "fixture HTTP request was refused"
+            }
+        }
     }
 
     /// Seed through the production Runtime provider route. Runtime owns the
     /// stored representation; the guest later reads it using its own grant.
-    pub fn seed_read_files(&self) -> Result<()> {
+    pub fn seed_read_files(&self) -> HttpResult<()> {
         let mut files: Vec<_> = [GRANTED_READ_RESOURCE, SIBLING_READ_RESOURCE]
             .iter()
             .map(|resource| {
@@ -534,17 +561,19 @@ impl Controller {
             ));
         }
         for (resource, content) in files {
-            let response = self.call(
-                "POST",
-                "/api/provider/localhost/write",
-                &json!({
-                    "path": resource,
-                    "content": content,
-                    "append": false
-                }),
-            )?;
+            let response = self
+                .shell_json(
+                    "POST",
+                    "/api/provider/localhost/write",
+                    &json!({
+                        "path": resource,
+                        "content": content,
+                        "append": false
+                    }),
+                )
+                .map_err(|reason| self.checked_http_error(reason))?;
             if response["status"] != "ok" {
-                return Err("Runtime could not seed the fixture file");
+                return Err("Runtime could not seed the fixture file".into());
             }
         }
         Ok(())
@@ -885,7 +914,7 @@ impl Controller {
         let attached = shell_attach(self.port, &secret, "client")?;
         let bearer_index = self.remember_client_bearer(&attached)?;
         let info = self.exchange(bearer_index, "GET", "/api/session", None, &Value::Null)?;
-        let info = require_json(info)?;
+        let info = require_json(info).map_err(|reason| self.report_http_error(reason))?;
         if field(&info, "session_type")? != "capsule" {
             return Err("fixture client attach returned the wrong session type");
         }
@@ -982,7 +1011,7 @@ impl Controller {
             None,
             &Value::Null,
         )?;
-        let status = require_json(status)?;
+        let status = require_json(status).map_err(|reason| self.report_http_error(reason))?;
         let capability = self.remember_capability(&status)?;
         Ok(SessionGrant {
             session_id: pending_session,
@@ -1008,7 +1037,7 @@ impl Controller {
                 "reason": reason
             }),
         )?;
-        require_json(response)
+        require_json(response).map_err(|reason| self.report_http_error(reason))
     }
 
     /// Write one file with the session grant. The resource is the granted path.
@@ -1030,7 +1059,7 @@ impl Controller {
                 "append": false
             }),
         )?;
-        let body = require_json(response)?;
+        let body = require_json(response).map_err(|reason| self.report_http_error(reason))?;
         if body["status"] != "ok" {
             return Err("granted write did not succeed");
         }
@@ -1122,7 +1151,9 @@ impl Controller {
             &json!({ "path": resource, "encoding": "utf8" }),
         )?;
         match response.status {
-            200 => Ok(ProviderReply::Granted(require_json(response)?)),
+            200 => Ok(ProviderReply::Granted(
+                require_json(response).map_err(|reason| self.report_http_error(reason))?,
+            )),
             403 => Ok(ProviderReply::Refused {
                 status: 403,
                 text: response.text,
@@ -1189,6 +1220,7 @@ impl Controller {
             capability,
             body,
         )
+        .map_err(|reason| self.report_http_error(reason))
     }
 
     /// Exercise the caller's actual census wiring with one shell-owned pending
@@ -1249,7 +1281,8 @@ impl Controller {
                     return Err("capture must be a regular file");
                 }
                 let bytes = fs::read(path).map_err(|_| "could not read capture")?;
-                self.check_bytes(&bytes, surface)?;
+                self.check_bytes(&bytes, surface)
+                    .inspect_err(|_| home.withhold_serve_stdout())?;
             }
         }
         Ok(())
@@ -1709,7 +1742,10 @@ fn shell_attach(port: u16, secret: &str, scope: &str) -> Result<Value> {
     .map_err(|_| failed)?;
     let response = match require_json(response) {
         Ok(value) => value,
-        Err(reason) => return Err(attach_body_error(scope, reason)),
+        Err(Cow::Owned(_)) => {
+            return Err(attach_body_error(scope, "fixture HTTP request was refused"))
+        }
+        Err(Cow::Borrowed(reason)) => return Err(attach_body_error(scope, reason)),
     };
     let token = field(&response, "token").map_err(|_| no_token)?;
     if !header_token(token) {
@@ -1751,11 +1787,15 @@ enum ProviderReply {
     Refused { status: u16, text: String },
 }
 
-fn require_json(response: FixtureResponse) -> Result<Value> {
-    if response.status != 200 {
-        return Err("fixture HTTP request was refused");
+fn refusal(status: u16, text: &str) -> Cow<'static, str> {
+    format!("fixture HTTP refused: status {status}: {text}").into()
+}
+
+fn require_json(response: FixtureResponse) -> HttpResult<Value> {
+    if !(200..300).contains(&response.status) {
+        return Err(refusal(response.status, &response.text));
     }
-    response.json.ok_or("invalid fixture response JSON")
+    response.json.ok_or("invalid fixture response JSON".into())
 }
 
 fn seeded_bytes() -> Result<&'static str> {
@@ -1888,7 +1928,7 @@ fn http(
     token: Option<&str>,
     capability: Option<&str>,
     body: &Value,
-) -> Result<FixtureResponse> {
+) -> HttpResult<FixtureResponse> {
     let bound = Duration::from_secs(2);
     let started = Instant::now();
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
@@ -1905,13 +1945,13 @@ fn http(
     let mut head = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n", body.len());
     if let Some(token) = token {
         if !header_token(token) {
-            return Err("invalid fixture authorization header");
+            return Err("invalid fixture authorization header".into());
         }
         head.push_str(&format!("Authorization: Bearer {token}\r\n"));
     }
     if let Some(capability) = capability {
         if !header_token(capability) {
-            return Err("invalid fixture authorization header");
+            return Err("invalid fixture authorization header".into());
         }
         head.push_str(&format!("X-Capability-Token: {capability}\r\n"));
     }
@@ -1938,13 +1978,13 @@ fn http(
         }
         bytes.extend_from_slice(&chunk[..size]);
         if bytes.len() > 1024 * 1024 {
-            return Err("fixture HTTP response exceeded size bound");
+            return Err("fixture HTTP response exceeded size bound".into());
         }
     }
     response_json(&bytes)
 }
 
-fn response_json(bytes: &[u8]) -> Result<FixtureResponse> {
+fn response_json(bytes: &[u8]) -> HttpResult<FixtureResponse> {
     let split = bytes
         .windows(4)
         .position(|b| b == b"\r\n\r\n")
@@ -1955,28 +1995,23 @@ fn response_json(bytes: &[u8]) -> Result<FixtureResponse> {
     let status_line = lines.next().ok_or("fixture response lacks HTTP headers")?;
     let mut parts = status_line.split(' ');
     if parts.next() != Some("HTTP/1.1") {
-        return Err("fixture HTTP request was refused");
+        return Err("fixture HTTP request was refused".into());
     }
     let status = parts
         .next()
         .and_then(|code| code.parse::<u16>().ok())
         .ok_or("fixture HTTP request was refused")?;
-    // A refusal other than the plain-text capability 403 keeps the old reason
-    // before framing, so a redirect cannot be read as a body.
-    if status != 200 && status != 403 {
-        return Err("fixture HTTP request was refused");
-    }
     let mut length = None;
     for line in lines {
         let (name, value) = line
             .split_once(':')
             .ok_or("invalid fixture response header")?;
         if name.eq_ignore_ascii_case("transfer-encoding") {
-            return Err("unsupported fixture response encoding");
+            return Err("unsupported fixture response encoding".into());
         }
         if name.eq_ignore_ascii_case("content-length") {
             if length.is_some() {
-                return Err("repeated fixture response length");
+                return Err("repeated fixture response length".into());
             }
             length = Some(
                 value
@@ -1987,8 +2022,11 @@ fn response_json(bytes: &[u8]) -> Result<FixtureResponse> {
         }
     }
     let body = &bytes[split + 4..];
-    if length != Some(body.len()) {
-        return Err("fixture response length mismatch");
+    let success = (200..300).contains(&status);
+    // Success and capability replies require a length. For other refusals,
+    // connection close can delimit the diagnostic. Always check a stated length.
+    if (success || status == 403 || length.is_some()) && length != Some(body.len()) {
+        return Err("fixture response length mismatch".into());
     }
     let text = std::str::from_utf8(body)
         .map_err(|_| "invalid fixture response text")?
@@ -1999,6 +2037,9 @@ fn response_json(bytes: &[u8]) -> Result<FixtureResponse> {
             text,
             json: None,
         });
+    }
+    if !success {
+        return Err(refusal(status, &text));
     }
     let json = serde_json::from_slice(body).map_err(|_| "invalid fixture response JSON")?;
     Ok(FixtureResponse {
@@ -2323,6 +2364,10 @@ mod tests {
             "Capability denied: wrong capsule: expected a, got b"
         );
         assert!(denied.json.is_none(), "plain-text 403 is not a JSON body");
+        assert_eq!(
+            require_json(denied).unwrap_err(),
+            "fixture HTTP refused: status 403: Capability denied: wrong capsule: expected a, got b"
+        );
         let looking = response_json(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\n\r\n{}")
             .expect("a JSON-looking 403 stays a refusal");
         assert_eq!(looking.status, 403, "a JSON-looking 403 stays a refusal");
@@ -2332,43 +2377,79 @@ mod tests {
         );
         assert_eq!(
             response_json(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 1\r\n\r\n{}"),
-            Err("fixture response length mismatch"),
+            Err("fixture response length mismatch".into()),
             "plain-text 403 keeps the framed length check"
         );
         assert_eq!(
             response_json(
                 b"HTTP/1.1 403 Forbidden\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n"
             ),
-            Err("unsupported fixture response encoding"),
+            Err("unsupported fixture response encoding".into()),
             "plain-text 403 keeps the framed encoding check"
         );
         assert_eq!(
             response_json(b"HTTP/1.1 302 Found\r\nLocation: https://example.invalid\r\n\r\n"),
-            Err("fixture HTTP request was refused"),
+            Err("fixture HTTP refused: status 302: ".into()),
             "a redirect is a refusal"
         );
         assert_eq!(
             response_json(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n{}"),
-            Err("fixture response length mismatch"),
+            Err("fixture response length mismatch".into()),
             "a short body keeps the length check"
         );
         assert_eq!(
             response_json(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}"),
-            Err("repeated fixture response length"),
+            Err("repeated fixture response length".into()),
             "a repeated length keeps its own reason"
         );
         assert_eq!(
             response_json(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"),
-            Err("unsupported fixture response encoding"),
+            Err("unsupported fixture response encoding".into()),
             "chunked encoding keeps its own reason"
         );
         assert_eq!(
             response_json(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx"),
-            Err("invalid fixture response JSON"),
+            Err("invalid fixture response JSON".into()),
             "a success body must be JSON"
         );
         assert!(require_success(&json!({"success":false})).is_err());
         assert!(require_success(&json!({})).is_err());
+    }
+
+    #[test]
+    fn http_refusal_keeps_the_runtime_sentence() {
+        let refused = framed("503 Service Unavailable", "Local apps did not start.");
+        let expected = "fixture HTTP refused: status 503: Local apps did not start.";
+        assert_eq!(response_json(&refused).unwrap_err(), expected);
+        assert_eq!(
+            response_json(b"HTTP/1.1 503 Unavailable\r\n\r\nLocal apps did not start.")
+                .unwrap_err(),
+            expected
+        );
+        assert_eq!(
+            response_json(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 3\r\n\r\n{}").unwrap_err(),
+            "fixture response length mismatch"
+        );
+    }
+
+    #[test]
+    fn seed_refusal_keeps_the_runtime_sentence() {
+        let refused = framed("503 Service Unavailable", "Local apps did not start.");
+        with_frames(vec![refused], |port| {
+            assert_eq!(
+                idle_controller(port).seed_read_files().unwrap_err(),
+                "fixture HTTP refused: status 503: Local apps did not start."
+            );
+        });
+        with_frames(
+            vec![framed("503 Service Unavailable", "shell-bearer")],
+            |port| {
+                assert_eq!(
+                    idle_controller(port).seed_read_files().unwrap_err(),
+                    "fixture credential detected: printed journey"
+                );
+            },
+        );
     }
 
     fn framed(status: &str, body: &str) -> Vec<u8> {

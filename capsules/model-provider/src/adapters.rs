@@ -75,25 +75,27 @@ fn backend_client_with_socket(
     timeout_ms: u64,
     unix_socket: Option<&str>,
 ) -> std::result::Result<reqwest::Client, AdapterFault> {
-    let mut builder = reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .use_preconfigured_tls(crate::outbound_tls::outbound_https_config())
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_millis(BACKEND_CONNECT_TIMEOUT_MS))
         .timeout(Duration::from_millis(timeout_ms));
-    if let Some(path) = unix_socket {
+    let builder = if let Some(path) = unix_socket {
         #[cfg(unix)]
         {
-            builder = builder.unix_socket(path);
+            builder.unix_socket(path)
         }
         #[cfg(not(unix))]
         {
             let _ = path;
             return Err(AdapterFault::transport(
                 "model backend transport was interrupted",
-                "Unix socket transport is unavailable on this platform".into(),
+                "Unix socket transport is unavailable on this platform",
             ));
         }
-    }
+    } else {
+        builder
+    };
     builder.build().map_err(|err| {
         AdapterFault::transport(
             "model backend transport was interrupted",
@@ -610,8 +612,14 @@ impl LiveAdapterExecutor {
         self.local_llama.close_offer(offer_id).await
     }
 
-    pub(crate) async fn update_local_model_sockets(&self, sockets: BTreeMap<String, String>) {
-        self.local_llama.update_runtime_sockets(sockets).await;
+    pub(crate) async fn update_local_model_sockets(
+        &self,
+        sockets: BTreeMap<String, String>,
+        aliases: BTreeMap<String, String>,
+    ) {
+        self.local_llama
+            .update_runtime_sockets(sockets, aliases)
+            .await;
     }
 
     #[cfg(test)]
@@ -625,13 +633,14 @@ impl LiveAdapterExecutor {
         updates: mpsc::Sender<WorkerUpdate>,
         sockets: BTreeMap<String, String>,
     ) -> Self {
-        Self::new_with_runtime_sockets(runtime, updates, sockets, None)
+        Self::new_with_runtime_sockets(runtime, updates, sockets, BTreeMap::new(), None)
     }
 
     pub(crate) fn new_with_runtime_sockets(
         runtime: Handle,
         updates: mpsc::Sender<WorkerUpdate>,
         sockets: BTreeMap<String, String>,
+        aliases: BTreeMap<String, String>,
         hosted_socket: Option<String>,
     ) -> Self {
         Self {
@@ -639,7 +648,7 @@ impl LiveAdapterExecutor {
             updates,
             workers: Arc::new(Mutex::new(BTreeMap::new())),
             next_generation: Arc::new(AtomicU64::new(1)),
-            local_llama: LocalLlamaEngines::with_runtime_sockets(sockets),
+            local_llama: LocalLlamaEngines::with_runtime_sockets(sockets, aliases),
             hosted_socket,
         }
     }
@@ -1767,6 +1776,24 @@ async fn run_local_text_worker_with_timing(
     task: &mut LocalTextWorkerTask,
     timing: Option<&LocalTiming>,
 ) -> std::result::Result<ReconcileResult, AdapterFault> {
+    // Keep the execution permit until exit classification has consumed the cause.
+    let mut local_run = None;
+    let result = run_local_text_worker_run(task, timing, &mut local_run).await;
+    let exit_fault = match local_run.as_ref() {
+        Some(run) => run.exit_fault().await,
+        None => None,
+    };
+    match (result, exit_fault) {
+        (Err(_), Some(fault)) => Err(map_local_llama_fault(fault)),
+        (result, _) => result,
+    }
+}
+
+async fn run_local_text_worker_run(
+    task: &mut LocalTextWorkerTask,
+    timing: Option<&LocalTiming>,
+    local_run: &mut Option<LocalRun>,
+) -> std::result::Result<ReconcileResult, AdapterFault> {
     if !matches!(&task.backend, LocalTextBackend::LocalLlama { .. }) {
         require_external_http_containment(task.hosted_socket.as_deref())?;
     }
@@ -1776,9 +1803,6 @@ async fn run_local_text_worker_with_timing(
     )
     .then(HostedBackendReport::default);
     let mut local_socket = None;
-    // Holds the local execution slot and its memory pressure watch until this
-    // run ends; dropping it arms the engine's idle release.
-    let mut local_run = None;
     let (api_url, api_key, body, private_endpoint, context_window_tokens) = match &task.backend {
         LocalTextBackend::OpenRouterDecisions {
             api_url,
@@ -1842,6 +1866,9 @@ async fn run_local_text_worker_with_timing(
             settings,
             requested_output_tokens,
         } => {
+            if engine.sha256.is_empty() || model.sha256.is_empty() {
+                return Err(map_local_llama_fault(LocalLlamaFault::Failed));
+            }
             let run = tokio::select! {
                 biased;
                 _ = task.cancel_rx.wait_for(|cancelled| *cancelled) => {
@@ -1858,8 +1885,6 @@ async fn run_local_text_worker_with_timing(
             let endpoint = engines
                 .endpoint_with_timeout(
                     offer_id,
-                    engine,
-                    model,
                     settings,
                     remaining_run_timeout(task.deadline_ms)?,
                     Some(&mut task.cancel_rx),
@@ -2057,7 +2082,7 @@ async fn run_local_text_worker_with_timing(
                         return stop_text_worker_for_memory_pressure(&task.backend).await;
                     }
                     flushed = flush_local_text_delta(&task.offer, &task.run_id, task.generation,
-                        &task.updates, &mut stream_state.delta_buffer, timing) => flushed?,
+                        &task.updates, &mut stream_state.delta_buffer, timing) => local_text_delta_flush_result(flushed, local_run.as_ref()).await?,
                 }
                 timed_flushes += 1;
                 continue;
@@ -2151,7 +2176,7 @@ async fn run_local_text_worker_with_timing(
                                     &task.updates,
                                     &mut stream_state.delta_buffer,
                                     timing,
-                                ) => flushed?,
+                                ) => local_text_delta_flush_result(flushed, local_run.as_ref()).await?,
                             }
                         }
                     }
@@ -2201,7 +2226,7 @@ async fn run_local_text_worker_with_timing(
             &task.updates,
             &mut stream_state.delta_buffer,
             timing,
-        ) => flushed?,
+        ) => local_text_delta_flush_result(flushed, local_run.as_ref()).await?,
     }
     let output = json!({
         "schema": RUN_OUTPUT_TEXT_SCHEMA,
@@ -2375,6 +2400,14 @@ fn map_local_llama_fault(fault: LocalLlamaFault) -> AdapterFault {
             "model backend timed out",
             "local llama engine health deadline expired",
         ),
+        LocalLlamaFault::UserNamespacesRestricted { apparmor } => AdapterFault::backend_failed(
+            if apparmor {
+                "Ubuntu 24.04 AppArmor restricts unprivileged user namespaces. Ask your operator to allow them for Runtime. See docs/MODEL_PROVIDER.md."
+            } else {
+                "Linux restricts unprivileged user namespaces. Ask your operator to allow them for Runtime. See docs/MODEL_PROVIDER.md."
+            },
+            "local llama engine host namespace policy refused isolation",
+        ),
         LocalLlamaFault::StartFailed => AdapterFault::backend_failed(
             "The local model engine could not start. Check its installation and try again.",
             "local llama engine could not start",
@@ -2423,7 +2456,11 @@ async fn stop_text_worker_for_memory_pressure(
         engines, offer_id, ..
     } = backend
     {
-        if engines.close_offer(offer_id).await.is_ok() {
+        if engines
+            .close_offer_reason(offer_id, "pressure")
+            .await
+            .is_ok()
+        {
             return Err(map_local_llama_fault(
                 LocalLlamaFault::StoppedForMemoryPressure,
             ));
@@ -2586,6 +2623,24 @@ fn local_text_chunk_end(text: &str, limit: u64) -> std::result::Result<usize, Ad
         ));
     }
     Ok(low)
+}
+
+/// An acknowledgement can fail when release closes the engine. Wait for the
+/// release owner to publish its cause before returning that failure.
+async fn local_text_delta_flush_result(
+    result: std::result::Result<(), AdapterFault>,
+    local_run: Option<&LocalRun>,
+) -> std::result::Result<(), AdapterFault> {
+    match result {
+        Err(fault) => {
+            let cause = match local_run {
+                Some(run) => run.exit_fault().await,
+                None => None,
+            };
+            Err(cause.map(map_local_llama_fault).unwrap_or(fault))
+        }
+        Ok(()) => Ok(()),
+    }
 }
 
 async fn flush_local_text_delta(
@@ -3775,6 +3830,186 @@ mod tests {
         }
     }
 
+    #[test]
+    fn user_namespace_refusals_round_trip_to_safe_recovery_text() {
+        use elastos_common::local_engine::StartRefusal;
+        for apparmor in [true, false] {
+            let fault = LocalLlamaFault::UserNamespacesRestricted { apparmor };
+            let mut refusal = StartRefusal::from(fault);
+            // Runtime logs retain the child identity; Assistant uses only the typed fault.
+            refusal.refusal.push_str(" (child pid 123)");
+            let json = serde_json::to_vec(&refusal).unwrap();
+            let decoded: StartRefusal = serde_json::from_slice(&json).unwrap();
+            assert_eq!(decoded.fault, Some(fault));
+            let error = map_local_llama_fault(decoded.fault.unwrap()).error;
+            assert_eq!(error.class, ErrorClass::BackendFailed);
+            assert!(error.message.contains("unprivileged user namespaces"));
+            assert_eq!(error.message.contains("Ubuntu 24.04 AppArmor"), apparmor);
+            assert!(error.message.contains("docs/MODEL_PROVIDER.md"));
+            assert!(!error.message.contains("child pid"));
+            assert!(!error.message.contains("Check its installation"));
+            assert_eq!(error.message.trim(), error.message);
+            assert!(error.message.len() <= 160);
+            crate::journal::validate_run_error(&error).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn broker_refusals_reach_run_errors_with_recovery_and_byte_counts() {
+        use elastos_common::local_engine::StartRefusal;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (fault, code) in [
+            (
+                LocalLlamaFault::MemoryUnavailable {
+                    available: 2 << 30,
+                    required: 5 << 30,
+                },
+                "model_memory_unavailable",
+            ),
+            (
+                LocalLlamaFault::MemoryObservationUnavailable,
+                "model_memory_observation_unavailable",
+            ),
+            (
+                LocalLlamaFault::MemoryPressureCritical,
+                "model_memory_unavailable",
+            ),
+            (
+                serde_json::from_value(
+                    json!({"code": "user_namespaces_restricted", "apparmor": true}),
+                )
+                .unwrap(),
+                "backend_failed",
+            ),
+            (
+                serde_json::from_value(
+                    json!({"code": "user_namespaces_restricted", "apparmor": false}),
+                )
+                .unwrap(),
+                "backend_failed",
+            ),
+        ] {
+            let root = tempfile::tempdir_in("/tmp").unwrap();
+            let socket = root.path().join("broker.sock");
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let body = serde_json::to_vec(&StartRefusal::from(fault)).unwrap();
+            let broker = tokio::spawn(async move {
+                for release in [false, true] {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        request.push(stream.read_u8().await.unwrap());
+                    }
+                    let headers = String::from_utf8(request).unwrap();
+                    if release {
+                        assert!(headers.starts_with("POST /release "));
+                        let length = headers
+                            .lines()
+                            .find_map(|line| {
+                                line.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|value| value.trim().parse::<usize>().unwrap())
+                            })
+                            .unwrap();
+                        let mut bytes = vec![0; length];
+                        stream.read_exact(&mut bytes).await.unwrap();
+                        assert_eq!(
+                            serde_json::from_slice::<Value>(&bytes).unwrap()["reason"],
+                            "fault"
+                        );
+                        stream
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                            .await
+                            .unwrap();
+                    } else {
+                        assert!(headers.starts_with("GET /v1/models "));
+                        stream.write_all(format!("HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes()).await.unwrap();
+                        stream.write_all(&body).await.unwrap();
+                    }
+                }
+            });
+            let engines = crate::local_llama::LocalLlamaEngines::with_runtime_sockets(
+                std::collections::BTreeMap::from([(
+                    "local-text".into(),
+                    socket.to_string_lossy().into_owned(),
+                )]),
+                std::collections::BTreeMap::from([("local-text".into(), "runtime-alias".into())]),
+            )
+            .with_memory_pressure(
+                || crate::local_memory::MemoryPressure::NotReported,
+                Duration::from_secs(60),
+            );
+            let (updates, _receive) = mpsc::channel(1);
+            let (_cancel, cancel_rx) = watch::channel(false);
+            let mut task = LocalTextWorkerTask {
+                request_id: "memory-request".into(),
+                hosted_socket: None,
+                run_id: "memory-run".into(),
+                generation: 1,
+                backend: LocalTextBackend::LocalLlama {
+                    engines: engines.clone(),
+                    offer_id: "local-text".into(),
+                    engine: LocalArtifactConfig {
+                        path: "runtime-owned-engine".into(),
+                        sha256: "runtime-owned".into(),
+                    },
+                    model: LocalArtifactConfig {
+                        path: "runtime-owned-weight".into(),
+                        sha256: "runtime-owned".into(),
+                    },
+                    settings: LocalLlamaSettings {
+                        context_size: 256,
+                        parallel: 1,
+                        threads: 1,
+                        batch_threads: 1,
+                        gpu_layers: 0,
+                        health_timeout_ms: 5000,
+                        shutdown_timeout_ms: 1000,
+                        enable_thinking: false,
+                    },
+                    requested_output_tokens: None,
+                },
+                offer: offer(),
+                deadline_ms: now_ms().saturating_add(5000),
+                messages: vec![json!({"role":"user","content":"hello"})],
+                cancel_rx,
+                updates,
+            };
+            let error = run_local_text_worker_inner(&mut task)
+                .await
+                .unwrap_err()
+                .error;
+            assert_eq!(error.code, code);
+            if code == "backend_failed" {
+                assert_eq!(error.class, ErrorClass::BackendFailed);
+                assert!(error.message.contains("user namespaces"));
+                assert!(error.message.contains("docs/MODEL_PROVIDER.md"));
+                let apparmor = serde_json::to_value(fault).unwrap()["apparmor"]
+                    .as_bool()
+                    .unwrap();
+                assert_eq!(error.message.contains("Ubuntu 24.04 AppArmor"), apparmor);
+                assert!(!error.message.contains("Check its installation"));
+                assert!(!error.message.contains("child pid"));
+                crate::journal::validate_run_error(&error).unwrap();
+            } else {
+                assert_eq!(error.class, ErrorClass::ContextRejected);
+            }
+            if matches!(fault, LocalLlamaFault::MemoryUnavailable { .. }) {
+                assert!(
+                    error.message.contains("5 GB") && error.message.contains("2 GB"),
+                    "{}",
+                    error.message
+                );
+            }
+            assert!(!engines.retains_artifacts().await);
+            tokio::time::timeout(Duration::from_secs(5), broker)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn local_engine_start_failure_explains_install_recovery_and_reaps_child() {
@@ -3786,7 +4021,14 @@ mod tests {
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
         let root = std::fs::canonicalize(root).unwrap();
         let (engine_path, model_path, events) = write_fake_llama_server(&root, "loader_failure");
-        let engines = LocalLlamaEngines::default();
+        let engines = crate::local_llama::fixture_engines(&LocalArtifactConfig {
+            path: model_path.to_string_lossy().into_owned(),
+            sha256: sha256_file(&model_path),
+        })
+        .with_memory_pressure(
+            || crate::local_memory::MemoryPressure::Normal,
+            Duration::from_secs(1),
+        );
         let (update_tx, mut update_rx) = mpsc::channel(1);
         let (_cancel_tx, cancel_rx) = watch::channel(false);
         let mut task = LocalTextWorkerTask {
@@ -3824,10 +4066,14 @@ mod tests {
             updates: update_tx,
         };
 
-        let error = run_local_text_worker_inner(&mut task)
-            .await
-            .unwrap_err()
-            .error;
+        // A failed release must retain the startup cause and ownership. Wait
+        // for the engine's own failure signal rather than a startup delay.
+        std::fs::write(model_path.with_extension("release-error"), b"refuse").unwrap();
+        let (result, ()) = tokio::join!(
+            run_local_text_worker_inner(&mut task),
+            fake_engine_event(&events, "loader_failure"),
+        );
+        let error = result.unwrap_err().error;
         assert_eq!(error.class, ErrorClass::BackendFailed);
         assert_eq!(error.code, "backend_failed");
         assert_eq!(
@@ -3839,9 +4085,14 @@ mod tests {
             .unwrap()
             .contains("loader_failure"));
         assert!(update_rx.try_recv().is_err());
+        assert!(engines.retains_artifacts().await);
+        std::fs::remove_file(model_path.with_extension("release-error")).unwrap();
         engines.shutdown().await.unwrap();
         assert!(!engines.retains_artifacts().await);
     }
+
+    #[cfg(unix)]
+    const FAKE_ENGINE_HANG_GUARD: Duration = Duration::from_secs(60);
 
     #[cfg(unix)]
     fn fake_engine(
@@ -3892,14 +4143,14 @@ mod tests {
                     threads: 1,
                     batch_threads: 1,
                     gpu_layers: 0,
-                    health_timeout_ms: 30_000,
-                    shutdown_timeout_ms: 5_000,
+                    health_timeout_ms: FAKE_ENGINE_HANG_GUARD.as_millis() as u64,
+                    shutdown_timeout_ms: 15_000,
                     enable_thinking: false,
                 },
                 requested_output_tokens: None,
             },
             offer: offer(),
-            deadline_ms: now_ms().saturating_add(30_000),
+            deadline_ms: now_ms().saturating_add(90_000),
             messages: vec![json!({"role": "user", "content": prompt})],
             cancel_rx,
             updates: update_tx,
@@ -3929,7 +4180,7 @@ mod tests {
 
     #[cfg(unix)]
     async fn fake_engine_event(events: &std::path::Path, event: &str) {
-        let deadline = Instant::now() + crate::test_support::FIXTURE_EVENT_TIMEOUT;
+        let deadline = Instant::now() + FAKE_ENGINE_HANG_GUARD;
         while !std::fs::read_to_string(events)
             .unwrap_or_default()
             .lines()
@@ -3937,10 +4188,33 @@ mod tests {
         {
             assert!(
                 Instant::now() < deadline,
-                "missing fake engine event {event}"
+                "missing fake engine event {event}; recorded events: {}",
+                std::fs::read_to_string(events).unwrap_or_default()
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    #[cfg(unix)]
+    async fn run_until_event_then(
+        task: &mut LocalTextWorkerTask,
+        updates: &mut mpsc::Receiver<WorkerUpdate>,
+        events: &std::path::Path,
+        event: &str,
+        action: impl FnOnce(),
+    ) -> std::result::Result<ReconcileResult, AdapterFault> {
+        let mut run = std::pin::pin!(run_applied(task, updates));
+        tokio::select! {
+            result = &mut run => panic!(
+                "run finished before fake engine event {event}: {result:?}; recorded events: {}",
+                std::fs::read_to_string(events).unwrap_or_default(),
+            ),
+            () = fake_engine_event(events, event) => {},
+        }
+        action();
+        tokio::time::timeout(FAKE_ENGINE_HANG_GUARD, run)
+            .await
+            .expect("run did not stop within hang guard")
     }
 
     #[cfg(unix)]
@@ -3958,6 +4232,184 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn local_engine_start_failure_survives_failed_cleanup() {
+        let root = tempfile::tempdir().unwrap();
+        let engines = LocalLlamaEngines::with_runtime_sockets(
+            std::collections::BTreeMap::from([(
+                "local-text".into(),
+                root.path()
+                    .join("absent.sock")
+                    .to_string_lossy()
+                    .into_owned(),
+            )]),
+            std::collections::BTreeMap::from([("local-text".into(), "fixture-alias".into())]),
+        )
+        .with_memory_pressure(
+            || crate::local_memory::MemoryPressure::Normal,
+            Duration::from_secs(1),
+        );
+        let artifact = LocalArtifactConfig {
+            path: "unused".into(),
+            sha256: "unused".into(),
+        };
+        let (mut task, _cancel, _updates) =
+            fake_engine_task(&engines, &artifact, &artifact, "hello");
+        let error = run_local_text_worker_inner(&mut task)
+            .await
+            .unwrap_err()
+            .error;
+        assert_eq!(
+            error.message,
+            "The local model engine could not start. Check its installation and try again."
+        );
+        assert!(engines.retains_artifacts().await);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn r12_critical_pressure_start_release_failure_keeps_settlement_unknown() {
+        let root = tempfile::tempdir().unwrap();
+        let engines = LocalLlamaEngines::with_runtime_sockets(
+            std::collections::BTreeMap::from([(
+                "local-text".into(),
+                root.path()
+                    .join("absent.sock")
+                    .to_string_lossy()
+                    .into_owned(),
+            )]),
+            std::collections::BTreeMap::from([("local-text".into(), "fixture-alias".into())]),
+        )
+        .with_memory_pressure(
+            || crate::local_memory::MemoryPressure::Critical,
+            Duration::from_millis(1),
+        );
+        let artifact = LocalArtifactConfig {
+            path: "unused".into(),
+            sha256: "unused".into(),
+        };
+        let (mut task, _cancel, _updates) =
+            fake_engine_task(&engines, &artifact, &artifact, "hello");
+        let result = run_local_text_worker_inner(&mut task).await.unwrap();
+        let ReconcileResult::Terminal { status, error, .. } = result else {
+            panic!("expected terminal result")
+        };
+        assert_eq!(status, RunStatus::SettlementUnknown);
+        assert_eq!(error.unwrap().code, "settlement_unknown");
+        assert!(engines.retains_artifacts().await);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn s3_l_critical_pressure_while_loading_awaits_runtime_reap() {
+        use crate::local_memory::MemoryPressure;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn request(stream: &mut tokio::net::UnixStream) -> (String, Vec<u8>) {
+            let mut headers = Vec::new();
+            while !headers.ends_with(b"\r\n\r\n") {
+                headers.push(stream.read_u8().await.unwrap());
+            }
+            let headers = String::from_utf8(headers).unwrap();
+            let length = headers
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .map(|value| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap_or(0);
+            let mut body = vec![0; length];
+            stream.read_exact(&mut body).await.unwrap();
+            (headers, body)
+        }
+
+        static CRITICAL: AtomicBool = AtomicBool::new(false);
+        fn pressure() -> MemoryPressure {
+            if CRITICAL.load(Ordering::SeqCst) {
+                MemoryPressure::Critical
+            } else {
+                MemoryPressure::Normal
+            }
+        }
+        let (engine, model, _events) = fake_engine("loading-pressure", "timeout");
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = root.path().join("runtime.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let engines = LocalLlamaEngines::with_runtime_sockets(
+            std::collections::BTreeMap::from([(
+                "local-text".into(),
+                socket.to_string_lossy().into_owned(),
+            )]),
+            std::collections::BTreeMap::from([(
+                "local-text".into(),
+                "fixture-runtime-alias".into(),
+            )]),
+        )
+        .with_memory_pressure(pressure, Duration::from_millis(10));
+        let (loading_tx, loading_rx) = oneshot::channel();
+        let (releasing_tx, releasing_rx) = oneshot::channel();
+        let (reap_tx, reap_rx) = oneshot::channel();
+        let runtime = async {
+            let (mut loading, _) = listener.accept().await.unwrap();
+            let (headers, _) = request(&mut loading).await;
+            assert!(headers.starts_with("GET /v1/models "));
+            // Runtime has begun loading, but holds readiness until pressure stops it.
+            let mut child = tokio::process::Command::new("/bin/sleep")
+                .arg("3600")
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let pid = child.id().unwrap() as i32;
+            loading_tx.send(pid).unwrap();
+            let (mut release, _) = listener.accept().await.unwrap();
+            let (headers, body) = request(&mut release).await;
+            assert!(headers.starts_with("POST /release "));
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).unwrap()["reason"],
+                "pressure"
+            );
+            releasing_tx.send(()).unwrap();
+            reap_rx.await.unwrap();
+            child.kill().await.unwrap();
+            assert!(!process_exists(pid));
+            release
+                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        };
+        let (mut task, _cancel, mut updates) = fake_engine_task(&engines, &engine, &model, "hello");
+        let exercise = async {
+            let worker = run_applied(&mut task, &mut updates);
+            tokio::pin!(worker);
+            let pid = tokio::select! {
+                result = &mut worker => panic!("worker ended before loading: {result:?}"),
+                pid = loading_rx => pid.unwrap(),
+            };
+            CRITICAL.store(true, Ordering::SeqCst);
+            tokio::select! {
+                result = &mut worker => panic!("worker ended before Runtime reap: {result:?}"),
+                releasing = releasing_rx => releasing.unwrap(),
+            }
+            assert!(process_exists(pid));
+            // Poll the worker while Runtime holds the reap acknowledgement.
+            std::future::poll_fn(|cx| {
+                assert!(std::future::Future::poll(worker.as_mut(), cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            reap_tx.send(()).unwrap();
+            assert_eq!(
+                worker.await.unwrap_err().error.code,
+                "model_memory_critical"
+            );
+            assert!(!process_exists(pid));
+        };
+        tokio::join!(runtime, exercise);
+        assert!(!engines.retains_artifacts().await);
+    }
+
+    #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn critical_pressure_while_generating_stops_the_run_and_its_engine() {
         use crate::local_memory::MemoryPressure;
@@ -3969,17 +4421,40 @@ mod tests {
                 MemoryPressure::Warning
             }
         }
+        CRITICAL.store(false, Ordering::SeqCst);
         let (engine, model, events) = fake_engine("generation", "healthy");
-        let engines =
-            LocalLlamaEngines::default().with_memory_pressure(pressure, Duration::from_millis(10));
+        let signal_root = tempfile::tempdir_in("/tmp").unwrap();
+        let signal_path = signal_root.path().join("event.sock");
+        let signal = tokio::net::UnixDatagram::bind(&signal_path).unwrap();
+        std::fs::write(
+            std::path::Path::new(&model.path).with_extension("signal"),
+            signal_path.as_os_str().as_encoded_bytes(),
+        )
+        .unwrap();
+        let engines = crate::local_llama::fixture_engines(&model)
+            .with_memory_pressure(pressure, Duration::from_millis(10));
         // The engine keeps streaming for "stall" until its client goes away.
         let (mut task, _cancel_tx, mut updates) =
             fake_engine_task(&engines, &engine, &model, "stall");
-        let (result, ()) = tokio::join!(run_applied(&mut task, &mut updates), async {
+        // Warning pressure lets it load and enter generation before pressure rises.
+        let observe = async {
             // Warning pressure let it load and start generating.
-            fake_engine_event(&events, "request:stall").await;
+            let mut event = [0; 64];
+            let size = signal.recv(&mut event).await.unwrap();
+            assert_eq!(&event[..size], b"request:stall");
             CRITICAL.store(true, Ordering::SeqCst);
-        });
+            std::future::pending::<()>().await;
+        };
+        let result = tokio::time::timeout(FAKE_ENGINE_HANG_GUARD, async {
+            tokio::select! {
+                result = run_applied(&mut task, &mut updates) => result,
+                () = observe => unreachable!(),
+            }
+        })
+        .await
+        .expect("the signalled pressure stop must settle");
+        drop(signal);
+        std::fs::remove_file(signal_path).unwrap();
         let error = result.unwrap_err().error;
         assert_eq!(error.class, ErrorClass::BackendFailed);
         assert_eq!(error.code, "model_memory_critical");
@@ -3993,6 +4468,13 @@ mod tests {
         assert_eq!(pids.len(), 1);
         assert!(!process_exists(pids[0]));
         assert!(!engines.retains_artifacts().await);
+        assert_eq!(
+            std::fs::read_to_string(std::path::Path::new(&model.path).with_extension("releases"))
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            vec!["pressure"]
+        );
     }
 
     #[cfg(unix)]
@@ -4007,7 +4489,8 @@ mod tests {
                 MemoryPressure::Warning
             }
         }
-        let completed = |result: std::result::Result<ReconcileResult, AdapterFault>| {
+        CRITICAL.store(false, Ordering::SeqCst);
+        let completed = |result: &std::result::Result<ReconcileResult, AdapterFault>| {
             matches!(
                 result,
                 Ok(ReconcileResult::Terminal {
@@ -4017,13 +4500,14 @@ mod tests {
             )
         };
         let (engine, model, events) = fake_engine("interplay", "healthy");
-        let engines =
-            LocalLlamaEngines::default().with_memory_pressure(pressure, Duration::from_millis(10));
+        let engines = crate::local_llama::fixture_engines(&model)
+            .with_memory_pressure(pressure, Duration::from_millis(10));
 
         // Warning pressure: the run completes and its engine stays warm.
         let (mut task, _cancel_tx, mut updates) =
             fake_engine_task(&engines, &engine, &model, "hello");
-        assert!(completed(run_applied(&mut task, &mut updates).await));
+        let result = run_applied(&mut task, &mut updates).await;
+        assert!(completed(&result), "initial run: {result:?}");
         assert!(engines.retains_artifacts().await);
         let warm = fake_engine_pids(&events)[0];
 
@@ -4044,18 +4528,20 @@ mod tests {
         CRITICAL.store(false, Ordering::SeqCst);
         let (mut task, _cancel_tx, mut updates) =
             fake_engine_task(&engines, &engine, &model, "hello");
-        assert!(completed(run_applied(&mut task, &mut updates).await));
+        let result = run_applied(&mut task, &mut updates).await;
+        assert!(completed(&result), "run after memory stop: {result:?}");
         assert_eq!(fake_engine_pids(&events).len(), 2);
 
         // Stop and critical pressure at once: the person's Stop wins and
         // settles as an exact local cancellation.
         let (mut task, cancel_tx, mut updates) =
             fake_engine_task(&engines, &engine, &model, "stall");
-        let (result, ()) = tokio::join!(run_applied(&mut task, &mut updates), async {
-            fake_engine_event(&events, "request:stall").await;
-            CRITICAL.store(true, Ordering::SeqCst);
-            cancel_tx.send(true).unwrap();
-        });
+        let result =
+            run_until_event_then(&mut task, &mut updates, &events, "request:stall", || {
+                CRITICAL.store(true, Ordering::SeqCst);
+                cancel_tx.send(true).unwrap();
+            })
+            .await;
         let result = result.unwrap();
         assert!(pure_local_stop_result(&result));
         assert!(matches!(
@@ -4099,7 +4585,7 @@ mod tests {
             }
             std::future::pending().await
         };
-        tokio::time::timeout(crate::test_support::FIXTURE_EVENT_TIMEOUT, async {
+        tokio::time::timeout(FAKE_ENGINE_HANG_GUARD, async {
             tokio::select! {
                 result = run_local_text_worker_inner(task) => result,
                 never = hold => never,
@@ -4123,8 +4609,8 @@ mod tests {
         }
         // The engine sends one delta for "stall", then keeps the stream open.
         let (engine, model, events) = fake_engine("held-ack-critical", "stream_then_stall");
-        let engines =
-            LocalLlamaEngines::default().with_memory_pressure(pressure, Duration::from_millis(10));
+        let engines = crate::local_llama::fixture_engines(&model)
+            .with_memory_pressure(pressure, Duration::from_millis(10));
         let (mut task, _cancel_tx, mut updates) =
             fake_engine_task(&engines, &engine, &model, "stall");
         let result = run_holding_delta_ack(&mut task, &mut updates, || {
@@ -4142,6 +4628,42 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
+    async fn critical_pressure_engine_exit_uses_recorded_cause() {
+        let (engine, model, events) = fake_engine("pressure-exit", "stream_then_stall");
+        let engines = crate::local_llama::fixture_engines(&model);
+        let (mut task, _cancel_tx, mut updates) =
+            fake_engine_task(&engines, &engine, &model, "stall");
+        let release = async {
+            let update = updates.recv().await.unwrap();
+            let WorkerUpdate::Apply { acknowledge, .. } = update else {
+                panic!("expected the first text delta");
+            };
+            // Reap while the worker awaits its delta acknowledgement. When it
+            // resumes, the stream exit is ready before its next pressure tick.
+            engines
+                .close_offer_reason("local-text", "pressure")
+                .await
+                .unwrap();
+            acknowledge.send(WorkerApplyAck::Applied).unwrap();
+            std::future::pending::<()>().await;
+        };
+        let result = tokio::time::timeout(crate::test_support::FIXTURE_EVENT_TIMEOUT, async {
+            tokio::select! {
+                result = run_local_text_worker_inner(&mut task) => result,
+                () = release => unreachable!(),
+            }
+        })
+        .await
+        .expect("a reaped engine must settle its run");
+        assert_eq!(result.unwrap_err().error.code, "model_memory_critical");
+        assert!(!engines.retains_artifacts().await);
+        assert!(fake_engine_pids(&events)
+            .into_iter()
+            .all(|pid| !process_exists(pid)));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
     async fn stop_while_a_delta_awaits_its_acknowledgement_wins_over_critical_pressure() {
         use crate::local_memory::MemoryPressure;
         static CRITICAL: AtomicBool = AtomicBool::new(false);
@@ -4153,8 +4675,8 @@ mod tests {
             }
         }
         let (engine, model, events) = fake_engine("held-ack-stop", "stream_then_stall");
-        let engines =
-            LocalLlamaEngines::default().with_memory_pressure(pressure, Duration::from_millis(10));
+        let engines = crate::local_llama::fixture_engines(&model)
+            .with_memory_pressure(pressure, Duration::from_millis(10));
         let (mut task, cancel_tx, mut updates) =
             fake_engine_task(&engines, &engine, &model, "stall");
         // Stop and critical pressure arrive together; the person's Stop wins.

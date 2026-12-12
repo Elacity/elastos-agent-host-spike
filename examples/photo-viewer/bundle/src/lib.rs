@@ -32,7 +32,7 @@ pub use admit::{
     validate_content_stand_in, StandInDependencies, StandInResolveManifest,
 };
 pub use cid::cid_v1_raw_sha256;
-pub use claim::{Claim, SignedClaim, CLAIM_SCHEMA};
+pub use claim::{sign_bundle, verify_bundle_claim, Claim, SignedClaim, CLAIM_SCHEMA};
 pub use listing::{
     check_unique_under_case_folding, closure_cid, list_closure, listing_bytes, Entry,
     LISTING_SCHEMA,

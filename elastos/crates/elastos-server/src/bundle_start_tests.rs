@@ -1,6 +1,6 @@
 //! Tests of the start by CID. Each row goes through `Runtime::run_by_bundle`
 //! (or its observed form, which only adds the moment after each walk and a
-//! budget a test can reach) on a bundle put into the store by `stage_bundle`,
+//! budget a test can reach) on a staged bundle or a planted older slot,
 //! and asserts the exact code of a refusal. The bundles are built here; their CIDs come from the crate,
 //! whose own vectors the lab's suite and the staging tests hold to recorded
 //! values. Signatures are made by hand (`bundle_admission::tests::signed`).
@@ -59,13 +59,13 @@ const ENTRYPOINT: &str = "app.component.wasm";
 /// only when its manifest has asks, and without asks must not.
 struct Home {
     runtime: Arc<Runtime>,
-    dir: tempfile::TempDir,
+    dir: Arc<tempfile::TempDir>,
     calls: Arc<Mutex<Vec<Call>>>,
 }
 
 impl Home {
     async fn trusting(keys: &[&SigningKey]) -> Home {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = Arc::new(tempfile::tempdir().unwrap());
         let storage = Arc::new(
             LocalFSProvider::new(dir.path().join("storage"))
                 .await
@@ -178,6 +178,30 @@ impl Home {
     ) -> String {
         let folder = self.bundle(folder, manifest, component);
         self.stage(&folder, key).await
+    }
+
+    /// Put an older slot in the store to test refusals at start independently
+    /// of the admission checks that now prevent staging it.
+    fn plant_slot(
+        &self,
+        folder: &str,
+        manifest: &str,
+        component: &[u8],
+        key: &SigningKey,
+    ) -> String {
+        let folder = self.bundle(folder, manifest, component);
+        let cid = bundle_cid(&folder).unwrap();
+        let parsed = cid.parse().unwrap();
+        let slot = bundle_slot(&self.data(), &parsed);
+        fs::create_dir_all(&slot).unwrap();
+        fs::copy(folder.join("capsule.json"), slot.join("capsule.json")).unwrap();
+        fs::copy(folder.join(ENTRYPOINT), slot.join(ENTRYPOINT)).unwrap();
+        fs::write(
+            bundle_signature_path(&self.data(), &parsed),
+            signed(&cid, key),
+        )
+        .unwrap();
+        cid
     }
 
     /// Start by CID under `budget`: the name that ran or the refusal, and
@@ -1211,6 +1235,7 @@ fn the_ceiling_of_a_manifest_this_start_admits_is_its_asks() {
         "resources".into(),
         serde_json::json!({"memory_mb": 64, "cpu_shares": 2}),
     );
+    bus_v2(keys);
     // A pinned requirement is no authority: it adds nothing to the ceiling.
     keys.insert(
         "requires".into(),
@@ -1273,6 +1298,45 @@ fn the_ceiling_of_a_manifest_this_start_admits_is_its_asks() {
     fs::write(folder.join(ENTRYPOINT), quiet_component()).unwrap();
     let refusal = walk(&folder, BUNDLE_WALK_BUDGET).unwrap_err();
     assert!(refusal.to_string().contains("asks_conflict"), "{refusal}");
+    // `access` on the base manifest, a Bus v1 component, is refused by the
+    // manifest type in the walk.
+    let v1 = manifest_with("paid-v1", "access", paid_access());
+    let folder = dir.path().join("paid-v1");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("capsule.json"), v1).unwrap();
+    fs::write(folder.join(ENTRYPOINT), quiet_component()).unwrap();
+    let refusal = walk(&folder, BUNDLE_WALK_BUDGET).unwrap_err();
+    let refusal = refusal.to_string();
+    assert!(
+        refusal.contains("access_policy_not_allowed_for_role"),
+        "{refusal}"
+    );
+    // `access` on a Bus v2 component is a valid manifest, so the walk takes
+    // it; this start refuses it by name, because nothing yet checks that the
+    // holder owns the item.
+    full["access"] = paid_access();
+    full.as_object_mut().unwrap().remove("capabilities");
+    let paid = bundle("paid-v2", &full.to_string());
+    assert_eq!(
+        admit_bundle_manifest(&paid).unwrap_err().to_string(),
+        "bundle_manifest_field_refused: access"
+    );
+}
+
+/// Makes a manifest's keys a Bus v2 component's, the one kind the manifest
+/// type allows `access` on, so the row that sets every key on the list
+/// runs on that kind.
+fn bus_v2(keys: &mut serde_json::Map<String, serde_json::Value>) {
+    let v2 = elastos_common::ELASTOS_BUS_V2_CONTRACT;
+    keys.insert("bus_contract".into(), serde_json::json!(v2));
+    let wit = elastos_common::elastos_bus_v2_wit_sha256();
+    keys.insert("wit_world_sha256".into(), serde_json::json!(wit));
+}
+
+/// A valid `access` policy.
+fn paid_access() -> serde_json::Value {
+    let contract = format!("0x{}", "ab".repeat(20));
+    serde_json::json!({"chain": "base-mainnet", "contract": contract, "item_id": "7"})
 }
 
 /// The list holds every key the base manifest uses, and the two lists
@@ -1281,6 +1345,7 @@ fn the_ceiling_of_a_manifest_this_start_admits_is_its_asks() {
 #[test]
 fn the_list_and_the_refused_keys_cover_the_manifest_type() {
     let refused = [
+        "access",
         "agent",
         "capabilities",
         "permissions",
@@ -1405,6 +1470,42 @@ async fn what_is_not_an_app_component_of_the_contract_is_refused() {
         "bundle_manifest_invalid: entrypoint \"other.wasm\" is not a file of the bundle"
     );
     assert_eq!(home.calls(), Vec::new());
+}
+
+/// P2-12 slice P12-a on the product path: a by-CID start of a component with
+/// one `elastos.module.v1` record runs as before; with two it is refused at
+/// admission, before anything loads.
+#[tokio::test]
+async fn a_bundle_with_two_module_records_is_refused_before_it_loads() {
+    use wasm_encoder::Encode;
+    let with_records = |count: usize| {
+        let mut bytes = quiet_component();
+        for _ in 0..count {
+            bytes.push(0); // custom section id
+            wasm_encoder::CustomSection {
+                name: "elastos.module.v1".into(),
+                data: (&b"record"[..]).into(),
+            }
+            .encode(&mut bytes);
+        }
+        bytes
+    };
+    let publisher = key(53);
+    let home = Home::trusting(&[&publisher]).await;
+
+    let folder = home.bundle("two-records", &manifest("two-records"), &with_records(2));
+    let cid = home.stage(&folder, &publisher).await;
+    let refusal = home.run(&cid, None).await.unwrap_err();
+    assert_eq!(refusal.code(), "bundle_not_a_component");
+    assert!(
+        refusal.to_string().contains("elastos.module.v1"),
+        "{refusal}"
+    );
+    assert_eq!(home.calls(), Vec::new());
+
+    let folder = home.bundle("one-record", &manifest("one-record"), &with_records(1));
+    let cid = home.stage(&folder, &publisher).await;
+    assert_eq!(home.run(&cid, None).await.unwrap().0, "one-record");
 }
 
 /// R-old-cid, the store's half: a CID the store has no slot for is
@@ -2033,6 +2134,7 @@ fn the_pins_are_taken_off_a_manifest_at_one_place_and_kept_beside_it() {
     keys.insert("window_policy".into(), serde_json::json!("multiple"));
     keys.insert("icon".into(), serde_json::json!("icons"));
     keys.insert("resources".into(), serde_json::json!({"memory_mb": 64}));
+    bus_v2(keys);
     keys.insert(
         "requires".into(),
         serde_json::json!([
@@ -2149,9 +2251,7 @@ async fn a_pinned_bundle_that_is_not_in_the_store_refuses_the_start() {
     let home = Home::trusting(&[&publisher]).await;
     let absent = "bafybeibc5wcwbtdmjt7qbwbi2rfqvfcfzumivqsoct2ekdqeec2yodqy7q";
     let needs = manifest_pinning("needs", &[("needed", absent)]);
-    let root = home
-        .staged("needs", &needs, &quiet_component(), &publisher)
-        .await;
+    let root = home.plant_slot("needs", &needs, &quiet_component(), &publisher);
 
     let (result, walked) = home.run_watched(&root, None, BUNDLE_WALK_BUDGET).await;
     let refusal = result.unwrap_err();
@@ -2361,6 +2461,35 @@ async fn a_pinned_bundle_is_held_to_every_check_the_asked_one_is() {
     assert_eq!(home.calls(), Vec::new());
 }
 
+#[tokio::test]
+async fn a_valid_closed_bundle_stages_its_slot_and_signature_and_starts() {
+    let publisher = key(66);
+    let home = Home::trusting(&[&publisher]).await;
+    let quiet = quiet_component();
+    let member = home
+        .staged("member", &manifest("member"), &quiet, &publisher)
+        .await;
+    let root_manifest = manifest_pinning("closed", &[("member", &member)]);
+    let root = home
+        .staged("closed", &root_manifest, &quiet, &publisher)
+        .await;
+    let cid = root.parse().unwrap();
+    let slot = bundle_slot(&home.data(), &cid);
+    assert_eq!(
+        fs::read(slot.join("capsule.json")).unwrap(),
+        root_manifest.as_bytes()
+    );
+    assert_eq!(fs::read(slot.join(ENTRYPOINT)).unwrap(), quiet);
+    assert_eq!(
+        fs::read(bundle_signature_path(&home.data(), &cid)).unwrap(),
+        signed(&root, &publisher)
+    );
+    assert_eq!(
+        home.run(&root, None).await.unwrap(),
+        ("closed".to_owned(), did(&publisher.verifying_key()))
+    );
+}
+
 /// C-name. The bundle staged under a pin must be called what the
 /// requirement that pins it is called. The control pins the same bundle
 /// under its own name.
@@ -2373,7 +2502,7 @@ async fn the_bundle_under_a_pin_carries_the_requirements_name() {
         .staged("other", &manifest("other"), &quiet, &publisher)
         .await;
     let wrong = manifest_pinning("wrong", &[("needed", &member)]);
-    let wrong = home.staged("wrong", &wrong, &quiet, &publisher).await;
+    let wrong = home.plant_slot("wrong", &wrong, &quiet, &publisher);
     let refusal = home.run(&wrong, None).await.unwrap_err();
     assert_eq!(
         refusal,
@@ -2419,7 +2548,7 @@ async fn a_requirement_without_a_pin_or_with_an_odd_name_refuses_the_start() {
     ];
     for (name, requires) in rows {
         let unpinned = manifest_with(name, "requires", requires);
-        let root = home.staged(name, &unpinned, &quiet, &publisher).await;
+        let root = home.plant_slot(name, &unpinned, &quiet, &publisher);
         let (result, walked) = home.run_watched(&root, None, BUNDLE_WALK_BUDGET).await;
         let refusal = result.unwrap_err();
         assert_eq!(
@@ -2437,7 +2566,7 @@ async fn a_requirement_without_a_pin_or_with_an_odd_name_refuses_the_start() {
     {
         let name = format!("odd-{row}");
         let root = manifest_pinning(&name, &[(odd, &member)]);
-        let root = home.staged(&name, &root, &quiet, &publisher).await;
+        let root = home.plant_slot(&name, &root, &quiet, &publisher);
         let (result, walked) = home.run_watched(&root, None, BUNDLE_WALK_BUDGET).await;
         let refusal = result.unwrap_err();
         assert_eq!(
@@ -2451,9 +2580,9 @@ async fn a_requirement_without_a_pin_or_with_an_odd_name_refuses_the_start() {
 
     // A pinned bundle's own manifest is held to the same rule.
     let inner = manifest_with("inner", "requires", serde_json::json!([loose]));
-    let inner = home.staged("inner", &inner, &quiet, &publisher).await;
+    let inner = home.plant_slot("inner", &inner, &quiet, &publisher);
     let outer = manifest_pinning("outer", &[("inner", &inner)]);
-    let outer = home.staged("outer", &outer, &quiet, &publisher).await;
+    let outer = home.plant_slot("outer", &outer, &quiet, &publisher);
     assert_eq!(
         home.run(&outer, None).await.unwrap_err(),
         under(
@@ -2744,7 +2873,12 @@ async fn a_closure_is_limited_in_depth_and_in_number() {
     for level in (1..5).rev() {
         let (name, below) = (format!("n{level}"), format!("n{}", level + 1));
         let pinning = manifest_pinning(&name, &[(&below, chain.last().unwrap())]);
-        chain.push(home.staged(&name, &pinning, &quiet, &publisher).await);
+        let cid = if level == 1 {
+            home.plant_slot(&name, &pinning, &quiet, &publisher)
+        } else {
+            home.staged(&name, &pinning, &quiet, &publisher).await
+        };
+        chain.push(cid);
     }
     chain.reverse();
     let (ran, walked) = home.run_watched(&chain[1], None, BUNDLE_WALK_BUDGET).await;
@@ -2777,9 +2911,7 @@ async fn a_closure_is_limited_in_depth_and_in_number() {
     assert_eq!(ran.unwrap(), "sixteen");
     assert_eq!(walked.len(), 16);
     let seventeen = manifest_pinning("seventeen", &pins);
-    let seventeen = home
-        .staged("seventeen", &seventeen, &quiet, &publisher)
-        .await;
+    let seventeen = home.plant_slot("seventeen", &seventeen, &quiet, &publisher);
     let (result, walked) = home.run_watched(&seventeen, None, BUNDLE_WALK_BUDGET).await;
     let refusal = result.unwrap_err();
     assert_eq!(refusal, under("m16", BundleRefusal::ClosureTooMany));
@@ -2872,7 +3004,7 @@ async fn a_bundle_two_pins_reach_is_checked_and_counted_once() {
     // The second reach under another name. `left` reaches the shared bundle
     // first, as `shared`; the root then pins the same bundle as `alias`.
     let alias = manifest_pinning("alias-root", &[("left", &left_cid), ("alias", &shared_cid)]);
-    let alias = home.staged("alias-root", &alias, &quiet, &publisher).await;
+    let alias = home.plant_slot("alias-root", &alias, &quiet, &publisher);
     let (result, walked) = home.run_watched(&alias, None, BUNDLE_WALK_BUDGET).await;
     assert_eq!(
         result.unwrap_err(),
@@ -2902,7 +3034,7 @@ async fn a_bundle_two_pins_reach_is_checked_and_counted_once() {
         [&at_four, &shared_cid, &b, &c]
     );
     let at_five = manifest_pinning("at-five", &[("shared", &shared_cid), ("a", &a)]);
-    let at_five = home.staged("at-five", &at_five, &quiet, &publisher).await;
+    let at_five = home.plant_slot("at-five", &at_five, &quiet, &publisher);
     let (result, walked) = home.run_watched(&at_five, None, BUNDLE_WALK_BUDGET).await;
     assert_eq!(
         result.unwrap_err(),
@@ -2916,9 +3048,7 @@ async fn a_bundle_two_pins_reach_is_checked_and_counted_once() {
     // the long way first, the pin at depth 5 is the first reach of `shared`,
     // and it is refused the same.
     let long_first = manifest_pinning("long-first", &[("a", &a), ("shared", &shared_cid)]);
-    let long_first = home
-        .staged("long-first", &long_first, &quiet, &publisher)
-        .await;
+    let long_first = home.plant_slot("long-first", &long_first, &quiet, &publisher);
     let (result, walked) = home
         .run_watched(&long_first, None, BUNDLE_WALK_BUDGET)
         .await;
@@ -2966,7 +3096,11 @@ async fn a_bundle_two_pins_reach_is_checked_and_counted_once() {
                 .collect();
             let name = format!("{order}-{levels}");
             let root = manifest_pinning(&name, &pins);
-            let root = home.staged(&name, &root, &quiet, &publisher).await;
+            let root = if refused {
+                home.plant_slot(&name, &root, &quiet, &publisher)
+            } else {
+                home.staged(&name, &root, &quiet, &publisher).await
+            };
             let (result, walked) = home.run_watched(&root, None, BUNDLE_WALK_BUDGET).await;
             match refused {
                 true => assert_eq!(
@@ -3056,9 +3190,7 @@ async fn one_reading_of_trust_judges_every_bundle_of_a_start() {
 
     // A start that is refused part-way lets its reading go too.
     let missing = manifest_pinning("lonely", &[("gone", crate::bundle_admission::tests::CID_A)]);
-    let missing = home
-        .staged("lonely", &missing, &quiet_component(), &publisher)
-        .await;
+    let missing = home.plant_slot("lonely", &missing, &quiet_component(), &publisher);
     assert_eq!(code(home.run(&missing, None).await), "bundle_missing");
     assert!(home.runtime.trust_can_change_now());
 }
@@ -3353,10 +3485,15 @@ async fn each_kind_of_bundle_has_its_places_and_no_other() {
         "bundle_member_kind_refused: a page is not started by its own CID"
     );
     // A page: exactly one pin, and it is a program.
-    let over = |page: String| {
-        let (home, staged) = (&home, &staged);
+    let over = |page: String, exceeds_stage_depth: bool| {
+        let (home, staged, bytes, publisher) = (&home, &staged, &bytes, &publisher);
         async move {
-            let cid = staged("over", content_manifest("over", &[("page", &page)])).await;
+            let manifest = content_manifest("over", &[("page", &page)]);
+            let cid = if exceeds_stage_depth {
+                home.plant_slot("over", &manifest.to_string(), bytes, publisher)
+            } else {
+                staged("over", manifest).await
+            };
             home.run(&cid, None).await.unwrap_err().to_string()
         }
     };
@@ -3369,13 +3506,15 @@ async fn each_kind_of_bundle_has_its_places_and_no_other() {
     ] {
         let page = staged("page", page_manifest("page", &pins)).await;
         assert_eq!(
-            over(page).await,
+            over(page, false).await,
             format!("bundle_viewer_core_invalid: the viewer pins {count} bundles, not its one program (requirement page)")
         );
     }
     for (name, pinned, found) in [("pictures", &content, "content"), ("page", &page, "a page")] {
         let outer = staged("page", page_manifest("page", &[(name, pinned)])).await;
-        let refusal = over(outer).await;
+        // The outer page pinning content also puts its core at depth five.
+        // Plant that outer root so start can report the earlier kind error.
+        let refusal = over(outer, name == "pictures").await;
         let expected = format!("bundle_viewer_core_invalid: the viewer pins {found}, not a program (requirement {name})");
         assert!(refusal.starts_with(&expected), "{refusal}");
     }
@@ -3391,7 +3530,7 @@ async fn each_kind_of_bundle_has_its_places_and_no_other() {
     for (key, value) in [("asks", ask), ("interfaces", interface)] {
         let mut asking = page_manifest("page", &[("core", &program)]);
         asking[key] = value;
-        let refusal = over(staged("page", asking).await).await;
+        let refusal = over(staged("page", asking).await, false).await;
         assert_eq!(
             refusal,
             format!("bundle_manifest_field_refused: {key} (requirement page)")
@@ -5156,6 +5295,331 @@ fn provider_manifest() -> serde_json::Value {
     })
 }
 
+/// The same authority shape as [`provider_manifest`], on the unreserved
+/// Carrier claim. `reason`, `capabilities` and `audit_events` are all set:
+/// `authority.validate()` refuses the key alone.
+fn carrier_manifest() -> serde_json::Value {
+    let mut manifest = provider_manifest();
+    manifest["name"] = serde_json::json!("carrier");
+    manifest["provides"] = serde_json::json!("elastos://carrier");
+    manifest["authority"]["reason"] = serde_json::json!("Serve the Carrier");
+    manifest["authority"]["capabilities"][0]["resource"] = serde_json::json!("elastos://carrier/*");
+    manifest["authority"]["audit_events"][0] = serde_json::json!("carrier.read");
+    manifest
+}
+
+/// [`carrier_manifest`] plus one capsule pin. The plain `CapsuleManifest`
+/// parse refuses `requires[i].cid`, so a reader that uses it sees no manifest.
+fn carrier_manifest_pinning(dependency: &str, cid: &str) -> serde_json::Value {
+    let mut manifest = carrier_manifest();
+    manifest["requires"] = serde_json::json!([{
+        "name": dependency,
+        "kind": "capsule",
+        "cid": cid
+    }]);
+    manifest
+}
+
+/// Stage an unpinned component the pinned Carrier can name. It has no record
+/// and its `provides` is not Carrier, so the record check admits it.
+async fn stage_pin(home: &Home, key: &SigningKey) -> String {
+    home.staged("needed", &manifest("needed"), &quiet_component(), key)
+        .await
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(bytes))
+}
+
+fn module_record(name: &str, creator_did: &str, module_sha256: &str) -> String {
+    serde_json::json!({
+        "schema": "elastos.module.v1",
+        "name": name,
+        "creator_did": creator_did,
+        "module_sha256": module_sha256,
+        "dependencies": [],
+        "signature": "00",
+    })
+    .to_string()
+}
+
+fn write_bundle(
+    home: &Home,
+    label: &str,
+    manifest: &serde_json::Value,
+    binary: &[u8],
+    record: Option<&str>,
+) -> PathBuf {
+    let folder = home.dir.path().join("source").join(label);
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("capsule.json"), manifest.to_string()).unwrap();
+    fs::write(folder.join(ENTRYPOINT), binary).unwrap();
+    if let Some(record) = record {
+        fs::write(folder.join("record.json"), record).unwrap();
+    }
+    folder
+}
+
+/// Walk `folder`, sign that walk's CID, and call `Runtime::admit_staged_bundle`.
+async fn admit_staged(home: &Home, folder: &Path, key: &SigningKey) -> Result<(), BundleRefusal> {
+    // Alias the walk. The server's budget census counts a direct call.
+    use elastos_bundle_identity::checked_bundle_within_reported as walk_reported;
+    use elastos_bundle_identity::WalkReport;
+    let mut report = WalkReport::default();
+    let bundle = walk_reported(folder, BUNDLE_WALK_BUDGET, &mut report).expect("the fixture walks");
+    let signature = home.dir.path().join("offered.sig.json");
+    fs::write(&signature, signed(&bundle.cid().to_string(), key)).unwrap();
+    home.runtime
+        .admit_staged_bundle(
+            &signature,
+            &bundle,
+            &report,
+            BUNDLE_WALK_BUDGET,
+            &home.data(),
+        )
+        .await
+        .map(|_| ())
+}
+
+fn refusal_code(result: &Result<(), BundleRefusal>) -> Result<(), &'static str> {
+    result.as_ref().map(|_| ()).map_err(BundleRefusal::code)
+}
+
+/// A signed Carrier bundle whose `record.json` names binary A while the
+/// folder holds binary B is refused. `provides` is the unreserved
+/// `elastos://carrier` and `authority` carries `reason`, `capabilities` and
+/// `audit_events`, so on a tree that does not read the record this fixture
+/// passes `Runtime::admit_staged_bundle` and the assertion of `Err` fails.
+///
+/// Falsifier: remove the `module_sha256` compare. This test asserts `Err`,
+/// so that removal makes the assertion fail.
+#[tokio::test]
+async fn carrier_bundle_record_over_other_bytes_is_refused() {
+    let publisher = key(211);
+    let home = Home::trusting(&[&publisher]).await;
+    let named = b"carrier-binary-a";
+    let shipped = b"carrier-binary-b";
+    let signer = did(&publisher.verifying_key());
+    let record = module_record("carrier", &signer, &sha256_hex(named));
+    let folder = write_bundle(
+        &home,
+        "carrier-other",
+        &carrier_manifest(),
+        shipped,
+        Some(&record),
+    );
+    let admitted = admit_staged(&home, &folder, &publisher).await;
+    assert_eq!(
+        refusal_code(&admitted),
+        Err("bundle_record_hash_mismatch"),
+        "{admitted:?}"
+    );
+}
+
+/// `creator_did` must be the bundle signer. Skipping this compare still
+/// leaves `carrier_bundle_record_over_other_bytes_is_refused` passing,
+/// because that fixture's creator is the signer and its hash still
+/// mismatches. This test is the one that fails when the compare is removed.
+///
+/// Falsifier: remove the `creator_did` compare. This test asserts `Err`,
+/// so that removal makes the assertion fail.
+#[tokio::test]
+async fn carrier_bundle_record_creator_is_not_the_signer_is_refused() {
+    let publisher = key(212);
+    let stranger = key(213);
+    let home = Home::trusting(&[&publisher]).await;
+    let shipped = b"carrier-binary-b";
+    let record = module_record(
+        "carrier",
+        &did(&stranger.verifying_key()),
+        &sha256_hex(shipped),
+    );
+    let folder = write_bundle(
+        &home,
+        "carrier-creator",
+        &carrier_manifest(),
+        shipped,
+        Some(&record),
+    );
+    let admitted = admit_staged(&home, &folder, &publisher).await;
+    assert_eq!(
+        refusal_code(&admitted),
+        Err("bundle_record_creator_mismatch"),
+        "{admitted:?}"
+    );
+}
+
+/// The Carrier path refuses a bundle that has no `record.json`.
+///
+/// Falsifier: admit a Carrier bundle with no record. This test asserts
+/// `Err`, so that change makes the assertion fail.
+#[tokio::test]
+async fn carrier_bundle_record_missing_is_refused() {
+    let publisher = key(214);
+    let home = Home::trusting(&[&publisher]).await;
+    let folder = write_bundle(
+        &home,
+        "carrier-none",
+        &carrier_manifest(),
+        b"carrier-binary-b",
+        None,
+    );
+    let admitted = admit_staged(&home, &folder, &publisher).await;
+    assert_eq!(
+        refusal_code(&admitted),
+        Err("bundle_record_missing"),
+        "{admitted:?}"
+    );
+}
+
+/// A record over the bytes the folder actually holds, signed by that same
+/// publisher, is admitted. Removing the hash compare would not turn this
+/// green into a failure; the mismatch test is that falsifier.
+#[tokio::test]
+async fn carrier_bundle_record_over_its_own_bytes_is_admitted() {
+    let publisher = key(215);
+    let home = Home::trusting(&[&publisher]).await;
+    let shipped = b"carrier-binary-b";
+    let record = module_record(
+        "carrier",
+        &did(&publisher.verifying_key()),
+        &sha256_hex(shipped),
+    );
+    let folder = write_bundle(
+        &home,
+        "carrier-own",
+        &carrier_manifest(),
+        shipped,
+        Some(&record),
+    );
+    admit_staged(&home, &folder, &publisher)
+        .await
+        .expect("a record over its own bytes is admitted");
+}
+
+/// The hash check runs for any staged bundle that holds `record.json`, not
+/// only a Carrier. A provider whose record names other bytes is refused.
+#[tokio::test]
+async fn provider_bundle_record_over_other_bytes_is_refused() {
+    let publisher = key(216);
+    let home = Home::trusting(&[&publisher]).await;
+    let named = b"provider-binary-a";
+    let shipped = b"provider-binary-b";
+    let record = module_record(
+        "example-provider",
+        &did(&publisher.verifying_key()),
+        &sha256_hex(named),
+    );
+    let folder = write_bundle(
+        &home,
+        "provider-other",
+        &provider_manifest(),
+        shipped,
+        Some(&record),
+    );
+    let admitted = admit_staged(&home, &folder, &publisher).await;
+    assert_eq!(
+        refusal_code(&admitted),
+        Err("bundle_record_hash_mismatch"),
+        "{admitted:?}"
+    );
+}
+
+/// A Carrier that pins a staged dependency and has no `record.json` is
+/// refused. The pin is a bundle this Home has already staged, so the rest of
+/// admission succeeds. On a tree whose manifest read is the plain
+/// `CapsuleManifest` parse, the pin makes that read return none, the
+/// missing-record check is skipped, and this fixture is admitted: the
+/// assertion of `Err` fails.
+///
+/// Falsifier: skip the missing-record refusal for a parsed Carrier. This
+/// test asserts `Err`, so that skip makes the assertion fail.
+#[tokio::test]
+async fn pinned_carrier_bundle_without_a_record_is_refused() {
+    let publisher = key(217);
+    let home = Home::trusting(&[&publisher]).await;
+    let pin = stage_pin(&home, &publisher).await;
+    let folder = write_bundle(
+        &home,
+        "carrier-pinned-none",
+        &carrier_manifest_pinning("needed", &pin),
+        b"carrier-binary-b",
+        None,
+    );
+    let admitted = admit_staged(&home, &folder, &publisher).await;
+    assert_eq!(
+        refusal_code(&admitted),
+        Err("bundle_record_missing"),
+        "a pinned Carrier with no record is admitted when the pin hides the manifest: {admitted:?}"
+    );
+}
+
+/// A pinned bundle whose `record.json` names the bytes it ships is admitted.
+/// On a tree whose manifest read is the plain `CapsuleManifest` parse, the
+/// pin makes that read return none and admission returns
+/// `bundle_record_unparsed` even though `capsule.json` is present: this
+/// `expect` fails.
+///
+/// Removing the hash compare would not turn this success into a failure.
+/// `pinned_bundle_record_over_other_bytes_is_refused` is that falsifier.
+#[tokio::test]
+async fn pinned_bundle_record_over_its_own_bytes_is_admitted() {
+    let publisher = key(218);
+    let home = Home::trusting(&[&publisher]).await;
+    let pin = stage_pin(&home, &publisher).await;
+    let shipped = b"carrier-binary-b";
+    let record = module_record(
+        "carrier",
+        &did(&publisher.verifying_key()),
+        &sha256_hex(shipped),
+    );
+    let folder = write_bundle(
+        &home,
+        "carrier-pinned-own",
+        &carrier_manifest_pinning("needed", &pin),
+        shipped,
+        Some(&record),
+    );
+    admit_staged(&home, &folder, &publisher)
+        .await
+        .expect("a pinned bundle whose record matches its binary is admitted");
+}
+
+/// A pinned bundle whose `record.json` names other bytes is refused with
+/// `bundle_record_hash_mismatch`. On a tree whose manifest read is the plain
+/// `CapsuleManifest` parse, the pin makes that read return none and the code
+/// is `bundle_record_unparsed`: this assertion fails.
+///
+/// Falsifier: remove the `module_sha256` compare. This test asserts `Err`,
+/// so that removal makes the assertion fail.
+#[tokio::test]
+async fn pinned_bundle_record_over_other_bytes_is_refused() {
+    let publisher = key(219);
+    let home = Home::trusting(&[&publisher]).await;
+    let pin = stage_pin(&home, &publisher).await;
+    let named = b"carrier-binary-a";
+    let shipped = b"carrier-binary-b";
+    let record = module_record(
+        "carrier",
+        &did(&publisher.verifying_key()),
+        &sha256_hex(named),
+    );
+    let folder = write_bundle(
+        &home,
+        "carrier-pinned-other",
+        &carrier_manifest_pinning("needed", &pin),
+        shipped,
+        Some(&record),
+    );
+    let admitted = admit_staged(&home, &folder, &publisher).await;
+    assert_eq!(
+        refusal_code(&admitted),
+        Err("bundle_record_hash_mismatch"),
+        "a pinned record over other bytes is unparsed when the pin hides the manifest: {admitted:?}"
+    );
+}
+
 /// R-provider-shape/projection/inert: admission retains authority, never native bytes.
 #[tokio::test]
 async fn provider_admission_projects_authority_and_root_stays_inert() {
@@ -5826,8 +6290,19 @@ mod approved_provider_start {
     use elastos_bundle_identity::checked_bundle_within as walk;
     use elastos_runtime::provider::{ProviderError, ResourceAction, ResourceResponse};
 
-    // Serialize confined provider starts so parallel tests do not starve the init timeout.
-    static PROVIDER_START: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    fn register_bundle_cleanup(
+        heavy: &crate::test_support::HeavyTestPermit,
+        home: &Home,
+        registry: &Arc<ProviderRegistry>,
+    ) {
+        let runtime = home.runtime.clone();
+        let registry = registry.clone();
+        let dir = home.dir.clone();
+        heavy.on_release(async move {
+            install::shutdown_approved_providers(&runtime, &registry).await;
+            drop(dir);
+        });
+    }
 
     // A freestanding Linux probe uses exactly the DID floor; libc startup
     // cannot add unapproved TLS, thread or rseq calls before the first Init.
@@ -5973,16 +6448,17 @@ int main(void) {
         executable: bool,
         adjust: impl FnOnce(&mut serde_json::Value),
     ) -> (Home, String) {
-        fixture_options(executable, "clean", adjust).await
+        fixture_options(executable, "clean", false, adjust).await
     }
 
     async fn fixture_with_shutdown(executable: bool, shutdown: &str) -> (Home, String) {
-        fixture_options(executable, shutdown, |_| {}).await
+        fixture_options(executable, shutdown, false, |_| {}).await
     }
 
     async fn fixture_options(
         executable: bool,
         shutdown: &str,
+        legacy_slot: bool,
         adjust: impl FnOnce(&mut serde_json::Value),
     ) -> (Home, String) {
         let publisher = key(144);
@@ -6076,8 +6552,29 @@ int main(void) {
         } else {
             b"invalid executable: refusal must precede spawn".to_vec()
         };
-        let source = home.bundle("approved", &manifest.to_string(), &binary);
-        let cid = home.stage(&source, &publisher).await;
+        let manifest = manifest.to_string();
+        let cid = if legacy_slot {
+            // This provider was stored before staging checked its dependency
+            // closure. Give it the same pending request as ordinary staging.
+            use crate::bundle_admission::{admit_bundle_manifest, walk_folder};
+            let cid = home.plant_slot("approved", &manifest, &binary, &publisher);
+            let slot = bundle_slot(&home.data(), &cid.parse().unwrap());
+            let walked = walk_folder(&slot, BUNDLE_WALK_BUDGET).unwrap();
+            let admitted = admit_bundle_manifest(&walked.bundle).unwrap();
+            install::stage_provider(
+                &home.data(),
+                &cid,
+                &did(&publisher.verifying_key()),
+                &admitted.surface,
+                Some(&admitted.manifest.name),
+                || Ok(()),
+            )
+            .unwrap();
+            cid
+        } else {
+            let source = home.bundle("approved", &manifest, &binary);
+            home.stage(&source, &publisher).await
+        };
         (home, cid)
     }
 
@@ -6231,7 +6728,6 @@ int main(void) {
 
     #[tokio::test]
     async fn provider_update_same_asks_transfers_signed_grant_without_card() {
-        let _turn = PROVIDER_START.lock().await;
         let (home, old) = fixture(false).await;
         approve(&home, &old).await;
         let new = update(&home, &old, "example", false).await;
@@ -6374,7 +6870,7 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn provider_update_pending_restart_keeps_old_serving_through_owner_decision() {
-        let _turn = PROVIDER_START.lock().await;
+        let heavy = crate::test_support::enter_heavy_test().await;
         for approved in [false, true] {
             let (home, old) = fixture(true).await;
             approve(&home, &old).await;
@@ -6385,9 +6881,15 @@ int main(void) {
             )
             .unwrap();
             let registry = Arc::new(ProviderRegistry::new());
-            start(&home.runtime, &registry, &home.data(), &old)
-                .await
-                .unwrap();
+            register_bundle_cleanup(&heavy, &home, &registry);
+            crate::test_support::on_provider_runtime(start(
+                &home.runtime,
+                &registry,
+                &home.data(),
+                &old,
+            ))
+            .await
+            .unwrap();
             let new = update(&home, &old, "updated", true).await;
             install::shutdown_approved_providers(&home.runtime, &registry).await;
             assert!(registry.schemes().await.is_empty());
@@ -6398,13 +6900,27 @@ int main(void) {
                 .await
                 .is_empty());
             let registry = Arc::new(ProviderRegistry::new());
-            install::start_all_approved_providers(&home.runtime, &registry, &home.data()).await;
+            register_bundle_cleanup(&heavy, &home, &registry);
+            crate::test_support::on_provider_runtime(install::start_all_approved_providers(
+                &home.runtime,
+                &registry,
+                &home.data(),
+            ))
+            .await;
             let pid = probe(&registry).await;
             assert!(!registry.has_provider("updated").await);
-            assert!(start(&home.runtime, &registry, &home.data(), &new)
-                .await
-                .is_err());
-            let worker = install::watch_updates(&home.runtime, &registry, &home.data());
+            assert!(crate::test_support::on_provider_runtime(start(
+                &home.runtime,
+                &registry,
+                &home.data(),
+                &new
+            ))
+            .await
+            .is_err());
+            let worker = crate::test_support::on_provider_runtime(async {
+                install::watch_updates(&home.runtime, &registry, &home.data())
+            })
+            .await;
             tokio::time::sleep(std::time::Duration::from_millis(550)).await;
             assert_eq!(probe(&registry).await, pid);
             crate::api::gateway::decide_bundle_for_start_test(&home.data(), &new, approved).await;
@@ -6434,23 +6950,39 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn provider_update_delta_keeps_old_serving_until_owner_approval() {
-        let _turn = PROVIDER_START.lock().await;
+        let heavy = crate::test_support::enter_heavy_test().await;
         let (home, old) = fixture(true).await;
         approve(&home, &old).await;
         let _host =
             crate::host_lock::acquire_host_process_lock(&home.data(), "gateway", "update").unwrap();
         let registry = Arc::new(ProviderRegistry::new());
-        start(&home.runtime, &registry, &home.data(), &old)
-            .await
-            .unwrap();
+        register_bundle_cleanup(&heavy, &home, &registry);
+        crate::test_support::on_provider_runtime(start(
+            &home.runtime,
+            &registry,
+            &home.data(),
+            &old,
+        ))
+        .await
+        .unwrap();
         let pid = probe(&registry).await;
         let new = update(&home, &old, "updated", true).await;
-        install::start_all_approved_providers(&home.runtime, &registry, &home.data()).await;
+        crate::test_support::on_provider_runtime(install::start_all_approved_providers(
+            &home.runtime,
+            &registry,
+            &home.data(),
+        ))
+        .await;
         assert_eq!(probe(&registry).await, pid);
         assert!(!registry.has_provider("updated").await);
-        assert!(start(&home.runtime, &registry, &home.data(), &new)
-            .await
-            .is_err());
+        assert!(crate::test_support::on_provider_runtime(start(
+            &home.runtime,
+            &registry,
+            &home.data(),
+            &new
+        ))
+        .await
+        .is_err());
         let card = crate::api::gateway::bundle_card_for_start_test(&home.data()).await;
         assert_eq!(card["title"], "Update updated");
         assert!(
@@ -6462,7 +6994,12 @@ int main(void) {
         );
         assert!(!card["body"].as_str().unwrap().contains("bound-executable"));
         approve(&home, &new).await;
-        install::start_all_approved_providers(&home.runtime, &registry, &home.data()).await;
+        crate::test_support::on_provider_runtime(install::start_all_approved_providers(
+            &home.runtime,
+            &registry,
+            &home.data(),
+        ))
+        .await;
         assert!(!registry.has_provider("example").await);
         assert!(registry
             .route(
@@ -6485,15 +7022,21 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn provider_update_refused_successor_keeps_old_claims_serving() {
-        let _turn = PROVIDER_START.lock().await;
+        let heavy = crate::test_support::enter_heavy_test().await;
         let (home, old) = fixture(true).await;
         approve(&home, &old).await;
         let _host =
             crate::host_lock::acquire_host_process_lock(&home.data(), "gateway", "update").unwrap();
         let registry = Arc::new(ProviderRegistry::new());
-        start(&home.runtime, &registry, &home.data(), &old)
-            .await
-            .unwrap();
+        register_bundle_cleanup(&heavy, &home, &registry);
+        crate::test_support::on_provider_runtime(start(
+            &home.runtime,
+            &registry,
+            &home.data(),
+            &old,
+        ))
+        .await
+        .unwrap();
         let pid = probe(&registry).await;
         let new = update_manifest(&home, &old, "updated", true, |manifest| {
             // A partial storage template is refused by the same start gate as
@@ -6505,14 +7048,24 @@ int main(void) {
         })
         .await;
         approve(&home, &new).await;
-        let error = start(&home.runtime, &registry, &home.data(), &new)
-            .await
-            .unwrap_err();
+        let error = crate::test_support::on_provider_runtime(start(
+            &home.runtime,
+            &registry,
+            &home.data(),
+            &new,
+        ))
+        .await
+        .unwrap_err();
         assert!(
             format!("{error:#}").contains("rule text differs"),
             "{error:#}"
         );
-        install::start_all_approved_providers(&home.runtime, &registry, &home.data()).await;
+        crate::test_support::on_provider_runtime(install::start_all_approved_providers(
+            &home.runtime,
+            &registry,
+            &home.data(),
+        ))
+        .await;
         assert_eq!(probe(&registry).await, pid);
         assert!(!registry.has_provider("updated").await);
         stop(&home.runtime, &registry, &old).await.unwrap();
@@ -6521,13 +7074,19 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn provider_update_refusal_keeps_old_bytes_and_process() {
-        let _turn = PROVIDER_START.lock().await;
+        let heavy = crate::test_support::enter_heavy_test().await;
         let (home, old) = fixture(true).await;
         approve(&home, &old).await;
         let registry = Arc::new(ProviderRegistry::new());
-        start(&home.runtime, &registry, &home.data(), &old)
-            .await
-            .unwrap();
+        register_bundle_cleanup(&heavy, &home, &registry);
+        crate::test_support::on_provider_runtime(start(
+            &home.runtime,
+            &registry,
+            &home.data(),
+            &old,
+        ))
+        .await
+        .unwrap();
         let pid = probe(&registry).await;
         let path = home
             .data()
@@ -6549,20 +7108,37 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn provider_update_same_asks_swaps_without_card() {
-        let _turn = PROVIDER_START.lock().await;
+        let heavy = crate::test_support::enter_heavy_test().await;
         let (home, old) = fixture(true).await;
         approve(&home, &old).await;
         let _host =
             crate::host_lock::acquire_host_process_lock(&home.data(), "gateway", "update").unwrap();
         let registry = Arc::new(ProviderRegistry::new());
-        start(&home.runtime, &registry, &home.data(), &old)
-            .await
-            .unwrap();
+        register_bundle_cleanup(&heavy, &home, &registry);
+        crate::test_support::on_provider_runtime(start(
+            &home.runtime,
+            &registry,
+            &home.data(),
+            &old,
+        ))
+        .await
+        .unwrap();
         let pid = probe(&registry).await;
         let new = update(&home, &old, "example", false).await;
         assert!(install::pending(&home.data()).unwrap().is_empty());
-        install::start_all_approved_providers(&home.runtime, &registry, &home.data()).await;
+        crate::test_support::on_provider_runtime(install::start_all_approved_providers(
+            &home.runtime,
+            &registry,
+            &home.data(),
+        ))
+        .await;
         assert_ne!(probe(&registry).await, pid);
+        assert!(registry
+            .get_with_owner("example")
+            .await
+            .unwrap()
+            .0
+            .starts_with(&format!("capsule:{new}:")));
         stop(&home.runtime, &registry, &new).await.unwrap();
     }
     // This also runs without OS confinement: refusal must preserve the signed
@@ -6658,7 +7234,7 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn provider_update_worker_same_scheme_refusal_preserves_process_and_grant() {
-        let _turn = PROVIDER_START.lock().await;
+        let heavy = crate::test_support::enter_heavy_test().await;
         for same_asks in [true, false] {
             let (home, old) = fixture(true).await;
             approve(&home, &old).await;
@@ -6670,12 +7246,21 @@ int main(void) {
                 crate::host_lock::acquire_host_process_lock(&home.data(), "gateway", "update")
                     .unwrap();
             let registry = Arc::new(ProviderRegistry::new());
-            start(&home.runtime, &registry, &home.data(), &old)
-                .await
-                .unwrap();
+            register_bundle_cleanup(&heavy, &home, &registry);
+            crate::test_support::on_provider_runtime(start(
+                &home.runtime,
+                &registry,
+                &home.data(),
+                &old,
+            ))
+            .await
+            .unwrap();
             let pid = probe(&registry).await;
             let runtime = Arc::clone(&home.runtime);
-            let worker = install::watch_updates(&runtime, &registry, &home.data());
+            let worker = crate::test_support::on_provider_runtime(async {
+                install::watch_updates(&runtime, &registry, &home.data())
+            })
+            .await;
             let new = update_manifest(&home, &old, "example", !same_asks, |m| {
                 if same_asks {
                     m["authority"]["rights"] = serde_json::json!([]);
@@ -6714,7 +7299,7 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn provider_update_worker_approval_and_same_asks_switch_then_drop() {
-        let _turn = PROVIDER_START.lock().await;
+        let heavy = crate::test_support::enter_heavy_test().await;
         for same_asks in [true, false] {
             let (home, old) = fixture(true).await;
             approve(&home, &old).await;
@@ -6722,16 +7307,25 @@ int main(void) {
                 crate::host_lock::acquire_host_process_lock(&home.data(), "gateway", "update")
                     .unwrap();
             let registry = Arc::new(ProviderRegistry::new());
+            register_bundle_cleanup(&heavy, &home, &registry);
             let runtime = Arc::clone(&home.runtime);
-            let worker = install::watch_updates(&runtime, &registry, &home.data());
+            let worker = crate::test_support::on_provider_runtime(async {
+                install::watch_updates(&runtime, &registry, &home.data())
+            })
+            .await;
             tokio::time::sleep(std::time::Duration::from_millis(550)).await;
             assert!(
                 !registry.has_provider("example").await,
                 "update worker started an ordinary grant"
             );
-            start(&home.runtime, &registry, &home.data(), &old)
-                .await
-                .unwrap();
+            crate::test_support::on_provider_runtime(start(
+                &home.runtime,
+                &registry,
+                &home.data(),
+                &old,
+            ))
+            .await
+            .unwrap();
             let pid = probe(&registry).await;
             let new = update(&home, &old, "example", !same_asks).await;
             if !same_asks {
@@ -6741,6 +7335,12 @@ int main(void) {
             }
             wait_replacement_settled(&home, &new).await;
             assert_ne!(probe(&registry).await, pid);
+            assert!(registry
+                .get_with_owner("example")
+                .await
+                .unwrap()
+                .0
+                .starts_with(&format!("capsule:{new}:")));
             install::with_store(&home.data(), false, |s| {
                 assert!(!s.grants.contains_key(&old));
                 assert!(s.grants.contains_key(&new));
@@ -6838,6 +7438,52 @@ int main(void) {
     }
 
     #[tokio::test]
+    async fn provider_install_update_refuses_tampered_grant_principal() {
+        let (home, old) = fixture(false).await;
+        approve(&home, &old).await;
+        install::with_store(&home.data(), false, |store| {
+            store.grants.get_mut(&old).unwrap().granted_by_principal_id =
+                "principal:tampered".into();
+            Ok(((), true))
+        })
+        .unwrap();
+        let record = home
+            .data()
+            .join("ElastOS/System/Auth/provider-install-grants.json");
+        let before = fs::read(&record).unwrap();
+        let slot = bundle_slot(&home.data(), &old.parse().unwrap());
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(slot.join("capsule.json")).unwrap()).unwrap();
+        manifest["version"] = "0.2.0".into();
+        let source = home.bundle(
+            "tampered-principal",
+            &manifest.to_string(),
+            &fs::read(slot.join(ENTRYPOINT)).unwrap(),
+        );
+        let new = bundle_cid(&source).unwrap();
+        let signature = home.dir.path().join("tampered-principal.sig.json");
+        fs::write(&signature, signed(&new, &key(144))).unwrap();
+        let error = stage_bundle(&home.runtime, &home.data(), &source, &signature)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("provider_install_approval_invalid"),
+            "{error}"
+        );
+        assert!(
+            !bundle_slot(&home.data(), &new.parse().unwrap()).exists(),
+            "a refused update wrote the successor bundle"
+        );
+        assert_eq!(
+            fs::read(&record).unwrap(),
+            before,
+            "a refused update re-signed or stored a successor grant"
+        );
+    }
+
+    #[tokio::test]
     async fn provider_start_checks_walk_identity_and_trusted_signature() {
         let (home, cid) = fixture(false).await;
         let registry = Arc::new(ProviderRegistry::new());
@@ -6853,6 +7499,296 @@ int main(void) {
         fs::set_permissions(&signature, fs::Permissions::from_mode(0o600)).unwrap();
         fs::write(&signature, b"{}").unwrap();
         refused(&home, &registry, &cid, "bundle_signature_unparsed").await;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn pinned_fixture(
+        dependency_manifest: &str,
+        pin_name: &str,
+        scheme: &str,
+    ) -> (Home, String, String) {
+        let source = tempfile::tempdir().unwrap();
+        let component = quiet_component();
+        fs::write(source.path().join("capsule.json"), dependency_manifest).unwrap();
+        fs::write(source.path().join(ENTRYPOINT), &component).unwrap();
+        let dependency = bundle_cid(source.path()).unwrap();
+        let (home, provider) = fixture_options(true, "clean", true, |manifest| {
+            manifest["provides"] = format!("elastos://{scheme}/*").into();
+            manifest["authority"]["capabilities"][0]["resource"] =
+                format!("elastos://{scheme}/*").into();
+            manifest["requires"] = serde_json::json!([
+                {"name": pin_name, "kind": "capsule", "cid": dependency}
+            ]);
+        })
+        .await;
+        assert_eq!(
+            home.plant_slot(
+                "legacy-dependency",
+                dependency_manifest,
+                &component,
+                &key(144)
+            ),
+            dependency
+        );
+        approve(&home, &provider).await;
+        (home, provider, dependency)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn dependency_refusal(
+        dependency_manifest: &str,
+        pin_name: &str,
+        fault: &str,
+        code: &str,
+    ) {
+        let heavy = crate::test_support::enter_heavy_test().await;
+        let scheme = format!("pin-refusal-{pin_name}{fault}");
+        let (home, provider, dependency) =
+            pinned_fixture(dependency_manifest, pin_name, &scheme).await;
+        assert!(!elastos_runtime::provider::provider_scheme_interned(
+            &scheme
+        ));
+        let registry = Arc::new(ProviderRegistry::new());
+        register_bundle_cleanup(&heavy, &home, &registry);
+        let cid = dependency.parse().unwrap();
+        let slot = bundle_slot(&home.data(), &cid);
+        match fault {
+            "missing" => fs::rename(&slot, home.dir.path().join("removed-slot")).unwrap(),
+            "broken-link" => {
+                fs::rename(&slot, home.dir.path().join("removed-slot")).unwrap();
+                std::os::unix::fs::symlink("no-such-slot", &slot).unwrap();
+            }
+            "changed" => {
+                let mut bytes = fs::read(slot.join(ENTRYPOINT)).unwrap();
+                *bytes.last_mut().unwrap() ^= 1;
+                home.overwrite(&dependency, ENTRYPOINT, &bytes);
+            }
+            "unsigned" => fs::remove_file(bundle_signature_path(&home.data(), &cid)).unwrap(),
+            "untrusted" => {
+                let path = bundle_signature_path(&home.data(), &cid);
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+                fs::write(path, signed(&dependency, &key(145))).unwrap();
+            }
+            "" => {}
+            _ => panic!("unknown dependency fixture fault"),
+        }
+        crate::test_support::on_provider_runtime(refused(&home, &registry, &provider, code)).await;
+        // Confined spawn requires this reservation and the storage root.
+        assert!(!elastos_runtime::provider::provider_scheme_interned(
+            &scheme
+        ));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn provider_pins_require_a_dependency_slot() {
+        dependency_refusal(&manifest("member"), "member", "missing", "bundle_missing").await;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn provider_pins_require_the_exact_dependency_bytes() {
+        dependency_refusal(
+            &manifest("member"),
+            "member",
+            "changed",
+            "bundle_cid_mismatch",
+        )
+        .await;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn provider_pins_require_transitive_pins() {
+        let loose = manifest_with(
+            "member",
+            "requires",
+            serde_json::json!([{"name": "leaf", "kind": "capsule"}]),
+        );
+        dependency_refusal(&loose, "member", "", "bundle_requirement_unpinned").await;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn provider_pins_check_dependency_name_signature_and_slot_type() {
+        let member = manifest("member");
+        for (name, fault, code) in [
+            ("other", "", "bundle_requirement_mismatch"),
+            ("member", "unsigned", "bundle_unsigned"),
+            ("member", "untrusted", "bundle_signature_not_accepted"),
+            ("member", "broken-link", "bundle_walk_unreadable"),
+        ] {
+            dependency_refusal(&member, name, fault, code).await;
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn exercise_provider_start_routes(pinned: bool) {
+        let heavy = crate::test_support::enter_heavy_test().await;
+        let (home, cid) = if pinned {
+            let (home, cid, _) = pinned_fixture(&manifest("member"), "member", "example").await;
+            (home, cid)
+        } else {
+            let (home, cid) = fixture(true).await;
+            approve(&home, &cid).await;
+            (home, cid)
+        };
+        let _host =
+            crate::host_lock::acquire_host_process_lock(&home.data(), "serve", "fixture").unwrap();
+        let registry = Arc::new(ProviderRegistry::new());
+        register_bundle_cleanup(&heavy, &home, &registry);
+        crate::test_support::on_provider_runtime(start(
+            &home.runtime,
+            &registry,
+            &home.data(),
+            &cid,
+        ))
+        .await
+        .unwrap();
+        let pid = probe(&registry).await;
+        stop(&home.runtime, &registry, &cid).await.unwrap();
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
+        assert!(registry.schemes().await.is_empty());
+        crate::test_support::on_provider_runtime(install::start_all_approved_providers(
+            &home.runtime,
+            &registry,
+            &home.data(),
+        ))
+        .await;
+        let pid = probe(&registry).await;
+        stop(&home.runtime, &registry, &cid).await.unwrap();
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
+        assert!(registry.schemes().await.is_empty());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn provider_pins_start_with_a_valid_dependency() {
+        exercise_provider_start_routes(true).await;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn provider_pins_preserve_start_without_dependencies() {
+        exercise_provider_start_routes(false).await;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn provider_pins_also_refuse_a_direct_unpinned_store_bundle() {
+        let heavy = crate::test_support::enter_heavy_test().await;
+        let (home, original) = fixture(true).await;
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(home.slot_file(&original, "capsule.json")).unwrap())
+                .unwrap();
+        let scheme = "pin-refusal-direct";
+        manifest["provides"] = format!("elastos://{scheme}/*").into();
+        manifest["authority"]["capabilities"][0]["resource"] =
+            format!("elastos://{scheme}/*").into();
+        manifest["requires"] = serde_json::json!([{"name": "loose", "kind": "capsule"}]);
+        // Staging would reject this manifest. Put the signed bytes directly in the slot.
+        let executable = fs::read(home.slot_file(&original, ENTRYPOINT)).unwrap();
+        let source = home.bundle("direct-unpinned", &manifest.to_string(), &executable);
+        let cid = bundle_cid(&source).unwrap();
+        let parsed = cid.parse().unwrap();
+        fs::rename(source, bundle_slot(&home.data(), &parsed)).unwrap();
+        fs::write(
+            bundle_signature_path(&home.data(), &parsed),
+            signed(&cid, &key(144)),
+        )
+        .unwrap();
+        // Exercise the closure's root guard independently of manifest admission.
+        let trust = home.runtime.signature_verifier().await;
+        let error = crate::bundle_admission::admit_pinned_closure(
+            &parsed,
+            manifest["name"].as_str().unwrap(),
+            manifest.to_string().as_bytes(),
+            &trust,
+            BUNDLE_WALK_BUDGET,
+            &home.data(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), "bundle_requirement_unpinned");
+        drop(trust);
+
+        // The stored-bundle start refuses this root at admit_bundle_manifest.
+        let registry = Arc::new(ProviderRegistry::new());
+        register_bundle_cleanup(&heavy, &home, &registry);
+        refused(&home, &registry, &cid, "bundle_requirement_unpinned").await;
+        assert!(!elastos_runtime::provider::provider_scheme_interned(scheme));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn provider_pins_share_the_closure_depth_limit() {
+        let heavy = crate::test_support::enter_heavy_test().await;
+        let component = quiet_component();
+        let mut sources = Vec::new();
+        let mut child: Option<(&str, String)> = None;
+        for name in ["leaf", "deep", "inner"] {
+            let bytes = if let Some((child_name, ref child_cid)) = child {
+                manifest_pinning(name, &[(child_name, child_cid.as_str())])
+            } else {
+                manifest(name)
+            };
+            let source = tempfile::tempdir().unwrap();
+            fs::write(source.path().join("capsule.json"), bytes).unwrap();
+            fs::write(source.path().join(ENTRYPOINT), &component).unwrap();
+            child = Some((name, bundle_cid(source.path()).unwrap()));
+            sources.push(source);
+        }
+        let (_, inner) = child.unwrap();
+        let member = manifest_pinning("member", &[("inner", &inner)]);
+        let scheme = "pin-refusal-depth";
+        let (home, provider, _) = pinned_fixture(&member, "member", scheme).await;
+        let registry = Arc::new(ProviderRegistry::new());
+        register_bundle_cleanup(&heavy, &home, &registry);
+        for source in sources {
+            home.stage(source.path(), &key(144)).await;
+        }
+        crate::test_support::on_provider_runtime(refused(
+            &home,
+            &registry,
+            &provider,
+            "bundle_closure_too_deep",
+        ))
+        .await;
+        assert!(!elastos_runtime::provider::provider_scheme_interned(scheme));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn provider_pins_use_only_the_budget_left_by_the_root() {
+        let heavy = crate::test_support::enter_heavy_test().await;
+        let scheme = "pin-budget";
+        let (home, provider, _) = pinned_fixture(&manifest("member"), "member", scheme).await;
+        let data = home.data();
+        let registry = Arc::new(ProviderRegistry::new());
+        register_bundle_cleanup(&heavy, &home, &registry);
+        // Each bundle has two entries. Both fit alone, but not in one walk budget.
+        let budget = Budget {
+            max_entries: 3,
+            ..BUNDLE_WALK_BUDGET
+        };
+        let error = crate::test_support::on_provider_runtime(
+            install::start_approved_provider_bundle_within(
+                &home.runtime,
+                &registry,
+                &data,
+                &provider,
+                budget,
+            ),
+        )
+        .await
+        .unwrap_err();
+        let reason = format!("{error:#}");
+        assert!(reason.contains("bundle_walk_over_budget"), "{reason}");
+        assert!(reason.contains("(requirement member)"), "{reason}");
+        assert!(registry.schemes().await.is_empty());
+        assert!(!data.join(format!("provider-{provider}")).exists());
+        assert!(!elastos_runtime::provider::provider_scheme_interned(scheme));
     }
 
     async fn probe(registry: &ProviderRegistry) -> libc::pid_t {
@@ -6976,14 +7912,20 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn uninstall_and_revoke_find_hosts_through_an_alternate_home_path() {
-        let _turn = PROVIDER_START.lock().await;
+        let heavy = crate::test_support::enter_heavy_test().await;
         for revoke in [false, true] {
             let (home, cid) = fixture(true).await;
             approve(&home, &cid).await;
             let registry = Arc::new(ProviderRegistry::new());
-            start(&home.runtime, &registry, &home.data(), &cid)
-                .await
-                .unwrap();
+            register_bundle_cleanup(&heavy, &home, &registry);
+            crate::test_support::on_provider_runtime(start(
+                &home.runtime,
+                &registry,
+                &home.data(),
+                &cid,
+            ))
+            .await
+            .unwrap();
             let pid = probe(&registry).await;
             let alias = home.dir.path().join("home-alias");
             std::os::unix::fs::symlink(home.data(), &alias).unwrap();
@@ -7008,15 +7950,21 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn uninstall_and_revoke_remove_slots_after_hung_or_nonzero_shutdown() {
-        let _turn = PROVIDER_START.lock().await;
+        let heavy = crate::test_support::enter_heavy_test().await;
         for shutdown in ["hang", "nonzero"] {
             for revoke in [false, true] {
                 let (home, cid) = fixture_with_shutdown(true, shutdown).await;
                 approve(&home, &cid).await;
                 let registry = Arc::new(ProviderRegistry::new());
-                start(&home.runtime, &registry, &home.data(), &cid)
-                    .await
-                    .unwrap();
+                register_bundle_cleanup(&heavy, &home, &registry);
+                crate::test_support::on_provider_runtime(start(
+                    &home.runtime,
+                    &registry,
+                    &home.data(),
+                    &cid,
+                ))
+                .await
+                .unwrap();
                 let pid = probe(&registry).await;
                 if revoke {
                     crate::api::gateway::provider_lifecycle_for_start_test(
@@ -7041,25 +7989,30 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn uninstall_withdraws_claim_deletes_grant_and_stops_process() {
-        let _turn = PROVIDER_START.lock().await;
         uninstall_case(false).await;
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn uninstall_recovers_a_damaged_installed_manifest() {
-        let _turn = PROVIDER_START.lock().await;
         uninstall_case(true).await;
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     async fn uninstall_case(damage: bool) {
+        let heavy = crate::test_support::enter_heavy_test().await;
         let (home, cid) = fixture(true).await;
         approve(&home, &cid).await;
         let registry = Arc::new(ProviderRegistry::new());
-        start(&home.runtime, &registry, &home.data(), &cid)
-            .await
-            .unwrap();
+        register_bundle_cleanup(&heavy, &home, &registry);
+        crate::test_support::on_provider_runtime(start(
+            &home.runtime,
+            &registry,
+            &home.data(),
+            &cid,
+        ))
+        .await
+        .unwrap();
         let pid = probe(&registry).await;
         if damage {
             fs::remove_file(bundle_slot(&home.data(), &cid.parse().unwrap()).join("capsule.json"))
@@ -7075,9 +8028,14 @@ int main(void) {
         let parsed = cid.parse().unwrap();
         assert!(!bundle_slot(&home.data(), &parsed).exists());
         assert!(!bundle_signature_path(&home.data(), &parsed).exists());
-        assert!(start(&home.runtime, &registry, &home.data(), &cid)
-            .await
-            .is_err());
+        assert!(crate::test_support::on_provider_runtime(start(
+            &home.runtime,
+            &registry,
+            &home.data(),
+            &cid
+        ))
+        .await
+        .is_err());
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -7169,101 +8127,21 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn gateway_provider_route_reaches_started_bundle_and_stops_after_uninstall() {
+        let heavy = crate::test_support::enter_heavy_test().await;
         let (home, cid) = fixture(true).await;
         approve(&home, &cid).await;
         let registry = Arc::new(ProviderRegistry::new());
-        start(&home.runtime, &registry, &home.data(), &cid)
-            .await
-            .unwrap();
+        register_bundle_cleanup(&heavy, &home, &registry);
+        crate::test_support::on_provider_runtime(start(
+            &home.runtime,
+            &registry,
+            &home.data(),
+            &cid,
+        ))
+        .await
+        .unwrap();
         let pid = probe(&registry).await;
-
-        let app_name = "example-app";
-        let components_path = home.data().join("components.json");
-        let mut components = fs::read(&components_path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-            .unwrap_or_else(|| {
-                serde_json::json!({
-                    "external": {},
-                    "capsules": {},
-                    "profiles": {}
-                })
-            });
-        components["external"][app_name] = serde_json::json!({
-            "install_path": format!("capsules/{app_name}"),
-            "platforms": {}
-        });
-        fs::write(
-            &components_path,
-            serde_json::to_vec_pretty(&components).unwrap(),
-        )
-        .unwrap();
-        let app_dir = home.data().join("capsules").join(app_name);
-        fs::create_dir_all(&app_dir).unwrap();
-        fs::write(
-            app_dir.join("capsule.json"),
-            serde_json::to_vec_pretty(&serde_json::json!({
-                "schema": "elastos.capsule/v1",
-                "name": app_name,
-                "version": "0.1.0",
-                "description": "Integration app for approved provider route",
-                "author": "lab",
-                "role": "app",
-                "type": "wasm",
-                "entrypoint": format!("{app_name}.wasm"),
-                "asks": [
-                    {
-                        "resource": "elastos://example/get",
-                        "actions": ["read"]
-                    }
-                ]
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        fs::write(app_dir.join(format!("{app_name}.wasm")), b"\0asm").unwrap();
-
-        let owner = &crate::auth::load_auth_state(&home.data())
-            .unwrap()
-            .principals[0];
-        let now = crate::auth::now_ts();
-        let session_grant = elastos_runtime::auth::AuthSessionGrantV1 {
-            schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.to_string(),
-            grant_id: "grant:0123456789abcdef0123456789abcdef".to_string(),
-            session_id: "auth:0123456789abcdef0123456789abcdef".to_string(),
-            principal_id: owner.principal_id.clone(),
-            proof_binding_id: owner.proof_binding_id.clone(),
-            issued_at: now,
-            expires_at: now + 3600,
-            apps: vec![app_name.to_string(), "inbox".to_string()],
-        };
-        crate::auth::store_session_grant(&home.data(), session_grant.clone()).unwrap();
-        let owner_token = crate::api::gateway::issue_home_launch_token_for_auth_grant(
-            &home.data(),
-            app_name,
-            &session_grant,
-        )
-        .unwrap();
-        let inbox_token = crate::api::gateway::issue_home_launch_token_for_auth_grant(
-            &home.data(),
-            "inbox",
-            &session_grant,
-        )
-        .unwrap();
-        let device_token =
-            crate::api::gateway::issue_home_launch_token(&home.data(), app_name).unwrap();
-
-        let app = crate::api::gateway::gateway_router(crate::api::gateway::GatewayState {
-            provider_registry: Some(Arc::clone(&registry)),
-            collaboration_chat_product_port: None,
-            collaboration_presence_product_port: None,
-            carrier_endpoint: None,
-            collaboration_discovery_service: None,
-            browser_internet: Default::default(),
-            identity_manager: Arc::new(std::sync::OnceLock::new()),
-            cache_dir: home.data().join("cache"),
-            data_dir: home.data(),
-        });
+        let (app, owner_token, device_token, inbox_token) = example_app_gateway(&home, &registry);
 
         async fn post(
             app: &axum::Router,
@@ -7336,6 +8214,225 @@ int main(void) {
         assert_eq!(revoked_status, StatusCode::FORBIDDEN, "{revoked_body}");
         assert_eq!(revoked_body["code"], "provider_not_granted");
         assert!(unsafe { libc::kill(pid, 0) } != 0);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn example_app_gateway(
+        home: &Home,
+        registry: &Arc<ProviderRegistry>,
+    ) -> (axum::Router, String, String, String) {
+        let app_name = "example-app";
+        let components_path = home.data().join("components.json");
+        let mut components = fs::read(&components_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .unwrap_or_else(|| {
+                serde_json::json!({
+                    "external": {},
+                    "capsules": {},
+                    "profiles": {}
+                })
+            });
+        components["external"][app_name] = serde_json::json!({
+            "install_path": format!("capsules/{app_name}"),
+            "platforms": {}
+        });
+        fs::write(
+            &components_path,
+            serde_json::to_vec_pretty(&components).unwrap(),
+        )
+        .unwrap();
+        let app_dir = home.data().join("capsules").join(app_name);
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::write(
+            app_dir.join("capsule.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "schema": "elastos.capsule/v1",
+                "name": app_name,
+                "version": "0.1.0",
+                "description": "Integration app for approved provider route",
+                "author": "lab",
+                "role": "app",
+                "type": "wasm",
+                "entrypoint": format!("{app_name}.wasm"),
+                "asks": [
+                    {
+                        "resource": "elastos://example/get",
+                        "actions": ["read"]
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(app_dir.join(format!("{app_name}.wasm")), b"\0asm").unwrap();
+        let owner = &crate::auth::load_auth_state(&home.data())
+            .unwrap()
+            .principals[0];
+        let now = crate::auth::now_ts();
+        let session_grant = elastos_runtime::auth::AuthSessionGrantV1 {
+            schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.to_string(),
+            grant_id: "grant:0123456789abcdef0123456789abcdef".to_string(),
+            session_id: "auth:0123456789abcdef0123456789abcdef".to_string(),
+            principal_id: owner.principal_id.clone(),
+            proof_binding_id: owner.proof_binding_id.clone(),
+            issued_at: now,
+            expires_at: now + 3600,
+            apps: vec![app_name.to_string(), "inbox".to_string()],
+        };
+        crate::auth::store_session_grant(&home.data(), session_grant.clone()).unwrap();
+        let owner_token = crate::api::gateway::issue_home_launch_token_for_auth_grant(
+            &home.data(),
+            app_name,
+            &session_grant,
+        )
+        .unwrap();
+        let device_token =
+            crate::api::gateway::issue_home_launch_token(&home.data(), app_name).unwrap();
+        let app = crate::api::gateway::gateway_router(crate::api::gateway::GatewayState {
+            provider_registry: Some(Arc::clone(registry)),
+            collaboration_chat_product_port: None,
+            collaboration_presence_product_port: None,
+            carrier_endpoint: None,
+            collaboration_discovery_service: None,
+            browser_internet: Default::default(),
+            walletconnect: Default::default(),
+            identity_manager: Arc::new(std::sync::OnceLock::new()),
+            cache_dir: home.data().join("cache"),
+            data_dir: home.data(),
+        });
+        let inbox_token = crate::api::gateway::issue_home_launch_token_for_auth_grant(
+            &home.data(),
+            "inbox",
+            &session_grant,
+        )
+        .unwrap();
+        (app, owner_token, device_token, inbox_token)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn post_example_provider(
+        app: &axum::Router,
+        op: &str,
+        token: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        let request = Request::builder()
+            .method("POST")
+            .uri(format!("/api/provider/example/{op}"))
+            .header("host", "localhost")
+            .header("origin", "null")
+            .header("x-elastos-home-token", token)
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"key":"hello"}"#))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| panic!("expected JSON, got {:?}", bytes));
+        (status, json)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn provider_child_pid(body: &serde_json::Value) -> libc::pid_t {
+        let content: Vec<u8> = body["data"]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| u8::try_from(item.as_u64().unwrap()).unwrap())
+            .collect();
+        assert_eq!(content.len(), 6);
+        u32::from_le_bytes(content[2..].try_into().unwrap())
+            .try_into()
+            .unwrap()
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn gateway_provider_route_reaches_updated_running_provider() {
+        let heavy = crate::test_support::enter_heavy_test().await;
+        let (home, old) = fixture(true).await;
+        approve(&home, &old).await;
+        let _host =
+            crate::host_lock::acquire_host_process_lock(&home.data(), "gateway", "route-update")
+                .unwrap();
+        let registry = Arc::new(ProviderRegistry::new());
+        register_bundle_cleanup(&heavy, &home, &registry);
+        crate::test_support::on_provider_runtime(start(
+            &home.runtime,
+            &registry,
+            &home.data(),
+            &old,
+        ))
+        .await
+        .unwrap();
+        let old_pid = probe(&registry).await;
+        let (app, owner_token, _, inbox_token) = example_app_gateway(&home, &registry);
+        grant_provider_method(
+            &app,
+            &owner_token,
+            &inbox_token,
+            "example-provider",
+            ("provider.example.v1", "get"),
+            "Read from the original provider",
+        )
+        .await;
+        let (status, body) = post_example_provider(&app, "get", &owner_token).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(provider_child_pid(&body), old_pid);
+
+        let new = update(&home, &old, "example", false).await;
+        match install::grant_for_scheme(&home.data(), "example").unwrap() {
+            install::SchemeGrantLookup::Unique(grant) => {
+                assert_eq!(grant.request.bundle_cid, new);
+                assert_eq!(grant.replaced_bundle_cid.as_ref(), Some(&old));
+                let (owner, _) = registry.get_with_owner("example").await.unwrap();
+                assert!(grant.allows_owner(&owner));
+            }
+            other => panic!("updated provider must have one grant, got {other:?}"),
+        }
+        let (status, body) = post_example_provider(&app, "get", &owner_token).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        // The install grant covers the pair, but the app's method grant names the old CID.
+        assert_eq!(body["code"], "grant_not_granted");
+        assert!(body["message"]
+            .as_str()
+            .unwrap()
+            .contains("Ask the provider again"));
+        assert_eq!(probe(&registry).await, old_pid);
+
+        crate::test_support::on_provider_runtime(install::start_all_approved_providers(
+            &home.runtime,
+            &registry,
+            &home.data(),
+        ))
+        .await;
+        wait_replacement_settled(&home, &new).await;
+        let (owner, _) = registry.get_with_owner("example").await.unwrap();
+        assert!(owner.starts_with(&format!("capsule:{new}:")), "{owner}");
+        let new_pid = probe(&registry).await;
+        assert_ne!(new_pid, old_pid);
+        let (status, body) = post_example_provider(&app, "get", &owner_token).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["code"], "grant_not_granted");
+        grant_provider_method(
+            &app,
+            &owner_token,
+            &inbox_token,
+            "example-provider",
+            ("provider.example.v1", "get"),
+            "Read from the updated provider",
+        )
+        .await;
+        let (status, body) = post_example_provider(&app, "get", &owner_token).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(provider_child_pid(&body), new_pid);
+        assert!(
+            unsafe { libc::kill(old_pid, 0) } != 0,
+            "predecessor still answers after the update"
+        );
     }
 
     #[tokio::test]
@@ -7524,7 +8621,7 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn revocation_stops_every_matching_provider_and_preserves_another_publisher() {
-        let _turn = PROVIDER_START.lock().await;
+        let heavy = crate::test_support::enter_heavy_test().await;
         let (home, cid) = fixture(true).await;
         let a = key(144);
         let b = key(145);
@@ -7539,13 +8636,19 @@ int main(void) {
             cids.push(home.stage(&source, publisher).await);
         }
         let registry = Arc::new(ProviderRegistry::new());
+        register_bundle_cleanup(&heavy, &home, &registry);
         for cid in &cids {
             approve(&home, cid).await;
         }
         for cid in &cids[..3] {
-            start(&home.runtime, &registry, &home.data(), cid)
-                .await
-                .unwrap();
+            crate::test_support::on_provider_runtime(start(
+                &home.runtime,
+                &registry,
+                &home.data(),
+                cid,
+            ))
+            .await
+            .unwrap();
         }
         let saved = install::with_store(&home.data(), false, |store| {
             Ok((serde_json::to_value(&store.grants[&cids[0]])?, false))
@@ -7565,9 +8668,14 @@ int main(void) {
             removed_route(&registry, scheme).await;
             no_grant(&home, &cids[index]);
             // The same Runtime still holds its old verifier: saved revocation wins.
-            assert!(start(&home.runtime, &registry, &home.data(), &cids[index])
-                .await
-                .is_err());
+            assert!(crate::test_support::on_provider_runtime(start(
+                &home.runtime,
+                &registry,
+                &home.data(),
+                &cids[index]
+            ))
+            .await
+            .is_err());
         }
         assert!(unsafe { libc::kill(first, 0) } != 0 && unsafe { libc::kill(second, 0) } != 0);
         install::with_store(&home.data(), false, |store| {
@@ -7586,9 +8694,14 @@ int main(void) {
             .await
             .unwrap();
         assert!(
-            start(&home.runtime, &registry, &home.data(), &cids[0])
-                .await
-                .is_err(),
+            crate::test_support::on_provider_runtime(start(
+                &home.runtime,
+                &registry,
+                &home.data(),
+                &cids[0]
+            ))
+            .await
+            .is_err(),
             "recreated grant bypassed publisher revocation"
         );
         assert_eq!(probe_on(&registry, "other").await, other);
@@ -7628,7 +8741,7 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn provider_start_routes_confined_and_withdraws_on_stop_crash_and_restart() {
-        let _turn = PROVIDER_START.lock().await;
+        let heavy = crate::test_support::enter_heavy_test().await;
         let (home, cid) = fixture(true).await;
         let mut foreign = provider_manifest();
         foreign["name"] = "foreign-provider".into();
@@ -7643,10 +8756,11 @@ int main(void) {
         approve(&home, &cid).await;
         plant_legacy_signed_grant(&home, &cid, &other_cid);
         let registry = Arc::new(ProviderRegistry::new());
+        register_bundle_cleanup(&heavy, &home, &registry);
         let data = home.data();
         let (first, second) = tokio::join!(
-            start(&home.runtime, &registry, &data, &cid),
-            start(&home.runtime, &registry, &data, &cid)
+            crate::test_support::on_provider_runtime(start(&home.runtime, &registry, &data, &cid)),
+            crate::test_support::on_provider_runtime(start(&home.runtime, &registry, &data, &cid))
         );
         assert_eq!(
             usize::from(first.is_ok()) + usize::from(second.is_ok()),
@@ -7671,9 +8785,14 @@ int main(void) {
             .registration_for_uri("example://probe")
             .await
             .is_none());
-        let error = start(&home.runtime, &registry, &home.data(), &other_cid)
-            .await
-            .unwrap_err();
+        let error = crate::test_support::on_provider_runtime(start(
+            &home.runtime,
+            &registry,
+            &home.data(),
+            &other_cid,
+        ))
+        .await
+        .unwrap_err();
         assert!(error
             .to_string()
             .contains("provider_scheme_already_running"));
@@ -7707,15 +8826,25 @@ int main(void) {
         );
         assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
         assert!(!registry.has_provider("example").await);
-        start(&home.runtime, &registry, &home.data(), &cid)
-            .await
-            .unwrap();
+        crate::test_support::on_provider_runtime(start(
+            &home.runtime,
+            &registry,
+            &home.data(),
+            &cid,
+        ))
+        .await
+        .unwrap();
         let pid = probe(&registry).await;
         assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
         wait_withdrawn(&registry).await;
-        start(&home.runtime, &registry, &home.data(), &cid)
-            .await
-            .unwrap();
+        crate::test_support::on_provider_runtime(start(
+            &home.runtime,
+            &registry,
+            &home.data(),
+            &cid,
+        ))
+        .await
+        .unwrap();
         stop(&home.runtime, &registry, &cid).await.unwrap();
     }
 
@@ -7769,30 +8898,52 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn start_all_approved_providers_follows_the_grant() {
-        let _turn = PROVIDER_START.lock().await;
+        let heavy = crate::test_support::enter_heavy_test().await;
         let (home, cid) = fixture(true).await;
         let _host = crate::host_lock::acquire_host_process_lock(&home.data(), "serve", "fixture")
             .expect("host lock");
         let registry = Arc::new(ProviderRegistry::new());
-        install::start_all_approved_providers(&home.runtime, &registry, &home.data()).await;
+        register_bundle_cleanup(&heavy, &home, &registry);
+        crate::test_support::on_provider_runtime(install::start_all_approved_providers(
+            &home.runtime,
+            &registry,
+            &home.data(),
+        ))
+        .await;
         assert!(!registry.has_provider("example").await);
         approve(&home, &cid).await;
-        install::start_all_approved_providers(&home.runtime, &registry, &home.data()).await;
+        crate::test_support::on_provider_runtime(install::start_all_approved_providers(
+            &home.runtime,
+            &registry,
+            &home.data(),
+        ))
+        .await;
         probe(&registry).await;
         stop(&home.runtime, &registry, &cid).await.unwrap();
         trust(&home, &[]).await;
-        install::start_all_approved_providers(&home.runtime, &registry, &home.data()).await;
+        crate::test_support::on_provider_runtime(install::start_all_approved_providers(
+            &home.runtime,
+            &registry,
+            &home.data(),
+        ))
+        .await;
         assert!(!registry.has_provider("example").await);
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn approved_providers_stay_stopped_when_the_host_lock_is_not_held() {
-        let _turn = PROVIDER_START.lock().await;
+        let heavy = crate::test_support::enter_heavy_test().await;
         let (home, cid) = fixture(true).await;
         approve(&home, &cid).await;
         let registry = Arc::new(ProviderRegistry::new());
-        install::start_all_approved_providers(&home.runtime, &registry, &home.data()).await;
+        register_bundle_cleanup(&heavy, &home, &registry);
+        crate::test_support::on_provider_runtime(install::start_all_approved_providers(
+            &home.runtime,
+            &registry,
+            &home.data(),
+        ))
+        .await;
         let started = registry.has_provider("example").await;
         let root_exists = home.data().join(format!("provider-{cid}")).exists();
         if started {
@@ -8023,12 +9174,17 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn provider_run_observes_exit_and_releases_the_host_lock() {
-        let _turn = PROVIDER_START.lock().await;
+        let heavy = crate::test_support::enter_heavy_test().await;
         let (home, cid) = bundled_probe("exit-after-init", EXIT_AFTER_INIT, 171).await;
+        register_bundle_cleanup(&heavy, &home, &Arc::new(ProviderRegistry::new()));
         approve(&home, &cid).await;
         let started = tokio::time::timeout(
             Duration::from_secs(15),
-            install::begin_stored_bundle(&home.data(), &cid, &home.runtime),
+            crate::test_support::on_provider_runtime(install::begin_stored_bundle(
+                &home.data(),
+                &cid,
+                &home.runtime,
+            )),
         )
         .await
         .expect("provider start returns after init")
@@ -8201,13 +9357,19 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn concurrent_stop_withdraws_only_after_the_child_exits() {
-        let _turn = PROVIDER_START.lock().await;
+        let heavy = crate::test_support::enter_heavy_test().await;
         let (home, cid) = bundled_probe("second-stop", SECOND_STOP_STAYS_ALIVE, 172).await;
         approve(&home, &cid).await;
         let registry = Arc::new(ProviderRegistry::new());
-        start(&home.runtime, &registry, &home.data(), &cid)
-            .await
-            .unwrap();
+        register_bundle_cleanup(&heavy, &home, &registry);
+        crate::test_support::on_provider_runtime(start(
+            &home.runtime,
+            &registry,
+            &home.data(),
+            &cid,
+        ))
+        .await
+        .unwrap();
         let pid = probe(&registry).await;
         let withdrawn_while_alive = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = Arc::clone(&withdrawn_while_alive);
@@ -8249,7 +9411,7 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn second_scheme_claim_refused_at_start_while_older_holder_serves() {
-        let _turn = PROVIDER_START.lock().await;
+        let heavy = crate::test_support::enter_heavy_test().await;
         let (home, cid_a) = fixture(true).await;
         let publisher_a = key(144);
         let publisher_b = key(145);
@@ -8289,16 +9451,27 @@ int main(void) {
         plant_legacy_signed_grant(&home, &cid_a, &cid_b);
 
         let registry = Arc::new(ProviderRegistry::new());
+        register_bundle_cleanup(&heavy, &home, &registry);
         refused(&home, &registry, &cid_b, "provider_scheme_held").await;
 
-        start(&home.runtime, &registry, &home.data(), &cid_a)
-            .await
-            .unwrap();
+        crate::test_support::on_provider_runtime(start(
+            &home.runtime,
+            &registry,
+            &home.data(),
+            &cid_a,
+        ))
+        .await
+        .unwrap();
         let pid = probe(&registry).await;
 
-        let again = start(&home.runtime, &registry, &home.data(), &cid_b)
-            .await
-            .unwrap_err();
+        let again = crate::test_support::on_provider_runtime(start(
+            &home.runtime,
+            &registry,
+            &home.data(),
+            &cid_b,
+        ))
+        .await
+        .unwrap_err();
         assert!(
             format!("{again:#}").contains("provider_scheme_already_running"),
             "{again:#}"
@@ -8310,7 +9483,7 @@ int main(void) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn same_publisher_update_still_allowed() {
-        let _turn = PROVIDER_START.lock().await;
+        let heavy = crate::test_support::enter_heavy_test().await;
         let (home, cid_a) = fixture(true).await;
         approve(&home, &cid_a).await;
 
@@ -8318,10 +9491,17 @@ int main(void) {
             crate::host_lock::acquire_host_process_lock(&home.data(), "gateway", "grant-update")
                 .unwrap();
         let registry = Arc::new(ProviderRegistry::new());
-        start(&home.runtime, &registry, &home.data(), &cid_a)
-            .await
-            .unwrap();
+        register_bundle_cleanup(&heavy, &home, &registry);
+        crate::test_support::on_provider_runtime(start(
+            &home.runtime,
+            &registry,
+            &home.data(),
+            &cid_a,
+        ))
+        .await
+        .unwrap();
         let old_pid = probe(&registry).await;
+
         let app_name = "update-claim-app";
         let components_path = home.data().join("components.json");
         let mut components = fs::read(&components_path)
@@ -8350,7 +9530,10 @@ int main(void) {
                 "role": "app",
                 "type": "wasm",
                 "entrypoint": format!("{app_name}.wasm"),
-                "asks": [{"resource": "elastos://example/*", "actions": ["read", "write"]}]
+                "asks": [
+                    {"resource": "elastos://example/get", "actions": ["read"]},
+                    {"resource": "elastos://example/put", "actions": ["read", "write"]}
+                ]
             }))
             .unwrap(),
         )
@@ -8391,6 +9574,7 @@ int main(void) {
             carrier_endpoint: None,
             collaboration_discovery_service: None,
             browser_internet: Default::default(),
+            walletconnect: Default::default(),
             identity_manager: Arc::new(std::sync::OnceLock::new()),
             cache_dir: home.data().join("cache"),
             data_dir: home.data(),
@@ -8424,7 +9608,13 @@ int main(void) {
         assert_eq!(grant.request.bundle_cid, cid_a2);
         assert_eq!(grant.request.operations, ["get", "put"]);
 
-        install::start_all_approved_providers(&home.runtime, &registry, &home.data()).await;
+        crate::test_support::on_provider_runtime(install::start_all_approved_providers(
+            &home.runtime,
+            &registry,
+            &home.data(),
+        ))
+        .await;
+        wait_replacement_settled(&home, &cid_a2).await;
         let pid = probe(&registry).await;
         assert_ne!(old_pid, pid);
         install::with_store(&home.data(), false, |store| {

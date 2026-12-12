@@ -258,6 +258,10 @@ test("approve presents the Home token captured before the passkey ceremony", asy
     sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
     setInterval: () => 7,
     clearInterval() {},
+    // Home's wallet sign-in modules listen for wallet announcements when they load.
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent() {},
     atob, btoa,
   };
   const credentials = {};

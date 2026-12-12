@@ -13,11 +13,12 @@ wit_bindgen::generate!({ path: "../../wit", world: "product-capsule-v2" });
 
 include!(concat!(env!("OUT_DIR"), "/manifest.rs"));
 
+use capsule_kit_guest::v2::{self, read_bounded, resident};
 use elastos::bus::types::{BusError, Event, InvokeRequest};
 use elastos::bus::ui::{Block, Image, Span};
 use elastos::bus::{capabilities, credentials, providers, ui};
 use sha2::{Digest, Sha256};
-use wit_bindgen::StreamResult;
+use wit_bindgen::{StreamReader, StreamResult};
 
 /// Bytes the guest asks for per read of the stream.
 const READ_BUFFER: usize = 64 * 1024;
@@ -25,6 +26,10 @@ const READ_BUFFER: usize = 64 * 1024;
 const CREDENTIAL_TAG: &str = "elastos:bus2-proof:credential:v1";
 
 struct Photo;
+
+capsule_kit_guest::v2_error_conversions!(BusError);
+capsule_kit_guest::v2_byte_stream!(Stream, StreamReader<u8>, StreamResult);
+capsule_kit_guest::v2_event_stream!(Events, StreamReader<Event>, Event);
 
 /// A photo read whole, and the grant it was read with.
 struct Read {
@@ -46,26 +51,15 @@ async fn read_photo(uri: &str) -> Result<Read, BusError> {
         grant: Some(grant.id.clone()),
         params: format!(r#"{{"max_bytes":{MAX_PHOTO_BYTES}}}"#).into_bytes(),
     };
-    let (_status, mut stream, trailer) = providers::invoke(request, None).await?;
-    let mut bytes = Vec::new();
-    loop {
-        let (result, chunk) = stream.read(Vec::with_capacity(READ_BUFFER)).await;
-        if bytes.len() + chunk.len() > MAX_PHOTO_BYTES {
-            return Err(BusError::Invalid(format!(
-                "more than the {MAX_PHOTO_BYTES} bytes asked for arrived; none are used"
-            )));
-        }
-        bytes.extend_from_slice(&chunk);
-        match result {
-            StreamResult::Complete(_) => continue,
-            StreamResult::Dropped => break,
-            StreamResult::Cancelled => {
-                return Err(BusError::Unavailable("the read was cancelled".to_string()))
-            }
-        }
-    }
-    // Only the trailing future says whether these bytes are the object.
-    trailer.await?;
+    let (_status, stream, trailer) = providers::invoke(request, None).await?;
+    // Bytes only once the trailing future says they are the whole object.
+    let bytes = read_bounded(
+        Stream(stream),
+        async { trailer.await.map_err(Into::into) },
+        MAX_PHOTO_BYTES,
+        READ_BUFFER,
+    )
+    .await?;
     Ok(Read {
         grant: grant.id,
         bytes,
@@ -135,18 +129,25 @@ async fn draw(read: &Read) -> Result<(), BusError> {
     .await
 }
 
-impl exports::elastos::bus::lifecycle::Guest for Photo {
-    async fn run(mut events: wit_bindgen::StreamReader<Event>) -> Result<(), BusError> {
-        while let Some(event) = events.next().await {
-            if let Event::Message(uri) = event {
-                let uri = String::from_utf8(uri)
-                    .map_err(|_| BusError::Invalid("a photo URI is UTF-8".to_string()))?;
-                let read = read_photo(&uri).await?;
-                // After the read, before any frame.
-                check_credential(&read.bytes)?;
-                draw(&read).await?;
-            }
+impl resident::Resident for Photo {
+    type Event = Event;
+    async fn handle(&mut self, event: Event) -> Result<resident::Flow, v2::BusError> {
+        if let Event::Message(uri) = event {
+            let uri = String::from_utf8(uri)
+                .map_err(|_| BusError::Invalid("a photo URI is UTF-8".to_string()))?;
+            let read = read_photo(&uri).await?;
+            // After the read, before any frame.
+            check_credential(&read.bytes)?;
+            draw(&read).await?;
         }
+        Ok(resident::Flow::Continue)
+    }
+    fn cleanup(&mut self) {}
+}
+
+impl exports::elastos::bus::lifecycle::Guest for Photo {
+    async fn run(events: StreamReader<Event>) -> Result<(), BusError> {
+        resident::run(Events(events), &mut Photo).await?;
         Ok(())
     }
 }

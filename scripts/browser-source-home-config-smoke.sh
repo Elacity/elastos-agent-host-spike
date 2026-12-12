@@ -34,6 +34,11 @@ if [[ -z "$node_bin" ]]; then
   exit 2
 fi
 
+# Every Mac fixture uses this owned tool, independent of host e2fsprogs.
+printf '#!/bin/sh\nexit 0\n' > "$tmp_dir/debugfs"
+chmod 700 "$tmp_dir/debugfs"
+export ELASTOS_DEBUGFS_BIN="$tmp_dir/debugfs"
+
 "$node_bin" - "$tmp_dir" <<'NODE'
 const assert = require("node:assert/strict");
 const { execFileSync } = require("node:child_process");

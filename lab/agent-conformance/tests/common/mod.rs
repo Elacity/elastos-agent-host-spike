@@ -14,11 +14,33 @@ use std::process::Command;
 pub mod operator;
 pub mod signed_bundle;
 
-pub fn operator_platform() -> Result<&'static str, &'static str> {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
+/// Labels `detect_platform` accepts. Linux and macOS both install this fixture.
+pub fn operator_platform_for(os: &str, arch: &str) -> Result<&'static str, &'static str> {
+    match (os, arch) {
         ("macos", "aarch64") => Ok("darwin-arm64"),
         ("macos", "x86_64") => Ok("darwin-amd64"),
-        _ => Err("operator Home requires darwin-arm64 or darwin-amd64"),
+        ("linux", "x86_64") => Ok("linux-amd64"),
+        ("linux", "aarch64") => Ok("linux-arm64"),
+        _ => Err(agent_conformance::report::DARWIN_ONLY_OPERATOR_FIXTURE),
+    }
+}
+
+pub fn operator_platform() -> Result<&'static str, &'static str> {
+    operator_platform_for(std::env::consts::OS, std::env::consts::ARCH)
+}
+
+/// No fixture label for this host. The row is not a pass: Cargo still sees a failure.
+pub fn not_applicable(reason: &'static str) -> ! {
+    let thread = std::thread::current();
+    let name = thread.name().expect("libtest names each test thread");
+    println!("NOT_APPLICABLE {name}: {reason}");
+    panic!("operator fixture is not applicable on this platform");
+}
+
+pub fn admit_operator_platform() -> &'static str {
+    match operator_platform() {
+        Ok(label) => label,
+        Err(reason) => not_applicable(reason),
     }
 }
 
@@ -69,7 +91,7 @@ pub fn write_component_home(
     checksum: &str,
 ) -> Result<(), Box<dyn Error>> {
     home.guard(home.home(), home.data())?;
-    let platform = operator_platform()?;
+    let platform = admit_operator_platform();
     let source: Value = serde_json::from_slice(&fs::read(repository().join("components.json"))?)?;
     let mut entry = source["external"][component].clone();
     let platforms = entry["platforms"]

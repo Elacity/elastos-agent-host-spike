@@ -103,6 +103,7 @@ impl GrantHome {
             carrier_endpoint: None,
             collaboration_discovery_service: None,
             browser_internet: Default::default(),
+            walletconnect: Default::default(),
             identity_manager: Arc::new(std::sync::OnceLock::new()),
             cache_dir: data_dir.join("cache"),
             data_dir: data_dir.to_path_buf(),
@@ -232,7 +233,7 @@ impl GrantHome {
             .await;
         let (provider, calls) = RecordingSwapProvider::new(SWAP_SCHEME);
         let owner = ClaimOwner::Capsule {
-            name: SWAP_PROVIDER.to_string(),
+            name: TEST_CIDV1.to_string(),
             instance: format!("bundle:{TEST_CIDV1}"),
         };
         provider_claims::register_capsule(&self.registry, &owner, provider)
@@ -881,7 +882,7 @@ async fn ask_outside_global_ceiling_refused_without_card() {
 
     // 4. Live claim owner is a different capsule than the installed provider capsule.
     let current_owner = ClaimOwner::Capsule {
-        name: SWAP_PROVIDER.to_string(),
+        name: TEST_CIDV1.to_string(),
         instance: format!("bundle:{TEST_CIDV1}"),
     };
     provider_claims::unregister(&home.registry, &current_owner, SWAP_SCHEME)
@@ -1298,7 +1299,7 @@ async fn grant_isolates_other_method_other_provider_and_narrowed_app_asks() {
     let (dex_provider, dex_calls) =
         RecordingSwapProvider::new_named(SECOND_SWAP_PROVIDER, SECOND_SWAP_SCHEME);
     let dex_owner = ClaimOwner::Capsule {
-        name: SECOND_SWAP_PROVIDER.to_string(),
+        name: SECOND_SWAP_CID.to_string(),
         instance: format!("bundle:{SECOND_SWAP_CID}"),
     };
     home.register_provider(&dex_owner, dex_provider)
@@ -1394,7 +1395,7 @@ async fn grant_isolates_other_method_other_provider_and_narrowed_app_asks() {
 
     // 2b. Another provider capsule claiming `sample-swap` is refused on both routes.
     let swap_owner = ClaimOwner::Capsule {
-        name: SWAP_PROVIDER.to_string(),
+        name: TEST_CIDV1.to_string(),
         instance: format!("bundle:{TEST_CIDV1}"),
     };
     provider_claims::unregister(&home.registry, &swap_owner, SWAP_SCHEME)
@@ -1430,7 +1431,20 @@ async fn grant_isolates_other_method_other_provider_and_narrowed_app_asks() {
         )
         .await;
     assert_eq!(alt_route_status, StatusCode::FORBIDDEN, "{alt_route_body}");
-    assert_eq!(alt_route_body["code"], "grant_not_granted");
+    assert_eq!(alt_route_body["code"], "provider_bundle_mismatch");
+    // The route refuses first. The method grant must also fail independently.
+    assert!(matches!(
+        grants::authorize_provider_route(
+            home.dir.path(),
+            Some(&home.registry),
+            &home.owner.principal_id,
+            APP_A,
+            SWAP_SCHEME,
+            "quote",
+        )
+        .await,
+        Err(grants::ProviderGrantAuthError::NotGranted(_))
+    ));
     assert!(alt_calls.lock().await.is_empty());
 
     // Restore original provider claim owner and confirm `quote` succeeds once.
@@ -1502,7 +1516,23 @@ async fn grant_isolates_other_method_other_provider_and_narrowed_app_asks() {
         StatusCode::FORBIDDEN,
         "{narrowed_route_body}"
     );
-    assert_eq!(narrowed_route_body["code"], "grant_not_granted");
+    assert_eq!(
+        narrowed_route_body["code"],
+        "provider_operation_not_declared"
+    );
+    // The route refuses first. The method grant must also fail independently.
+    assert!(matches!(
+        grants::authorize_provider_route(
+            home.dir.path(),
+            Some(&home.registry),
+            &home.owner.principal_id,
+            APP_A,
+            SWAP_SCHEME,
+            "quote",
+        )
+        .await,
+        Err(grants::ProviderGrantAuthError::NotGranted(_))
+    ));
     assert_eq!(restored_calls.lock().await.len(), 1);
 }
 
@@ -1550,7 +1580,7 @@ async fn inflight_revoke_preserves_completed_provider_output_and_blocks_next_cal
     let home = GrantHome::new();
     let _initial = home.setup_swap_provider().await;
     let swap_owner = ClaimOwner::Capsule {
-        name: SWAP_PROVIDER.to_string(),
+        name: TEST_CIDV1.to_string(),
         instance: format!("bundle:{TEST_CIDV1}"),
     };
     provider_claims::unregister(&home.registry, &swap_owner, SWAP_SCHEME)
@@ -1759,7 +1789,7 @@ async fn app_own_read_method_cannot_reach_swap_and_route_pins_provider_method() 
     let provider_manifest_bytes = std::fs::read(&provider_manifest_path).unwrap();
     let provider_manifest_sha256 = hex::encode(Sha256::digest(&provider_manifest_bytes));
     let claim_owner = ClaimOwner::Capsule {
-        name: SWAP_PROVIDER.to_string(),
+        name: TEST_CIDV1.to_string(),
         instance: format!("bundle:{TEST_CIDV1}"),
     }
     .canonical_key()
@@ -1988,7 +2018,7 @@ async fn shared_operation_provider_methods_do_not_share_a_grant_on_route() {
         .await;
     let (provider, calls) = RecordingSwapProvider::new(SWAP_SCHEME);
     let owner = ClaimOwner::Capsule {
-        name: SWAP_PROVIDER.to_string(),
+        name: TEST_CIDV1.to_string(),
         instance: format!("bundle:{TEST_CIDV1}"),
     };
     home.register_provider(&owner, provider).await.unwrap();
@@ -1997,7 +2027,11 @@ async fn shared_operation_provider_methods_do_not_share_a_grant_on_route() {
         APP_A,
         json!([
             {
-                "resource": format!("elastos://{SWAP_SCHEME}/*"),
+                "resource": format!("elastos://{SWAP_SCHEME}/preview"),
+                "actions": ["read"]
+            },
+            {
+                "resource": format!("elastos://{SWAP_SCHEME}/swap"),
                 "actions": ["read", "write"]
             }
         ]),
@@ -2082,7 +2116,7 @@ async fn interface_invoke_returns_503_provider_not_running_when_granted_provider
     assert_eq!(approve_status, StatusCode::OK);
 
     let owner = ClaimOwner::Capsule {
-        name: SWAP_PROVIDER.to_string(),
+        name: TEST_CIDV1.to_string(),
         instance: format!("bundle:{TEST_CIDV1}"),
     };
     provider_claims::unregister(&home.registry, &owner, SWAP_SCHEME)
@@ -2180,6 +2214,7 @@ fn interface_state(home: &GrantHome) -> GatewayState {
         carrier_endpoint: None,
         collaboration_discovery_service: None,
         browser_internet: Default::default(),
+        walletconnect: Default::default(),
         identity_manager: Arc::new(std::sync::OnceLock::new()),
         cache_dir: home.dir.path().join("cache"),
         data_dir: home.dir.path().to_path_buf(),
@@ -3076,7 +3111,7 @@ async fn assert_provider_grant_field_binding(mutation: &str, remove_install: boo
         }
         "claim_owner" => {
             let prior = ClaimOwner::Capsule {
-                name: SWAP_PROVIDER.into(),
+                name: TEST_CIDV1.to_string(),
                 instance: format!("bundle:{TEST_CIDV1}"),
             };
             provider_claims::unregister(&home.registry, &prior, SWAP_SCHEME)
@@ -3088,7 +3123,7 @@ async fn assert_provider_grant_field_binding(mutation: &str, remove_install: boo
             home.approve_scheme(SECOND_SWAP_CID, SWAP_SCHEME, &["quote", "swap"])
                 .await;
             let successor = ClaimOwner::Capsule {
-                name: SWAP_PROVIDER.into(),
+                name: SECOND_SWAP_CID.to_string(),
                 instance: format!("bundle:{SECOND_SWAP_CID}"),
             };
             let (provider, _) = RecordingSwapProvider::new(SWAP_SCHEME);
@@ -4419,7 +4454,7 @@ async fn provider_grants_r13_active_cards_follow_live_launch_without_writes() {
     )
     .unwrap();
     let prior = ClaimOwner::Capsule {
-        name: SWAP_PROVIDER.into(),
+        name: TEST_CIDV1.to_string(),
         instance: format!("bundle:{TEST_CIDV1}"),
     };
     provider_claims::unregister(&home.registry, &prior, SWAP_SCHEME)
@@ -4438,7 +4473,7 @@ async fn provider_grants_r13_active_cards_follow_live_launch_without_writes() {
         1
     );
     let next = ClaimOwner::Capsule {
-        name: SWAP_PROVIDER.into(),
+        name: TEST_CIDV1.to_string(),
         instance: format!("bundle:{TEST_CIDV1}:launch:restart"),
     };
     let (provider, _) = RecordingSwapProvider::new(SWAP_SCHEME);

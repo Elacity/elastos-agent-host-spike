@@ -97,9 +97,13 @@ pub(super) fn available_bytes(path: &Path) -> Result<u64, String> {
 }
 
 /// The crosvm this owner runs: the admitted one under the Home data root.
-pub(super) fn crosvm_binary() -> PathBuf {
-    super::env_path("ELASTOS_BROWSER_VM_CROSVM_BIN")
-        .unwrap_or_else(|| super::browser_data_dir().join("bin/crosvm"))
+pub(super) fn crosvm_binary() -> Result<PathBuf, String> {
+    let binary = super::env_path("ELASTOS_BROWSER_VM_CROSVM_BIN")
+        .unwrap_or_else(|| super::browser_data_dir().join("bin/crosvm"));
+    if !binary.is_absolute() {
+        return Err("ELASTOS_BROWSER_VM_CROSVM_BIN must be an absolute executable path".into());
+    }
+    Ok(binary)
 }
 
 /// Creates a launch's qcow2 overlay of `seed` with crosvm's own writer
@@ -124,7 +128,16 @@ pub(super) fn create_rootfs_overlay(
         .custom_flags(libc::O_NOFOLLOW)
         .open(overlay)
         .map_err(|e| format!("create {}: {e}", overlay.display()))?;
+    let checked = elastos_runtime::provider::host_executable::checked_host_executable(
+        &super::browser_data_dir(),
+        "crosvm",
+        crosvm,
+    )
+    .map_err(|err| format!("Browser crosvm executable refused: {err}"))?;
+    let prepared = checked.verify_at_spawn()?;
+    let crosvm = prepared.exec_path().to_path_buf();
     let mut command = Command::new(crosvm);
+    let _executable = prepared.bind_command(&mut command)?;
     command
         .arg("create_qcow2")
         .arg("--backing-file")
@@ -252,13 +265,26 @@ fn setup_mode<'a>(
 fn transport_for_mode(mode: Option<&str>) -> Result<Transport, String> {
     match mode {
         Some("kernel-vsock") => Ok(Transport::Kernel),
-        Some("userspace-vsock") => Ok(Transport::Userspace {
-            binary: super::env_path("ELASTOS_BROWSER_VM_VHOST_DEVICE_VSOCK_BIN")
-                .unwrap_or_else(|| super::browser_data_dir().join("bin/vhost-device-vsock")),
-            sandbox: trusted_program(Path::new("/usr/bin/bwrap"))?,
-        }),
+        Some("userspace-vsock") => {
+            let binary = super::env_path("ELASTOS_BROWSER_VM_VHOST_DEVICE_VSOCK_BIN")
+                .unwrap_or_else(|| super::browser_data_dir().join("bin/vhost-device-vsock"));
+            require_absolute_vsock_binary(&binary)?;
+            Ok(Transport::Userspace {
+                binary,
+                sandbox: trusted_program(Path::new("/usr/bin/bwrap"))?,
+            })
+        }
         _ => Err("Browser host setup must select kernel-vsock or userspace-vsock".into()),
     }
+}
+
+fn require_absolute_vsock_binary(binary: &Path) -> Result<(), String> {
+    if !binary.is_absolute() {
+        return Err(
+            "ELASTOS_BROWSER_VM_VHOST_DEVICE_VSOCK_BIN requires an absolute executable path".into(),
+        );
+    }
+    Ok(())
 }
 
 fn setup_check() -> Result<(), String> {
@@ -472,7 +498,7 @@ pub(super) struct CrosvmBrowserProvider {
 
 impl CrosvmBrowserProvider {
     pub(super) fn new(config: VzConfig, socket_dir: PathBuf) -> Result<Self, String> {
-        let binary = crosvm_binary();
+        let binary = crosvm_binary()?;
         let transport = setup_transport()?;
         if executable(&binary).is_err() || !host_supports_transport(&transport) {
             return Err(
@@ -593,8 +619,21 @@ impl CrosvmBrowserProvider {
     }
 
     pub(super) async fn start(&self, handle: &CapsuleHandle) -> Result<(), String> {
+        let binary = elastos_runtime::provider::host_executable::checked_host_executable(
+            &super::browser_data_dir(),
+            "crosvm",
+            &self.binary,
+        )
+        .map_err(|error| format!("Browser crosvm executable refused: {error}"))?;
+        self.start_checked(handle, binary).await
+    }
+
+    async fn start_checked(
+        &self,
+        handle: &CapsuleHandle,
+        binary: elastos_runtime::provider::CheckedExecutable,
+    ) -> Result<(), String> {
         let vm = self.vm(handle)?;
-        let binary = self.binary.clone();
         let socket = self.socket_dir.join("v.sock");
         let state_dir = self.config.state_dir.join(&vm.config.vm_id);
         let (ready, started) = tokio::sync::oneshot::channel();
@@ -726,12 +765,27 @@ fn vm_exit_detail(vm: &Vm) -> Option<String> {
     vm.exit.lock().ok().and_then(|exit| exit.clone())
 }
 
+#[derive(Debug)]
+struct VerifiedCommand {
+    command: Command,
+    _executable: Arc<elastos_runtime::provider::PreparedExecutable>,
+}
+
+impl std::ops::Deref for VerifiedCommand {
+    type Target = Command;
+    fn deref(&self) -> &Command { &self.command }
+}
+
+impl std::ops::DerefMut for VerifiedCommand {
+    fn deref_mut(&mut self) -> &mut Command { &mut self.command }
+}
+
 fn command(
     vm: &Vm,
-    binary: PathBuf,
+    binary: elastos_runtime::provider::CheckedExecutable,
     socket: PathBuf,
     state_dir: PathBuf,
-) -> Result<Command, String> {
+) -> Result<VerifiedCommand, String> {
     let config = &vm.config;
     let lock_count = vm.writer_locks.lock().map_err(|e| e.to_string())?.len();
     if !(2..=3).contains(&lock_count) {
@@ -755,7 +809,10 @@ fn command(
         .mode(0o600)
         .open(state_dir.join("crosvm.log"))
         .map_err(|e| e.to_string())?;
+    let prepared = binary.verify_at_spawn()?;
+    let binary = prepared.exec_path().to_path_buf();
     let mut command = Command::new(binary);
+    let executable = prepared.bind_command(&mut command)?;
     command
         .args(["run", "--socket"])
         .arg(&socket)
@@ -804,7 +861,7 @@ fn command(
         .stdout(Stdio::from(log.try_clone().map_err(|e| e.to_string())?))
         .stderr(Stdio::from(log));
     own_command(&mut command, vm)?;
-    Ok(command)
+    Ok(VerifiedCommand { command, _executable: executable })
 }
 
 fn own_command(command: &mut Command, vm: &Vm) -> Result<(), String> {
@@ -845,6 +902,7 @@ fn backend_command(vm: &Vm, state_dir: &Path) -> Result<Option<Command>, String>
     let Transport::Userspace { binary, sandbox } = &vm.transport else {
         return Ok(None);
     };
+    require_absolute_vsock_binary(binary)?;
     let sockets = vm.socket_dir.join("u");
     fs::create_dir(&sockets).map_err(|e| e.to_string())?;
     fs::set_permissions(&sockets, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
@@ -904,7 +962,7 @@ fn backend_command(vm: &Vm, state_dir: &Path) -> Result<Option<Command>, String>
 
 fn run_owned_vm(
     vm: Arc<Vm>,
-    binary: PathBuf,
+    binary: elastos_runtime::provider::CheckedExecutable,
     socket: PathBuf,
     state_dir: PathBuf,
     ready: tokio::sync::oneshot::Sender<Result<(), String>>,
@@ -922,8 +980,9 @@ fn run_owned_vm(
             return;
         }
     };
-    let child = command(&vm, binary, socket, state_dir.clone())
-        .and_then(|mut command| command.spawn_gated().map_err(|e| e.to_string()));
+    let mut command = command(&vm, binary, socket, state_dir.clone());
+    let child = command.as_mut().map_err(|error| error.clone())
+        .and_then(|command| command.spawn_gated().map_err(|e| e.to_string()));
     let mut child = match child {
         Ok(child) => child,
         Err(error) => {
@@ -1499,6 +1558,17 @@ pub(super) mod tests {
         report
     }
 
+    fn fixture_executable(
+        path: &Path,
+        data: &Path,
+    ) -> elastos_runtime::provider::CheckedExecutable {
+        let digest = super::super::sha256_label(&fs::read(path).unwrap());
+        elastos_runtime::provider::CheckedExecutable::pinned(path, &digest)
+            .unwrap()
+            .with_home_data_dir(data)
+            .require_private_copy()
+    }
+
     fn fixture(root: &std::path::Path) -> (CrosvmBrowserProvider, VmConfig) {
         let config = VzConfig {
             state_dir: root.join("state"),
@@ -1511,6 +1581,8 @@ pub(super) mod tests {
             transport: Transport::Kernel,
             vms: Mutex::new(BTreeMap::new()),
         };
+        fs::write(&provider.binary, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&provider.binary, fs::Permissions::from_mode(0o700)).unwrap();
         let manifest = super::super::browser_vm_manifest(2048, 2);
         let mut vm = VmConfig::from_manifest(&manifest, root, &root.join("kernel"));
         vm.vm_id = "test-vm".into();
@@ -1522,6 +1594,35 @@ pub(super) mod tests {
                 .into();
         vm.network_disabled = true;
         (provider, vm)
+    }
+
+    #[test]
+    fn vsock_backend_requires_absolute_binary_path() {
+        for path in [
+            "vhost-device-vsock",
+            "bin/vhost-device-vsock",
+            "./backend",
+            "",
+        ] {
+            assert!(require_absolute_vsock_binary(Path::new(path))
+                .unwrap_err()
+                .contains("requires an absolute executable path"));
+        }
+        assert!(
+            require_absolute_vsock_binary(Path::new("/opt/elastos/bin/vhost-device-vsock")).is_ok()
+        );
+        let root = tempfile::tempdir().unwrap();
+        let (provider, config) = fixture(root.path());
+        let handle = load_fixture(&provider, config);
+        let mut vms = provider.vms.lock().unwrap();
+        let vm = Arc::get_mut(vms.get_mut(&handle.id.0).unwrap()).unwrap();
+        vm.transport = Transport::Userspace {
+            binary: "relative-backend".into(),
+            sandbox: "/usr/bin/bwrap".into(),
+        };
+        let error = backend_command(vm, &root.path().join("state/test-vm")).unwrap_err();
+        assert!(error.contains("requires an absolute executable path"));
+        assert!(!vm.socket_dir.join("u").exists());
     }
 
     fn load_fixture(provider: &CrosvmBrowserProvider, config: VmConfig) -> CapsuleHandle {
@@ -1546,6 +1647,35 @@ pub(super) mod tests {
         handle
     }
 
+    #[test]
+    fn real_crosvm_start_refuses_swapped_helper_and_accepts_signed_pin() {
+        let _guard = super::super::tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _data = super::super::tests::EnvVarRestore::capture("ELASTOS_BROWSER_VM_DATA_DIR");
+        let root = tempfile::tempdir().unwrap();
+        std::env::set_var("ELASTOS_BROWSER_VM_DATA_DIR", root.path());
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let (mut provider, config) = fixture(root.path());
+            fs::create_dir(root.path().join("bin")).unwrap();
+            let binary = root.path().join("bin/crosvm");
+            fs::rename(&provider.binary, &binary).unwrap();
+            provider.binary = binary;
+            super::super::signed_helper_fixture::sign_crosvm(root.path());
+            let signed_bytes = fs::read(&provider.binary).unwrap();
+            fs::write(&provider.binary, "#!/bin/sh\nexit 99\n").unwrap();
+            let handle = load_fixture(&provider, config.clone());
+            let error = provider.start(&handle).await.unwrap_err();
+            assert!(error.contains("checksum"), "{error}");
+            assert!(provider.release_terminal_native_vm(&handle).await);
+            fs::write(&provider.binary, signed_bytes).unwrap();
+            let handle = load_fixture(&provider, config);
+            provider.start(&handle).await.unwrap();
+            provider.stop(&handle).await.unwrap();
+            assert!(provider.release_terminal_native_vm(&handle).await);
+        });
+    }
+
     #[tokio::test]
     async fn crosvm_command_has_locked_disks_and_only_fixed_vsock() {
         let root = tempfile::tempdir().unwrap();
@@ -1554,7 +1684,7 @@ pub(super) mod tests {
         let vm = provider.vm(&handle).unwrap();
         let command = command(
             &vm,
-            provider.binary.clone(),
+            fixture_executable(&provider.binary, root.path()),
             root.path().join("sockets/v.sock"),
             root.path().join("state/test-vm"),
         )
@@ -1597,7 +1727,7 @@ pub(super) mod tests {
             vm.writer_locks.lock().unwrap().truncate(count);
             let result = command(
                 &vm,
-                provider.binary.clone(),
+                fixture_executable(&provider.binary, root.path()),
                 root.path().join("sockets/v.sock"),
                 root.path().join("state/test-vm"),
             );
@@ -1632,7 +1762,10 @@ pub(super) mod tests {
         let lock = super::super::open_lifetime_lock(&lock_path, true).unwrap();
         assert!(super::super::try_lock_exclusive(&lock).unwrap());
         provider.retain_writer_locks(&handle, vec![lock]).unwrap();
-        provider.start(&handle).await.unwrap();
+        provider
+            .start_checked(&handle, fixture_executable(&provider.binary, root.path()))
+            .await
+            .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         let pid_file = provider.socket_dir.join("v.sock.pid");
         while !pid_file.is_file() && Instant::now() < deadline {
@@ -1997,7 +2130,7 @@ pub(super) mod tests {
         let vm = provider.vm(&handle).unwrap();
         let command = command(
             &vm,
-            provider.binary.clone(),
+            fixture_executable(&provider.binary, root.path()),
             provider.socket_dir.join("v.sock"),
             root.path().join("state/test-vm"),
         )
@@ -2251,7 +2384,10 @@ pub(super) mod tests {
             };
             provider.init().await.unwrap();
             let handle = load_fixture(&provider, config);
-            provider.start(&handle).await.unwrap();
+            provider
+                .start_checked(&handle, fixture_executable(&provider.binary, root.path()))
+                .await
+                .unwrap();
             let vm = wait_pid(&provider.socket_dir.join("v.sock.pid")).await;
             let vm_worker = wait_pid(&provider.socket_dir.join("v.sock.child")).await;
             let backend = wait_pid(&provider.socket_dir.join("u/owner.pid")).await;
@@ -2298,7 +2434,19 @@ pub(super) mod tests {
         let handle = load_fixture(&provider, config);
         let slot = super::super::open_lifetime_lock(&provider.socket_dir.join("slot.lock"), false)
             .unwrap();
-        assert!(provider.start(&handle).await.is_err());
+        // A valid script can now exec through the held, verified descriptor.
+        // Use pinned bytes whose interpreter is absent to fail at exec, after
+        // the userspace backend starts (rather than at checksum admission).
+        fs::write(
+            &provider.binary,
+            format!("#!{}\n", root.path().join("absent-interpreter").display()),
+        )
+        .unwrap();
+        let error = provider
+            .start_checked(&handle, fixture_executable(&provider.binary, root.path()))
+            .await
+            .unwrap_err();
+        assert!(error.contains("No such file"), "{error}");
         assert_eq!(provider.guest_state_label(&handle).await, "Stopped");
         assert!(!super::super::try_lock_exclusive(&slot).unwrap());
         assert!(provider.release_terminal_native_vm(&handle).await);
@@ -2324,7 +2472,10 @@ pub(super) mod tests {
         provider.init().await.unwrap();
         let handle = load_fixture(&provider, config);
         let provider = Arc::new(provider);
-        provider.start(&handle).await.unwrap();
+        provider
+            .start_checked(&handle, fixture_executable(&provider.binary, root.path()))
+            .await
+            .unwrap();
         let started = Instant::now();
         let error = super::super::connect_vsock_with_retry(
             Arc::clone(&provider),
@@ -2365,7 +2516,10 @@ pub(super) mod tests {
         fs::set_permissions(&provider.binary, fs::Permissions::from_mode(0o700)).unwrap();
         provider.init().await.unwrap();
         let handle = load_fixture(&provider, config);
-        provider.start(&handle).await.unwrap();
+        provider
+            .start_checked(&handle, fixture_executable(&provider.binary, root.path()))
+            .await
+            .unwrap();
         provider.stop(&handle).await.unwrap();
         assert!(provider.exit_detail(&handle).is_none());
         assert!(!root.path().join("state").join(RETAINED_EXIT_LOG).exists());
