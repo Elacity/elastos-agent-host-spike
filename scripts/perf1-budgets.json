@@ -1,0 +1,15 @@
+{
+  "mode": "report-only",
+  "reference_lane": "aarch64-linux",
+  "trials_per_batch": 5,
+  "margin_percent": 10,
+  "limits": {
+    "home_ready_s": 100,
+    "app_launch_to_result_s": 15,
+    "home_start_to_result_s": 115,
+    "peak_simultaneous_rss": 805306368,
+    "idle_median_simultaneous_rss": 536870912,
+    "post_use_non_fixture_allocated_bytes": 2147483648,
+    "fixture_delta_allocated_bytes": 67108864
+  }
+}
