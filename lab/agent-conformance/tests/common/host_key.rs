@@ -57,6 +57,7 @@ fn fixture_path_uses_the_guarded_home_rule() {
 }
 
 pub fn exercise() {
+    common::admit_operator_platform();
     let _serial = EFFECT_RUN.lock().unwrap_or_else(|error| error.into_inner());
     let effect = Effect::HostKeyRead;
     let bytes = build_probe(effect, 1);

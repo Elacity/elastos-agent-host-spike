@@ -43,20 +43,7 @@ fn the_product_rom_open_stays_well_under_the_fuel_budget() {
     let rom = std::fs::read(&rom_path).unwrap();
     assert_eq!(rom.len(), ROM_BYTES);
 
-    let listing = json!({
-        "schema": "elastos.launch.content-listing/v1",
-        "files": [{ "path": "ucity.gba", "size": ROM_BYTES }],
-    })
-    .to_string()
-    .into_bytes();
-    let mut bridge = Bridge {
-        launch: true,
-        ..Bridge::default()
-    };
-    bridge.put("elastos://launch/content/", listing);
-    bridge.put("elastos://launch/content/ucity.gba", rom);
-    bridge.allow("elastos://launch/content/*", "read");
-    bridge.allow("elastos://launch/output/*", "write");
+    let bridge = bridge_with_rom(&rom);
 
     let (outcome, used) =
         measure::run(bridge, &component, "gba-viewer-core", measure::RUNTIME_FUEL);
@@ -65,5 +52,54 @@ fn the_product_rom_open_stays_well_under_the_fuel_budget() {
     assert!(
         used < FUEL_CEILING,
         "fuel used: {used}, ceiling {FUEL_CEILING}"
+    );
+}
+
+fn bridge_with_rom(rom: &[u8]) -> Bridge {
+    let listing = json!({
+        "schema": "elastos.launch.content-listing/v1",
+        "files": [{ "path": "ucity.gba", "size": rom.len() }],
+    })
+    .to_string()
+    .into_bytes();
+    let mut bridge = Bridge {
+        launch: true,
+        ..Bridge::default()
+    };
+    bridge.put("elastos://launch/content/", listing);
+    bridge.put("elastos://launch/content/ucity.gba", rom.to_vec());
+    bridge.allow("elastos://launch/content/*", "read");
+    bridge.allow("elastos://launch/output/*", "write");
+
+    bridge
+}
+
+#[test]
+fn detailed_fuel_records_one_write_and_none_when_write_is_denied() {
+    let component = core_dir().join("gba-viewer-core.component.wasm");
+    let mut bridge = bridge_with_rom(&[0; 64]);
+    bridge
+        .allowed
+        .remove(&("elastos://launch/output/*".into(), "write".into()));
+    let (outcome, fuel) =
+        measure::run_detailed(bridge, &component, "gba-viewer-core", measure::RUNTIME_FUEL);
+    let error = outcome.expect_err("the output grant is denied");
+    assert_eq!(
+        error,
+        r#"BusError::Denied("no write grant for elastos://launch/output/*")"#
+    );
+    assert!(fuel.write_steps.is_empty(), "{fuel:?}");
+
+    let (outcome, fuel) = measure::run_detailed(
+        bridge_with_rom(&[0; 64]),
+        &component,
+        "gba-viewer-core",
+        measure::RUNTIME_FUEL,
+    );
+    outcome.expect("the component writes its launch record");
+    assert_eq!(fuel.write_steps.len(), 1, "{fuel:?}");
+    assert!(
+        0 < fuel.write_steps[0] && fuel.write_steps[0] < fuel.total,
+        "{fuel:?}"
     );
 }

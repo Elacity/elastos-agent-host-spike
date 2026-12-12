@@ -3178,6 +3178,8 @@ fn evm_proofs_and_link_persist_under_storage_root() {
             address: eoa_address.clone(),
             proof_type: "siwe".to_string(),
             label: Some("Proof".to_string()),
+            provider_id: None,
+            wallet_peer_name: None,
         }),
     );
     assert_eq!(
@@ -4008,6 +4010,8 @@ fn connector_handoff_and_chain_outcome_persist_under_storage_root() {
             address: CONNECTOR_ADDRESS.to_string(),
             proof_type: "siwe".to_string(),
             label: None,
+            provider_id: None,
+            wallet_peer_name: None,
         }),
     );
     assert_eq!(
@@ -4520,6 +4524,8 @@ fn account_operations_beneath_storage_parent_are_refused() {
             address: "0xabc".to_string(),
             proof_type: "siwe".to_string(),
             label: Some("Outside".to_string()),
+            provider_id: None,
+            wallet_peer_name: None,
         },
         WalletProviderOperationV2::BitcoinChallenge {
             domain: "elastos.local".to_string(),
@@ -6175,7 +6181,22 @@ fn wallet_standin_linux_only_operations(
         }
     );
     let data = &result["data"];
-    assert_eq!(data["default_accounts"], json!([]));
+    // v2.0.2 makes the first EVM account the person's transaction default
+    // (`adopt_first_evm_transaction_default`), so the one created above is
+    // the only default, and only for `transaction_intent`.
+    assert_eq!(
+        data["default_accounts"],
+        json!([{
+            "schema": "elastos.wallet.default_account/v1",
+            "principal_id": "person:local:alice",
+            "chain_namespace": "eip155:20",
+            "intent": "transaction_intent",
+            "account_id": account_id,
+            "set_at": data["default_accounts"][0]["set_at"],
+        }]),
+        "{label}: list_accounts answer: {result}"
+    );
+    assert!(data["default_accounts"][0]["set_at"].is_u64());
     let accounts = data["accounts"]
         .as_array()
         .expect("list_accounts must answer its accounts");
@@ -6359,6 +6380,8 @@ fn wallet_standin_linux_only_operations(
             address: eoa_address.clone(),
             proof_type: "siwe".to_string(),
             label: Some("Proof".to_string()),
+            provider_id: None,
+            wallet_peer_name: None,
         }
     );
     let linked = &result["data"]["account"];
@@ -6589,6 +6612,8 @@ fn wallet_standin_linux_only_operations(
             address: CONNECTOR_ADDRESS.to_string(),
             proof_type: "siwe".to_string(),
             label: None,
+            provider_id: None,
+            wallet_peer_name: None,
         }
     );
     let connector = &result["data"]["account"];
@@ -8694,6 +8719,7 @@ const SECCOMP_SYSCALL_NUMBERS: &[(&str, Option<u32>, Option<u32>)] = &[
     ("linkat", Some(265), Some(37)),
     ("listen", Some(50), Some(201)),
     ("lseek", Some(8), Some(62)),
+    ("lstat", Some(6), None),
     ("madvise", Some(28), Some(233)),
     // x86-64 only, the older form of mkdirat that glibc calls there.
     ("mkdir", Some(83), None),
@@ -8703,6 +8729,7 @@ const SECCOMP_SYSCALL_NUMBERS: &[(&str, Option<u32>, Option<u32>)] = &[
     ("mprotect", Some(10), Some(226)),
     ("munmap", Some(11), Some(215)),
     ("newfstatat", Some(262), Some(79)),
+    ("open", Some(2), None),
     ("openat", Some(257), Some(56)),
     ("openat2", Some(437), Some(437)),
     ("pidfd_getfd", Some(438), Some(438)),
@@ -8741,6 +8768,7 @@ const SECCOMP_SYSCALL_NUMBERS: &[(&str, Option<u32>, Option<u32>)] = &[
     ("sigaltstack", Some(131), Some(132)),
     ("socket", Some(41), Some(198)),
     ("socketpair", Some(53), Some(199)),
+    ("stat", Some(4), None),
     ("statx", Some(332), Some(291)),
     ("sysinfo", Some(99), Some(179)),
     ("uname", Some(63), Some(160)),
@@ -8769,10 +8797,13 @@ const X86_64_ONLY_SYSCALLS: &[&str] = &[
     "dup2",
     "epoll_wait",
     "getpgrp",
+    "lstat",
     "mkdir",
+    "open",
     "poll",
     "readlink",
     "rename",
+    "stat",
     "unlink",
 ];
 
@@ -8842,6 +8873,7 @@ impl SeccompInstruction {
 /// journey fails; with `exit` refused, the thread test never ends. `brk`,
 /// `rt_sigprocmask`, `sched_getaffinity`, `set_robust_list`, `set_tid_address`
 /// and `sigaltstack` were removed: refused alone, every model test passed.
+/// B3-R retains `set_tid_address` and the x86-64 `stat`/`lstat` forms for musl startup.
 /// `madvise` was removed too: refused alone, every model test passed, and it
 /// does more than release memory (`MADV_POPULATE_WRITE` populates it).
 /// `munmap` also passes when refused, and stays as a stated exception, not a
@@ -8856,22 +8888,14 @@ impl SeccompInstruction {
 /// `PermissionDenied`, and the provider answers `journal_access_denied`. Each
 /// architecture admits only the form it has.
 const MODEL_RUNTIME_ESSENTIALS: &[&str] = &[
-    // M1a Linux probe rows, excluding unscoped kill.
-    "accept4",
-    "bind",
+    // B3-R provider rows; engine bind/listen/accept stay in the engine filter.
     "connect",
-    "dup2",
-    "getpgrp",
     "getpid",
     "getsockopt",
-    "listen",
-    "pipe2",
     "readlink",
     "recvfrom",
     "rt_sigprocmask",
     "sendto",
-    "setpgid",
-    "waitid",
     "epoll_create1",
     "epoll_ctl",
     "epoll_pwait",
@@ -8880,6 +8904,9 @@ const MODEL_RUNTIME_ESSENTIALS: &[&str] = &[
     "exit",
     "flock",
     "geteuid",
+    "set_tid_address",
+    "stat",
+    "lstat",
     "munmap",
     "rename",
     "renameat",
@@ -8906,7 +8933,7 @@ const SECCOMP_ARG2_LOW: u32 = 32;
 const SECCOMP_ARG2_HIGH: u32 = 36;
 const SECCOMP_BPF_JSET_K: u16 = 0x45;
 /// The calls `seccomp_program_with_thread_rules` admits only with checked arguments.
-const THREAD_RULE_CALLS: [&str; 7] = [
+const THREAD_RULE_CALLS: [&str; 8] = [
     "clone3",
     "clone",
     "socketpair",
@@ -8914,18 +8941,22 @@ const THREAD_RULE_CALLS: [&str; 7] = [
     "prlimit64",
     "futex",
     "socket",
+    "open",
 ];
 const SECCOMP_BPF_AND_K: u16 = 0x54;
 /// Linux ABI values, written out because this builder compiles on macOS too, where
 /// libc has different numbers or none. `linux_abi_constants_match_libc` checks them.
 const LINUX_ENOSYS: u32 = 38;
 const LINUX_CLONE_THREAD: u32 = 0x1_0000;
+#[cfg(target_os = "linux")]
 const LINUX_MEASURED_VFORK: u32 = 0x4111;
 const LINUX_AF_UNIX: u32 = 1;
 const LINUX_F_GETFD: u32 = 1;
 const LINUX_F_DUPFD_CLOEXEC: u32 = 1030;
 const LINUX_F_GETFL: u32 = 3;
 const LINUX_F_SETFL: u32 = 4;
+const LINUX_O_PATH: u32 = 0x0020_0000;
+const LINUX_O_TMPFILE_BIT: u32 = 0x0040_0000;
 /// The kernel's `FUTEX_CMD_MASK`: every bit except `FUTEX_PRIVATE_FLAG` (0x80) and
 /// `FUTEX_CLOCK_REALTIME` (0x100).
 const LINUX_FUTEX_CMD_MASK: u32 = 0xffff_fe7f;
@@ -9153,7 +9184,7 @@ fn seccomp_program(syscalls: &[&'static str], audit_arch: u32) -> Vec<SeccompIns
 /// using:
 /// - `clone3` answers `ENOSYS`, because a filter cannot read its argument struct,
 ///   so glibc falls back to `clone`;
-/// - `clone` with `CLONE_THREAD` or exactly measured `0x4111`;
+/// - `clone` with `CLONE_THREAD` only;
 /// - `socketpair` and `socket` only for `AF_UNIX`;
 /// - `fcntl` for `F_GETFD`, `F_DUPFD_CLOEXEC`, `F_GETFL`, and `F_SETFL`, so no `F_SETOWN` can aim a
 ///   signal at another process;
@@ -9164,7 +9195,7 @@ fn seccomp_program(syscalls: &[&'static str], audit_arch: u32) -> Vec<SeccompIns
 ///   are refused.
 ///
 /// Each rule returns on both arms, so the number stays loaded for the next one.
-/// None of these five calls may also sit in the unconditional list, or its
+/// Each argument-checked call stays out of the unconditional list, or its
 /// `ALLOW` would come first; `thread_rule_calls_are_not_in_the_unconditional_list`
 /// pins that.
 fn seccomp_program_with_thread_rules(
@@ -9185,14 +9216,23 @@ fn seccomp_program_with_thread_rules(
     }
     let mut program = seccomp_program(syscalls, audit_arch);
     program.pop();
+    if audit_arch == 0xc000_003e {
+        // musl open keeps Landlock path checks; O_PATH and O_TMPFILE are refused.
+        program.extend([
+            SeccompInstruction::jump(SECCOMP_BPF_JEQ_K, number("open"), 0, 5),
+            SeccompInstruction::stmt(SECCOMP_BPF_LD_W_ABS, SECCOMP_ARG1_LOW),
+            SeccompInstruction::jump(SECCOMP_BPF_JSET_K, LINUX_O_PATH, 2, 0),
+            SeccompInstruction::jump(SECCOMP_BPF_JSET_K, LINUX_O_TMPFILE_BIT, 1, 0),
+            allow,
+            deny,
+        ]);
+    }
     program.extend([
         SeccompInstruction::jump(SECCOMP_BPF_JEQ_K, number("clone3"), 0, 1),
         SeccompInstruction::stmt(SECCOMP_BPF_RET_K, SECCOMP_RET_ENOSYS),
-        SeccompInstruction::jump(SECCOMP_BPF_JEQ_K, number("clone"), 0, 6),
+        SeccompInstruction::jump(SECCOMP_BPF_JEQ_K, number("clone"), 0, 4),
         SeccompInstruction::stmt(SECCOMP_BPF_LD_W_ABS, SECCOMP_ARG0_LOW),
         SeccompInstruction::jump(SECCOMP_BPF_JSET_K, LINUX_CLONE_THREAD, 0, 1),
-        allow,
-        SeccompInstruction::jump(SECCOMP_BPF_JEQ_K, LINUX_MEASURED_VFORK, 0, 1),
         allow,
         deny,
         SeccompInstruction::jump(SECCOMP_BPF_JEQ_K, number("socketpair"), 0, 4),
@@ -12973,23 +13013,25 @@ fn seccomp_model_program_admits_no_forbidden_call_on_either_architecture() {
 macro_rules! model_allowed_x86_64 {
     ($rows:ident) => {
         $rows! {
-            SYS_read = 0, SYS_write = 1, SYS_close = 3, SYS_fstat = 5, SYS_poll = 7, SYS_lseek = 8,
+            SYS_read = 0, SYS_write = 1, SYS_open = 2, SYS_close = 3, SYS_stat = 4, SYS_fstat = 5,
+            SYS_lstat = 6, SYS_poll = 7, SYS_lseek = 8,
             SYS_mmap = 9, SYS_mprotect = 10, SYS_munmap = 11, SYS_rt_sigaction = 13,
             SYS_pread64 = 17, SYS_pwrite64 = 18, SYS_readv = 19, SYS_writev = 20,
             SYS_socketpair = 53, SYS_clone = 56, SYS_execve = 59, SYS_exit = 60, SYS_uname = 63,
             SYS_fcntl = 72, SYS_flock = 73, SYS_fsync = 74, SYS_fdatasync = 75, SYS_ftruncate = 77,
             SYS_rename = 82, SYS_mkdir = 83, SYS_unlink = 87, SYS_fchmod = 91, SYS_sysinfo = 99, SYS_geteuid = 107,
-            SYS_arch_prctl = 158, SYS_futex = 202, SYS_getdents64 = 217, SYS_exit_group = 231,
+            SYS_arch_prctl = 158, SYS_futex = 202, SYS_getdents64 = 217, SYS_set_tid_address = 218,
+            SYS_exit_group = 231,
             SYS_epoll_wait = 232, SYS_epoll_ctl = 233, SYS_openat = 257, SYS_mkdirat = 258,
             SYS_newfstatat = 262, SYS_unlinkat = 263, SYS_linkat = 265, SYS_readlinkat = 267,
             SYS_faccessat = 269, SYS_ppoll = 271, SYS_epoll_pwait = 281, SYS_eventfd2 = 290,
             SYS_epoll_create1 = 291, SYS_prlimit64 = 302, SYS_renameat2 = 316, SYS_getrandom = 318,
             SYS_execveat = 322, SYS_statx = 332, SYS_rseq = 334, SYS_openat2 = 437,
-            SYS_accept4 = 288, SYS_bind = 49, SYS_connect = 42, SYS_dup2 = 33,
-            SYS_getpgrp = 111, SYS_getpid = 39, SYS_getsockopt = 55, SYS_listen = 50,
-            SYS_pipe2 = 293, SYS_readlink = 89, SYS_recvfrom = 45,
-            SYS_rt_sigprocmask = 14, SYS_sendto = 44, SYS_setpgid = 109,
-            SYS_socket = 41, SYS_waitid = 247,
+            SYS_connect = 42,
+            SYS_getpid = 39, SYS_getsockopt = 55,
+            SYS_readlink = 89, SYS_recvfrom = 45,
+            SYS_rt_sigprocmask = 14, SYS_sendto = 44,
+            SYS_socket = 41,
         }
     };
 }
@@ -13008,11 +13050,11 @@ macro_rules! model_allowed_aarch64 {
             SYS_socketpair = 199, SYS_munmap = 215, SYS_clone = 220, SYS_execve = 221,
             SYS_mmap = 222, SYS_mprotect = 226, SYS_prlimit64 = 261, SYS_renameat2 = 276,
             SYS_getrandom = 278, SYS_execveat = 281, SYS_statx = 291, SYS_rseq = 293,
-            SYS_openat2 = 437,
-            SYS_accept4 = 242, SYS_bind = 200, SYS_connect = 203,
-            SYS_getpid = 172, SYS_getsockopt = 209, SYS_listen = 201,
-            SYS_pipe2 = 59, SYS_recvfrom = 207, SYS_rt_sigprocmask = 135,
-            SYS_sendto = 206, SYS_setpgid = 154, SYS_socket = 198, SYS_waitid = 95,
+            SYS_openat2 = 437, SYS_set_tid_address = 96,
+            SYS_connect = 203,
+            SYS_getpid = 172, SYS_getsockopt = 209,
+            SYS_recvfrom = 207, SYS_rt_sigprocmask = 135,
+            SYS_sendto = 206, SYS_socket = 198,
         }
     };
 }
@@ -16509,6 +16551,11 @@ fn linux_abi_constants_match_libc() {
     assert_eq!(LINUX_F_DUPFD_CLOEXEC, libc::F_DUPFD_CLOEXEC as u32);
     assert_eq!(LINUX_F_GETFL, libc::F_GETFL as u32);
     assert_eq!(LINUX_F_SETFL, libc::F_SETFL as u32);
+    assert_eq!(LINUX_O_PATH, libc::O_PATH as u32);
+    assert_eq!(
+        LINUX_O_TMPFILE_BIT,
+        (libc::O_TMPFILE & !libc::O_DIRECTORY) as u32
+    );
     assert_eq!(
         LINUX_FUTEX_CMD_MASK,
         !(libc::FUTEX_PRIVATE_FLAG | libc::FUTEX_CLOCK_REALTIME) as u32
@@ -16799,9 +16846,10 @@ const HOST_OS_HEADING: &str = "## Host-OS status";
 /// from the file-profile contract in `elastos/`.
 const MODEL_INLINE_HEADING: &str = "## The model provider's inline profile";
 
-/// The one bridge source the inline-profile section states facts about, as
-/// every refusal of its reader names it.
+/// The production sources the inline-profile section states facts about, as
+/// every refusal of its reader names them.
 const BRIDGE_SOURCE_PATH: &str = "elastos/crates/elastos-runtime/src/provider/bridge.rs";
+const MODEL_PLAN_SOURCE_PATH: &str = "elastos/crates/elastos-runtime/src/provider/model_plan.rs";
 
 /// The two lines that start the bridge's test module. Earlier test-only
 /// helpers also use the attribute, so the region is cut only at this pair.
@@ -17670,7 +17718,7 @@ fn region_matches(region: &str, token: &str, want: RegionReading) -> bool {
     }
 }
 
-/// One of the four facts the inline-profile section states about the bridge:
+/// One of the four facts the section states about bridge.rs and model_plan.rs:
 /// the forms the section quotes, and the tokens its production region must
 /// hold or must lack.
 struct InlineClaim {
@@ -17684,35 +17732,38 @@ struct InlineClaim {
     absent: &'static [&'static str],
 }
 
-/// The four facts `MODEL_INLINE_HEADING` states about the bridge's inline
-/// policy, as one table. The claims rule reads every row, and both named tests
+/// The four facts `MODEL_INLINE_HEADING` states about bridge.rs and
+/// model_plan.rs, as one table. The claims rule reads every row, and both named tests
 /// drive the same rows, so no claim has a second copy (P10).
 const INLINE_CLAIMS: [InlineClaim; 4] = [
     InlineClaim {
         name: "the default rule",
         quoted: &["(allow default)", "(deny default)"],
-        held: &["(allow default)"],
-        absent: &["(deny default)"],
+        held: &["(deny default)"],
+        absent: &["(allow default)"],
     },
     InlineClaim {
         name: "the storage-path rules",
         quoted: &["(regex ...)", "(param ...)"],
-        // The bridge writes its policy inside Rust string literals, so the
-        // source text holds an escaped quote.
-        held: &["(allow file-read* (regex \\\""],
-        absent: &["(param \\\""],
+        held: &["(subpath {})"],
+        absent: &["(regex {})", "(param \\\"", "(allow file-read* (regex \\\""],
     },
     InlineClaim {
         name: "the socket grant",
         quoted: &["(allow network-outbound (literal ...))"],
-        held: &["(allow network-outbound (literal \\\""],
+        held: &["(allow network-outbound (literal {}))"],
         absent: &[],
     },
     InlineClaim {
         name: "the inline policy",
-        quoted: &["sandbox-exec -p", "-f confine.sb"],
-        held: &["arg(\"-p\")"],
-        absent: &["arg(\"-f\")"],
+        quoted: &[
+            "ModelInputs::new",
+            "child::start",
+            "sandbox-exec -p",
+            "-f confine.sb",
+        ],
+        held: &["ModelInputs::new(&config, paths)", "super::child::start("],
+        absent: &["arg(\"-p\")", "arg(\"-f\")"],
     },
 ];
 
@@ -17725,7 +17776,7 @@ const INLINE_CLAIMS: [InlineClaim; 4] = [
 /// duplicated heading is the one section reader's own refusal.
 ///
 /// The one honesty limit: this compares text in a source with text in a
-/// document. It shows that the section and the bridge agree on these four
+/// document. It shows that the section, bridge.rs and model_plan.rs agree on these four
 /// forms and shows nothing about a loaded policy, a kernel or the Runtime
 /// starting anything. It takes values, starts no process and makes no kernel
 /// call, so it runs on every OS.
@@ -17771,7 +17822,7 @@ fn model_inline_profile_problems(document_name: &str, document: &str, region: &s
             };
             problems.push(format!(
                 "{document_name} CONFINEMENT.md: {MODEL_INLINE_HEADING} claim {} requires \
-                 {BRIDGE_SOURCE_PATH} {reading} {token}, and its production region reads \
+                 {BRIDGE_SOURCE_PATH} and {MODEL_PLAN_SOURCE_PATH} {reading} {token}, and its production region reads \
                  otherwise",
                 claim.name
             ));
@@ -25212,8 +25263,9 @@ impl ModelInlineProfile {
     /// Reads both documents through `read_confinement_document`, reads
     /// `BRIDGE_SOURCE_PATH` through `read_bridge_source`, cuts it with
     /// `rust_production_region` and cuts both sections with the one section
-    /// reader. A missing document or source is a refusal that names its path,
-    /// never a skipped provider.
+    /// reader. The model plan production region supplies the rendered policy;
+    /// the bridge region supplies the checked launch path. A missing document
+    /// or source is a refusal that names its path, never a skipped provider.
     fn read() -> Self {
         let capsules = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
@@ -25223,8 +25275,13 @@ impl ModelInlineProfile {
         let wallet_document = read_confinement_document(capsules, WALLET_PROVIDER)
             .unwrap_or_else(|err| panic!("{err}"));
         let source = read_bridge_source().unwrap_or_else(|err| panic!("{err}"));
-        let region = rust_production_region(BRIDGE_SOURCE_PATH, &source)
+        let bridge = rust_production_region(BRIDGE_SOURCE_PATH, &source)
             .unwrap_or_else(|err| panic!("{err}"));
+        let plan = fs::read_to_string(repository_root().join(MODEL_PLAN_SOURCE_PATH))
+            .unwrap_or_else(|err| panic!("{MODEL_PLAN_SOURCE_PATH} must be readable: {err}"));
+        let plan = rust_production_region(MODEL_PLAN_SOURCE_PATH, &plan)
+            .unwrap_or_else(|err| panic!("{err}"));
+        let region = format!("{bridge}\n{plan}");
         let did_section =
             section_under_one_heading(DID_PROVIDER, &did_document, MODEL_INLINE_HEADING)
                 .unwrap_or_else(|refusals| panic!("{}", refusals.join("\n")));
@@ -25284,7 +25341,7 @@ impl ModelInlineProfile {
     fn region_mismatch(claim: &str, reading: &str) -> String {
         format!(
             "{WALLET_PROVIDER} CONFINEMENT.md: {MODEL_INLINE_HEADING} claim {claim} requires \
-             {BRIDGE_SOURCE_PATH} {reading}, and its production region reads otherwise"
+             {BRIDGE_SOURCE_PATH} and {MODEL_PLAN_SOURCE_PATH} {reading}, and its production region reads otherwise"
         )
     }
 
@@ -25365,6 +25422,18 @@ impl ModelInlineProfile {
                 )],
             ),
             (
+                "a section that does not quote the checked model plan",
+                unquoted("`ModelInputs::new`"),
+                real.clone(),
+                vec![Self::unquoted(inline_claim.name, "ModelInputs::new")],
+            ),
+            (
+                "a section that does not quote the child launcher",
+                unquoted("`child::start`"),
+                real.clone(),
+                vec![Self::unquoted(inline_claim.name, "child::start")],
+            ),
+            (
                 "a section that does not quote the inline-policy form",
                 unquoted("`sandbox-exec -p`"),
                 real.clone(),
@@ -25377,12 +25446,12 @@ impl ModelInlineProfile {
                 vec![Self::unquoted(inline_claim.name, "-f confine.sb")],
             ),
             (
-                "a region whose default rule is a denial",
+                "a region whose default rule permits ambient authority",
                 real_section.clone(),
-                real.replace("(allow default)", "(deny default)"),
+                real.replace("(deny default)", "(allow default)"),
                 vec![
-                    Self::region_mismatch(default_claim.name, "to hold the token (allow default)"),
-                    Self::region_mismatch(default_claim.name, "to lack the token (deny default)"),
+                    Self::region_mismatch(default_claim.name, "to hold the token (deny default)"),
+                    Self::region_mismatch(default_claim.name, "to lack the token (allow default)"),
                 ],
             ),
             (
@@ -25395,27 +25464,42 @@ impl ModelInlineProfile {
                 )],
             ),
             (
-                "a region that interpolates no regex rule",
+                "a region that interpolates a regex rule",
                 real_section.clone(),
-                real.replace(
-                    "(allow file-read* (regex \\\"",
-                    "(allow file-read* (literal \\\"",
-                ),
+                format!("{real}\n(allow file-read* (regex \\\"storage\\\"))\n"),
                 vec![Self::region_mismatch(
                     storage_claim.name,
-                    "to hold the token (allow file-read* (regex \\\"",
+                    "to lack the token (allow file-read* (regex \\\"",
+                )],
+            ),
+            (
+                "a region that interpolates a formatted regex rule",
+                real_section.clone(),
+                format!("{real}\n(allow file-read* (regex {{}}))\n"),
+                vec![Self::region_mismatch(
+                    storage_claim.name,
+                    "to lack the token (regex {})",
+                )],
+            ),
+            (
+                "a region that lacks the checked subpath rule",
+                real_section.clone(),
+                real.replace("(subpath {})", "(literal {})"),
+                vec![Self::region_mismatch(
+                    storage_claim.name,
+                    "to hold the token (subpath {})",
                 )],
             ),
             (
                 "a region that grants no socket",
                 real_section.clone(),
                 real.replace(
-                    "(allow network-outbound (literal \\\"",
-                    "(deny network-outbound (literal \\\"",
+                    "(allow network-outbound (literal {}))",
+                    "(deny network-outbound (literal {}))",
                 ),
                 vec![Self::region_mismatch(
                     socket_claim.name,
-                    "to hold the token (allow network-outbound (literal \\\"",
+                    "to hold the token (allow network-outbound (literal {}))",
                 )],
             ),
             (
@@ -25428,12 +25512,30 @@ impl ModelInlineProfile {
                 )],
             ),
             (
-                "a region that passes no inline policy",
+                "a region that uses the retired inline policy",
                 heading(&self.wallet_section),
-                real.replace("arg(\"-p\")", "arg(\"-x\")"),
+                format!("{real}\ncommand.arg(\"-p\").arg(policy);\n"),
                 vec![Self::region_mismatch(
                     inline_claim.name,
-                    "to hold the token arg(\"-p\")",
+                    "to lack the token arg(\"-p\")",
+                )],
+            ),
+            (
+                "a region that bypasses the checked model plan",
+                heading(&self.wallet_section),
+                real.replace("ModelInputs::new(&config, paths)", "unchecked_plan()"),
+                vec![Self::region_mismatch(
+                    inline_claim.name,
+                    "to hold the token ModelInputs::new(&config, paths)",
+                )],
+            ),
+            (
+                "a region that bypasses the child launcher",
+                heading(&self.wallet_section),
+                real.replace("super::child::start(", "unchecked_start("),
+                vec![Self::region_mismatch(
+                    inline_claim.name,
+                    "to hold the token super::child::start(",
                 )],
             ),
         ]
@@ -25441,7 +25543,7 @@ impl ModelInlineProfile {
 }
 
 /// The model provider's inline-profile section states the four facts the
-/// Runtime bridge still holds, and both documents state them as one text.
+/// Runtime bridge and model plan hold, and both documents state them as one text.
 ///
 /// The check reads both documents through `read_confinement_document`, reads
 /// `BRIDGE_SOURCE_PATH` through `read_bridge_source`, cuts it with
@@ -25473,12 +25575,10 @@ fn model_inline_profile_sections_match_the_bridge() {
         !model_inline_profile_problems(
             WALLET_PROVIDER,
             &format!("{MODEL_INLINE_HEADING}\n{}\n", inline.wallet_section),
-            &inline
-                .region
-                .replacen("(allow default)", "(deny default)", 1),
+            &inline.region.replace("(deny default)", "(allow default)"),
         )
         .is_empty(),
-        "a region that denies by default must be refused against the committed section"
+        "a region that loses deny-default must be refused against the committed section"
     );
     assert!(
         !model_inline_profile_copies_agree(
@@ -25611,8 +25711,9 @@ mod tests {
         ),
         vec![format!(
             "{DID_PROVIDER} CONFINEMENT.md and {WALLET_PROVIDER} CONFINEMENT.md must hold one text \
-             under {MODEL_INLINE_HEADING}; line 19 differs, no line, the section ends there \
-             against \"\""
+             under {MODEL_INLINE_HEADING}; line {} differs, no line, the section ends there \
+             against \"\"",
+            real.lines().count() + 1
         )],
         "a copy that ends later must be refused at the first line the other copy lacks"
     );
@@ -25628,11 +25729,12 @@ mod tests {
         1,
     );
     let shorter = real.replacen(&format!("{last_sentence}\n"), "", 1);
+    let last_line = shorter.lines().count() + 1;
     assert_eq!(
         model_inline_profile_copies_agree(DID_PROVIDER, &shorter, WALLET_PROVIDER, &longer),
         vec![format!(
             "{DID_PROVIDER} CONFINEMENT.md and {WALLET_PROVIDER} CONFINEMENT.md must hold one text \
-             under {MODEL_INLINE_HEADING}; line 18 differs, no line, the section ends there \
+             under {MODEL_INLINE_HEADING}; line {last_line} differs, no line, the section ends there \
              against \"{last_sentence}\""
         )],
         "a copy that ends earlier must be refused at the line it does not hold"
@@ -25641,7 +25743,7 @@ mod tests {
         model_inline_profile_copies_agree(DID_PROVIDER, &longer, WALLET_PROVIDER, &shorter),
         vec![format!(
             "{DID_PROVIDER} CONFINEMENT.md and {WALLET_PROVIDER} CONFINEMENT.md must hold one text \
-             under {MODEL_INLINE_HEADING}; line 18 differs, \"{last_sentence}\" against no line, \
+             under {MODEL_INLINE_HEADING}; line {last_line} differs, \"{last_sentence}\" against no line, \
              the section ends there"
         )],
         "the refusal names whichever copy ends first"

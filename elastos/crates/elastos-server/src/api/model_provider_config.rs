@@ -24,6 +24,18 @@ const MODEL_PROVIDER_SECRETS_DIR_NAME: &str = "secrets";
 const HOSTED_DISPLAY_NAME_MAX_BYTES: usize = 80;
 const HOSTED_SECRET_REF_PREFIX: &str = "runtime:model-provider:";
 static MODEL_PROVIDER_CONFIG_MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
+static MODEL_REFRESH_GATES: OnceLock<HostedHomeGates> = OnceLock::new();
+#[cfg(unix)]
+static MODEL_PROJECTION_MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
+
+// Serialize prepare, provider Init and projection publication for one Home.
+// Canonical paths give filesystem aliases the same gate; Weak entries are pruned.
+pub(in crate::api) fn model_refresh_gate(data_dir: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    hosted_home_gate(
+        &MODEL_REFRESH_GATES,
+        &fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf()),
+    )
+}
 
 pub(super) type HostedHomeGates = Mutex<HashMap<PathBuf, Weak<tokio::sync::Mutex<()>>>>;
 
@@ -364,19 +376,6 @@ fn model_provider_journal_dir(data_dir: &Path) -> PathBuf {
     model_provider_root_dir(data_dir).join("journal")
 }
 
-/// Declare the installed component's engine read boundary for macOS startup.
-/// Activation still verifies its full receipt and payload closure before Init.
-#[cfg(target_os = "macos")]
-pub fn model_provider_engine_bundle(data_dir: &Path) -> anyhow::Result<Option<PathBuf>> {
-    let bytes = super::capsule_inventory::read_model_catalog_file(
-        data_dir,
-        "components.json",
-        4 * 1024 * 1024,
-    )?;
-    let manifest = serde_json::from_slice(&bytes)?;
-    crate::setup::local_model_engine_confinement_bundle(data_dir, &manifest)
-}
-
 pub fn model_provider_bridge_config(
     data_dir: &Path,
 ) -> anyhow::Result<provider::BridgeProviderConfig> {
@@ -410,11 +409,236 @@ pub fn model_provider_bridge_config(
     })
 }
 
+/// Provider metadata has its own read-only root, separate from admitted payloads.
+#[cfg(unix)]
+pub fn publish_model_offer_projection(
+    data_dir: &Path,
+    offers: &[serde_json::Value],
+) -> anyhow::Result<()> {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::DirBuilderExt;
+    // Leaf lock: direct startup publishers share staging-directory ownership.
+    let _projection = MODEL_PROJECTION_MUTEX
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut root = data_dir.canonicalize()?;
+    for part in ["providers", "model-provider", "admitted"] {
+        root.push(part);
+        match fs::DirBuilder::new().mode(0o700).create(&root) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+        let meta = fs::symlink_metadata(&root)?;
+        anyhow::ensure!(
+            meta.is_dir()
+                && !meta.file_type().is_symlink()
+                && meta.uid() == unsafe { libc::geteuid() }
+                && meta.mode() & 0o022 == 0
+                && root.canonicalize()? == root,
+            "model projection root is unsafe"
+        );
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+    }
+    // The configuration transaction owns this parent, including crash leftovers.
+    for entry in fs::read_dir(root.parent().unwrap())? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("projection-")
+        {
+            if entry.file_type()?.is_dir() {
+                fs::remove_dir_all(entry.path())?;
+            } else {
+                fs::remove_file(entry.path())?;
+            }
+        }
+    }
+    // A crash leaves scratch files outside the provider's read-only projection.
+    let staging = tempfile::Builder::new()
+        .prefix("projection-")
+        .tempdir_in(root.parent().unwrap())?;
+    let mut current = std::collections::BTreeSet::new();
+    for offer in offers {
+        let id = offer["id"]
+            .as_str()
+            .context("model projection ID unavailable")?;
+        let metadata = serde_json::json!({"schema":"elastos.model-offer-projection/v1", "offer_id":id, "engine_sha256":offer["adapter"]["engine"]["sha256"], "weight_sha256":offer["adapter"]["model"]["sha256"]});
+        let path = root.join(format!("{:x}.json", Sha256::digest(id.as_bytes())));
+        current.insert(path.clone());
+        let mut file = tempfile::NamedTempFile::new_in(staging.path())?;
+        file.write_all(&serde_json::to_vec(&metadata)?)?;
+        file.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o400))?;
+        file.as_file().sync_all()?;
+        file.persist(path)?;
+    }
+    // Reconcile old scratch files and retired offers before Runtime checks the
+    // projection. Entries are unlinked without following a symlink target.
+    for entry in fs::read_dir(&root)? {
+        let entry = entry?;
+        if !current.contains(&entry.path()) {
+            if entry.file_type()?.is_dir() {
+                fs::remove_dir_all(entry.path())?;
+            } else {
+                fs::remove_file(entry.path())?;
+            }
+        }
+    }
+    fs::File::open(root)?.sync_all()?;
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn verify_model_engine_receipts(
+    data_dir: &Path,
+    config: &mut provider::BridgeProviderConfig,
+) -> anyhow::Result<()> {
+    check_model_engine_receipts(data_dir, config, false)
+}
+
+/// `retiring` is the refresh after a hosted offer was removed. It may leave no
+/// usable offer at all: drifted local offers are then left out, never offered,
+/// so the removal and its key deletion are not held back by them.
+#[cfg(unix)]
+fn check_model_engine_receipts(
+    data_dir: &Path,
+    config: &mut provider::BridgeProviderConfig,
+    retiring: bool,
+) -> anyhow::Result<()> {
+    let is_local = |offer: &serde_json::Value| offer["adapter"]["kind"] == "local_llama_cpp_text";
+    let offers = config.extra["offers"]
+        .as_array()
+        .context("model offers unavailable")?;
+    let locals: Vec<_> = offers.iter().filter(|offer| is_local(offer)).collect();
+    let other_offers = offers.len() > locals.len();
+    let mut pins = serde_json::Map::new();
+    // The installed engine is read once; `None` records that it did not verify.
+    let mut installed = None;
+    let mut drifted = std::collections::BTreeSet::new();
+    let mut drift = None;
+    for offer in locals {
+        let id = offer["id"].as_str().context("model offer ID unavailable")?;
+        if let Some(receipt) =
+            super::capsule_inventory::preparation::pending_model_retirement_receipt(
+                data_dir, offer,
+            )?
+        {
+            pins.insert(id.into(), serde_json::json!(receipt));
+            continue;
+        }
+        if installed.is_none() {
+            installed = Some(match installed_model_engine(data_dir) {
+                Ok(engine) => Some(engine),
+                Err(error) => {
+                    drift = Some(error);
+                    None
+                }
+            });
+        }
+        match installed.as_ref().unwrap() {
+            Some(engine)
+                if offer["adapter"]["engine"]["path"].as_str() == engine.path.to_str()
+                    && offer["adapter"]["engine"]["sha256"] == engine.sha256 =>
+            {
+                pins.insert(id.into(), serde_json::json!(engine.receipt_sha256));
+            }
+            Some(_) => {
+                drift.get_or_insert_with(|| {
+                    anyhow::anyhow!("model engine differs from verified installed engine")
+                });
+                drifted.insert(id.to_string());
+            }
+            None => {
+                drifted.insert(id.to_string());
+            }
+        }
+    }
+    if let Some(error) = drift {
+        // A Home with only local offers stays closed. Any other offer kind
+        // keeps running, and each local offer that failed its engine check is
+        // left out, as Runtime's own admission does.
+        if !other_offers && !retiring {
+            return Err(error);
+        }
+        tracing::warn!(
+            dropped = drifted.len(),
+            "local model offers left out: {error:#}"
+        );
+        let mut pruned: std::collections::BTreeSet<String> = config
+            .extra
+            .get("runtime_pruned_offers")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?
+            .unwrap_or_default();
+        pruned.extend(drifted.iter().cloned());
+        if !pruned.is_empty() {
+            config.extra["runtime_pruned_offers"] = serde_json::json!(pruned);
+        }
+        let dropped = |id: &serde_json::Value| id.as_str().is_some_and(|id| drifted.contains(id));
+        if let Some(offers) = config.extra["offers"].as_array_mut() {
+            offers.retain(|offer| !(is_local(offer) && dropped(&offer["id"])));
+        }
+        if let Some(admitted) = config
+            .extra
+            .get_mut("runtime_admitted_offers")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            admitted.retain(|entry| !dropped(&entry["offer_id"]));
+        }
+        if let Some(sockets) = config
+            .extra
+            .get_mut("runtime_local_sockets")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            sockets.retain(|id, _| !drifted.contains(id));
+        }
+    }
+    config.extra["runtime_engine_receipts"] = serde_json::Value::Object(pins);
+    Ok(())
+}
+
+#[cfg(unix)]
+fn installed_model_engine(
+    data_dir: &Path,
+) -> anyhow::Result<crate::setup::LocalModelEngineIdentity> {
+    let bytes = super::capsule_inventory::read_model_catalog_file(
+        data_dir,
+        "components.json",
+        4 * 1024 * 1024,
+    )?;
+    let manifest = serde_json::from_slice(&bytes)?;
+    crate::setup::verified_local_model_engine(data_dir, &manifest)
+}
+
 /// Return verified Init config with the existing inventory worker guard.
 /// Startup retains the guard through provider spawn, Init and registration.
 pub async fn model_provider_config(
     data_dir: &Path,
     registry: &provider::ProviderRegistry,
+) -> anyhow::Result<(
+    provider::BridgeProviderConfig,
+    Option<crate::host_lock::FileLock>,
+)> {
+    let _refresh = model_refresh_gate(data_dir).lock_owned().await;
+    let (config, worker) = prepare_model_provider_config(data_dir, registry, false).await?;
+    #[cfg(unix)]
+    publish_model_offer_projection(
+        data_dir,
+        config.extra["offers"]
+            .as_array()
+            .context("model offers unavailable")?,
+    )?;
+    Ok((config, worker))
+}
+
+async fn prepare_model_provider_config(
+    data_dir: &Path,
+    registry: &provider::ProviderRegistry,
+    retiring: bool,
 ) -> anyhow::Result<(
     provider::BridgeProviderConfig,
     Option<crate::host_lock::FileLock>,
@@ -425,11 +649,12 @@ pub async fn model_provider_config(
         let mut config = config;
         let worker =
             super::append_admitted_model_startup_offers(data_dir, registry, &mut config).await?;
+        check_model_engine_receipts(data_dir, &mut config, retiring)?;
         Ok((config, worker))
     }
     #[cfg(not(unix))]
     {
-        let _ = (config, registry);
+        let _ = (config, registry, retiring);
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "unsupported on this platform",
@@ -1570,18 +1795,54 @@ fn persist_model_provider_operator_offers(
     write_model_provider_config_atomic(&path, &bytes)
 }
 
+/// Where a registered refresh stopped. A confirmed pre-accept failure lets
+/// the caller restore its own offer change while preserving later writers.
+#[derive(Debug, PartialEq, Eq)]
+enum ModelRefreshFailure {
+    BeforeProviderAccept,
+    AfterProviderAccept,
+}
+
 async fn refresh_registered_model_provider(
     data_dir: &Path,
     registry: Option<&provider::ProviderRegistry>,
-) -> anyhow::Result<()> {
+    retiring: bool,
+) -> Result<(), ModelRefreshFailure> {
     let Some(registry) = registry else {
         return Ok(());
     };
-    let (config, _guard) = model_provider_config(data_dir, registry).await?;
-    registry
-        .refresh_local_model_configuration(&config)
+    let _refresh = model_refresh_gate(data_dir).lock_owned().await;
+    let (config, _guard) = prepare_model_provider_config(data_dir, registry, retiring)
         .await
-        .map_err(|error| anyhow::anyhow!("{error}"))?;
+        .map_err(|_| {
+            // A host without model configuration keeps its saved offers as before.
+            if cfg!(unix) {
+                ModelRefreshFailure::BeforeProviderAccept
+            } else {
+                ModelRefreshFailure::AfterProviderAccept
+            }
+        })?;
+    let config = registry
+        .refresh_local_model_configuration(&config, retiring)
+        .await
+        .map_err(|error| match error {
+            provider::ModelRefreshError::BeforeProviderAccept(_) => {
+                ModelRefreshFailure::BeforeProviderAccept
+            }
+            provider::ModelRefreshError::AfterProviderAccept(_) => {
+                ModelRefreshFailure::AfterProviderAccept
+            }
+        })?;
+    #[cfg(unix)]
+    publish_model_offer_projection(
+        data_dir,
+        config.extra["offers"]
+            .as_array()
+            .ok_or(ModelRefreshFailure::AfterProviderAccept)?,
+    )
+    .map_err(|_| ModelRefreshFailure::AfterProviderAccept)?;
+    #[cfg(not(unix))]
+    let _ = config;
     Ok(())
 }
 
@@ -1623,7 +1884,7 @@ pub(crate) async fn save_hosted_offer(
         name,
         instance_id,
     } = request;
-    {
+    let (offer_id, undo) = {
         let _guard = MODEL_PROVIDER_CONFIG_MUTEX
             .get_or_init(|| Mutex::new(()))
             .lock()
@@ -1659,23 +1920,113 @@ pub(crate) async fn save_hosted_offer(
                 replacement["adapter"]["expected_response_model"] = serde_json::json!(expected);
             }
         }
-        write_hosted_secret(data_dir, &offer_id, api_key)?;
+        let previous_offers = current.clone();
         let mut offers = current;
-        if let Some(index) = offers
+        let index = offers
             .iter()
-            .position(|offer| is_same_hosted_instance(offer, &offer_id))
-        {
+            .position(|offer| is_same_hosted_instance(offer, &offer_id));
+        // Only this offer's own earlier state is kept for a failed activation.
+        let mut undo = HostedSaveUndo {
+            offer: index.map(|index| offers[index].clone()),
+            secret: read_hosted_secret(data_dir, &offer_id)?,
+            staged: read_staged_hosted_key(data_dir, &offer_id)?,
+            written: None,
+            written_key: hosted_key_digest(api_key),
+        };
+        undo.written = Some(replacement.clone());
+        if let Some(index) = index {
             offers[index] = replacement;
         } else {
             offers.push(replacement);
         }
-        persist_model_provider_operator_offers(data_dir, offers)?;
-        clear_staged_hosted_key(data_dir, &offer_id)?;
+        let persisted = write_hosted_secret(data_dir, &offer_id, api_key)
+            .and_then(|()| persist_model_provider_operator_offers(data_dir, offers));
+        if let Err(error) = persisted {
+            match &undo.secret {
+                Some(secret) => write_hosted_secret(data_dir, &offer_id, secret)?,
+                None => delete_hosted_secret(data_dir, &offer_id)?,
+            }
+            persist_model_provider_operator_offers(data_dir, previous_offers)?;
+            return Err(error);
+        }
+        if let Err(error) = clear_staged_hosted_key(data_dir, &offer_id) {
+            drop(_guard);
+            restore_hosted_offer_after_failed_save(data_dir, &offer_id, undo)?;
+            return Err(error);
+        }
+        (offer_id, undo)
+    };
+    if let Err(failure) = refresh_registered_model_provider(data_dir, registry, false).await {
+        if failure == ModelRefreshFailure::BeforeProviderAccept {
+            if let Err(error) = restore_hosted_offer_after_failed_save(data_dir, &offer_id, undo) {
+                tracing::warn!("hosted offer was not put back after a failed save: {error:#}");
+            }
+        }
+        anyhow::bail!("model activation pending");
     }
-    refresh_registered_model_provider(data_dir, registry)
-        .await
-        .map_err(|_| anyhow::anyhow!("model activation pending"))?;
     ai_provider_status(data_dir)
+}
+
+/// One hosted offer's state before a save, and the entry and key that save wrote.
+struct HostedSaveUndo {
+    offer: Option<serde_json::Value>,
+    secret: Option<String>,
+    staged: Option<StagedHostedKey>,
+    written: Option<serde_json::Value>,
+    written_key: [u8; 32],
+}
+
+/// The digest of a hosted key as `read_hosted_secret` returns it.
+fn hosted_key_digest(key: &str) -> [u8; 32] {
+    <sha2::Sha256 as sha2::Digest>::digest(key.trim().as_bytes()).into()
+}
+
+/// The refresh stopped before acceptance, so live state kept its config. Put this one
+/// offer, its key and its staged key back. Other offers are read fresh and kept;
+/// an offer that a later writer changed or removed is left to that writer.
+fn restore_hosted_offer_after_failed_save(
+    data_dir: &Path,
+    offer_id: &str,
+    undo: HostedSaveUndo,
+) -> anyhow::Result<()> {
+    let _guard = MODEL_PROVIDER_CONFIG_MUTEX
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut offers = load_model_provider_operator_offers(data_dir)?;
+    let Some(index) = offers
+        .iter()
+        .position(|offer| is_same_hosted_instance(offer, offer_id))
+    else {
+        return Ok(());
+    };
+    if undo.written.as_ref() != Some(&offers[index]) {
+        return Ok(());
+    }
+    // The entry names the key file, never the key, so it still matches after a
+    // later save rotated only the key. That save owns the offer and its key.
+    let on_disk = read_hosted_secret(data_dir, offer_id)?;
+    if on_disk.as_deref().map(hosted_key_digest) != Some(undo.written_key) {
+        return Ok(());
+    }
+    match undo.offer {
+        Some(previous) => offers[index] = previous,
+        None => {
+            offers.remove(index);
+        }
+    }
+    persist_model_provider_operator_offers(data_dir, offers)?;
+    match undo.secret {
+        Some(secret) => write_hosted_secret(data_dir, offer_id, &secret)?,
+        None => delete_hosted_secret(data_dir, offer_id)?,
+    }
+    if let Some(staged) = undo.staged {
+        write_model_provider_config_atomic(
+            &staged_hosted_secret_path(data_dir, offer_id)?,
+            &serde_json::to_vec(&staged)?,
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1684,42 +2035,78 @@ pub(crate) async fn remove_hosted_offer(
     registry: Option<&provider::ProviderRegistry>,
     offer_id: &str,
 ) -> anyhow::Result<AiProviderStatus> {
-    remove_hosted_offer_configuration(data_dir, offer_id)?;
-    finish_hosted_offer_removal(data_dir, registry, offer_id).await
+    let removed = remove_hosted_offer_configuration(data_dir, offer_id)?;
+    finish_hosted_offer_removal(data_dir, registry, offer_id, removed).await
+}
+
+/// The offer a removal took out of the operator config, and where it stood.
+pub(super) struct RemovedHostedOffer {
+    index: usize,
+    offer: serde_json::Value,
 }
 
 pub(super) fn remove_hosted_offer_configuration(
     data_dir: &Path,
     offer_id: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<RemovedHostedOffer>> {
     let _guard = MODEL_PROVIDER_CONFIG_MUTEX
         .get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     validate_hosted_instance_id(offer_id)?;
-    let offers = load_model_provider_operator_offers(data_dir)?
-        .into_iter()
-        .filter(|offer| !is_same_hosted_instance(offer, offer_id))
-        .collect::<Vec<_>>();
-    persist_model_provider_operator_offers(data_dir, offers)
+    let mut offers = load_model_provider_operator_offers(data_dir)?;
+    let removed = offers
+        .iter()
+        .position(|offer| is_same_hosted_instance(offer, offer_id))
+        .map(|index| RemovedHostedOffer {
+            index,
+            offer: offers[index].clone(),
+        });
+    offers.retain(|offer| !is_same_hosted_instance(offer, offer_id));
+    persist_model_provider_operator_offers(data_dir, offers)?;
+    Ok(removed)
 }
 
+/// A pre-accept failure restores this offer when another hosted offer remains.
+/// The last paid key leaves disk while refresh is pending.
 pub(super) async fn finish_hosted_offer_removal(
     data_dir: &Path,
     registry: Option<&provider::ProviderRegistry>,
     offer_id: &str,
+    removed: Option<RemovedHostedOffer>,
 ) -> anyhow::Result<AiProviderStatus> {
+    let outcome = refresh_registered_model_provider(data_dir, registry, true).await;
     {
         let _guard = MODEL_PROVIDER_CONFIG_MUTEX
             .get_or_init(|| Mutex::new(()))
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        delete_hosted_secret(data_dir, offer_id)?;
-        clear_staged_hosted_key(data_dir, offer_id)?;
+        let mut offers = load_model_provider_operator_offers(data_dir)?;
+        // A writer that saved this offer again meanwhile owns it and its key.
+        if !offers
+            .iter()
+            .any(|offer| is_same_hosted_instance(offer, offer_id))
+        {
+            // Only a Home that keeps another hosted offer gets this one back.
+            // The last paid key always leaves disk, whatever held the refresh.
+            let another_hosted = offers.iter().any(is_hosted_instance_offer);
+            match (&outcome, removed) {
+                (Err(ModelRefreshFailure::BeforeProviderAccept), Some(removed))
+                    if another_hosted =>
+                {
+                    offers.insert(removed.index.min(offers.len()), removed.offer);
+                    persist_model_provider_operator_offers(data_dir, offers)?;
+                }
+                _ => {
+                    delete_hosted_secret(data_dir, offer_id)?;
+                    clear_staged_hosted_key(data_dir, offer_id)?;
+                }
+            }
+        }
     }
-    refresh_registered_model_provider(data_dir, registry)
-        .await
-        .map_err(|_| anyhow::anyhow!("model retirement pending"))?;
+    if outcome.is_err() {
+        anyhow::bail!("model retirement pending");
+    }
     ai_provider_status(data_dir)
 }
 
@@ -2582,5 +2969,1137 @@ mod validate_fixture_tests {
             ),
         );
         assert!(load_hosted_validate_fixtures(dir.path()).is_err());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod projection_recovery_tests {
+    use super::*;
+    #[derive(Default)]
+    struct RecordingInit {
+        calls: std::sync::atomic::AtomicUsize,
+        pause: std::sync::atomic::AtomicBool,
+        entered: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+        offers: Mutex<Vec<serde_json::Value>>,
+        accepted_invalid_reply: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl provider::Provider for RecordingInit {
+        fn name(&self) -> &'static str {
+            "recording-init"
+        }
+        fn schemes(&self) -> Vec<&'static str> {
+            vec![]
+        }
+        async fn handle(
+            &self,
+            _: provider::ResourceRequest,
+        ) -> Result<provider::ResourceResponse, provider::ProviderError> {
+            Err(provider::ProviderError::Provider("fixture raw only".into()))
+        }
+        async fn send_raw(
+            &self,
+            request: &serde_json::Value,
+        ) -> Result<serde_json::Value, provider::ProviderError> {
+            assert_eq!(request["op"], "init");
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.pause.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.resume.notified().await;
+            }
+            let offers = request["config"]["extra"]["offers"]
+                .as_array()
+                .unwrap()
+                .clone();
+            let count = offers.len();
+            *self.offers.lock().unwrap() = offers;
+            if self
+                .accepted_invalid_reply
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Ok(serde_json::json!({"status":"ok", "data":{}}));
+            }
+            Ok(serde_json::json!({"status":"ok", "data":{
+                "provider":"model-provider", "protocol_version":"elastos.model-provider/v1",
+                "offers_ready":count
+            }}))
+        }
+    }
+
+    async fn save_fixture(
+        home: &Path,
+        registry: &provider::ProviderRegistry,
+        id: &str,
+    ) -> anyhow::Result<AiProviderStatus> {
+        save_hosted_offer(
+            home,
+            Some(registry),
+            HostedOfferSave {
+                provider: HostedAiProvider::OpenRouter,
+                api_key: "fixture-key",
+                model: "fixture/model",
+                expected_response_model: None,
+                privacy: None,
+                name: "Fixture",
+                instance_id: Some(id),
+            },
+        )
+        .await
+    }
+
+    fn assert_projection_matches_config(home: &Path, recorder: &RecordingInit) {
+        let ids = |offers: &[serde_json::Value]| -> std::collections::BTreeSet<String> {
+            offers
+                .iter()
+                .map(|o| o["id"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let expected = ids(&load_model_provider_operator_offers(home).unwrap());
+        assert_eq!(ids(&recorder.offers.lock().unwrap()), expected);
+        let root = home.join("providers/model-provider");
+        let projected: std::collections::BTreeSet<_> = fs::read_dir(root.join("admitted"))
+            .unwrap()
+            .map(|entry| {
+                let value: serde_json::Value =
+                    serde_json::from_slice(&fs::read(entry.unwrap().path()).unwrap()).unwrap();
+                value["offer_id"].as_str().unwrap().to_string()
+            })
+            .collect();
+        assert_eq!(projected, expected);
+        assert!(fs::read_dir(root).unwrap().all(|entry| !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("projection-")));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_hosted_refresh_keeps_projection_and_init_in_config_order() {
+        for remove in [false, true] {
+            for alias in [false, true] {
+                let home = tempfile::tempdir().unwrap();
+                let links = tempfile::tempdir().unwrap();
+                let canonical = home.path().canonicalize().unwrap();
+                let other = if alias {
+                    let link = links.path().join("home");
+                    std::os::unix::fs::symlink(&canonical, &link).unwrap();
+                    link
+                } else {
+                    canonical.clone()
+                };
+                let registry = Arc::new(provider::ProviderRegistry::new());
+                let recorder = Arc::new(RecordingInit::default());
+                registry
+                    .register_sub_provider("model", recorder.clone())
+                    .await
+                    .unwrap();
+                save_fixture(
+                    &canonical,
+                    &registry,
+                    "model:hosted-00000000000000000000000000000001",
+                )
+                .await
+                .unwrap();
+                recorder
+                    .pause
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                let first = tokio::spawn({
+                    let registry = registry.clone();
+                    let home = canonical.clone();
+                    async move {
+                        save_fixture(
+                            &home,
+                            &registry,
+                            "model:hosted-00000000000000000000000000000002",
+                        )
+                        .await
+                    }
+                });
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    recorder.entered.notified(),
+                )
+                .await
+                .unwrap();
+                // Hold publication on a separate thread, so the async test can
+                // observe whether a second Init overtakes the first projection.
+                let (release, hold) = std::sync::mpsc::channel::<()>();
+                let (ready, waiting) = tokio::sync::oneshot::channel();
+                let publisher = std::thread::spawn(move || {
+                    let _projection = MODEL_PROJECTION_MUTEX
+                        .get_or_init(|| Mutex::new(()))
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    let _ = ready.send(());
+                    // A failed assertion also releases this fixture's lock.
+                    let _ = hold.recv_timeout(std::time::Duration::from_secs(5));
+                });
+                waiting.await.unwrap();
+                let second = tokio::spawn({
+                    let registry = registry.clone();
+                    async move {
+                        if remove {
+                            remove_hosted_offer(
+                                &other,
+                                Some(&registry),
+                                "model:hosted-00000000000000000000000000000001",
+                            )
+                            .await
+                        } else {
+                            save_fixture(
+                                &other,
+                                &registry,
+                                "model:hosted-00000000000000000000000000000003",
+                            )
+                            .await
+                        }
+                    }
+                });
+                // The second writer changes config while first Init is in flight.
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    loop {
+                        let offers = load_model_provider_operator_offers(&canonical).unwrap();
+                        let changed = if remove {
+                            !offers
+                                .iter()
+                                .any(|o| o["id"] == "model:hosted-00000000000000000000000000000001")
+                        } else {
+                            offers
+                                .iter()
+                                .any(|o| o["id"] == "model:hosted-00000000000000000000000000000003")
+                        };
+                        if changed {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                recorder.resume.notify_one();
+                let overtook = tokio::time::timeout(std::time::Duration::from_millis(100), async {
+                    while recorder.calls.load(std::sync::atomic::Ordering::SeqCst) < 3 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .is_ok();
+                drop(release);
+                publisher.join().unwrap();
+                first.await.unwrap().unwrap();
+                second.await.unwrap().unwrap();
+                assert!(!overtook, "second Init overtook the first projection");
+                assert_projection_matches_config(&canonical, &recorder);
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_hosted_saves_and_removals_without_or_with_idle_inventory() {
+        for inventory in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let home = Arc::new(home);
+            if inventory {
+                let dir = home.path().join("model-preparation");
+                fs::create_dir(&dir).unwrap();
+                fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(dir.join("lock"))
+                    .unwrap();
+            }
+            let registry = Arc::new(provider::ProviderRegistry::new());
+            let recorder = Arc::new(RecordingInit::default());
+            registry
+                .register_sub_provider("model", recorder.clone())
+                .await
+                .unwrap();
+            let barrier = Arc::new(tokio::sync::Barrier::new(4));
+            let mut workers = Vec::new();
+            for worker in 0..4 {
+                let home = home.clone();
+                let registry = registry.clone();
+                let barrier = barrier.clone();
+                workers.push(tokio::spawn(async move {
+                    let id = format!("model:hosted-{:032x}", worker + 16);
+                    barrier.wait().await;
+                    for _ in 0..8 {
+                        save_fixture(home.path(), &registry, &id).await.unwrap();
+                        remove_hosted_offer(home.path(), Some(&registry), &id)
+                            .await
+                            .unwrap();
+                    }
+                    save_fixture(home.path(), &registry, &id).await.unwrap();
+                }));
+            }
+            for worker in workers {
+                worker.await.unwrap();
+            }
+            assert_projection_matches_config(home.path(), &recorder);
+        }
+    }
+
+    #[tokio::test]
+    async fn busy_preparation_worker_preserves_projection_and_pending_error() {
+        let home = tempfile::tempdir().unwrap();
+        let registry = provider::ProviderRegistry::new();
+        let recorder = Arc::new(RecordingInit::default());
+        registry
+            .register_sub_provider("model", recorder.clone())
+            .await
+            .unwrap();
+        save_fixture(
+            home.path(),
+            &registry,
+            "model:hosted-00000000000000000000000000000001",
+        )
+        .await
+        .unwrap();
+        let admitted = home.path().join("providers/model-provider/admitted");
+        let path = fs::read_dir(&admitted)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let before = fs::read(&path).unwrap();
+        let dir = home.path().join("model-preparation");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dir.join("lock"))
+            .unwrap();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dir.join("worker"))
+            .unwrap();
+        let _worker = crate::host_lock::FileLock::try_exclusive(file).unwrap();
+        let error = save_fixture(
+            home.path(),
+            &registry,
+            "model:hosted-00000000000000000000000000000004",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "model activation pending");
+        assert_eq!(fs::read(path).unwrap(), before);
+        assert_eq!(fs::read_dir(admitted).unwrap().count(), 1);
+    }
+
+    struct RefusedInit;
+    #[async_trait::async_trait]
+    impl provider::Provider for RefusedInit {
+        fn name(&self) -> &'static str {
+            "refused-init"
+        }
+        fn schemes(&self) -> Vec<&'static str> {
+            vec![]
+        }
+        async fn handle(
+            &self,
+            _: provider::ResourceRequest,
+        ) -> Result<provider::ResourceResponse, provider::ProviderError> {
+            Err(provider::ProviderError::Provider("fixture raw only".into()))
+        }
+        async fn send_raw(
+            &self,
+            request: &serde_json::Value,
+        ) -> Result<serde_json::Value, provider::ProviderError> {
+            assert_eq!(request["op"], "init");
+            Ok(serde_json::json!({"status":"error", "message":"model activation refused"}))
+        }
+    }
+
+    const HOSTED_1: &str = "model:hosted-00000000000000000000000000000001";
+    const HOSTED_2: &str = "model:hosted-00000000000000000000000000000002";
+    const HOSTED_4: &str = "model:hosted-00000000000000000000000000000004";
+    const HOSTED_5: &str = "model:hosted-00000000000000000000000000000005";
+
+    fn offer_ids(offers: &[serde_json::Value]) -> Vec<String> {
+        offers
+            .iter()
+            .map(|offer| offer["id"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    fn projected_ids(home: &Path) -> Vec<String> {
+        let mut ids: Vec<String> = fs::read_dir(home.join("providers/model-provider/admitted"))
+            .unwrap()
+            .map(|entry| {
+                let value: serde_json::Value =
+                    serde_json::from_slice(&fs::read(entry.unwrap().path()).unwrap()).unwrap();
+                value["offer_id"].as_str().unwrap().to_string()
+            })
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    fn local_offer(id: &str, engine: &str, sha256: &str) -> serde_json::Value {
+        serde_json::json!({"id":id, "enabled":true, "adapter":{
+            "kind":"local_llama_cpp_text", "engine":{"path":engine, "sha256":sha256}
+        }})
+    }
+
+    async fn recording_registry() -> (provider::ProviderRegistry, Arc<RecordingInit>) {
+        let registry = provider::ProviderRegistry::new();
+        let recorder = Arc::new(RecordingInit::default());
+        registry
+            .register_sub_provider("model", recorder.clone())
+            .await
+            .unwrap();
+        (registry, recorder)
+    }
+
+    fn init_calls(recorder: &RecordingInit) -> usize {
+        recorder.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    // A local offer whose engine no longer verifies is left out when a hosted
+    // offer is present: startup config, hosted save and hosted removal all
+    // succeed with the hosted offer alone. A local-only Home stays closed.
+    #[tokio::test]
+    async fn drifted_local_offer_is_pruned_beside_hosted_and_local_only_fails_closed() {
+        for components in [None, Some("{ not json")] {
+            let home = tempfile::tempdir().unwrap();
+            let home = home.path().canonicalize().unwrap();
+            if let Some(bytes) = components {
+                fs::write(home.join("components.json"), bytes).unwrap();
+            }
+            seed_model_provider_operator_offers_for_test(
+                &home,
+                vec![local_offer(
+                    "local-operator",
+                    "/missing/llama-server",
+                    "sha256:00",
+                )],
+            )
+            .unwrap();
+            let (registry, recorder) = recording_registry().await;
+            assert!(
+                model_provider_config(&home, &registry).await.is_err(),
+                "a local-only drifted config must stay closed"
+            );
+            assert!(!home.join("providers/model-provider/admitted").exists());
+
+            let status = save_fixture(&home, &registry, HOSTED_1).await.unwrap();
+            assert_eq!(status.connections.len(), 1);
+            assert_eq!(status.connections[0].id, HOSTED_1);
+            assert_eq!(offer_ids(&recorder.offers.lock().unwrap()), [HOSTED_1]);
+            assert_eq!(projected_ids(&home), [HOSTED_1]);
+            // The operator's file keeps the local offer for a later repair.
+            assert_eq!(
+                offer_ids(&load_model_provider_operator_offers(&home).unwrap()),
+                ["local-operator", HOSTED_1]
+            );
+
+            let (config, _worker) = model_provider_config(&home, &registry).await.unwrap();
+            assert_eq!(
+                offer_ids(config.extra["offers"].as_array().unwrap()),
+                [HOSTED_1]
+            );
+            assert_eq!(
+                config.extra["runtime_engine_receipts"],
+                serde_json::json!({})
+            );
+            assert_eq!(projected_ids(&home), [HOSTED_1]);
+
+            save_fixture(&home, &registry, HOSTED_2).await.unwrap();
+            assert_eq!(projected_ids(&home), [HOSTED_1, HOSTED_2]);
+            let removed = remove_hosted_offer_configuration(&home, HOSTED_2).unwrap();
+            let status = finish_hosted_offer_removal(&home, Some(&registry), HOSTED_2, removed)
+                .await
+                .unwrap();
+            assert_eq!(status.connections.len(), 1);
+            assert_eq!(offer_ids(&recorder.offers.lock().unwrap()), [HOSTED_1]);
+            assert_eq!(projected_ids(&home), [HOSTED_1]);
+            assert!(read_hosted_secret(&home, HOSTED_2).unwrap().is_none());
+
+            // Disconnecting the last hosted offer is never refused: it
+            // succeeds, its key is gone, and the drifted local offer left
+            // behind is not offered to the provider or the projection.
+            let calls = init_calls(&recorder);
+            let status = remove_hosted_offer(&home, Some(&registry), HOSTED_1)
+                .await
+                .unwrap();
+            assert!(status.connections.is_empty());
+            assert_eq!(init_calls(&recorder), calls + 1);
+            assert!(recorder.offers.lock().unwrap().is_empty());
+            assert!(projected_ids(&home).is_empty());
+            assert!(read_hosted_secret(&home, HOSTED_1).unwrap().is_none());
+            assert_eq!(
+                offer_ids(&load_model_provider_operator_offers(&home).unwrap()),
+                ["local-operator"]
+            );
+            // The Home is local-only and drifted again, so a start stays closed.
+            assert!(model_provider_config(&home, &registry).await.is_err());
+        }
+    }
+
+    #[test]
+    fn engine_receipt_check_keeps_structural_refusals_and_prunes_admissions() {
+        let home = tempfile::tempdir().unwrap();
+        let hosted =
+            serde_json::json!({"id":HOSTED_1, "adapter":{"kind":"openai_compatible_text"}});
+        let config = |extra: serde_json::Value| provider::BridgeProviderConfig {
+            base_path: home.path().to_string_lossy().into_owned(),
+            extra,
+            ..Default::default()
+        };
+        for kind in ["open_ai_compatible_text", "openai_compatible_text"] {
+            let mut pruned = config(serde_json::json!({
+                "offers":[
+                    local_offer("local-a", "/missing/llama-server", "sha256:00"),
+                    {"id":HOSTED_1, "adapter":{"kind":kind}},
+                    local_offer("local-b", "/missing/llama-server", "sha256:00")
+                ],
+                "runtime_admitted_offers":[
+                    {"offer_id":"local-a"}, {"offer_id":HOSTED_1}, {"offer_id":"local-b"}
+                ]
+            }));
+            pruned.extra["runtime_pruned_offers"] = serde_json::json!(["earlier"]);
+            verify_model_engine_receipts(home.path(), &mut pruned).unwrap();
+            assert_eq!(
+                pruned.extra["runtime_pruned_offers"],
+                serde_json::json!(["earlier", "local-a", "local-b"])
+            );
+            verify_model_engine_receipts(home.path(), &mut pruned).unwrap();
+            assert_eq!(
+                pruned.extra["runtime_pruned_offers"],
+                serde_json::json!(["earlier", "local-a", "local-b"])
+            );
+            assert_eq!(
+                offer_ids(pruned.extra["offers"].as_array().unwrap()),
+                [HOSTED_1]
+            );
+            assert_eq!(
+                pruned.extra["runtime_admitted_offers"],
+                serde_json::json!([{"offer_id":HOSTED_1}])
+            );
+            assert_eq!(
+                pruned.extra["runtime_engine_receipts"],
+                serde_json::json!({})
+            );
+        }
+        // Local-only drift, with one offer or several, stays closed and unchanged.
+        let offers = serde_json::json!([
+            local_offer("local-a", "/missing/llama-server", "sha256:00"),
+            local_offer("local-b", "/missing/llama-server", "sha256:00")
+        ]);
+        let mut local_only = config(serde_json::json!({"offers":offers}));
+        assert!(verify_model_engine_receipts(home.path(), &mut local_only).is_err());
+        assert_eq!(local_only.extra, serde_json::json!({"offers":offers}));
+        // A hosted offer does not excuse a malformed configuration.
+        let mut missing = config(serde_json::json!({}));
+        assert_eq!(
+            verify_model_engine_receipts(home.path(), &mut missing)
+                .unwrap_err()
+                .to_string(),
+            "model offers unavailable"
+        );
+        let mut unnamed = config(serde_json::json!({"offers":[
+            hosted, {"adapter":{"kind":"local_llama_cpp_text"}}
+        ]}));
+        assert_eq!(
+            verify_model_engine_receipts(home.path(), &mut unnamed)
+                .unwrap_err()
+                .to_string(),
+            "model offer ID unavailable"
+        );
+        // A broken retirement record is an inventory fault, never a prune.
+        fs::write(home.path().join("model-preparation"), b"not a directory").unwrap();
+        let mut inventory = config(serde_json::json!({"offers":[
+            {"id":HOSTED_1, "adapter":{"kind":"openai_compatible_text"}},
+            local_offer("local-a", "/missing/llama-server", "sha256:00")
+        ]}));
+        assert!(verify_model_engine_receipts(home.path(), &mut inventory).is_err());
+        assert_eq!(inventory.extra["offers"].as_array().unwrap().len(), 2);
+    }
+
+    fn busy_preparation_worker(home: &Path) -> crate::host_lock::FileLock {
+        let dir = home.join("model-preparation");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dir.join("lock"))
+            .unwrap();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dir.join("worker"))
+            .unwrap();
+        crate::host_lock::FileLock::try_exclusive(file).unwrap()
+    }
+
+    // A refresh that stops before Init never changed live state. The failed
+    // save or removal puts back only its own offer, key and staged key, and
+    // keeps what another writer did to a different offer meanwhile.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn refresh_failure_before_init_restores_only_the_changed_hosted_offer() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        let (registry, recorder) = recording_registry().await;
+        let registry = Arc::new(registry);
+        save_fixture(&home, &registry, HOSTED_1).await.unwrap();
+        let first = load_model_provider_operator_offers(&home).unwrap();
+        let projection = projected_ids(&home);
+        stage_hosted_key(&home, HostedAiProvider::OpenRouter, HOSTED_4, "staged-key").unwrap();
+        let calls = init_calls(&recorder);
+        let _worker = busy_preparation_worker(&home);
+
+        // New offer: hold the refresh so another writer lands in between.
+        let gate = model_refresh_gate(&home).lock_owned().await;
+        let save = tokio::spawn({
+            let (home, registry) = (home.clone(), registry.clone());
+            async move { save_fixture(&home, &registry, HOSTED_4).await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while read_hosted_secret(&home, HOSTED_4).unwrap().is_none()
+                || staged_hosted_key_present(&home, HOSTED_4)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        save_hosted_offer(
+            &home,
+            None,
+            HostedOfferSave {
+                provider: HostedAiProvider::OpenRouter,
+                api_key: "other-key",
+                model: "fixture/model",
+                expected_response_model: None,
+                privacy: None,
+                name: "Other",
+                instance_id: Some(HOSTED_5),
+            },
+        )
+        .await
+        .unwrap();
+        drop(gate);
+        let error = save.await.unwrap().unwrap_err();
+        assert_eq!(error.to_string(), "model activation pending");
+        assert_eq!(
+            offer_ids(&load_model_provider_operator_offers(&home).unwrap()),
+            [HOSTED_1, HOSTED_5]
+        );
+        assert!(read_hosted_secret(&home, HOSTED_4).unwrap().is_none());
+        assert_eq!(
+            hosted_key_for_save(&home, HostedAiProvider::OpenRouter, Some(HOSTED_4), "").unwrap(),
+            "staged-key"
+        );
+        assert_eq!(
+            read_hosted_secret(&home, HOSTED_5).unwrap().as_deref(),
+            Some("other-key")
+        );
+
+        // Edited offer: the earlier entry and key come back unchanged.
+        let before = load_model_provider_operator_offers(&home).unwrap();
+        assert_eq!(before[0], first[0]);
+        let error = save_hosted_offer(
+            &home,
+            Some(&registry),
+            HostedOfferSave {
+                provider: HostedAiProvider::OpenRouter,
+                api_key: "rotated-key",
+                model: "other/model",
+                expected_response_model: None,
+                privacy: None,
+                name: "Renamed",
+                instance_id: Some(HOSTED_1),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "model activation pending");
+        assert_eq!(load_model_provider_operator_offers(&home).unwrap(), before);
+        assert_eq!(
+            read_hosted_secret(&home, HOSTED_1).unwrap().as_deref(),
+            Some("fixture-key")
+        );
+
+        // Removed offer: it returns to its place and its key is never deleted.
+        let error = remove_hosted_offer(&home, Some(&registry), HOSTED_1)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "model retirement pending");
+        assert_eq!(load_model_provider_operator_offers(&home).unwrap(), before);
+        assert_eq!(
+            read_hosted_secret(&home, HOSTED_1).unwrap().as_deref(),
+            Some("fixture-key")
+        );
+        // No attempt reached Init, and the live projection is the one before.
+        assert_eq!(init_calls(&recorder), calls);
+        assert_eq!(projected_ids(&home), projection);
+
+        // The last hosted offer is different: its key always leaves disk,
+        // and the held-up refresh is reported as pending, not as success.
+        remove_hosted_offer(&home, None, HOSTED_5).await.unwrap();
+        let error = remove_hosted_offer(&home, Some(&registry), HOSTED_1)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "model retirement pending");
+        assert!(load_model_provider_operator_offers(&home)
+            .unwrap()
+            .is_empty());
+        assert!(read_hosted_secret(&home, HOSTED_1).unwrap().is_none());
+    }
+
+    // Two saves that change only one offer's key write the same offer entry,
+    // because the entry names the key file and never the key. The earlier
+    // save's rollback must leave the later, confirmed key alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r39_failed_save_does_not_undo_a_later_key_rotation() {
+        fn key_only(api_key: &'static str) -> HostedOfferSave<'static> {
+            HostedOfferSave {
+                provider: HostedAiProvider::OpenRouter,
+                api_key,
+                model: "fixture/model",
+                expected_response_model: None,
+                privacy: None,
+                name: "Fixture",
+                instance_id: Some(HOSTED_1),
+            }
+        }
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        let (registry, _recorder) = recording_registry().await;
+        let registry = Arc::new(registry);
+        save_fixture(&home, &registry, HOSTED_1).await.unwrap();
+        let entry = load_model_provider_operator_offers(&home).unwrap();
+        let _worker = busy_preparation_worker(&home);
+        // Hold the first save's refresh so the second save lands in between.
+        let gate = model_refresh_gate(&home).lock_owned().await;
+        let first = tokio::spawn({
+            let (home, registry) = (home.clone(), registry.clone());
+            async move { save_hosted_offer(&home, Some(&registry), key_only("key-a")).await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while read_hosted_secret(&home, HOSTED_1).unwrap().as_deref() != Some("key-a") {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        save_hosted_offer(&home, None, key_only("key-b"))
+            .await
+            .unwrap();
+        assert_eq!(load_model_provider_operator_offers(&home).unwrap(), entry);
+        drop(gate);
+        let error = first.await.unwrap().unwrap_err();
+        assert_eq!(error.to_string(), "model activation pending");
+        assert_eq!(
+            read_hosted_secret(&home, HOSTED_1).unwrap().as_deref(),
+            Some("key-b"),
+            "the failed save put its earlier key over a later rotation"
+        );
+        assert_eq!(load_model_provider_operator_offers(&home).unwrap(), entry);
+    }
+
+    // The engine fixture needs a host with a Runtime-owned local model profile.
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64")
+    ))]
+    mod installed_engine {
+        use super::*;
+        use sha2::{Digest, Sha256};
+
+        const ENGINE: &[u8] = b"fixture engine bytes; never executed";
+
+        struct EngineFixture(PathBuf);
+
+        impl Drop for EngineFixture {
+            fn drop(&mut self) {
+                // Let TempDir remove this disposable bundle's protected files.
+                fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
+
+        fn install_engine(home: &Path) -> (EngineFixture, PathBuf) {
+            let relative = "libexec/fixture-engine";
+            let bundle = home.join(relative);
+            fs::create_dir_all(&bundle).unwrap();
+            let archive = format!("sha256:{}", "a".repeat(64));
+            let platform = crate::setup::detect_platform();
+            crate::test_support::write_from_child(&bundle.join("llama-server"), ENGINE, 0o500);
+            let receipt = bundle.join(".elastos-engine.json");
+            fs::write(
+                &receipt,
+                serde_json::to_vec(&serde_json::json!({
+                    "schema":"elastos.local-model-engine/v2", "version":"fixture-v1",
+                    "platform":platform, "archive_sha256":archive,
+                    "entries":[{"path":"llama-server", "type":"file",
+                        "sha256":format!("sha256:{:x}", Sha256::digest(ENGINE))}]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            fs::set_permissions(&receipt, fs::Permissions::from_mode(0o400)).unwrap();
+            fs::write(
+                home.join("components.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "external":{"llama-server":{"version":"fixture-v1", "platforms":{platform:{
+                        "install_path":relative, "binary_path":"llama-server", "checksum":archive
+                    }}}},
+                    "profiles":{}
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            for directory in [home.join("libexec"), bundle.clone()] {
+                let mode = fs::metadata(&directory).unwrap().permissions().mode();
+                fs::set_permissions(&directory, fs::Permissions::from_mode(mode & 0o7755)).unwrap();
+            }
+            fs::set_permissions(&bundle, fs::Permissions::from_mode(0o500)).unwrap();
+            (EngineFixture(bundle), receipt)
+        }
+
+        // One local offer still matches the installed engine and one names an
+        // engine from before an update. With a hosted offer present only the
+        // stale one is left out; a changed receipt then leaves out both.
+        #[tokio::test]
+        async fn stale_engine_offer_is_pruned_and_a_verified_one_is_kept() {
+            let home = tempfile::tempdir().unwrap();
+            let home = home.path().canonicalize().unwrap();
+            let (_engine, receipt) = install_engine(&home);
+            let engine = home.join("libexec/fixture-engine/llama-server");
+            let sha256 = format!("sha256:{:x}", Sha256::digest(ENGINE));
+            let kept = local_offer("local-kept", engine.to_str().unwrap(), &sha256);
+            seed_model_provider_operator_offers_for_test(&home, vec![kept.clone()]).unwrap();
+            let (registry, recorder) = recording_registry().await;
+            // The fixture verifies: a local-only Home with this offer starts.
+            let (config, _worker) = model_provider_config(&home, &registry).await.unwrap();
+            assert_eq!(
+                config.extra["runtime_engine_receipts"]
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .collect::<Vec<_>>(),
+                ["local-kept"]
+            );
+            drop(_worker);
+            for (path, digest) in [
+                (engine.to_str().unwrap(), "sha256:00"),
+                ("/earlier/llama-server", sha256.as_str()),
+            ] {
+                seed_model_provider_operator_offers_for_test(
+                    &home,
+                    vec![kept.clone(), local_offer("local-stale", path, digest)],
+                )
+                .unwrap();
+                // Local-only: one stale engine reference closes the Home.
+                let error = model_provider_config(&home, &registry).await.err().unwrap();
+                assert_eq!(
+                    error.to_string(),
+                    "model engine differs from verified installed engine"
+                );
+                save_fixture(&home, &registry, HOSTED_1).await.unwrap();
+                assert_eq!(
+                    offer_ids(&recorder.offers.lock().unwrap()),
+                    ["local-kept", HOSTED_1]
+                );
+                assert_eq!(projected_ids(&home), ["local-kept", HOSTED_1]);
+                let (config, worker) = model_provider_config(&home, &registry).await.unwrap();
+                drop(worker);
+                assert_eq!(
+                    offer_ids(config.extra["offers"].as_array().unwrap()),
+                    ["local-kept", HOSTED_1]
+                );
+                assert_eq!(
+                    config.extra["runtime_engine_receipts"]
+                        .as_object()
+                        .unwrap()
+                        .keys()
+                        .collect::<Vec<_>>(),
+                    ["local-kept"]
+                );
+                // The hosted offer leaves; the verified local offer stays live.
+                remove_hosted_offer(&home, Some(&registry), HOSTED_1)
+                    .await
+                    .unwrap();
+                assert_eq!(offer_ids(&recorder.offers.lock().unwrap()), ["local-kept"]);
+                assert_eq!(projected_ids(&home), ["local-kept"]);
+                assert!(read_hosted_secret(&home, HOSTED_1).unwrap().is_none());
+            }
+            assert_eq!(
+                offer_ids(&load_model_provider_operator_offers(&home).unwrap()),
+                ["local-kept", "local-stale"]
+            );
+            // Now the receipt itself changes, so no local offer verifies.
+            let bundle = receipt.parent().unwrap();
+            fs::set_permissions(bundle, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(&receipt, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::write(&receipt, b"{}").unwrap();
+            fs::set_permissions(&receipt, fs::Permissions::from_mode(0o400)).unwrap();
+            fs::set_permissions(bundle, fs::Permissions::from_mode(0o500)).unwrap();
+            save_fixture(&home, &registry, HOSTED_1).await.unwrap();
+            assert_eq!(offer_ids(&recorder.offers.lock().unwrap()), [HOSTED_1]);
+            assert_eq!(projected_ids(&home), [HOSTED_1]);
+        }
+    }
+
+    #[tokio::test]
+    async fn r43_config_write_failure_restores_rotated_secret() {
+        let home = tempfile::tempdir().unwrap();
+        let (registry, _) = recording_registry().await;
+        save_fixture(home.path(), &registry, HOSTED_1)
+            .await
+            .unwrap();
+        let before = fs::read(model_provider_config_path(home.path())).unwrap();
+        let oversized = "x".repeat(MODEL_PROVIDER_CONFIG_MAX_BYTES);
+        assert!(save_hosted_offer(
+            home.path(),
+            Some(&registry),
+            HostedOfferSave {
+                provider: HostedAiProvider::OpenRouter,
+                api_key: "rotated-key",
+                model: &oversized,
+                expected_response_model: None,
+                privacy: None,
+                name: "Fixture",
+                instance_id: Some(HOSTED_1),
+            }
+        )
+        .await
+        .is_err());
+        assert_eq!(
+            fs::read(model_provider_config_path(home.path())).unwrap(),
+            before
+        );
+        assert_eq!(
+            read_hosted_secret(home.path(), HOSTED_1)
+                .unwrap()
+                .as_deref(),
+            Some("fixture-key")
+        );
+    }
+
+    #[tokio::test]
+    async fn r43_postaccept_failure_keeps_hosted_files() {
+        let home = tempfile::tempdir().unwrap();
+        let (registry, recorder) = recording_registry().await;
+        save_fixture(home.path(), &registry, HOSTED_1)
+            .await
+            .unwrap();
+        recorder
+            .accepted_invalid_reply
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(save_fixture(home.path(), &registry, HOSTED_2)
+            .await
+            .is_err());
+        assert_eq!(
+            offer_ids(&load_model_provider_operator_offers(home.path()).unwrap()),
+            [HOSTED_1, HOSTED_2]
+        );
+        assert_eq!(
+            read_hosted_secret(home.path(), HOSTED_2)
+                .unwrap()
+                .as_deref(),
+            Some("fixture-key")
+        );
+        assert_eq!(
+            offer_ids(&recorder.offers.lock().unwrap()),
+            [HOSTED_1, HOSTED_2]
+        );
+        assert!(remove_hosted_offer(home.path(), Some(&registry), HOSTED_1)
+            .await
+            .is_err());
+        assert_eq!(
+            offer_ids(&load_model_provider_operator_offers(home.path()).unwrap()),
+            [HOSTED_2]
+        );
+        assert!(read_hosted_secret(home.path(), HOSTED_1).unwrap().is_none());
+        assert_eq!(offer_ids(&recorder.offers.lock().unwrap()), [HOSTED_2]);
+    }
+
+    #[tokio::test]
+    async fn r43_refused_init_restores_hosted_save_and_nonlast_removal() {
+        let home = tempfile::tempdir().unwrap();
+        let registry = provider::ProviderRegistry::new();
+        registry
+            .register_sub_provider("model", Arc::new(RecordingInit::default()))
+            .await
+            .unwrap();
+        save_fixture(home.path(), &registry, HOSTED_1)
+            .await
+            .unwrap();
+        save_fixture(home.path(), &registry, HOSTED_2)
+            .await
+            .unwrap();
+        let before = load_model_provider_operator_offers(home.path()).unwrap();
+        registry.unregister_sub_provider("model").await.unwrap();
+        registry
+            .register_sub_provider("model", Arc::new(RefusedInit))
+            .await
+            .unwrap();
+        assert!(save_fixture(home.path(), &registry, HOSTED_4)
+            .await
+            .is_err());
+        assert_eq!(
+            load_model_provider_operator_offers(home.path()).unwrap(),
+            before
+        );
+        assert!(read_hosted_secret(home.path(), HOSTED_4).unwrap().is_none());
+        assert!(save_hosted_offer(
+            home.path(),
+            Some(&registry),
+            HostedOfferSave {
+                provider: HostedAiProvider::OpenRouter,
+                api_key: "rotated-key",
+                model: "changed-model",
+                expected_response_model: None,
+                privacy: None,
+                name: "Changed",
+                instance_id: Some(HOSTED_1),
+            }
+        )
+        .await
+        .is_err());
+        assert_eq!(
+            load_model_provider_operator_offers(home.path()).unwrap(),
+            before
+        );
+        assert_eq!(
+            read_hosted_secret(home.path(), HOSTED_1)
+                .unwrap()
+                .as_deref(),
+            Some("fixture-key")
+        );
+        assert!(remove_hosted_offer(home.path(), Some(&registry), HOSTED_1)
+            .await
+            .is_err());
+        assert_eq!(
+            load_model_provider_operator_offers(home.path()).unwrap(),
+            before
+        );
+        assert_eq!(
+            read_hosted_secret(home.path(), HOSTED_1)
+                .unwrap()
+                .as_deref(),
+            Some("fixture-key")
+        );
+    }
+
+    #[tokio::test]
+    async fn refused_registered_refresh_preserves_projection() {
+        let home = tempfile::tempdir().unwrap();
+        publish_model_offer_projection(home.path(), &[serde_json::json!({"id":"accepted"})])
+            .unwrap();
+        let root = home.path().join("providers/model-provider/admitted");
+        let path = fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
+        let bytes = fs::read(&path).unwrap();
+        let registry = provider::ProviderRegistry::new();
+        registry
+            .register_sub_provider("model", std::sync::Arc::new(RefusedInit))
+            .await
+            .unwrap();
+        assert!(
+            refresh_registered_model_provider(home.path(), Some(&registry), false)
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn r12_existing_0755_home_starts_model_configuration() {
+        let home = tempfile::tempdir().unwrap();
+        for part in ["", "providers", "providers/model-provider"] {
+            let path = home.path().join(part);
+            fs::create_dir_all(&path).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let registry = provider::ProviderRegistry::new();
+        model_provider_config(home.path(), &registry).await.unwrap();
+        for part in [
+            "providers",
+            "providers/model-provider",
+            "providers/model-provider/admitted",
+        ] {
+            assert_eq!(
+                fs::metadata(home.path().join(part)).unwrap().mode() & 0o777,
+                0o700
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn r12_model_configuration_refuses_writable_storage_ancestors() {
+        for mode in [0o702, 0o720, 0o777] {
+            for unsafe_part in ["providers", "providers/model-provider"] {
+                let home = tempfile::tempdir().unwrap();
+                fs::create_dir_all(home.path().join("providers/model-provider")).unwrap();
+                for part in ["providers", "providers/model-provider"] {
+                    fs::set_permissions(
+                        home.path().join(part),
+                        fs::Permissions::from_mode(if part == unsafe_part { mode } else { 0o700 }),
+                    )
+                    .unwrap();
+                }
+                let registry = provider::ProviderRegistry::new();
+                assert!(
+                    model_provider_config(home.path(), &registry).await.is_err(),
+                    "{unsafe_part}: {mode:o}"
+                );
+                assert_eq!(
+                    fs::metadata(home.path().join(unsafe_part)).unwrap().mode() & 0o777,
+                    mode
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn projection_recovers_interrupted_write_and_prunes_retired_offers() {
+        let home = tempfile::tempdir().unwrap();
+        let a = serde_json::json!({"id":"a"});
+        let b = serde_json::json!({"id":"b"});
+        publish_model_offer_projection(home.path(), &[a.clone(), b]).unwrap();
+        let root = home.path().join("providers/model-provider/admitted");
+        fs::write(root.join(".tmp-interrupted"), b"partial json").unwrap();
+        // A previous crash can also leave a staging directory beside admitted.
+        let scratch = root.parent().unwrap().join("projection-interrupted");
+        fs::create_dir(&scratch).unwrap();
+        fs::write(scratch.join(".tmp"), b"partial").unwrap();
+        publish_model_offer_projection(home.path(), &[a]).unwrap();
+        assert!(
+            !scratch.exists(),
+            "stale projection staging must be removed"
+        );
+        let entries: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(
+            entries.len(),
+            1,
+            "only current complete metadata reaches Runtime"
+        );
+        let value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&entries[0]).unwrap()).unwrap();
+        assert_eq!(value["offer_id"], "a");
+        assert_eq!(value.as_object().unwrap().len(), 4);
+        assert_eq!(fs::metadata(&entries[0]).unwrap().mode() & 0o777, 0o400);
+        publish_model_offer_projection(home.path(), &[]).unwrap();
+        assert_eq!(fs::read_dir(root).unwrap().count(), 0);
     }
 }

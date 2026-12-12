@@ -78,9 +78,9 @@ impl Supervisor {
         _store: Arc<elastos_runtime::capability::pending::PendingRequestStore>,
     ) {
     }
-    pub fn set_v2_guests(
+    pub fn set_host_state(
         &mut self,
-        _v2_guests: Option<Arc<elastos_compute::providers::ComponentProvider>>,
+        _host_state: Option<Arc<elastos_compute::providers::HostState>>,
     ) {
     }
     pub(crate) fn microvm_bridge_context(

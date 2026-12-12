@@ -122,7 +122,7 @@ static CHAT_SEND_CLOCK: LazyLock<Mutex<HashMap<PathBuf, u64>>> =
 
 /// Freezes this Home's Chat send clock at one wall-clock second, so a loaded
 /// test machine cannot slide the send-rate window while a send test runs.
-/// The send path reads the real clock unless this Home's clock is armed.
+/// Chat send and Community attach read the real clock unless this Home's clock is armed.
 pub(crate) fn arm_chat_send_clock(data_dir: &Path, now: u64) {
     guard(&CHAT_SEND_CLOCK).insert(data_dir.to_path_buf(), now);
 }

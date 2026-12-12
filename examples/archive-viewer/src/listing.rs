@@ -214,6 +214,7 @@ fn path_rules(path: &str, kind: Kind) -> Result<(), Reason> {
 /// Why a listed entry is not shown, from its own status. Every format that
 /// shows an entry reads this one map, so a blocked, unsupported or encrypted
 /// entry keeps its reason whichever record decoded it.
+#[cfg(feature = "preview")]
 pub(crate) fn shown_status(status: Status) -> Result<(), Reason> {
     match status {
         Status::Listed => Ok(()),

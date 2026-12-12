@@ -49,13 +49,11 @@ const homeGuiToken = "fixture-home-gui-launch-token";
 const principalId = "did:elastos:fixture-phone-layout";
 
 // Apps the default `elastos setup` home profile installs and a person can
-// open from the launcher. The fixture serves each capsule's browser
-// directory so windows load real capsule chrome; their APIs answer 404 so
-// capsules render their own empty or error states, which is enough to
-// measure the shell around them.
+// open from Home. The fixture serves real capsule chrome for iframe apps.
+// Documents uses Home's typed frame and opens a selected file from Library.
 const FIRST_PARTY_APPS = [
   ["library", "Library", "Browse files and folders"],
-  ["documents", "Documents", "Write Markdown and text documents."],
+  ["documents", "Documents", "Read Markdown and text documents."],
   ["marketplace", "Marketplace", "Find and install apps"],
   ["system", "System", "Runtime, updates and devices"],
   ["people", "People", "Contacts and trusted peers"],
@@ -147,6 +145,32 @@ const LIBRARY_FIXTURE_ROOTS = Object.freeze([
   { id: "documents", uri: "localhost://Users/fixture/Documents", name: "Documents", label: "Documents" },
   { id: "downloads", uri: "localhost://Users/fixture/Downloads", name: "Downloads", label: "Downloads" },
 ]);
+const PHONE_DOCUMENT = Object.freeze({
+  schema: "elastos.library.object/v1",
+  uri: `${LIBRARY_FIXTURE_ROOTS[0].uri}/phone-notes.md`,
+  name: "phone-notes.md",
+  kind: "file",
+  mime: "text/markdown",
+  size: 21,
+  revision: "phone-notes",
+  viewers: [{ id: "documents", label: "Documents" }],
+  capabilities: [],
+});
+
+// Fixture payload for Home's typed-frame renderer. The smoke exercises the
+// product launch UI, but does not run the Documents component.
+function documentsFrame(revision) {
+  const plain = (text) => [{ style: "plain", text }];
+  return {
+    revision,
+    nodes: [
+      { kind: "heading", level: 1, spans: plain(revision === 1 ? "Phone notes" : "Document outline") },
+      { kind: "paragraph", spans: plain(revision === 1 ? "Read this on a phone." : "Phone notes") },
+      { kind: "button", action: "view.outline", spans: plain("Outline") },
+      { kind: "button", action: "view.document", spans: plain("Document") },
+    ],
+  };
+}
 
 function releaseHeldSummaries() {
   fixture.holdSummaries = false;
@@ -203,7 +227,7 @@ function contentType(path) {
 const STATIC_ROOTS = [
   ["/apps/home/", join(repoRoot, "capsules/home/browser")],
   ["/apps/home-gui/", join(repoRoot, "capsules/home-gui/browser")],
-  ...FIRST_PARTY_APPS.map(([id]) => [`/apps/${id}/`, join(repoRoot, `capsules/${id}/browser`)]),
+  ...FIRST_PARTY_APPS.filter(([id]) => id !== "documents").map(([id]) => [`/apps/${id}/`, join(repoRoot, `capsules/${id}/browser`)]),
 ];
 
 function staticPath(pathname) {
@@ -248,8 +272,8 @@ function appTarget([id, title, description]) {
     target: id,
     title,
     description,
-    route: `/apps/${id}/`,
-    attach_kind: "iframe",
+    route: id === "documents" ? "" : `/apps/${id}/`,
+    attach_kind: id === "documents" ? "component" : "iframe",
     role: "app",
     target_kind: "app",
     icon: iconVariants(id),
@@ -456,6 +480,11 @@ async function handleApi(req, res, url) {
     res.end();
     return true;
   }
+  if (url.pathname === "/api/auth/passkeys" && req.method === "GET") {
+    if (!requireToken(req, homeAuthorityToken, res)) return true;
+    json(res, 200, { passkeys: [] });
+    return true;
+  }
   if (url.pathname === "/api/auth/sessions/refresh" && req.method === "POST") {
     json(res, 200, { home_token: homeAuthorityToken });
     return true;
@@ -505,6 +534,13 @@ async function handleApi(req, res, url) {
       json(res, 404, { error: "fixture target not found", target });
       return true;
     }
+    if (target === "documents") {
+      if (!fixture.documents || input.query?.uri !== PHONE_DOCUMENT.uri) {
+        json(res, 400, { error: "Open a file from Library." });
+        return true;
+      }
+      fixture.documents.revision = 1;
+    }
     const origin = String(input?.query?.home_origin || "");
     const title = target === "home-gui"
       ? "Desktop"
@@ -512,10 +548,28 @@ async function handleApi(req, res, url) {
     json(res, 200, {
       target,
       title,
-      attach_kind: "iframe",
+      attach_kind: target === "documents" ? "component" : "iframe",
+      capsule_id: target,
       launch_status: "launched",
-      route: launchRoute(origin, target, input?.query || {}),
+      route: target === "documents" ? "" : launchRoute(origin, target, input?.query || {}),
     });
+    return true;
+  }
+  if (url.pathname === "/api/apps/home/frame" && req.method === "GET" &&
+      url.searchParams.get("app") === "documents") {
+    if (!requireToken(req, homeAuthorityToken, res)) return true;
+    const revision = fixture.documents?.revision;
+    json(res, 200, revision ? documentsFrame(revision) : { revision: 0, nodes: [] });
+    return true;
+  }
+  if (url.pathname === "/api/apps/home/press" && req.method === "POST" && fixture.documents) {
+    if (!requireToken(req, homeAuthorityToken, res)) return true;
+    const press = await readBody(req);
+    assert(fixture.documents.revision === 1 && press?.app === "documents" &&
+      press.revision === 1 && press.action === "view.outline", "unexpected Documents frame press", press);
+    fixture.documents.revision = 2;
+    res.writeHead(204);
+    res.end();
     return true;
   }
   if (url.pathname === "/api/apps/home/state" && req.method === "POST") {
@@ -524,12 +578,22 @@ async function handleApi(req, res, url) {
     json(res, 200, { saved: true });
     return true;
   }
-  // Only for the Back probes: with roots, Library reaches the point where it
-  // would add history entries of its own; a second root is a second folder
-  // to move to.
-  if (fixture.libraryRoots && url.pathname === "/api/provider/object/roots" && req.method === "POST") {
+  // Keep the regular Library layout fixture unchanged. The Back and Documents
+  // journeys need roots, and only the Documents journey needs a file.
+  if ((fixture.libraryRoots || fixture.documents) &&
+      url.pathname === "/api/provider/object/roots" && req.method === "POST") {
     await readBody(req);
     json(res, 200, { status: "ok", data: { roots: LIBRARY_FIXTURE_ROOTS } });
+    return true;
+  }
+  if (fixture.documents && url.pathname === "/api/provider/object/list" && req.method === "POST") {
+    const { uri } = await readBody(req);
+    const root = LIBRARY_FIXTURE_ROOTS.find((item) => item.uri === uri);
+    json(res, 200, { status: "ok", data: {
+      uri,
+      objects: uri === LIBRARY_FIXTURE_ROOTS[0].uri ? [PHONE_DOCUMENT] : [],
+      object: root ? { ...root, kind: "directory" } : null,
+    } });
     return true;
   }
   // Stand-in for the Runtime link check (gateway_home_external_link.rs): the
@@ -626,9 +690,11 @@ function homeGuiFrame(page) {
 // Runs inside the GUI frame. Counts visible interactive targets whose smaller
 // side is under the minimum and visible text nodes rendered under the
 // minimum font size, both clipped to the frame viewport.
-function measureSurface({ minTarget, minText }) {
+function measureSurface({ minTarget, minText, rootSelector }) {
   const viewportWidth = window.innerWidth;
   const viewportHeight = window.innerHeight;
+  const root = rootSelector ? document.querySelector(rootSelector) : document.body;
+  if (!root) throw new Error(`Missing measurement root: ${rootSelector}`);
 
   function isVisible(element) {
     if (!(element instanceof Element)) return false;
@@ -647,8 +713,8 @@ function measureSurface({ minTarget, minText }) {
 
   const targetSelector = "button, a[href], [role='button'], [role='tab'], [role='option'], [role='menuitem'], input:not([type='hidden']), select, textarea, [tabindex]:not([tabindex='-1'])";
   const smallTargets = [];
-  for (const element of document.querySelectorAll(targetSelector)) {
-    if (!isVisible(element)) continue;
+  const targets = Array.from(root.querySelectorAll(targetSelector)).filter(isVisible);
+  for (const element of targets) {
     const rect = element.getBoundingClientRect();
     const side = Math.min(rect.width, rect.height);
     if (side < minTarget) {
@@ -661,7 +727,7 @@ function measureSurface({ minTarget, minText }) {
   }
 
   const smallText = [];
-  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
   const seen = new Set();
   let node = walker.nextNode();
   while (node) {
@@ -683,14 +749,16 @@ function measureSurface({ minTarget, minText }) {
 
   return {
     viewport: { width: viewportWidth, height: viewportHeight },
-    overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
-    targetCount: document.querySelectorAll(targetSelector).length,
+    overflow: rootSelector
+      ? root.scrollWidth > root.clientWidth
+      : document.documentElement.scrollWidth > document.documentElement.clientWidth,
+    targetCount: rootSelector ? targets.length : document.querySelectorAll(targetSelector).length,
     smallTargets,
     smallText,
   };
 }
 
-function geometry() {
+function geometry(rootSelector) {
   const rect = (selector) => {
     const element = document.querySelector(selector);
     if (!element) return null;
@@ -700,7 +768,7 @@ function geometry() {
   return {
     toolbar: rect(".toolbar"),
     dock: rect(".taskbar"),
-    window: rect(".window:not([aria-hidden='true'])"),
+    window: rect(rootSelector || ".window:not([aria-hidden='true'])"),
     launcher: rect(".launcher-popover:not([hidden])"),
     bodyClasses: Array.from(document.body.classList),
     formFactor: document.body.dataset.formFactor || null,
@@ -741,10 +809,10 @@ async function waitForDocumentFonts(target) {
   }
 }
 
-async function measure(frame, label) {
+async function measure(frame, label, rootSelector) {
   await waitForDocumentFonts(frame);
-  const metrics = await frame.evaluate(measureSurface, { minTarget: MIN_TARGET_PX, minText: MIN_TEXT_PX });
-  const shape = await frame.evaluate(geometry);
+  const metrics = await frame.evaluate(measureSurface, { minTarget: MIN_TARGET_PX, minText: MIN_TEXT_PX, rootSelector });
+  const shape = await frame.evaluate(geometry, rootSelector);
   return { surface: label, ...metrics, geometry: shape };
 }
 
@@ -919,6 +987,53 @@ async function openWindow(frame, target) {
     `${target} window`,
   );
   await sleep(SHEET_SETTLE_MS);
+}
+
+async function probeDocumentsFrame(page, frame, dir, surfaces) {
+  fixture.documents = { revision: 0 };
+  try {
+    await openWindow(frame, "library");
+    const library = frame.frameLocator('.window[data-target="library"] iframe');
+    const file = library.locator("#content .item").filter({ hasText: PHONE_DOCUMENT.name });
+    const [launchResponse] = await Promise.all([
+      page.waitForResponse((response) =>
+        new URL(response.url()).pathname === "/api/apps/home/launch" &&
+        response.request().method() === "POST" &&
+        response.request().postDataJSON()?.target === "documents", { timeout: BOOT_TIMEOUT_MS }),
+      file.dblclick({ timeout: BOOT_TIMEOUT_MS }),
+    ]);
+    const launch = await launchResponse.json();
+    assert(launchResponse.ok() && launch.capsule_id === "documents" && launch.attach_kind === "component" &&
+      launchResponse.request().postDataJSON()?.query?.uri === PHONE_DOCUMENT.uri,
+      "Library launches the Documents component for the selected file");
+
+    const panelSelector = '#home-v2-frame[role="region"][data-app="documents"]';
+    const panel = page.locator(panelSelector);
+    await panel.getByRole("heading", { name: "Phone notes", exact: true }).waitFor({ timeout: BOOT_TIMEOUT_MS });
+    await panel.getByText("Read this on a phone.", { exact: true }).waitFor({ timeout: BOOT_TIMEOUT_MS });
+    assert(await frame.locator('.window[data-target="documents"]').count() === 0,
+      "Documents opens in Home's typed frame");
+    const bounds = await panel.evaluate((node) => {
+      const { left, top, right, bottom } = node.getBoundingClientRect();
+      return { left, top, right, bottom, width: innerWidth, height: innerHeight };
+    });
+    assert(bounds.left >= 0 && bounds.top >= 0 && bounds.right <= bounds.width && bounds.bottom <= bounds.height,
+      "Documents frame fits the Home viewport", bounds);
+    const surface = await measure(page, "window", panelSelector);
+    assert(surface.targetCount >= 3, "Documents layout measures Close, Outline and Document", surface);
+    surfaces.push({ ...surface, target: "documents" });
+    await screenshot(page, dir, "window-documents");
+
+    await pressTopPageControl(panel.getByRole("button", { name: "Outline", exact: true }));
+    await panel.getByRole("heading", { name: "Document outline", exact: true }).waitFor({ timeout: BOOT_TIMEOUT_MS });
+
+    await pressTopPageControl(panel.getByRole("button", { name: "Close", exact: true }));
+    await panel.waitFor({ state: "hidden", timeout: BOOT_TIMEOUT_MS });
+    await closeWindow(frame, "library");
+    return { bounds, outlineOpened: true, closed: true };
+  } finally {
+    delete fixture.documents;
+  }
 }
 
 // A real tap on an app, then a real tap on Close while the open ghost-close
@@ -1105,48 +1220,69 @@ async function probeExternalLink(page, dir, target) {
     // press held past the guard, an early held Space and an early Enter with
     // key repeat open nothing; a fresh tap on the same sheet then opens once.
     const earlyPresses = [];
+    // Keep trusted browser input: synthetic page events would be rejected for
+    // isTrusted alone and would not prove the time guard. Pause the page clock
+    // before showing each sheet so runner round trips cannot consume its guard.
+    await page.clock.install();
     const earlyPress = async (kind, url, timeLeft) => {
-      await page.evaluate(() => {
-        const root = document.querySelector("#home-link-prompt");
-        const timing = { shownAt: null, pressAt: null };
-        window.__earlyPress = timing;
-        const observer = new MutationObserver(() => {
-          if (!root.hidden) {
-            timing.shownAt = performance.now();
-            observer.disconnect();
-          }
-        });
-        observer.observe(root, { attributes: true, attributeFilter: ["hidden"] });
-        const pressed = () => { timing.pressAt ??= performance.now(); };
-        const open = document.querySelector("#home-link-open");
-        open.addEventListener("pointerdown", pressed, { capture: true, once: true });
-        open.addEventListener("keydown", pressed, { capture: true, once: true });
-      });
-      await ask(url);
-      // Watched in the page, frame by frame: the locator wait below re-checks
-      // only every 500 ms once its first tries have passed, which alone can
-      // carry the press past the guard.
-      await page.waitForFunction(() => !document.querySelector("#home-link-prompt").hidden, null, { timeout: timeLeft("the sheet's show") });
-      await page.locator("#home-link-prompt").waitFor({ state: "visible", timeout: timeLeft("the sheet's show") });
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1_000));
+      try {
+        await page.evaluate((kind) => {
+          const root = document.querySelector("#home-link-prompt");
+          const timing = { shownAt: null, pressAt: null, releaseAt: null, trusted: false };
+          window.__earlyPress = timing;
+          const observer = new MutationObserver(() => {
+            if (!root.hidden) {
+              timing.shownAt = performance.now();
+              observer.disconnect();
+            }
+          });
+          observer.observe(root, { attributes: true, attributeFilter: ["hidden"] });
+          const pressed = (event) => {
+            timing.pressAt = performance.now();
+            timing.trusted = event.isTrusted;
+          };
+          const open = document.querySelector("#home-link-open");
+          open.addEventListener(kind === "pointer" ? "pointerdown" : "keydown", pressed, { capture: true, once: true });
+          open.addEventListener(kind === "pointer" ? "pointerup" : "keyup", () => {
+            timing.releaseAt = performance.now();
+          }, { capture: true, once: true });
+        }, kind);
+        await ask(url);
+        // With the page clock paused, a frame-by-frame page wait would not run,
+        // so the locator wait alone watches for the sheet; the paused clock
+        // keeps the wait from carrying the press past the guard.
+        await page.locator("#home-link-prompt").waitFor({ state: "visible", timeout: timeLeft("the sheet's show") });
+      } catch (error) {
+        await page.clock.resume();
+        throw error;
+      }
       const before = { pages: context.pages().length, requests: destinationRequests.length };
-      if (kind === "pointer") {
-        // The button is pressed once Home's page reports the pointer on it: a
-        // press sent before the browser has drawn the sheet goes to the
-        // Library frame underneath and never reaches Open link.
-        await pointerOnTopPageControl(page.locator("#home-link-open"), { label: "early pointer press" });
-        await page.mouse.down();
-        await sleep(EARLY_PRESS_HOLD_MS);
-        await page.mouse.up();
-      } else {
-        const key = kind === "space" ? "Space" : "Enter";
-        await page.locator("#home-link-open").focus();
-        await page.keyboard.down(key);
-        await sleep(EARLY_PRESS_HOLD_MS);
-        if (kind === "enter-repeat") {
-          // A second down without an up is sent with repeat set.
+      try {
+        if (kind === "pointer") {
+          // Native input at the button's centre, without hover's animation-frame
+          // stability wait while the page clock is paused. The sheet is shown
+          // above, so the press lands on Open link, not the Library frame.
+          const box = await page.locator("#home-link-open").boundingBox();
+          assert(box, "Open link has a box for the early pointer press");
+          await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+          await page.mouse.down();
+          await page.clock.runFor(EARLY_PRESS_HOLD_MS);
+          await page.mouse.up();
+        } else {
+          const key = kind === "space" ? "Space" : "Enter";
+          await page.locator("#home-link-open").focus();
           await page.keyboard.down(key);
+          await page.clock.runFor(EARLY_PRESS_HOLD_MS);
+          if (kind === "enter-repeat") {
+            // A second down without an up is sent with repeat set.
+            await page.keyboard.down(key);
+          }
+          await page.keyboard.up(key);
         }
-        await page.keyboard.up(key);
+      } finally {
+        // A failed press never leaves the clock paused for the fresh tap.
+        await page.clock.resume();
       }
       await sleep(SURFACE_SETTLE_MS);
       const timing = await page.evaluate(() => window.__earlyPress);
@@ -1163,6 +1299,8 @@ async function probeExternalLink(page, dir, target) {
         // begin inside the guard. `sheetSeen` and `pressSeen` name which half of
         // that measurement the page never recorded, for the failure message.
         pressedAfterMs: timing.shownAt === null || timing.pressAt === null ? null : Math.round(timing.pressAt - timing.shownAt),
+        releasedAfterMs: timing.shownAt === null || timing.releaseAt === null ? null : Math.round(timing.releaseAt - timing.shownAt),
+        trusted: timing.trusted,
         sheetSeen: timing.shownAt !== null,
         pressSeen: timing.pressAt !== null,
         pages: context.pages().length - before.pages,
@@ -1339,6 +1477,10 @@ function externalLinkFailures(run) {
       failures.push(`${label}: precondition not met after ${tries} tries: ${unrecorded}, so the early ${press.kind} press inside the ${EXTERNAL_LINK_OPEN_GUARD_MS} ms guard was not tested (this is not a guard failure). Got ${JSON.stringify(press)}`);
     } else if (press.pressedAfterMs >= EXTERNAL_LINK_OPEN_GUARD_MS) {
       failures.push(`${label}: precondition not met after ${tries} tries: the early ${press.kind} press began ${press.pressedAfterMs} ms after the sheet showed, past the ${EXTERNAL_LINK_OPEN_GUARD_MS} ms guard, so the guard was not tested (this is not a guard failure). Got ${JSON.stringify(press)}`);
+    } else if (!press.trusted || press.pressedAfterMs < 0) {
+      failures.push(`${label}: the early ${press.kind} press must begin inside the ${EXTERNAL_LINK_OPEN_GUARD_MS} ms guard to test it. Got ${JSON.stringify(press)}`);
+    } else if (press.releasedAfterMs === null || press.releasedAfterMs < EARLY_PRESS_HOLD_MS) {
+      failures.push(`${label}: the early ${press.kind} press must be released after the guard to test it. Got ${JSON.stringify(press)}`);
     } else if (press.pages !== 0 || press.requests !== 0 || !press.sheetShown) {
       failures.push(`${label}: an early ${press.kind} press held past the guard must open nothing and keep the sheet. Got ${JSON.stringify(press)}`);
     } else if (press.retryUrl !== press.url || !press.retryOpenerIsNull) {
@@ -2081,7 +2223,27 @@ async function screenshot(page, dir, name) {
 }
 
 async function bootHome(context, origin) {
+  const bootConsoleErrors = [];
+  if (process.env.HOME_PHONE_FRAME_TRACE) {
+    await context.addInitScript(() => {
+      const writes = window.__phoneFrameWrites = [];
+      const descriptor = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, "src");
+      Object.defineProperty(HTMLIFrameElement.prototype, "src", {
+        ...descriptor,
+        set(value) {
+          writes.push({ at: performance.now(), id: this.id, value, connected: this.isConnected,
+            hidden: this.hidden, parentHidden: this.parentElement?.hidden, stack: new Error().stack });
+          return descriptor.set.call(this, value);
+        },
+      });
+    });
+  }
   const page = await context.newPage();
+  if (process.env.HOME_PHONE_FRAME_TRACE) {
+    for (const event of ["request", "requestfailed", "framenavigated", "framedetached"]) {
+      page.on(event, (item) => console.log("FRAME_TRACE", event, item.url(), item.failure?.()));
+    }
+  }
   page.on("pageerror", (error) => {
     const text = String(error?.stack || error).slice(0, 2000);
     // Capsules fail their own API calls under the fixture (no Runtime); that
@@ -2102,8 +2264,10 @@ async function bootHome(context, origin) {
     // Console errors are recorded, not asserted: capsule API 404s are expected
     // under the fixture and WebKit logs the caught cross-frame probe in
     // installFrameAutoFit as a console error. Uncaught shell errors still fail.
-    if (message.type() === "error" && consoleErrors.length < 40) {
-      consoleErrors.push(message.text().slice(0, 400));
+    if (message.type() === "error") {
+      const text = message.text().slice(0, 400);
+      if (consoleErrors.length < 40) consoleErrors.push(text);
+      if (bootConsoleErrors.length < 40) bootConsoleErrors.push(text);
     }
   });
   await page.goto(`${origin}/apps/home/`, { waitUntil: "domcontentloaded" });
@@ -2113,6 +2277,7 @@ async function bootHome(context, origin) {
   } catch (error) {
     const hostState = await page.evaluate(() => ({
       dataset: { ...document.body.dataset },
+      frameWrites: window.__phoneFrameWrites,
       frames: Array.from(document.querySelectorAll("iframe")).map((frame) => ({
         id: frame.id,
         src: frame.getAttribute("src"),
@@ -2120,10 +2285,25 @@ async function bootHome(context, origin) {
       })),
       recovery: document.querySelector("#shell-host-recovery:not([hidden])")?.textContent?.trim() || null,
     })).catch(() => null);
-    throw new Error(`${error.message}\nhost state: ${JSON.stringify(hostState, null, 2)}\nconsole: ${JSON.stringify(consoleErrors.slice(-5), null, 2)}`);
+    const observedFrames = await Promise.all(page.frames().map(async (frame) => ({
+      name: frame.name(),
+      url: frame.url(),
+      document: await Promise.race([
+        frame.evaluate(() => ({
+          href: location.href,
+          ready: document.readyState,
+          dock: Boolean(document.querySelector(".taskbar")),
+        })).catch((failure) => ({ error: String(failure.message).slice(0, 200) })),
+        sleep(1_000).then(() => ({ error: "frame document unavailable" })),
+      ]),
+    })));
+    throw new Error(`${error.message}\nhost state: ${JSON.stringify(hostState, null, 2)}\nobserved frames: ${JSON.stringify(observedFrames, null, 2)}\nconsole: ${JSON.stringify(bootConsoleErrors.slice(-5), null, 2)}`);
   }
   const frame = homeGuiFrame(page);
   await waitFor(() => frame.locator(".taskbar").isVisible(), BOOT_TIMEOUT_MS, "Home GUI dock");
+  if (process.env.HOME_PHONE_FRAME_TRACE) {
+    console.log("FRAME_TRACE writes", JSON.stringify(await page.evaluate(() => window.__phoneFrameWrites)));
+  }
   await sleep(SHEET_SETTLE_MS);
   return { page, frame };
 }
@@ -2198,13 +2378,14 @@ async function recordPointerEvents(frame) {
 async function runProfile(browser, engineId, profile, origin) {
   const dir = join(outputRoot, engineId, profile.id);
   mkdirSync(dir, { recursive: true });
-  const context = await browser.newContext({
+  const contextOptions = {
     viewport: profile.viewport,
     deviceScaleFactor: profile.deviceScaleFactor,
     isMobile: profile.isMobile,
     hasTouch: profile.hasTouch,
     reducedMotion: "reduce",
-  });
+  };
+  const context = await browser.newContext(contextOptions);
   const surfaces = [];
   let dockProbe = null;
   let stageProbe = null;
@@ -2221,25 +2402,9 @@ async function runProfile(browser, engineId, profile, origin) {
   let backRacesProbe = null;
   let welcomeReachProbe = null;
   let viewportMeta = null;
-  let bootRetries = 0;
+  let documentsProbe = null;
   try {
-    let booted;
-    try {
-      booted = await bootHome(context, origin);
-    } catch (error) {
-      // WebKit occasionally never attaches the GUI frame on the first page of
-      // a fresh engine (the host reports ready, the frame never lands). This
-      // smoke measures layout, not boot reliability; one retry is recorded in
-      // the report so a real regression still shows as repeated retries.
-      if (!/Home GUI frame/.test(error.message)) {
-        throw error;
-      }
-      bootRetries += 1;
-      console.warn(`[home-phone-layout] ${engineId}/${profile.id} boot retry: ${error.message.split("\n")[0]}`);
-      await Promise.all(context.pages().map((page) => page.close()));
-      booted = await bootHome(context, origin);
-    }
-    const { page, frame } = booted;
+    const { page, frame } = await bootHome(context, origin);
     viewportMeta = await settledHostViewportMeta(page, profile.id.startsWith("phone"));
     await recordPointerEvents(frame);
     for (const surface of SHELL_SURFACES) {
@@ -2291,6 +2456,10 @@ async function runProfile(browser, engineId, profile, origin) {
         // The Assistant opens as the face, measured above, never as a window.
         continue;
       }
+      if (target === "documents") {
+        documentsProbe = await probeDocumentsFrame(page, frame, dir, surfaces);
+        continue;
+      }
       await openWindow(frame, target);
       if (profile.id.startsWith("phone") && !dockProbe) {
         dockProbe = await probePhoneDock(frame, page, dir);
@@ -2311,7 +2480,7 @@ async function runProfile(browser, engineId, profile, origin) {
   } finally {
     await context.close();
   }
-  return { engine: engineId, profile: profile.id, viewport: profile.viewport, viewportMeta, surfaces, dock: dockProbe, stage: stageProbe, keyboard: keyboardProbe, spotlight: spotlightProbe, sheetHandles: sheetHandleProbe, link: linkProbe, touchMenu: touchMenuProbe, inboxOpen: inboxOpenProbe, home: homeProbe, homeEdit: homeEditProbe, back: backProbe, promptClose: promptCloseProbe, backRaces: backRacesProbe, welcomeReach: welcomeReachProbe, externalLink: await runExternalLinkProbe(browser, profile, origin, dir), browserLink: await runBrowserLinkProbe(browser, profile, origin), bootRetries };
+  return { engine: engineId, profile: profile.id, viewport: profile.viewport, viewportMeta, surfaces, documents: documentsProbe, dock: dockProbe, stage: stageProbe, keyboard: keyboardProbe, spotlight: spotlightProbe, sheetHandles: sheetHandleProbe, link: linkProbe, touchMenu: touchMenuProbe, inboxOpen: inboxOpenProbe, home: homeProbe, homeEdit: homeEditProbe, back: backProbe, promptClose: promptCloseProbe, backRaces: backRacesProbe, welcomeReach: welcomeReachProbe, externalLink: await runExternalLinkProbe(browser, profile, origin, dir), browserLink: await runBrowserLinkProbe(browser, profile, origin) };
 }
 
 // The link probe opens a real new tab, so it runs on its own Home: the layout
@@ -3309,7 +3478,8 @@ async function probePhoneBack(frame) {
   }
 
   await openTarget(frame, "library");
-  await openTarget(frame, "documents");
+  // Window Back behavior uses System; Documents renders in the Home typed frame.
+  await openTarget(frame, "system");
   const spaceSetup = await frame.evaluate(() => {
     const active = document.querySelector(".window.window-active");
     const other = Array.from(document.querySelectorAll(".window")).find((node) => node !== active);
@@ -3330,7 +3500,7 @@ async function probePhoneBack(frame) {
       node.dataset.spaceVisible = "true";
     }
   });
-  for (const target of ["documents", "library"]) {
+  for (const target of ["system", "library"]) {
     if (await frame.locator(`.window[data-target="${target}"]`).count()) {
       await closeWindow(frame, target);
     }
@@ -3758,7 +3928,9 @@ function shellFailures(run) {
       failures.push(`${run.engine}/${run.profile}/window:${surface.target}: capsule frame form factor ${layout.formFactor} (expected ${EXPECTED_CAPSULE_FORM_FACTOR[run.profile]})`);
     }
     const capsuleLimit = CAPSULE_TARGET_BASELINE[run.profile]?.[surface.target];
-    const capsuleSmall = surface.capsule?.smallTargets.length ?? 0;
+    // The Documents window is the capsule's typed frame, not an iframe.
+    const capsule = surface.target === "documents" ? surface : surface.capsule;
+    const capsuleSmall = capsule?.smallTargets.length ?? 0;
     if (capsuleLimit !== undefined && capsuleSmall > capsuleLimit) {
       failures.push(`${run.engine}/${run.profile}/window:${surface.target}: ${capsuleSmall} capsule targets < ${MIN_TARGET_PX}px (baseline ${capsuleLimit})`);
     }
@@ -3805,8 +3977,15 @@ async function launchEngine(playwright, engineId) {
         "--no-proxy-server",
       ]
     : [];
-  return engine.launch({ executablePath: executable, headless: true, args });
+  // Let the shared wrapper select WebKit's macOS test-engine copy. Passing
+  // the default path explicitly bypasses its initialization sandbox repair.
+  return engine.launch({ ...(engineId === "chromium" ? { executablePath: executable } : {}), headless: true, args });
 }
+
+// Run the reconnect/Dock probe without the unrelated layout and stage probes.
+const requestedCase = process.env.HOME_PHONE_SMOKE_CASE;
+assert(!requestedCase || requestedCase === "closed-stream", `unsupported phone smoke case ${requestedCase}`);
+const closedStreamOnly = requestedCase === "closed-stream";
 
 const requestedEngines = (process.env.HOME_PHONE_SMOKE_ENGINES || "chromium,webkit")
   .split(",")
@@ -3834,7 +4013,7 @@ try {
     }
     try {
       for (const profile of PROFILES) {
-        if (!requestedProfiles.includes(profile.id)) {
+        if (closedStreamOnly || !requestedProfiles.includes(profile.id)) {
           continue;
         }
         const run = await runProfile(browser, engineId, profile, origin);
@@ -3846,20 +4025,23 @@ try {
       report.closedStreamRuns.push(closedStream);
       failures.push(...closedStreamFailures(closedStream));
       console.log(`[home-phone-layout] ${engineId}/phone-portrait/closed-stream tile_redrawn_after_ms=${closedStream.tileRemovedAfterMs} menu=${closedStream.menu.open ? closedStream.menu.title : "shut"} windows=${closedStream.windowsBefore}->${closedStream.windowsAfter}`);
-      const stageReset = await runStageReset(browser, engineId, origin);
-      report.stageResetRuns.push(stageReset);
-      failures.push(...stageResetFailures(stageReset));
-      console.log(`[home-phone-layout] ${engineId}/stage-reset boot=${stageReset.bootFactor} fullscreen_to_phone=${stageReset.fullscreenToPhone.reset.runs}x/${stageReset.fullscreenToPhone.reset.durationMs}ms back=${stageReset.fullscreenToPhone.afterBack ? "history" : "skipped"} library_across_stages=${stageReset.libraryAcrossStages ? "probed" : "skipped (buttons)"}`);
+      if (!closedStreamOnly) {
+        const stageReset = await runStageReset(browser, engineId, origin);
+        report.stageResetRuns.push(stageReset);
+        failures.push(...stageResetFailures(stageReset));
+        console.log(`[home-phone-layout] ${engineId}/stage-reset boot=${stageReset.bootFactor} fullscreen_to_phone=${stageReset.fullscreenToPhone.reset.runs}x/${stageReset.fullscreenToPhone.reset.durationMs}ms back=${stageReset.fullscreenToPhone.afterBack ? "history" : "skipped"} library_across_stages=${stageReset.libraryAcrossStages ? "probed" : "skipped (buttons)"}`);
+      }
     } finally {
       await browser.close().catch(() => {});
     }
   }
+  const completedRuns = closedStreamOnly ? report.closedStreamRuns : report.runs;
   assert(
-    report.runs.length > 0,
+    completedRuns.length > 0,
     `home-phone-layout-smoke ran no engine; requested ${requestedEngines.join(",")} but Playwright Chromium is not installed`,
   );
   assert(
-    !requestedEngines.includes("chromium") || report.runs.some((run) => run.engine === "chromium"),
+    !requestedEngines.includes("chromium") || completedRuns.some((run) => run.engine === "chromium"),
     "home-phone-layout-smoke needs Playwright Chromium",
   );
   report.capsuleErrors = capsuleErrors;
@@ -3870,10 +4052,9 @@ try {
   assert(failures.length === 0, "phone layout regressed past its baseline", failures);
   const source = report.source;
   console.log(
-    `home-phone-layout-smoke: PASS engines=${report.runs.map((run) => run.engine).filter((value, index, all) => all.indexOf(value) === index).join("+")} ` +
+    `home-phone-layout-smoke: PASS engines=${completedRuns.map((run) => run.engine).filter((value, index, all) => all.indexOf(value) === index).join("+")} ` +
       `viewport_meta=${Object.values(source.baseViewportMeta).every(Boolean) ? "base" : "changed"} ` +
       `bare_100vh=${source.bareViewportHeightUnits} backdrop_filters=${source.backdropFilters} ` +
-      `boot_retries=${report.runs.reduce((sum, run) => sum + run.bootRetries, 0)} ` +
       `${skippedEngines.length ? `skipped=${skippedEngines.join(",")} (not installed) ` : ""}report=${join(outputRoot, "report.json")}`,
   );
 } finally {

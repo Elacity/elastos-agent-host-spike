@@ -33,7 +33,14 @@ SCHEMA = "elastos.release-upstream-input/v1"
 CHUNK = 1024 * 1024
 MAX_BYTES = 16 * 1024**3
 METADATA_BYTES = 1024**2
-MAX_FILES = 4096
+
+
+# Keep this source-build wrapper standalone. Release tests compare these values
+# with the canonical elastos-bundle-identity constants and the signer.
+MAX_CAPSULE_BYTES = 2147483648
+MAX_FILES = 16384
+CAPSULE_RECEIPT_ENTRIES = 3
+CAPSULE_RECEIPT_BYTES = 384
 
 
 def canonical(value):
@@ -428,7 +435,7 @@ def archive_members(path, kind, root, maximum, *, source_archive=False, max_file
 def validate_recipe(recipe):
     required = {"schema", "component", "platform", "version", "source", "format", "root",
                 "entrypoint", "extract_path", "install_path", "max_unpacked_bytes", "license"}
-    optional = {"binary_path", "model_content", "notices", "build", "payload_members"}
+    optional = {"binary_path", "model_content", "notices", "build", "payload_members", "max_unpacked_entries"}
     if not isinstance(recipe, dict) or set(recipe) - required - optional or required - set(recipe):
         raise ValueError("upstream capsule recipe fields differ from the build contract")
     if recipe["schema"] != SCHEMA:
@@ -456,6 +463,10 @@ def validate_recipe(recipe):
     maximum = recipe["max_unpacked_bytes"]
     if type(maximum) is not int or not 0 < maximum <= MAX_BYTES:
         raise ValueError("capsule requires a bounded unpacked size")
+    if "max_unpacked_entries" in recipe and recipe["max_unpacked_entries"] != MAX_FILES:
+        raise ValueError("capsule entry bound differs from the installed tree contract")
+    if maximum > MAX_CAPSULE_BYTES:
+        raise ValueError("capsule byte bound exceeds the installed tree contract")
     source_spec(recipe["source"])
     license_info = recipe["license"]
     if (not isinstance(license_info, dict) or set(license_info) != {"spdx_id", "files"}
@@ -594,6 +605,24 @@ def package(recipe, cache, output):
                                   max_files=16384 if "payload_members" in recipe else MAX_FILES)
     if root + "/" + recipe["entrypoint"] not in members:
         raise ValueError("upstream archive has no recorded capsule entrypoint")
+    executable = None
+    if "binary_path" in recipe:
+        packaged = recipe["extract_path"] + "/" + recipe["binary_path"]
+        archived = root + "/" + recipe["binary_path"]
+        # The signed pin names extract_path/binary_path. When that member is the
+        # archive file, it must be executable. A binary_path that is already the
+        # archive-relative record still has to name a recorded member.
+        if packaged in members or recipe["extract_path"] == root:
+            if packaged not in members or not members[packaged]["mode"] & 0o111:
+                raise ValueError("upstream executable path is missing or is not executable")
+            executable = packaged
+        if (archived not in members
+                or ("payload_members" in recipe and recipe["binary_path"] not in recipe["payload_members"])):
+            raise ValueError("upstream archive has no recorded executable")
+        if executable is None:
+            if not members[archived]["mode"] & 0o111:
+                raise ValueError("upstream executable path is missing or is not executable")
+            executable = archived
     if not any(name == recipe["extract_path"] or name.startswith(recipe["extract_path"] + "/") for name in members):
         raise ValueError("upstream archive has no recorded extraction path")
     capsule = {"schema": "elastos.capsule/v1", "name": recipe["component"],
@@ -688,9 +717,28 @@ def package(recipe, cache, output):
                      "files": list(records), "content_digest": "sha256:" + value.hexdigest()}
             data = canonical(index)
             add("_elastos_object.json", io.BytesIO(data), len(data), 0o644)
+        paths = set()
+        for record in records:
+            parts = record["path"].split("/")
+            paths.update("/".join(parts[:end]) for end in range(1, len(parts) + 1))
+            if len(paths) + CAPSULE_RECEIPT_ENTRIES > MAX_FILES:
+                raise ValueError("bundle archive member limit: capsule")
+        if sum(record["size"] for record in records) + CAPSULE_RECEIPT_BYTES > MAX_CAPSULE_BYTES:
+            raise ValueError("bundle archive unpacked bytes limit: capsule")
         algorithm, expected = checksum_parts(payload_checksum)
         if digest(payload, algorithm) != expected:
             raise ValueError("upstream cache changed during packaging")
+        # Hash the exact member bytes written above, rather than the archive
+        # or a build receipt. Publication binds this pin through components.json.
+        executable_checksum = None
+        if executable is not None:
+            short = executable[len(root) + 1:]
+            by_member = "sha256:" + next(record["sha256"] for record in records if record["path"] == short)
+            by_record = "sha256:" + next(
+                record["sha256"] for record in records if record["path"] == recipe["binary_path"])
+            if by_member != by_record:
+                raise ValueError("upstream executable pin differs from its archive record")
+            executable_checksum = by_member
         os.link(temporary, destination)
         temporary.unlink()
     finally:
@@ -708,6 +756,7 @@ def package(recipe, cache, output):
                   "extract_path": root, "release_path": release_path}}
     if "binary_path" in recipe:
         result["binary_path"] = recipe["binary_path"]
+        result["executable_checksum"] = executable_checksum
     result["capsule_metadata"].update(checksum=result["checksum"], size=result["size"])
     return result
 

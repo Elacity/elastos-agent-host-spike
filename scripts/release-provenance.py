@@ -189,9 +189,75 @@ def update_pin(approval, work_root, run, version, pin_path, head_path):
                       f"public head {public}); bump the pin with scripts/update-hop-compare.py pin-previous-release and rerun CI")
 
 
+def source_bundle_cid(path):
+    """Open the build output without trusting its link count or reopening it."""
+    S.require(path.is_absolute(), "absolute bundle CID helper path required")
+    parent = S.directory_fd(path.parent, trusted=True)
+    try:
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    finally:
+        os.close(parent)
+    try:
+        info = os.fstat(fd)
+        S.require(S.stat.S_ISREG(info.st_mode) and info.st_mode & 0o111
+                  and 0 < info.st_size <= S.MAX_FILE, "regular executable bundle CID helper required")
+        S.require(info.st_uid in (0, os.getuid()) and not info.st_mode & 0o002
+                  and (not info.st_mode & 0o020 or (info.st_uid == os.getuid()
+                       and S.user_private_group(os.getuid(), info.st_gid))),
+                  "bundle CID helper has unprotected ownership or permissions")
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def verify_bundle_cid(path, work=None):
+    S.require(path.is_absolute() and path == path.resolve(), "canonical bundle CID helper path required")
+    if work is not None:
+        S.require(not path.is_relative_to(work.resolve() / "unsigned"),
+                  "bundle CID helper must be outside candidate inputs")
+    data = S.regular_bytes(path, S.MAX_FILE, trusted=True)
+    S.require(path.stat().st_mode & 0o111, "executable bundle CID helper required")
+    return S.sha256(data)
+
+
+def stage_bundle_cid(source, dest):
+    fd = source_bundle_cid(source)
+    try:
+        before = os.fstat(fd)
+        # The coordinator owns the new work directory. Refuse existing tools.
+        dest.parent.mkdir(mode=0o700)
+        dest = dest.parent.resolve() / dest.name
+        parent = S.directory_fd(dest.parent, trusted=True)
+        try:
+            output = os.open(dest.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                             0o700, dir_fd=parent)
+            with os.fdopen(output, "wb") as target, os.fdopen(fd, "rb", closefd=False) as built:
+                digest = S.hashlib.sha256()
+                total = 0
+                while chunk := built.read(1024 * 1024):
+                    total += len(chunk)
+                    S.require(total <= S.MAX_FILE, "bundle CID helper size changed")
+                    target.write(chunk)
+                    digest.update(chunk)
+                target.flush()
+                os.fchmod(target.fileno(), 0o500)
+        finally:
+            os.close(parent)
+        after = os.fstat(fd)
+        S.require((before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+                  == (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+                  and total == before.st_size, "bundle CID helper changed during snapshot")
+        S.require(verify_bundle_cid(dest) == digest.hexdigest(), "staged bundle CID helper differs")
+        print(f"{dest} {digest.hexdigest()}")
+    finally:
+        os.close(fd)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("approval", "update-pin", "run", "artifact", "receipt", "seed", "bind", "community"))
+    parser.add_argument("command", choices=("approval", "update-pin", "run", "artifact", "receipt", "seed", "bind", "community",
+                                                       "check-bundle-cid", "stage-bundle-cid", "verify-bundle-cid"))
     parser.add_argument("--approval", required=True, type=Path)
     parser.add_argument("--work-root", required=True, type=Path)
     parser.add_argument("--run", type=int)
@@ -206,9 +272,20 @@ def main():
     parser.add_argument("--runtime", type=Path, help="the attested release Runtime for this Mac")
     parser.add_argument("--pin", type=Path)
     parser.add_argument("--head", type=Path)
+    parser.add_argument("--source", type=Path)
+    parser.add_argument("--dest", type=Path)
     args = parser.parse_args()
     work_root = args.work_root.resolve()
     approval, digest = S.approved_release(args.approval, input_root=work_root)
+    if args.command == "check-bundle-cid":
+        os.close(source_bundle_cid(args.source))
+        return
+    if args.command == "stage-bundle-cid":
+        stage_bundle_cid(args.source, args.dest)
+        return
+    if args.command == "verify-bundle-cid":
+        print(verify_bundle_cid(args.source, args.work))
+        return
     if args.command == "approval":
         print(json.dumps({"sha256": digest, "source": approval["source"], "workflow": approval["workflow"], "delivery": approval["delivery"], "gh": approval["gh"]}))
         return

@@ -22,8 +22,11 @@ from pathlib import Path
 
 
 def sha(path):
+    digest = hashlib.sha256()
     with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def identity(pid):
@@ -36,6 +39,33 @@ def port(kind=socket.SOCK_STREAM):
     with socket.socket(socket.AF_INET, kind) as probe:
         probe.bind(("127.0.0.1", 0))
         return probe.getsockname()[1]
+
+
+def provider_identity(observer, holder_fixture, host, provider):
+    rows = observer.cli_census()
+    descendants = observer.cli_descendant_pids(rows, {host.pid})
+    matches = [row for row in rows if row["pid"] in descendants
+               and holder_fixture.runs_provider(row, provider)]
+    assert len(matches) == 1, "exact single native provider generation required"
+    return identity(matches[0]["pid"])
+
+def result_payload(fetched, runtime, data, cid, version, elapsed, idle_elapsed,
+                   last_used_before, last_used_after_idle, holder_identity,
+                   native_identity, kubo_identity):
+    return {"passed": True, "role": "gateway",
+            "role_selected_by": "Runtime gateway command private verified Init",
+            "idle_elapsed_seconds": idle_elapsed, "last_used_before": last_used_before,
+            "last_used_after_idle": last_used_after_idle,
+            "holder": holder_identity, "provider": native_identity, "kubo": kubo_identity,
+            "same_kubo_generation": True,
+            "carrier_read": {"cid": cid, "size": fetched.stat().st_size, "sha256": sha(fetched),
+                "version": version, "elapsed_seconds": elapsed, "immediate_read_bound_seconds": 15,
+                "transport": "typed availability / Carrier provider_invoke / holder Content / native IPFS cat",
+                "legacy_content_fetch_journey": False, "consumer_local_backend": False},
+            "installed_runtime_sha256": sha(runtime),
+            "installed_provider_sha256": sha(data / "bin/ipfs-provider"),
+            "installed_kubo": {"sha256": sha(data / "bin/kubo"), "size": (data / "bin/kubo").stat().st_size},
+            "installed_manifest_sha256": sha(data / "components.json")}
 
 
 def main():
@@ -179,6 +209,7 @@ def main():
         holder = processes.spawn([str(runtime), "gateway", "--addr", "127.0.0.1:" + str(gateway_port),
             "--cache-dir", str(home / "gateway-cache")], environment(home), home, "always-on-holder")
         ready(holder, f"http://127.0.0.1:{gateway_port}/healthz")
+        processes.observe_providers(holder.pid)
         auth = attach(data, holder, "gateway-runtime-coords.json", "gateway")
         ticket_reply = post(auth[0] + "/api/provider/peer/get_ticket", {}, auth[1])
         assert ticket_reply["status"] == "ok"
@@ -195,16 +226,14 @@ def main():
             "--storage-path", str(consumer_data / "storage")], environment(consumer_home), consumer_home,
             "always-on-consumer")
         ready(consumer, f"http://127.0.0.1:{consumer_port}/api/health")
+        processes.observe_providers(consumer.pid)
         consumer_auth = attach(consumer_data, consumer, "runtime-coords.json", "operator")
         assert not any((consumer_data / name).exists() for name in ("bin/ipfs-provider", "bin/kubo", "ipfs-repo"))
         assert get(f"http://127.0.0.1:{gateway_port}/content/{cids[0]}", warmup.stat().st_size) == warmup.read_bytes()
         assert carrier_fetch(consumer_auth, cids[0], warmup) == warmup.read_bytes()
         assert "Runtime host role Gateway; idle stop disabled" in processes.text("always-on-holder", "stderr")
         holder_identity, consumer_identity = identity(holder.pid), identity(consumer.pid)
-        matches = [row for row in observer.cli_census() if row["group"] == holder.pid
-                   and holder_fixture.runs_provider(row, data / "bin/ipfs-provider")]
-        assert len(matches) == 1, "exact single native provider generation required"
-        provider_identity = identity(matches[0]["pid"])
+        native_identity = provider_identity(observer, holder_fixture, holder, data / "bin/ipfs-provider")
         coord_path = data / "ipfs-coords.json"
         before = json.loads(coord_path.read_bytes())
         kubo_identity = identity(before["kubo_pid"])
@@ -215,7 +244,7 @@ def main():
         while time.monotonic() - started < 665:
             assert holder.poll() is None and consumer.poll() is None
             assert identity(holder.pid) == holder_identity and identity(consumer.pid) == consumer_identity
-            assert identity(provider_identity["pid"]) == provider_identity
+            assert identity(native_identity["pid"]) == native_identity
             assert identity(kubo_identity["pid"]) == kubo_identity
             assert json.loads(coord_path.read_bytes()) == before, "idle coordinates changed"
             time.sleep(1)
@@ -232,7 +261,7 @@ def main():
         consumer_auth = fresh_auth
         assert identity(consumer.pid) == consumer_identity
         assert identity(holder.pid) == holder_identity
-        assert identity(provider_identity["pid"]) == provider_identity
+        assert identity(native_identity["pid"]) == native_identity
         assert identity(kubo_identity["pid"]) == kubo_identity
         assert json.loads(coord_path.read_bytes()) == before, "consumer attach changed holder coordinates"
         result["consumer_authorization"] = {
@@ -249,7 +278,7 @@ def main():
         assert {key: value for key, value in after.items() if key != "last_used"} == {
             key: value for key, value in before.items() if key != "last_used"}
         assert identity(kubo_identity["pid"]) == kubo_identity
-        assert identity(provider_identity["pid"]) == provider_identity
+        assert identity(native_identity["pid"]) == native_identity
         assert identity(holder.pid) == holder_identity
         fetched = consumer_home / ".local/bin/carrier-fetched-elastos"
         fetched.write_bytes(payload)
@@ -257,16 +286,8 @@ def main():
         processes.roots[str(fetched)] = {sha(fetched)}
         assert command(consumer_home, [str(fetched), "--version"], "fetched-version") == version
         assert processes.text("always-on-fetched-version", "stderr") == ""
-        result.update(passed=True, role="gateway", role_selected_by="Runtime gateway command private verified Init",
-            idle_elapsed_seconds=idle_elapsed, last_used_before=before["last_used"], last_used_after_idle=idle_coord["last_used"],
-            holder=holder_identity, provider=provider_identity, kubo=kubo_identity, same_kubo_generation=True,
-            carrier_read={"cid": cids[1], "size": len(payload), "sha256": sha(fetched), "version": version,
-                "elapsed_seconds": elapsed, "immediate_read_bound_seconds": 15,
-                "transport": "typed availability / Carrier provider_invoke / holder Content / native IPFS cat",
-                "legacy_content_fetch_journey": False, "consumer_local_backend": False},
-            installed_runtime_sha256=sha(runtime), installed_provider_sha256=sha(data / "bin/ipfs-provider"),
-            installed_kubo={"sha256":sha(data / "bin/kubo"), "size":(data / "bin/kubo").stat().st_size},
-            installed_manifest_sha256=sha(data / "components.json"))
+        result.update(result_payload(fetched, runtime, data, cids[1], version, elapsed, idle_elapsed,
+            before["last_used"], idle_coord["last_used"], holder_identity, native_identity, kubo_identity))
         assert not subprocess.check_output(["git", "status", "--porcelain=v1", "--untracked-files=all"],
             text=True).strip(), "source changed during qualification"
     except Exception as error:

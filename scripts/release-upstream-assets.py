@@ -56,7 +56,7 @@ def prepare(platform, cache, output, llama_arm64_bundle=None, llama_amd64_bundle
     for original in recipes:
         recipe = resolved_recipe(original, llama_arm64_bundle, llama_amd64_bundle)
         receipt = upstream.package(recipe, cache, output)
-        fields = ("release_path", "checksum", "size", "extract_path", "install_path", "binary_path")
+        fields = ("release_path", "checksum", "size", "extract_path", "install_path", "binary_path", "executable_checksum")
         info = {key: receipt[key] for key in fields if key in receipt}
         metadata = receipt["capsule_metadata"]
         external[recipe["component"]] = {

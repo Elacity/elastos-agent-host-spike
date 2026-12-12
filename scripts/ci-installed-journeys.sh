@@ -36,8 +36,56 @@ PY
             timeout --kill-after=30 1200 node scripts/ci-model-package.mjs repair-inputs "${CI_HOME}/model-inputs/qwen-inputs"
         fi
         ;;
+    documents)
+        python3 -I - "$CI_HOME" "$DATA" "$EVIDENCE/documents" <<'PYDOCS'
+import json, os, subprocess, sys
+from pathlib import Path
+from runpy import run_path
+journey = run_path("scripts/ci-installed-journeys.py")
+home, data, evidence = map(Path, sys.argv[1:])
+evidence.mkdir(parents=True, exist_ok=True)
+journey["require_disk_space"](data)
+receipt = json.loads((data / "receipts/source-home-installation.json").read_text())
+assert receipt["source"]["clean"] is True
+assert receipt["source"]["commit"] == subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+assert receipt["source"]["tree"] == subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip()
+assert receipt["runtime"]["installed_sha256"] == "sha256:" + journey["digest"](data / "bin/elastos")
+destination = evidence.parent.parent / "source-home-documents-fixture"
+data = journey["prepare_documents_fixture"](home, data, destination)
+home = destination
+# Bind the numeric loopback, but browse by name: WebAuthn refuses an IP address as the passkey site (main's home journey does the same).
+number = journey['free_port']()
+address = f"localhost:{number}"
+environment = dict(os.environ, HOME=str(home), XDG_DATA_HOME=str(data.parent))
+with (home / "documents-runtime.private.log").open("wb") as log:
+    child = subprocess.Popen([str(data / "bin/elastos"), "gateway", "--addr", f"127.0.0.1:{number}"], env=environment, stdout=log, stderr=log, start_new_session=True)
+    try:
+        journey["wait_healthy"](child, address, "Documents")
+        subprocess.run(["node", "scripts/documents-typed-frame-installed-smoke.mjs", f"http://{address}", str(data), str(evidence)], env=environment, check=True, timeout=240)
+    finally:
+        cleanup = journey["cleanup_runtime"](child, data)
+        (evidence / "cleanup.json").write_text(json.dumps(cleanup) + "\n")
+        assert cleanup["status"] == "passed", "Documents test process cleanup"
+PYDOCS
+        ;;
     model-repair)
         python3 scripts/ci-installed-journeys.py "$CI_HOME" "$DATA" "$EVIDENCE/model-repair" --model-repair
+        ;;
+    two-home-messages)
+        if [[ "${CI_TWO_HOME_NETWORK_MATRIX:-false}" == true ]]; then
+            bash scripts/ci-two-home-namespace-preflight.sh
+            scripts/test-behaviour.sh inputs
+            inputs="${BEHAVIOUR_INPUTS:-${RUNNER_TEMP:-${HOME}/.cache/elastos-runtime}/behaviour}"
+            if [[ "${PLAYWRIGHT_SYSTEM_DEPS:-}" == installed ]]; then
+                python3 -I scripts/ci-playwright-deps-check.py "$inputs/browser/node_modules/.bin/playwright" chromium
+                python3 -I scripts/ci-playwright-deps-check.py --node "$inputs/core/node_modules/node/bin/node" "$inputs/core/node_modules/playwright-core/cli.js" chromium
+            fi
+            export NODE_PATH="$inputs/browser/node_modules"
+            export BROWSER_OPERATOR_PLAYWRIGHT_CORE="$inputs/core/node_modules/playwright-core"
+            python3 scripts/ci-installed-journeys.py --two-home-matrix --evidence-dir "$EVIDENCE/two-home-messages"
+        else
+            python3 scripts/ci-installed-journeys.py "$CI_HOME" "$DATA" "$EVIDENCE/two-home-messages" --two-home-messages
+        fi
         ;;
     home)
         python3 scripts/ci-installed-journeys.py "$CI_HOME" "$DATA" "$EVIDENCE/engine-absent-home" --home-only
@@ -83,9 +131,22 @@ except (OSError, ValueError, AssertionError, KeyError, RuntimeError):
 carrier = os.environ.get("CI_CARRIER_GET") == "true"
 finite = os.environ.get("CI_FINITE_MEMORY") == "true"
 repair = os.environ.get("CI_MODEL_REPAIR_JOURNEY") == "true"
+# A sharded workflow row that ran only the two-Home journey says so with the
+# exact word false; anything else requires the core journeys as before.
+core = os.environ.get("CI_CORE_JOURNEYS") != "false"
+messages_path = root / "two-home-messages/installed-journeys.json"
+messages = json.loads(messages_path.read_text()) if messages_path.exists() else {}
+matrix_path = root / "two-home-messages/matrix.json"
+matrix = json.loads(matrix_path.read_text()) if matrix_path.exists() else None
+messages_required = os.environ.get("CI_TWO_HOME_MESSAGES") == "true"
+matrix_required = os.environ.get("CI_TWO_HOME_NETWORK_MATRIX") == "true"
+if not core and (carrier or finite or repair):
+    raise SystemExit("carrier Get, finite-memory and model-repair results belong to the core journeys")
+if not (core or messages_required):
+    raise SystemExit("installed journey summary was given no journey to require")
 results = {name: "failed or not run" for name in (
     "home_screenshots", "model_package_admission", *(["carrier_get"] if carrier else []),
-    "installed_runtime_reply", "model_timing_observer", "process_cleanup", "disk_reserve")}
+    "installed_runtime_reply", "model_timing_observer", "process_cleanup", "disk_reserve")} if core else {}
 elapsed = 0
 records = []
 paths = sorted(root.glob("run-*/installed-journeys.json")) or [root / "installed-journeys.json"]
@@ -106,6 +167,8 @@ current = lambda row: (row.get("candidate") == commit and row.get("source_tree")
                        and row.get("source_components_sha256") == source_manifest_sha)
 if len(records) != expected_runs or engine is None or any(not current(row) or row.get("installed_engine") != engine for row in records):
     spread = {"status": "incomplete", "expected_runs": expected_runs, "recorded_runs": len(records)}
+if not core:
+    spread = {"status": "not_required_two_home_only", "expected_runs": 0, "recorded_runs": len(records)}
 memory_path = root / "memory-refusal-home/installed-journeys.json"
 memory = json.loads(memory_path.read_text()) if memory_path.exists() else {}
 if finite:
@@ -120,13 +183,29 @@ if finite:
     elapsed += memory.get("elapsed_seconds", 0) + memory.get("fixture_preparation_seconds", 0)
 absence_path = root / "engine-absent-home/installed-journeys.json"
 absence = json.loads(absence_path.read_text()) if absence_path.exists() else {}
-results["engine_absent_home"] = ("passed" if current(absence) and absence.get("engine_absent") is True
-                                and absence.get("dispatch_unavailable_reason") == "source_engine_required"
-                                and absence.get("process_cleanup", {}).get("before", {}).get("llama_server") == 0
-                                and all(absence.get("results", {}).get(name) == "passed" for name in
-                                        ("engine_absent_home", "engine_absent_refusal", "home_screenshots", "process_cleanup", "disk_reserve"))
-                                else "failed or not run")
+if core:
+    results["engine_absent_home"] = ("passed" if current(absence) and absence.get("engine_absent") is True
+                                    and absence.get("dispatch_unavailable_reason") == "source_engine_required"
+                                    and absence.get("process_cleanup", {}).get("before", {}).get("llama_server") == 0
+                                    and all(absence.get("results", {}).get(name) == "passed" for name in
+                                            ("engine_absent_home", "engine_absent_refusal", "home_screenshots", "process_cleanup", "disk_reserve"))
+                                    else "failed or not run")
 elapsed += absence.get("elapsed_seconds", 0) + absence.get("fixture_preparation_seconds", 0)
+if messages_required:
+    try:
+        if matrix_required:
+            message_current = (matrix is not None and set(matrix["arrangements"]) == set(journey["MESSAGE_NETWORKS"])
+                and matrix["identity"]["candidate"] == commit and matrix["identity"]["source_tree"] == tree
+                and all(journey["two_home_receipt_valid"](row, matrix["identity"], arrangement)
+                        for arrangement, row in matrix["arrangements"].items()))
+            messages = matrix or {}
+        else:
+            message_current = journey["two_home_receipt_valid"](messages, journey["installed_message_identity"](data))
+    except (OSError, ValueError, KeyError, AssertionError):
+        message_current = False
+    for name in ("community_post", "direct_received", "sender_delivered", "offline_pending", "restart_delivery"):
+        results["two_home_" + name] = "passed" if message_current else "failed or not run"
+elapsed += messages.get("elapsed_seconds", 0)
 repair_path = root / "model-repair/installed-journeys.json"
 repair_record = json.loads(repair_path.read_text()) if repair and repair_path.exists() else {}
 if repair:
@@ -144,12 +223,16 @@ if repair:
     "results": results, "elapsed_seconds": elapsed, "model_timing_spread": spread,
     "fixture_policy": "fresh Home state and engine process per run; verified source engine prerequisite; same host with potentially warm OS file cache"
                       + ("; reply package only on a separate holder Home, fetched over Carrier" if carrier else ""),
+    "core_journeys": core,
     "engine_absent_home": absence,
+    **({"two_home_messages": messages} if messages_required else {}),
     **({"finite_memory_refusal": memory} if finite else {}),
     **({"model_repair": repair_record} if repair else {}),
 }, indent=2) + "\n")
 with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
     summary.write(f"### Installed journeys\n\nCandidate: `{commit}`\n\nSource tree: `{tree}`\n\nInstalled Runtime SHA-256: `{sha}`\n\n")
+    if matrix_required and matrix:
+        summary.write(f"Message-journey fixture Runtime SHA-256: `{matrix['identity']['installed_runtime_sha256']}`. Its compiled meeting point uses disposable test pins.\n\n")
     summary.write("| Journey | Result |\n| --- | --- |\n")
     for name, result in results.items():
         summary.write(f"| {name} | {result} |\n")
@@ -160,7 +243,10 @@ with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
         summary.write("\nThe 1 GiB Home admits the signed model, then refuses Assistant Send before engine spawn. The 4 GiB Home proves Busy, Stop, idle closure and engine crash recovery. Runtime and its native children share each finite unit; the browser, holder and observer run outside it. Both units require zero OOM events and confirmed whole-process cleanup.\n")
     if repair:
         summary.write("\nA separate production Home proves Stop closes the engine, Get selects a different model and Assistant replies, then interrupted Get survives Home restart. Retry preserves the verified prefix and reads the remaining model bytes over Carrier.\n")
-    summary.write("\nThe reply fixture uses the verified source engine prerequisite. Signed-release engine acquisition has separate acceptance evidence. A separate fresh signed-fixture Home proves Get, controlled Use refusal, Retry and Home usability with the optional engine absent.\n")
+    if core:
+        summary.write("\nThe reply fixture uses the verified source engine prerequisite. Signed-release engine acquisition has separate acceptance evidence. A separate fresh signed-fixture Home proves Get, controlled Use refusal, Retry and Home usability with the optional engine absent.\n")
+    else:
+        summary.write("\nThis row ran only the two-Home journey; its core journeys run and are required in the core shard.\n")
     summary.write(f"\nTiming receipts: {spread['status']} ({spread['recorded_runs']}/{expected_runs} runs).\n")
     if spread["status"] == "complete":
         summary.write("\nEngine readiness starts at endpoint entry; other times start at worker entry. Generation excludes delta Applied waits and includes HTTP/stream handling. Applied waits include coordinator queue, reconciliation and durable storage.\n")
@@ -176,5 +262,5 @@ if spread["status"] == "incomplete" or any(result != "passed" for result in resu
     raise SystemExit("installed journey acceptance is incomplete")
 PY
         ;;
-    *) echo "Usage: $0 prepare|home|home-repeat|model-repair|summary" >&2; exit 2 ;;
+    *) echo "Usage: $0 prepare|home|home-repeat|documents|model-repair|two-home-messages|summary" >&2; exit 2 ;;
 esac

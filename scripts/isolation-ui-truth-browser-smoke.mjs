@@ -51,7 +51,7 @@ function catalog() {
       cid, publisher_did: "did:key:zFixturePublisher", content_size_bytes: 1024, model_content: { format: "gguf" } },
   ] };
 }
-const targets = ["system", "marketplace", "library", "documents", "people", "inbox", "wallet"]
+const targets = ["system", "marketplace", "library", "people", "inbox", "wallet"]
   .map(target => ({ target, title: target[0].toUpperCase() + target.slice(1), role: "app", attach_kind: "iframe", launchable: true }));
 const homeSummary = {
   authority: { signed_in: true, principal_id: "did:key:fixture", proof_binding_id: "fixture", session_id: "fixture" },
@@ -64,7 +64,7 @@ const homeSummary = {
     layout: { taskbar: ["system", "marketplace"], desktop: { system: { x: 20, y: 20 } }, desktopHidden: targets.filter(t => t.target !== "system").map(t => t.target),
       desktopLabels: {}, desktopIconsVisible: true } },
   desktop_objects: { objects: [{ uri: "localhost://fixture/Desktop/file.txt", name: "file.txt", kind: "file", mime: "text/plain",
-    capabilities: ["open", "download", "properties", "rename", "trash"], viewers: [{ id: "documents", default: true }] }] },
+    capabilities: ["open", "download", "properties", "rename", "trash"], viewers: [{ id: "library", default: true }] }] },
   people: { contacts: [], discovery: { enabled: true, status: "visible", expires_at: 9999999999 } },
   notifications: { unread_count: 0, attention_count: 0, entries: [] }, room: {}, runtime: {}, services: {},
 };
@@ -97,7 +97,6 @@ const server = createServer(async (req, res) => {
     if (url.pathname === "/fixture-app" || url.pathname === "/apps/wallet-metamask/") { res.writeHead(200, { ...cors, "content-type": "text/html" }); res.end(`<p>Fixture launched</p><script>window.uiPreferences=[];window.addEventListener('message',e=>{
         const m=e.data;
         if(m.type==='elastos:ui-preference')window.uiPreferences.push(m.preferences);
-        if(m.type==='elastos.documents.window-close.request/v1')parent.postMessage({type:'elastos.documents.window-close.result/v1',requestId:m.requestId,homeToken:m.homeToken,state:'terminal',ok:true,reason:'',sessionId:1},'*');
         if(m.type==='elastos.system.window-ready.request/v1')parent.postMessage({type:'elastos.system.window-ready.result/v1',requestId:m.requestId,homeToken:m.homeToken,documentNonce:'fixture-app'},'*');
         if(m.type==='elastos.system.window.request/v1')parent.postMessage({type:'elastos.system.window.result/v1',requestId:m.requestId,homeToken:m.homeToken,documentNonce:m.documentNonce,ok:true},'*');
       });</script>`); return; }
@@ -106,6 +105,9 @@ const server = createServer(async (req, res) => {
       if (url.pathname === "/api/capsules/catalog") { json(catalog()); return; }
       if (url.pathname === "/api/capsules/interfaces") { json({ interfaces: [] }); return; }
       if (url.pathname === "/api/apps/home/state") { json({}); return; }
+      // The Marketplace reads its price tokens on load; this is the route's own
+      // answer when no table is configured.
+      if (url.pathname === "/api/apps/marketplace/pay-tokens") { json({ payTokens: [] }); return; }
       if (url.pathname === "/api/provider/model/offers_list") { json({ offers: [], remote_services: [] }); return; }
       if (url.pathname === "/api/provider/object/list_runtime_custody") {
         json({ schema: "elastos.library.runtime-custody-listings/v1", listings: [], truncated: false }); return;
@@ -130,7 +132,13 @@ try {
   browser = await chromium.launch({ headless: true, ...productSmokeLaunchOptions() });
   const page = await browser.newPage({ viewport: { width: 1440, height: 1000 }, reducedMotion: "reduce" });
   const pageErrors = []; page.on("pageerror", error => pageErrors.push(error.message));
-  const frame = () => page.frames().find(f => f !== page.mainFrame());
+  // The page's one app iframe. Name it when it is missing, rather than
+  // failing later on an undefined frame.
+  const frame = () => {
+    const child = page.frames().find(f => f !== page.mainFrame());
+    assert.ok(child, "the fixture page's app frame is attached");
+    return child;
+  };
   // Home ignores a close click on a new window until the window's own close
   // guard expires (capsules/home-gui/browser/shell-windows.js:711 writes
   // data-close-guard-until, :766 compares it with the page clock). Wait for
@@ -196,6 +204,7 @@ try {
   await frame().locator('.window[data-target="library"]').waitFor();
   const libraryApp = () => page.frames().find(f => f.url().includes("/fixture-app?target=library"));
   for (let i = 0; !libraryApp() && i < 50; i++) await page.waitForTimeout(100);
+  assert.ok(libraryApp(), "the Library window's app frame attaches");
   for (const load of ["first load", "reload"]) {
     if (load === "reload") await libraryApp().evaluate(() => location.reload());
     await libraryApp().waitForFunction(() => window.uiPreferences?.some(p => p.theme === "light"), null, { timeout: BROWSER_WAIT_TIMEOUT_MS })
@@ -221,9 +230,10 @@ try {
   await file.press("Escape");
   await file.press("F2"); await file.press("Delete");
   assert.equal(await frame().locator(".desktop-shortcut-rename").count(), 0, "File edit shortcuts stay unavailable");
+  // Documents frame delivery is covered by the installed typed-frame journey; this fixture checks Library window ownership.
   await file.dblclick();
-  await page.waitForFunction(() => window.calls.some(m => m.type === "home:launch-target" && m.target === "documents"));
-  await waitForCloseGuardExpired('.window[data-target="documents"]');
+  await page.waitForFunction(() => window.calls.some(m => m.type === "home:launch-target" && m.target === "library"));
+  await waitForCloseGuardExpired('.window[data-target="library"]');
   await frame().locator('.window [data-action="close"]').first().click();
   await frame().locator('.window').waitFor({ state: 'detached' });
   // Wallet rail Connect: the host attaches the authorized connector; the rail closes so the window is not beneath it.
@@ -254,18 +264,21 @@ try {
   for (const id of ["control-centre-focus", "control-centre-sounds", "control-centre-dock", "control-centre-desktop-icons"]) {
     const toggle = frame().locator(`#${id}`); const before = await toggle.getAttribute("aria-checked");
     await toggle.press("Space");
-    await page.waitForTimeout(50);
+    // The toggle answers through Home's preference round trip; wait for its
+    // own aria-checked to change instead of sleeping.
+    await frame().waitForFunction(([toggleId, was]) => document.getElementById(toggleId)?.getAttribute("aria-checked") !== was,
+      [id, before], { timeout: BROWSER_WAIT_TIMEOUT_MS }).catch(() => {});
     assert.notEqual(await toggle.getAttribute("aria-checked"), before, `${id} keyboard effect`);
     await toggle.click();
   }
   for (const option of await frame().locator('#control-centre-theme [data-theme-option]').all()) {
     await option.press("Enter");
-    await page.waitForTimeout(50);
+    await option.and(frame().locator('[aria-checked="true"]')).waitFor({ timeout: BROWSER_WAIT_TIMEOUT_MS }).catch(() => {});
     assert.equal(await option.getAttribute("aria-checked"), "true", "Theme radio takes effect");
   }
   for (const option of await frame().locator('#control-centre-accent [data-accent-option]').all()) {
     await option.click();
-    await page.waitForTimeout(50);
+    await option.and(frame().locator('[aria-checked="true"]')).waitFor({ timeout: BROWSER_WAIT_TIMEOUT_MS }).catch(() => {});
     assert.equal(await option.getAttribute("aria-checked"), "true", "Accent radio takes effect");
   }
   await frame().locator('#control-centre-accent-hex').fill('#123456');

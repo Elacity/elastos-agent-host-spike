@@ -64,6 +64,7 @@ async fn model_test_state(
         carrier_endpoint: None,
         collaboration_discovery_service: None,
         browser_internet: Default::default(),
+        walletconnect: Default::default(),
         identity_manager: Arc::new(std::sync::OnceLock::new()),
         cache_dir: cache_dir.to_path_buf(),
         data_dir: cache_dir.to_path_buf(),
@@ -327,6 +328,54 @@ async fn model_runs_create_injects_verified_runtime_binding() {
         binding.input_hash,
         model_input_hash(&request["input"]).unwrap()
     );
+}
+
+#[tokio::test]
+async fn test_system_ai_provider_wallet_admin_keeps_hosted_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let provider = RecordingModelProvider::default();
+    let app = gateway_router(model_test_state(dir.path(), provider.clone()).await);
+    let admin = passkey_authority(dir.path());
+    let actor = crate::auth::load_active_session_grant(
+        dir.path(),
+        &admin.session_id,
+        crate::auth::now_ts(),
+    )
+    .unwrap();
+    let wallet = crate::auth::wallet_signin::tests::enabled_session_for_actor(dir.path(), &actor);
+    let root =
+        crate::auth::ResolvedPrincipalRoot::resolve(dir.path(), dir.path(), &wallet.principal_id)
+            .expect("the wallet-signed-in person has a stored root");
+    let token = issue_home_projection_launch_token_with_context(
+        dir.path(),
+        "assistant",
+        "assistant",
+        &HomeLaunchTokenContext::resolved(
+            root,
+            wallet.session_id,
+            Some(wallet.proof_binding_id),
+            wallet.grant_id,
+        ),
+    )
+    .unwrap();
+    let hosted = format!("model:hosted-{}", "a".repeat(32));
+    let response = app
+        .oneshot(post_model(
+            token,
+            "runs_create",
+            json!({
+                "offer_id": hosted,
+                "operation": "text.generate",
+                "request_id": "wallet-hosted",
+                "input": {"messages": [{"role": "user", "content": "hello"}]}
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let requests = provider.requests.lock().await;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["offer_id"], hosted);
 }
 
 #[tokio::test]
@@ -1568,6 +1617,7 @@ async fn scripted_model_state(
         carrier_endpoint: None,
         collaboration_discovery_service: None,
         browser_internet: Default::default(),
+        walletconnect: Default::default(),
         identity_manager: Arc::new(std::sync::OnceLock::new()),
         cache_dir: cache_dir.to_path_buf(),
         data_dir: cache_dir.to_path_buf(),
@@ -3016,13 +3066,35 @@ async fn hosted_configuration_rejection_is_reported_after_save_and_remove() {
     .await
     .unwrap_err();
     assert_eq!(error.to_string(), "model activation pending");
-    assert_eq!(
-        crate::api::ai_provider_status(dir.path())
+    // A refused activation rolls the unaccepted offer and its key back, so no
+    // private provider detail survives the refused save.
+    assert!(crate::api::ai_provider_status(dir.path())
+        .unwrap()
+        .connections
+        .is_empty());
+    assert!(
+        crate::api::model_provider_config::read_hosted_secret(dir.path(), id)
             .unwrap()
-            .connections[0]
-            .id,
-        id
+            .is_none()
     );
+    // Seed the offer without a registered provider so the removal below faces
+    // a refused refresh, not an already-empty config.
+    let saved = crate::api::model_provider_config::save_hosted_offer(
+        dir.path(),
+        None,
+        crate::api::model_provider_config::HostedOfferSave {
+            provider: crate::api::model_provider_config::HostedAiProvider::OpenRouter,
+            api_key: "fixture-key",
+            model: "fixture/model",
+            expected_response_model: None,
+            privacy: None,
+            name: "Fixture",
+            instance_id: Some(id),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(saved.connections[0].id, id);
     let error = crate::api::remove_hosted_offer(dir.path(), state.provider_registry.as_deref(), id)
         .await
         .unwrap_err();
@@ -3031,6 +3103,11 @@ async fn hosted_configuration_rejection_is_reported_after_save_and_remove() {
         .unwrap()
         .connections
         .is_empty());
+    assert!(
+        crate::api::model_provider_config::read_hosted_secret(dir.path(), id)
+            .unwrap()
+            .is_none()
+    );
     let calls = provider.requests.lock().await;
     assert_eq!(calls.iter().filter(|call| call["op"] == "init").count(), 2);
 }

@@ -292,7 +292,8 @@ function vmControlEnvFingerprintFields({ dataDir, platform, root }) {
   for (const [key, value] of Object.entries(process.env)) {
     if (
       !key.startsWith("ELASTOS_BROWSER_VM_") &&
-      !key.startsWith("ELASTOS_BROWSER_REMOTE_VZ_")
+      !key.startsWith("ELASTOS_BROWSER_REMOTE_VZ_") &&
+      key !== "ELASTOS_DEBUGFS_BIN"
     ) {
       continue;
     }

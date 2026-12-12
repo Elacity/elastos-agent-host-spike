@@ -1684,13 +1684,39 @@ async fn activate_admitted_model_cached(
     current_entry(data_dir, &record)?;
     let mut config = crate::api::model_provider_bridge_config(data_dir)?;
     append_admitted_model_offers_cached(data_dir, registry, &mut config, worker, verified).await?;
+    let _refresh = super::super::model_provider_config::model_refresh_gate(data_dir)
+        .lock_owned()
+        .await;
+    // Hashing stays outside refresh ownership. Compose the verified local
+    // descriptors with the latest operator offers after taking the gate.
+    let current = crate::api::model_provider_bridge_config(data_dir)?;
+    let admitted = config.extra["runtime_admitted_offers"]
+        .as_array()
+        .context("model admissions unavailable")?;
+    let local: Vec<_> = config.extra["offers"]
+        .as_array()
+        .context("model offers unavailable")?
+        .iter()
+        .filter(|offer| admitted.iter().any(|a| a["offer_id"] == offer["id"]))
+        .cloned()
+        .collect();
+    config.extra["offers"] = current.extra["offers"].clone();
+    config.extra["offers"].as_array_mut().unwrap().extend(local);
     preserve_active_model_offers(data_dir, registry, &mut config).await?;
     revalidate()?;
     ensure!(
         !stopping.load(Ordering::Acquire),
         "model activation stopped"
     );
-    registry.refresh_local_model_configuration(&config).await?;
+    let config = registry
+        .refresh_local_model_configuration(&config, false)
+        .await?;
+    super::super::model_provider_config::publish_model_offer_projection(
+        data_dir,
+        config.extra["offers"]
+            .as_array()
+            .context("model offers unavailable")?,
+    )?;
     complete_admitted_model_startup(data_dir, registry, Some(worker)).await?;
     ensure!(
         !load_operation(data_dir, operation)?.activation_pending,
@@ -1747,6 +1773,7 @@ async fn preserve_active_model_offers(
             .unwrap()
             .push(serde_json::json!({"offer_id":activation.offer["id"]}));
     }
+    super::super::model_provider_config::verify_model_engine_receipts(data_dir, config)?;
     Ok(())
 }
 
@@ -1914,6 +1941,7 @@ fn withdrawal_config(
         }
     }
     config.extra["runtime_admitted_offers"] = serde_json::json!(admitted);
+    super::super::model_provider_config::verify_model_engine_receipts(data_dir, &mut config)?;
     Ok(config)
 }
 
@@ -2078,6 +2106,9 @@ async fn start_owner_reclaim(
     }
     let retirement = state.retirement.clone().unwrap();
     drop(inventory);
+    let _refresh = super::super::model_provider_config::model_refresh_gate(data_dir)
+        .lock_owned()
+        .await;
     let live = registry.local_model_offers().await?;
     ensure!(
         live.iter()
@@ -2102,6 +2133,7 @@ async fn start_owner_reclaim(
             )?,
             "retirement owner is protected"
         );
+        drop(inventory);
         withdrawal_config(data_dir, &state, &retirement, &live)?
     };
     if let Some(offers) = config.extra["offers"].as_array_mut() {
@@ -2109,8 +2141,18 @@ async fn start_owner_reclaim(
     }
     config.extra["owner_reclaim"] = serde_json::json!(true);
     revalidate()?;
-    match registry.refresh_local_model_configuration(&config).await {
-        Ok(()) => {
+    super::super::model_provider_config::verify_model_engine_receipts(data_dir, &mut config)?;
+    match registry
+        .refresh_local_model_configuration(&config, false)
+        .await
+    {
+        Ok(config) => {
+            super::super::model_provider_config::publish_model_offer_projection(
+                data_dir,
+                config.extra["offers"]
+                    .as_array()
+                    .context("model offers unavailable")?,
+            )?;
             mark_model_withdrawn(data_dir, &retirement)?;
             finish_model_retirement(data_dir)?;
             Ok(load_operation(data_dir, &owner.operation_id)?.projection())
@@ -2232,7 +2274,10 @@ async fn prepare_capacity(
             }
         };
         if retirement.phase == RetirementPhase::WithdrawalPending {
-            let config = {
+            let _refresh = super::super::model_provider_config::model_refresh_gate(data_dir)
+                .lock_owned()
+                .await;
+            let mut config = {
                 let inventory = Inventory::open(data_dir, false)?;
                 let state = inventory.load()?;
                 ensure!(
@@ -2248,10 +2293,23 @@ async fn prepare_capacity(
                     !retirement_protected(data_dir, &state, owner, None)?,
                     "retirement owner is protected"
                 );
+                drop(inventory);
                 withdrawal_config(data_dir, &state, &retirement, &live)?
             };
             revalidate()?;
-            registry.refresh_local_model_configuration(&config).await?;
+            super::super::model_provider_config::verify_model_engine_receipts(
+                data_dir,
+                &mut config,
+            )?;
+            let config = registry
+                .refresh_local_model_configuration(&config, false)
+                .await?;
+            super::super::model_provider_config::publish_model_offer_projection(
+                data_dir,
+                config.extra["offers"]
+                    .as_array()
+                    .context("model offers unavailable")?,
+            )?;
             mark_model_withdrawn(data_dir, &retirement)?;
         }
         finish_model_retirement(data_dir)?;
@@ -3875,11 +3933,39 @@ pub async fn append_admitted_model_startup_offers(
     Ok(Some(worker))
 }
 
+/// Recovery pins the exact recorded retiring descriptor to its original bundle.
+pub(in crate::api) fn pending_model_retirement_receipt(
+    data_dir: &Path,
+    offer: &serde_json::Value,
+) -> anyhow::Result<Option<String>> {
+    match std::fs::symlink_metadata(data_dir.join("model-preparation")) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+        Ok(_) => {}
+    }
+    let snapshot = Inventory::open(data_dir, false)?.load()?;
+    let Some(retirement) = &snapshot.retirement else {
+        return Ok(None);
+    };
+    let record = snapshot
+        .records
+        .iter()
+        .find(|record| record.operation_id == retirement.admission_id)
+        .context("startup retirement owner unavailable")?;
+    let activation = record
+        .activation
+        .as_ref()
+        .context("startup activation unavailable")?;
+    activation.check_root(data_dir, record)?;
+    Ok((activation.offer == *offer).then(|| activation.engine_receipt_sha256.clone()))
+}
+
 /// The startup bridge stays private until its journal has accepted exact
 /// retirement. An old catalog descriptor is never registered for inference.
 pub async fn settle_pending_model_startup(
     data_dir: &Path,
-    bridge: &elastos_runtime::provider::ProviderBridge,
+    bridge: &Arc<elastos_runtime::provider::ProviderBridge>,
+    registry: &elastos_runtime::provider::ProviderRegistry,
     config: &elastos_runtime::provider::BridgeProviderConfig,
     worker: Option<&FileLock>,
 ) -> anyhow::Result<()> {
@@ -3905,6 +3991,9 @@ pub async fn settle_pending_model_startup(
     );
     let activation = owner.activation.as_ref().unwrap();
     activation.check_root(data_dir, owner)?;
+    let _refresh = super::super::model_provider_config::model_refresh_gate(data_dir)
+        .lock_owned()
+        .await;
     let mut proposed = config.clone();
     let offers = proposed.extra["offers"]
         .as_array_mut()
@@ -3922,19 +4011,16 @@ pub async fn settle_pending_model_startup(
         .as_array_mut()
         .context("startup admissions unavailable")?
         .retain(|a| a["offer_id"] != activation.offer["id"]);
-    let response = bridge
-        .request(elastos_runtime::provider::bridge::ProviderRequest::Init { config: proposed })
+    super::super::model_provider_config::verify_model_engine_receipts(data_dir, &mut proposed)?;
+    let proposed = registry
+        .refresh_startup_model_configuration(bridge, &proposed)
         .await?;
-    let response = serde_json::to_value(response)?;
-    ensure!(
-        response["status"] == "ok"
-            && response["data"]["provider"] == "model-provider"
-            && response["data"]["protocol_version"] == "elastos.model-provider/v1"
-            && response["data"]["offers_ready"]
-                .as_u64()
-                .is_some_and(|n| n <= 64),
-        "startup model withdrawal unconfirmed"
-    );
+    super::super::model_provider_config::publish_model_offer_projection(
+        data_dir,
+        proposed.extra["offers"]
+            .as_array()
+            .context("model offers unavailable")?,
+    )?;
     mark_model_withdrawn(data_dir, retirement)?;
     finish_model_retirement(data_dir)
 }
@@ -4225,6 +4311,7 @@ async fn append_admitted_model_offers_cached(
         "model startup config exceeds bound"
     );
     config.extra = extra;
+    super::super::model_provider_config::verify_model_engine_receipts(data_dir, config)?;
     Ok(())
 }
 
@@ -5449,6 +5536,7 @@ mod tests {
                 collaboration_presence_product_port: None,
                 collaboration_discovery_service: None,
                 browser_internet: Default::default(),
+                walletconnect: Default::default(),
                 identity_manager: Arc::new(std::sync::OnceLock::new()),
                 cache_dir: root.path().to_path_buf(),
                 data_dir: root.path().to_path_buf(),
@@ -5651,6 +5739,7 @@ mod tests {
                     collaboration_presence_product_port: None,
                     collaboration_discovery_service: None,
                     browser_internet: Default::default(),
+                    walletconnect: Default::default(),
                     identity_manager: Arc::new(std::sync::OnceLock::new()),
                     cache_dir: root.to_path_buf(),
                     data_dir: root.to_path_buf(),
@@ -6598,8 +6687,13 @@ mod tests {
             let (mut catalog, _) = package_fixture(b"GGUF\x03\0\0\0fixture".to_vec());
             let cid = "bafybeihgnsjhpoktqbyspaqv6moblyny3txs5nkjdxfx7wm346odxkhlrm";
             catalog["entries"][0]["cid"] = serde_json::json!(cid);
+            let installed: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(root.path().join("components.json")).unwrap(),
+            )
+            .unwrap();
             write_preparation_catalog(root.path(), &catalog);
             change_config(root.path(), |config| {
+                config["external"]["llama-server"] = installed["external"]["llama-server"].clone();
                 config["model_catalog"]["local_use"]["max_cache_bytes"] =
                     serde_json::json!(2 * preparation_charge(old.total_bytes).unwrap() - 1);
             });
@@ -6618,6 +6712,226 @@ mod tests {
                 registry,
                 model,
             }
+        }
+
+        #[tokio::test]
+        async fn r10_startup_withdrawal_reconciles_sockets_and_projection_after_acceptance() {
+            let f = retirement_fixture().await;
+            let inventory = Inventory::open(f.root.path(), false).unwrap();
+            let mut state = inventory.load().unwrap();
+            state.retirement = Some(ModelRetirement {
+                operation_id: f.pending.operation_id.clone(),
+                admission_id: f.old.operation_id.clone(),
+                phase: RetirementPhase::WithdrawalPending,
+                reclaim_principal: None,
+            });
+            inventory.save(&state).unwrap();
+            drop(inventory);
+            let registry = elastos_runtime::provider::ProviderRegistry::new();
+            let (mut config, worker) = crate::api::model_provider_config(f.root.path(), &registry)
+                .await
+                .unwrap();
+            let id = f.old.activation.as_ref().unwrap().offer["id"]
+                .as_str()
+                .unwrap();
+            registry
+                .set_local_model_sockets(
+                    std::collections::BTreeMap::from([(id.into(), "slot-retiring".into())]),
+                    vec![],
+                )
+                .await;
+            config.extra["runtime_local_sockets"] = serde_json::json!({id:"slot-retiring"});
+            let projection = f.root.path().join("providers/model-provider/admitted");
+            assert_eq!(std::fs::read_dir(&projection).unwrap().count(), 1);
+            let binary = f.root.path().join("recovery-fixture.sh");
+            let requests = f.root.path().join("recovery-requests.jsonl");
+            let refusal = f.root.path().join("refuse-init");
+            let script = format!(
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{}'
+  if [ -e '{}' ]; then
+    printf '%s\n' '{{"status":"error","message":"busy"}}'
+  else
+    printf '%s\n' '{{"status":"ok","data":{{"provider":"model-provider","protocol_version":"elastos.model-provider/v1","offers_ready":0}}}}'
+  fi
+  case "$line" in *'"op":"shutdown"'*) exit 0;; esac
+done
+"#,
+                requests.display(),
+                refusal.display()
+            );
+            crate::test_support::write_from_child(&binary, script, 0o700);
+            let bridge = Arc::new(
+                elastos_runtime::provider::ProviderBridge::spawn(
+                    &crate::test_support::fixture_executable(&binary),
+                    config.clone(),
+                )
+                .await
+                .unwrap(),
+            );
+            std::fs::write(&refusal, b"busy").unwrap();
+            let rejected = settle_pending_model_startup(
+                f.root.path(),
+                &bridge,
+                &registry,
+                &config,
+                worker.as_ref(),
+            )
+            .await;
+            assert!(rejected.is_err());
+            assert_eq!(std::fs::read_dir(&projection).unwrap().count(), 1);
+            assert!(
+                Inventory::open(f.root.path(), false)
+                    .unwrap()
+                    .load()
+                    .unwrap()
+                    == state
+            );
+            std::fs::remove_file(&refusal).unwrap();
+            let settled = settle_pending_model_startup(
+                f.root.path(),
+                &bridge,
+                &registry,
+                &config,
+                worker.as_ref(),
+            )
+            .await;
+            bridge.shutdown().await.unwrap();
+            settled.unwrap();
+            assert_eq!(std::fs::read_dir(&projection).unwrap().count(), 0);
+            let lines: Vec<serde_json::Value> = std::fs::read_to_string(requests)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(
+                lines[2]["config"]["extra"]["runtime_local_sockets"],
+                serde_json::json!({})
+            );
+            assert!(registry.sub_provider_schemes().await.is_empty());
+            assert!(Inventory::open(f.root.path(), false)
+                .unwrap()
+                .load()
+                .unwrap()
+                .retirement
+                .is_none());
+        }
+
+        #[tokio::test]
+        async fn r10_pending_retirement_pins_original_receipt_after_engine_upgrade() {
+            let f = retirement_fixture().await;
+            let inventory = Inventory::open(f.root.path(), false).unwrap();
+            let mut state = inventory.load().unwrap();
+            state.retirement = Some(ModelRetirement {
+                operation_id: f.pending.operation_id.clone(),
+                admission_id: f.old.operation_id.clone(),
+                phase: RetirementPhase::WithdrawalPending,
+                reclaim_principal: None,
+            });
+            inventory.save(&state).unwrap();
+            drop(inventory);
+            let activation = f.old.activation.as_ref().unwrap();
+            // Upgrade the installed engine descriptor while the recorded bundle
+            // remains available for private withdrawal recovery.
+            change_config(f.root.path(), |manifest| {
+                manifest["external"]["llama-server"]["platforms"]
+                    [crate::setup::detect_platform()]["checksum"] =
+                    serde_json::json!(format!("sha256:{}", "f".repeat(64)));
+            });
+            let registry = elastos_runtime::provider::ProviderRegistry::new();
+            let (config, _worker) = crate::api::model_provider_config(f.root.path(), &registry)
+                .await
+                .unwrap();
+            let id = activation.offer["id"].as_str().unwrap();
+            assert_eq!(
+                config.extra["runtime_engine_receipts"][id],
+                activation.engine_receipt_sha256
+            );
+            let mut wrong = activation.offer.clone();
+            wrong["adapter"]["engine"]["sha256"] =
+                serde_json::json!(format!("sha256:{}", "e".repeat(64)));
+            assert!(pending_model_retirement_receipt(f.root.path(), &wrong)
+                .unwrap()
+                .is_none());
+        }
+
+        fn projection_bytes(
+            root: &Path,
+        ) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+            std::fs::read_dir(root.join("providers/model-provider/admitted"))
+                .unwrap()
+                .map(|entry| {
+                    let path = entry.unwrap().path();
+                    let bytes = std::fs::read(&path).unwrap();
+                    (path, bytes)
+                })
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn r12_withdrawal_proposal_keeps_accepted_projection() {
+            let f = retirement_fixture().await;
+            let state = Inventory::open(f.root.path(), false)
+                .unwrap()
+                .load()
+                .unwrap();
+            let before = projection_bytes(f.root.path());
+            assert_eq!(before.len(), 1);
+            let retirement = ModelRetirement {
+                operation_id: f.pending.operation_id.clone(),
+                admission_id: f.old.admission_id.clone(),
+                phase: RetirementPhase::WithdrawalPending,
+                reclaim_principal: None,
+            };
+            let proposed = withdrawal_config(
+                f.root.path(),
+                &state,
+                &retirement,
+                &[f.old.activation.as_ref().unwrap().summary()],
+            )
+            .unwrap();
+            assert!(proposed.extra["offers"].as_array().unwrap().is_empty());
+            assert_eq!(projection_bytes(f.root.path()), before);
+        }
+
+        #[tokio::test]
+        async fn r9_preserved_and_withdrawal_offers_carry_receipt_pins() {
+            let f = retirement_fixture().await;
+            let state = Inventory::open(f.root.path(), false)
+                .unwrap()
+                .load()
+                .unwrap();
+            let live = vec![f.old.activation.as_ref().unwrap().summary()];
+            let retirement = ModelRetirement {
+                operation_id: f.pending.operation_id.clone(),
+                admission_id: f.pending.admission_id.clone(),
+                phase: RetirementPhase::WithdrawalPending,
+                reclaim_principal: None,
+            };
+            let withdrawn = withdrawal_config(f.root.path(), &state, &retirement, &live).unwrap();
+            let id = f.old.activation.as_ref().unwrap().offer["id"]
+                .as_str()
+                .unwrap();
+            assert!(withdrawn.extra["runtime_engine_receipts"][id]
+                .as_str()
+                .is_some());
+            let mut config = crate::api::model_provider_bridge_config(f.root.path()).unwrap();
+            config.extra["offers"] = serde_json::json!([]);
+            config.extra["runtime_admitted_offers"] = serde_json::json!([]);
+            config.extra["runtime_engine_receipts"] = serde_json::json!({});
+            preserve_active_model_offers(f.root.path(), &f.registry, &mut config)
+                .await
+                .unwrap();
+            assert_eq!(
+                config.extra["runtime_engine_receipts"][id],
+                withdrawn.extra["runtime_engine_receipts"][id]
+            );
+            assert!(config.extra["offers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|offer| offer["id"] == id));
         }
 
         #[tokio::test]
@@ -6676,6 +6990,7 @@ mod tests {
             f.model.busy.store(true, Ordering::Release);
             let path = admitted_weights(f.root.path(), &f.old.operation_id);
             let original = std::fs::read(&path).unwrap();
+            let projection_before = projection_bytes(f.root.path());
             let err = test_owner()
                 .invoke_fixture(
                     f.root.path(),
@@ -6704,6 +7019,7 @@ mod tests {
                 PreparationState::Admitted
             );
             assert_eq!(std::fs::read(&path).unwrap(), original);
+            assert_eq!(projection_bytes(f.root.path()), projection_before);
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7028,6 +7344,7 @@ mod tests {
         async fn model_retirement_failure_pins_exact_victim_until_withdrawal_and_removal() {
             for lost_reply in [false, true] {
                 let f = retirement_fixture().await;
+                let projection_before = projection_bytes(f.root.path());
                 f.model.busy.store(!lost_reply, Ordering::Release);
                 f.model.lose_reply.store(lost_reply, Ordering::Release);
                 let path = f.root.path().join(format!(
@@ -7058,6 +7375,7 @@ mod tests {
                 let retirement = state.retirement.clone().unwrap();
                 assert_eq!(retirement.admission_id, f.old.operation_id);
                 assert_eq!(retirement.phase, RetirementPhase::WithdrawalPending);
+                assert_eq!(projection_bytes(f.root.path()), projection_before);
                 assert_eq!(state.records[0], f.old);
                 assert_eq!(std::fs::read(&path).unwrap(), bytes);
                 assert!(
@@ -7190,7 +7508,8 @@ mod tests {
         #[tokio::test]
         #[ignore = "requires explicit ELASTOS_TEST_MODEL_PROVIDER_PATH; private startup retirement recovery"]
         async fn model_retirement_native_startup_withdraws_before_registration() {
-            let f = retirement_fixture().await;
+            let _heavy = crate::test_support::enter_heavy_test().await;
+            let f = Arc::new(retirement_fixture().await);
             f.model.busy.store(true, Ordering::Release);
             let worker = Inventory::open(f.root.path(), false)
                 .unwrap()
@@ -7218,15 +7537,30 @@ mod tests {
                 std::env::var_os("ELASTOS_TEST_MODEL_PROVIDER_PATH").unwrap(),
             );
             assert!(binary.is_absolute());
-            let bridge = elastos_runtime::provider::ProviderBridge::spawn(
-                &crate::test_support::fixture_executable(&binary),
-                config.clone(),
+            let bridge = Arc::new(
+                crate::test_support::on_provider_runtime(
+                    elastos_runtime::provider::ProviderBridge::spawn(
+                        &crate::test_support::fixture_executable(&binary),
+                        config.clone(),
+                    ),
+                )
+                .await
+                .unwrap(),
+            );
+            let settling = bridge.clone();
+            let dir_hold = f.clone();
+            _heavy.keep_until_released(dir_hold);
+            _heavy.on_release(async move {
+                settling.shutdown().await.expect("test provider cleanup");
+            });
+            let settled = settle_pending_model_startup(
+                f.root.path(),
+                &bridge,
+                &registry,
+                &config,
+                worker.as_ref(),
             )
-            .await
-            .unwrap();
-            let settled =
-                settle_pending_model_startup(f.root.path(), &bridge, &config, worker.as_ref())
-                    .await;
+            .await;
             let offers = bridge
                 .send_raw(&serde_json::json!({"op":"offers_list"}))
                 .await;
@@ -7324,6 +7658,19 @@ mod tests {
                 .register_sub_provider("model", model.clone())
                 .await
                 .unwrap();
+            crate::api::model_provider_config::publish_model_offer_projection(
+                root.path(),
+                &[serde_json::json!({"id":"accepted"})],
+            )
+            .unwrap();
+            let projection = root.path().join("providers/model-provider/admitted");
+            let accepted = std::fs::read_dir(&projection)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            let accepted_bytes = std::fs::read(&accepted).unwrap();
             let owner = test_owner();
             let prepared = owner
                 .invoke_fixture(
@@ -7340,6 +7687,8 @@ mod tests {
             let pending = load_operation(root.path(), operation).unwrap();
             assert_eq!(pending.state, PreparationState::Admitted);
             assert!(pending.activation_pending);
+            assert_eq!(std::fs::read(&accepted).unwrap(), accepted_bytes);
+            assert_eq!(std::fs::read_dir(&projection).unwrap().count(), 1);
             let reads = backend
                 .calls
                 .lock()
@@ -7897,7 +8246,7 @@ mod tests {
                     .unwrap()
                     .worker_lock()
                     .is_err());
-                let init = registry.refresh_local_model_configuration(&config);
+                let init = registry.refresh_local_model_configuration(&config, false);
                 let during_init = async {
                     let entered = tokio::time::timeout(
                         std::time::Duration::from_secs(5),
@@ -8038,6 +8387,7 @@ mod tests {
         #[tokio::test]
         #[ignore = "requires explicit ELASTOS_TEST_MODEL_PROVIDER_PATH; actual same-process Init refresh proof"]
         async fn model_refresh_real_provider_admission_uses_existing_init_and_slot() {
+            let _heavy = crate::test_support::enter_heavy_test().await;
             use elastos_runtime::provider::{CapsuleProvider, ProviderBridge};
             let binary = std::path::PathBuf::from(
                 std::env::var_os("ELASTOS_TEST_MODEL_PROVIDER_PATH")
@@ -8045,6 +8395,7 @@ mod tests {
             );
             assert!(binary.is_absolute());
             let (root, record, _, registry) = staged_fixture(now().unwrap(), true).await;
+            let root = Arc::new(root);
             let _engine = install_engine(root.path());
             let initial = crate::api::model_provider_bridge_config(root.path()).unwrap();
             assert_eq!(
@@ -8052,10 +8403,19 @@ mod tests {
                 root.path().canonicalize().unwrap()
             );
             let bridge = Arc::new(
-                ProviderBridge::spawn(&crate::test_support::fixture_executable(&binary), initial)
-                    .await
-                    .unwrap(),
+                crate::test_support::on_provider_runtime(ProviderBridge::spawn(
+                    &crate::test_support::fixture_executable(&binary),
+                    initial,
+                ))
+                .await
+                .unwrap(),
             );
+            let settling = bridge.clone();
+            let dir_hold = root.clone();
+            _heavy.keep_until_released(dir_hold);
+            _heavy.on_release(async move {
+                settling.shutdown().await.expect("test provider cleanup");
+            });
             registry
                 .register_sub_provider(
                     "model",
@@ -9118,6 +9478,7 @@ mod tests {
         #[tokio::test]
         #[ignore = "requires explicit ELASTOS_TEST_MODEL_PROVIDER_PATH; parent runs actual provider Init proof"]
         async fn model_startup_binding_real_model_provider_accepts_generated_init() {
+            let _heavy = crate::test_support::enter_heavy_test().await;
             use elastos_runtime::provider::ProviderBridge;
 
             let binary = std::path::PathBuf::from(
@@ -9126,6 +9487,7 @@ mod tests {
             );
             assert!(binary.is_absolute() && std::fs::symlink_metadata(&binary).unwrap().is_file());
             let (root, record, _, registry) = staged_fixture(now().unwrap(), true).await;
+            let root = Arc::new(root);
             admit(root.path(), &record);
             let _engine = install_engine(root.path());
             let mut actual = config(root.path());
@@ -9134,10 +9496,19 @@ mod tests {
                 .await
                 .unwrap();
             let id = actual.extra["offers"][0]["id"].clone();
-            let bridge =
-                ProviderBridge::spawn(&crate::test_support::fixture_executable(&binary), actual)
-                    .await
-                    .unwrap();
+            let bridge = crate::test_support::on_provider_runtime(ProviderBridge::spawn(
+                &crate::test_support::fixture_executable(&binary),
+                actual,
+            ))
+            .await
+            .unwrap();
+            let bridge = Arc::new(bridge);
+            let settling = bridge.clone();
+            let dir_hold = root.clone();
+            _heavy.keep_until_released(dir_hold);
+            _heavy.on_release(async move {
+                settling.shutdown().await.expect("test provider cleanup");
+            });
             drop(worker);
             let response = tokio::time::timeout(std::time::Duration::from_secs(10), async {
                 let status = bridge.send_raw(&serde_json::json!({"op":"status"})).await?;
@@ -9164,6 +9535,7 @@ mod tests {
         #[tokio::test]
         #[ignore = "requires explicit ELASTOS_TEST_MODEL_PROVIDER_PATH and /usr/bin/python3; isolated small process proof"]
         async fn model_startup_binding_real_provider_long_output_cancel_restart() {
+            let _heavy = crate::test_support::enter_heavy_test().await;
             use elastos_model_contract::{
                 model_input_hash, RuntimeAccessBinding, RuntimeCreateBinding,
                 RUNTIME_ACCESS_BINDING_SCHEMA, RUNTIME_CREATE_BINDING_SCHEMA,
@@ -9177,6 +9549,7 @@ mod tests {
             );
             assert!(binary.is_absolute() && std::fs::symlink_metadata(&binary).unwrap().is_file());
             let (root, record, backend, registry) = staged_fixture(now().unwrap(), true).await;
+            let root = Arc::new(root);
             admit(root.path(), &record);
             // Same verified receipt/path admission as the Init fixture; only the
             // engine's isolated HTTP response is deterministic, not model inference.
@@ -9229,13 +9602,19 @@ server.serve_forever()
             let policy = actual.extra["offers"][0]["policy"].clone();
             assert_eq!(policy["inline_output_bytes_limit"], 65536);
             let bridge = Arc::new(
-                ProviderBridge::spawn(
+                crate::test_support::on_provider_runtime(ProviderBridge::spawn(
                     &crate::test_support::fixture_executable(&binary),
                     actual.clone(),
-                )
+                ))
                 .await
                 .unwrap(),
             );
+            let settling = bridge.clone();
+            let dir_hold = root.clone();
+            _heavy.keep_until_released(dir_hold);
+            _heavy.on_release(async move {
+                settling.shutdown().await.expect("test provider cleanup");
+            });
             drop(worker);
             let active = bridge.clone();
             let mut task = tokio::spawn(async move {
@@ -9373,13 +9752,19 @@ server.serve_forever()
                     .unwrap();
             assert_eq!(restarted_config.extra, actual.extra);
             let restarted = Arc::new(
-                ProviderBridge::spawn(
+                crate::test_support::on_provider_runtime(ProviderBridge::spawn(
                     &crate::test_support::fixture_executable(&binary),
                     restarted_config,
-                )
+                ))
                 .await
                 .unwrap(),
             );
+            let settling = restarted.clone();
+            let dir_hold = root.clone();
+            _heavy.keep_until_released(dir_hold);
+            _heavy.on_release(async move {
+                settling.shutdown().await.expect("test provider cleanup");
+            });
             drop(worker);
             let mut results = Vec::new();
             for (request, expected) in replays {
@@ -9441,15 +9826,24 @@ server.serve_forever()
             )
             .await
             .unwrap();
-            let recovering = ProviderBridge::spawn(
-                &crate::test_support::fixture_executable(&binary),
-                recovery_config.clone(),
-            )
-            .await
-            .unwrap();
+            let recovering = Arc::new(
+                crate::test_support::on_provider_runtime(ProviderBridge::spawn(
+                    &crate::test_support::fixture_executable(&binary),
+                    recovery_config.clone(),
+                ))
+                .await
+                .unwrap(),
+            );
+            let settling = recovering.clone();
+            let dir_hold = root.clone();
+            _heavy.keep_until_released(dir_hold);
+            _heavy.on_release(async move {
+                settling.shutdown().await.expect("test provider cleanup");
+            });
             let withdrawal = settle_pending_model_startup(
                 root.path(),
                 &recovering,
+                &startup_registry,
                 &recovery_config,
                 worker.as_ref(),
             )
@@ -10560,6 +10954,7 @@ server.serve_forever()
         }
 
         async fn preparation_process_with_model(cold: bool, pinned: Option<PinnedModelProof>) {
+            let _heavy = crate::test_support::enter_heavy_test().await;
             use elastos_runtime::provider::{
                 BridgeProviderConfig, CapsuleProvider, ProviderBridge,
             };
@@ -10580,7 +10975,7 @@ server.serve_forever()
                     "ambient provider override differs from pinned fixture prerequisite"
                 );
             }
-            let root = tempfile::tempdir().unwrap();
+            let root = Arc::new(tempfile::tempdir().unwrap());
             let root_path = root.path().canonicalize().unwrap();
             let setup_started = Instant::now();
             // Fixed synthetic sizes only. This whole-buffer fixture is not a
@@ -10819,16 +11214,22 @@ server.serve_forever()
                 "last_used":now().unwrap(),"offline":true
             })).unwrap()).unwrap();
             let bridge = Arc::new(
-                ProviderBridge::spawn(
+                crate::test_support::on_provider_runtime(ProviderBridge::spawn(
                     &crate::test_support::fixture_executable(&native),
                     BridgeProviderConfig {
                         base_path: data.to_string_lossy().into_owned(),
                         ..Default::default()
                     },
-                )
+                ))
                 .await
                 .expect("real native provider Init"),
             );
+            let settling = bridge.clone();
+            let dir_hold = root.clone();
+            _heavy.keep_until_released(dir_hold);
+            _heavy.on_release(async move {
+                settling.shutdown().await.expect("test provider cleanup");
+            });
             let registry = Arc::new(elastos_runtime::provider::ProviderRegistry::new());
             let mut backend = PreparationBackend::new(files, cid.clone());
             backend.native = Some(Arc::new(CapsuleProvider::with_scheme(
@@ -10858,7 +11259,16 @@ server.serve_forever()
             let test_publisher_repo = publisher_repo.clone();
             let real_model = pinned.is_some();
             let pinned_model = pinned.as_ref().map(|p| (p.model, p.provider.clone()));
-            let model_children = Arc::new(Mutex::new(Vec::new()));
+            let model_children = Arc::new(Mutex::new(Vec::<Arc<ProviderBridge>>::new()));
+            let settling = model_children.clone();
+            let dir_hold = root.clone();
+            _heavy.on_release(async move {
+                let bridges = std::mem::take(&mut *settling.lock().unwrap());
+                for bridge in bridges {
+                    let _ = bridge.shutdown().await;
+                }
+                drop(dir_hold);
+            });
             let test_model_children = model_children.clone();
             let mut logs = vec![stdout.try_clone().unwrap(), stderr.try_clone().unwrap()];
             if let Some((_, out, err, _)) = &publisher {
@@ -11173,7 +11583,7 @@ server.serve_forever()
             drop(stdout);
             drop(stderr);
             drop(engine_cleanup);
-            let root_cleanup = root.close();
+            let root_cleanup = fs::remove_dir_all(root.path());
             if let Err(error) = shutdown {
                 cleanup_errors.push(format!("content provider shutdown: {error}"));
             }

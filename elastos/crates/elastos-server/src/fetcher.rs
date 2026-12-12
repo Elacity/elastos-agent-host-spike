@@ -16,7 +16,7 @@ pub struct LoopbackIpfsGatewayFetcher {
 impl LoopbackIpfsGatewayFetcher {
     pub fn new() -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: crate::tls_provider::reqwest_client(),
         }
     }
 }
