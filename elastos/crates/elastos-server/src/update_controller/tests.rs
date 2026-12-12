@@ -7481,7 +7481,7 @@ serde_json = { path = "../serde_json", features = ["preserve_order"] }
             .current_dir(root.path())
             .env("CARGO_TARGET_DIR", &target)
             .env("CARGO_BUILD_BUILD_DIR", &target)
-            .env_remove("RUSTUP_TOOLCHAIN")
+            .env("RUSTUP_TOOLCHAIN", "1.95.0")
             .env_remove("CARGO_BUILD_TARGET_DIR")
             .env_remove("CARGO_MAKEFLAGS")
             .env_remove("MAKEFLAGS")
