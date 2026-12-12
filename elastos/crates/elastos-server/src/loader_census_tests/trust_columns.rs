@@ -11,6 +11,7 @@ struct TrustColumn {
     function: &'static str,
     call: &'static str,
     class: &'static str,
+    checks: &'static str,
     trust_root: &'static str,
     verified_when: &'static str,
     evidence: String,
@@ -77,6 +78,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "start_approved_provider_bundle_within",
             call: concat!("ProviderBridge::spawn", "_confined"),
             class: "n/a",
+            checks: "signed bundle+closure+exact signed install grant+bound executable",
             trust_root: "publisher-did-signature+home-device-approval",
             verified_when: "at-every-start",
             evidence: "verify_approval(data_dir, &expected)".into(),
@@ -89,6 +91,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "launch",
             call: "libc::fexecve",
             class: "n/a",
+            checks: "admitted rights+bound executable+OS confinement",
             trust_root: "caller-pinned-checksum",
             verified_when: "at-every-start",
             evidence: ["libc::fexecve", "(executable_fd"].concat(),
@@ -99,6 +102,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "attach_home_terminal_shell_identity",
             call: "libc::fexecve",
             class: "other",
+            checks: "protected resolved path+held descriptor",
             trust_root: "OS-owned /etc/shells class",
             verified_when: "at-every-start",
             evidence: ["libc::", "fexecve("].concat(),
@@ -109,6 +113,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "attach_home_terminal_shell_identity",
             call: "libc::execve",
             class: "other",
+            checks: "protected resolved path+held descriptor",
             trust_root: "OS-owned /etc/shells class",
             verified_when: "at-every-start",
             evidence: ["libc::", "execve("].concat(),
@@ -121,6 +126,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "attach_std",
             call: "libc::fexecve",
             class: "n/a",
+            checks: "checksum",
             trust_root: "release-signature",
             verified_when: "at-every-start",
             evidence: ["libc::fexecve", "(fd, argv_ptrs"].concat(),
@@ -131,6 +137,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "spawn_command",
             call: "spawn()",
             class: "other",
+            checks: "CID+DID",
             trust_root: "release-signature",
             verified_when: "at-every-start",
             evidence: ["prepared.configure_", "command(&mut command)"].concat(),
@@ -144,6 +151,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "spawn_confined_model_linux",
             call: "command",
             class: "other",
+            checks: "admitted rights+checked directory+bound executable",
             trust_root: "release-signature",
             verified_when: "at-every-start",
             evidence: ["Self::spawn_model_", "checked(binary, config).await?"].concat(),
@@ -154,6 +162,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "spawn_confined_model",
             call: "command",
             class: "os-tool",
+            checks: "admitted rights+checked directory+bound executable",
             trust_root: "release-signature",
             verified_when: "at-every-start",
             evidence: [
@@ -168,27 +177,46 @@ fn columns() -> Vec<TrustColumn> {
             function: "spawn_confined_model_with_engine_bundle",
             call: "command",
             class: "os-tool",
+            checks: "admitted rights+checked directory+bound executable",
             trust_root: "release-signature",
             verified_when: "at-every-start",
             evidence: "retired direct /usr/bin/sandbox-exec route".into(),
             os_path: "/usr/bin/sandbox-exec",
         },
         TrustColumn {
-            file: "elastos-runtime/src/provider/bridge.rs", function: "spawn_with_owned_helpers", call: "command",
-            class: "other", trust_root: "release-signature", verified_when: "at-every-start",
-            evidence: ["Command::new", "(prepared.exec_path())"].concat(), os_path: "",
+            file: "elastos-runtime/src/provider/bridge.rs",
+            function: "spawn_with_owned_helpers",
+            call: "command",
+            class: "other",
+            checks: "CID+DID",
+            trust_root: "release-signature",
+            verified_when: "at-every-start",
+            evidence: ["Command::new", "(prepared.exec_path())"].concat(),
+            os_path: "",
         },
         TrustColumn {
-            file: "elastos-runtime/src/provider/bridge.rs", function: "spawn_with_timeouts", call: "command",
-            class: "other", trust_root: "release-signature", verified_when: "at-every-start",
-            evidence: ["Command::new", "(prepared.exec_path())"].concat(), os_path: "",
+            file: "elastos-runtime/src/provider/bridge.rs",
+            function: "spawn_with_timeouts",
+            call: "command",
+            class: "other",
+            checks: "CID+DID",
+            trust_root: "release-signature",
+            verified_when: "at-every-start",
+            evidence: ["Command::new", "(prepared.exec_path())"].concat(),
+            os_path: "",
         },
         // S1 accepts a CheckedExecutable supplied by Home. Its digest can be
         // caller-pinned; S1 has no installed release registration yet.
         TrustColumn {
-            file: "elastos-runtime/src/provider/bridge.rs", function: "spawn_path_allow_with", call: "confined start",
-            class: "n/a", trust_root: "caller-pinned-checksum", verified_when: "at-every-start",
-            evidence: ["super::os_entry::start_", "path_allow("].concat(), os_path: "",
+            file: "elastos-runtime/src/provider/bridge.rs",
+            function: "spawn_path_allow_with",
+            call: "confined start",
+            class: "n/a",
+            checks: "admitted rights+bound executable+OS confinement",
+            trust_root: "caller-pinned-checksum",
+            verified_when: "at-every-start",
+            evidence: ["super::os_entry::start_", "path_allow("].concat(),
+            os_path: "",
         },
         // C2 round 2 (6448d2257) moved Command::new(launcher) into
         // macos_sandbox_command. That function clears the environment and
@@ -199,6 +227,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "macos_sandbox_command",
             call: "command",
             class: "n/a",
+            checks: "none",
             trust_root: "none",
             verified_when: "never",
             evidence: ["Command::new", "(launcher)"].concat(),
@@ -212,6 +241,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "macos_launch",
             call: "spawn()",
             class: "n/a",
+            checks: "checked storage+Seatbelt profile",
             trust_root: "none",
             verified_when: "never",
             evidence: [".spa", "wn()"].concat(),
@@ -226,6 +256,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "macos_start",
             call: "command",
             class: "n/a",
+            checks: "none",
             trust_root: "none",
             verified_when: "never",
             evidence: ["Command::new", "(&watch_binary)"].concat(),
@@ -236,6 +267,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "macos_start",
             call: "spawn()",
             class: "n/a",
+            checks: "none",
             trust_root: "none",
             verified_when: "never",
             evidence: "let watch_copy = CheckedExecutable::pinned(&runtime, &pin)?".into(),
@@ -251,6 +283,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "watch",
             call: "command",
             class: "n/a",
+            checks: "none",
             trust_root: "none",
             verified_when: "never",
             evidence: ["Command::new(\"/usr", "/bin/sandbox-exec\")"].concat(),
@@ -261,6 +294,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "verify_agent_host",
             call: "release capsule",
             class: "n/a",
+            checks: "CID+DID+closure",
             trust_root: "release-signature",
             verified_when: "at-every-start",
             evidence: ["verify_installed", "_release_capsule("].concat(),
@@ -271,6 +305,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "ensure_home_target_package",
             call: "Home install",
             class: "n/a",
+            checks: "CID+DID+closure",
             trust_root: "components-json-in-data-dir",
             verified_when: "at-every-start",
             evidence: ["ensure_capsule_compo", "nent_for_home_launch("].concat(),
@@ -281,6 +316,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "start_home_terminal_session",
             call: "command",
             class: "other",
+            checks: "admitted Runtime or OS-owned shell",
             trust_root: "release-signature or OS-owned /etc/shells class",
             verified_when: "at-every-start",
             evidence: ["attach_home_terminal_", "shell(program, &mut command)"].concat(),
@@ -291,6 +327,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "start_home_terminal_session",
             call: "spawn()",
             class: "other",
+            checks: "admitted Runtime or OS-owned shell",
             trust_root: "release-signature or OS-owned /etc/shells class",
             verified_when: "at-every-start",
             evidence: ["attach_home_terminal_", "shell(program, &mut command)"].concat(),
@@ -301,6 +338,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "detect_advertisable_ips",
             call: "command",
             class: "other",
+            checks: "none",
             trust_root: "none",
             verified_when: "never",
             evidence: ["Command::new", "(\"hostname\")"].concat(),
@@ -311,6 +349,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "cargo",
             call: "command",
             class: "other",
+            checks: "none",
             trust_root: "none",
             verified_when: "never",
             evidence: ["Command::new", "(\"cargo\")"].concat(),
@@ -321,6 +360,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "rustc_sysroot",
             call: "command",
             class: "other",
+            checks: "none",
             trust_root: "none",
             verified_when: "never",
             evidence: ["Command::new", "(\"rustc\")"].concat(),
@@ -331,6 +371,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "start_carrier_node_with_network",
             call: "spawn()",
             class: "other",
+            checks: "none",
             trust_root: "none",
             verified_when: "never",
             evidence: [".spa", "wn()"].concat(),
@@ -341,6 +382,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "send_raw_blocking",
             call: "spawn()",
             class: "release-component",
+            checks: "checksum",
             trust_root: "release-signature",
             verified_when: "at-every-start",
             evidence: ["self.s", "pawn()?"].concat(),
@@ -351,6 +393,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "spawn",
             call: "command",
             class: "release-component",
+            checks: "checksum",
             trust_root: "release-signature",
             verified_when: "at-every-start",
             evidence: ["Command::new(prepared", ".exec_path())"].concat(),
@@ -361,6 +404,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "spawn",
             call: "spawn()",
             class: "release-component",
+            checks: "checksum",
             trust_root: "release-signature",
             verified_when: "at-every-start",
             evidence: ["Command::new(prepared", ".exec_path())"].concat(),
@@ -371,6 +415,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "spawn",
             call: "release capsule",
             class: "release-component",
+            checks: "CID+DID+closure",
             trust_root: "release-signature",
             verified_when: "at-every-start",
             evidence: ["verify_installed_release_", "capsule("].concat(),
@@ -381,6 +426,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "init_component_capsule_in",
             call: "command",
             class: "other",
+            checks: "none",
             trust_root: "none",
             verified_when: "never",
             evidence: ["Command::new", "(\"rustc\")"].concat(),
@@ -391,6 +437,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "return_to_home_if_requested",
             call: "command",
             class: "own-binary",
+            checks: super::own_command_checks(),
             trust_root: own_command_trust_root(),
             verified_when: own_command_verified_when(),
             evidence: ["Command::ne", "w(prepared.exec_path())"].concat(),
@@ -401,6 +448,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "register_installed_ipfs_provider",
             call: "ProviderBridge::spawn",
             class: "n/a",
+            checks: "checksum",
             trust_root: "components-json-in-data-dir",
             verified_when: "at-every-start",
             evidence: ["ProviderBr", "idge::spawn"].concat(),
@@ -411,6 +459,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "run_action",
             call: "command",
             class: "own-binary",
+            checks: super::own_command_checks(),
             trust_root: own_command_trust_root(),
             verified_when: own_command_verified_when(),
             evidence: ["Command::ne", "w(prepared.exec_path())"].concat(),
@@ -421,6 +470,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "run_capsule_action",
             call: "command",
             class: "own-binary",
+            checks: super::own_command_checks(),
             trust_root: own_command_trust_root(),
             verified_when: own_command_verified_when(),
             evidence: ["Command::ne", "w(prepared.exec_path())"].concat(),
@@ -431,6 +481,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "run_home_cli_renderer",
             call: "command",
             class: "release-component",
+            checks: "none",
             trust_root: "release-signature",
             verified_when: "at-every-start",
             evidence: ["Command::ne", "w(prepared.exec_path())"].concat(),
@@ -441,6 +492,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "get_content_registry_with_local_ipfs_backend",
             call: "ProviderBridge::spawn",
             class: "n/a",
+            checks: "checksum",
             trust_root: "components-json-in-data-dir",
             verified_when: "at-every-start",
             evidence: ["ProviderBr", "idge::spawn"].concat(),
@@ -451,6 +503,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "get_operator_ipfs_bridge",
             call: "ProviderBridge::spawn",
             class: "n/a",
+            checks: "checksum",
             trust_root: "components-json-in-data-dir",
             verified_when: "at-every-start",
             evidence: ["ProviderBr", "idge::spawn"].concat(),
@@ -461,6 +514,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "get_tunnel_bridge",
             call: "ProviderBridge::spawn",
             class: "n/a",
+            checks: "checksum",
             trust_root: "components-json-in-data-dir",
             verified_when: "at-every-start",
             evidence: ["ProviderBr", "idge::spawn"].concat(),
@@ -471,6 +525,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "open_browser",
             call: "command",
             class: "other",
+            checks: "none",
             trust_root: "none",
             verified_when: "never",
             evidence: ["Command:", ":new(cmd)"].concat(),
@@ -481,6 +536,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "open_browser",
             call: "spawn()",
             class: "other",
+            checks: "none",
             trust_root: "none",
             verified_when: "never",
             evidence: ["Command:", ":new(cmd)"].concat(),
@@ -491,6 +547,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "serve_web_capsule",
             call: "spawn()",
             class: "release-component",
+            checks: "checksum",
             trust_root: "release-signature",
             verified_when: "at-every-start",
             evidence: ["find_installed_prov", "ider_binary(\"shell\")"].concat(),
@@ -501,6 +558,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "start_and_fill",
             call: "bundle start",
             class: "n/a",
+            checks: "CID+DID+closure",
             trust_root: "staged-cid",
             verified_when: "at-stage-and-start",
             evidence: [".start_b", "y_bundle("].concat(),
@@ -513,6 +571,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "provision_custody_node_with_installed_provider",
             call: "command",
             class: "release-component",
+            checks: "checksum",
             trust_root: "release-signature",
             verified_when: "at-every-start",
             evidence: ["Command::n", "ew(prepared.exec_path())"].concat(),
@@ -523,6 +582,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "provision_custody_node_with_installed_provider",
             call: "spawn()",
             class: "release-component",
+            checks: "checksum",
             trust_root: "release-signature",
             verified_when: "at-every-start",
             evidence: ["Command::n", "ew(prepared.exec_path())"].concat(),
@@ -537,6 +597,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "spawn_custody_provider",
             call: "ProviderBridge::spawn",
             class: "n/a",
+            checks: "checksum",
             trust_root: "none",
             verified_when: "never",
             evidence: ["ProviderBr", "idge::spawn; verified via setup_server_infrastructure_impl through start_custody_provider_at_boot; not verified via ProviderPlane::register through register_custody_host_provider"].concat(),
@@ -547,6 +608,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "register_protect_provider",
             call: "ProviderBridge::spawn",
             class: "n/a",
+            checks: "checksum",
             trust_root: "components-json-in-data-dir",
             verified_when: "at-every-start",
             evidence: ["ProviderBr", "idge::spawn"].concat(),
@@ -557,6 +619,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "register_protected_content_decrypt_provider",
             call: "ProviderBridge::spawn",
             class: "n/a",
+            checks: "checksum",
             trust_root: "components-json-in-data-dir",
             verified_when: "at-every-start",
             evidence: ["ProviderBr", "idge::spawn"].concat(),
@@ -569,6 +632,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "launch_public_provider",
             call: "ProviderBridge::spawn",
             class: "n/a",
+            checks: "checksum",
             trust_root: "components-json-in-data-dir",
             verified_when: "at-every-start",
             evidence: ["provider::ProviderBr", "idge::spawn"].concat(),
@@ -579,6 +643,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "run_publish_release",
             call: "command",
             class: "other",
+            checks: "none",
             trust_root: "none",
             verified_when: "never",
             evidence: ["Command::n", "ew(\"bash\")"].concat(),
@@ -589,6 +654,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "run_signed_publication",
             call: "command",
             class: "other",
+            checks: "none",
             trust_root: "none",
             verified_when: "never",
             evidence: ["Command::n", "ew(\"bash\")"].concat(),
@@ -598,20 +664,22 @@ fn columns() -> Vec<TrustColumn> {
             file: "elastos-server/src/publish.rs",
             function: "start",
             call: "command",
-            class: "other",
-            trust_root: "none",
-            verified_when: "never",
-            evidence: ["Command::ne", "w(provider)"].concat(),
+            class: "release-component",
+            checks: "checksum",
+            trust_root: "release-signature",
+            verified_when: "at-every-start",
+            evidence: ["Command::new", "(prepared.exec_path())"].concat(),
             os_path: "",
         },
         TrustColumn {
             file: "elastos-server/src/publish.rs",
             function: "start",
             call: "spawn()",
-            class: "other",
-            trust_root: "none",
-            verified_when: "never",
-            evidence: ["Command::ne", "w(provider)"].concat(),
+            class: "release-component",
+            checks: "checksum",
+            trust_root: "release-signature",
+            verified_when: "at-every-start",
+            evidence: ["prepared.attach_tokio", "(&mut command, false)?"].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -619,6 +687,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "validate_publish_inputs",
             call: "command",
             class: "other",
+            checks: "none",
             trust_root: "none",
             verified_when: "never",
             evidence: ["Command::ne", "w(\"python3\")"].concat(),
@@ -629,6 +698,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "resolve_capsule_dir",
             call: "content import",
             class: "n/a",
+            checks: "CID",
             trust_root: "content-cid",
             verified_when: "at-every-start",
             evidence: ["prepare_capsule_fro", "m_content_provider("].concat(),
@@ -639,6 +709,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "begin_stored_bundle",
             call: "bundle start",
             class: "n/a",
+            checks: "CID+DID+closure",
             trust_root: "staged-cid",
             verified_when: "at-stage-and-start",
             evidence: [".run_b", "y_bundle(data_dir, cid"].concat(),
@@ -649,6 +720,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "run_staged_component",
             call: "staged folder start",
             class: "n/a",
+            checks: "CID+DID+closure",
             trust_root: "staged-cid",
             verified_when: "at-stage-and-start",
             evidence: ["::run_staged", "_folder("].concat(),
@@ -659,6 +731,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "run_by_bundle_observed",
             call: "bundle start",
             class: "n/a",
+            checks: "CID+DID+closure",
             trust_root: "staged-cid",
             verified_when: "at-stage-and-start",
             evidence: [".start_b", "y_bundle("].concat(),
@@ -669,6 +742,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "run_local_admitted_mode",
             call: "folder start",
             class: "n/a",
+            checks: "none",
             trust_root: "none",
             verified_when: "never",
             evidence: [".run_s", "igner("].concat(),
@@ -679,6 +753,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "run_local_with_signer",
             call: "folder start",
             class: "n/a",
+            checks: "none",
             trust_root: "none",
             verified_when: "never",
             evidence: [".run_s", "igner("].concat(),
@@ -689,6 +764,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "load_dev_unsigned_component",
             call: "component.load_admitted",
             class: "n/a",
+            checks: "none",
             trust_root: "none",
             verified_when: "never",
             evidence: ["component.l", "oad_admitted"].concat(),
@@ -699,6 +775,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "run_signer",
             call: "component.load_admitted",
             class: "n/a",
+            checks: "CID+DID+closure",
             trust_root: "staged-cid",
             verified_when: "at-stage-and-start",
             evidence: ["component.l", "oad_admitted"].concat(),
@@ -709,6 +786,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "run_signer",
             call: "provider.load",
             class: "n/a",
+            checks: "none",
             trust_root: "none",
             verified_when: "never",
             evidence: ["provid", "er.load"].concat(),
@@ -719,6 +797,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "start_by_bundle",
             call: "component.load_admitted",
             class: "n/a",
+            checks: "CID+DID+closure",
             trust_root: "staged-cid",
             verified_when: "at-stage-and-start",
             evidence: ["component.l", "oad_admitted"].concat(),
@@ -729,6 +808,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "start_by_bundle",
             call: "component.load_admitted_sealed",
             class: "n/a",
+            checks: "CID+DID+closure",
             trust_root: "staged-cid",
             verified_when: "at-stage-and-start",
             evidence: ["component.load_", "admitted_sealed"].concat(),
@@ -739,6 +819,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "start_loaded",
             call: "provider.start",
             class: "n/a",
+            checks: "none",
             trust_root: "none",
             verified_when: "never",
             evidence: ["provide", "r.start"].concat(),
@@ -749,6 +830,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "start_local_with_signer",
             call: "folder start",
             class: "n/a",
+            checks: "none",
             trust_root: "none",
             verified_when: "never",
             evidence: [".run_s", "igner("].concat(),
@@ -759,6 +841,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "verify_capsule_signature",
             call: "release capsule",
             class: "n/a",
+            checks: "CID+DID+closure",
             trust_root: "publisher-did-signature",
             verified_when: "at-every-start",
             evidence: ["verify_installed", "_release_capsule("].concat(),
@@ -769,6 +852,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "watch_activation",
             call: "component.start_resident",
             class: "n/a",
+            checks: "none",
             trust_root: "none",
             verified_when: "never",
             evidence: ["component.st", "art_resident"].concat(),
@@ -779,6 +863,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "current_process_child_pids",
             call: "command",
             class: "other",
+            checks: "none",
             trust_root: "none",
             verified_when: "never",
             evidence: ["Command::", "new(\"ps\")"].concat(),
@@ -789,6 +874,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "ensure_managed_runtime",
             call: "command",
             class: "own-binary",
+            checks: super::managed_runtime_checks(),
             trust_root: managed_runtime_trust_root(),
             verified_when: managed_runtime_verified_when(),
             evidence: ["Command::ne", "w(prepared.exec_path())"].concat(),
@@ -799,6 +885,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "ensure_managed_runtime",
             call: "spawn()",
             class: "own-binary",
+            checks: super::managed_runtime_checks(),
             trust_root: managed_runtime_trust_root(),
             verified_when: managed_runtime_verified_when(),
             evidence: ["Command::ne", "w(prepared.exec_path())"].concat(),
@@ -809,6 +896,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "process_env_contains_runtime_kind",
             call: "command",
             class: "other",
+            checks: "none",
             trust_root: "none",
             verified_when: "never",
             evidence: ["Command::", "new(\"ps\")"].concat(),
@@ -819,6 +907,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "run_serve",
             call: "content import",
             class: "n/a",
+            checks: "CID",
             trust_root: "content-cid",
             verified_when: "at-every-start",
             evidence: ["prepare_capsule_fro", "m_content_provider("].concat(),
@@ -829,6 +918,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "run_serve",
             call: "spawn()",
             class: "release-component",
+            checks: "checksum",
             trust_root: "release-signature",
             verified_when: "at-every-start",
             evidence: ["find_installed_prov", "ider_binary(\"shell\")"].concat(),
@@ -839,6 +929,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "load_serve_microvm",
             call: "provider.load",
             class: "n/a",
+            checks: "none",
             trust_root: "none",
             verified_when: "never",
             evidence: [".load(capsule_", "dir, manifest)"].concat(),
@@ -849,6 +940,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "run_serve",
             call: "vm_provider.start",
             class: "n/a",
+            checks: "none",
             trust_root: "none",
             verified_when: "never",
             evidence: [".start(", "&handle)"].concat(),
@@ -859,6 +951,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "shell_capsule_command",
             call: "command",
             class: "other",
+            checks: "none",
             trust_root: "none",
             verified_when: "never",
             evidence: ["Command::new", "(shell_path)"].concat(),
@@ -869,6 +962,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "register_availability_provider_plane",
             call: "ProviderBridge::spawn",
             class: "n/a",
+            checks: "checksum",
             trust_root: "none",
             verified_when: "never",
             evidence: ["ProviderBr", "idge::spawn; verified via setup_server_infrastructure_impl; not verified via ProviderPlane::register"].concat(),
@@ -883,6 +977,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "spawn_allow_listed_provider",
             call: "ProviderBridge::spawn",
             class: "n/a",
+            checks: "admitted rights+checked directory+bound executable",
             trust_root: "release-signature",
             verified_when: "at-every-start",
             evidence: ["ProviderBr", "idge::spawn"].concat(),
@@ -896,6 +991,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "restart_once",
             call: "ProviderBridge::spawn",
             class: "n/a",
+            checks: "admitted rights+checked directory+bound executable",
             trust_root: "release-signature",
             verified_when: "at-every-start",
             evidence: ["ProviderBr", "idge::spawn"].concat(),
@@ -907,6 +1003,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "register_chain_provider_plane",
             call: "ProviderBridge::spawn",
             class: "n/a",
+            checks: "checksum",
             trust_root: "release-signature",
             verified_when: "at-every-start",
             evidence: ["ProviderBr", "idge::spawn"].concat(),
@@ -917,6 +1014,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "register_ipfs_provider_plane_with_role",
             call: "ProviderBridge::spawn",
             class: "n/a",
+            checks: "checksum",
             trust_root: "none",
             verified_when: "never",
             evidence: ["ProviderBr", "idge::spawn; verified via setup_server_infrastructure_impl; not verified via register_ipfs_provider_plane through ProviderPlane::register"].concat(),
@@ -927,6 +1025,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "setup_server_infrastructure_impl",
             call: "ProviderBridge::spawn",
             class: "n/a",
+            checks: "checksum",
             trust_root: "components-json-in-data-dir",
             verified_when: "at-every-start",
             evidence: ["ProviderBr", "idge::spawn"].concat(),
@@ -940,6 +1039,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "start_did_provider",
             call: concat!("ProviderBridge::spawn", "_confined"),
             class: "n/a",
+            checks: "admitted binary+OS gate+confined storage",
             trust_root: "release-signature",
             verified_when: "at-every-start",
             evidence: ["ProviderBridge::", "spawn_confined("].concat(),
@@ -950,6 +1050,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "start_wallet_provider",
             call: concat!("ProviderBridge::spawn", "_confined"),
             class: "n/a",
+            checks: "admitted binary+OS gate+confined storage",
             trust_root: "release-signature",
             verified_when: "at-every-start",
             evidence: ["ProviderBridge::", "spawn_confined("].concat(),
@@ -963,6 +1064,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "spawn_browser_local_exit",
             call: "command",
             class: "other",
+            checks: "checksum",
             trust_root: "release-signature",
             verified_when: "at-every-start",
             evidence: ["Command::n", "ew(prepared.exec_path())"].concat(),
@@ -973,6 +1075,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "spawn_browser_local_exit",
             call: "spawn()",
             class: "other",
+            checks: "checksum",
             trust_root: "release-signature",
             verified_when: "at-every-start",
             evidence: ["Command::n", "ew(prepared.exec_path())"].concat(),
@@ -983,6 +1086,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "ensure_browser_vm_image_in_context_for_platform",
             call: "component install",
             class: "n/a",
+            checks: "CID+DID",
             trust_root: "release-signature or source Home dev-pinned image",
             verified_when: "at-every-start",
             evidence: "admit_installed_components(data_dir, context)?".into(),
@@ -993,6 +1097,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "ensure_capsule_component_for_home_launch",
             call: "component install",
             class: "n/a",
+            checks: "CID+DID+closure",
             trust_root: "release-signature",
             verified_when: "at-install-only",
             evidence: ["download_", "component("].concat(),
@@ -1003,6 +1108,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "ensure_component_capsule_metadata",
             call: "component install",
             class: "n/a",
+            checks: "CID+DID+closure",
             trust_root: "release-signature",
             verified_when: "at-install-only",
             evidence: ["download_", "component("].concat(),
@@ -1013,6 +1119,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "prepare_selected_component_prerequisites",
             call: "component install",
             class: "n/a",
+            checks: "CID+DID+closure",
             trust_root: "release-signature",
             verified_when: "at-install-only",
             evidence: ["download_", "component("].concat(),
@@ -1023,6 +1130,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "probe_arm64_model_engine",
             call: "command",
             class: "other",
+            checks: "checksum",
             trust_root: "release-signature",
             verified_when: "at-every-start",
             evidence: ["Command::n", "ew(prepared.exec_path())"].concat(),
@@ -1033,6 +1141,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "probe_arm64_model_engine",
             call: "spawn()",
             class: "other",
+            checks: "checksum",
             trust_root: "release-signature",
             verified_when: "at-every-start",
             evidence: ["Command::n", "ew(prepared.exec_path())"].concat(),
@@ -1043,6 +1152,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "refresh_support",
             call: "component install",
             class: "n/a",
+            checks: "CID+DID+closure",
             trust_root: "release-signature",
             verified_when: "at-install-only",
             evidence: ["download_", "component("].concat(),
@@ -1053,6 +1163,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "run_with_data_dir",
             call: "component install",
             class: "n/a",
+            checks: "CID+DID+closure",
             trust_root: "release-signature",
             verified_when: "at-install-only",
             evidence: ["download_", "component("].concat(),
@@ -1063,6 +1174,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "ensure_host_components",
             call: "component install",
             class: "n/a",
+            checks: "CID+DID",
             trust_root: "release-signature",
             verified_when: "at-install-only",
             evidence: ["download_", "component("].concat(),
@@ -1073,6 +1185,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "generate_with_migration",
             call: "command",
             class: "other",
+            checks: "checksum",
             trust_root: "release-signature",
             verified_when: "at-every-start",
             evidence: ["Command::n", "ew(prepared.exec_path())"].concat(),
@@ -1083,6 +1196,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "generate_with_migration",
             call: "spawn()",
             class: "other",
+            checks: "checksum",
             trust_root: "release-signature",
             verified_when: "at-every-start",
             evidence: ["Command::n", "ew(prepared.exec_path())"].concat(),
@@ -1093,6 +1207,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "probe_native_host",
             call: "command",
             class: "other",
+            checks: "checksum",
             trust_root: "release-signature",
             verified_when: "at-every-start",
             evidence: ["Command::n", "ew(prepared.exec_path())"].concat(),
@@ -1103,6 +1218,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "probe_native_host",
             call: "spawn()",
             class: "other",
+            checks: "checksum",
             trust_root: "release-signature",
             verified_when: "at-every-start",
             evidence: ["Command::n", "ew(prepared.exec_path())"].concat(),
@@ -1113,6 +1229,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "enable",
             call: "command",
             class: "os-tool",
+            checks: "none",
             trust_root: "none",
             verified_when: "never",
             evidence: ["Command::new(", "\"/usr/bin/id\")"].concat(),
@@ -1123,6 +1240,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "run_host_command",
             call: "command",
             class: "other",
+            checks: "none",
             trust_root: "none",
             verified_when: "never",
             evidence: ["Command::n", "ew(program)"].concat(),
@@ -1133,6 +1251,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "run_host_command",
             call: "spawn()",
             class: "other",
+            checks: "none",
             trust_root: "none",
             verified_when: "never",
             evidence: ["Command::n", "ew(program)"].concat(),
@@ -1143,6 +1262,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "run_open",
             call: "content import",
             class: "n/a",
+            checks: "CID",
             trust_root: "content-cid",
             verified_when: "at-every-start",
             evidence: ["prepare_capsule_fro", "m_content_provider("].concat(),
@@ -1153,6 +1273,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "get_site_bridge",
             call: "ProviderBridge::spawn",
             class: "n/a",
+            checks: "checksum",
             trust_root: "components-json-in-data-dir",
             verified_when: "at-every-start",
             evidence: ["ProviderBr", "idge::spawn"].concat(),
@@ -1163,6 +1284,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "get_tunnel_bridge",
             call: "ProviderBridge::spawn",
             class: "n/a",
+            checks: "checksum",
             trust_root: "components-json-in-data-dir",
             verified_when: "at-every-start",
             evidence: ["ProviderBr", "idge::spawn"].concat(),
@@ -1173,6 +1295,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "run_staged_folder",
             call: "bundle start",
             class: "n/a",
+            checks: "CID+DID+closure",
             trust_root: "staged-cid",
             verified_when: "at-stage-and-start",
             evidence: ["runtime.run_b", "y_bundle(data_dir, &cid"].concat(),
@@ -1183,6 +1306,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "stage_bundle",
             call: "signed stage",
             class: "n/a",
+            checks: "CID+DID+closure",
             trust_root: "publisher-did-signature",
             verified_when: "at-stage-and-start",
             evidence: ["stage_bundl", "e_observed("].concat(),
@@ -1193,6 +1317,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "handle_request",
             call: "launch_capsule",
             class: "n/a",
+            checks: "CID+DID+closure",
             trust_root: "release-signature",
             verified_when: "at-every-start",
             evidence: ["launch_", "capsule"].concat(),
@@ -1203,6 +1328,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "launch_capsule",
             call: "vm.start",
             class: "n/a",
+            checks: "CID+DID+closure",
             trust_root: "release-signature",
             verified_when: "at-every-start",
             evidence: ["admit_installed_release_", "capsule("].concat(),
@@ -1213,6 +1339,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "verify_installed_binary_version",
             call: "command",
             class: "other",
+            checks: "checksum",
             trust_root: own_command_trust_root(),
             verified_when: update_runtime_verified_when(),
             evidence: ["Command::new(", "prepared.exec_path())"].concat(),
@@ -1223,6 +1350,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "verify_installed_binary_version",
             call: "spawn()",
             class: "other",
+            checks: "checksum",
             trust_root: own_command_trust_root(),
             verified_when: update_runtime_verified_when(),
             evidence: ["Command::new(", "prepared.exec_path())"].concat(),
@@ -1233,6 +1361,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "command",
             call: "command",
             class: "other",
+            checks: "checksum",
             trust_root: own_command_trust_root(),
             verified_when: update_runtime_verified_when(),
             evidence: ["Command::n", "ew(binary)"].concat(),
@@ -1243,6 +1372,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "exec_controller",
             call: "command",
             class: "other",
+            checks: "checksum",
             trust_root: own_command_trust_root(),
             verified_when: update_runtime_verified_when(),
             evidence: ["Command::new(", "prepared.exec_path())"].concat(),
@@ -1253,6 +1383,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "spawn_inner",
             call: "spawn()",
             class: "other",
+            checks: "checksum",
             trust_root: own_command_trust_root(),
             verified_when: update_runtime_verified_when(),
             evidence: ["held.attach_", "tokio(command, true)"].concat(),
@@ -1263,6 +1394,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "spawn_webspace_bridge",
             call: "ProviderBridge::spawn",
             class: "n/a",
+            checks: "checksum",
             trust_root: "components-json-in-data-dir",
             verified_when: "at-every-start",
             evidence: ["ProviderBr", "idge::spawn"].concat(),
@@ -1273,6 +1405,7 @@ fn columns() -> Vec<TrustColumn> {
             function: "run",
             call: "release install",
             class: "n/a",
+            checks: "CID+DID",
             trust_root: "release-signature",
             verified_when: "at-install-only",
             evidence: ["install_", "release("].concat(),
@@ -1292,6 +1425,13 @@ fn columns() -> Vec<TrustColumn> {
                 "os-tool"
             } else {
                 "release-component"
+            },
+            checks: if backend {
+                "none"
+            } else if fixed {
+                "fixed OS-tool: absolute path, no search"
+            } else {
+                "checksum"
             },
             trust_root: if backend {
                 "none"
@@ -1327,6 +1467,7 @@ fn columns() -> Vec<TrustColumn> {
         function: "start",
         call: "vm.start",
         class: "n/a",
+        checks: "checksum",
         trust_root: "publisher-did-signature",
         verified_when: "at-every-start",
         evidence: ".start(; signed release executable_checksum; verify_at_spawn; bound command"
@@ -1338,6 +1479,7 @@ fn columns() -> Vec<TrustColumn> {
         function: "start",
         call: "spawn()",
         class: "release-component",
+        checks: "checksum",
         trust_root: "publisher-did-signature",
         verified_when: "at-every-start",
         evidence: ".spawn(); signed release executable_checksum; verify_at_spawn; bound command"
@@ -1349,6 +1491,7 @@ fn columns() -> Vec<TrustColumn> {
         function: "spawn_gated",
         call: "spawn()",
         class: "other",
+        checks: "none",
         trust_root: "per-command-release-or-fixed-os-tool",
         verified_when: "before-command-spawn",
         evidence: ".spawn(); checked helper commands and fixed OS tools share the fork gate".into(),
@@ -1359,6 +1502,7 @@ fn columns() -> Vec<TrustColumn> {
         function: "run",
         call: "start_provider.start",
         class: "n/a",
+        checks: "none",
         trust_root: "platform-vm-entry",
         verified_when: "platform-vm-entry",
         evidence: ".start(; Linux crosvm checked at command construction; macOS enters Virtualization.framework"
@@ -1370,6 +1514,7 @@ fn columns() -> Vec<TrustColumn> {
         function: "start",
         call: "vm.start",
         class: "n/a",
+        checks: "none",
         trust_root: "platform-vm-entry",
         verified_when: "platform-vm-entry",
         evidence: ".start(; Linux crosvm checked at command construction; macOS enters Virtualization.framework"
@@ -1715,6 +1860,78 @@ fn assert_caller_paths(sources: &BTreeMap<String, String>) {
             path.row_function
         );
     }
+}
+
+#[test]
+fn census_checks_match_every_trust_column() {
+    let columns = columns();
+    for row in rows() {
+        let key = (row.file, row.function, row.call.as_str());
+        let column = columns
+            .iter()
+            .find(|column| (column.file, column.function, column.call) == key)
+            .expect("census row needs a trust column");
+        assert_eq!(
+            row.checks, column.checks,
+            "census checks differ from trust column: {key:?}"
+        );
+        if column.class == "release-component" {
+            // The Home renderer receives an already verified executable from
+            // its caller; its local row records no additional check.
+            // Carrier spawn's capsule row admits the installed release closure.
+            // VM helper executables and crosvm's spawn pin a publisher DID
+            // signature. Every other release component pins the release signature.
+            let (checks, trust_root) = if (column.file, column.function)
+                == ("elastos-server/src/home_cmd.rs", "run_home_cli_renderer")
+            {
+                ("none", "release-signature")
+            } else if (column.file, column.function, column.call)
+                == (
+                    "elastos-server/src/carrier_service.rs",
+                    "spawn",
+                    "release capsule",
+                )
+            {
+                ("CID+DID+closure", "release-signature")
+            } else if column.file.starts_with("elastos-crosvm/")
+                || column.file.starts_with("elastos-vz/")
+            {
+                ("checksum", "publisher-did-signature")
+            } else {
+                ("checksum", "release-signature")
+            };
+            assert_eq!(
+                (column.checks, column.trust_root, column.verified_when),
+                (checks, trust_root, "at-every-start"),
+                "release component lost its signed start check: {key:?}"
+            );
+        }
+    }
+}
+
+// Shell starts sit outside the Rust source census. This row names the
+// key-free preparation exception explicitly: the isolated coordinator has
+// public native inputs before signing, receives no keys and publishes no head.
+// Signed publication instead uses PublicationProvider::start and its release
+// signature plus executable checksum at every start.
+#[test]
+fn key_free_preparation_exception_has_an_explicit_census_row() {
+    let row = super::row(
+        "scripts/publish-release.sh",
+        "ipfs_add",
+        "| \"$IPFS_PROVIDER_BIN\" |",
+        "key-free preparation exception: no keys, no publication",
+        "none",
+        "P2-8",
+        1,
+    );
+    let script = include_str!("../../../../../scripts/publish-release.sh");
+    assert_eq!(row.checks, "none");
+    assert_eq!(script.matches(&row.call).count(), row.count);
+    assert!(script.contains(
+        "key-free preparation helper requires unsigned preparation without a signing key"
+    ));
+    assert!(script.contains("Key-free unsigned preparation exception"));
 }
 
 #[test]
@@ -2120,15 +2337,20 @@ fn trust_column_counts_and_chokepoint_queue() {
     // one release-component row for carrier spawn and moves its two VM rows
     // from none/never to release-signature/at-every-start on both platforms.
     // The two VM rows stay class n/a, so the gate queue is unchanged.
+    // #1819 moves PublicationProvider::start's command and spawn rows from
+    // other/none/never to release-component/release-signature/at-every-start
+    // on both operating systems. Length stays 138. other, none, never, and
+    // to_gate each drop by two. release-component, release-signature, and
+    // at-every-start each gain two.
     assert_eq!(roots.get("caller-pinned-checksum"), Some(&2));
     assert_eq!(columns.len(), 138);
     assert_eq!(roots.get("fixed-os-tool"), Some(&6));
     assert_eq!(times.get("fixed-absolute-path"), Some(&6));
     assert_eq!(classes.get("n/a"), Some(&65));
     assert_eq!(classes.get("os-tool"), Some(&9));
-    assert_eq!(classes.get("other"), Some(&40));
+    assert_eq!(classes.get("other"), Some(&38));
     assert_eq!(classes.get("own-binary"), Some(&5));
-    assert_eq!(classes.get("release-component"), Some(&19));
+    assert_eq!(classes.get("release-component"), Some(&21));
     assert_eq!(roots.get("components-json-in-data-dir"), Some(&12));
     assert_eq!(roots.get("content-cid"), Some(&3));
     assert_eq!(roots.get("publisher-did-signature"), Some(&13));
@@ -2138,13 +2360,13 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     #[cfg(not(windows))]
     {
-        assert_eq!(roots.get("none"), Some(&36));
-        assert_eq!(roots.get("release-signature"), Some(&49));
+        assert_eq!(roots.get("none"), Some(&34));
+        assert_eq!(roots.get("release-signature"), Some(&51));
     }
     #[cfg(windows)]
     {
-        assert_eq!(roots.get("none"), Some(&46));
-        assert_eq!(roots.get("release-signature"), Some(&39));
+        assert_eq!(roots.get("none"), Some(&44));
+        assert_eq!(roots.get("release-signature"), Some(&41));
     }
     assert_eq!(
         roots.get("release-signature or source Home dev-pinned image"),
@@ -2158,21 +2380,21 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     assert_eq!(roots.get("running-runtime-sha256"), None);
     #[cfg(not(windows))]
-    assert_eq!(times.get("at-every-start"), Some(&77));
+    assert_eq!(times.get("at-every-start"), Some(&79));
     #[cfg(windows)]
     {
-        assert_eq!(times.get("at-every-start"), Some(&67));
+        assert_eq!(times.get("at-every-start"), Some(&69));
         assert_eq!(times.get(own_command_verified_when()), Some(&3));
         assert_eq!(times.get(managed_runtime_verified_when()), Some(&2));
         assert_eq!(times.get(update_runtime_verified_when()), Some(&5));
     }
     assert_eq!(times.get("at-install-only"), Some(&7));
     assert_eq!(times.get("at-stage-and-start"), Some(&9));
-    assert_eq!(times.get("never"), Some(&36));
+    assert_eq!(times.get("never"), Some(&34));
     #[cfg(not(windows))]
-    assert_eq!(to_gate, 18);
+    assert_eq!(to_gate, 16);
     #[cfg(windows)]
-    assert_eq!(to_gate, 23);
+    assert_eq!(to_gate, 21);
 }
 
 #[test]
@@ -2221,6 +2443,7 @@ fn installed_component_start_callers_keep_the_signed_gate() {
             "elastos-server/src/protected_content_config.rs",
             "provision_custody_node_with_installed_provider",
         ),
+        ("elastos-server/src/publish.rs", "start"),
         ("elastos-server/src/serve_cmd.rs", "run_serve"),
         (
             "elastos-server/src/setup/browser_config.rs",
@@ -2246,22 +2469,31 @@ fn installed_component_start_callers_keep_the_signed_gate() {
         }),
         "custody start must admit the resolver's selected binary"
     );
-    let custody_code = source::code_only(custody);
     let guard = "prepared.signed_checksum()?;";
-    let guard_at = custody_code
-        .find(guard)
-        .expect("custody start lost signed-digest guard");
-    assert_eq!(
-        source::enclosing_fn(&custody_code, guard_at),
-        "provision_custody_node_with_installed_provider"
-    );
-    let spawn_at = custody_code
-        .find("let mut child = command")
-        .expect("custody spawn moved");
-    assert!(
-        guard_at < spawn_at,
-        "custody digest guard moved after spawn"
-    );
+    for (file, function, label) in [
+        (
+            "elastos-server/src/protected_content_config.rs",
+            "provision_custody_node_with_installed_provider",
+            "custody",
+        ),
+        ("elastos-server/src/publish.rs", "start", "publication"),
+    ] {
+        let code = source::code_only(&sources[file]);
+        let guard_at = code
+            .match_indices(guard)
+            .find(|(at, _)| source::enclosing_fn(&code, *at) == function)
+            .map(|(at, _)| at)
+            .unwrap_or_else(|| panic!("{label} start lost signed-digest guard"));
+        let spawn_at = code
+            .match_indices("let mut child = command")
+            .find(|(at, _)| source::enclosing_fn(&code, *at) == function)
+            .map(|(at, _)| at)
+            .unwrap_or_else(|| panic!("{label} spawn moved"));
+        assert!(
+            guard_at < spawn_at,
+            "{label} digest guard moved after spawn"
+        );
+    }
 }
 
 /// A start path that runs a component with no check, only on an owner's opt-in.
