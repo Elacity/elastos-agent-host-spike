@@ -61,7 +61,7 @@ let pendingSystemRecoverySave = null;
 
 // Presentation state only. A fresh Runtime launch authorizes every restore.
 export function probeHomeNavigation(entry, reset = false) {
-  if (!["documents", "library", "archive-manager", "gba-emulator", "chat-room"].includes(entry?.targetId) ||
+  if (!["library", "archive-manager", "gba-emulator", "chat-room"].includes(entry?.targetId) ||
       shellState.windows.get(entry.id) !== entry || restorableLaunchQuery(entry.targetId, { query: entry.launchQuery }) === null) return false;
   const frame = entry.node.querySelector(".window-frame");
   const route = frame?.dataset.route;
@@ -83,9 +83,7 @@ function validHomeNavigationQuery(targetId, query) {
   const keys = Object.keys(query);
   if (keys.length === 0) return true;
   if (keys.length !== 1) return false;
-  if (targetId === "documents" && keys[0] === "doc") {
-    return typeof query.doc === "string" && query.doc.length <= 512 && /^did:[A-Za-z0-9._:%-]+$/.test(query.doc);
-  }
+
   if (targetId === "chat-room") {
     return keys[0] === "conversation_id" && typeof query.conversation_id === "string" &&
       /^[A-Za-z0-9:._-]{1,512}$/.test(query.conversation_id);
@@ -358,17 +356,6 @@ const BROWSER_WINDOW_CLOSE_REQUEST_TYPE =
   "elastos.browser.window-close.request/v1";
 const BROWSER_WINDOW_CLOSE_RESULT_TYPE =
   "elastos.browser.window-close.result/v1";
-const DOCUMENTS_WINDOW_CLOSE_TIMEOUT_MS = 15_000;
-const DOCUMENTS_WINDOW_CLOSE_REQUEST_TYPE =
-  "elastos.documents.window-close.request/v1";
-const DOCUMENTS_WINDOW_CLOSE_RESULT_TYPE =
-  "elastos.documents.window-close.result/v1";
-const DOCUMENTS_PREFERENCES_REQUEST_TYPE =
-  "elastos.documents.preferences.request/v1";
-const DOCUMENTS_PREFERENCES_SET_TYPE =
-  "elastos.documents.preferences.set/v1";
-const DOCUMENTS_PREFERENCES_TYPE =
-  "elastos.documents.preferences/v1";
 const OPAQUE_CAPSULE_ORIGIN = "null";
 const HOME_AGENT_TARGET_ID = "assistant";
 const MAX_SESSION_WINDOWS = 24;
@@ -409,11 +396,8 @@ const SYSTEM_IFRAME_SANDBOX_EXTRAS = [
 const COMMON_IFRAME_ALLOW = ["autoplay", "fullscreen *"];
 const pendingWindowLaunches = new Map();
 const pendingBrowserWindowCloses = new Map();
-const pendingDocumentsWindowCloses = new Map();
 
 window.addEventListener("message", handleBrowserWindowCloseResult);
-window.addEventListener("message", handleDocumentsWindowCloseResult);
-window.addEventListener("message", handleDocumentsPreferenceMessage);
 
 export function iframeSandboxForLaunch(launched) {
   const tokens = [...COMMON_IFRAME_SANDBOX];
@@ -660,7 +644,6 @@ function restorableLaunchQuery(targetId, item) {
   } else {
     // Restore approved startup navigation only; current edits stay capsule-owned.
     const keys = {
-      documents: ["doc", "cid", "objectUri", "object_uri", "view"],
       "chat-room": ["conversation_id"],
       "archive-manager": ["objectUri", "uri", "name", "mime", "contentCid", "archiveSupport"],
       "gba-emulator": ["capsule", "objectUri", "uri", "name"],
@@ -1035,32 +1018,6 @@ function browserWindowCloseRequestId() {
   throw new Error("Home GUI requires browser crypto for close isolation");
 }
 
-function documentsWindowCloseContext(entry) {
-  if (!entry || entry.targetId !== "documents") {
-    return null;
-  }
-  const frame = entry.node.querySelector(".window-frame");
-  let frameWindow = null;
-  try {
-    frameWindow = frame?.contentWindow || null;
-  } catch (_error) {
-    return null;
-  }
-  const route = frame?.dataset?.route || frame?.getAttribute("src") || "";
-  let homeToken = "";
-  try {
-    const url = new URL(route, window.location.href);
-    homeToken =
-      new URLSearchParams(url.hash.replace(/^#/, "")).get("home_token") || "";
-  } catch (_error) {
-    return null;
-  }
-  if (!frameWindow || !homeToken) {
-    return null;
-  }
-  return { frameWindow, homeToken };
-}
-
 function markBrowserWindowCloseState(entry, state) {
   if (!entry || !shellState.windows.has(entry.id)) {
     return;
@@ -1194,119 +1151,6 @@ function handleBrowserWindowCloseResult(event) {
   }
 }
 
-function settleDocumentsWindowClose(record, ok) {
-  window.clearTimeout(record.timeout);
-  pendingDocumentsWindowCloses.delete(record.requestId);
-  if (record.entry.documentsCloseRequest === record) {
-    delete record.entry.documentsCloseRequest;
-  }
-  const currentContext = documentsWindowCloseContext(record.entry);
-  const sameContext =
-    !!currentContext &&
-    currentContext.frameWindow === record.frameWindow &&
-    currentContext.homeToken === record.homeToken;
-  if (
-    ok &&
-    shellState.windows.get(record.entry.id) === record.entry &&
-    sameContext
-  ) {
-    removeWindowEntries([record.entry]);
-    record.resolve(true);
-    return;
-  }
-  record.resolve(false);
-}
-
-function handleDocumentsWindowCloseResult(event) {
-  const message = event.data;
-  if (
-    event.origin !== OPAQUE_CAPSULE_ORIGIN ||
-    !hasExactKeys(message, [
-      "type",
-      "requestId",
-      "homeToken",
-      "state",
-      "ok",
-      "reason",
-      "sessionId",
-    ]) ||
-    message.type !== DOCUMENTS_WINDOW_CLOSE_RESULT_TYPE
-  ) {
-    return;
-  }
-  const record = pendingDocumentsWindowCloses.get(message.requestId);
-  if (
-    !record ||
-    event.source !== record.frameWindow ||
-    message.homeToken !== record.homeToken ||
-    !["pending", "terminal"].includes(message.state) ||
-    typeof message.reason !== "string" ||
-    !Number.isSafeInteger(message.sessionId) ||
-    message.sessionId < 0
-  ) {
-    return;
-  }
-  if (message.state === "pending") {
-    window.clearTimeout(record.timeout);
-    record.timeout = 0;
-    if (record.sessionId == null) {
-      record.sessionId = message.sessionId;
-    }
-    return;
-  }
-  if (record.sessionId != null && message.sessionId !== record.sessionId) {
-    return;
-  }
-  settleDocumentsWindowClose(record, message.ok === true);
-}
-
-// Documents keeps its "Save automatically" choice in this person's Home
-// layout; its opaque frame owns no storage. A Documents window asks for the
-// choice or changes it; every open Documents window hears the result.
-function documentsPreferenceMessage(homeToken) {
-  return {
-    type: DOCUMENTS_PREFERENCES_TYPE,
-    homeToken,
-    autosave: shellState.shellLayoutState?.documentsAutosave === true,
-  };
-}
-
-function handleDocumentsPreferenceMessage(event) {
-  const message = event.data;
-  if (event.origin !== OPAQUE_CAPSULE_ORIGIN || !message || typeof message !== "object") {
-    return;
-  }
-  const isRequest = message.type === DOCUMENTS_PREFERENCES_REQUEST_TYPE &&
-    hasExactKeys(message, ["type", "homeToken"]);
-  const isUpdate = message.type === DOCUMENTS_PREFERENCES_SET_TYPE &&
-    hasExactKeys(message, ["type", "homeToken", "autosave"]) &&
-    typeof message.autosave === "boolean";
-  if (!isRequest && !isUpdate) {
-    return;
-  }
-  const contexts = [...shellState.windows.values()]
-    .map((entry) => documentsWindowCloseContext(entry))
-    .filter(Boolean);
-  const sender = contexts.find((context) => context.frameWindow === event.source);
-  if (!sender || sender.homeToken !== message.homeToken) {
-    return;
-  }
-  if (isRequest) {
-    sender.frameWindow.postMessage(documentsPreferenceMessage(sender.homeToken), "*");
-    return;
-  }
-  if (!shellState.shellLayoutState) {
-    return;
-  }
-  if (shellState.shellLayoutState.documentsAutosave !== message.autosave) {
-    shellState.shellLayoutState.documentsAutosave = message.autosave;
-    saveShellLayoutState();
-  }
-  for (const context of contexts) {
-    context.frameWindow.postMessage(documentsPreferenceMessage(context.homeToken), "*");
-  }
-}
-
 // The close is given up (Retry) after BROWSER_WINDOW_CLOSE_TIMEOUT_MS without a
 // "pending" from the frame, and never later than BROWSER_WINDOW_CLOSE_CAP_MS.
 function armBrowserWindowCloseTimeout(record) {
@@ -1350,43 +1194,6 @@ function requestBrowserWindowClose(entry) {
       requestId,
       homeToken: context.homeToken,
       browserInstance: context.browserInstance,
-    },
-    "*",
-  );
-  return promise;
-}
-
-function requestDocumentsWindowClose(entry) {
-  if (entry.documentsCloseRequest) {
-    return entry.documentsCloseRequest.promise;
-  }
-  const context = documentsWindowCloseContext(entry);
-  if (!context) {
-    return Promise.resolve(false);
-  }
-  const requestId = browserWindowCloseRequestId();
-  let resolveRequest;
-  const promise = new Promise((resolve) => {
-    resolveRequest = resolve;
-  });
-  const record = {
-    ...context,
-    entry,
-    promise,
-    requestId,
-    resolve: resolveRequest,
-    timeout: 0,
-  };
-  record.timeout = window.setTimeout(() => {
-    settleDocumentsWindowClose(record, false);
-  }, DOCUMENTS_WINDOW_CLOSE_TIMEOUT_MS);
-  entry.documentsCloseRequest = record;
-  pendingDocumentsWindowCloses.set(requestId, record);
-  context.frameWindow.postMessage(
-    {
-      type: DOCUMENTS_WINDOW_CLOSE_REQUEST_TYPE,
-      requestId,
-      homeToken: context.homeToken,
     },
     "*",
   );
@@ -1810,6 +1617,10 @@ export function openTarget(targetId, options = {}) {
         requireWindowHooks().requestHomeUnlock?.();
         return;
       }
+      if (error && !error.userMessage) {
+        const text = refusalText(error);
+        if (text) error.userMessage = text;
+      }
       console.error(`failed to open ${targetId}`, error);
       renderTargetLaunchError(targetId, error);
     })
@@ -1935,6 +1746,7 @@ async function launchBrowserTargetWindow(targetId, options = {}) {
       if (pendingWindowLaunches.get(key) === pending) pendingWindowLaunches.delete(key);
     }
   }
+  if (!entry) return null;
   if (shellState.windows.get(entry.id) !== entry) throw new Error("App window was closed");
   if (!options.restoredPlacement) {
     if (targetId === "wallet-walletconnect" && options.authorizedLaunch) {
@@ -1969,15 +1781,17 @@ async function createBrowserTargetWindow(targetId, options = {}) {
     ? { ...options.authorizedLaunch }
     : await requireWindowHooks().launchTarget(targetId, launchQuery);
   launched.title = canonicalTargetTitle(launched.target, launched.title);
+  if (launched.attach_kind === "component") {
+    if (launchDidFail(launched)) {
+      throw launchFailureError(launched);
+    }
+    return null;
+  }
   if (launched.attach_kind !== "iframe") {
     throw new Error(`unsupported attach kind: ${launched.attach_kind || "unknown"}`);
   }
   if (launched.target !== SYSTEM_APP_ID && launchDidFail(launched)) {
-    throw new Error(
-      typeof launched.launch_detail === "string" && launched.launch_detail.trim() !== ""
-        ? launched.launch_detail.trim()
-        : `launch status: ${launched.launch_status}`,
-    );
+    throw launchFailureError(launched);
   }
   const offset = browserWindowEntries().length;
   const restoredPlacement = options.restoredPlacement || null;
@@ -2083,6 +1897,39 @@ export function attachAuthorizedTarget(launched) {
     authorizedLaunch: launched,
     query,
   });
+}
+
+function launchFailureError(launched) {
+  const detail = typeof launched.launch_detail === "string" && launched.launch_detail.trim() !== ""
+    ? launched.launch_detail.trim()
+    : `launch status: ${launched.launch_status}`;
+  const error = new Error(detail);
+  if (
+    launched.target === "documents"
+    && detail.includes("documents launch requires a selected document")
+  ) {
+    error.userMessage = "Open a file from Library.";
+  }
+  return error;
+}
+
+function refusalText(error) {
+  if (typeof error?.userMessage === "string" && error.userMessage.trim() !== "") {
+    return error.userMessage;
+  }
+  const message = typeof error?.message === "string" ? error.message : "";
+  const start = message.indexOf("{");
+  if (start >= 0) {
+    try {
+      const parsed = JSON.parse(message.slice(start));
+      if (typeof parsed.error === "string" && parsed.error.trim() !== "") {
+        return parsed.error.trim();
+      }
+    } catch {
+      return "";
+    }
+  }
+  return "";
 }
 
 function launchDidFail(launched) {
@@ -2281,29 +2128,6 @@ function hideWindow(id) {
   hideWindowEntries([entry]);
 }
 
-// Lock and sign-out unload the desktop, so every open Documents window settles
-// its unsaved changes first, one at a time and in view, through the same close
-// handshake: Save, Don't save or Cancel. Cancel or a failed save keeps that
-// window open and stops the lock or sign-out. A window opened while another is
-// asking is asked too, before the session ends. A window whose frame never
-// loaded holds no edits.
-export async function closeDocumentsWindowsBeforeSessionEnd() {
-  const asked = new Set();
-  for (;;) {
-    const entry = [...shellState.windows.values()].find((candidate) =>
-      candidate.targetId === "documents" && !asked.has(candidate) &&
-      documentsWindowCloseContext(candidate));
-    if (!entry) {
-      return true;
-    }
-    asked.add(entry);
-    focusWindow(entry.id);
-    if (!(await requestDocumentsWindowClose(entry))) {
-      return false;
-    }
-  }
-}
-
 export function closeWindow(id) {
   const entry = shellState.windows.get(id);
   if (!entry) {
@@ -2311,9 +2135,6 @@ export function closeWindow(id) {
   }
   if (entry.targetId === "browser") {
     return requestBrowserWindowClose(entry);
-  }
-  if (entry.targetId === "documents") {
-    return requestDocumentsWindowClose(entry);
   }
   return removeWindowEntries([entry]);
 }

@@ -40,6 +40,16 @@ pub(crate) struct LaunchableBrowserCapsule {
     pub entrypoint: String,
     /// Capsule-relative icon directory as declared in the manifest.
     pub icon: Option<String>,
+    /// True only for Bus v2 component capsules attached as a Home typed frame.
+    pub typed_frame: bool,
+}
+
+pub(in crate::api) fn is_typed_frame_contract(
+    runtime_abi: Option<&elastos_common::CapsuleRuntimeAbi>,
+    bus_contract: Option<&str>,
+) -> bool {
+    runtime_abi == Some(&elastos_common::CapsuleRuntimeAbi::ElastosComponentV1)
+        && bus_contract == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
 }
 
 #[derive(Clone, Debug)]
@@ -100,6 +110,9 @@ pub async fn serve_home_asset(
 }
 
 pub async fn serve_browser_app_root(AxumPath(app): AxumPath<String>) -> Response {
+    if app == "documents" {
+        return (StatusCode::NOT_FOUND, "web_projection_removed: documents").into_response();
+    }
     if app == "home-agent" {
         return Redirect::to(&format!("{HOME_ROUTE}#")).into_response();
     }
@@ -212,6 +225,12 @@ async fn serve_browser_capsule_asset(
     requested_path: Option<&str>,
     raw_query: Option<&str>,
 ) -> Response {
+    if app == "documents"
+        && requested_path
+            .is_none_or(|path| resolve_declared_asset_capsule(data_dir, app, path).is_err())
+    {
+        return (StatusCode::NOT_FOUND, "web_projection_removed: documents").into_response();
+    }
     if !super::gateway::capsule_is_offered_async(data_dir, app).await {
         return (StatusCode::NOT_FOUND, "Browser capsule not found").into_response();
     }
@@ -548,18 +567,39 @@ pub(super) fn list_launchable_browser_capsules_for(
         if manifest.name == "browser" && !crate::setup::browser_available(platform) {
             continue;
         }
-        let Ok(capsule) = resolve_browser_capsule(data_dir, &manifest.name) else {
-            continue;
+        let manifest_typed_frame = manifest.is_component_capsule()
+            && is_typed_frame_contract(
+                manifest.runtime_abi.as_ref(),
+                manifest.bus_contract.as_deref(),
+            );
+        let manifest = match resolve_browser_capsule(data_dir, &manifest.name) {
+            Ok(capsule) => capsule.manifest,
+            Err(_) if manifest_typed_frame && manifest.role != CapsuleRole::Shell => {
+                let Some(dir) = installed_active_capsule_dir(data_dir, &manifest.name) else {
+                    continue;
+                };
+                if !dir.join(&manifest.entrypoint).is_file() {
+                    continue;
+                }
+                manifest
+            }
+            Err(_) => continue,
         };
+        let typed_frame = manifest.is_component_capsule()
+            && is_typed_frame_contract(
+                manifest.runtime_abi.as_ref(),
+                manifest.bus_contract.as_deref(),
+            );
         capsules.insert(
-            capsule.manifest.name.clone(),
+            manifest.name.clone(),
             LaunchableBrowserCapsule {
-                name: capsule.manifest.name,
-                window_policy: capsule.manifest.window_policy,
-                description: capsule.manifest.description,
-                role: capsule.manifest.role,
-                entrypoint: capsule.manifest.entrypoint,
-                icon: capsule.manifest.icon,
+                name: manifest.name,
+                window_policy: manifest.window_policy,
+                description: manifest.description,
+                role: manifest.role,
+                entrypoint: manifest.entrypoint,
+                icon: manifest.icon,
+                typed_frame,
             },
         );
     }
@@ -691,7 +731,7 @@ fn asset_serving_root(capsule_dir: &Path, entrypoint: &str) -> PathBuf {
 fn declared_content_icon_paths(manifest: &CapsuleManifest) -> Vec<String> {
     let content_data =
         manifest.role == CapsuleRole::Content && manifest.capsule_type == CapsuleType::Data;
-    if !content_data && manifest.role != CapsuleRole::Provider {
+    if !content_data && manifest.role != CapsuleRole::Provider && !manifest.is_component_capsule() {
         return Vec::new();
     }
     let prefix = format!("/apps/{}/", manifest.name);
@@ -761,6 +801,10 @@ fn load_browser_capsule(dir: &Path, expected_name: &str) -> Option<BrowserCapsul
         });
     }
 
+    if manifest.is_component_capsule() {
+        return None;
+    }
+
     let browser_root = dir.join("browser");
     let browser_entrypoint = browser_root.join("index.html");
     if browser_entrypoint.is_file() {
@@ -777,6 +821,33 @@ fn load_browser_capsule(dir: &Path, expected_name: &str) -> Option<BrowserCapsul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn component_capsule_web_path_is_named_404() {
+        let dir = tempfile::tempdir().unwrap();
+        for path in [None, Some("documents.js")] {
+            let response = serve_browser_capsule_path(
+                dir.path(),
+                &axum::http::HeaderMap::new(),
+                "documents",
+                path,
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            assert_eq!(
+                axum::body::to_bytes(response.into_body(), 1024)
+                    .await
+                    .unwrap(),
+                "web_projection_removed: documents"
+            );
+        }
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capsules/documents");
+        assert!(!source.join("browser").exists());
+        let manifest = load_capsule_manifest(&source, "documents").unwrap();
+        assert!(manifest.is_component_capsule());
+        assert!(load_browser_capsule(&source, "documents").is_none());
+    }
+
     use crate::api::gateway::WALLET_WALLETCONNECT_CAPSULE_ID;
     use std::fs;
 
