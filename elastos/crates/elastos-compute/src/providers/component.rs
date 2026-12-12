@@ -31,7 +31,7 @@ use elastos_guest::{
     runtime::{ResponseEnvelope, RuntimeRequest, RuntimeResponse},
 };
 
-use crate::providers::bus2_ui::{Block, Frame};
+use crate::providers::bus2_ui::{Block, Choice, Frame, InputKind};
 use crate::{CapsuleHandle, CapsuleInfo, ComputeProvider, ResidentLifecycle};
 
 type HostAnswer = std::result::Result<String, String>;
@@ -481,6 +481,12 @@ struct ComponentState {
 // Process-wide revisions keep a replacement activation distinct from its old frame.
 static NEXT_FRAME_REVISION: AtomicU64 = AtomicU64::new(1);
 
+enum FrameInput<'a> {
+    Press,
+    Submit(&'a str),
+    Change(&'a serde_json::Value),
+}
+
 /// The host's copy of one presented frame. The principal is the caller the
 /// shell read must match.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -826,7 +832,7 @@ impl ComponentProvider {
         revision: u64,
         action: &str,
     ) -> std::result::Result<(), &'static str> {
-        self.send_v2_frame_input(caller, app, revision, action, None)
+        self.send_v2_frame_input(caller, app, revision, action, FrameInput::Press)
             .await
     }
 
@@ -841,7 +847,19 @@ impl ComponentProvider {
         if text.len() > crate::providers::bus2_ui::MAX_TEXT_BYTES {
             return Err("text exceeds 1000 UTF-8 bytes");
         }
-        self.send_v2_frame_input(caller, app, revision, action, Some(text))
+        self.send_v2_frame_input(caller, app, revision, action, FrameInput::Submit(text))
+            .await
+    }
+
+    pub async fn change_v2_frame(
+        &self,
+        caller: Option<&str>,
+        app: &str,
+        revision: u64,
+        action: &str,
+        value: &serde_json::Value,
+    ) -> std::result::Result<(), &'static str> {
+        self.send_v2_frame_input(caller, app, revision, action, FrameInput::Change(value))
             .await
     }
 
@@ -851,7 +869,7 @@ impl ComponentProvider {
         app: &str,
         revision: u64,
         action: &str,
-        text: Option<&str>,
+        input: FrameInput<'_>,
     ) -> std::result::Result<(), &'static str> {
         let instances = self.instances.read().await;
         let instance = instances
@@ -874,21 +892,25 @@ impl ComponentProvider {
         if stored.principal.as_deref() != caller {
             return Err("the frame belongs to another principal");
         }
-        let control =
-            crate::providers::bus2_ui::control(&stored.frame.nodes, action, text.is_some());
-        let disabled = control.is_some_and(|(grant, disabled)| {
+        let (kind, name) = match input {
+            FrameInput::Press => (InputKind::Press, "button"),
+            FrameInput::Submit(_) => (InputKind::Submit, "composer"),
+            FrameInput::Change(_) => (InputKind::Change, "choice"),
+        };
+        let control = crate::providers::bus2_ui::control(&stored.frame.nodes, action, kind);
+        let disabled = control.is_some_and(|(grant, disabled, _)| {
             disabled || grant.is_some_and(|id| !book.holds_unexpired(id))
         });
         if revision == stored.revision
             && disabled
-            && control.is_some_and(|(grant, disabled)| {
+            && control.is_some_and(|(grant, disabled, _)| {
                 !disabled && grant.is_some_and(|id| book.held_grant_expired(id))
             })
         {
-            return Err(if text.is_some() {
-                "the composer grant has expired"
-            } else {
-                "the button grant has expired"
+            return Err(match kind {
+                InputKind::Press => "the button grant has expired",
+                InputKind::Submit => "the composer grant has expired",
+                InputKind::Change => "the choice grant has expired",
             });
         }
         if let Some(why) = elastos_frame_rules::input_refusal(
@@ -897,14 +919,28 @@ impl ComponentProvider {
             control.is_some(),
             disabled,
             stored.pressed.contains(action),
-            text.is_some(),
+            name,
         ) {
             return Err(why);
         }
         use v2::elastos::bus::types::Event;
-        let event = match text {
-            Some(text) => Event::TextSubmitted((action.to_string(), text.to_string())),
-            None => Event::Pressed(action.to_string()),
+        let event = match input {
+            FrameInput::Press => Event::Pressed(action.to_owned()),
+            FrameInput::Submit(text) => Event::TextSubmitted((action.to_owned(), text.to_owned())),
+            FrameInput::Change(value) => match control.and_then(|(_, _, choice)| choice) {
+                Some(Choice::Toggle(_)) => Event::ToggleChanged((
+                    action.to_owned(),
+                    value.as_bool().ok_or("a toggle value must be a boolean")?,
+                )),
+                Some(Choice::Select { options, .. }) => {
+                    let option = value
+                        .as_str()
+                        .filter(|id| options.iter().any(|declared| declared == id))
+                        .ok_or("the select does not declare this option")?;
+                    Event::SelectChanged((action.to_owned(), option.to_owned()))
+                }
+                None => return Err("the frame does not declare this action"),
+            },
         };
         sender
             .send(event)
@@ -2054,7 +2090,7 @@ impl ComponentProvider {
 }
 
 #[cfg(feature = "test-fixtures")]
-type ObservedInput = (String, Option<String>);
+type ObservedInput = (String, Option<serde_json::Value>);
 
 struct V2EventFeed(
     mpsc::UnboundedReceiver<v2::elastos::bus::types::Event>,
@@ -2102,7 +2138,13 @@ impl<D> StreamProducer<D> for V2EventFeed {
                     let input = match &event {
                         Self::Item::Pressed(action) => Some((action.clone(), None)),
                         Self::Item::TextSubmitted((action, text)) => {
-                            Some((action.clone(), Some(text.clone())))
+                            Some((action.clone(), Some(serde_json::json!(text))))
+                        }
+                        Self::Item::ToggleChanged((action, checked)) => {
+                            Some((action.clone(), Some(serde_json::json!(checked))))
+                        }
+                        Self::Item::SelectChanged((action, option)) => {
+                            Some((action.clone(), Some(serde_json::json!(option))))
                         }
                         _ => None,
                     };
@@ -4252,6 +4294,7 @@ fn host_block(block: v2::elastos::bus::ui::Block) -> crate::providers::bus2_ui::
             ordered,
             items: items.into_iter().map(host_item).collect(),
         },
+        Guest::Choice(choice) => host_choice(choice),
         Guest::Composer(composer) => Block::Composer {
             action: composer.action,
             spans: composer.label.into_iter().map(host_span).collect(),
@@ -4270,6 +4313,23 @@ fn host_block(block: v2::elastos::bus::ui::Block) -> crate::providers::bus2_ui::
             alt: image.alt,
             resource: String::new(),
             empty: false,
+        },
+    }
+}
+
+fn host_choice(choice: v2::elastos::bus::ui::Choice) -> Block {
+    use v2::elastos::bus::ui::ChoiceState;
+    Block::Choice {
+        action: choice.control.action,
+        spans: choice.control.label.into_iter().map(host_span).collect(),
+        grant: choice.control.grant,
+        disabled: false,
+        state: match choice.state {
+            ChoiceState::Toggle(checked) => Choice::Toggle(checked),
+            ChoiceState::Select(select) => Choice::Select {
+                options: select.options,
+                selected: select.selected,
+            },
         },
     }
 }
@@ -4319,6 +4379,7 @@ fn host_nested(block: v2::elastos::bus::ui::Nested) -> crate::providers::bus2_ui
                 .map(|spans| Item::Spans(spans.into_iter().map(host_span).collect()))
                 .collect(),
         },
+        Guest::Choice(choice) => host_choice(choice),
         Guest::Composer(composer) => Block::Composer {
             action: composer.action,
             spans: composer.label.into_iter().map(host_span).collect(),

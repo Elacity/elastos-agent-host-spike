@@ -242,6 +242,9 @@ fn check_block(
             })
         }
         Block::Button(button) => check_button(state, button, counts),
+        Block::Choice(_) => Err(BusError::Invalid(
+            "the proof renderer has no toggle or select".into(),
+        )),
         Block::Composer(_) => Err(BusError::Invalid(
             "the proof renderer has no composer".into(),
         )),
@@ -314,6 +317,9 @@ fn check_nested(state: &HostState, block: &Nested, counts: &mut Counts) -> Resul
             })
         }
         Nested::Button(button) => check_button(state, button, counts),
+        Nested::Choice(_) => Err(BusError::Invalid(
+            "the proof renderer has no toggle or select".into(),
+        )),
         Nested::Composer(_) => Err(BusError::Invalid(
             "the proof renderer has no composer".into(),
         )),

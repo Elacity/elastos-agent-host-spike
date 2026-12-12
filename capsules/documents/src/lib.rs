@@ -342,7 +342,7 @@ impl Room {
                 UiBlock::List((*ordered, out))
             }
             UiBlock::CodeBlock(text) => UiBlock::CodeBlock(self.text(text)),
-            UiBlock::Button(_) | UiBlock::Composer(_) => {
+            UiBlock::Button(_) | UiBlock::Composer(_) | UiBlock::Choice(_) => {
                 self.cut = true;
                 return None;
             }
@@ -383,6 +383,7 @@ fn nested_block(block: &Nested) -> UiBlock {
         }
         Nested::Button(v) => UiBlock::Button(v.clone()),
         Nested::Composer(v) => UiBlock::Composer(v.clone()),
+        Nested::Choice(v) => UiBlock::Choice(v.clone()),
         Nested::Rule => UiBlock::Rule,
         Nested::Image(v) => UiBlock::Image(v.clone()),
     }
@@ -406,6 +407,7 @@ fn as_nested(block: UiBlock) -> Nested {
         )),
         UiBlock::Button(v) => Nested::Button(v),
         UiBlock::Composer(v) => Nested::Composer(v),
+        UiBlock::Choice(v) => Nested::Choice(v),
         UiBlock::Rule => Nested::Rule,
         UiBlock::Image(v) => Nested::Image(v),
     }
@@ -651,6 +653,9 @@ mod tests {
             UiBlock::Image(image) => image.alt.len(),
             UiBlock::Button(button) | UiBlock::Composer(button) => {
                 button.action.len() + span_len(&button.label)
+            }
+            UiBlock::Choice(choice) => {
+                choice.control.action.len() + span_len(&choice.control.label)
             }
         }
     }
