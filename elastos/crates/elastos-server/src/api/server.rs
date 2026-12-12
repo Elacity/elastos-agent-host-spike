@@ -176,6 +176,7 @@ pub(crate) fn resident_frame_routes(
 ) -> Router {
     Router::new()
         .route("/api/residents/frame", get(routes::resident_frame))
+        .route("/api/residents/press", post(routes::resident_press))
         .route(
             "/api/residents/frame/submit",
             post(routes::resident_frame_submit).layer(axum::extract::DefaultBodyLimit::max(
@@ -570,6 +571,7 @@ pub(crate) fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
         .layer(Extension(runtime.clone()))
         .layer(Extension(routes::AgentsOnly(false)));
 
+    // One read of a resident's stored frame. The shell is the attach shell.
     let frame_routes = resident_frame_routes(runtime, session_registry.clone(), attach_shells);
 
     // Combine all routes
@@ -962,6 +964,24 @@ pub(crate) mod tests {
                 "shell",
                 StatusCode::FORBIDDEN,
             ),
+            (
+                "POST",
+                "/api/residents/press",
+                "nobody",
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                "POST",
+                "/api/residents/press",
+                "client",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "POST",
+                "/api/residents/press",
+                "shell",
+                StatusCode::FORBIDDEN,
+            ),
             ("GET", pending_route, "nobody", StatusCode::UNAUTHORIZED),
             ("GET", pending_route, "client", StatusCode::FORBIDDEN),
             ("GET", pending_route, "shell", StatusCode::OK),
@@ -975,7 +995,8 @@ pub(crate) mod tests {
                 request = request.header(AUTHORIZATION, format!("Bearer {token}"));
             }
             let request = request.header("content-type", "application/json");
-            let response = app.clone().oneshot(request.body(Body::from("{}")).unwrap());
+            let body = "{}";
+            let response = app.clone().oneshot(request.body(Body::from(body)).unwrap());
             let got = response.await.unwrap().status();
             if got != want {
                 wrong.push(format!("{method} {uri} as {who}: {got}, expected {want}"));

@@ -90,6 +90,8 @@ fn hash_cancellable(
             return Ok(());
         }
         hash.update(&buffer[..count]);
+        #[cfg(feature = "test-hooks")]
+        test_hooks::after_chunk(&buffer[..count]);
     }
 }
 
@@ -292,6 +294,47 @@ pub fn ready_response(bytes: &[u8], alias: &str) -> bool {
     body["data"]
         .as_array()
         .is_some_and(|models| models.iter().any(|model| model["id"] == alias))
+}
+
+/// Installed only by tests. Product builds do not compile this module.
+#[cfg(feature = "test-hooks")]
+pub mod test_hooks {
+    use std::sync::Mutex;
+
+    #[derive(Clone, Copy)]
+    struct ChunkHook {
+        call: fn(&[u8]),
+    }
+
+    static HOOK: Mutex<Option<ChunkHook>> = Mutex::new(None);
+
+    #[must_use = "dropping this removes the admission hash hook"]
+    pub struct AdmissionHashChunkHook {
+        _installed: (),
+    }
+
+    pub fn install_admission_hash_chunk_hook(hook: fn(&[u8])) -> AdmissionHashChunkHook {
+        *HOOK.lock().expect("admission hash hook") = Some(ChunkHook { call: hook });
+        AdmissionHashChunkHook { _installed: () }
+    }
+
+    impl Drop for AdmissionHashChunkHook {
+        fn drop(&mut self) {
+            if let Ok(mut hook) = HOOK.lock() {
+                *hook = None;
+            }
+        }
+    }
+
+    pub(super) fn after_chunk(chunk: &[u8]) {
+        let hook = {
+            let guard = HOOK.lock().expect("admission hash hook");
+            *guard
+        };
+        if let Some(hook) = hook {
+            (hook.call)(chunk);
+        }
+    }
 }
 
 #[cfg(test)]

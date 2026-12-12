@@ -67,7 +67,7 @@ async fn run_update_command_for_data_dir(
     force: bool,
     current_version: &'static str,
 ) -> anyhow::Result<()> {
-    if !check {
+    if !check && rollback_to.is_none() {
         update::recover_pending_installation(data_dir)?;
     }
     let sources = elastos_server::sources::load_trusted_sources(data_dir)?;

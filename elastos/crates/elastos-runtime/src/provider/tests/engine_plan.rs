@@ -211,6 +211,8 @@ fn one_authority_owns_distinct_provider_and_engine_plans() {
         "ENGINE_SOCKET_",
         "AGXDeviceUserClient",
         "MTLCompilerService",
+        "IOGPUDeviceUserClient",
+        "AppleParavirtGPUMetalIOGPUFamily",
         "signal",
     ] {
         assert!(!provider.contains(name), "provider gained {name}");
@@ -220,6 +222,8 @@ fn one_authority_owns_distinct_provider_and_engine_plans() {
         "AGXDeviceUserClient",
         "IOSurfaceRootUserClient",
         "MTLCompilerService",
+        "IOGPUDeviceUserClient",
+        "AppleParavirtGPUMetalIOGPUFamily",
     ] {
         assert!(engine.contains(name), "engine lost {name}");
     }
@@ -251,6 +255,33 @@ fn one_authority_owns_distinct_provider_and_engine_plans() {
     // Round 3 keeps fork authority in the watcher; the payload only creates threads.
     assert!(!engine.contains("(allow process-fork)"));
     assert!(!engine.contains("signal"));
+}
+
+/// 15.6.1 VZ probe: the window server holds IOGPUDeviceUserClient and no
+/// AppleParavirtDeviceUserClient. IOGPUFamily's device user client is
+/// IOGPUDeviceUserClient. The GL drawable client, the memory-info client,
+/// and AppleParavirtGPUMetal.bundle stay closed. The bundle read is the one
+/// Metal plugin, not every extension.
+#[test]
+fn engine_profile_grants_paravirt_metal_device_without_widening_extensions() {
+    let (_temp, inputs) = fixture();
+    let engine = render_macos(&authority(), &inputs, &inputs.weight).unwrap();
+    let provider = provider_profile(&authority());
+    assert!(engine.contains(
+        "(allow iokit-open-user-client (iokit-user-client-class \"AGXDeviceUserClient\") (iokit-user-client-class \"IOSurfaceRootUserClient\") (iokit-user-client-class \"IOGPUDeviceUserClient\"))"
+    ));
+    assert_eq!(engine.matches("(allow iokit-open").count(), 1);
+    assert!(engine.contains(
+        "(allow file-read* (subpath \"/System/Library/Extensions/AppleParavirtGPUMetalIOGPUFamily.bundle\"))"
+    ));
+    assert!(engine.contains("AGXDeviceUserClient"));
+    assert!(!engine.contains("AppleParavirtDeviceUserClient"));
+    assert!(!engine.contains("IOGPUGLDrawableUserClient"));
+    assert!(!engine.contains("IOGPUMemoryInfoUserClient"));
+    assert!(!engine.contains("AppleParavirtGPUMetal.bundle"));
+    assert!(!engine.contains("(subpath \"/System/Library/Extensions\")"));
+    assert!(!provider.contains("IOGPUDeviceUserClient"));
+    assert!(!provider.contains("AppleParavirtGPUMetalIOGPUFamily"));
 }
 
 #[test]
@@ -543,8 +574,24 @@ fn symlinked_engine_copy_and_weight_are_refused() {
 ))]
 #[test]
 fn engine_linux_plan_pins_weight_without_provider_storage() {
+    use elastos_common::local_engine::Artifact;
+    use sha2::{Digest, Sha256};
+    use std::os::fd::{AsFd, AsRawFd};
+
     let (_temp, inputs) = fixture();
-    let plan = crate::provider::landlock_plan::build_engine(&authority(), &inputs, 3).unwrap();
+    let artifact = Artifact {
+        path: inputs.weight.clone(),
+        digest: format!("sha256:{:x}", Sha256::digest(b"weight A")),
+    };
+    let weight = artifact.held().unwrap();
+    let original = weight.metadata().unwrap();
+    let aside = inputs.weight.with_extension("verified");
+    fs::rename(&inputs.weight, &aside).unwrap();
+    fs::write(&inputs.weight, b"weight B").unwrap();
+
+    let plan =
+        crate::provider::landlock_plan::build_engine(&authority(), &inputs, weight.as_fd(), 3)
+            .unwrap();
     let index = plan
         .rules
         .iter()
@@ -568,13 +615,38 @@ fn engine_linux_plan_pins_weight_without_provider_storage() {
         .rules
         .iter()
         .any(|rule| rule.0.contains("STORAGE") || rule.0.contains("JOURNAL")));
-    assert_eq!(
-        plan.file_pins[2],
-        Some((
-            fs::metadata(&inputs.weight).unwrap().dev(),
-            fs::metadata(&inputs.weight).unwrap().ino()
-        ))
+    let index = plan
+        .rules
+        .iter()
+        .position(|rule| rule.0 == "ENGINE_WEIGHT")
+        .unwrap();
+    let identity = |meta: &fs::Metadata| (meta.dev(), meta.ino());
+    assert_ne!(
+        identity(&original),
+        identity(&fs::metadata(&inputs.weight).unwrap())
     );
+    assert_eq!(plan.file_pins[index], Some(identity(&original)));
+    let held = plan.held[index].as_ref().unwrap();
+    let actual = fs::File::from(held.try_clone().unwrap())
+        .metadata()
+        .unwrap();
+    assert_eq!(identity(&actual), identity(&original));
+    assert!(held.as_raw_fd() >= 3);
+    let flags = unsafe { libc::fcntl(held.as_raw_fd(), libc::F_GETFD) };
+    assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0);
+
+    let directory = fs::File::open(&inputs.lib_dir).unwrap();
+    let error =
+        crate::provider::landlock_plan::build_engine(&authority(), &inputs, directory.as_fd(), 3)
+            .expect_err("a directory descriptor cannot be used for ENGINE_WEIGHT");
+    assert!(error.contains("cannot hold ENGINE_WEIGHT"), "{error}");
+    assert!(build_landlock(&authority(), &inputs, &aside)
+        .unwrap_err()
+        .contains("differs from the selected offer"));
+    assert!(artifact
+        .held()
+        .unwrap_err()
+        .contains("changed artifact digest"));
 }
 
 #[test]
@@ -603,9 +675,11 @@ fn s3_p_socket_paths_count_bytes_and_reject_nul() {
 #[tokio::test]
 async fn s3_p_long_socket_refuses_before_checked_start_including_restart() {
     use crate::provider::child;
+    use std::os::fd::AsFd;
     let launch_fixture = child::tests::Fixture::new();
     let (_temp, mut inputs) = fixture();
     let authority = authority();
+    let weight = fs::File::open(&inputs.weight).unwrap();
     for prefix in ["/a", "/é"] {
         for length in [104usize, 105] {
             inputs.bind_dir = PathBuf::from(format!(
@@ -619,7 +693,7 @@ async fn s3_p_long_socket_refuses_before_checked_start_including_restart() {
                     files: vec![],
                     entries: vec![],
                 };
-                spec.engine = Some((&authority, &inputs, &staged));
+                spec.engine = Some((&authority, &inputs, &staged, weight.as_fd()));
                 let before = child::CHECKED_STARTS.with(|starts| starts.get());
                 let error = child::start(spec).err().expect("long socket refused");
                 assert!(error.contains("engine socket path too long"), "{error}");
@@ -640,6 +714,8 @@ fn engine_gpu_rules_require_admitted_signed_model_gpu_right() {
         "AGXDeviceUserClient",
         "IOSurfaceRootUserClient",
         "MTLCompilerService",
+        "IOGPUDeviceUserClient",
+        "AppleParavirtGPUMetalIOGPUFamily",
     ] {
         assert!(!profile.contains(rule), "ungranted GPU rule: {rule}");
     }

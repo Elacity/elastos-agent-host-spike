@@ -26,12 +26,14 @@ pub struct RunningVm {
 
     /// crosvm process handle
     process: Option<Child>,
+    _executable: Option<std::sync::Arc<elastos_runtime::provider::PreparedExecutable>>,
 
     /// Process ID (for signal sending)
     pid: Option<u32>,
 
     /// Path to crosvm binary (for `crosvm stop`)
     crosvm_bin: Option<PathBuf>,
+    data_dir: PathBuf,
 }
 
 impl RunningVm {
@@ -43,22 +45,33 @@ impl RunningVm {
             status: CapsuleStatus::Loading,
             socket_path,
             process: None,
+            _executable: None,
             pid: None,
             crosvm_bin: None,
+            data_dir: PathBuf::new(),
         }
     }
 
     /// Start the VM using crosvm
-    pub async fn start(&mut self, crosvm_bin: &std::path::Path) -> Result<()> {
+    pub async fn start(
+        &mut self,
+        crosvm_bin: &std::path::Path,
+        data_dir: &std::path::Path,
+    ) -> Result<()> {
         if self.process.is_some() {
             return Err(ElastosError::Compute("VM already started".into()));
         }
 
+        self.data_dir = data_dir.to_path_buf();
         if !crosvm_bin.is_absolute() {
             return Err(ElastosError::Compute(
                 "crosvm binary requires an absolute path".into(),
             ));
         }
+        let checked = elastos_runtime::provider::host_executable::checked_host_executable(
+            data_dir, "crosvm", crosvm_bin,
+        )
+        .map_err(|err| ElastosError::Compute(format!("crosvm executable refused: {err}")))?;
 
         // Require KVM — no fallback
         if !std::path::Path::new("/dev/kvm").exists() {
@@ -123,7 +136,12 @@ impl RunningVm {
         );
 
         // Spawn: crosvm run --socket <path> [vm args...]
-        let mut command = Command::new(crosvm_bin);
+        let prepared = checked.verify_at_spawn().map_err(ElastosError::Compute)?;
+        let executable_path = prepared.exec_path().to_path_buf();
+        let mut command = Command::new(executable_path);
+        let executable = prepared
+            .bind_command(command.as_std_mut())
+            .map_err(ElastosError::Compute)?;
         command
             .arg("run")
             .arg("--socket")
@@ -176,6 +194,7 @@ impl RunningVm {
 
         self.pid = child.id();
         self.process = Some(child);
+        self._executable = Some(executable);
         self.status = CapsuleStatus::Running;
         self.crosvm_bin = Some(crosvm_bin.to_path_buf());
 
@@ -190,39 +209,54 @@ impl RunningVm {
 
     /// Stop the VM gracefully (via `crosvm stop` or SIGTERM)
     pub async fn stop(&mut self) -> Result<()> {
-        // Try `crosvm stop` via control socket first
-        if let Some(crosvm) = self
-            .crosvm_bin
-            .as_deref()
-            .filter(|_| self.socket_path.exists())
-        {
-            let output = tokio::process::Command::new(crosvm)
+        // Try `crosvm stop` via control socket first.
+        // A refused control helper still leaves signal and network cleanup owned here.
+        let control = async {
+            if !self.socket_path.exists() {
+                return Err(ElastosError::Compute(
+                    "crosvm control socket is unavailable".into(),
+                ));
+            }
+            let crosvm = self.crosvm_bin.as_deref().ok_or_else(|| {
+                ElastosError::Compute("crosvm stop has no admitted executable path".into())
+            })?;
+            let checked = elastos_runtime::provider::host_executable::checked_host_executable(
+                &self.data_dir,
+                "crosvm",
+                crosvm,
+            )
+            .map_err(|err| ElastosError::Compute(format!("crosvm executable refused: {err}")))?;
+            let prepared = checked.verify_at_spawn().map_err(ElastosError::Compute)?;
+            let crosvm = prepared.exec_path().to_path_buf();
+            let mut command = tokio::process::Command::new(crosvm);
+            let _executable = prepared
+                .bind_command(command.as_std_mut())
+                .map_err(ElastosError::Compute)?;
+            command
                 .arg("stop")
                 .arg(&self.socket_path)
                 .output()
-                .await;
-
-            match output {
-                Ok(o) if o.status.success() => {
-                    tracing::info!(
-                        "crosvm VM '{}' stopped via control socket",
-                        self.manifest.name
-                    );
-                }
-                _ => {
-                    // Fallback to SIGTERM
-                    if let Some(pid) = self.pid {
-                        let nix_pid = Pid::from_raw(pid as i32);
-                        if let Err(e) = signal::kill(nix_pid, Signal::SIGTERM) {
-                            tracing::warn!("Failed to send SIGTERM to VM: {}", e);
-                        }
+                .await
+                .map_err(|error| ElastosError::Compute(error.to_string()))
+        }
+        .await;
+        match control {
+            Ok(output) if output.status.success() => {
+                tracing::info!(
+                    "crosvm VM '{}' stopped via control socket",
+                    self.manifest.name
+                );
+            }
+            result => {
+                tracing::warn!(
+                    "crosvm control stop refused or failed: {:?}; sending SIGTERM",
+                    result
+                );
+                if let Some(pid) = self.pid {
+                    if let Err(error) = signal::kill(Pid::from_raw(pid as i32), Signal::SIGTERM) {
+                        tracing::warn!("Failed to send SIGTERM to VM: {error}");
                     }
                 }
-            }
-        } else if let Some(pid) = self.pid {
-            let nix_pid = Pid::from_raw(pid as i32);
-            if let Err(e) = signal::kill(nix_pid, Signal::SIGTERM) {
-                tracing::warn!("Failed to send SIGTERM to VM: {}", e);
             }
         }
 
@@ -247,6 +281,7 @@ impl RunningVm {
         }
 
         self.process = None;
+        self._executable = None;
         self.pid = None;
         self.status = CapsuleStatus::Stopped;
 
@@ -273,6 +308,7 @@ impl RunningVm {
         }
 
         self.process = None;
+        self._executable = None;
         self.pid = None;
         self.status = CapsuleStatus::Stopped;
 
@@ -333,6 +369,62 @@ impl Drop for RunningVm {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use elastos_common::{CapsuleType, MicroVmConfig, ResourceLimits};
+
+    fn fixture(socket: PathBuf) -> RunningVm {
+        let manifest = CapsuleManifest {
+            schema: elastos_common::SCHEMA_V1.into(),
+            version: "0.1.0".into(),
+            name: "test-vm".into(),
+            description: None,
+            author: None,
+            role: elastos_common::CapsuleRole::App,
+            capsule_type: CapsuleType::MicroVM,
+            runtime_abi: None,
+            bus_contract: None,
+            wit_world_sha256: None,
+            execution: None,
+            projections: Vec::new(),
+            entrypoint: "rootfs.ext4".into(),
+            requires: Vec::new(),
+            provides: None,
+            capabilities: Vec::new(),
+            interfaces: Vec::new(),
+            resources: ResourceLimits {
+                memory_mb: 256,
+                cpu_shares: 100,
+                gpu: false,
+                model_tokens: None,
+            },
+            permissions: Default::default(),
+            microvm: Some(MicroVmConfig {
+                kernel: Some("kernel/vmlinux".into()),
+                boot_args: "console=ttyS0".into(),
+                http_port: Some(4100),
+                vcpu_count: Some(2),
+                rootfs_cid: None,
+                kernel_cid: None,
+                rootfs_size: None,
+                persistent_storage_mb: None,
+            }),
+            providers: None,
+            authority: None,
+            icon: None,
+            viewer: None,
+            window_policy: None,
+            model_content: None,
+            agent: None,
+            asks: Vec::new(),
+            access: None,
+            signature: None,
+        };
+        let config = VmConfig::from_manifest(
+            &manifest,
+            std::path::Path::new("/fixture"),
+            std::path::Path::new("/fixture/kernel"),
+        );
+        RunningVm::new(config, manifest, socket)
+    }
 
     #[tokio::test]
     async fn start_refuses_relative_crosvm_before_host_setup() {
@@ -373,7 +465,10 @@ mod tests {
         let socket = root.path().join("sockets/vm.sock");
         let mut vm = RunningVm::new(config, manifest, socket.clone());
         for path in ["crosvm", "bin/crosvm", "./crosvm", ""] {
-            let error = vm.start(std::path::Path::new(path)).await.unwrap_err();
+            let error = vm
+                .start(std::path::Path::new(path), root.path())
+                .await
+                .unwrap_err();
             assert!(error
                 .to_string()
                 .contains("crosvm binary requires an absolute path"));
@@ -381,5 +476,69 @@ mod tests {
             assert!(vm.crosvm_bin.is_none());
             assert!(!socket.parent().unwrap().exists());
         }
+    }
+
+    #[tokio::test]
+    async fn start_refuses_unadmitted_helper_through_real_entrypoint() {
+        let root = tempfile::tempdir().unwrap();
+        let mut vm = fixture(root.path().join("vm.sock"));
+        let error = vm
+            .start(std::path::Path::new("unchecked-crosvm"), root.path())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("absolute path"), "{error}");
+        assert!(vm.process.is_none());
+        assert_eq!(vm.data_dir, root.path());
+    }
+
+    #[tokio::test]
+    async fn start_reads_the_callers_custom_home() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("sources.json"), b"[]").unwrap();
+        std::fs::set_permissions(root.path().join("sources.json"), {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::Permissions::from_mode(0o600)
+        })
+        .unwrap();
+        let mut vm = fixture(root.path().join("vm.sock"));
+        let error = vm
+            .start(&root.path().join("crosvm"), root.path())
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Trusted sources metadata is invalid"),
+            "{error}"
+        );
+        assert_eq!(vm.data_dir, root.path());
+        assert!(vm.process.is_none());
+    }
+
+    #[tokio::test]
+    async fn stop_reaps_running_process_when_control_executable_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("vm.sock");
+        std::fs::write(&socket, b"control socket fixture").unwrap();
+        let mut vm = fixture(socket.clone());
+        let child = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+        let pid = child.id().unwrap();
+        vm.process = Some(child);
+        vm.pid = Some(pid);
+        vm.crosvm_bin = Some(PathBuf::from("unchecked-crosvm"));
+        vm.status = CapsuleStatus::Running;
+        tokio::time::timeout(std::time::Duration::from_secs(15), vm.stop())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(vm.process.is_none());
+        assert!(vm.pid.is_none());
+        assert_eq!(vm.status, CapsuleStatus::Stopped);
+        assert!(!socket.exists());
+        assert_eq!(
+            unsafe { libc::kill(pid as i32, 0) },
+            -1,
+            "VM process survived refusal"
+        );
     }
 }

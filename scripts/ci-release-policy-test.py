@@ -14,6 +14,7 @@ import re
 import runpy
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tarfile
@@ -96,6 +97,8 @@ STUDIO_REFUSED_QUEUE_REFS = ("refs/heads/gh-readonly-queue/main/pr-1-abc",
                              "refs/heads/gh-readonly-queue/spike/agent-host/other/pr-1-abc",
                              "refs/heads/spike/agent-host")
 TEST_ELASTOS_RUNS_ON = '(github.event_name == \'merge_group\' && github.repository == \'Elacity/elastos-agent-host-spike\' && startsWith(github.ref, \'refs/heads/gh-readonly-queue/spike/agent-host/pr-\')) && fromJSON(\'["self-hosted","linux","arm64","elastos-mq"]\') || \'ubuntu-24.04\''
+LAB_MACOS_RUNS_ON = '(github.event_name == \'merge_group\' && github.repository == \'Elacity/elastos-agent-host-spike\' && startsWith(github.ref, \'refs/heads/gh-readonly-queue/spike/agent-host/pr-\')) && fromJSON(\'["self-hosted","macOS","ARM64","studio-macos"]\') || \'macos-15\''
+LAB_MACOS_JOBS = ("lab-gates", "lab-operator-effects-macos", "lab-wasm-capsule")
 CACHE_RE = re.compile(
     r"uses: (?:Swatinem/rust-cache|actions/cache(?:/restore|/save)?)@"
     r"|uses: \./\.github/actions/rust-compile-cache\b"
@@ -1644,7 +1647,7 @@ class ReleasePolicyTests(unittest.TestCase):
         lab = steps("lab-gates", workflow_jobs)
         redteam = [step for step in lab if step.startswith('name: hosted red-team suite\n')]
         self.assertEqual(len(redteam), 1)
-        self.assertEqual(field(workflow_jobs["lab-gates"], "runs-on"), "macos-15")
+        self.assertEqual(field(workflow_jobs["lab-gates"], "runs-on"), "${{ " + LAB_MACOS_RUNS_ON + " }}")
         checkout, = [step for step in lab if step.startswith('uses: actions/checkout@')]
         self.assertEqual(field(checkout, "fetch-depth"), "0")
         step_lines = redteam[0].splitlines()
@@ -2721,7 +2724,26 @@ class ReleasePolicyTests(unittest.TestCase):
                 if path == WORKFLOW and job == "test-elastos":
                     continue
                 self.assertNotIn("elastos-mq", text, (path.name, job))
+                if path == WORKFLOW and job in LAB_MACOS_JOBS:
+                    continue
                 self.assertNotIn("self-hosted", text, (path.name, job))
+
+    def test_only_the_fork_merge_queue_uses_the_studio_macos_runner(self):
+        fork = "Elacity/elastos-agent-host-spike"
+        queue = STUDIO_QUEUE_PREFIX + "1-abc"
+        studio = ["self-hosted", "macOS", "ARM64", "studio-macos"]
+        for job in LAB_MACOS_JOBS:
+            runs_on = field(JOBS[job], "runs-on")
+            for repo in (fork, "elastos/elastos-runtime", "other/elastos-agent-host-spike"):
+                for event in ("merge_group", "pull_request", "pull_request_target", "push",
+                              "schedule", "workflow_dispatch", "workflow_run"):
+                    for ref in (queue, "refs/heads/spike/agent-host", "refs/pull/1/merge",
+                                *STUDIO_REFUSED_QUEUE_REFS):
+                        with self.subTest(job=job, repo=repo, event=event, ref=ref):
+                            context = event_context(event, ref, **{"github.repository": repo})
+                            expected = studio if (repo, event, ref) == (fork, "merge_group", queue) else "macos-15"
+                            actual = evaluate(runs_on, context) if runs_on.startswith("${{") else runs_on
+                            self.assertEqual(actual, expected)
 
     def test_studio_hook_accepts_only_the_fork_merge_queue(self):
         """Run the committed job-started hook: it admits only this fork's spike/agent-host queue ref."""
@@ -2894,11 +2916,11 @@ class ReleasePolicyTests(unittest.TestCase):
             "musl-check-linux-arm64": ("musl-check-linux-arm64", "ubuntu-22.04-arm"),
             # Anders decides whether this becomes a required check (#311 D2).
             "cargo-audit": ("cargo-audit", "ubuntu-24.04"),
-            "lab-gates": ("lab-gates", "macos-15"),
+            "lab-gates": ("lab-gates", "${{ " + LAB_MACOS_RUNS_ON + " }}"),
             # Sash decides whether this becomes a required check (lab stand-in contract).
             "lab-standin": ("lab-standin", "ubuntu-24.04"),
-            "lab-operator-effects-macos": ("lab-operator-effects-macos", "macos-15"),
-            "lab-wasm-capsule": ("lab-wasm-capsule", "macos-15"),
+            "lab-operator-effects-macos": ("lab-operator-effects-macos", "${{ " + LAB_MACOS_RUNS_ON + " }}"),
+            "lab-wasm-capsule": ("lab-wasm-capsule", "${{ " + LAB_MACOS_RUNS_ON + " }}"),
             # Sash decides whether this becomes a required check (Runtime core size budget).
             "core-size": ("core-size", "ubuntu-24.04"),
         }
@@ -3515,7 +3537,7 @@ class ReleasePolicyTests(unittest.TestCase):
             "source-home into isolated HOME", "prepare installed Home browser", "install the pinned published release",
             "build two actual Runtime versions", "generate disposable signed install and update fixture",
             "prove installed Home account and System update with Carrier hop and refusals",
-            "require the update from the published release, no new provider warnings and Undo")]
+            "require the update from the published release, no new provider warnings, signed Undo and legacy refusal")]
         self.assertEqual(order, sorted(order))
         self.assertEqual(order[2:], list(range(order[2], order[2] + 5)))
         source_home, _, install, build, generate, prove, verdict = (linux_steps[index] for index in order)
@@ -3871,6 +3893,93 @@ class CustodyKuboDownloadTests(unittest.TestCase):
 
 
 class InstalledJourneyTests(unittest.TestCase):
+    def test_source_template_signing_preserves_receipt_and_documents_copy_is_signed(self):
+        scripts = WORKFLOW.parents[2] / "scripts"
+        signing = runpy.run_path(str(scripts / "holder-canary-fixture.py"))
+        journey = runpy.run_path(str(scripts / "ci-installed-journeys.py"))
+        platform = signing["component_platform"]()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            home = root / "template"
+            data = home / "share/elastos"
+            folder = data / "capsules/documents"
+            folder.mkdir(parents=True)
+            (folder / "capsule.json").write_text('{"name":"documents"}')
+            runtime = data / "bin/elastos"
+            runtime.parent.mkdir()
+            # Stub the Runtime commands only. Exercise the real signing CLI and copy.
+            runtime.write_text(f"#!{sys.executable}\n" + textwrap.dedent("""\
+                import hashlib, json, sys
+                from pathlib import Path
+                command, *args = sys.argv[1:]
+                if command == "--version":
+                    print("elastos 1.2.3")
+                elif command == "sign":
+                    path = Path(args[0]) / "capsule.json"
+                    value = json.loads(path.read_text())
+                    value["signature"] = "fixture-signature"
+                    path.write_text(json.dumps(value))
+                elif command in ("sign-payload", "stage-bundle"):
+                    if command == "sign-payload":
+                        key = Path(args[args.index("--key") + 1]).read_bytes()
+                        tag = hashlib.sha256(key).hexdigest()[:44].replace("0", "Z")
+                        signer = "did:key:z6Mk" + tag
+                        print(json.dumps({"signer_did": signer, "signature": "fixture-signature"}))
+                    else:
+                        value = {"cid": "fixture-bundle"}
+                        if "--signature" in args:
+                            value.update(json.loads(Path(args[-1]).read_text()))
+                            (Path(args[0]).parents[1] / "staged-fixture.json").write_text(json.dumps(value))
+                        print(json.dumps(value))
+                else:
+                    raise SystemExit(command)
+                """))
+            runtime.chmod(0o700)
+            catalogue = data / "components.json"
+            catalogue.write_text(json.dumps({"external": {
+                "documents": {"platforms": {platform: {
+                    "install_path": "capsules/documents", "strategy": "source-build", "checksum": None}}},
+                "llama-server": {"platforms": {platform: {"install_path": "libexec/engine"}}},
+            }}))
+            receipt = data / "receipts/source-home-installation.json"
+            receipt.parent.mkdir()
+            receipt.write_text(json.dumps({
+                "platform": platform, "components_sha256": "sha256:" + signing["sha"](catalogue),
+            }))
+            original_receipt = receipt.read_bytes()
+
+            subprocess.run([sys.executable, str(scripts / "holder-canary-fixture.py"),
+                            "sign-install", str(home), str(data), str(runtime)], check=True)
+            pinned = json.loads(original_receipt)["components_sha256"]
+            self.assertEqual("sha256:" + signing["sha"](catalogue), pinned)
+            self.assertEqual(receipt.read_bytes(), original_receipt)
+            self.assertNotIn("signature", json.loads((folder / "capsule.json").read_text()))
+
+            # Other journeys sign again with a fresh key after copying the source install.
+            ordinary_home = root / "ordinary"
+            ordinary = journey["fresh_fixture"](home, data, ordinary_home, include_engine=False)
+            journey["sign_fixture_install"](ordinary_home, ordinary)
+            self.assertNotIn("signature", json.loads((ordinary / "capsules/documents/capsule.json").read_text()))
+            publisher_path = "ElastOS/SystemServices/Publisher/release.json"
+            template_release = json.loads((data / publisher_path).read_text())
+            ordinary_release = json.loads((ordinary / publisher_path).read_text())
+            self.assertNotEqual(ordinary_release["signer_did"], template_release["signer_did"])
+            # The disposable copy freezes its own capsules. The source receipt stays pinned.
+            self.assertGreater(len(ordinary_release["payload"]["capsule_records"]), 0)
+            self.assertEqual(len(ordinary_release["payload"]["capsule_records_v2"]),
+                             len(ordinary_release["payload"]["capsule_records"]))
+            self.assertEqual(template_release["payload"]["capsule_records"], [])
+
+            copied = journey["prepare_documents_fixture"](home, data, root / "documents")
+            capsule = copied / "capsules/documents"
+            self.assertEqual(json.loads((capsule / "capsule.json").read_text())["signature"], "fixture-signature")
+            staged = json.loads((copied / "staged-fixture.json").read_text())
+            release = json.loads((copied / publisher_path).read_text())
+            self.assertEqual(staged["signer_did"], release["signer_did"])
+            self.assertEqual(release["payload"]["platforms"][signing["release_platform"]()]["components"],
+                             signing["descriptor"](copied / "components.json"))
+            self.assertEqual("sha256:" + signing["sha"](catalogue), pinned)
+
     def fixture(self, root, platform):
         root = root.resolve()
         home = root / "home"
@@ -4769,6 +4878,20 @@ class ModelRepairJourneyTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError): owner.retry_receipt(ui, digest)
 
 
+def request_file_snapshot(path):
+    info = path.lstat()
+    # Reads can update atime without changing the file.
+    metadata = (
+        info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_uid,
+        info.st_gid, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+    )
+    if stat.S_ISLNK(info.st_mode):
+        content = os.readlink(os.fsencode(path))
+    else:
+        content = path.read_bytes()
+    return metadata, content
+
+
 class FiniteInstalledJourneyTests(unittest.TestCase):
     """Exercise the actual finite owner with explicit kernel/service observations."""
     def setUp(self):
@@ -4935,7 +5058,7 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                              {"id": True if fault == "bool" else 1, "action": "engine_running"})
                     path.write_text(json.dumps(value))
                     path.chmod(0o600)
-                    before = path.lstat()
+                    before = request_file_snapshot(path)
                     calls = []
 
                     def stage():
@@ -4971,8 +5094,8 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                     self.assertEqual(owner.failure["type"], "RuntimeError")
                     if fault in non_objects:
                         self.assertEqual(owner.failure["message"], "finite journey control must be an object")
-                        self.assertEqual(path.lstat(), before)
-                        self.assertEqual(path.read_text(), json.dumps(value))
+                        self.assertEqual(request_file_snapshot(path), before)
+                        self.assertEqual(path.read_bytes(), json.dumps(value).encode("utf-8"))
                         self.assertEqual(calls, [])
                     elif fault != "failure":
                         self.assertEqual(owner.failure["message"],
@@ -5001,10 +5124,10 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                         os.link(path, Path(temp) / "other")
                     else:
                         path.write_text("invalid json")
-                before = path.lstat()
+                before = request_file_snapshot(path)
                 with self.assertRaises((OSError, RuntimeError, ValueError)):
                     take(path)
-                self.assertEqual(path.lstat(), before)
+                self.assertEqual(request_file_snapshot(path), before)
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "request.json"
             self.assertIs(take(path), self.journey["NO_PRIVATE_JSON"])
@@ -5020,11 +5143,11 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                 path = Path(temp) / "request.json"
                 path.write_text(json.dumps(value))
                 path.chmod(0o600)
-                before = path.lstat()
+                before = request_file_snapshot(path)
                 with self.assertRaisesRegex(RuntimeError, "^finite journey control must be an object$"):
                     take(path)
-                self.assertEqual(path.lstat(), before)
-                self.assertEqual(path.read_text(), json.dumps(value))
+                self.assertEqual(request_file_snapshot(path), before)
+                self.assertEqual(path.read_bytes(), json.dumps(value).encode("utf-8"))
         for fault in ("mode", "hardlink", "symlink"):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temp:
                 path = Path(temp) / "request.json"
@@ -5038,7 +5161,7 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                     target = Path(temp) / "target.json"
                     path.rename(target)
                     path.symlink_to(target)
-                before = path.lstat()
+                before = request_file_snapshot(path)
                 if fault == "symlink":
                     with self.assertRaises(OSError) as caught:
                         take(path)
@@ -5046,7 +5169,7 @@ class FiniteInstalledJourneyTests(unittest.TestCase):
                 else:
                     with self.assertRaisesRegex(RuntimeError, "^finite journey control ownership differs$"):
                         take(path)
-                self.assertEqual(path.lstat(), before)
+                self.assertEqual(request_file_snapshot(path), before)
 
     def test_finite_engine_ownership_and_artifact_binding(self):
         for fault, message in (
@@ -7024,6 +7147,7 @@ class PinnedModelProofLicenseTests(unittest.TestCase):
 # with the shard of the sharded job that now runs it. The shared setup steps repeat in
 # every shard; each of these runs in exactly one.
 SOURCE_HOME_JOURNEY_SHARDS = {
+    "installed Documents typed frame and removed web paths": "core",
     "local-carrier setup smoke": "core",
     "prepare signed SmolLM2 fixture": "core",
     "installed Marketplace Get and Assistant reply": "core",
@@ -7039,7 +7163,8 @@ SOURCE_HOME_SUMMARY = "summarize installed model journey"
 MIXED_VERSION_EVENTS = ("github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || "
                         "(github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref_type == 'tag'))")
 # The ARM job shares the steps and ran all but the x86-only model repair and mixed-version ones.
-ARM_JOURNEY_STEPS = {"local-carrier setup smoke", "prepare signed SmolLM2 fixture",
+ARM_JOURNEY_STEPS = {"installed Documents typed frame and removed web paths",
+                     "local-carrier setup smoke", "prepare signed SmolLM2 fixture",
                      "installed Marketplace Get and Assistant reply", "installed two-Home Community and direct messages"}
 SHARD_SUFFIX = "${{ matrix.shard != 'all' && format('-{0}', matrix.shard) || '' }}"
 QUEUE = ("merge_group", "refs/heads/gh-readonly-queue/spike/agent-host/pr-2-abc", "branch", "")
@@ -7129,6 +7254,8 @@ class SourceHomeShardTests(unittest.TestCase):
                           "matrix.os == 'ubuntu-24.04' && matrix.shard == 'two-home'"),
                          ("name: local-carrier setup smoke\n        if: matrix.shard == 'all' || matrix.shard == 'core'\n",
                           "name: local-carrier setup smoke\n"),
+                         ("name: installed Documents typed frame and removed web paths\n        if: matrix.shard == 'all' || matrix.shard == 'core'\n",
+                          "name: installed Documents typed frame and removed web paths\n"),
                          ("&& matrix.shard == 'mixed-version' &&", "&& matrix.shard == 'released' &&"),
                          ("&& '[\"core\", \"two-home\", \"mixed-version\"]' ||", "&& '[\"core\", \"two-home\"]' ||"),
                          ("|| '[\"core\", \"two-home\"]') }}", "|| '[\"core\", \"two-home\", \"mixed-version\"]') }}")):

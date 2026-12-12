@@ -6,12 +6,16 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+#[path = "../../lsof.rs"]
+mod lsof;
+
 pub fn listing(
     home: &ThrowawayHome,
     args: &[&str],
     root_selection: bool,
 ) -> Result<String, String> {
-    let output = home.launch(Path::new("/usr/sbin/lsof"), args, Duration::from_secs(5))?;
+    let tool = lsof::path_for(std::env::consts::OS)?;
+    let output = home.launch(Path::new(tool), args, Duration::from_secs(5))?;
     // macOS lsof returns 1 if ANY +D entry has no open handle, including a
     // partly matched tree. That is a selection result, not tool failure.
     // Warnings, other statuses and malformed output still fail closed.
@@ -293,4 +297,16 @@ fn parse_listing(listing: &str) -> Result<Vec<OpenFile<'_>>, String> {
         return Err("census process has no files".into());
     }
     Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lsof;
+
+    #[test]
+    fn census_selects_an_absolute_lsof_path_per_os() {
+        assert_eq!(lsof::path_for("macos"), Ok("/usr/sbin/lsof"));
+        assert_eq!(lsof::path_for("linux"), Ok("/usr/bin/lsof"));
+        assert!(lsof::path_for("unknown").is_err());
+    }
 }
