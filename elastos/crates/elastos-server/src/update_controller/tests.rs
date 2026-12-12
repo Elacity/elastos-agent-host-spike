@@ -7386,14 +7386,18 @@ fn strip_linked_fixture_debuginfo(executable: &Path, directory: &Path) -> Vec<u8
 // A package-scoped example resolves a smaller feature set than
 // `cargo test --workspace`, so serde_json is a different unit. The freshness
 // check must reject that unit. The workspace example command must not.
+// The stand-in is a path crate. The fixture lock names no registry package,
+// so a clean runner does not resolve the index or download a crate.
 #[test]
 fn linked_package_scoped_features_rebuild_serde_json() {
     let root = tempfile::tempdir().unwrap();
     let member = root.path().join("member");
     let other = root.path().join("other");
+    let serde_json_crate = root.path().join("serde_json");
     fs::create_dir_all(member.join("src")).unwrap();
     fs::create_dir_all(member.join("examples")).unwrap();
     fs::create_dir_all(other.join("src")).unwrap();
+    fs::create_dir_all(serde_json_crate.join("src")).unwrap();
     fs::write(
         root.path().join("Cargo.toml"),
         r#"[workspace]
@@ -7414,6 +7418,23 @@ debug = false
     )
     .unwrap();
     fs::write(
+        serde_json_crate.join("Cargo.toml"),
+        r#"[package]
+name = "serde_json"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+preserve_order = []
+"#,
+    )
+    .unwrap();
+    fs::write(
+        serde_json_crate.join("src/lib.rs"),
+        "pub fn marker() -> u8 {\n    1\n}\n",
+    )
+    .unwrap();
+    fs::write(
         member.join("Cargo.toml"),
         r#"[package]
 name = "probe"
@@ -7421,13 +7442,13 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-serde_json = "=1.0.157"
+serde_json = { path = "../serde_json" }
 "#,
     )
     .unwrap();
     fs::write(
         member.join("src/lib.rs"),
-        "pub fn value() -> serde_json::Value {\n    serde_json::json!(1)\n}\n",
+        "pub fn value() -> u8 {\n    serde_json::marker()\n}\n",
     )
     .unwrap();
     fs::write(
@@ -7443,7 +7464,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dev-dependencies]
-serde_json = { version = "=1.0.157", features = ["preserve_order"] }
+serde_json = { path = "../serde_json", features = ["preserve_order"] }
 "#,
     )
     .unwrap();
@@ -7460,7 +7481,7 @@ serde_json = { version = "=1.0.157", features = ["preserve_order"] }
             .current_dir(root.path())
             .env("CARGO_TARGET_DIR", &target)
             .env("CARGO_BUILD_BUILD_DIR", &target)
-            .env("RUSTUP_TOOLCHAIN", "1.95.0")
+            .env_remove("RUSTUP_TOOLCHAIN")
             .env_remove("CARGO_BUILD_TARGET_DIR")
             .env_remove("CARGO_MAKEFLAGS")
             .env_remove("MAKEFLAGS")
@@ -7495,9 +7516,20 @@ serde_json = { version = "=1.0.157", features = ["preserve_order"] }
         );
         output
     };
+    cargo(&["generate-lockfile", "--offline"]);
+    let lock = fs::read_to_string(root.path().join("Cargo.lock")).unwrap();
+    assert!(
+        lock.contains("name = \"serde_json\""),
+        "fixture lock is missing the path crate: {lock}"
+    );
+    assert!(
+        !lock.contains("source = "),
+        "fixture lock resolved a registry package: {lock}"
+    );
     cargo(&[
         "test",
         "--offline",
+        "--locked",
         "--workspace",
         "--no-run",
         "--message-format=json",
@@ -7505,6 +7537,7 @@ serde_json = { version = "=1.0.157", features = ["preserve_order"] }
     let package_scoped = cargo(&[
         "build",
         "--offline",
+        "--locked",
         "-p",
         "probe",
         "--example",
@@ -7529,6 +7562,10 @@ serde_json = { version = "=1.0.157", features = ["preserve_order"] }
     eprintln!("falsifier package-scoped serde_json: {package_json}");
     eprintln!("falsifier freshness rejection: {rejected}");
     assert!(
+        rejected.contains("rebuilt a dependency"),
+        "freshness failure was not the rebuild check: {rejected}"
+    );
+    assert!(
         rejected.contains("serde_json"),
         "freshness failure did not name serde_json: {rejected}"
     );
@@ -7536,6 +7573,7 @@ serde_json = { version = "=1.0.157", features = ["preserve_order"] }
     let workspace_example = cargo(&[
         "build",
         "--offline",
+        "--locked",
         "--workspace",
         "--example",
         "ex",
