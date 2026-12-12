@@ -312,4 +312,5 @@
 # #1961: P2-13 S1 confined key-free worker launch, supervision, and the worker flag in the Linux filter. Measured 17340 -> 17764 (+424) with python3 scripts/core-size.py.
 # KIT-1 file picker: 16921 -> 16954 (+33) for the one-file read grant a picker choice creates
 # (capability/pending.rs). Measured with scripts/core-size.py --check.
+# The merged base has 17764 (#1961) + 2 (macOS GPU) = 17766 lines. The file picker adds 33 for a total of 17799.
 17799
