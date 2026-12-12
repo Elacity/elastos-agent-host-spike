@@ -25,6 +25,9 @@ errno = "=0.3.14"
 [features]
 # Fixtures for tests in other crates and workspaces; never enabled in builds.
 test-fixtures = []
+# Chunk hook so another crate's tests can pause inside admission hashing.
+# Product builds leave it off, and the hash loop then has no hook call.
+test-hooks = []
 
 [dev-dependencies]
 tempfile = "3.10"

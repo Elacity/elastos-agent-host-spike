@@ -294,6 +294,7 @@ impl RemoteObjectUploadStaging {
             &self.request,
             current.node,
             crate::auth::now_ts(),
+            self.attestation.statement().issued_at,
         )
     }
 

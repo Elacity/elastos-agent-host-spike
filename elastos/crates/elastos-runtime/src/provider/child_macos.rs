@@ -1,6 +1,7 @@
 //! macOS owner-pipe watcher. The Runtime reaps the watcher; the watcher reaps its child.
 use super::super::{checked_executable::PreparedExecutable, local_model_broker::process_birth};
 use super::*;
+use sha2::{Digest, Sha256};
 use std::{
     ffi::{CStr, CString},
     io::{Read, Write},
@@ -18,7 +19,7 @@ use std::{
 };
 
 pub(in crate::provider) struct OwnerGuard {
-    pipe: std::fs::File,
+    pub(super) pipe: std::sync::Arc<std::sync::Mutex<Option<std::fs::File>>>,
     pub(super) child: Option<(elastos_provider_fence::ProviderPid, u64)>,
     _copy: PreparedExecutable,
 }
@@ -71,7 +72,6 @@ fn wait_readable(fd: i32, timeout: i32) -> Result<(), String> {
 }
 
 pub(in crate::provider) fn macos_start(spec: ChildSpec<'_>) -> Result<Started, String> {
-    use sha2::{Digest, Sha256};
     let root = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -91,7 +91,25 @@ pub(in crate::provider) fn macos_start(spec: ChildSpec<'_>) -> Result<Started, S
         return Err("child start refused: held storage root path changed".into());
     }
     let parent = storage.parent().ok_or("child storage root has no parent")?;
-    let profile = super::super::macos_profile::render_macos_profile(spec.provider, &spec.admitted);
+    let profile = match spec.engine {
+        Some((authority, inputs, staged, _weight_fd)) => {
+            let inputs = super::super::engine_plan::with_copy(
+                inputs,
+                &binary,
+                binary
+                    .parent()
+                    .ok_or("engine start refused: copy parent unavailable")?,
+                staged,
+            )?;
+            super::super::engine_plan::render_macos(authority, &inputs, &inputs.weight)?
+        }
+        None => match spec.model {
+            Some(inputs) => inputs.render(&binary)?,
+            None => {
+                super::super::macos_profile::render_macos_profile(spec.provider, &spec.admitted)
+            }
+        },
+    };
     let args: Vec<&CStr> = spec.args.iter().map(CString::as_c_str).collect();
     let engine = os_entry::macos_sandbox_command(
         Path::new("/usr/bin/sandbox-exec"),
@@ -105,13 +123,12 @@ pub(in crate::provider) fn macos_start(spec: ChildSpec<'_>) -> Result<Started, S
         None,
         &args,
     )?;
-    // Hash the current on-disk executable and check its private copy against
-    // that hash. This is copy integrity, not a startup-captured Runtime identity.
-    let runtime = std::env::current_exe().map_err(|error| error.to_string())?;
-    let pin = format!(
-        "sha256:{:x}",
-        Sha256::digest(std::fs::read(&runtime).map_err(|error| error.to_string())?)
-    );
+    // Re-exec a checked private copy of the current on-disk Runtime.
+    // The streaming hash proves copy integrity, not startup-captured identity.
+    let runtime =
+        std::fs::canonicalize(std::env::current_exe().map_err(|error| error.to_string())?)
+            .map_err(|error| error.to_string())?;
+    let pin = watcher_pin(&mut std::fs::File::open(&runtime).map_err(|error| error.to_string())?)?;
     let watch_copy = CheckedExecutable::pinned(&runtime, &pin)?
         .with_home_data_dir(spec.executable.home_data_dir()?)
         .verify_at_spawn()?;
@@ -126,11 +143,13 @@ pub(in crate::provider) fn macos_start(spec: ChildSpec<'_>) -> Result<Started, S
     let (owner_read, owner_write) = pipe()?;
     let (report_read, report_write) = pipe()?;
     let input = high_fd(spec.stdio.stdin.as_raw_fd())?;
+    let output = high_fd(spec.stdio.stdout.as_raw_fd())?;
     let report_fd = report_write.as_raw_fd();
     let input_fd = input.as_raw_fd();
+    let output_fd = output.as_raw_fd();
     command.env(
         "ELASTOS_CHILD_WATCH",
-        serde_json::to_string(&(report_fd, input_fd, engine_args, watch_profile))
+        serde_json::to_string(&(report_fd, input_fd, output_fd, engine_args, watch_profile))
             .map_err(|error| error.to_string())?,
     );
     configure_test_watch(&mut command);
@@ -140,15 +159,15 @@ pub(in crate::provider) fn macos_start(spec: ChildSpec<'_>) -> Result<Started, S
         .ok_or("child watcher refused: descriptor limit unavailable")?;
     unsafe {
         command.pre_exec(move || {
-            // Preserve std's exec-error channel. Normalize the two bootstrap
+            // Preserve std's exec-error channel. Normalize the bootstrap
             // descriptors only after the watcher has successfully re-execed.
-            for fd in 3..limit {
+            for fd in 3..inherited_sweep_limit(limit) {
                 let flags = libc::fcntl(fd, libc::F_GETFD);
                 if flags >= 0 && libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
             }
-            for fd in [report_fd, input_fd] {
+            for fd in [report_fd, input_fd, output_fd] {
                 if libc::fcntl(fd, libc::F_SETFD, 0) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
@@ -156,23 +175,38 @@ pub(in crate::provider) fn macos_start(spec: ChildSpec<'_>) -> Result<Started, S
             Ok(())
         });
     }
+    // A test harness writes its banner on its own stdout. The payload alone
+    // owns the protocol pipe, through the descriptor passed above.
     let mut watcher = command
         .stdin(Stdio::from(owner_read))
-        .stdout(Stdio::from(spec.stdio.stdout))
+        .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0)
         .spawn()
         .map_err(|error| error.to_string())?;
-    drop((report_write, input, spec.stdio.stdin));
+    drop((
+        report_write,
+        input,
+        output,
+        spec.stdio.stdin,
+        spec.stdio.stdout,
+    ));
     let mut owner = OwnerGuard {
-        pipe: std::fs::File::from(owner_write),
+        pipe: std::sync::Arc::new(std::sync::Mutex::new(Some(std::fs::File::from(
+            owner_write,
+        )))),
         child: None,
         _copy: watch_copy,
     };
     let result = (|| {
-        let (pid, birth) = read_child_report(&mut owner, watcher.id(), report_read, 5000)?;
+        let (pid, birth) =
+            read_child_report(&mut owner, watcher.id(), report_read, report_wait_ms())?;
         owner
             .pipe
+            .lock()
+            .map_err(|_| "child watcher refused: owner channel poisoned")?
+            .as_mut()
+            .ok_or("child watcher refused: owner channel closed")?
             .write_all(b"1")
             .map_err(|error| error.to_string())?;
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -218,8 +252,150 @@ pub(in crate::provider) fn macos_start(spec: ChildSpec<'_>) -> Result<Started, S
             omitted_libraries: Vec::new(),
             stderr: None,
         },
+        network: Default::default(),
         owner,
     })
+}
+
+// Inspect the fork's stable descriptor table, including descriptors above a
+// lowered soft limit. A denied or full snapshot keeps the complete sweep.
+fn inherited_sweep_limit(fallback: i32) -> i32 {
+    let mut entries = [libc::proc_fdinfo {
+        proc_fd: 0,
+        proc_fdtype: 0,
+    }; 8192];
+    let capacity = std::mem::size_of_val(&entries) as i32;
+    let bytes = unsafe {
+        libc::proc_pidinfo(
+            libc::getpid(),
+            libc::PROC_PIDLISTFDS,
+            0,
+            entries.as_mut_ptr().cast(),
+            capacity,
+        )
+    };
+    if bytes <= 0
+        || bytes >= capacity
+        || !(bytes as usize).is_multiple_of(std::mem::size_of::<libc::proc_fdinfo>())
+    {
+        return fallback;
+    }
+    entries[..bytes as usize / std::mem::size_of::<libc::proc_fdinfo>()]
+        .iter()
+        .map(|entry| entry.proc_fd.saturating_add(1))
+        .max()
+        .unwrap_or(fallback)
+}
+
+fn watcher_pin(reader: &mut impl Read) -> Result<String, String> {
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let count = match reader.read(&mut buffer) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result.map_err(|error| error.to_string())?,
+        };
+        if count == 0 {
+            break;
+        }
+        hash.update(&buffer[..count]);
+    }
+    Ok(format!("sha256:{:x}", hash.finalize()))
+}
+#[cfg(not(test))]
+fn server_test_harness() -> bool {
+    std::env::current_exe().is_ok_and(|path| server_test_harness_path(&path))
+}
+#[cfg(not(feature = "test-hooks"))]
+fn server_test_harness_path(_path: &Path) -> bool {
+    false
+}
+#[cfg(feature = "test-hooks")]
+fn server_test_harness_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("elastos_server-"))
+}
+
+#[cfg(test)]
+mod r24_tests {
+    use super::*;
+    #[test]
+    fn r24_server_prefix_only_selects_watcher_fixture_with_test_hooks() {
+        assert_eq!(
+            server_test_harness_path(Path::new("elastos_server-fake")),
+            cfg!(feature = "test-hooks")
+        );
+        assert!(!server_test_harness_path(Path::new("elastos")));
+    }
+    #[test]
+    fn r25_descriptor_sweep_keeps_open_fds_above_lowered_soft_limit() {
+        let file = std::fs::File::open("/dev/null").unwrap();
+        let high = high_fd(file.as_raw_fd()).unwrap();
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            let mut limits = std::mem::MaybeUninit::<libc::rlimit>::uninit();
+            let mut passed = false;
+            if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limits.as_mut_ptr()) } == 0 {
+                let mut limits = unsafe { limits.assume_init() };
+                limits.rlim_cur = 4;
+                if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limits) } == 0 {
+                    let bound = inherited_sweep_limit(i32::MAX);
+                    passed = bound > high.as_raw_fd() && bound < i32::MAX;
+                }
+            }
+            unsafe {
+                libc::_exit(if passed { 0 } else { 1 });
+            }
+        }
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert_eq!(status, 0);
+    }
+    #[test]
+    fn r24_watcher_pin_hashes_with_bounded_reads() {
+        struct Image {
+            remaining: usize,
+            reads: usize,
+        }
+        impl Read for Image {
+            fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+                assert!(bytes.len() <= 64 * 1024, "watcher image must stream");
+                let count = bytes.len().min(self.remaining);
+                bytes[..count].fill(0);
+                self.remaining -= count;
+                self.reads += 1;
+                Ok(count)
+            }
+        }
+        let mut image = Image {
+            remaining: 1024 * 1024,
+            reads: 0,
+        };
+        assert_eq!(
+            watcher_pin(&mut image).unwrap(),
+            format!("sha256:{:x}", Sha256::digest(vec![0; 1024 * 1024]))
+        );
+        assert!(image.reads > 1);
+    }
+}
+
+#[cfg(test)]
+fn report_wait_ms() -> i32 {
+    if TEST_REPORT.with(|report| report.get() == Some("timeout")) {
+        1_000
+    } else {
+        30_000
+    }
+}
+#[cfg(not(test))]
+fn report_wait_ms() -> i32 {
+    if server_test_harness() {
+        30_000
+    } else {
+        5_000
+    }
 }
 
 fn read_child_report(
@@ -278,15 +454,23 @@ fn configure_test_watch(command: &mut Command) {
     command.args([
         "--exact",
         "provider::child::tests::watch_reexec_fixture",
+        // Keep the harness's per-test prefix out of payload protocol lines.
+        "--quiet",
         "--nocapture",
     ]);
 }
 #[cfg(not(test))]
-fn configure_test_watch(_command: &mut Command) {}
+fn configure_test_watch(command: &mut Command) {
+    // The server unit-test harness re-execs itself. Its fixture enters the
+    // watcher. The installed binary enters through main and keeps its argv.
+    if server_test_harness() {
+        command.args(["--exact", "watch_reexec_fixture", "--quiet", "--nocapture"]);
+    }
+}
 
 #[cfg(test)]
 pub(super) fn test_report() {
-    let (report, _, _, _): (i32, i32, Vec<Vec<u8>>, String) =
+    let (report, _, _, _, _): (i32, i32, i32, Vec<Vec<u8>>, String) =
         serde_json::from_str(&std::env::var("ELASTOS_CHILD_WATCH").unwrap()).unwrap();
     if let Ok(mode) = std::env::var("ELASTOS_TEST_WATCH_REPORT") {
         if mode == "timeout" {
@@ -341,13 +525,22 @@ fn install_watch_profile(profile: &CStr) -> Result<(), String> {
     Ok(())
 }
 
+extern "C" fn child_exited(_: libc::c_int) {}
+
 pub(super) fn watch() -> Result<(), String> {
     let mut command = Command::new("/usr/bin/sandbox-exec");
-    let (report, input, args, profile): (i32, i32, Vec<Vec<u8>>, String) = serde_json::from_str(
-        &std::env::var("ELASTOS_CHILD_WATCH").map_err(|error| error.to_string())?,
-    )
-    .map_err(|error| error.to_string())?;
-    if report < 5 || input < 5 || report == input {
+    let (report, input, output, args, profile): (i32, i32, i32, Vec<Vec<u8>>, String) =
+        serde_json::from_str(
+            &std::env::var("ELASTOS_CHILD_WATCH").map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+    if report < 5
+        || input < 5
+        || output < 5
+        || report == input
+        || report == output
+        || input == output
+    {
         return Err("child watcher refused: invalid bootstrap descriptors".into());
     }
     if unsafe { libc::dup2(report, 3) } < 0 || unsafe { libc::dup2(input, 4) } < 0 {
@@ -382,10 +575,10 @@ pub(super) fn watch() -> Result<(), String> {
             }
         }
         unsafe {
-            if libc::dup2(4, 0) < 0 {
+            if libc::dup2(4, 0) < 0 || libc::dup2(output, 1) < 0 {
                 libc::_exit(127);
             }
-            for fd in 3..limit {
+            for fd in 3..inherited_sweep_limit(limit) {
                 libc::close(fd);
             }
         }
@@ -395,8 +588,20 @@ pub(super) fn watch() -> Result<(), String> {
         }
     }
     drop(gate_read);
+    unsafe {
+        libc::close(output);
+    }
     let mut gate = std::fs::File::from(gate_write);
     let outcome = (|| {
+        // Only the watcher parent handles SIGCHLD. Interrupt poll as soon as
+        // its payload exits; the gated child retains its original disposition.
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = child_exited as *const () as usize;
+        action.sa_flags = libc::SA_NOCLDSTOP;
+        unsafe { libc::sigemptyset(&mut action.sa_mask) };
+        if unsafe { libc::sigaction(libc::SIGCHLD, &action, std::ptr::null_mut()) } < 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
         install_watch_profile(&profile)?;
         let birth = process_birth(pid as u32).ok_or("child watcher refused: birth unavailable")?;
         let mut report = unsafe { std::fs::File::from_raw_fd(3) };
@@ -423,20 +628,25 @@ pub(super) fn watch() -> Result<(), String> {
                 std::process::exit(code);
             }
             if waited < 0 {
-                return Err(std::io::Error::last_os_error().to_string());
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error.to_string());
             }
             let mut poll = libc::pollfd {
                 fd: 0,
                 events: libc::POLLIN,
                 revents: 0,
             };
-            let ready = unsafe { libc::poll(&mut poll, 1, 10) };
-            if ready > 0
-                && std::io::stdin()
-                    .read(&mut byte)
-                    .map_err(|error| error.to_string())?
-                    == 0
-            {
+            let ready = unsafe { libc::poll(&mut poll, 1, 2) };
+            if ready > 0 {
+                match std::io::stdin().read(&mut byte) {
+                    Ok(0) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error.to_string()),
+                    _ => continue,
+                }
                 return Ok(());
             }
             if ready < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
@@ -462,6 +672,28 @@ pub(super) fn watch() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r9_symlinked_runtime_completes_checked_engine_start_stop_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let link = temp.path().join("elastos-link");
+        std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &link).unwrap();
+        let output = Command::new(&link)
+            .args([
+                "--exact",
+                "provider::engine_owner::tests::s3_j_owned_generation_stop_and_restart",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "symlinked Runtime failed its checked launch journey: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
 
     #[test]
     fn startup_refusals_preserve_runtime() {
@@ -531,7 +763,9 @@ mod tests {
         let spec = fixture.spec();
         let (owner_read, owner_write) = pipe().unwrap();
         let mut owner = OwnerGuard {
-            pipe: std::fs::File::from(owner_write),
+            pipe: std::sync::Arc::new(std::sync::Mutex::new(Some(std::fs::File::from(
+                owner_write,
+            )))),
             child: None,
             _copy: spec.executable.verify_at_spawn().unwrap(),
         };
@@ -564,7 +798,9 @@ mod tests {
         let spec = fixture.spec();
         let (owner_read, owner_write) = pipe().unwrap();
         let mut owner = OwnerGuard {
-            pipe: std::fs::File::from(owner_write),
+            pipe: std::sync::Arc::new(std::sync::Mutex::new(Some(std::fs::File::from(
+                owner_write,
+            )))),
             child: None,
             _copy: spec.executable.verify_at_spawn().unwrap(),
         };
@@ -635,13 +871,20 @@ mod tests {
             .map(|arg| arg.as_bytes().to_vec())
             .chain(std::iter::once(marker.as_os_str().as_bytes().to_vec()))
             .collect();
+        let sink = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/null")
+            .unwrap();
+        let output = high_fd(sink.as_raw_fd()).unwrap();
+        let output_fd = output.as_raw_fd();
         command.env(
             "ELASTOS_CHILD_WATCH",
-            serde_json::to_string(&(report, input, args, "(invalid-watcher-profile)")).unwrap(),
+            serde_json::to_string(&(report, input, output_fd, args, "(invalid-watcher-profile)"))
+                .unwrap(),
         );
         unsafe {
             command.pre_exec(move || {
-                for fd in [report, input] {
+                for fd in [report, input, output_fd] {
                     if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
                         return Err(std::io::Error::last_os_error());
                     }
@@ -664,7 +907,7 @@ mod tests {
                 .spawn()
                 .unwrap(),
         );
-        drop((report_write, input_read, input_write));
+        drop((report_write, input_read, input_write, output));
         let mut report = std::fs::File::from(report_read);
         let fd = report.as_raw_fd();
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };

@@ -144,8 +144,7 @@ impl PrivateFixture {
             acquire_lease,
             crate::install_transaction::InstallationGuard::acquire,
         )
-        .unwrap()
-        .expect("Home controller bootstrap");
+        .unwrap();
         assert_eq!(
             admit_release_digest(&bootstrap.signed, source).unwrap(),
             bootstrap.expected
@@ -1959,7 +1958,10 @@ async fn home_start_removes_legacy_upgrade_plaintext_only_after_its_committed_re
                 move || LogWriter(log.clone())
             })
             .finish();
-        let logging = tracing::subscriber::set_default(subscriber);
+        let logging = crate::isolated_test_subscriber::with_isolated_test_subscriber(subscriber);
+        if committed {
+            tracing::warn!("subscriber recorded the committed backup cleanup");
+        }
         home.accepted.store(true, Ordering::SeqCst);
         tokio::time::timeout(
             Duration::from_secs(30),
@@ -1977,6 +1979,10 @@ async fn home_start_removes_legacy_upgrade_plaintext_only_after_its_committed_re
         assert_eq!(upgrade_receipt_retained, committed);
         if committed {
             assert_eq!(plaintext_left, 0);
+            assert!(
+                output.contains("subscriber recorded the committed backup cleanup"),
+                "{output}"
+            );
             assert!(!output.contains("Migration backup retained"), "{output}");
         } else {
             assert_eq!(plaintext_left, 1);
@@ -2123,7 +2129,7 @@ async fn readiness_uses_the_reported_ipv6_home_listener_and_checks_its_served_by
 }
 
 #[test]
-fn first_start_enospc_at_each_bootstrap_step_preserves_ordinary_host_admission() {
+fn first_start_enospc_at_each_bootstrap_step_refuses_controller_start() {
     for step in ["directory", "lease", "writer"] {
         let fixture = PrivateFixture::new();
         let source = fixture.publish_installed_release();
@@ -2153,9 +2159,11 @@ fn first_start_enospc_at_each_bootstrap_step_preserves_ordinary_host_admission()
                     crate::install_transaction::InstallationGuard::acquire(parent)
                 }
             },
-        )
-        .unwrap();
-        assert!(result.is_none(), "{step}");
+        );
+        let Err(error) = result else {
+            panic!("bootstrap must refuse low disk space");
+        };
+        assert!(controller_space_error(&error), "{step}: {error:#}");
         assert_eq!(
             fs::read(&fixture.binary).unwrap(),
             b"signed fixture Runtime"
@@ -2276,20 +2284,17 @@ fn verified_current_controller_reuses_its_inode_without_a_free_space_check() {
     let before = fixture.snapshot();
     let identity = fs::metadata(fixture.controller()).unwrap();
     let expected = digest(b"signed fixture Runtime");
-    assert!(prepare_controller(
-        &fixture.directory,
-        &fixture.binary,
-        &expected,
-        |_, _| panic!("same-hash reuse requested a free-space check")
-    )
-    .unwrap());
+    prepare_controller(&fixture.directory, &fixture.binary, &expected, |_, _| {
+        panic!("same-hash reuse requested a free-space check")
+    })
+    .unwrap();
     let after = fs::metadata(fixture.controller()).unwrap();
     assert_eq!((identity.dev(), identity.ino()), (after.dev(), after.ino()));
     assert_eq!(fixture.snapshot(), before);
 }
 
 #[test]
-fn first_controller_low_space_keeps_ordinary_home_available_without_creating_a_controller() {
+fn first_controller_low_space_refuses_preparation_without_creating_a_controller() {
     for error in [
         anyhow::Error::from(elastos_common::NotEnoughFreeSpace { needed: 1 }),
         anyhow::Error::from(std::io::Error::from_raw_os_error(libc::ENOSPC)),
@@ -2301,13 +2306,14 @@ fn first_controller_low_space_keeps_ordinary_home_available_without_creating_a_c
         )
         .unwrap();
         let before = fixture.snapshot();
-        assert!(!prepare_controller(
+        let refusal = prepare_controller(
             &fixture.directory,
             &fixture.binary,
             &digest(b"signed fixture Runtime"),
-            |_, _| Err(error)
+            |_, _| Err(error),
         )
-        .unwrap());
+        .unwrap_err();
+        assert!(controller_space_error(&refusal), "{refusal:#}");
         assert_eq!(fixture.snapshot(), before);
         assert!(!fixture.controller().exists());
         assert!(!fixture.directory.join(RECEIPT).exists());
@@ -2512,7 +2518,7 @@ fn signed_current_controller_repairs_only_an_admitted_prior_receipt() {
         });
         if tamper == "none" {
             host.unwrap();
-            assert!(result.unwrap());
+            result.unwrap();
             assert_eq!(fixture.snapshot(), before);
             receipt.controller_sha256 = expected;
             receipt.signed_controller_release = BASE64.encode(release);
@@ -3960,7 +3966,9 @@ async fn restart_scenario_with_no_open(
     let previous = format!(
         "#!{}\n{}",
         interpreter.display(),
-        fixture_home_exec(&format!("RESTART_FIXTURE_READY_DELAY={previous_delay}"))
+        fixture_home_exec(&format!(
+            "RESTART_FIXTURE_ROLE=previous RESTART_FIXTURE_READY_DELAY={previous_delay}"
+        ))
     );
     crate::test_support::write_from_child(&fixture.binary, &previous, 0o755);
     let home = fixture.data.join("capsules/home");
@@ -4592,75 +4600,160 @@ async fn home_browser_no_open_ready_recovery_initial_start_keeps_choice() {
 }
 
 #[test]
-fn home_browser_no_open_space_notices_follow_real_start_choice() {
+fn installed_home_low_space_faults_exit_nonzero() {
     let _heavy = crate::test_support::enter_heavy_test_blocking();
+    let scratch = tempfile::tempdir().unwrap();
     for step in ["bootstrap", "prepare", "receipt"] {
         for no_open in [false, true] {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "update_controller::tests::home_browser_space_notice_fixture",
+                    "update_controller::tests::installed_home_low_space_retry_fixture",
                     "--ignored",
                     "--nocapture",
                 ])
+                .env("TMPDIR", scratch.path())
+                .env("QUIET_START_SPACE_STEP", step)
+                .env("QUIET_START_SPACE_NO_OPEN", if no_open { "1" } else { "0" })
+                .env("QUIET_START_SPACE_EXIT", "1")
+                .output()
+                .unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(1),
+                "{step}, no_open={no_open}: {output:?}"
+            );
+            assert!(
+                !String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .any(|line| line == "controller started with receipt"),
+                "{step}, no_open={no_open}: low space must stop before the controller: {output:?}"
+            );
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            let quiet_flag = if no_open { " --no-open" } else { "" };
+            assert!(
+                stderr.contains(&format!(
+                    "Free some disk space and run `elastos home --browser{quiet_flag}` again."
+                )),
+                "{step}, no_open={no_open}: {stderr}"
+            );
+        }
+    }
+}
+
+#[test]
+fn installed_home_refuses_low_space_then_retries_through_controller() {
+    let _heavy = crate::test_support::enter_heavy_test_blocking();
+    let scratch = tempfile::tempdir().unwrap();
+    for step in ["bootstrap", "prepare", "receipt"] {
+        for no_open in [false, true] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "update_controller::tests::installed_home_low_space_retry_fixture",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env("TMPDIR", scratch.path())
                 .env("QUIET_START_SPACE_STEP", step)
                 .env("QUIET_START_SPACE_NO_OPEN", if no_open { "1" } else { "0" })
                 .output()
                 .unwrap();
-            assert!(output.status.success(), "{output:?}");
+            assert!(
+                output.status.success(),
+                "{step}, no_open={no_open}: {output:?}"
+            );
+            assert!(String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .any(|line| line == "controller started with receipt"));
             let stderr = String::from_utf8(output.stderr).unwrap();
-            let expected = if no_open {
-                "Home will start. Free some disk space before updating.\n"
-            } else {
-                "Home will open. Free some disk space before updating.\n"
-            };
-            assert_eq!(stderr, expected, "{step}, no_open={no_open}");
+            let quiet_flag = if no_open { " --no-open" } else { "" };
+            assert!(
+                stderr.contains(&format!(
+                    "Free some disk space and run `elastos home --browser{quiet_flag}` again."
+                )),
+                "{step}, no_open={no_open}: {stderr}"
+            );
         }
     }
 }
 
 #[test]
 #[ignore = "isolated process for the real installed-start low-space branches"]
-fn home_browser_space_notice_fixture() {
+fn installed_home_low_space_retry_fixture() {
     let step = std::env::var("QUIET_START_SPACE_STEP").unwrap();
     let no_open = std::env::var("QUIET_START_SPACE_NO_OPEN").unwrap() == "1";
     let fixture = PrivateFixture::new();
-    let source = fixture.publish_installed_release();
-    enter_browser_home_controller(
-        no_open,
-        &fixture.data,
+    fs::write(
         &fixture.binary,
-        &source,
-        || {
-            if step == "bootstrap" {
-                return Ok(None);
-            }
-            bootstrap_controller(
-                &fixture.data,
-                &fixture.binary,
-                &source,
-                controller_directory,
-                acquire_lease,
-                crate::install_transaction::InstallationGuard::acquire,
-            )
-        },
-        |directory, binary, expected| {
-            assert_ne!(step, "bootstrap");
-            if step == "prepare" {
-                return Ok(false);
-            }
-            prepare_controller(directory, binary, expected, |_, _| Ok(()))
-        },
-        |_, receipt| {
-            assert_eq!(step, "receipt");
-            assert_eq!(
-                receipt.launch.args.contains(&BASE64.encode(b"--no-open")),
-                no_open
-            );
-            Err(std::io::Error::from_raw_os_error(libc::ENOSPC).into())
-        },
+        br#"#!/bin/sh
+set -eu
+test "$#" -eq 3
+test "$1" = __update-controller
+test "$2" = --receipt
+test "${3##*/}" = receipt.json
+test -s "$3"
+test -n "$ELASTOS_UPDATE_CONTROLLER_LEASE"
+printf '\ncontroller started with receipt\n'
+"#,
     )
     .unwrap();
+    let source = fixture.publish_installed_release();
+    let launch = |low_space| {
+        enter_browser_home_controller(
+            no_open,
+            &fixture.data,
+            &fixture.binary,
+            &source,
+            || {
+                bootstrap_controller(
+                    &fixture.data,
+                    &fixture.binary,
+                    &source,
+                    |data| {
+                        if low_space && step == "bootstrap" {
+                            return Err(storage_full_error().into());
+                        }
+                        controller_directory(data)
+                    },
+                    acquire_lease,
+                    crate::install_transaction::InstallationGuard::acquire,
+                )
+            },
+            |directory, binary, expected| {
+                prepare_controller(directory, binary, expected, |path, needed| {
+                    if low_space && step == "prepare" {
+                        return Err(storage_full_error().into());
+                    }
+                    crate::install_transaction::require_controller_update_space(path, needed)
+                })
+            },
+            |path, receipt| {
+                assert_eq!(
+                    receipt.launch.args.contains(&BASE64.encode(b"--no-open")),
+                    no_open
+                );
+                if low_space {
+                    assert_eq!(step, "receipt");
+                    return Err(storage_full_error().into());
+                }
+                write_private(path, receipt)
+            },
+        )
+    };
+    let error = launch(true).expect_err("low space must stop the installed launch");
+    assert!(controller_space_error(&error), "{error:#}");
+    eprintln!("{error:#}");
+    assert!(!fixture.directory.join(RECEIPT).exists());
+    assert!(acquire_lease(&fixture.directory).is_ok());
+    // The failed launch ends here. A later start, after the fault is gone,
+    // is the recovery below.
+    if std::env::var("QUIET_START_SPACE_EXIT").as_deref() == Ok("1") {
+        std::process::exit(1);
+    }
+    // Clear the injected fault and retry the same installation. A successful
+    // controller exec replaces this fixture process.
+    panic!("retry did not execute the controller: {:?}", launch(false));
 }
 
 fn assert_launch_observations(fixture: &PrivateFixture, no_open: bool, starts: usize) {
@@ -4766,6 +4859,7 @@ async fn assert_recovered(
         .unwrap()
         .is_none());
     assert!(!fixture.directory.join(ACTIVE_REQUEST).exists());
+    assert!(!fixture.directory.join(RECOVERY_ATTEMPTS).exists());
     assert_eq!(
         fs::read_to_string(fixture.data.join("previous-starts"))
             .unwrap()
@@ -4907,49 +5001,88 @@ fn home_starts_when_record_started_replaces_its_open_journal() {
     result.unwrap();
 }
 
+fn recovery_reset_path(error: &str) -> &Path {
+    let (_, instruction) = error
+        .split_once("After you fix the failure, remove only the file at \"")
+        .expect("the limit message must name the file to remove");
+    let (path, _) = instruction
+        .split_once("\". Then run `elastos home --browser`.")
+        .expect("the limit message must say how to reopen Home");
+    Path::new(path)
+}
+
+#[test]
+fn recovery_attempt_budget_persists_and_is_scoped_to_a_request() {
+    let fixture = PrivateFixture::new();
+    let controller = download_progress_controller(&fixture);
+    let id = "a".repeat(32);
+    for _ in 0..PREVIOUS_START_ATTEMPTS {
+        controller.reserve_previous_start(&id).unwrap();
+    }
+    drop(controller);
+    let mut controller = fixture_controller_from_receipt(&fixture);
+    let error = controller.reserve_previous_start(&id).unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("PreviousStartLimitExceeded"));
+    let path = recovery_reset_path(&message);
+    assert_eq!(path, fixture.directory.join(RECOVERY_ATTEMPTS));
+    assert_eq!(controller.previous_start_count(&"b".repeat(32)).unwrap(), 0);
+    fs::remove_file(path).unwrap();
+    controller.reserve_previous_start(&id).unwrap();
+    assert_eq!(controller.previous_start_count(&id).unwrap(), 1);
+    controller.finish_request().unwrap();
+    assert!(!fixture.directory.join(RECOVERY_ATTEMPTS).exists());
+}
+
 #[tokio::test]
-async fn repeated_previous_start_failure_keeps_recovery_files_and_says_so() {
+async fn repeated_previous_start_failure_requires_the_owner_to_reset_attempts() {
     let _heavy = crate::test_support::enter_heavy_test().await;
     let (fixture, old) = dead_previous_start(&_heavy).await;
     let mut controller = retained_controller(&fixture);
     let error = format!("{:#}", controller.reconcile_pending().await.unwrap_err());
-    assert!(
-        error
-            .contains("The previous Home did not start after 2 attempts. Recovery files are kept.")
-            && error.contains("`elastos home --browser`"),
-        "{error}"
-    );
+    assert!(error.contains("PreviousStartLimitExceeded"), "{error}");
+    assert!(controller.child.is_none());
+    assert!(InstallTransaction::has_pending_recovery(&fixture.binary));
+    assert!(fixture.directory.join(ACTIVE_REQUEST).exists());
+
+    // A fresh controller cannot spend the same request's budget again.
+    fs::remove_file(fixture.data.join("previous-fail")).unwrap();
+    let mut controller = retained_controller(&fixture);
+    let error = format!("{:#}", controller.reconcile_pending().await.unwrap_err());
+    assert!(error.contains("PreviousStartLimitExceeded"), "{error}");
     assert!(controller.child.is_none());
     assert!(InstallTransaction::has_pending_recovery(&fixture.binary));
     assert!(fixture.directory.join(ACTIVE_REQUEST).exists());
     let log = fs::read_to_string(fixture.directory.join(RUNTIME_LOG)).unwrap();
-    let entries = fs::read_to_string(fixture.data.join("previous-starts"))
-        .unwrap_or_else(|error| panic!("{error}; child log:\n{log}"))
-        .lines()
-        .count();
-    if entries != 3 {
-        eprintln!("Fixture entered {entries} of 3 controller attempts. Child log:\n{log}");
-    }
-    // The controller logs each spawn attempt. The fixture writes its entry marker
-    // only after authorize_host_start and the host-lock assert have succeeded.
     assert_eq!(
         log.matches("=== Home 0.7.0 rollback start;").count(),
-        3,
+        PREVIOUS_START_ATTEMPTS,
         "{log}"
     );
     assert_eq!(
-        entries,
-        log.matches("fixture previous start refused").count(),
+        fs::read_to_string(fixture.data.join("previous-starts"))
+            .unwrap()
+            .lines()
+            .count(),
+        PREVIOUS_START_ATTEMPTS,
         "{log}"
     );
-    assert_eq!(entries, 3, "{log}");
     for (path, bytes) in &old {
         assert_eq!(&fs::read(path).unwrap(), bytes, "{}", path.display());
     }
-    // Not a dead end: once the cause is gone, the next run recovers.
-    fs::remove_file(fixture.data.join("previous-fail")).unwrap();
+
+    let path = recovery_reset_path(&error);
+    assert_eq!(path, fixture.directory.join(RECOVERY_ATTEMPTS));
+    fs::remove_file(path).unwrap();
     let controller = retained_controller(&fixture);
-    assert_recovered(&_heavy, &fixture, controller, &old, entries + 1).await;
+    assert_recovered(
+        &_heavy,
+        &fixture,
+        controller,
+        &old,
+        PREVIOUS_START_ATTEMPTS + 1,
+    )
+    .await;
 }
 
 /// Image `restart_home_fixture` admits. The shell wrapper exports `$0` after the
@@ -4983,19 +5116,7 @@ fn restart_fixture_image(binary: &Path) -> RestartFixtureImage {
     }
 }
 
-// Reach the fixture's real readiness wait, then stop before releasing it.
-// This exercises SIGTERM with no listener and no controller grace-period wait.
-#[tokio::test]
-async fn restart_home_fixture_exits_on_sigterm_before_readiness_release() {
-    let _heavy = crate::test_support::enter_heavy_test().await;
-    let fixture = PrivateFixture::new();
-    fixture.publish_installed_release();
-    let generation = "11223344556677889900aabbccddeeff";
-    let log_path = fixture.directory.join(RUNTIME_LOG);
-    let log = fs::File::create(&log_path).unwrap();
-    // Hold the checked image until the child has admitted it. Dropping the
-    // macOS private copy removes the directory the fixture stats.
-    let image = restart_fixture_image(&fixture.binary);
+fn restart_home_fixture_command(data: &Path, generation: &str) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
     command
         .args([
@@ -5007,9 +5128,49 @@ async fn restart_home_fixture_exits_on_sigterm_before_readiness_release() {
             "--ignored",
             "--nocapture",
         ])
-        .current_dir(&fixture.data)
+        .current_dir(data)
         .env("ELASTOS_UPDATE_GENERATION", generation)
-        .env("ELASTOS_UPDATE_RESTART", "1")
+        .env("ELASTOS_UPDATE_RESTART", "1");
+    command
+}
+
+#[tokio::test]
+async fn restart_home_fixture_refuses_missing_role() {
+    let fixture = PrivateFixture::new();
+    let output = restart_home_fixture_command(&fixture.data, "11223344556677889900aabbccddeeff")
+        .env_remove("RESTART_FIXTURE_ROLE")
+        .env_remove("ELASTOS_UPDATE_GENERATION")
+        .output()
+        .await
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stdout}\n{stderr}");
+    assert!(
+        stderr.contains("RESTART_FIXTURE_ROLE is required"),
+        "{stdout}\n{stderr}"
+    );
+}
+
+// Reach the fixture's real readiness wait, then stop before releasing it.
+// This exercises SIGTERM with no listener and no controller grace-period wait.
+#[tokio::test]
+async fn restart_home_fixture_exits_on_sigterm_before_readiness_release() {
+    let _heavy = crate::test_support::enter_heavy_test().await;
+    let fixture = PrivateFixture::new();
+    fixture.publish_installed_release_listing(
+        br#"{"schema":"elastos.components/v1","external":{},"capsules":{},"profiles":{}}"#,
+        json!({"capsule_records": [], "capsule_records_v2": []}),
+    );
+    let generation = "11223344556677889900aabbccddeeff";
+    let log_path = fixture.directory.join(RUNTIME_LOG);
+    let log = fs::File::create(&log_path).unwrap();
+    // Hold the checked image until the child has admitted it. Dropping the
+    // macOS private copy removes the directory the fixture stats.
+    let image = restart_fixture_image(&fixture.binary);
+    let mut command = restart_home_fixture_command(&fixture.data, generation);
+    command
+        .env("RESTART_FIXTURE_ROLE", "candidate")
         .env("RESTART_FIXTURE_EXECUTABLE", &image.path)
         .stdout(log.try_clone().unwrap())
         .stderr(log);
@@ -5053,6 +5214,35 @@ async fn restart_home_fixture_exits_on_sigterm_before_readiness_release() {
     );
 }
 
+#[cfg(target_os = "macos")]
+fn restart_fixture_uses_installed_image(data: &Path, running: &Path) -> bool {
+    let installed = data.join("installed-runtime");
+    running.file_name() == installed.file_name()
+        && fs::canonicalize(running.parent().unwrap()).unwrap()
+            == fs::canonicalize(installed.parent().unwrap()).unwrap()
+        && fs::metadata(running).unwrap().permissions().mode() & 0o7777 == 0o755
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn linked_previous_restart_requires_installed_path_and_mode() {
+    let fixture = PrivateFixture::new();
+    let alias = fixture.data.join("linked-bin");
+    symlink(&fixture.data, &alias).unwrap();
+    let linked = alias.join("installed-runtime");
+    assert!(restart_fixture_uses_installed_image(&fixture.data, &linked));
+    let copy = restart_fixture_image(&fixture.binary);
+    assert!(!restart_fixture_uses_installed_image(
+        &fixture.data,
+        &copy.path
+    ));
+    fs::set_permissions(&fixture.binary, fs::Permissions::from_mode(0o500)).unwrap();
+    assert!(!restart_fixture_uses_installed_image(
+        &fixture.data,
+        &linked
+    ));
+}
+
 #[tokio::test]
 #[ignore = "real child Home for controller restart failure tests"]
 async fn restart_home_fixture() {
@@ -5060,12 +5250,16 @@ async fn restart_home_fixture() {
         routing::{get, post},
         Json, Router,
     };
+    let role = std::env::var("RESTART_FIXTURE_ROLE").expect("RESTART_FIXTURE_ROLE is required");
+    assert!(
+        matches!(role.as_str(), "candidate" | "previous"),
+        "RESTART_FIXTURE_ROLE must be candidate or previous"
+    );
     let data = std::env::current_dir().unwrap();
     let generation = std::env::var("ELASTOS_UPDATE_GENERATION").unwrap();
     let restarting = std::env::var("ELASTOS_UPDATE_RESTART").unwrap() == "1";
     let setting =
         |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.into());
-    let role = setting("RESTART_FIXTURE_ROLE", "previous");
     let version = setting("RESTART_FIXTURE_VERSION", "0.7.0");
     let delay: u64 = setting("RESTART_FIXTURE_READY_DELAY", "0").parse().unwrap();
     let mut term =
@@ -5103,7 +5297,14 @@ async fn restart_home_fixture() {
     #[cfg(not(target_os = "macos"))]
     let running = data.join("installed-runtime");
     #[cfg(target_os = "macos")]
-    assert!(crate::setup::verified_executable::private_exec_dir(&running).is_some());
+    if restarting && journal.exists() && role == "previous" {
+        assert!(
+            restart_fixture_uses_installed_image(&data, &running),
+            "Home start differs from the installation retained for recovery."
+        );
+    } else {
+        assert!(crate::setup::verified_executable::private_exec_dir(&running).is_some());
+    }
     crate::install_transaction::authorize_host_start(&data, &running).unwrap();
     // DID admission reads release signers while the update journal still owns
     // this Home. This restart fixture has no DID row, so it starts no helper.
@@ -5136,7 +5337,7 @@ async fn restart_home_fixture() {
     )
     .unwrap();
     host_lock.sync_all().unwrap();
-    if restarting {
+    if restarting && journal.exists() {
         OpenOptions::new()
             .append(true)
             .create(true)
@@ -5972,7 +6173,10 @@ async fn staged_support_skips_linux_only_home_component_on_darwin() {
         &fs::read(fixture.data.join("components.json")).unwrap(),
         &components,
         "darwin-arm64",
-        &crate::capsule_record::UpdateRecords::default(),
+        &crate::capsule_record::UpdateRecords {
+            installed: None,
+            next: crate::capsule_record::test_release_admission(&components, 71),
+        },
         &fetch,
         &mut owner,
     )
@@ -6020,11 +6224,6 @@ async fn staged_support_replaces_a_component_left_by_an_interrupted_undo() {
         assert_eq!(key, cid);
         Box::pin(async move { Ok(signed.to_vec()) })
     });
-    let did = crate::crypto::encode_signing_key_did(&test_key());
-    let listed = crate::capsule_record::records_matching_components(&components, &test_key());
-    let records = crate::capsule_record::CapsuleRecords::from_release(&listed, &[did])
-        .unwrap()
-        .unwrap();
     let (_stage, paths) = crate::setup::stage_update_support(
         &fixture.data,
         &components,
@@ -6032,7 +6231,7 @@ async fn staged_support_replaces_a_component_left_by_an_interrupted_undo() {
         &crate::setup::detect_platform(),
         &crate::capsule_record::UpdateRecords {
             installed: None,
-            next: crate::capsule_record::Admission::listing(Some(records)),
+            next: crate::capsule_record::test_release_admission(&components, 71),
         },
         &fetch,
         &mut owner,
@@ -6834,6 +7033,14 @@ fn linked_workspace_shape() -> bool {
     std::env::var("ELASTOS_LINKED_JOURNEYS_SHAPE").as_deref() == Ok("workspace")
 }
 
+// The outer cargo test and this example must select the same compile units.
+// `cargo test` uses the test profile. `cargo build` defaults to dev, and a
+// package-scoped example resolves a smaller feature set than
+// `cargo test --workspace`. Either difference is a new serde_json unit: Cargo
+// compiles it, and the freshness check rejects that build. The example
+// therefore uses the test profile and, on the workspace lane, `--workspace`.
+// Directories and compiler flags are inherited, so the units stay in the
+// build directory the outer test already filled.
 // Use the compiled lane's features: CARGO_FEATURE_* is only set for build scripts.
 fn linked_cargo_command(
     ready_binary: bool,
@@ -6841,19 +7048,23 @@ fn linked_cargo_command(
     profile: &OsStr,
 ) -> std::process::Command {
     let mut command = std::process::Command::new(env!("CARGO"));
-    command.arg(if ready_binary { "test" } else { "rustc" });
+    command.arg(if ready_binary { "test" } else { "build" });
     command
         .arg("--manifest-path")
-        .arg(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join(if ready_binary && workspace {
-                "../../Cargo.toml"
-            } else {
-                "Cargo.toml"
-            }),
-        );
-    if ready_binary && workspace {
-        // Include all test targets so resolver 2 includes workspace dev features.
-        command.args(["--workspace", "--no-run"]);
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join(if workspace {
+            "../../Cargo.toml"
+        } else {
+            "Cargo.toml"
+        }));
+    if workspace {
+        // Include every workspace member so resolver 2 enables the same dev
+        // features the outer `cargo test --workspace` already compiled.
+        command.arg("--workspace");
+        if ready_binary {
+            command.arg("--no-run");
+        } else {
+            command.args(["--example", "linked_start_fixture"]);
+        }
     } else if ready_binary {
         command.args(["-p", "elastos-server", "--bin", "elastos", "--no-run"]);
     } else {
@@ -6867,7 +7078,9 @@ fn linked_cargo_command(
             "--jobs",
             "1",
         ])
-        .env_remove("CARGO_MAKEFLAGS");
+        .env_remove("CARGO_MAKEFLAGS")
+        .env_remove("MAKEFLAGS")
+        .env_remove("MFLAGS");
     // Cargo's package/build-script context describes this test, not the next
     // build. ring tracks these variables and otherwise flips its fingerprint
     // between outer and nested Cargo even when features and flags are equal.
@@ -6899,14 +7112,18 @@ fn linked_cargo_command(
     if cfg!(feature = "prototype-agents") {
         command.args([
             "--features",
-            if ready_binary && workspace {
+            if workspace {
                 "elastos-server/prototype-agents"
             } else {
                 "prototype-agents"
             },
         ]);
     }
-    if profile != "debug" {
+    if !ready_binary && profile == "debug" {
+        // `cargo build` would otherwise select dev. The harness directory
+        // `debug` is the test profile's output directory.
+        command.args(["--profile", "test"]);
+    } else if profile != "debug" {
         command.arg("--profile").arg(profile);
     }
     eprintln!("nested fixture Cargo: {command:?}; profile={profile:?}");
@@ -6919,7 +7136,14 @@ fn linked_cargo_command(
         "CARGO_INCREMENTAL",
         "RUSTC_WRAPPER",
     ] {
-        eprintln!("{key}={:?}", std::env::var_os(key));
+        let pinned = command
+            .get_envs()
+            .find(|(name, _)| *name == key)
+            .map(|(_, value)| value.map(OsString::from));
+        match pinned {
+            Some(value) => eprintln!("{key}={value:?} (command)"),
+            None => eprintln!("{key}={:?}", std::env::var_os(key)),
+        }
     }
     command
 }
@@ -6932,22 +7156,38 @@ fn linked_cargo_commands_match_workspace_lane() {
             .get_args()
             .map(|arg| arg.to_str().unwrap())
             .collect();
+        assert_eq!(args[0], if ready_binary { "test" } else { "build" });
         for flag in ["--locked", "--offline"] {
             assert!(args.contains(&flag), "{args:?}");
         }
+        let manifest = args
+            .windows(2)
+            .find(|pair| pair[0] == "--manifest-path")
+            .expect("manifest path")[1];
+        assert_eq!(
+            Path::new(manifest).ends_with("elastos-server/Cargo.toml"),
+            !workspace,
+            "{manifest}"
+        );
         for context in ["CARGO_MANIFEST_DIR", "CARGO_PKG_NAME", "OUT_DIR"] {
             assert!(command
                 .get_envs()
                 .any(|(key, value)| key == context && value.is_none()));
         }
-        assert_eq!(args.contains(&"--workspace"), ready_binary && workspace);
+        assert_eq!(args.contains(&"--workspace"), workspace);
+        assert_eq!(args.contains(&"--example"), !ready_binary);
+        assert_eq!(args.contains(&"-p"), !workspace);
         assert_eq!(args.contains(&"--no-run"), ready_binary);
         assert_eq!(args.contains(&"--bin"), ready_binary && !workspace);
+        assert!(
+            !args.contains(&"-C") && !args.contains(&"strip=debuginfo"),
+            "example rustc flags would be a different unit from the outer test: {args:?}"
+        );
         assert_eq!(
             args.contains(&"--no-default-features"),
             !cfg!(feature = "product-bundle")
         );
-        let feature = if ready_binary && workspace {
+        let feature = if workspace {
             "elastos-server/prototype-agents"
         } else {
             "prototype-agents"
@@ -6956,16 +7196,57 @@ fn linked_cargo_commands_match_workspace_lane() {
             args.windows(2).any(|pair| pair == ["--features", feature]),
             cfg!(feature = "prototype-agents")
         );
-        assert!(
-            !args.windows(2).any(|pair| pair == ["--profile", "test"]),
+        // A debug harness is the test profile. `cargo test` selects it by
+        // default; `cargo build` must name it or it selects dev.
+        assert_eq!(
+            args.windows(2).any(|pair| pair == ["--profile", "test"]),
+            !ready_binary,
             "{args:?}"
         );
+        let env_value = |command: &std::process::Command, name| {
+            command
+                .get_envs()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.map(PathBuf::from))
+        };
+        assert!(command
+            .get_envs()
+            .any(|(key, value)| key == "MAKEFLAGS" && value.is_none()));
+        for name in [
+            "CARGO_TARGET_DIR",
+            "CARGO_BUILD_BUILD_DIR",
+            "CARGO_BUILD_TARGET_DIR",
+            "RUSTFLAGS",
+            "CARGO_ENCODED_RUSTFLAGS",
+            "RUSTC_WRAPPER",
+        ] {
+            assert_eq!(
+                env_value(&command, name),
+                None,
+                "{name} must be inherited so the example reuses the outer units"
+            );
+        }
         let custom = linked_cargo_command(ready_binary, workspace, OsStr::new("release"));
         let args: Vec<_> = custom.get_args().collect();
         assert!(args
             .windows(2)
             .any(|pair| pair == [OsStr::new("--profile"), OsStr::new("release")]));
+        assert!(!args
+            .windows(2)
+            .any(|pair| pair == [OsStr::new("--profile"), OsStr::new("test")]));
     }
+}
+
+fn linked_dependencies_are_fresh(output: &std::process::Output) -> bool {
+    !String::from_utf8_lossy(&output.stdout).lines().any(|line| {
+        serde_json::from_str::<Value>(line)
+            .ok()
+            .is_some_and(|message| {
+                message["reason"] == "compiler-artifact"
+                    && message["target"]["name"] != "linked_start_fixture"
+                    && message["fresh"].as_bool() != Some(true)
+            })
+    })
 }
 
 fn assert_linked_dependencies_fresh(output: &std::process::Output) {
@@ -7003,14 +7284,21 @@ fn linked_freshness_check_accepts_example_rebuild_but_rejects_library_rebuild() 
         stderr: Vec::new(),
     };
     assert_linked_dependencies_fresh(&output("linked_start_fixture", false));
+    assert!(linked_dependencies_are_fresh(&output(
+        "linked_start_fixture",
+        false
+    )));
     for name in [
         "elastos_server",
         "elastos_runtime",
         "elastos_provider_fence",
         "ring",
         "rustls",
+        "serde_json",
     ] {
         assert_linked_dependencies_fresh(&output(name, true));
+        assert!(linked_dependencies_are_fresh(&output(name, true)));
+        assert!(!linked_dependencies_are_fresh(&output(name, false)));
         assert!(std::panic::catch_unwind(|| {
             assert_linked_dependencies_fresh(&output(name, false));
         })
@@ -7064,9 +7352,49 @@ fn linked_ready_test_binary(
     })
 }
 
+struct LinkedExampleRequest<'a> {
+    repository: &'a Path,
+    workspace: bool,
+    profile: &'a OsStr,
+    harness: &'a Path,
+    version: &'a str,
+    role: &'a str,
+    controller_test: &'a str,
+    home_test: &'a str,
+}
+
+impl LinkedExampleRequest<'_> {
+    fn output(&self) -> std::process::Output {
+        let ready = linked_ready_test_binary(self.repository, self.workspace, self.profile);
+        let output = linked_cargo_command(false, self.workspace, self.profile)
+            .current_dir(self.repository)
+            .env("ELASTOS_LINKED_FIXTURE_READY_TEST_EXE", ready)
+            .env("ELASTOS_LINKED_FIXTURE_VERSION", self.version)
+            .env("ELASTOS_LINKED_FIXTURE_ROLE", self.role)
+            .env("ELASTOS_LINKED_FIXTURE_TEST_EXE", self.harness)
+            .env(
+                "ELASTOS_LINKED_FIXTURE_CONTROLLER_TEST",
+                self.controller_test,
+            )
+            .env("ELASTOS_LINKED_FIXTURE_HOME_TEST", self.home_test)
+            .output()
+            .unwrap();
+        print!("{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if self.workspace {
+            assert_linked_dependencies_fresh(&output);
+        }
+        output
+    }
+}
+
 /// Cargo reports the candidate native executable. Omit debug information so
 /// its signed payload fits the same Carrier content bound as a release.
-fn linked_start_binary(directory: &Path, version: &str) -> Vec<u8> {
+fn linked_start_binary(directory: &Path, version: &str, role: &str) -> Vec<u8> {
     static BUILD: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _build = BUILD.lock().unwrap_or_else(|error| error.into_inner());
     let workspace = linked_workspace_shape();
@@ -7083,35 +7411,20 @@ fn linked_start_binary(directory: &Path, version: &str) -> Vec<u8> {
         .file_name()
         .unwrap();
     let test = |name: &str| format!("{}::{name}", module_path!().split_once("::").unwrap().1);
-    let output = linked_cargo_command(false, workspace, profile)
-        .current_dir(repository)
-        .args(["--", "-C", "strip=debuginfo"])
-        .env(
-            "ELASTOS_LINKED_FIXTURE_READY_TEST_EXE",
-            linked_ready_test_binary(repository, workspace, profile),
-        )
-        .env("ELASTOS_LINKED_FIXTURE_VERSION", version)
-        .env("ELASTOS_LINKED_FIXTURE_TEST_EXE", &harness)
-        .env(
-            "ELASTOS_LINKED_FIXTURE_CONTROLLER_TEST",
-            test("linked_start_controller_fixture"),
-        )
-        .env(
-            "ELASTOS_LINKED_FIXTURE_HOME_TEST",
-            test("restart_home_fixture"),
-        )
-        .output()
-        .unwrap();
-    fs::write(directory.join("fixture-cargo.log"), &output.stderr).unwrap();
-    print!("{}", String::from_utf8_lossy(&output.stderr));
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    if workspace {
-        assert_linked_dependencies_fresh(&output);
+    let controller_test = test("linked_start_controller_fixture");
+    let home_test = test("restart_home_fixture");
+    let output = LinkedExampleRequest {
+        repository,
+        workspace,
+        profile,
+        harness: &harness,
+        version,
+        role,
+        controller_test: &controller_test,
+        home_test: &home_test,
     }
+    .output();
+    fs::write(directory.join("fixture-cargo.log"), &output.stderr).unwrap();
     let executable = String::from_utf8(output.stdout)
         .unwrap()
         .lines()
@@ -7127,13 +7440,269 @@ fn linked_start_binary(directory: &Path, version: &str) -> Vec<u8> {
             }
         })
         .expect("Cargo built the linked startup fixture executable");
-    let binary = fs::read(executable).unwrap();
+    let binary = strip_linked_fixture_debuginfo(&executable, directory);
     assert!(
         binary.len() <= elastos_common::MAX_WHOLE_CONTENT_BYTES,
         "linked-start fixture exceeds Carrier's whole-content bound ({} bytes)",
         binary.len()
     );
     binary
+}
+
+// `-C strip=debuginfo` on `cargo rustc` is a compiler flag the outer test
+// build does not use. Strip the fixture copy instead, so dependency units
+// stay the ones Cargo already compiled.
+fn strip_linked_fixture_debuginfo(executable: &Path, directory: &Path) -> Vec<u8> {
+    let stripped = directory.join("linked-start-fixture.stripped");
+    fs::copy(executable, &stripped).unwrap();
+    let status = std::process::Command::new("strip")
+        .arg("-S")
+        .arg(&stripped)
+        .status()
+        .expect("strip is required to drop debug information from the linked fixture");
+    assert!(
+        status.success(),
+        "strip -S failed for the linked startup fixture: {status}"
+    );
+    fs::read(stripped).unwrap()
+}
+
+// A package-scoped example resolves a smaller feature set than
+// `cargo test --workspace`, so serde_json is a different unit. The freshness
+// check must reject that unit. The workspace example command must not.
+// The stand-in is a path crate. The fixture lock names no registry package,
+// so a clean runner does not resolve the index or download a crate.
+#[test]
+fn linked_package_scoped_features_rebuild_serde_json() {
+    let root = tempfile::tempdir().unwrap();
+    let member = root.path().join("member");
+    let other = root.path().join("other");
+    let serde_json_crate = root.path().join("serde_json");
+    fs::create_dir_all(member.join("src")).unwrap();
+    fs::create_dir_all(member.join("examples")).unwrap();
+    fs::create_dir_all(other.join("src")).unwrap();
+    fs::create_dir_all(serde_json_crate.join("src")).unwrap();
+    fs::write(
+        root.path().join("Cargo.toml"),
+        r#"[workspace]
+members = ["member", "other"]
+resolver = "2"
+
+[profile.dev]
+opt-level = 0
+debug = false
+
+[profile.dev.package."*"]
+opt-level = 1
+
+[profile.test]
+opt-level = 0
+debug = false
+"#,
+    )
+    .unwrap();
+    fs::write(
+        serde_json_crate.join("Cargo.toml"),
+        r#"[package]
+name = "serde_json"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+preserve_order = []
+"#,
+    )
+    .unwrap();
+    fs::write(
+        serde_json_crate.join("src/lib.rs"),
+        "pub fn marker() -> u8 {\n    1\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        member.join("Cargo.toml"),
+        r#"[package]
+name = "probe"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+serde_json = { path = "../serde_json" }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        member.join("src/lib.rs"),
+        "pub fn value() -> u8 {\n    serde_json::marker()\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        member.join("examples/ex.rs"),
+        "fn main() {\n    let _ = probe::value();\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        other.join("Cargo.toml"),
+        r#"[package]
+name = "other"
+version = "0.1.0"
+edition = "2021"
+
+[dev-dependencies]
+serde_json = { path = "../serde_json", features = ["preserve_order"] }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        other.join("src/lib.rs"),
+        "pub fn other() -> u8 {\n    1\n}\n",
+    )
+    .unwrap();
+
+    let target = root.path().join("target");
+    let cargo = |args: &[&str]| {
+        let mut command = std::process::Command::new(env!("CARGO"));
+        command
+            .current_dir(root.path())
+            .env("CARGO_TARGET_DIR", &target)
+            .env("CARGO_BUILD_BUILD_DIR", &target)
+            .env("RUSTUP_TOOLCHAIN", "1.95.0")
+            .env_remove("CARGO_BUILD_TARGET_DIR")
+            .env_remove("CARGO_MAKEFLAGS")
+            .env_remove("MAKEFLAGS")
+            .env_remove("MFLAGS")
+            .args(args);
+        for key in [
+            "CARGO_MANIFEST_DIR",
+            "CARGO_MANIFEST_PATH",
+            "CARGO_MANIFEST_LINKS",
+            "CARGO_CRATE_NAME",
+            "CARGO_BIN_NAME",
+            "CARGO_PRIMARY_PACKAGE",
+            "CARGO_TARGET_TMPDIR",
+            "OUT_DIR",
+        ] {
+            command.env_remove(key);
+        }
+        for (key, _) in std::env::vars_os() {
+            let name = key.to_string_lossy();
+            if ["CARGO_PKG_", "CARGO_CFG_", "CARGO_FEATURE_"]
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+            {
+                command.env_remove(key);
+            }
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    };
+    cargo(&["generate-lockfile", "--offline"]);
+    let lock = fs::read_to_string(root.path().join("Cargo.lock")).unwrap();
+    assert!(
+        lock.contains("name = \"serde_json\""),
+        "fixture lock is missing the path crate: {lock}"
+    );
+    assert!(
+        !lock.contains("source = "),
+        "fixture lock resolved a registry package: {lock}"
+    );
+    cargo(&[
+        "test",
+        "--offline",
+        "--locked",
+        "--workspace",
+        "--no-run",
+        "--message-format=json",
+    ]);
+    let package_scoped = cargo(&[
+        "build",
+        "--offline",
+        "--locked",
+        "-p",
+        "probe",
+        "--example",
+        "ex",
+        "--profile",
+        "test",
+        "--message-format=json",
+    ]);
+    let package_json = serde_json_artifact(&package_scoped);
+    assert_eq!(
+        package_json["fresh"].as_bool(),
+        Some(false),
+        "{package_json}"
+    );
+    assert!(
+        !feature_enabled(&package_json, "preserve_order"),
+        "{package_json}"
+    );
+    let rejected = std::panic::catch_unwind(|| assert_linked_dependencies_fresh(&package_scoped));
+    let rejected = rejected.expect_err("a rebuilt serde_json must fail the freshness check");
+    let rejected = panic_text(rejected);
+    eprintln!("falsifier package-scoped serde_json: {package_json}");
+    eprintln!("falsifier freshness rejection: {rejected}");
+    assert!(
+        rejected.contains("rebuilt a dependency"),
+        "freshness failure was not the rebuild check: {rejected}"
+    );
+    assert!(
+        rejected.contains("serde_json"),
+        "freshness failure did not name serde_json: {rejected}"
+    );
+
+    let workspace_example = cargo(&[
+        "build",
+        "--offline",
+        "--locked",
+        "--workspace",
+        "--example",
+        "ex",
+        "--profile",
+        "test",
+        "--message-format=json",
+    ]);
+    let workspace_json = serde_json_artifact(&workspace_example);
+    eprintln!("falsifier workspace serde_json: {workspace_json}");
+    assert_eq!(
+        workspace_json["fresh"].as_bool(),
+        Some(true),
+        "{workspace_json}"
+    );
+    assert!(
+        feature_enabled(&workspace_json, "preserve_order"),
+        "{workspace_json}"
+    );
+    assert_linked_dependencies_fresh(&workspace_example);
+}
+
+fn feature_enabled(message: &Value, feature: &str) -> bool {
+    message["features"]
+        .as_array()
+        .is_some_and(|features| features.iter().any(|item| item == feature))
+}
+
+fn panic_text(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(message) = payload.downcast_ref::<String>() {
+        return message.clone();
+    }
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        return (*message).to_owned();
+    }
+    String::new()
+}
+
+fn serde_json_artifact(output: &std::process::Output) -> Value {
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|message| {
+            message["reason"] == "compiler-artifact" && message["target"]["name"] == "serde_json"
+        })
+        .expect("cargo reported serde_json")
 }
 
 pub(crate) struct LinkedStartFixture {
@@ -7156,7 +7725,7 @@ impl LinkedStartFixture {
     pub(crate) fn new(record_link: bool) -> Self {
         let heavy = crate::test_support::enter_heavy_test_blocking();
         let fixture = PrivateFixture::new();
-        let binary = linked_start_binary(&fixture.data, "0.7.0");
+        let binary = linked_start_binary(&fixture.data, "0.7.0", "previous");
         crate::test_support::write_from_child(&fixture.binary, binary, 0o755);
         let home = fixture.data.join("capsules/home");
         fs::create_dir_all(home.join("browser")).unwrap();
@@ -7261,7 +7830,7 @@ impl LinkedStartFixture {
     }
 
     fn stage_update(&self, version: &str) {
-        let binary = linked_start_binary(&self.fixture.data, version);
+        let binary = linked_start_binary(&self.fixture.data, version, "candidate");
         let components = fs::read(self.fixture.data.join("components.json")).unwrap();
         let descriptor =
             |bytes: &[u8]| json!({"cid":raw_cid(bytes),"sha256":digest(bytes),"size":bytes.len()});
@@ -7563,6 +8132,11 @@ async fn linked_start_journey_quiet_update() {
     fixture.start_with_choice(true).await;
     fixture.update("0.7.1").await;
     fixture.assert_quiet_launches(&["0.7.0", "0.7.1"]);
+    // On macOS the fixture records this only after admitting the private copy.
+    assert_eq!(
+        fs::read(fixture.data().join("candidate-starts")).unwrap(),
+        b"start\n"
+    );
     fixture.stop().await;
 }
 
@@ -7574,6 +8148,11 @@ async fn linked_start_journey_quiet_restores_previous() {
     fs::write(fixture.data().join("linked-start-candidate-fail"), b"").unwrap();
     fixture.update_with_outcome("0.7.1", "restored").await;
     fixture.assert_quiet_launches(&["0.7.0", "0.7.1", "0.7.0"]);
+    // On macOS the fixture records this only after checking the installed path and mode.
+    assert_eq!(
+        fs::read(fixture.data().join("previous-starts")).unwrap(),
+        b"start\n"
+    );
     fixture.stop().await;
 }
 
@@ -8393,6 +8972,58 @@ async fn release_without_records_is_refused_at_both_launch_entries() {
     );
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn rollback_launch_keeps_the_legacy_images_installed_path_and_mode() {
+    let fixture = PrivateFixture::new();
+    let wrapper = br#"#!/bin/sh
+set -eu
+printf 'attempt\n' >> rollback-attempts
+installed_dir=$(pwd -P)
+running_dir=$(cd "$(/usr/bin/dirname "$0")" && pwd -P)
+if [ "$running_dir" != "$installed_dir" ] ||
+   [ "$(/usr/bin/basename "$0")" != installed-runtime ] ||
+   [ "$(/usr/bin/stat -f '%Lp' "$0")" != 755 ]; then
+    echo 'Home start differs from the installation retained for recovery.' >&2
+    exit 1
+fi
+exit 0
+"#;
+    fs::write(&fixture.binary, wrapper).unwrap();
+    let mut controller = download_progress_controller(&fixture);
+    let expected = digest(wrapper);
+    let (generation, purpose) = ("a".repeat(32), "legacy rollback test");
+    let error = controller
+        .spawn(&generation, true, true, &digest(b"unrelated"), purpose)
+        .unwrap_err();
+    assert!(error.to_string().contains("digest"), "{error:#}");
+    assert!(controller.child.is_none());
+    assert!(!fixture.data.join("rollback-attempts").exists());
+
+    controller
+        .spawn(&generation, true, true, &expected, purpose)
+        .unwrap();
+    let child = controller.child.as_ref().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while child.observed_exit().unwrap().is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        child.observed_exit().unwrap().unwrap().code(),
+        Some(0),
+        "{}",
+        fs::read_to_string(fixture.directory.join(RUNTIME_LOG)).unwrap()
+    );
+    controller.stop_child().await.unwrap();
+    assert_eq!(
+        fs::read(fixture.data.join("rollback-attempts")).unwrap(),
+        b"attempt\n"
+    );
+}
+
 #[tokio::test]
 async fn restart_refuses_runtime_replaced_after_admission_before_child_effect() {
     let fixture = PrivateFixture::new();
@@ -8420,7 +9051,7 @@ async fn restart_refuses_runtime_replaced_after_admission_before_child_effect() 
         test_readiness: None,
     };
     let error = controller
-        .spawn(&"a".repeat(32), true, &expected, "replacement test")
+        .spawn(&"a".repeat(32), true, false, &expected, "replacement test")
         .unwrap_err();
     assert!(error.to_string().contains("digest"), "{error:#}");
     assert!(controller.child.is_none());
@@ -8684,6 +9315,10 @@ fn macos_controller_run_holds_and_cleans_private_exec_copy() {
 fn download_progress_controller(fixture: &PrivateFixture) -> Controller {
     fixture.publish_installed_release();
     publish_retained_receipt(fixture);
+    fixture_controller_from_receipt(fixture)
+}
+
+fn fixture_controller_from_receipt(fixture: &PrivateFixture) -> Controller {
     Controller {
         receipt: read_private_json(&fixture.directory.join(RECEIPT)).unwrap(),
         directory: fixture.directory.clone(),
