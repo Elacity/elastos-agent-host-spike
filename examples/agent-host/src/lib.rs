@@ -18847,7 +18847,7 @@ mod tests {
             assert!(bridge.contains(text), "{text}");
         }
         let host =
-            include_str!("../../../elastos/crates/elastos-compute/src/providers/component.rs");
+            include_str!("../../../elastos/crates/elastos-compute/src/providers/component/mod.rs");
         assert!(host.contains("let body = serde_json::to_vec(&result)"));
         let fixture: serde_json::Value =
             serde_json::from_str(include_str!("../bridge-read-content.json"))

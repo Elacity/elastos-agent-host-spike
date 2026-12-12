@@ -1523,6 +1523,7 @@ dependencies = [
  "elastos-common",
  "elastos-frame-rules",
  "elastos-guest",
+ "elastos-module-record",
  "serde_json",
  "tokio",
  "tracing",
@@ -1591,6 +1592,17 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+]
+
+[[package]]
+name = "elastos-module-record"
+version = "2.0.2"
+dependencies = [
+ "curve25519-dalek",
+ "ed25519-dalek",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
 ]
 
 [[package]]

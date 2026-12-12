@@ -50,6 +50,20 @@ mod v2 {
     });
 }
 
+mod dependency_run;
+
+pub use dependency_run::{
+    run_archive_parser, ParserControl, ParserRun, ParserRunError, PARSER_ARCHIVE_MAX,
+    PARSER_BUFFER_MAX, PARSER_EPOCH_TICKS, PARSER_FUEL, PARSER_MEMORY_MAX, PARSER_NAME,
+    PARSER_RESULT_MAX,
+};
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub use dependency_run::{
+    last_parser_fuel, parser_fuel_budget, parser_instantiations, parser_stores,
+    reset_parser_witness, set_parser_deliver_hook,
+};
+
 type V2BusError = v2::elastos::bus::types::BusError;
 type V2Result<T> = std::result::Result<T, V2BusError>;
 
@@ -4423,7 +4437,7 @@ mod tests {
     #[tokio::test]
     async fn v2_random_fill_guest_checks_bytes_refusal_and_execution_bound() {
         let engine = quiet_v2_engine();
-        let source = include_str!("../../../../tests/fixtures/components/v2-random.wat");
+        let source = include_str!("../../../../../tests/fixtures/components/v2-random.wat");
         for (len, fuel, expected) in [
             (64, 10_000_000, "returned"),
             (65_536, 10_000_000, "returned"),
@@ -4674,7 +4688,7 @@ mod tests {
         manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
         manifest.validate().unwrap();
         let bytes = wat::parse_str(include_str!(
-            "../../../../tests/fixtures/components/v2-resident.wat"
+            "../../../../../tests/fixtures/components/v2-resident.wat"
         ))
         .unwrap();
         let handle = provider.load_admitted(bytes, manifest).await.unwrap();
@@ -4734,7 +4748,7 @@ mod tests {
             // Repeat the isolation check with actual guest-observed bytes. This
             // path imports both interfaces and returns across Wasmtime's ABI.
             let bytes = wat::parse_str(include_str!(
-                "../../../../tests/fixtures/components/v2-context.wat"
+                "../../../../../tests/fixtures/components/v2-context.wat"
             ))
             .unwrap();
             let first = load_v2_fixture(&provider, bytes.clone()).await;
@@ -4803,7 +4817,7 @@ mod tests {
     async fn v2_launch_document_is_the_first_message_exactly_once() {
         for document in [Some("localhost://home/Documents/note.md"), None] {
             let provider = ComponentProvider::new();
-            let source = include_str!("../../../../tests/fixtures/components/v2-resident.wat")
+            let source = include_str!("../../../../../tests/fixtures/components/v2-resident.wat")
                 .replace(
                     "    ;; A blocked async read",
                     r#"    (global $out (mut i32) (i32.const 4096))
@@ -4888,7 +4902,7 @@ mod tests {
         manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
         manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
         let bytes = wat::parse_str(include_str!(
-            "../../../../tests/fixtures/components/v2-resident.wat"
+            "../../../../../tests/fixtures/components/v2-resident.wat"
         ))
         .unwrap();
         let handle = provider.load_admitted(bytes, manifest).await.unwrap();
@@ -4968,7 +4982,7 @@ mod tests {
 
     fn v2_variant(changes: &[(&str, &str)]) -> Vec<u8> {
         let mut source =
-            include_str!("../../../../tests/fixtures/components/v2-resident.wat").to_string();
+            include_str!("../../../../../tests/fixtures/components/v2-resident.wat").to_string();
         for (from, to) in changes {
             assert!(source.contains(from), "WAT variant must replace guest code");
             source = source.replacen(from, to, 1);
@@ -4986,9 +5000,9 @@ mod tests {
     #[tokio::test]
     async fn v2_ui_fixtures_load_with_the_admitted_shape() {
         for source in [
-            include_str!("../../../../tests/fixtures/components/v2-present.wat"),
-            include_str!("../../../../tests/fixtures/components/v2-present-loop.wat"),
-            include_str!("../../../../tests/fixtures/components/v2-journey.wat"),
+            include_str!("../../../../../tests/fixtures/components/v2-present.wat"),
+            include_str!("../../../../../tests/fixtures/components/v2-present-loop.wat"),
+            include_str!("../../../../../tests/fixtures/components/v2-journey.wat"),
         ] {
             let provider = ComponentProvider::new();
             let bytes = wat::parse_str(source).unwrap();
@@ -5031,7 +5045,7 @@ mod tests {
     async fn v2_stream_wait_outlives_v1_deadline() {
         let provider = ComponentProvider::new();
         let bytes = wat::parse_str(include_str!(
-            "../../../../tests/fixtures/components/v2-resident.wat"
+            "../../../../../tests/fixtures/components/v2-resident.wat"
         ))
         .unwrap();
         let handle = load_v2_fixture(&provider, bytes).await;
@@ -5115,7 +5129,7 @@ mod tests {
     async fn v2_resident_cap_is_refused_by_name() {
         let provider = ComponentProvider::new();
         let bytes = wat::parse_str(include_str!(
-            "../../../../tests/fixtures/components/v2-resident.wat"
+            "../../../../../tests/fixtures/components/v2-resident.wat"
         ))
         .unwrap();
         let first = load_v2_fixture(&provider, bytes.clone()).await;
@@ -5140,7 +5154,7 @@ mod tests {
     async fn v2_a_stopping_guest_still_occupies_the_cap() {
         let provider = Arc::new(ComponentProvider::new());
         let bytes = wat::parse_str(include_str!(
-            "../../../../tests/fixtures/components/v2-resident.wat"
+            "../../../../../tests/fixtures/components/v2-resident.wat"
         ))
         .unwrap();
         let first = load_v2_fixture(&provider, spin_guest()).await;
@@ -5197,7 +5211,7 @@ mod tests {
             .to_string())
         }));
         let bytes = wat::parse_str(include_str!(
-            "../../../../tests/fixtures/components/v2-read-stream.wat"
+            "../../../../../tests/fixtures/components/v2-read-stream.wat"
         ))
         .unwrap();
         let handle = load_v2_fixture(&provider, bytes).await;
@@ -5301,11 +5315,11 @@ mod tests {
             .to_string())
         }));
         let blocked = wat::parse_str(include_str!(
-            "../../../../tests/fixtures/components/v2-read-stream.wat"
+            "../../../../../tests/fixtures/components/v2-read-stream.wat"
         ))
         .unwrap();
         let resident = wat::parse_str(include_str!(
-            "../../../../tests/fixtures/components/v2-resident.wat"
+            "../../../../../tests/fixtures/components/v2-resident.wat"
         ))
         .unwrap();
         let first = load_v2_fixture(&provider, blocked).await;
@@ -5421,7 +5435,7 @@ mod tests {
     async fn v2_join_owner_that_cannot_spawn_joins_inline() {
         let provider = ComponentProvider::new();
         let bytes = wat::parse_str(include_str!(
-            "../../../../tests/fixtures/components/v2-resident.wat"
+            "../../../../../tests/fixtures/components/v2-resident.wat"
         ))
         .unwrap();
         let handle = load_v2_fixture(&provider, bytes).await;
@@ -5453,7 +5467,7 @@ mod tests {
     async fn v2_revoke_denies_present_and_read_before_the_guest_polls() {
         let provider = ComponentProvider::new();
         let bytes = wat::parse_str(include_str!(
-            "../../../../tests/fixtures/components/v2-resident.wat"
+            "../../../../../tests/fixtures/components/v2-resident.wat"
         ))
         .unwrap();
         let handle = load_v2_fixture(&provider, bytes).await;
@@ -5689,7 +5703,7 @@ mod tests {
     async fn v2_an_idle_resident_stays_up_for_many_epochs() {
         let provider = ComponentProvider::new();
         let bytes = wat::parse_str(include_str!(
-            "../../../../tests/fixtures/components/v2-resident.wat"
+            "../../../../../tests/fixtures/components/v2-resident.wat"
         ))
         .unwrap();
         let handle = load_v2_fixture(&provider, bytes).await;
@@ -5746,7 +5760,7 @@ mod tests {
     async fn v2_event_wakes_do_not_spend_the_execution_budget() {
         let provider = ComponentProvider::new();
         let bytes = wat::parse_str(include_str!(
-            "../../../../tests/fixtures/components/v2-resident.wat"
+            "../../../../../tests/fixtures/components/v2-resident.wat"
         ))
         .unwrap();
         let handle = load_v2_fixture(&provider, bytes).await;
@@ -5880,7 +5894,7 @@ mod tests {
     async fn v2_sleep_past_the_run_deadline_returns() {
         let provider = ComponentProvider::new();
         let bytes = wat::parse_str(include_str!(
-            "../../../../tests/fixtures/components/v2-sleep.wat"
+            "../../../../../tests/fixtures/components/v2-sleep.wat"
         ))
         .unwrap();
         let handle = load_v2_fixture(&provider, bytes).await;
@@ -5907,7 +5921,7 @@ mod tests {
         // This is a hang guard for loaded runners, not a latency benchmark.
         let event_timeout = Duration::from_secs(30);
         let provider = ComponentProvider::new();
-        let fixture = include_str!("../../../../tests/fixtures/components/v2-sleep.wat");
+        let fixture = include_str!("../../../../../tests/fixtures/components/v2-sleep.wat");
         assert!(fixture.contains("i64.const 400 call $sleep"));
         let source = fixture.replace("i64.const 400 call $sleep", "i64.const -1 call $sleep");
         let bytes = wat::parse_str(&source).expect("u64::MAX sleep");
@@ -6596,7 +6610,7 @@ mod tests {
     async fn a_once_grant_stays_for_two_reads_until_revoke() {
         let provider = ComponentProvider::new();
         let bytes = wat::parse_str(include_str!(
-            "../../../../tests/fixtures/components/v2-resident.wat"
+            "../../../../../tests/fixtures/components/v2-resident.wat"
         ))
         .unwrap();
         let handle = load_v2_fixture(&provider, bytes).await;
@@ -6642,7 +6656,7 @@ mod tests {
     async fn a_present_then_expire_drops_the_image() {
         let provider = ComponentProvider::new();
         let bytes = wat::parse_str(include_str!(
-            "../../../../tests/fixtures/components/v2-resident.wat"
+            "../../../../../tests/fixtures/components/v2-resident.wat"
         ))
         .unwrap();
         let handle = load_v2_fixture(&provider, bytes).await;
@@ -6673,7 +6687,7 @@ mod tests {
     async fn thirty_two_newer_grants_drop_a_presented_image() {
         let provider = ComponentProvider::new();
         let bytes = wat::parse_str(include_str!(
-            "../../../../tests/fixtures/components/v2-resident.wat"
+            "../../../../../tests/fixtures/components/v2-resident.wat"
         ))
         .unwrap();
         let handle = load_v2_fixture(&provider, bytes).await;
@@ -6706,7 +6720,7 @@ mod tests {
     async fn a_frame_read_answers_empty_until_it_can_check_the_book() {
         let provider = Arc::new(ComponentProvider::new());
         let bytes = wat::parse_str(include_str!(
-            "../../../../tests/fixtures/components/v2-resident.wat"
+            "../../../../../tests/fixtures/components/v2-resident.wat"
         ))
         .unwrap();
         let handle = load_v2_fixture(&provider, bytes).await;
@@ -6978,7 +6992,7 @@ mod tests {
     async fn v2_panic_and_abort_clean_up_activation() {
         let provider = ComponentProvider::new();
         let bytes = wat::parse_str(include_str!(
-            "../../../../tests/fixtures/components/v2-resident.wat"
+            "../../../../../tests/fixtures/components/v2-resident.wat"
         ))
         .unwrap();
         provider.panic_next_v2.store(true, Ordering::Release);
@@ -7007,7 +7021,7 @@ mod tests {
     ) {
         let provider = ComponentProvider::new();
         let bytes = wat::parse_str(include_str!(
-            "../../../../tests/fixtures/components/v2-resident.wat"
+            "../../../../../tests/fixtures/components/v2-resident.wat"
         ))
         .unwrap();
         let handle = load_v2_fixture(&provider, bytes).await;
@@ -7245,7 +7259,7 @@ mod tests {
     async fn v2_stop_clears_the_grant_book_and_the_frame() {
         let provider = ComponentProvider::new();
         let bytes = wat::parse_str(include_str!(
-            "../../../../tests/fixtures/components/v2-resident.wat"
+            "../../../../../tests/fixtures/components/v2-resident.wat"
         ))
         .unwrap();
         let handle = load_v2_fixture(&provider, bytes).await;
@@ -7279,7 +7293,7 @@ mod tests {
     async fn v2_forget_and_revoke_drop_the_host_frame() {
         let provider = ComponentProvider::new();
         let bytes = wat::parse_str(include_str!(
-            "../../../../tests/fixtures/components/v2-resident.wat"
+            "../../../../../tests/fixtures/components/v2-resident.wat"
         ))
         .unwrap();
         let forgotten = load_v2_fixture(&provider, bytes.clone()).await;
@@ -7385,7 +7399,7 @@ mod tests {
         manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
         manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
         let bytes = wat::parse_str(include_str!(
-            "../../../../tests/fixtures/components/v2-invoke-body.wat"
+            "../../../../../tests/fixtures/components/v2-invoke-body.wat"
         ))
         .unwrap();
         let handle = provider.load_admitted(bytes, manifest).await.unwrap();
@@ -7481,7 +7495,7 @@ mod tests {
         use crate::providers::bus2_ui::Item;
         let provider = ComponentProvider::new();
         let bytes = wat::parse_str(include_str!(
-            "../../../../tests/fixtures/components/v2-resident.wat"
+            "../../../../../tests/fixtures/components/v2-resident.wat"
         ))
         .unwrap();
         let docs = load_v2_fixture(&provider, bytes.clone()).await;
@@ -7617,7 +7631,7 @@ mod tests {
     async fn v2_expiry_leaves_a_named_empty_place() {
         let provider = ComponentProvider::new();
         let bytes = wat::parse_str(include_str!(
-            "../../../../tests/fixtures/components/v2-resident.wat"
+            "../../../../../tests/fixtures/components/v2-resident.wat"
         ))
         .unwrap();
         let handle = load_v2_fixture(&provider, bytes).await;
@@ -7666,7 +7680,7 @@ mod tests {
 
         let provider = ComponentProvider::new();
         let bytes = wat::parse_str(include_str!(
-            "../../../../tests/fixtures/components/v2-resident.wat"
+            "../../../../../tests/fixtures/components/v2-resident.wat"
         ))
         .unwrap();
         let handle = load_v2_fixture(&provider, bytes).await;
@@ -8588,7 +8602,7 @@ mod tests {
             .to_string())
         }));
         let bytes = wat::parse_str(include_str!(
-            "../../../../tests/fixtures/components/v2-read-stream.wat"
+            "../../../../../tests/fixtures/components/v2-read-stream.wat"
         ))
         .unwrap();
         let handle = load_v2_fixture(&provider, bytes).await;
@@ -8642,7 +8656,7 @@ mod tests {
                     .collect::<String>()
             )
         };
-        let wat = include_str!("../../../../tests/fixtures/components/v2-read-stream.wat")
+        let wat = include_str!("../../../../../tests/fixtures/components/v2-read-stream.wat")
             .replace(
                 "(global $heap",
                 &format!(
@@ -9530,7 +9544,7 @@ mod tests {
     fn both_engines_are_built_for_signal_traps_not_mach_ports() {
         let source = std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/src/providers/component.rs"
+            "/src/providers/component/mod.rs"
         ))
         .expect("the compute source");
         // The rows themselves name the setting, and a `#[cfg(test)]` item sits
@@ -10306,7 +10320,7 @@ mod tests {
     async fn revoke_all_includes_a_grant_recorded_while_it_waits() {
         let provider = Arc::new(ComponentProvider::new());
         let bytes = wat::parse_str(include_str!(
-            "../../../../tests/fixtures/components/v2-resident.wat"
+            "../../../../../tests/fixtures/components/v2-resident.wat"
         ))
         .unwrap();
         let handle = load_v2_fixture(&provider, bytes).await;
@@ -10426,7 +10440,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_resident_that_sleeps_and_wakes_2000_times_lives() {
         let provider = ComponentProvider::new();
-        let source = include_str!("../../../../tests/fixtures/components/v2-sleep.wat")
+        let source = include_str!("../../../../../tests/fixtures/components/v2-sleep.wat")
             .replace(
                 "(global $phase (mut i32) (i32.const 0))",
                 "(global $phase (mut i32) (i32.const 0))\n    (global $left (mut i32) (i32.const 2000))",
@@ -10496,7 +10510,7 @@ mod tests {
             })
         }));
         let bytes = wat::parse_str(include_str!(
-            "../../../../tests/fixtures/components/v2-present-loop.wat"
+            "../../../../../tests/fixtures/components/v2-present-loop.wat"
         ))
         .unwrap();
         let handle = load_v2_fixture(&provider, bytes).await;
@@ -10564,7 +10578,7 @@ mod tests {
             })
         }));
         let bytes = wat::parse_str(
-            include_str!("../../../../tests/fixtures/components/v2-invoke-loop.wat")
+            include_str!("../../../../../tests/fixtures/components/v2-invoke-loop.wat")
                 .replace("(i32.const 2000)", "(i32.const 6)"),
         )
         .unwrap();
@@ -10607,7 +10621,7 @@ mod tests {
             })
         }));
         let bytes = wat::parse_str(include_str!(
-            "../../../../tests/fixtures/components/v2-invoke-loop.wat"
+            "../../../../../tests/fixtures/components/v2-invoke-loop.wat"
         ))
         .unwrap();
         let handle = load_v2_fixture(&provider, bytes).await;
@@ -10645,7 +10659,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_guest_that_spins_between_invokes_is_cut() {
         let provider = ComponentProvider::new();
-        let source = include_str!("../../../../tests/fixtures/components/v2-invoke-loop.wat")
+        let source = include_str!("../../../../../tests/fixtures/components/v2-invoke-loop.wat")
             .replace("(i32.const 2000)", "(i32.const 6)")
             .replace("(i64.const 0)", "(i64.const 50)");
         let handle = load_v2_fixture(&provider, wat::parse_str(source).unwrap()).await;
@@ -10691,7 +10705,7 @@ mod tests {
             "spin ending {spin_ending}"
         );
 
-        let source = include_str!("../../../../tests/fixtures/components/v2-sleep.wat").replace(
+        let source = include_str!("../../../../../tests/fixtures/components/v2-sleep.wat").replace(
             "(func $begin (result i32)\n      (local $code i32)\n      ;; 400 ms on this guest's clock. The test's tick cap is shorter.\n      i64.const 400 call $sleep local.set $code\n      local.get $code i32.const 15 i32.and i32.const 2 i32.eq\n      if call $after-sleep return end\n      i32.const 0 global.set $phase\n      local.get $code i32.const 4 i32.shr_u call $park)",
             "(func $begin (result i32)\n      (local $code i32)\n      (loop $again\n        i64.const 0 call $sleep local.set $code\n        local.get $code i32.const 15 i32.and i32.const 2 i32.eq\n        br_if $again)\n      i32.const 0 global.set $phase\n      local.get $code i32.const 4 i32.shr_u call $park)",
         );
@@ -10712,7 +10726,7 @@ mod tests {
 
     async fn grant_event_guest(provider: &ComponentProvider) -> CapsuleHandle {
         let bytes = wat::parse_str(include_str!(
-            "../../../../tests/fixtures/components/v2-grant-event.wat"
+            "../../../../../tests/fixtures/components/v2-grant-event.wat"
         ))
         .unwrap();
         load_v2_fixture(provider, bytes).await
@@ -10828,7 +10842,7 @@ mod tests {
     async fn a_resident_woken_every_5ms_lives() {
         let provider = ComponentProvider::new();
         let bytes = wat::parse_str(include_str!(
-            "../../../../tests/fixtures/components/v2-resident.wat"
+            "../../../../../tests/fixtures/components/v2-resident.wat"
         ))
         .unwrap();
         let handle = load_v2_fixture(&provider, bytes).await;
@@ -10869,7 +10883,7 @@ mod tests {
     async fn a_resident_lives_through_2000_short_wakes() {
         let provider = ComponentProvider::new();
         let bytes = wat::parse_str(include_str!(
-            "../../../../tests/fixtures/components/v2-resident.wat"
+            "../../../../../tests/fixtures/components/v2-resident.wat"
         ))
         .unwrap();
         let handle = load_v2_fixture(&provider, bytes).await;
@@ -11006,7 +11020,7 @@ mod tests {
     async fn the_task_is_in_hand_before_the_worker_is_published() {
         let provider = ComponentProvider::new();
         let bytes = wat::parse_str(include_str!(
-            "../../../../tests/fixtures/components/v2-resident.wat"
+            "../../../../../tests/fixtures/components/v2-resident.wat"
         ))
         .unwrap();
         let handle = load_v2_fixture(&provider, bytes).await;
@@ -11055,7 +11069,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_unawaited_sleep_until_max_plus_a_burn_is_ended() {
         let provider = ComponentProvider::new();
-        let source = include_str!("../../../../tests/fixtures/components/v2-sleep.wat").replace(
+        let source = include_str!("../../../../../tests/fixtures/components/v2-sleep.wat").replace(
             "(func $begin (result i32)\n      (local $code i32)\n      ;; 400 ms on this guest's clock. The test's tick cap is shorter.\n      i64.const 400 call $sleep local.set $code\n      local.get $code i32.const 15 i32.and i32.const 2 i32.eq\n      if call $after-sleep return end\n      i32.const 0 global.set $phase\n      local.get $code i32.const 4 i32.shr_u call $park)",
             "(func $begin (result i32)\n      i64.const -1 call $sleep drop\n      i32.const 0 i32.const 0 i32.const 65536 memory.fill\n      (loop $burn br $burn)\n      i32.const 0)",
         );
@@ -11089,7 +11103,7 @@ mod tests {
 
     async fn burn_sleep_guest(cancel: bool) -> (ComponentProvider, CapsuleHandle) {
         let provider = ComponentProvider::new();
-        let source = include_str!("../../../../tests/fixtures/components/v2-tick-burn.wat");
+        let source = include_str!("../../../../../tests/fixtures/components/v2-tick-burn.wat");
         let source = if cancel {
             source.replacen(
                 "(i32.const 0)) ;; park-mode",
@@ -11162,7 +11176,7 @@ mod tests {
             })
         }));
         let bytes = wat::parse_str(include_str!(
-            "../../../../tests/fixtures/components/v2-sleep-between-invokes.wat"
+            "../../../../../tests/fixtures/components/v2-sleep-between-invokes.wat"
         ))
         .unwrap();
         let handle = load_v2_fixture(&provider, bytes).await;
@@ -11204,7 +11218,7 @@ mod tests {
     async fn two_starts_on_one_handle_the_second_is_refused() {
         let provider = Arc::new(ComponentProvider::new());
         let bytes = wat::parse_str(include_str!(
-            "../../../../tests/fixtures/components/v2-resident.wat"
+            "../../../../../tests/fixtures/components/v2-resident.wat"
         ))
         .unwrap();
         let handle = load_v2_fixture(&provider, bytes).await;
@@ -11243,7 +11257,7 @@ mod tests {
     async fn a_start_held_at_the_gate_counts_toward_the_cap() {
         let provider = Arc::new(ComponentProvider::new());
         let bytes = wat::parse_str(include_str!(
-            "../../../../tests/fixtures/components/v2-resident.wat"
+            "../../../../../tests/fixtures/components/v2-resident.wat"
         ))
         .unwrap();
         let first = load_v2_fixture(&provider, bytes.clone()).await;
@@ -11285,7 +11299,7 @@ mod tests {
     async fn a_stop_in_the_publish_gap_joins_the_worker() {
         let provider = Arc::new(ComponentProvider::new());
         let bytes = wat::parse_str(include_str!(
-            "../../../../tests/fixtures/components/v2-resident.wat"
+            "../../../../../tests/fixtures/components/v2-resident.wat"
         ))
         .unwrap();
         let handle = load_v2_fixture(&provider, bytes).await;
@@ -11550,7 +11564,7 @@ mod tests {
         let provider = ComponentProvider::new();
         let host_state = provider.host_state();
         let bytes = wat::parse_str(include_str!(
-            "../../../../tests/fixtures/components/v2-resident.wat"
+            "../../../../../tests/fixtures/components/v2-resident.wat"
         ))
         .unwrap();
         let started = load_v2_fixture(&provider, bytes.clone()).await;
@@ -11608,7 +11622,7 @@ mod tests {
     async fn drop_closes_guest_events() {
         let provider = ComponentProvider::new();
         let bytes = wat::parse_str(include_str!(
-            "../../../../tests/fixtures/components/v2-resident.wat"
+            "../../../../../tests/fixtures/components/v2-resident.wat"
         ))
         .unwrap();
         let handle = load_v2_fixture(&provider, bytes).await;
@@ -11631,7 +11645,7 @@ mod tests {
     async fn drop_joins_while_a_reader_holds_the_instance_lock() {
         let provider = ComponentProvider::new();
         let bytes = wat::parse_str(include_str!(
-            "../../../../tests/fixtures/components/v2-resident.wat"
+            "../../../../../tests/fixtures/components/v2-resident.wat"
         ))
         .unwrap();
         let handle = load_v2_fixture(&provider, bytes).await;
@@ -11681,7 +11695,7 @@ mod tests {
     async fn drop_past_the_deadline_keeps_the_map_while_the_lock_is_held() {
         let provider = ComponentProvider::new();
         let bytes = wat::parse_str(include_str!(
-            "../../../../tests/fixtures/components/v2-resident.wat"
+            "../../../../../tests/fixtures/components/v2-resident.wat"
         ))
         .unwrap();
         let handle = load_v2_fixture(&provider, bytes).await;
@@ -11735,7 +11749,7 @@ mod tests {
         let idle = load_v2_fixture(
             &provider,
             wat::parse_str(include_str!(
-                "../../../../tests/fixtures/components/v2-resident.wat"
+                "../../../../../tests/fixtures/components/v2-resident.wat"
             ))
             .unwrap(),
         )
