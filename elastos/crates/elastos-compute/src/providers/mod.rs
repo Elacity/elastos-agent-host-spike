@@ -14,7 +14,7 @@ use std::sync::Arc;
 pub use component::TestGate;
 pub use component::{
     run_archive_parser, ActivationOrder, ActivationOutcome, ComponentProvider, HostState,
-    ParserControl, ParserRun, ParserRunError, ResidentActivation, COMPONENT_MAX_BYTES,
+    LaunchRead, ParserControl, ParserRun, ParserRunError, ResidentActivation, COMPONENT_MAX_BYTES,
     PARSER_ARCHIVE_MAX, PARSER_BUFFER_MAX, PARSER_EPOCH_TICKS, PARSER_FUEL, PARSER_MEMORY_MAX,
     PARSER_NAME, PARSER_RESULT_MAX, SEALED_BRIDGE, STOPPED_BEFORE_RUN, STOPPED_DURING_START,
     V2_FRAME_ROUTE_DEADLINE,

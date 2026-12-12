@@ -568,7 +568,7 @@ jobs:
 
   lab-gates:
     name: lab-gates
-    runs-on: macos-15
+    runs-on: ${{ (github.event_name == 'merge_group' && github.repository == 'Elacity/elastos-agent-host-spike' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/spike/agent-host/pr-')) && fromJSON('["self-hosted","macOS","ARM64","studio-macos"]') || 'macos-15' }}
     timeout-minutes: 120
     needs: fork-gate
     steps:
@@ -717,7 +717,7 @@ jobs:
 
   lab-operator-effects-macos:
     name: lab-operator-effects-macos
-    runs-on: macos-15
+    runs-on: ${{ (github.event_name == 'merge_group' && github.repository == 'Elacity/elastos-agent-host-spike' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/spike/agent-host/pr-')) && fromJSON('["self-hosted","macOS","ARM64","studio-macos"]') || 'macos-15' }}
     timeout-minutes: 45
     needs: fork-gate
     steps:
@@ -753,7 +753,7 @@ jobs:
   lab-wasm-capsule:
     name: lab-wasm-capsule
     # The byte pin is for an arm64 Mac with this lane's Rust 1.91 toolchain.
-    runs-on: macos-15
+    runs-on: ${{ (github.event_name == 'merge_group' && github.repository == 'Elacity/elastos-agent-host-spike' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/spike/agent-host/pr-')) && fromJSON('["self-hosted","macOS","ARM64","studio-macos"]') || 'macos-15' }}
     timeout-minutes: 60
     needs: fork-gate
     env:
@@ -924,6 +924,27 @@ jobs:
         run: |
           if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
           cargo test --locked -p elastos-server --lib --features prototype-agents
+      - name: cargo test custody without product-bundle
+        working-directory: elastos
+        run: |
+          set -euo pipefail
+          if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
+          for name in \
+            protected_content_runtime::custody::custody_adapters_require_product_bundle \
+            protected_content_runtime::custody::custody_state_listing_requires_product_bundle_when_base_exists \
+            protected_content_runtime::custody::custody_boot_without_protected_content_skips_optional_provider \
+            protected_content_runtime::custody::custody_boot_with_protected_content_checks_optional_provider \
+            custody_consent::tests::feature_off_delivery_pass_preserves_minter_copy_admissions \
+            custody_consent::tests::feature_off_offer_on_empty_home \
+            custody_consent::tests::feature_off_offer_failure_preserves_file \
+            custody_pool_setup::tests::custody_local_node_keyed_is_unknown_without_product_bundle \
+            custody_pool_setup::tests::feature_off_removal_preserves_tombstone
+          do
+            log="${RUNNER_TEMP}/custody-feature-off.log"
+            cargo test --locked -p elastos-server --lib --no-default-features "$name" -- --exact | tee "$log"
+            grep -Eq '^test result: ok\. 1 passed; 0 failed;' "$log" \
+              || { echo "::error::${name} selected no test or failed"; exit 1; }
+          done
       - name: Agent Host real guest and joined planner rows
         env:
           RUST_TEST_THREADS: '2'
@@ -1773,6 +1794,12 @@ jobs:
       - name: verify Playwright system library parity
         if: runner.environment == 'github-hosted'
         run: python3 -I scripts/ci-playwright-deps-check.py elastos/tools/browser-playwright-engine/node_modules/.bin/playwright chromium
+      - name: installed Documents typed frame and removed web paths
+        if: matrix.shard == 'all' || matrix.shard == 'core'
+        timeout-minutes: 10
+        env:
+          CI_SOURCE_HOME: ${{ runner.temp }}/elastos-source-home
+        run: scripts/ci-installed-journeys.sh documents
       - name: local-carrier setup smoke
         if: matrix.shard == 'all' || matrix.shard == 'core'
         env:
@@ -2177,6 +2204,11 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '26'
+      - name: installed Documents typed frame and removed web paths
+        timeout-minutes: 10
+        env:
+          CI_SOURCE_HOME: ${{ runner.temp }}/elastos-mac-test-home
+        run: scripts/ci-installed-journeys.sh documents
       - name: prepare signed SmolLM2 fixture
         timeout-minutes: 20
         env:
@@ -2283,7 +2315,7 @@ jobs:
           export ELASTOS_CI_FIXTURE_MANIFEST_SHA256="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["manifest_sha256"])' "$CI_HOP_ROOT/generation.json")"
           python3 scripts/update-hop-compare.py inspect "$CI_HOP_ROOT/package/fixture.json"
           python3 scripts/update-hop-compare.py run "$CI_HOP_ROOT/package/fixture.json" "$CI_HOP_ROOT/package/results"
-      - name: require the update from the published release, no new provider warnings and Undo
+      - name: require the update from the published release, no new provider warnings, signed Undo and legacy refusal
         run: python3 scripts/update-hop-compare.py check-result "$CI_HOP_ROOT/package/results/result.json"
       - name: retain the safe CI hop receipt
         if: always()
@@ -2555,7 +2587,7 @@ jobs:
           export ELASTOS_CI_FIXTURE_MANIFEST_SHA256="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["manifest_sha256"])' "$CI_HOP_ROOT/generation.json")"
           python3 scripts/update-hop-compare.py inspect "$CI_HOP_ROOT/package/fixture.json"
           python3 scripts/update-hop-compare.py run "$CI_HOP_ROOT/package/fixture.json" "$CI_HOP_ROOT/package/results"
-      - name: require the update from the published release, no new provider warnings and Undo
+      - name: require the update from the published release, no new provider warnings, signed Undo and legacy refusal
         run: |
           set -euo pipefail
           python3 scripts/update-hop-compare.py check-result "$CI_HOP_ROOT/package/results/result.json" | tee -a "$GITHUB_STEP_SUMMARY"

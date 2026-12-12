@@ -1650,6 +1650,11 @@ pub(crate) fn host_storage_refusal(data_dir: &Path, incoming_bytes: u64) -> Opti
 /// staging folders and other names are not roots.
 pub(crate) fn custody_provider_root_paths(data_dir: &Path) -> anyhow::Result<Vec<String>> {
     let base = custody_provider_base(data_dir);
+    match fs::symlink_metadata(&base) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => anyhow::bail!("custody provider folder cannot be listed: {error}"),
+    }
     let mut roots = Vec::new();
     if base.join(custody_inactive_root_path()?).is_dir() {
         roots.push(custody_inactive_root_path()?.to_string());
@@ -2804,22 +2809,34 @@ fn custody_adapters_require_product_bundle() {
 
 #[cfg(all(test, not(feature = "product-bundle")))]
 #[test]
-fn custody_state_reads_require_product_bundle_even_without_roots() {
+fn custody_state_listing_requires_product_bundle_when_base_exists() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
+    assert!(custody_provider_root_paths(root).unwrap().is_empty());
+    assert!(own_custody_node_keys(root).unwrap().is_empty());
     let errors = [
-        custody_provider_root_paths(root).unwrap_err(),
         host_custody_storage_bytes(root).unwrap_err(),
-        own_custody_node_keys(root).unwrap_err(),
         crate::custody_consent::custody_root_trust_at(root, "").unwrap_err(),
     ];
     for error in errors {
         assert!(format!("{error:#}").contains("product-bundle"), "{error:#}");
     }
-    // A present root with no issuer also stays unknown, rather than naming nobody.
-    fs::create_dir_all(custody_root_dir(root, "")).unwrap();
-    let error = crate::custody_consent::custody_root_trust_at(root, "").unwrap_err();
-    assert!(format!("{error:#}").contains("product-bundle"), "{error:#}");
+    let base = custody_provider_base(root);
+    fs::create_dir_all(&base).unwrap();
+    for error in [
+        custody_provider_root_paths(root).unwrap_err(),
+        own_custody_node_keys(root).unwrap_err(),
+        crate::custody_consent::custody_root_trust_at(root, "").unwrap_err(),
+    ] {
+        assert!(format!("{error:#}").contains("product-bundle"), "{error:#}");
+    }
+    #[cfg(unix)]
+    {
+        fs::remove_dir(&base).unwrap();
+        std::os::unix::fs::symlink(root.join("missing"), &base).unwrap();
+        let error = custody_provider_root_paths(root).unwrap_err();
+        assert!(format!("{error:#}").contains("product-bundle"), "{error:#}");
+    }
 }
 
 #[cfg(all(test, not(feature = "product-bundle")))]
@@ -2835,4 +2852,26 @@ async fn custody_boot_without_protected_content_skips_optional_provider() {
             .unwrap(),
         CustodyProviderStartup::NotProvisioned
     );
+}
+
+#[cfg(all(test, not(feature = "product-bundle")))]
+#[tokio::test]
+async fn custody_boot_with_protected_content_checks_optional_provider() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let registry = Arc::new(ProviderRegistry::new());
+    let binary = Path::new("absent-provider");
+    fs::write(root.join("config.toml"), "protected_content = true\n").unwrap();
+    assert_eq!(
+        start_custody_provider_at_boot(&registry, binary, root)
+            .await
+            .unwrap(),
+        CustodyProviderStartup::NotProvisioned
+    );
+
+    fs::create_dir_all(custody_provider_base(root)).unwrap();
+    let error = start_custody_provider_at_boot(&registry, binary, root)
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("product-bundle"), "{error:#}");
 }

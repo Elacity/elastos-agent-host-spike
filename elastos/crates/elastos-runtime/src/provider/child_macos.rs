@@ -92,7 +92,7 @@ pub(in crate::provider) fn macos_start(spec: ChildSpec<'_>) -> Result<Started, S
     }
     let parent = storage.parent().ok_or("child storage root has no parent")?;
     let profile = match spec.engine {
-        Some((authority, inputs, staged)) => {
+        Some((authority, inputs, staged, _weight_fd)) => {
             let inputs = super::super::engine_plan::with_copy(
                 inputs,
                 &binary,
@@ -250,6 +250,7 @@ pub(in crate::provider) fn macos_start(spec: ChildSpec<'_>) -> Result<Started, S
             from_child: spec.stdio.from_child,
             prepared,
             omitted_libraries: Vec::new(),
+            stderr: None,
         },
         network: Default::default(),
         owner,

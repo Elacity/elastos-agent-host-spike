@@ -1556,6 +1556,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "elastos-component-worker"
+version = "2.0.2"
+dependencies = [
+ "elastos-runtime",
+ "hex",
+ "libc",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "wasmtime",
+ "wat",
+]
+
+[[package]]
 name = "elastos-compute"
 version = "2.0.2"
 dependencies = [
@@ -1581,6 +1596,7 @@ dependencies = [
  "async-trait",
  "elastos-common",
  "elastos-compute",
+ "elastos-runtime",
  "libc",
  "nix 0.29.0",
  "tempfile",
@@ -1796,6 +1812,7 @@ dependencies = [
 name = "elastos-runtime"
 version = "2.0.2"
 dependencies = [
+ "anyhow",
  "async-trait",
  "base64 0.22.1",
  "bincode",
@@ -1803,6 +1820,7 @@ dependencies = [
  "elastos-auth",
  "elastos-common",
  "elastos-compute",
+ "elastos-identity",
  "elastos-model-contract",
  "elastos-namespace",
  "elastos-provider-fence",
@@ -1851,6 +1869,7 @@ dependencies = [
  "elastos-crosvm",
  "elastos-identity",
  "elastos-model-contract",
+ "elastos-namespace",
  "elastos-protected-content-contracts",
  "elastos-protected-content-custody",
  "elastos-protected-content-provider-contracts",
@@ -1964,8 +1983,11 @@ dependencies = [
  "block2",
  "dirs",
  "dispatch2",
+ "ed25519-dalek",
  "elastos-common",
  "elastos-compute",
+ "elastos-identity",
+ "elastos-runtime",
  "hmac",
  "libc",
  "objc2",
