@@ -4,6 +4,7 @@ import { createReadStream, existsSync, readFileSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import path from "node:path";
 import { importProductSmokePlaywright, productSmokeLaunchOptions } from "./product-smoke-browser.mjs";
+import { afterBrowserSignal, closeSmokeServer } from "./lib/browser-smoke-ready.mjs";
 
 const { chromium } = await importProductSmokePlaywright();
 const multiSelectModifier = process.platform === "darwin" ? "Meta" : "Control";
@@ -2227,7 +2228,7 @@ async function run() {
       "Share with contacts",
       "Protect and List...",
       "Properties",
-    ], "protected publish video menu");
+    ], "protected publish media menu");
     await clickMenu(page, "Protect and List...");
     await page.locator(".dialog-card").filter({ hasText: "Protect and List" }).first().waitFor();
     await page.locator('input[name="copies"]').fill("2");
@@ -2768,7 +2769,7 @@ async function run() {
     await openItemMenu(page, "Guide.md");
     await clickMenu(page, "Copy");
     await openItemMenu(page, "Work");
-    await clickMenu(page, "Paste Into Folder");
+    await afterBrowserSignal(page, "elastos-library-menu-settled", null, () => clickMenu(page, "Paste Into Folder"));
     assert(
       ops.some((entry) => entry.op === "copy" && entry.payload.target_parent_uri.endsWith("/Work")),
       "Copy/Paste Into Folder must call copy with the destination folder",
@@ -3169,7 +3170,7 @@ async function run() {
   } finally {
     await context?.close().catch(() => {});
     await browser.close().catch(() => {});
-    await new Promise((resolve) => server.close(resolve));
+    await closeSmokeServer(server);
   }
 }
 

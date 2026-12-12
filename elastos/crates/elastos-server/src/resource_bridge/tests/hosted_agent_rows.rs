@@ -46,7 +46,7 @@ fn hosted_offer_tokens() -> u64 {
 
 #[cfg(target_os = "macos")]
 struct BrokerModel {
-    data_dir: std::path::PathBuf,
+    data_dir: Arc<tempfile::TempDir>,
     creates: Arc<std::sync::atomic::AtomicUsize>,
     reply: Arc<std::sync::Mutex<String>>,
 }
@@ -129,7 +129,7 @@ struct HostedHome {
     account: Arc<ModelBudget>,
     agent_key: AgentKey,
     sink: tokio::task::JoinHandle<()>,
-    _temp: tempfile::TempDir,
+    _temp: Arc<tempfile::TempDir>,
 }
 
 #[cfg(target_os = "macos")]
@@ -228,7 +228,7 @@ async fn hosted_agent_home(ceiling: u64) -> HostedHome {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     crate::agents::require_build().expect("hosted rows require the agents build");
-    let temp = tempfile::tempdir().unwrap();
+    let temp = Arc::new(tempfile::tempdir().unwrap());
     let (owner_id, owner_proof) = enroll_hosted_owner(temp.path());
     let now = crate::auth::now_ts();
     let caller = hosted_owner_caller(&owner_id, &owner_proof);
@@ -375,7 +375,7 @@ async fn hosted_agent_home(ceiling: u64) -> HostedHome {
         offers: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
     });
     let provider = Arc::new(BrokerModel {
-        data_dir: temp.path().to_path_buf(),
+        data_dir: temp.clone(),
         creates: creates.clone(),
         reply: reply.clone(),
     });

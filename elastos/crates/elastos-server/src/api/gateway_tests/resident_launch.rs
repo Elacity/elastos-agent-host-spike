@@ -307,15 +307,10 @@ async fn resident_owner_cid_route_two_process_journey_and_refusals() {
     .unwrap();
     let grant =
         gateway_home_token::issue_home_resident_launch_token(root.path(), &cid, &context).unwrap();
-    let envelope: Value = serde_json::from_slice(
-        &base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(&grant)
-            .unwrap(),
-    )
-    .unwrap();
+    let payload = decode_home_launch_token_payload_for_test(&grant);
     let (iat, exp) = (
-        envelope["payload"]["iat"].as_u64().unwrap(),
-        envelope["payload"]["exp"].as_u64().unwrap(),
+        payload["iat"].as_u64().unwrap(),
+        payload["exp"].as_u64().unwrap(),
     );
     assert!(exp > iat && exp - iat <= 60);
     let client = reqwest::Client::new();
@@ -747,15 +742,10 @@ fn resident_gate_accepts_short_owner_grant_and_refuses_longer_projection() {
         &context,
     )
     .unwrap();
-    let envelope: Value = serde_json::from_slice(
-        &base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(&long)
-            .unwrap(),
-    )
-    .unwrap();
+    let payload = decode_home_launch_token_payload_for_test(&long);
     let (iat, exp) = (
-        envelope["payload"]["iat"].as_u64().unwrap(),
-        envelope["payload"]["exp"].as_u64().unwrap(),
+        payload["iat"].as_u64().unwrap(),
+        payload["exp"].as_u64().unwrap(),
     );
     assert!(exp.saturating_sub(iat) > 60);
     let mut long_headers = HeaderMap::new();

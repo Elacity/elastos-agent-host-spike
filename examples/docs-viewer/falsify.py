@@ -287,16 +287,16 @@ BUNDLE = [
 BUS2 = [
     (
         "the reader does not count what arrives",
-        "bus2/guests/docs/src/lib.rs",
-        "        if bytes.len() + chunk.len() > MAX_DOCUMENT_BYTES {",
-        "        if false && bytes.len() + chunk.len() > MAX_DOCUMENT_BYTES {",
+        "../capsule-kit/guest/src/v2.rs",
+        "        if part.len() > cap - bytes.len() {",
+        "        if false && part.len() > cap - bytes.len() {",
         ["the_reader_refuses_more_bytes_than_it_asked_for_even_if_they_arrive"],
     ),
     (
         "the reader uses the bytes before the trailing future",
-        "bus2/guests/docs/src/lib.rs",
-        "    match trailer.await {",
-        "    let _ = trailer;\n    match Ok::<(), BusError>(()) {",
+        "../capsule-kit/guest/src/v2.rs",
+        "    trailer.await?;",
+        "    let _ = trailer;",
         ["nothing_partial_is_shown_when_a_read_fails_at_the_end"],
     ),
     (
@@ -309,16 +309,23 @@ BUS2 = [
     (
         "a frame is not cut to what a frame holds",
         "bus2/guests/docs/src/lib.rs",
-        "        if nodes.len() == MAX_NODES - 1 || size + node_size + RESERVE > MAX_FRAME_BYTES {",
-        "        if false {",
+        "            nodes: MAX_NODES - reserve,",
+        "            nodes: usize::MAX - reserve,",
         ["a_long_document_is_cut_to_one_frame_and_the_frame_says_so"],
     ),
     (
-        "text in a frame is not escaped",
+        "any refused present is a more line",
         "bus2/guests/docs/src/lib.rs",
-        "        docs_model::write_str(&mut out, node);",
-        r'        out.extend_from_slice(format!("\"{node}\"").as_bytes());',
-        ["markup_in_a_document_is_text_in_the_frame"],
+        '                    BusError::Invalid(why) if why == ANSWER_DOES_NOT_FIT => "… more is not shown",',
+        '                    BusError::Invalid(_) => "… more is not shown",',
+        ["a_present_refused_for_another_reason_is_a_plain_line"],
+    ),
+    (
+        "a control character in the document name is read",
+        "bus2/guests/docs/src/lib.rs",
+        "    if control_refusal(uri).is_some() {\n        return Ok(vec![paragraph(PLAIN_NOT_SHOWN)]);",
+        "    if false {\n        return Ok(vec![paragraph(PLAIN_NOT_SHOWN)]);",
+        ["a_control_character_in_the_document_name_is_a_plain_line"],
     ),
     (
         "the reader keeps running after its events close",

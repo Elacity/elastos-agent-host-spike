@@ -22,10 +22,12 @@ const MAX_ALBUM_BYTES: usize = 16 * 1024;
 const MAX_ALBUM_ITEMS: usize = 64;
 const MAX_JPEG_SEGMENTS: usize = 32;
 const HEADER_BYTES: usize = 32;
-/// Between the old `json!` write and the straight writer (61.3% of the
-/// Runtime budget) for the worst album. They were 64.9% and 59.1% before the
-/// run asked the launch question first, which costs both the same.
-const CHEAPER_WRITE_GATE: u64 = 64_000_000;
+/// Write-step fuel on both worst-case album shapes (rustc 1.95.0, Wasmtime
+/// 48.0.11, serde_json 1.0.157): straight writer 2,217,940 / 2,225,826;
+/// json! mutant 5,260,390 / 5,201,288 (31 segments / past the segment limit).
+/// Near the midpoint of max(real) and min(mutant): at least 1,474,174 fuel
+/// of margin on either side. Earlier reads and parsing cannot mask the write.
+const CHEAPER_WRITE_GATE: u64 = 3_700_000;
 
 fn capsule_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
@@ -366,22 +368,27 @@ fn worst_case_albums_stay_under_80_percent_of_the_runtime_fuel() {
     }
 }
 
-/// The write is cheaper, and that is what the rule is for: `json!` builds a
-/// `serde_json::Value` per byte and cost 64.9% of the Runtime budget for the
-/// worst album when the straight writer cost 59.1%; the launch question added
-/// the same to both (now 61.3% for the straight writer). The limit sits
-/// between the two, so a return to the old serializer fails here even while
-/// the 80% gate still passes.
+/// Measure only the guest interval from its write grant to its write call.
+/// Both worst-case shapes use 2,217,940 / 2,225,826 fuel with the straight
+/// writer, versus 5,260,390 / 5,201,288 with the json! mutant. Their total-run
+/// fuel is 58,754,928 / 59,079,818 versus 61,867,659 / 62,127,285, so the 80%
+/// budget gate alone accepts either writer. Require exactly one measured
+/// write, then compare it with the separate 3,700,000 write-step gate.
 #[test]
 fn the_worst_case_album_is_written_without_a_value_per_byte() {
     for (name, bridge) in worst_case_albums() {
-        let (outcome, used) = measure::run(bridge, measure::RUNTIME_FUEL);
+        let (outcome, fuel) = measure::run_detailed(bridge, measure::RUNTIME_FUEL);
         outcome.unwrap_or_else(|err| panic!("{name}: {err}"));
-        println!("{name}: {used} fuel");
+        println!(
+            "{name}: {} total fuel, write steps {:?}",
+            fuel.total, fuel.write_steps
+        );
+        assert_eq!(fuel.write_steps.len(), 1, "{name}: {fuel:?}");
+        let used = fuel.write_steps[0];
         assert!(
-            used < CHEAPER_WRITE_GATE,
-            "{name} uses {used} fuel; the json! writer used 64.9% of {}",
-            measure::RUNTIME_FUEL
+            0 < used && used < CHEAPER_WRITE_GATE,
+            "{name}: write uses {used} fuel; gate {CHEAPER_WRITE_GATE}; \
+             measured real 2,217,940 / 2,225,826, json! 5,260,390 / 5,201,288"
         );
     }
 }
@@ -508,6 +515,18 @@ mod measure {
 
     /// Runs the built component once with `fuel`. Returns the outcome and the
     /// fuel used.
+    pub fn run_detailed(
+        bridge: Bridge,
+        fuel: u64,
+    ) -> (Result<(), String>, capsule_v1_host_test::measure::RunFuel) {
+        capsule_v1_host_test::measure::run_detailed(
+            bridge,
+            &super::component_path(),
+            "photo-viewer",
+            fuel,
+        )
+    }
+
     pub fn run(bridge: Bridge, fuel: u64) -> (Result<(), String>, u64) {
         capsule_v1_host_test::measure::run(bridge, &super::component_path(), "photo-viewer", fuel)
     }

@@ -1,0 +1,17 @@
+[package]
+name = "elastos-provider-fence"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Host-side provider process supervision"
+
+[features]
+# Enable only through dev-dependencies; release builds refuse this feature.
+test-hooks = []
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+tokio = { version = "1.0", features = ["process", "rt", "sync", "time"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+tokio = { version = "1.0", features = ["macros", "rt-multi-thread"] }

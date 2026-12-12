@@ -109,8 +109,11 @@ CARGO_TARGET_DIR="$CAPSULE_TARGET_DIR" "$CARGO_BIN" build \
 CORE_WASM="$CAPSULE_TARGET_DIR/$TARGET/release/$TARGET_NAME.wasm"
 [[ -f "$CORE_WASM" ]] || { echo "missing built core module $CORE_WASM" >&2; exit 1; }
 
-mkdir -p "$CAPSULE_DIR/$(dirname "$ENTRYPOINT")"
-COMPONENTIZE_ARGS=("$CORE_WASM" "$CAPSULE_DIR/$ENTRYPOINT")
+# Production builds write beside the sources. A test sets this so `cargo test`
+# can componentize without rewriting the source tree.
+OUT_DIR="${COMPONENT_CAPSULE_OUT_DIR:-$CAPSULE_DIR}"
+mkdir -p "$OUT_DIR/$(dirname "$ENTRYPOINT")"
+COMPONENTIZE_ARGS=("$CORE_WASM" "$OUT_DIR/$ENTRYPOINT")
 if [[ "$BUS_CONTRACT" == "elastos:bus@2.0.0" ]]; then
     COMPONENTIZE_ARGS+=("$BUS_CONTRACT")
 fi
@@ -120,7 +123,7 @@ CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$BUILD_ROOT/componentize}" "$CARGO_BIN" ru
     --manifest-path "$ROOT/elastos/tools/componentize/Cargo.toml" \
     -- "${COMPONENTIZE_ARGS[@]}"
 
-python3 - "$CAPSULE_DIR/$ENTRYPOINT" "$ROOT" "$HOME" <<'PY'
+python3 - "$OUT_DIR/$ENTRYPOINT" "$ROOT" "$HOME" <<'PY'
 import hashlib
 import pathlib
 import sys

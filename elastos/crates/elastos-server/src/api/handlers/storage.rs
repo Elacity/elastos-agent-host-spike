@@ -125,7 +125,7 @@ async fn refuse_local_apps(
     op: &str,
 ) -> Result<String, StorageApiError> {
     let path = normalize_path(path);
-    reject_principal_root_storage_path(&path)?;
+    reject_principal_root_storage_path(&path, op == "list")?;
     enforce_capability(state, session, headers, &path, row_right(op)?).await?;
     let Some(sentence) = crate::local_apps::await_local_apps_decision(&state.data_dir).await else {
         return Ok(path);
@@ -536,7 +536,18 @@ fn canonical_local_uri(path: &str) -> Result<String, StorageApiError> {
     })
 }
 
-fn reject_principal_root_storage_path(path: &str) -> Result<(), StorageApiError> {
+/// Refuse the per-person (`Users`) and per-agent (`UsersAI`) areas: their
+/// roots need a runtime principal-scoped provider route, which checks that
+/// the named root belongs to the caller.
+fn reject_principal_root_storage_path(
+    path: &str,
+    allow_empty: bool,
+) -> Result<(), StorageApiError> {
+    if path.is_empty() && !allow_empty {
+        return Err(StorageApiError::InvalidPath(
+            "empty path is only valid for list".to_string(),
+        ));
+    }
     let uri = canonical_local_uri(path)?;
     if matches!(parse_localhost_uri(&uri), Some(("Users" | "UsersAI", _))) {
         return Err(StorageApiError::PermissionDenied(
@@ -646,84 +657,11 @@ pub async fn handle_post(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{body::Body, http::Request};
     use elastos_runtime::capability::{CapabilityStore, TokenConstraints};
     use elastos_runtime::primitives::metrics::MetricsManager;
-    use elastos_runtime::session::SessionType;
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn s5_p7_storage_closes_both_launched_agent_roots() {
-        if crate::agents::require_build().is_err() {
-            return;
-        }
-        let home = crate::api::routes::tests::ProbeLaunch::new(&["s5-x", "s5-y"]).await;
-        let x = home.agents[0].clone();
-        let y = home.agents[1].clone();
-        let _vm_id = home.launched_instance_id(&x).await;
-        let x_root = home.root(&x);
-        let y_root = home.root(&y);
-        let y_file = home
-            .data_dir
-            .join(y_root.trim_start_matches("localhost://"))
-            .join("memory/notes.md");
-        std::fs::create_dir_all(y_file.parent().unwrap()).unwrap();
-        std::fs::write(&y_file, b"Y private bytes").unwrap();
-        let y_segment = y_root.strip_prefix("localhost://UsersAI/").unwrap();
-        let x_segment = x_root.strip_prefix("localhost://UsersAI/").unwrap();
-        for raw in [
-            y_root.clone(),
-            format!("{y_root}/memory/notes.md"),
-            "UsersAI".to_owned(),
-            "UsersAI/".to_owned(),
-            format!("UsersAI/./{y_segment}/memory/notes.md"),
-            format!("UsersAI//{y_segment}/memory/notes.md"),
-            format!("UsersAI/{x_segment}/../{y_segment}/memory/notes.md"),
-            x_root.clone(),
-            format!("{x_root}/memory/notes.md"),
-        ] {
-            let path = normalize_path(&raw);
-            assert!(
-                reject_principal_root_storage_path(&path).is_err(),
-                "P7 X's storage route accepted {raw:?} -> {path:?}"
-            );
-            assert_eq!(std::fs::read(&y_file).unwrap(), b"Y private bytes");
-        }
-        assert!(home.pending_store.list_pending().await.is_empty());
-    }
-
-    /// Every principal-root path is refused on this route, however it is
-    /// spelled: the guard must see what the route will use, after trimming.
-    #[test]
-    fn a_users_path_is_refused_however_it_is_spaced() {
-        for raw in [
-            "Users/h/.AppData/Agents/agent-host",
-            " Users/h/.AppData/Agents/agent-host",
-            "/ Users/h/.AppData/Agents/agent-host",
-            "/\tUsers/h/.AppData/Agents/agent-host",
-            "localhost:// Users/h/.AppData/Agents/agent-host",
-            "\u{a0}Users/h/Documents/a.md",
-            "Users",
-            " Users ",
-        ] {
-            let path = normalize_path(raw);
-            assert!(
-                reject_principal_root_storage_path(&path).is_err(),
-                "{raw:?} -> {path:?} must be refused"
-            );
-        }
-        for raw in [
-            "Local/SharedByLocalUsersAndBots/Home/a.md",
-            "MyWebSite/index.html",
-        ] {
-            assert!(
-                reject_principal_root_storage_path(&normalize_path(raw)).is_ok(),
-                "{raw}"
-            );
-        }
-    }
-
-    use axum::{body::Body, http::Request};
     use elastos_runtime::provider::{Provider, ResourceRequest};
+    use elastos_runtime::session::SessionType;
     use tokio::sync::Mutex;
     use tower::ServiceExt;
 
@@ -738,8 +676,13 @@ mod tests {
             &self,
             request: ResourceRequest,
         ) -> Result<ResourceResponse, ProviderError> {
+            let is_list = request.action == ResourceAction::List;
             self.requests.lock().await.push(request);
-            Ok(ResourceResponse::Data(b"allowed".to_vec()))
+            if is_list {
+                Ok(ResourceResponse::List(Vec::new()))
+            } else {
+                Ok(ResourceResponse::Data(b"allowed".to_vec()))
+            }
         }
 
         fn schemes(&self) -> Vec<&'static str> {
@@ -748,6 +691,81 @@ mod tests {
 
         fn name(&self) -> &'static str {
             "recording-localhost"
+        }
+    }
+
+    #[tokio::test]
+    async fn storage_http_refuses_empty_paths_except_list() {
+        let registry = Arc::new(ProviderRegistry::new());
+        let provider = Arc::new(RecordingLocalhostProvider::default());
+        crate::provider_claims::replace_builtin(&registry, "test", provider.clone())
+            .await
+            .expect("test provider claim");
+        let app = crate::api::server::storage_router()
+            .layer(Extension(make_session(SessionType::Shell)))
+            .with_state(ProviderStorageState {
+                data_dir: std::path::PathBuf::new(),
+                registry,
+                audit_log: None,
+                capability_manager: None,
+                storage_quota_mb: 0,
+            });
+
+        for (spelling, lists_root) in [
+            ("%20", true),
+            ("%09", true),
+            ("%2F%2F", true),
+            ("localhost:%2F%2F", true),
+            ("localhost:%2F%2Flocalhost:%2F%2F", false),
+        ] {
+            for (method, query) in [
+                ("GET", ""),
+                ("PUT", ""),
+                ("DELETE", "?recursive=true"),
+                ("GET", "?list=true"),
+                ("HEAD", ""),
+                ("POST", "?mkdir=true"),
+                ("POST", ""),
+            ] {
+                let before = provider.requests.lock().await.len();
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method(method)
+                            .uri(format!("/api/localhost/{spelling}{query}"))
+                            .body(Body::from("test"))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                if query == "?list=true" && lists_root {
+                    assert_eq!(
+                        response.status(),
+                        StatusCode::OK,
+                        "{method} {spelling}{query}"
+                    );
+                    let requests = provider.requests.lock().await;
+                    assert_eq!(requests.len(), before + 1);
+                    assert_eq!(requests.last().unwrap().uri, "localhost://");
+                    assert_eq!(requests.last().unwrap().action, ResourceAction::List);
+                } else {
+                    assert_eq!(
+                        response.status(),
+                        StatusCode::BAD_REQUEST,
+                        "{method} {spelling}{query}"
+                    );
+                    assert_eq!(provider.requests.lock().await.len(), before);
+                }
+            }
+        }
+        for uri in ["/api/localhost?list=true", "/api/localhost/?list=true"] {
+            let response = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
         }
     }
 
@@ -836,6 +854,78 @@ mod tests {
             requests[0].uri,
             "localhost://MyWebSite/Pictures/allowed.txt"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn s5_p7_storage_closes_both_launched_agent_roots() {
+        if crate::agents::require_build().is_err() {
+            return;
+        }
+        let home = crate::api::routes::tests::ProbeLaunch::new(&["s5-x", "s5-y"]).await;
+        let x = home.agents[0].clone();
+        let y = home.agents[1].clone();
+        let _vm_id = home.launched_instance_id(&x).await;
+        let x_root = home.root(&x);
+        let y_root = home.root(&y);
+        let y_file = home
+            .data_dir
+            .join(y_root.trim_start_matches("localhost://"))
+            .join("memory/notes.md");
+        std::fs::create_dir_all(y_file.parent().unwrap()).unwrap();
+        std::fs::write(&y_file, b"Y private bytes").unwrap();
+        let y_segment = y_root.strip_prefix("localhost://UsersAI/").unwrap();
+        let x_segment = x_root.strip_prefix("localhost://UsersAI/").unwrap();
+        for raw in [
+            y_root.clone(),
+            format!("{y_root}/memory/notes.md"),
+            "UsersAI".to_owned(),
+            "UsersAI/".to_owned(),
+            format!("UsersAI/./{y_segment}/memory/notes.md"),
+            format!("UsersAI//{y_segment}/memory/notes.md"),
+            format!("UsersAI/{x_segment}/../{y_segment}/memory/notes.md"),
+            x_root.clone(),
+            format!("{x_root}/memory/notes.md"),
+        ] {
+            let path = normalize_path(&raw);
+            assert!(
+                reject_principal_root_storage_path(&path, false).is_err(),
+                "P7 X's storage route accepted {raw:?} -> {path:?}"
+            );
+            assert_eq!(std::fs::read(&y_file).unwrap(), b"Y private bytes");
+        }
+        assert!(home.pending_store.list_pending().await.is_empty());
+    }
+
+    /// Every principal-root path is refused on this route, however it is
+    /// spelled: the guard must see what the route will use, after trimming.
+    #[test]
+    fn a_users_path_is_refused_however_it_is_spaced() {
+        for raw in [
+            "Users/h/.AppData/Agents/agent-host",
+            " Users/h/.AppData/Agents/agent-host",
+            "/ Users/h/.AppData/Agents/agent-host",
+            "/\tUsers/h/.AppData/Agents/agent-host",
+            "localhost:// Users/h/.AppData/Agents/agent-host",
+            "\u{a0}Users/h/Documents/a.md",
+            "Users",
+            " Users ",
+        ] {
+            let path = normalize_path(raw);
+            assert!(
+                reject_principal_root_storage_path(&path, false).is_err(),
+                "{raw:?} -> {path:?} must be refused"
+            );
+        }
+        for raw in [
+            "Local/SharedByLocalUsersAndBots/Home/a.md",
+            "MyWebSite/index.html",
+        ] {
+            assert!(
+                reject_principal_root_storage_path(&normalize_path(raw), false).is_ok(),
+                "{raw}"
+            );
+        }
     }
 
     fn make_capability_manager() -> Arc<CapabilityManager> {
@@ -1028,6 +1118,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_capsule_public_write_requires_capability_token() {
+        let state = State(make_state(Some(make_capability_manager())));
+        let session = Extension(make_session(SessionType::Capsule));
+        let result = write_file(
+            state,
+            session,
+            HeaderMap::new(),
+            Path("Public/verify-note.txt".to_string()),
+            Bytes::from_static(b"Release checklist"),
+        )
+        .await;
+        assert!(
+            matches!(
+                result,
+                Err(StorageApiError::PermissionDenied(message))
+                    if message.contains("missing X-Capability-Token")
+            ),
+            "a capsule write of Public without a capability token must be denied"
+        );
+    }
+
+    #[tokio::test]
     async fn test_public_storage_rejects_users_root_without_principal_context() {
         let state = State(make_state(None));
         let session = Extension(make_session(SessionType::Shell));
@@ -1137,7 +1249,7 @@ mod tests {
     fn principal_area_guard_uses_routed_root() {
         for path in ["MyWebSite/UsersAI/a.md", "Public/a.md"] {
             assert!(
-                reject_principal_root_storage_path(path).is_ok(),
+                reject_principal_root_storage_path(path, false).is_ok(),
                 "{path} must pass the guard"
             );
         }
@@ -1152,14 +1264,14 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    reject_principal_root_storage_path(path),
+                    reject_principal_root_storage_path(path, false),
                     Err(StorageApiError::PermissionDenied(_))
                 ),
                 "{path} must be refused"
             );
         }
         assert!(matches!(
-            reject_principal_root_storage_path("Public/../Users/a.md"),
+            reject_principal_root_storage_path("Public/../Users/a.md", false),
             Err(StorageApiError::InvalidPath(_))
         ));
     }

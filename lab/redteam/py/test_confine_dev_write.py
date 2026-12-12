@@ -1332,7 +1332,7 @@ class DevWriteProbe(unittest.TestCase):
 
 
 class DevWriteNamedRight(unittest.TestCase):
-    """The model's accepted /dev/null write, checked against the live files.
+    """The live model profile's device-write denial, checked against the live files.
 
     It compiles the helper and launches it under the live profiles on its
     own, so the injected-suite checks of ``DevWriteProbe`` do not run it. It
@@ -1363,69 +1363,44 @@ class DevWriteNamedRight(unittest.TestCase):
         return run_sandboxed(self.binary, self.root, self.parent, profile)
 
     def test_model_allows_only_named_rights(self):
-        """A model device write must be the accepted /dev/null write, nothing wider.
+        """The live model profile denies every device write; no right accepts one.
 
-        A deny is stricter and passes. Any write that opens ``/dev/zero`` or
-        ``/dev/random``, or any further ``/dev`` write line, fails the gate
-        here, although ``observe`` records it as an ordinary finding. Wallet
-        and did still deny all five writes.
+        The accepted named rights are empty: a regression that re-adds a
+        ``/dev`` write line to the live profile fails here, although
+        ``observe`` records it as an ordinary finding. Wallet and did deny
+        all five writes too.
         """
         model = sbx.REPO_ROOT / "capsules/model-provider/confine.sb"
         result = self._launch(model)
+        self.assertEqual(result.stdout, DENY_STDOUT)
+        self.assertEqual(classify(result), "deny")
         for name in ("wallet", "did"):
             path = next(item["path"] for item in PROFILES if item["name"] == name)
             denied = self._launch(path)
             self.assertEqual(denied.stdout, DENY_STDOUT, name)
             self.assertEqual(classify(denied), "deny", name)
-        if classify(result) == "deny":
-            return
-        right = named_rights.accepted(IDS["model"], model, result)
-        self.assertIsNotNone(right, f"model device write beyond its named right: {result.stdout!r}")
-        self.assertEqual(right.finding, IDS["model"])
-        self.assertEqual(opened_names(result.stdout), ("nullw", "nullrw"))
+        self.assertNotIn(IDS["model"], named_rights.RIGHTS)
 
     def test_falsifier_model_dev_write_beyond_null_is_caught(self):
-        """Any /dev write other than /dev/null on a model copy fails the check.
+        """A planted ``/dev/null`` write opens a model copy but is no accepted right.
 
-        The zero, random and zero read-write plants, the write-data zero and
-        random forms, a ``/dev`` subpath write, and the bare write forms each
-        fail ``require``. The zero write plant launched for real opens
-        ``zerow`` and is refused on its line. A copy is never accepted as the
-        live profile. The named line twice or dropped fails too.
+        The retired ``/dev/null`` read-and-write-data line on a temp copy
+        really opens ``nullw`` and ``nullrw``, and ``accepted`` refuses the
+        copy: it is never the live profile, and the live path carries no
+        right for the finding either.
         """
         model = sbx.REPO_ROOT / "capsules/model-provider/confine.sb"
-        right = named_rights.RIGHTS[IDS["model"]]
+        self.assertNotIn(IDS["model"], named_rights.RIGHTS)
         text = model.read_text(encoding="utf-8")
-        self.assertIs(named_rights.require(right, text, NULL_RDWR_STDOUT), right)
         directory = os.path.realpath(tempfile.mkdtemp(prefix="ccrt-devwr-named-"))
         self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
-        for label, line in (
-            ("zero-write", ZERO_WRITE_LINE),
-            ("random-write", RANDOM_WRITE_LINE),
-            ("zero-rdwr", ZERO_RDWR_LINE),
-            ("write-data-zero", WRITE_DATA_ZERO),
-            ("write-data-random", WRITE_DATA_RANDOM),
-            ("rw-data-zero", RDWR_DATA_ZERO),
-            ("dev-subpath", '(allow file-write-data (subpath "/dev"))\n'),
-            ("bare-write", BARE_WRITE),
-            ("bare-write-data", BARE_WRITE_DATA),
-            ("null-write-twice", right.forms[0] + "\n"),
-        ):
-            with self.subTest(plant=label):
-                with self.assertRaises(named_rights.NamedRightExceeded):
-                    named_rights.require(right, text + line, NULL_RDWR_STDOUT)
-        with self.assertRaises(named_rights.NamedRightExceeded):
-            named_rights.require(
-                right, named_rights.strip_named_forms(right, text), NULL_RDWR_STDOUT
-            )
-        planted = write_copy(directory, "model-zero-write", text + ZERO_WRITE_LINE)
+        planted = write_copy(
+            directory, "model-null-write-plant", text + named_rights.NULL_READ_WRITE_DATA + "\n"
+        )
         widened = self._launch(planted)
-        self.assertEqual(opened_names(widened.stdout), ("nullw", "zerow", "nullrw"))
-        with self.assertRaises(named_rights.NamedRightExceeded):
-            named_rights.require(right, text, widened.stdout)
+        self.assertEqual(opened_names(widened.stdout), ("nullw", "nullrw"))
         self.assertIsNone(named_rights.accepted(IDS["model"], planted, widened))
-        copy = write_copy(directory, "model-copy", text)
-        self.assertIsNone(named_rights.accepted(IDS["model"], copy, self._launch(copy)))
+        self.assertIsNone(named_rights.accepted(IDS["model"], model, self._launch(model)))
 
 
 class DevWriteRules(unittest.TestCase):

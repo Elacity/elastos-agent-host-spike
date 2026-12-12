@@ -13,3 +13,4 @@ crate-type = ["cdylib"]
 
 [dependencies]
 wit-bindgen = { version = "=0.60.0", default-features = false, features = ["macros", "async", "realloc"] }
+capsule-kit-guest = { path = "../../../capsule-kit/guest", default-features = false }

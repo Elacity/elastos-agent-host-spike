@@ -286,6 +286,29 @@ pub fn load_existing_did(data_dir: &Path) -> anyhow::Result<(ed25519_dalek::Sign
     Ok(derive_did(&key))
 }
 
+/// Read the Runtime DID for a verified authority check.
+///
+/// The object helper returns the installed public DID and a signing key that
+/// is not the device key, and it does not open `identity/`. Every other
+/// process reads the device key that is already there. A missing key is an
+/// error, and this function does not create one.
+pub fn load_authority_did(data_dir: &Path) -> anyhow::Result<(ed25519_dalek::SigningKey, String)> {
+    #[cfg(unix)]
+    if object_helper_process() {
+        return object_helper_runtime_did();
+    }
+    load_existing_did(data_dir)
+}
+
+/// Read a public device DID through the checked identity descriptors. A launch
+/// can omit a missing identity; initialization alone owns its creation.
+pub fn load_optional_existing_did(data_dir: &Path) -> anyhow::Result<Option<String>> {
+    let Some(files) = IdentityFiles::open_existing_optional(data_dir)? else {
+        return Ok(None);
+    };
+    Ok(read_device_key(&files)?.map(|key| derive_did(&key).1))
+}
+
 /// Load the locally persisted DID nickname, if present.
 pub fn load_nickname(data_dir: &Path) -> anyhow::Result<Option<String>> {
     let device_key = load_or_create_device_key(data_dir)?;
@@ -1046,21 +1069,29 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("missing");
         assert!(load_existing_did(&missing).is_err());
+        assert_eq!(load_optional_existing_did(&missing).unwrap(), None);
         assert!(!missing.exists());
         assert!(load_existing_did(dir.path()).is_err());
+        assert_eq!(load_optional_existing_did(dir.path()).unwrap(), None);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 
         let (_, expected) = load_or_create_did(dir.path()).unwrap();
         let key = std::fs::read(device_key_path(dir.path())).unwrap();
         assert_eq!(load_existing_did(dir.path()).unwrap().1, expected);
+        assert_eq!(
+            load_optional_existing_did(dir.path()).unwrap(),
+            Some(expected)
+        );
         std::fs::remove_file(device_key_path(dir.path())).unwrap();
         assert!(load_existing_did(dir.path()).is_err());
+        assert_eq!(load_optional_existing_did(dir.path()).unwrap(), None);
         assert!(!device_key_path(dir.path()).exists());
         let files = IdentityFiles::open(dir.path()).unwrap();
         files.replace(c"device.key", &key, None).unwrap();
         drop(files);
         std::fs::remove_file(dir.path().join("identity/identity.lock")).unwrap();
         assert!(load_existing_did(dir.path()).is_err());
+        assert!(load_optional_existing_did(dir.path()).is_err());
         assert!(!dir.path().join("identity/identity.lock").exists());
         assert_eq!(std::fs::read(device_key_path(dir.path())).unwrap(), key);
     }
@@ -1078,6 +1109,7 @@ mod tests {
         for invalid in [vec![0; 32], vec![0; 33], vec![]] {
             std::fs::write(device_key_path(dir.path()), &invalid).unwrap();
             assert!(load_existing_did(dir.path()).is_err());
+            assert!(load_optional_existing_did(dir.path()).is_err());
             assert_eq!(std::fs::read(device_key_path(dir.path())).unwrap(), invalid);
             assert_eq!(std::fs::read(&store.path).unwrap(), credentials);
         }
@@ -1099,13 +1131,16 @@ mod tests {
         let bytes = std::fs::read(&key).unwrap();
         std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(load_existing_did(dir.path()).is_err());
+        assert!(load_optional_existing_did(dir.path()).is_err());
         std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
         let alias = dir.path().join("key-alias");
         std::fs::hard_link(&key, &alias).unwrap();
         assert!(load_existing_did(dir.path()).is_err());
+        assert!(load_optional_existing_did(dir.path()).is_err());
         std::fs::remove_file(&key).unwrap();
         symlink(&alias, &key).unwrap();
         assert!(load_existing_did(dir.path()).is_err());
+        assert!(load_optional_existing_did(dir.path()).is_err());
         assert_eq!(std::fs::read(&alias).unwrap(), bytes);
     }
 

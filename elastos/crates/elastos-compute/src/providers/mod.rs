@@ -13,7 +13,8 @@ use std::sync::Arc;
 #[cfg(test)]
 pub use component::TestGate;
 pub use component::{
-    ActivationOutcome, ComponentProvider, ResidentActivation, SEALED_BRIDGE, STOPPED_BEFORE_RUN,
+    ActivationOrder, ActivationOutcome, ComponentProvider, HostState, LaunchRead,
+    ResidentActivation, COMPONENT_MAX_BYTES, SEALED_BRIDGE, STOPPED_BEFORE_RUN,
     STOPPED_DURING_START, V2_FRAME_ROUTE_DEADLINE,
 };
 

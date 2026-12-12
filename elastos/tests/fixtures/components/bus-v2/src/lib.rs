@@ -47,7 +47,6 @@ async fn sweep_host_interfaces() -> Result<(), BusError> {
 
     let _now = elastos::bus::clock::now_ms();
     let _random = elastos::bus::random::fill(8);
-    let _credentials = elastos::bus::credentials::presented();
 
     // The async authority calls: each one is refused in the test environments,
     // and each refusal is dropped on the floor. The capability request names
@@ -71,7 +70,10 @@ async fn sweep_host_interfaces() -> Result<(), BusError> {
     )
     .await;
 
-    let _present = elastos::bus::ui::present("text/plain".to_string(), b"bus-v2".to_vec()).await;
+    let _present = elastos::bus::ui::present(vec![elastos::bus::ui::Block::Paragraph(vec![
+        elastos::bus::ui::Span::Plain("bus-v2".to_string()),
+    ])])
+    .await;
 
     Ok(())
 }

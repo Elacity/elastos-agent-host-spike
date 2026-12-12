@@ -18,7 +18,6 @@ use crate::carrier_service::CarrierServiceProvider;
 use crate::ownership;
 use crate::setup::{
     read_artifact_sha256_receipt, write_artifact_sha256_receipt, CapsuleEntry, ComponentsManifest,
-    CACHED_ARTIFACT_SHA_FILE,
 };
 use crate::vm_provider::VmCapsuleProvider;
 
@@ -147,9 +146,8 @@ pub struct Supervisor {
     capability_manager: Option<Arc<elastos_runtime::capability::CapabilityManager>>,
     /// Pending capability request store for shell-mediated approval.
     pending_store: Option<Arc<elastos_runtime::capability::pending::PendingRequestStore>>,
-    /// The Runtime's v2 guests. Capacity retirement on the shared pending store
-    /// consults their GrantBooks, same as the Runtime and CapabilityState paths.
-    v2_guests: Option<Arc<elastos_compute::providers::ComponentProvider>>,
+    /// Home's grant projection, shared with Runtime and capability handlers.
+    host_state: Option<Arc<elastos_compute::providers::HostState>>,
     /// Optional running gateway server task.
     gateway: Arc<RwLock<Option<RunningGateway>>>,
 }
@@ -258,72 +256,13 @@ impl Supervisor {
             )
         })?;
 
-        if !binary.starts_with(&capsule_root) {
-            bail!(
-                "carrier service binary for '{}' escapes capsule artifact root: {} not under {}",
-                name,
-                binary.display(),
-                capsule_root.display()
-            );
-        }
-
-        let artifact_binary = capsule_root.join(name);
-        if binary == artifact_binary {
-            let entry = self.registry.capsules.get(name).ok_or_else(|| {
-                anyhow::anyhow!("carrier service '{}' missing capsule registry entry", name)
-            })?;
-            let cached_cid = std::fs::read_to_string(capsule_dir.join(CACHED_CID_FILE))
-                .with_context(|| {
-                    format!(
-                        "carrier service '{}' missing cached capsule CID metadata at {}",
-                        name,
-                        capsule_dir.join(CACHED_CID_FILE).display()
-                    )
-                })?;
-            if cached_cid.trim() != entry.cid {
-                bail!(
-                    "carrier service '{}' cached CID mismatch: have {}, expected {}",
-                    name,
-                    cached_cid.trim(),
-                    entry.cid
-                );
-            }
-
-            if !entry.sha256.is_empty() {
-                let cached_sha = read_artifact_sha256_receipt(capsule_dir).with_context(|| {
-                    format!(
-                        "carrier service '{}' missing cached capsule sha metadata at {}",
-                        name,
-                        capsule_dir.join(CACHED_ARTIFACT_SHA_FILE).display()
-                    )
-                })?;
-                if cached_sha != entry.sha256 {
-                    bail!(
-                        "carrier service '{}' cached sha mismatch: have {}, expected {}",
-                        name,
-                        cached_sha,
-                        entry.sha256
-                    );
-                }
-            }
-
-            tracing::info!(
-                "carrier service '{}' rooted in ensured capsule artifact {} ({})",
-                name,
-                entry.cid,
-                if entry.sha256.is_empty() {
-                    "sha256 unavailable"
-                } else {
-                    "sha256 verified by cache metadata"
-                }
-            );
-        } else {
-            tracing::warn!(
-                "carrier service '{}' launching from nested binary under capsule artifact root without direct artifact-binary match: {}",
-                name,
-                binary.display()
-            );
-        }
+        anyhow::ensure!(
+            binary == capsule_root.join(name),
+            "carrier service '{name}' is outside its signed binary destination"
+        );
+        let prepared =
+            crate::setup::verify_installed_component_start(&self.data_dir, name, binary_path)?;
+        prepared.signed_checksum()?;
 
         Ok(())
     }
@@ -358,7 +297,7 @@ impl Supervisor {
             collaboration_discovery_service: None,
             capability_manager: None,
             pending_store: None,
-            v2_guests: None,
+            host_state: None,
             gateway: Arc::new(RwLock::new(None)),
         }
     }
@@ -437,17 +376,17 @@ impl Supervisor {
         self.pending_store = Some(pending_store);
     }
 
-    /// Attach the Runtime's v2 guests so microVM capacity retirement leaves a
+    /// Attach Home's grant projection so microVM capacity retirement leaves a
     /// grant a live guest still holds listed and revocable.
-    pub fn set_v2_guests(
+    pub fn set_host_state(
         &mut self,
-        v2_guests: Option<Arc<elastos_compute::providers::ComponentProvider>>,
+        host_state: Option<Arc<elastos_compute::providers::HostState>>,
     ) {
-        self.v2_guests = v2_guests;
+        self.host_state = host_state;
     }
 
     /// Bridge context for a supervised microVM. Shares the Runtime's pending
-    /// store and its v2 guests view with CapabilityState.
+    /// store and its Home grant projection with CapabilityState.
     pub(crate) fn microvm_bridge_context(
         &self,
         registry: Arc<ProviderRegistry>,
@@ -470,7 +409,7 @@ impl Supervisor {
                 model_token_ceiling: None,
                 model_budget: None,
                 stop: None,
-                v2_guests: self.v2_guests.clone(),
+                host_state: self.host_state.clone(),
                 plan_book: None,
             }),
             _ => None,
@@ -687,6 +626,14 @@ impl Supervisor {
         name: &str,
     ) -> Result<(PathBuf, elastos_common::CapsuleManifest)> {
         let capsule_dir = self.ensure_capsule(name).await?;
+        let manifest = Self::read_capsule_manifest(name, &capsule_dir).await?;
+        Ok((capsule_dir, manifest))
+    }
+
+    async fn read_capsule_manifest(
+        name: &str,
+        capsule_dir: &Path,
+    ) -> Result<elastos_common::CapsuleManifest> {
         let manifest_path = capsule_dir.join("capsule.json");
         let manifest_data = tokio::task::spawn_blocking(move || {
             elastos_common::capsule_manifest_file::read(&manifest_path)
@@ -701,12 +648,21 @@ impl Supervisor {
             "launch_name_not_walked: requested '{name}', walked '{}'",
             manifest.name
         );
-        Ok((capsule_dir, manifest))
+        Ok(manifest)
     }
 
     /// Resolve transitive dependencies for a target capsule.
     /// Returns launch-ordered capsules (dependencies first) and required externals.
     pub async fn resolve_launch_plan(&self, target: &str) -> Result<(Vec<String>, Vec<String>)> {
+        let pins =
+            crate::setup::installed_launch_release_pins(&self.data_dir).map_err(|error| {
+                if error.is::<crate::capsule_record::UpdateRequired>() {
+                    let sentence = error.to_string();
+                    error.context(format!("capsule '{target}': {sentence}"))
+                } else {
+                    error
+                }
+            })?;
         let mut ordered_capsules = Vec::<String>::new();
         let mut externals = HashSet::<String>::new();
         let mut visited = HashSet::<String>::new();
@@ -742,7 +698,9 @@ impl Supervisor {
             for req in manifest.requires.iter().rev() {
                 match req.kind {
                     elastos_common::RequirementKind::Capsule => {
-                        if !self.registry.capsules.contains_key(&req.name) {
+                        if let Some(pins) = &pins {
+                            pins.resolve(&req.name, false)?;
+                        } else if !self.registry.capsules.contains_key(&req.name) {
                             bail!(
                                 "unknown capsule requirement '{}' declared by capsule '{}'",
                                 req.name,
@@ -754,7 +712,9 @@ impl Supervisor {
                         }
                     }
                     elastos_common::RequirementKind::External => {
-                        if !self.registry.external.contains_key(&req.name) {
+                        if let Some(pins) = &pins {
+                            pins.resolve(&req.name, true)?;
+                        } else if !self.registry.external.contains_key(&req.name) {
                             bail!(
                                 "unknown external requirement '{}' declared by capsule '{}'",
                                 req.name,
@@ -774,18 +734,39 @@ impl Supervisor {
 
     /// Ensure a capsule artifact is locally available. Downloads if missing.
     async fn ensure_capsule(&self, name: &str) -> Result<PathBuf> {
-        let capsule_dir = self.capsules_dir.join(name);
-        if cached_capsule_matches(&capsule_dir, registry_entry(&self.registry, name)?) {
-            return Ok(capsule_dir);
+        match crate::setup::installed_launch_release_pins(&self.data_dir) {
+            Ok(Some(pins)) => {
+                let row = pins.resolve(name, false)?;
+                let path = row
+                    .info()
+                    .install_path
+                    .as_deref()
+                    .context("signed capsule has no install path")?;
+                return Ok(self.data_dir.join(path));
+            }
+            Ok(None) => {}
+            Err(error) if error.is::<crate::capsule_record::UpdateRequired>() => {
+                let sentence = error.to_string();
+                return Err(error.context(format!("capsule '{name}': {sentence}")));
+            }
+            Err(error) => return Err(error),
         }
-
-        // On a Home with a signed release the entry comes from that release after
-        // its capsule records are admitted, and the writer is held until the new
-        // capsule replaces the cache.
-        let admitted = crate::setup::admit_installed_components(
+        let capsule_dir = self.capsules_dir.join(name);
+        // Admit the installed release before any cache is trusted. Receipt
+        // files are not a signed record. A release that predates records
+        // requires an update, and the refusal names this capsule. The writer
+        // stays held until a missing capsule replaces the cache.
+        let admitted = match crate::setup::admit_installed_components(
             &self.data_dir,
             crate::setup::FirstPartyCarrierContext::Runtime,
-        )?;
+        ) {
+            Ok(admitted) => admitted,
+            Err(error) if error.is::<crate::capsule_record::UpdateRequired>() => {
+                let sentence = error.to_string();
+                return Err(error.context(format!("capsule '{name}': {sentence}")));
+            }
+            Err(error) => return Err(error),
+        };
         let entry = registry_entry(
             admitted
                 .as_ref()
@@ -865,6 +846,7 @@ impl Supervisor {
         let tar_gz = flate2::read::GzDecoder::new(&bytes[..]);
         let mut archive = tar::Archive::new(tar_gz);
         archive.unpack(staged.path())?;
+        crate::setup::verify_acquired_capsule_closure(&self.data_dir, staged.path())?;
         std::fs::write(staged.path().join(CACHED_CID_FILE), format!("{}\n", cid))?;
         write_artifact_sha256_receipt(staged.path(), sha256)?;
         crate::setup::record_install_cid(&self.data_dir, staged.path(), dest);
@@ -912,7 +894,14 @@ impl Supervisor {
                 .as_ref()
                 .map(crate::resource_bridge::BridgePrincipal::principal_str),
         )?;
-        let (capsule_dir, manifest) = self.load_capsule_manifest(name).await?;
+        // Built-in Carrier owns this service. No capsule code starts here.
+        if name == "peer-provider" && self.provider_registry.is_some() {
+            tracing::debug!("peer-provider handled by built-in Carrier");
+            return Ok((String::new(), 0));
+        }
+        let capsule_dir = self.capsules_dir.join(name);
+        crate::setup::admit_installed_release_capsule(&self.data_dir, name, &capsule_dir).await?;
+        let manifest = Self::read_capsule_manifest(name, &capsule_dir).await?;
         // A manifest that declares an agent runs only through the component
         // admission. A VM launch would put its launcher's principal on the
         // bridge while the manifest's agent stayed unbound.
@@ -926,13 +915,8 @@ impl Supervisor {
         // Carrier-plane services run as host processes, not VMs.
         // Skip if the provider is already registered (e.g., built-in Carrier gossip).
         if manifest.permissions.host_process && manifest.provides.is_some() {
-            // Skip if built-in Carrier already provides this (e.g., peer-provider → carrier-gossip)
-            if name == "peer-provider" && self.provider_registry.is_some() {
-                tracing::debug!("peer-provider handled by built-in Carrier");
-                return Ok((String::new(), 0));
-            }
             return self
-                .launch_carrier_service(name, &capsule_dir, &manifest, config)
+                .launch_carrier_service(name, &capsule_dir, config)
                 .await;
         }
 
@@ -1117,7 +1101,7 @@ impl Supervisor {
 
         // Start the VM (after bridge socket is listening)
         let mut vm = RunningVm::new(vm_config, manifest, socket_path);
-        vm.start(&self.crosvm_config.crosvm_bin)
+        vm.start(&self.crosvm_config.crosvm_bin, &self.data_dir)
             .await
             .map_err(|e| anyhow::anyhow!("VM boot failed for '{}': {}", name, e))?;
 
@@ -1169,16 +1153,18 @@ impl Supervisor {
         &self,
         name: &str,
         capsule_dir: &Path,
-        manifest: &elastos_common::CapsuleManifest,
         config: serde_json::Value,
     ) -> Result<(String, u32)> {
-        let binary_path = Self::find_carrier_binary(name, capsule_dir).ok_or_else(|| {
-            anyhow::anyhow!(
-                "carrier service binary for '{}' not found. Build with: \
-                     cd capsules/{} && cargo build --release",
-                name,
-                name
-            )
+        crate::setup::admit_installed_release_capsule(&self.data_dir, name, capsule_dir).await?;
+        let manifest = Self::read_capsule_manifest(name, capsule_dir).await?;
+        anyhow::ensure!(
+            manifest.agent.is_none()
+                && manifest.permissions.host_process
+                && manifest.provides.is_some(),
+            "capsule '{name}' does not declare a carrier service"
+        );
+        let binary_path = Self::find_carrier_binary(name, capsule_dir).with_context(|| {
+            format!("carrier service binary for '{name}' is missing from its signed capsule")
         })?;
         self.verify_carrier_service_binary(name, capsule_dir, &binary_path)?;
 
@@ -1202,12 +1188,17 @@ impl Supervisor {
             name: name.to_string(),
             instance: handle.to_string(),
         };
+        let service_path = binary_path.clone();
+        let service_data = self.data_dir.clone();
+        let service_name = name.to_string();
         // Register provider route using CarrierServiceProvider
         let provider_route = self
             .register_provider_route(&claim_owner, provides.as_deref(), |scheme| {
                 Arc::new(CarrierServiceProvider::new(
                     scheme,
-                    binary_path.display().to_string(),
+                    service_path,
+                    service_data,
+                    service_name,
                     env_vars,
                     config,
                 ))
@@ -1240,23 +1231,10 @@ impl Supervisor {
         Ok((handle, cid))
     }
 
-    /// Search for a carrier service binary in common locations.
+    /// Carrier binaries live at the root of their installed capsule.
     fn find_carrier_binary(name: &str, capsule_dir: &Path) -> Option<PathBuf> {
-        // 1. Raw binary in artifact dir (placed by build-rootfs.sh)
-        let in_artifact = capsule_dir.join(name);
-        if in_artifact.is_file() {
-            return Some(in_artifact);
-        }
-
-        // 2. Workspace build output (development)
-        // capsule_dir is typically ~/.local/share/elastos/capsules/<name>/
-        // but source capsules may have cargo target dirs
-        let target_release = capsule_dir.join("target/release").join(name);
-        if target_release.is_file() {
-            return Some(target_release);
-        }
-
-        None
+        let binary = capsule_dir.join(name);
+        binary.is_file().then_some(binary)
     }
 
     /// Stop a running capsule.
@@ -1428,6 +1406,7 @@ impl Supervisor {
                     .as_deref()
                     .or(component.install_path.as_deref())
                     .with_context(|| format!("no install_path for '{name}'"))?;
+                crate::setup::refuse_unsafe_install_path(name, install_path)?;
                 Ok((platform_info.clone(), self.data_dir.join(install_path)))
             };
 
@@ -1555,10 +1534,14 @@ fn cached_capsule_matches(dir: &Path, entry: &CapsuleEntry) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::setup::{Component, PlatformInfo};
+    use crate::setup::release_closure_tests::{
+        install_supervisor_capsules, supervisor_carrier_manifest, supervisor_manifest,
+    };
+    use crate::setup::{Component, PlatformInfo, CACHED_ARTIFACT_SHA_FILE};
     use base64::Engine as _;
     use elastos_runtime::provider::{
-        Provider, ProviderError, ProviderRegistry, ResourceRequest, ResourceResponse,
+        Provider, ProviderError, ProviderRegistry, ResourceAction, ResourceRequest,
+        ResourceResponse,
     };
     use sha2::Digest;
     use std::sync::{
@@ -1818,48 +1801,9 @@ mod tests {
     async fn test_launch_capsule_rejects_principal_for_provider_role() {
         let temp = tempfile::tempdir().unwrap();
         let data_dir = temp.path();
-        let capsule_dir = data_dir.join("capsules/provider-test");
-        std::fs::create_dir_all(&capsule_dir).unwrap();
-        std::fs::write(capsule_dir.join(CACHED_CID_FILE), "bafy-provider-test\n").unwrap();
-        std::fs::write(
-            capsule_dir.join("capsule.json"),
-            serde_json::json!({
-                "schema": "elastos.capsule/v1",
-                "name": "provider-test",
-                "version": "0.1.0",
-                "role": "provider",
-                "type": "microvm",
-                "entrypoint": "rootfs.ext4",
-                "provides": "elastos://provider-test/*"
-            })
-            .to_string(),
-        )
-        .unwrap();
-
-        let mut capsules = std::collections::HashMap::new();
-        capsules.insert(
-            "provider-test".to_string(),
-            CapsuleEntry {
-                extra: Default::default(),
-                cid: "bafy-provider-test".to_string(),
-                sha256: String::new(),
-                size: 0,
-                repository: None,
-                platforms: vec![],
-            },
-        );
-
-        let supervisor = Supervisor::new(
-            data_dir.to_path_buf(),
-            ComponentsManifest {
-                extra: Default::default(),
-                model_catalog: None,
-                collaboration_network: None,
-                external: std::collections::HashMap::new(),
-                capsules,
-                profiles: std::collections::HashMap::new(),
-            },
-        );
+        let manifest = supervisor_manifest("provider-test", "provider");
+        let registry = install_supervisor_capsules(data_dir, &[manifest], None);
+        let supervisor = Supervisor::new(data_dir.to_path_buf(), registry);
 
         let err = supervisor
             .launch_capsule(
@@ -1886,48 +1830,10 @@ mod tests {
     async fn a_vm_manifest_that_declares_an_agent_launches_no_vm() {
         let temp = tempfile::tempdir().unwrap();
         let data_dir = temp.path();
-        let capsule_dir = data_dir.join("capsules/agent-vm-test");
-        std::fs::create_dir_all(&capsule_dir).unwrap();
-        std::fs::write(capsule_dir.join(CACHED_CID_FILE), "bafy-agent-vm-test\n").unwrap();
-        std::fs::write(
-            capsule_dir.join("capsule.json"),
-            serde_json::json!({
-                "schema": "elastos.capsule/v1",
-                "name": "agent-vm-test",
-                "version": "0.1.0",
-                "role": "app",
-                "type": "microvm",
-                "entrypoint": "rootfs.ext4",
-                "agent": {"kind": "agent"}
-            })
-            .to_string(),
-        )
-        .unwrap();
-
-        let mut capsules = std::collections::HashMap::new();
-        capsules.insert(
-            "agent-vm-test".to_string(),
-            CapsuleEntry {
-                extra: Default::default(),
-                cid: "bafy-agent-vm-test".to_string(),
-                sha256: String::new(),
-                size: 0,
-                repository: None,
-                platforms: vec![],
-            },
-        );
-
-        let supervisor = Supervisor::new(
-            data_dir.to_path_buf(),
-            ComponentsManifest {
-                extra: Default::default(),
-                model_catalog: None,
-                collaboration_network: None,
-                external: std::collections::HashMap::new(),
-                capsules,
-                profiles: std::collections::HashMap::new(),
-            },
-        );
+        let mut manifest = supervisor_manifest("agent-vm-test", "app");
+        manifest["agent"] = serde_json::json!({"kind": "agent"});
+        let registry = install_supervisor_capsules(data_dir, &[manifest], None);
+        let supervisor = Supervisor::new(data_dir.to_path_buf(), registry);
 
         let err = supervisor
             .launch_capsule(
@@ -1961,46 +1867,9 @@ mod tests {
     async fn r6_2b_a_person_launch_with_an_agent_shaped_payload_reaches_the_microvm_gate() {
         let temp = tempfile::tempdir().unwrap();
         let data_dir = temp.path();
-        let capsule_dir = data_dir.join("capsules/plain-vm-test");
-        std::fs::create_dir_all(&capsule_dir).unwrap();
-        std::fs::write(capsule_dir.join(CACHED_CID_FILE), "bafy-plain-vm-test\n").unwrap();
-        std::fs::write(
-            capsule_dir.join("capsule.json"),
-            serde_json::json!({
-                "schema": "elastos.capsule/v1",
-                "name": "plain-vm-test",
-                "version": "0.1.0",
-                "role": "app",
-                "type": "microvm",
-                "entrypoint": "rootfs.ext4"
-            })
-            .to_string(),
-        )
-        .unwrap();
-
-        let mut capsules = std::collections::HashMap::new();
-        capsules.insert(
-            "plain-vm-test".to_string(),
-            CapsuleEntry {
-                extra: Default::default(),
-                cid: "bafy-plain-vm-test".to_string(),
-                sha256: String::new(),
-                size: 0,
-                repository: None,
-                platforms: vec![],
-            },
-        );
-        let supervisor = Supervisor::new(
-            data_dir.to_path_buf(),
-            ComponentsManifest {
-                extra: Default::default(),
-                model_catalog: None,
-                collaboration_network: None,
-                external: std::collections::HashMap::new(),
-                capsules,
-                profiles: std::collections::HashMap::new(),
-            },
-        );
+        let manifest = supervisor_manifest("plain-vm-test", "app");
+        let registry = install_supervisor_capsules(data_dir, &[manifest], None);
+        let supervisor = Supervisor::new(data_dir.to_path_buf(), registry);
 
         let agent = "agent:v2:0123456789abcdef0123456789abcdef";
         assert!(crate::auth::validate_agent_id(agent).is_ok());
@@ -2350,6 +2219,413 @@ mod tests {
         );
     }
 
+    pub(super) struct SchemeAnswerProvider;
+
+    #[async_trait::async_trait]
+    impl Provider for SchemeAnswerProvider {
+        async fn handle(
+            &self,
+            _request: ResourceRequest,
+        ) -> Result<ResourceResponse, ProviderError> {
+            Ok(ResourceResponse::Data(b"first".to_vec()))
+        }
+
+        fn schemes(&self) -> Vec<&'static str> {
+            vec!["http"]
+        }
+
+        fn name(&self) -> &'static str {
+            "first-provider"
+        }
+    }
+
+    /// The claim owner `host_process_capsule(handle, ..)` records, so a stop
+    /// withdraws exactly the route this owner claimed.
+    fn route_owner(handle: &str) -> ClaimOwner {
+        ClaimOwner::Capsule {
+            name: "fixture".into(),
+            instance: handle.to_string(),
+        }
+    }
+
+    fn vm_route_provider(scheme: String) -> Arc<dyn Provider> {
+        Arc::new(VmCapsuleProvider::new(
+            scheme,
+            "127.0.0.1".into(),
+            VM_PROVIDER_PORT,
+            serde_json::Value::Null,
+        ))
+    }
+
+    fn carrier_route_provider(scheme: String) -> Arc<dyn Provider> {
+        Arc::new(CarrierServiceProvider::new(
+            scheme,
+            "/unused".into(),
+            "/unused".into(),
+            "fixture".into(),
+            vec![],
+            serde_json::Value::Null,
+        ))
+    }
+
+    // P2-10: a held scheme is refused as an error (the launch fails closed),
+    // where upstream 2.0.2 returned no route and launched without one.
+    #[tokio::test]
+    async fn scheme_route_vm_route_leaves_a_held_scheme_with_its_holder() {
+        require_vm_provider_bridge();
+        let registry = Arc::new(ProviderRegistry::new());
+        let first: Arc<dyn Provider> = Arc::new(SchemeAnswerProvider);
+        provider_claims::replace_builtin(&registry, "test", first.clone())
+            .await
+            .unwrap();
+        let mut supervisor = make_test_supervisor();
+        supervisor.set_provider_registry(registry.clone());
+
+        let error = supervisor
+            .register_provider_route(
+                &route_owner("capsule-a"),
+                Some("http://*"),
+                vm_route_provider,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("http"), "{error}");
+        assert!(Arc::ptr_eq(&registry.get("http").await.unwrap(), &first));
+        assert!(matches!(
+            registry.route("http://item", "capsule", ResourceAction::Read, None).await,
+            Ok(ResourceResponse::Data(data)) if data == b"first"
+        ));
+        // The same arm registers the scheme once nobody holds it, so the
+        // refusal above came from the held scheme and not from a skipped arm.
+        // (localhost, upstream's free scheme here, is reserved for capsules.)
+        provider_claims::unregister(&registry, &ClaimOwner::Builtin("test"), "http")
+            .await
+            .unwrap();
+        assert_eq!(
+            supervisor
+                .register_provider_route(
+                    &route_owner("capsule-a"),
+                    Some("http://*"),
+                    vm_route_provider
+                )
+                .await
+                .unwrap(),
+            Some(ProviderRoute::Scheme("http".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn scheme_route_carrier_route_leaves_a_held_scheme_with_its_holder() {
+        require_vm_provider_bridge();
+        let registry = Arc::new(ProviderRegistry::new());
+        let first: Arc<dyn Provider> = Arc::new(SchemeAnswerProvider);
+        provider_claims::replace_builtin(&registry, "test", first.clone())
+            .await
+            .unwrap();
+        let mut supervisor = make_test_supervisor();
+        supervisor.set_provider_registry(registry.clone());
+
+        let error = supervisor
+            .register_provider_route(
+                &route_owner("capsule-a"),
+                Some("http://*"),
+                carrier_route_provider,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("http"), "{error}");
+        assert!(Arc::ptr_eq(&registry.get("http").await.unwrap(), &first));
+        assert!(matches!(
+            registry.route("http://item", "capsule", ResourceAction::Read, None).await,
+            Ok(ResourceResponse::Data(data)) if data == b"first"
+        ));
+    }
+
+    #[tokio::test]
+    async fn scheme_route_keeps_the_first_holder() {
+        require_vm_provider_bridge();
+        let registry = Arc::new(ProviderRegistry::new());
+        let mut supervisor = make_test_supervisor();
+        supervisor.set_provider_registry(registry.clone());
+        let first_route = supervisor
+            .register_provider_route(
+                &route_owner("capsule-a"),
+                Some("http://*"),
+                carrier_route_provider,
+            )
+            .await
+            .unwrap();
+        assert_eq!(first_route, Some(ProviderRoute::Scheme("http".into())));
+        let first = registry.get("http").await.unwrap();
+
+        assert!(supervisor
+            .register_provider_route(
+                &route_owner("capsule-b"),
+                Some("http://*"),
+                carrier_route_provider,
+            )
+            .await
+            .is_err());
+        assert!(Arc::ptr_eq(&registry.get("http").await.unwrap(), &first));
+    }
+
+    #[tokio::test]
+    async fn scheme_route_stopped_capsule_registers_its_scheme_again() {
+        require_vm_provider_bridge();
+        let registry = Arc::new(ProviderRegistry::new());
+        let mut supervisor = make_test_supervisor();
+        supervisor.set_provider_registry(registry.clone());
+        let route = supervisor
+            .register_provider_route(
+                &route_owner("capsule-a"),
+                Some("http://*"),
+                carrier_route_provider,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        supervisor.running.write().await.insert(
+            "capsule-a".into(),
+            host_process_capsule("capsule-a", route.clone()),
+        );
+        supervisor.stop_capsule("capsule-a").await.unwrap();
+        assert!(registry.get("http").await.is_none());
+        assert_eq!(
+            supervisor
+                .register_provider_route(
+                    &route_owner("capsule-a"),
+                    Some("http://*"),
+                    carrier_route_provider,
+                )
+                .await
+                .unwrap(),
+            Some(route)
+        );
+    }
+
+    /// The scheme rows exercise the provider-route arms, which run only while
+    /// the VM provider bridge is on (`ELASTOS_VM_PROVIDER_BRIDGE`). Fail
+    /// rather than pass trivially when it is turned off.
+    fn require_vm_provider_bridge() {
+        assert!(
+            vm_provider_bridge_enabled(),
+            "ELASTOS_VM_PROVIDER_BRIDGE is off; the scheme route rows need it on"
+        );
+    }
+
+    // P2-10: a claim belongs to the running capsule instance. Upstream 2.0.2
+    // let a relaunch of the same capsule name replace its earlier provider
+    // while the earlier record stayed; here the relaunch (a new instance) is
+    // refused until the earlier instance stops, then serves the scheme.
+    #[tokio::test]
+    async fn scheme_route_relaunched_capsule_serves_its_scheme_again() {
+        require_vm_provider_bridge();
+        let registry = Arc::new(ProviderRegistry::new());
+        let mut supervisor = make_test_supervisor();
+        supervisor.set_provider_registry(registry.clone());
+        let route = supervisor
+            .register_provider_route(
+                &route_owner("capsule-a-1"),
+                Some("http://*"),
+                carrier_route_provider,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        // A host-process capsule stays recorded after its process exits.
+        supervisor.running.write().await.insert(
+            "capsule-a-1".into(),
+            host_process_capsule("capsule-a-1", route.clone()),
+        );
+        let first = registry.get("http").await.unwrap();
+
+        // The first holder keeps the scheme against another capsule.
+        assert!(supervisor
+            .register_provider_route(
+                &route_owner("capsule-b-1"),
+                Some("http://*"),
+                carrier_route_provider,
+            )
+            .await
+            .is_err());
+        assert!(Arc::ptr_eq(&registry.get("http").await.unwrap(), &first));
+
+        // The relaunch is a new instance: refused while the first holds it.
+        let relaunch = route_owner("capsule-a-2");
+        assert!(supervisor
+            .register_provider_route(&relaunch, Some("http://*"), carrier_route_provider)
+            .await
+            .is_err());
+        assert!(Arc::ptr_eq(&registry.get("http").await.unwrap(), &first));
+        assert_eq!(
+            supervisor.running.read().await["capsule-a-1"].provider_route,
+            Some(route.clone())
+        );
+
+        // Once the first instance stops, the relaunched capsule serves the
+        // scheme with its new provider.
+        supervisor.stop_capsule("capsule-a-1").await.unwrap();
+        assert_eq!(
+            supervisor
+                .register_provider_route(&relaunch, Some("http://*"), carrier_route_provider)
+                .await
+                .unwrap(),
+            Some(route)
+        );
+        let second = registry.get("http").await.unwrap();
+        assert!(!Arc::ptr_eq(&second, &first));
+    }
+
+    // Crash recovery: a VM instance that exited is reaped at the next
+    // supervisor request (every request, a launch included, reaps first),
+    // which withdraws its claim, so the relaunched instance claims the scheme.
+    #[tokio::test]
+    async fn scheme_route_relaunch_after_the_first_vm_exited_claims_the_scheme() {
+        require_vm_provider_bridge();
+        let registry = Arc::new(ProviderRegistry::new());
+        let mut supervisor = make_test_supervisor();
+        supervisor.set_provider_registry(registry.clone());
+        let route = supervisor
+            .register_provider_route(
+                &route_owner("vm-exited-1"),
+                Some("http://*"),
+                vm_route_provider,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        supervisor.running.write().await.insert(
+            "vm-exited-1".into(),
+            dead_vm_capsule("vm-exited-1", route.clone()),
+        );
+        let first = registry.get("http").await.unwrap();
+
+        let _ = supervisor
+            .handle_request(SupervisorRequest::CapsuleStatus {
+                handle: "absent".into(),
+            })
+            .await;
+        assert!(!supervisor.running.read().await.contains_key("vm-exited-1"));
+        assert!(registry.get("http").await.is_none());
+        assert_eq!(
+            supervisor
+                .register_provider_route(
+                    &route_owner("vm-exited-2"),
+                    Some("http://*"),
+                    vm_route_provider
+                )
+                .await
+                .unwrap(),
+            Some(route)
+        );
+        assert!(!Arc::ptr_eq(&registry.get("http").await.unwrap(), &first));
+    }
+
+    #[tokio::test]
+    async fn scheme_route_relaunch_preserves_replacement_holder() {
+        require_vm_provider_bridge();
+        for vm in [false, true] {
+            let registry = Arc::new(ProviderRegistry::new());
+            let mut supervisor = make_test_supervisor();
+            supervisor.set_provider_registry(registry.clone());
+            let earlier_owner = route_owner("capsule-a-1");
+            let route = supervisor
+                .register_provider_route(&earlier_owner, Some("http://*"), carrier_route_provider)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut earlier = host_process_capsule("capsule-a-1", route);
+            earlier.name = "capsule-a".to_string();
+            supervisor
+                .running
+                .write()
+                .await
+                .insert("capsule-a-1".into(), earlier);
+            // The earlier claim is withdrawn and another holder takes the
+            // scheme; even the earlier owner cannot take it back.
+            provider_claims::unregister(&registry, &earlier_owner, "http")
+                .await
+                .unwrap();
+            let holder: Arc<dyn Provider> = Arc::new(SchemeAnswerProvider);
+            provider_claims::replace_builtin(&registry, "test", holder.clone())
+                .await
+                .unwrap();
+            let make_provider: fn(String) -> Arc<dyn Provider> = if vm {
+                vm_route_provider
+            } else {
+                carrier_route_provider
+            };
+            assert!(supervisor
+                .register_provider_route(&earlier_owner, Some("http://*"), make_provider)
+                .await
+                .is_err());
+            assert!(Arc::ptr_eq(&registry.get("http").await.unwrap(), &holder));
+        }
+    }
+
+    #[tokio::test]
+    async fn scheme_route_stop_releases_provider_instance() {
+        require_vm_provider_bridge();
+        let registry = Arc::new(ProviderRegistry::new());
+        let mut supervisor = make_test_supervisor();
+        supervisor.set_provider_registry(registry.clone());
+        let route = supervisor
+            .register_provider_route(
+                &route_owner("capsule-a"),
+                Some("http://*"),
+                carrier_route_provider,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let provider = Arc::downgrade(&registry.get("http").await.unwrap());
+        supervisor
+            .running
+            .write()
+            .await
+            .insert("capsule-a".into(), host_process_capsule("capsule-a", route));
+        supervisor.stop_capsule("capsule-a").await.unwrap();
+        assert!(provider.upgrade().is_none());
+    }
+
+    #[tokio::test]
+    async fn scheme_route_subprovider_route_keeps_its_refusal() {
+        require_vm_provider_bridge();
+        let registry = Arc::new(ProviderRegistry::new());
+        let mut supervisor = make_test_supervisor();
+        supervisor.set_provider_registry(registry.clone());
+        let first_route = supervisor
+            .register_provider_route(
+                &route_owner("capsule-a"),
+                Some("elastos://storage/*"),
+                vm_route_provider,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            first_route,
+            Some(ProviderRoute::SubProvider("storage".into()))
+        );
+        let first = registry
+            .registration_for_uri("elastos://storage/item")
+            .await;
+        assert!(first.is_some());
+        assert!(supervisor
+            .register_provider_route(
+                &route_owner("capsule-b"),
+                Some("elastos://storage/*"),
+                vm_route_provider,
+            )
+            .await
+            .is_err());
+        assert_eq!(
+            registry
+                .registration_for_uri("elastos://storage/item")
+                .await,
+            first
+        );
+    }
+
     #[test]
     fn test_empty_sha256_is_rejected() {
         // Integrity enforcement: empty sha256 must not be accepted.
@@ -2584,11 +2860,11 @@ mod tests {
         );
     }
 
-    /// The supervisor's launch of a capsule it already holds stops at its
-    /// manifest parse when the manifest pins a requirement. The serde text is
+    /// The supervisor's ordinary manifest loader rejects a CID-pinned requirement.
+    /// The serde text is
     /// under the context line, so the whole chain is read (`{:#}`).
     #[tokio::test]
-    async fn the_supervisors_launch_stops_at_its_manifest_parse_for_a_pinned_requirement() {
+    async fn the_supervisor_manifest_loader_rejects_a_pinned_requirement() {
         use crate::runtime::tests::{write_fixture_capsule, PINNED_MANIFEST};
         let temp = tempfile::tempdir().unwrap();
         let capsule_dir = write_fixture_capsule(&temp.path().join("capsules"), PINNED_MANIFEST);
@@ -2617,13 +2893,7 @@ mod tests {
             },
         );
         let error = supervisor
-            .launch_capsule(
-                "pinned-fixture",
-                serde_json::json!({}),
-                false,
-                Vec::new(),
-                None,
-            )
+            .load_capsule_manifest("pinned-fixture")
             .await
             .unwrap_err();
         let chain = format!("{error:#}");
@@ -2911,101 +3181,102 @@ mod tests {
             .contains("not available on linux-arm64"));
     }
 
-    #[test]
-    fn test_verify_carrier_service_binary_accepts_matching_capsule_artifact_metadata() {
-        let temp = tempfile::tempdir().unwrap();
-        let data_dir = temp.path();
-        let capsule_dir = data_dir.join("capsules/carrier-service");
-        std::fs::create_dir_all(&capsule_dir).unwrap();
-        std::fs::write(capsule_dir.join("carrier-service"), b"carrier-service").unwrap();
-        std::fs::write(capsule_dir.join(CACHED_CID_FILE), "bafy-test-cid\n").unwrap();
-        std::fs::write(
-            capsule_dir.join(CACHED_ARTIFACT_SHA_FILE),
-            "sha256:test-artifact\n",
-        )
-        .unwrap();
-
-        let mut capsules = std::collections::HashMap::new();
-        capsules.insert(
-            "carrier-service".to_string(),
-            CapsuleEntry {
-                extra: Default::default(),
-                cid: "bafy-test-cid".to_string(),
-                sha256: "test-artifact".to_string(),
-                size: 0,
-                repository: None,
-                platforms: vec![],
-            },
-        );
-
-        let supervisor = Supervisor::new(
-            data_dir.to_path_buf(),
-            ComponentsManifest {
-                extra: Default::default(),
-                model_catalog: None,
-                collaboration_network: None,
-                external: std::collections::HashMap::new(),
-                capsules,
-                profiles: std::collections::HashMap::new(),
-            },
-        );
-
-        supervisor
-            .verify_carrier_service_binary(
-                "carrier-service",
-                &capsule_dir,
-                &capsule_dir.join("carrier-service"),
-            )
-            .unwrap();
+    #[tokio::test]
+    async fn supervisor_refuses_capsules_before_start_or_route_registration() {
+        for carrier in [false, true] {
+            for (change, code) in [
+                ("unsigned", "bundle_unsigned"),
+                ("byte", "bundle_cid_mismatch"),
+                ("requirement", "bundle_requirement_unpinned"),
+                ("publisher", "bundle_signature_not_accepted"),
+                ("receipt", "bundle_cid_mismatch"),
+            ] {
+                let temp = tempfile::tempdir().unwrap();
+                let data = temp.path();
+                let name = "launch-fixture";
+                let dir = data.join("capsules").join(name);
+                let mut manifest = if carrier {
+                    supervisor_carrier_manifest(name)
+                } else {
+                    supervisor_manifest(name, "app")
+                };
+                if change == "requirement" {
+                    manifest["requires"] =
+                        serde_json::json!([{"name":"missing", "kind":"capsule"}]);
+                }
+                let script = b"#!/bin/sh\nexit 0\n";
+                let components = install_supervisor_capsules(
+                    data,
+                    &[manifest],
+                    carrier.then_some(script.as_slice()),
+                );
+                match change {
+                    "unsigned" => std::fs::remove_file(data.join("sources.json")).unwrap(),
+                    "byte" => {
+                        let path = dir.join(if carrier { name } else { "rootfs.ext4" });
+                        let mut bytes = std::fs::read(&path).unwrap();
+                        bytes[0] ^= 1;
+                        std::fs::write(path, bytes).unwrap();
+                    }
+                    "publisher" => {
+                        let cid = crate::stage_cmd::bundle_cid(&dir).unwrap();
+                        let sign = crate::bundle_admission::bundle_signature_path(
+                            data,
+                            &cid.parse().unwrap(),
+                        );
+                        std::fs::create_dir_all(sign.parent().unwrap()).unwrap();
+                        let wrong = ed25519_dalek::SigningKey::from_bytes(&[0x72; 32]);
+                        std::fs::write(sign, crate::bundle_admission::tests::signed(&cid, &wrong))
+                            .unwrap();
+                    }
+                    "receipt" => {
+                        std::fs::write(dir.join(CACHED_CID_FILE), "stale-receipt\n").unwrap()
+                    }
+                    _ => {}
+                }
+                let registry = Arc::new(ProviderRegistry::new());
+                let mut supervisor = Supervisor::new(data.to_path_buf(), components);
+                supervisor.set_provider_registry(registry.clone());
+                let error = supervisor
+                    .launch_capsule(name, serde_json::json!({}), false, Vec::new(), None)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    error.to_string().contains(code),
+                    "{carrier}/{change}: {error:#}"
+                );
+                assert!(supervisor.running.read().await.is_empty());
+                assert!(!supervisor
+                    .crosvm_config
+                    .rootfs_cache_dir
+                    .join("overlays")
+                    .exists());
+                assert!(registry.sub_provider_schemes().await.is_empty());
+            }
+        }
     }
 
     #[test]
-    fn test_verify_carrier_service_binary_rejects_cached_cid_mismatch() {
+    fn verify_carrier_service_binary_checks_signed_bytes_not_receipts() {
         let temp = tempfile::tempdir().unwrap();
-        let data_dir = temp.path();
-        let capsule_dir = data_dir.join("capsules/carrier-service");
-        std::fs::create_dir_all(&capsule_dir).unwrap();
-        std::fs::write(capsule_dir.join("carrier-service"), b"carrier-service").unwrap();
-        std::fs::write(capsule_dir.join(CACHED_CID_FILE), "bafy-wrong-cid\n").unwrap();
-        std::fs::write(
-            capsule_dir.join(CACHED_ARTIFACT_SHA_FILE),
-            "sha256:test-artifact\n",
-        )
-        .unwrap();
-
-        let mut capsules = std::collections::HashMap::new();
-        capsules.insert(
-            "carrier-service".to_string(),
-            CapsuleEntry {
-                extra: Default::default(),
-                cid: "bafy-test-cid".to_string(),
-                sha256: "test-artifact".to_string(),
-                size: 0,
-                repository: None,
-                platforms: vec![],
-            },
+        let data = temp.path();
+        let name = "carrier-service";
+        let capsule_dir = data.join("capsules").join(name);
+        let binary = capsule_dir.join(name);
+        let registry = install_supervisor_capsules(
+            data,
+            &[supervisor_carrier_manifest(name)],
+            Some(b"fixture service"),
         );
-
-        let supervisor = Supervisor::new(
-            data_dir.to_path_buf(),
-            ComponentsManifest {
-                extra: Default::default(),
-                model_catalog: None,
-                collaboration_network: None,
-                external: std::collections::HashMap::new(),
-                capsules,
-                profiles: std::collections::HashMap::new(),
-            },
-        );
-
-        let err = supervisor
-            .verify_carrier_service_binary(
-                "carrier-service",
-                &capsule_dir,
-                &capsule_dir.join("carrier-service"),
-            )
+        let supervisor = Supervisor::new(data.to_path_buf(), registry);
+        supervisor
+            .verify_carrier_service_binary(name, &capsule_dir, &binary)
+            .unwrap();
+        std::fs::write(&binary, b"fixture ServicE").unwrap();
+        let error = supervisor
+            .verify_carrier_service_binary(name, &capsule_dir, &binary)
             .unwrap_err();
-        assert!(err.to_string().contains("cached CID mismatch"));
+        assert!(format!("{error:#}").contains("differs"), "{error:#}");
     }
 
     #[tokio::test]
@@ -3087,25 +3358,305 @@ mod tests {
         assert_eq!(serving.await.unwrap(), 0);
     }
 
+    /// A pre-records Home still has a registry capsule and a cache whose
+    /// `.elastos-cid` and `.elastos-artifact-sha256` match that registry.
+    /// The bytes under those receipts are not the signed archive. Ensure,
+    /// launch, the launch plan, and the shell requests all refuse that
+    /// capsule by name and leave the cache where it was.
+    #[tokio::test]
+    async fn a_pre_records_home_refuses_a_cached_legacy_capsule_with_intact_receipts() {
+        let name = "legacy-carrier";
+        let cid = TEST_SUPERVISOR_CID;
+        let sha = "ab".repeat(32);
+        let mut home = crate::installed_release::tests::Fixture::new();
+        std::fs::write(
+            home.data.join("components.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schema": "elastos.components/v1",
+                "external": {},
+                "capsules": {name: {"cid": cid, "sha256": sha, "size": 1}},
+                "profiles": {}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        home.bind_components();
+        let release = std::fs::read(elastos_common::localhost::publisher_release_manifest_path(
+            &home.data,
+        ))
+        .unwrap();
+        let envelope: serde_json::Value = serde_json::from_slice(&release).unwrap();
+        assert!(
+            envelope["payload"].get("capsule_records").is_none(),
+            "a pre-records release listed capsule records"
+        );
+
+        let cache = home.data.join("capsules").join(name);
+        std::fs::create_dir_all(&cache).unwrap();
+        let capsule_json = serde_json::to_vec(&serde_json::json!({
+            "schema": "elastos.capsule/v1",
+            "name": name,
+            "version": "0.1.0",
+            "role": "provider",
+            "type": "microvm",
+            "entrypoint": "rootfs.ext4",
+            "provides": "elastos://legacy/*",
+            "permissions": {"host_process": true}
+        }))
+        .unwrap();
+        let tampered = b"tampered payload under intact receipts";
+        std::fs::write(cache.join("capsule.json"), &capsule_json).unwrap();
+        std::fs::write(cache.join(name), b"tampered-carrier-binary").unwrap();
+        std::fs::write(cache.join("payload.bin"), tampered).unwrap();
+        std::fs::write(cache.join(CACHED_CID_FILE), format!("{cid}\n")).unwrap();
+        std::fs::write(cache.join(CACHED_ARTIFACT_SHA_FILE), format!("{sha}\n")).unwrap();
+        let registry: ComponentsManifest =
+            serde_json::from_slice(&std::fs::read(home.data.join("components.json")).unwrap())
+                .unwrap();
+        let supervisor = Supervisor::new(home.data.clone(), registry);
+
+        let refuse = |error: anyhow::Error| {
+            assert!(
+                error.is::<crate::capsule_record::UpdateRequired>(),
+                "{error:#}"
+            );
+            let text = format!("{error:#}");
+            assert!(
+                text.contains("capsule 'legacy-carrier': ")
+                    && text.contains(
+                        "update required: this Home's release predates signed capsule records"
+                    ),
+                "{text}"
+            );
+        };
+        refuse(supervisor.ensure_capsule(name).await.unwrap_err());
+        refuse(supervisor.load_capsule_manifest(name).await.unwrap_err());
+        refuse(supervisor.resolve_launch_plan(name).await.unwrap_err());
+        refuse(
+            supervisor
+                .launch_capsule(name, serde_json::json!({}), false, Vec::new(), None)
+                .await
+                .unwrap_err(),
+        );
+
+        for request in [
+            SupervisorRequest::EnsureCapsule { name: name.into() },
+            SupervisorRequest::LaunchCapsule {
+                name: name.into(),
+                guest_payload: serde_json::json!({}),
+                interactive: false,
+                capsule_args: Vec::new(),
+                principal_id: None,
+            },
+        ] {
+            let response = supervisor.handle_request(request).await;
+            assert_eq!(response.status, "error");
+            let text = response.error.unwrap_or_default();
+            assert!(
+                text.contains("capsule 'legacy-carrier': ")
+                    && text.contains(
+                        "update required: this Home's release predates signed capsule records"
+                    ),
+                "{text}"
+            );
+            assert!(response.handle.is_none() && response.path.is_none());
+        }
+        assert!(supervisor.running.read().await.is_empty());
+        assert_eq!(
+            std::fs::read(cache.join("capsule.json")).unwrap(),
+            capsule_json
+        );
+        assert_eq!(
+            std::fs::read(cache.join(name)).unwrap(),
+            b"tampered-carrier-binary"
+        );
+        assert_eq!(std::fs::read(cache.join("payload.bin")).unwrap(), tampered);
+        assert_eq!(
+            std::fs::read_to_string(cache.join(CACHED_CID_FILE))
+                .unwrap()
+                .trim(),
+            cid
+        );
+        assert_eq!(
+            std::fs::read_to_string(cache.join(CACHED_ARTIFACT_SHA_FILE))
+                .unwrap()
+                .trim(),
+            sha
+        );
+    }
+
+    /// A registry names an external tool's install path outside the support
+    /// folders. The download refuses it by name; a file already there is not
+    /// taken as the installed tool, and nothing is written.
+    #[tokio::test]
+    async fn download_external_refuses_an_install_path_outside_the_support_folders() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().canonicalize().unwrap();
+        let data = base.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let absolute = base.join("absolute-escape");
+        for install_path in ["../escape", absolute.to_str().unwrap()] {
+            let target = data.join(install_path);
+            std::fs::write(&target, b"outside").unwrap();
+            let registry: ComponentsManifest = serde_json::from_value(serde_json::json!({
+                "external": {"tool": {"platforms": {"*": {
+                    "release_path": "tool", "install_path": install_path,
+                    "checksum": format!("sha256:{}", "a".repeat(64))
+                }}}},
+                "capsules": {}, "profiles": {}
+            }))
+            .unwrap();
+            let supervisor = Supervisor::new(data.clone(), registry);
+            let error = supervisor
+                .download_external("tool", "linux-amd64")
+                .await
+                .expect_err("the supervisor took a tool outside the support folders");
+            let text = format!("{error:#}");
+            assert!(
+                text.contains(&format!("tool install path {install_path} is refused"))
+                    && text.contains("unsafe release support path"),
+                "{text}"
+            );
+            assert_eq!(std::fs::read(&target).unwrap(), b"outside");
+            assert_eq!(std::fs::read_dir(&data).unwrap().count(), 0);
+        }
+    }
+
+    /// A registry names a whole support folder or the model catalogue as an
+    /// external tool's install path. The download refuses it by name: the
+    /// catalogue is not taken as the installed tool, and the catalogue, the
+    /// capsules folder and the binaries are kept.
+    #[tokio::test]
+    async fn download_external_refuses_a_support_folder_or_the_catalogue_by_name() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().canonicalize().unwrap().join("data");
+        std::fs::create_dir_all(data.join("capsules")).unwrap();
+        std::fs::create_dir_all(data.join("bin")).unwrap();
+        std::fs::write(data.join("model-catalog.json"), b"catalog").unwrap();
+        std::fs::write(data.join("capsules/install-cids.json"), b"{}").unwrap();
+        std::fs::write(data.join("bin/kept"), b"kept").unwrap();
+        let kept = || {
+            (
+                std::fs::read(data.join("model-catalog.json")).unwrap(),
+                std::fs::read(data.join("capsules/install-cids.json")).unwrap(),
+                std::fs::read(data.join("bin/kept")).unwrap(),
+                std::fs::read_dir(&data).unwrap().count(),
+            )
+        };
+        let before = kept();
+        for install_path in ["model-catalog.json", "capsules", "bin"] {
+            let registry: ComponentsManifest = serde_json::from_value(serde_json::json!({
+                "external": {"tool": {"platforms": {"*": {
+                    "release_path": "tool", "install_path": install_path,
+                    "checksum": format!("sha256:{}", "a".repeat(64))
+                }}}},
+                "capsules": {}, "profiles": {}
+            }))
+            .unwrap();
+            let supervisor = Supervisor::new(data.clone(), registry);
+            let error = supervisor
+                .download_external("tool", "linux-amd64")
+                .await
+                .expect_err("the supervisor took a whole support folder or the catalogue");
+            let text = format!("{error:#}");
+            assert!(
+                text.contains(&format!("tool install path {install_path} is refused"))
+                    && text.contains("unsafe release support path"),
+                "{text}"
+            );
+            assert_eq!(kept(), before, "{install_path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_legacy_registry_install_refuses_an_explicit_cid_with_no_store_slot() {
+        use sha2::Digest;
+        let manifest = serde_json::json!({
+            "schema": "elastos.capsule/v1",
+            "name": "fixture-app",
+            "version": "0.1.0",
+            "role": "content",
+            "type": "data",
+            "projections": ["content"],
+            "entrypoint": "payload.bin",
+            "requires": [{
+                "name": "missing",
+                "kind": "capsule",
+                "cid": crate::bundle_admission::tests::CID_A
+            }]
+        });
+        let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+        let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let mut builder = tar::Builder::new(encoder);
+        for (name, bytes) in [
+            ("capsule.json", manifest_bytes.as_slice()),
+            ("payload.bin", &b"app"[..]),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append_data(&mut header, name, bytes).unwrap();
+        }
+        let archive = builder.into_inner().unwrap().finish().unwrap();
+        let entry: CapsuleEntry = serde_json::from_value(serde_json::json!({
+            "cid": TEST_SUPERVISOR_CID,
+            "size": archive.len(),
+            "sha256": hex::encode(sha2::Sha256::digest(&archive)),
+        }))
+        .unwrap();
+        let data = tempfile::tempdir().unwrap().keep();
+        let registry = ComponentsManifest {
+            extra: Default::default(),
+            model_catalog: None,
+            collaboration_network: None,
+            external: std::collections::HashMap::new(),
+            capsules: std::collections::HashMap::from([("fixture-app".to_string(), entry)]),
+            profiles: std::collections::HashMap::new(),
+        };
+        let cache = data.join("capsules/fixture-app");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("capsule.json"), b"previous").unwrap();
+        let provider = registry_with_content_provider(serde_json::json!({
+            "status": "ok",
+            "data": {"data": base64::engine::general_purpose::STANDARD.encode(&archive)}
+        }))
+        .await;
+        let mut supervisor = Supervisor::new(data, registry);
+        supervisor.set_provider_registry(provider);
+        let error = supervisor.ensure_capsule("fixture-app").await.unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("store holds no bundle"), "{text}");
+        assert_eq!(
+            std::fs::read(cache.join("capsule.json")).unwrap(),
+            b"previous"
+        );
+    }
+
     #[tokio::test]
     async fn capsule_refresh_keeps_the_old_cache_until_new_bytes_verify() {
         use sha2::Digest;
+        let manifest = br#"{"schema":"elastos.capsule/v1","name":"fixture-app","version":"0.1.0","role":"content","type":"data","projections":["content"],"entrypoint":"payload.bin"}"#;
         let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         let mut builder = tar::Builder::new(encoder);
-        let mut header = tar::Header::new_gnu();
-        header.set_size(2);
-        header.set_mode(0o644);
-        header.set_cksum();
-        builder
-            .append_data(&mut header, "capsule.json", &b"{}"[..])
-            .unwrap();
+        for (name, bytes) in [
+            ("capsule.json", &manifest[..]),
+            ("payload.bin", &b"payload"[..]),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append_data(&mut header, name, bytes).unwrap();
+        }
         let archive = builder.into_inner().unwrap().finish().unwrap();
         let entry: CapsuleEntry = serde_json::from_value(serde_json::json!({
             "cid": TEST_SUPERVISOR_CID, "size": archive.len(),
             "sha256": hex::encode(sha2::Sha256::digest(&archive)),
         }))
         .unwrap();
-        let data = tempfile::tempdir().unwrap().keep();
+        let kept = tempfile::tempdir().unwrap();
+        let data = kept.path();
         let registry = ComponentsManifest {
             extra: Default::default(),
             model_catalog: None,
@@ -3124,7 +3675,7 @@ mod tests {
                 "data": {"data": base64::engine::general_purpose::STANDARD.encode(&served)}
             }))
             .await;
-            let mut supervisor = Supervisor::new(data.clone(), registry.clone());
+            let mut supervisor = Supervisor::new(data.to_path_buf(), registry.clone());
             supervisor.set_provider_registry(provider);
             let result = supervisor.ensure_capsule("fixture-app").await;
             assert_eq!(result.is_ok(), accepted, "{result:?}");
@@ -3132,7 +3683,7 @@ mod tests {
             assert_eq!(
                 installed,
                 if accepted {
-                    &b"{}"[..]
+                    &manifest[..]
                 } else {
                     &b"previous"[..]
                 }
@@ -3220,6 +3771,18 @@ mod tests {
 #[cfg(test)]
 mod claim_lifecycle_tests {
     use super::*;
+    use crate::setup::release_closure_tests::{
+        install_supervisor_capsules, supervisor_carrier_manifest,
+    };
+
+    fn signed_carrier(home: &Path, registry: Arc<ProviderRegistry>) -> Supervisor {
+        let manifest = supervisor_carrier_manifest("fixture");
+        let components = install_supervisor_capsules(home, &[manifest], Some(b"fixture"));
+        let mut supervisor = Supervisor::new(home.to_path_buf(), components);
+        supervisor.set_provider_registry(registry);
+        supervisor
+    }
+
     fn owner(name: &str) -> ClaimOwner {
         ClaimOwner::Capsule {
             name: name.into(),
@@ -3268,40 +3831,32 @@ mod claim_lifecycle_tests {
     async fn double_carrier_launch_refuses_second_and_stop_preserves_foreign_route() {
         let home = tempfile::tempdir().unwrap();
         let registry = Arc::new(ProviderRegistry::new());
-        let mut supervisor = fixture_supervisor(home.path(), registry.clone());
-        let capsule_dir = home.path().join("fixture");
-        std::fs::create_dir(&capsule_dir).unwrap();
-        std::fs::write(capsule_dir.join("fixture"), b"fixture").unwrap();
-        std::fs::write(capsule_dir.join(CACHED_CID_FILE), "fixture-cid").unwrap();
-        supervisor.registry.capsules.insert(
-            "fixture".into(),
-            CapsuleEntry {
-                extra: Default::default(),
-                cid: "fixture-cid".into(),
-                sha256: String::new(),
-                size: 0,
-                repository: None,
-                platforms: vec![],
-            },
-        );
-        let manifest = fixture_manifest();
+        let supervisor = signed_carrier(home.path(), registry.clone());
+        let capsule_dir = home.path().join("capsules/fixture");
         // The carrier starts its child on first use; this exercises real launch bookkeeping.
         let (first, _) = supervisor
-            .launch_carrier_service("fixture", &capsule_dir, &manifest, serde_json::json!({}))
+            .launch_carrier_service("fixture", &capsule_dir, serde_json::json!({}))
             .await
             .unwrap();
-        let held = registry.get("http").await.unwrap();
+        assert_eq!(registry.sub_provider_schemes().await, ["tunnel"]);
         let error = supervisor
-            .launch_carrier_service("fixture", &capsule_dir, &manifest, serde_json::json!({}))
+            .launch_carrier_service("fixture", &capsule_dir, serde_json::json!({}))
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("http"));
+        assert!(error.to_string().contains("tunnel"));
         assert_eq!(supervisor.running.read().await.len(), 1);
-        assert!(Arc::ptr_eq(&registry.get("http").await.unwrap(), &held));
-        let first_owner = supervisor.running.read().await[&first].claim_owner.clone();
-        provider_claims::unregister(&registry, &first_owner, "http")
+        assert_eq!(registry.sub_provider_schemes().await, ["tunnel"]);
+
+        // Exercise stop with the legacy top-level scheme bookkeeping. Signed
+        // manifests can register the tunnel namespace, not a raw HTTP scheme.
+        registry.unregister_sub_provider("tunnel").await.unwrap();
+        supervisor
+            .running
+            .write()
             .await
-            .unwrap();
+            .get_mut(&first)
+            .unwrap()
+            .provider_route = Some(ProviderRoute::Scheme("http".into()));
         let foreign = provider("http".into());
         provider_claims::register_capsule(&registry, &owner("foreign"), foreign.clone())
             .await
@@ -3389,46 +3944,32 @@ mod claim_lifecycle_tests {
     async fn refused_carrier_launch_returns_claim_error_without_tracking_service() {
         let home = tempfile::tempdir().unwrap();
         let registry = Arc::new(ProviderRegistry::new());
-        let mut supervisor = fixture_supervisor(home.path(), registry.clone());
-        let holder = provider("http".into());
-        provider_claims::register_capsule(&registry, &owner("holder"), holder.clone())
+        let supervisor = signed_carrier(home.path(), registry.clone());
+        registry
+            .register_sub_provider("tunnel", Arc::new(super::tests::SchemeAnswerProvider))
             .await
             .unwrap();
         let capsule_dir = home.path().join("capsules/fixture");
-        std::fs::create_dir_all(&capsule_dir).unwrap();
-        let mut manifest = fixture_manifest();
-        manifest.permissions.host_process = true;
-        std::fs::write(
-            capsule_dir.join("capsule.json"),
-            serde_json::to_vec(&manifest).unwrap(),
-        )
-        .unwrap();
-        // Registration constructs the carrier provider; it starts no binary.
-        std::fs::write(capsule_dir.join("fixture"), b"fixture").unwrap();
-        std::fs::write(capsule_dir.join(CACHED_CID_FILE), "fixture-cid").unwrap();
-        supervisor.registry.capsules.insert(
-            "fixture".into(),
-            CapsuleEntry {
-                extra: Default::default(),
-                cid: "fixture-cid".into(),
-                sha256: String::new(),
-                size: 0,
-                repository: None,
-                platforms: vec![],
-            },
-        );
         let error = supervisor
-            .launch_carrier_service("fixture", &capsule_dir, &manifest, serde_json::json!({}))
+            .launch_carrier_service("fixture", &capsule_dir, serde_json::json!({}))
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("http"), "{error}");
+        assert!(error.to_string().contains("tunnel"), "{error}");
         let error = supervisor
             .launch_capsule("fixture", serde_json::json!({}), false, Vec::new(), None)
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("http"), "{error}");
+        assert!(error.to_string().contains("tunnel"), "{error}");
         assert!(supervisor.running.read().await.is_empty());
-        assert!(Arc::ptr_eq(&registry.get("http").await.unwrap(), &holder));
+        assert!(matches!(
+            registry.route(
+                "elastos://tunnel/item",
+                "fixture",
+                elastos_runtime::provider::ResourceAction::Read,
+                None
+            ).await,
+            Ok(elastos_runtime::provider::ResourceResponse::Data(data)) if data == b"first"
+        ));
     }
 
     #[tokio::test]

@@ -27,6 +27,7 @@ fn agent_plan_state(dir: &Path) -> GatewayState {
         carrier_endpoint: None,
         collaboration_discovery_service: None,
         browser_internet: Default::default(),
+        walletconnect: Default::default(),
         identity_manager: Arc::new(std::sync::OnceLock::new()),
         cache_dir: dir.to_path_buf(),
         data_dir: dir.to_path_buf(),
@@ -205,7 +206,7 @@ fn submit_with_bounds(
             model_token_ceiling: Some(16),
             model_budget: None,
             stop: None,
-            v2_guests: None,
+            host_state: None,
             plan_book: None,
         };
         crate::runtime::Runtime::bind_detached_plan_for_test(
@@ -1348,6 +1349,7 @@ async fn a15r_current_gate_recheck_refuses_rebound_preview() {
 const REAL_STEP: &str = "{\"operation\":\"write\",\"request\":{\"content\":[116,104,114,101,101,32,108,105,110,101,115],\"path\":\"localhost://UsersAI/self/Documents/note.txt\"},\"scheme\":\"localhost\"}";
 
 fn real_planner_output() -> (serde_json::Value, Vec<u8>, String) {
+    let _heavy = crate::test_support::enter_heavy_test_blocking();
     let temp = tempfile::tempdir().unwrap();
     let preview = temp.path().join("preview.json");
     let submitted = temp.path().join("submitted.json");
@@ -1395,16 +1397,18 @@ fn real_submit(dir: &Path, owner: &str, agent: &str, now: u64) -> serde_json::Va
         "../../../../../../examples/agent-host/capsule.json"
     ))
     .unwrap();
-    assert_eq!(manifest.asks.len(), 6);
+    assert_eq!(manifest.asks.len(), 8);
     assert_eq!(
         serde_json::to_value(&manifest.asks).unwrap(),
         json!([
             {"resource": "localhost://UsersAI/self/.AppData/Agents/agent-host/*", "actions": ["write", "read"]},
             {"resource": "elastos://inspect/submit_agent_plan", "actions": ["write"]},
             {"resource": "localhost://UsersAI/self/Documents/*", "actions": ["write"]},
+            {"resource": "localhost://UsersAI/self/Documents/task.txt", "actions": ["read"]},
             {"resource": "elastos://model/offers", "actions": ["read"]},
             {"resource": "elastos://model/offers/sha256/0db455119f82138f99471b78afe6cc4c924b75787f803bbc2bc2c3920eb44d56/runs", "actions": ["execute"]},
-            {"resource": "elastos://model/runs/sha256/*", "actions": ["read"]}
+            {"resource": "elastos://model/runs/sha256/*", "actions": ["read"]},
+            {"resource": "elastos://model/offers/sha256/be60d7427fae2c71a9d5ccaddf389cb74d9819df01e10a1dd3f36ca1e151b3a5/runs", "actions": ["execute"]}
         ])
     );
     assert_eq!(manifest.resources.model_tokens, Some(100352));
@@ -1553,6 +1557,7 @@ async fn a15r_real_journey_one_step_one_result() {
         );
         return;
     }
+    let _heavy = crate::test_support::enter_heavy_test().await;
     let (plan, proposed, journal_alias) = real_planner_output();
     let (case, journal_uri, capsule, session) = RealCase::from_guest(&plan, &journal_alias).await;
     let person_root =
@@ -2261,7 +2266,7 @@ async fn plan_inflight_row(
         model_token_ceiling: Some(16),
         model_budget: None,
         stop: None,
-        v2_guests: None,
+        host_state: None,
         plan_book: Some(runtime.plan_book()),
     };
     crate::resource_bridge::retain_agent_plan_dispatch_authority(
@@ -2607,7 +2612,7 @@ async fn plant_approved(
         model_token_ceiling: Some(16),
         model_budget: None,
         stop: None,
-        v2_guests: None,
+        host_state: None,
         plan_book: Some(runtime.plan_book()),
     };
     crate::resource_bridge::retain_agent_plan_dispatch_authority(
@@ -2773,7 +2778,7 @@ async fn dispatch_without_an_open_instance(bound_then_gone: bool) {
         model_token_ceiling: None,
         model_budget: None,
         stop: None,
-        v2_guests: None,
+        host_state: None,
         plan_book: None,
     };
     if bound_then_gone {
@@ -3451,7 +3456,7 @@ async fn a_hundred_timeouts_leave_no_flight_and_no_instance() {
             model_token_ceiling: Some(16),
             model_budget: None,
             stop: None,
-            v2_guests: None,
+            host_state: None,
             plan_book: Some(plant.runtime.plan_book()),
         };
         crate::resource_bridge::retain_agent_plan_dispatch_authority(
@@ -4284,7 +4289,7 @@ async fn three_hundred_spent_grants_still_let_stop_settle() {
             model_token_ceiling: Some(16),
             model_budget: None,
             stop: None,
-            v2_guests: None,
+            host_state: None,
             plan_book: Some(plant.runtime.plan_book()),
         };
         crate::resource_bridge::retain_agent_plan_dispatch_authority(

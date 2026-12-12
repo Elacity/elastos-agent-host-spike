@@ -123,7 +123,7 @@ pub(crate) fn verify_model_catalog(
     bytes: &[u8],
     now: u64,
 ) -> anyhow::Result<Vec<VerifiedModelCatalogEntry>> {
-    // The shared verifier treats an empty expected set as unrestricted trust.
+    // Model catalogs require one to eight distinct, bounded publisher DIDs.
     if trust.publisher_dids.is_empty()
         || trust.publisher_dids.len() > 8
         || trust

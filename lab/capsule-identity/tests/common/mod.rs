@@ -23,7 +23,6 @@ use std::thread;
 use std::time::Duration;
 
 use ed25519_dalek::SigningKey;
-use rand::rngs::OsRng;
 
 use capsule_identity::{
     check_name, checked_bundle, checked_bundle_observed, lab_cid, lab_cid_observed,
@@ -331,7 +330,7 @@ pub fn checked(bundle: &Path) -> CheckedBundle {
 /// Every test key comes from here. Nothing writes it, prints it or keeps a
 /// seed: the next call draws again, and two calls differ.
 pub fn fresh_signing_key() -> SigningKey {
-    SigningKey::generate(&mut OsRng)
+    SigningKey::generate(&mut rand10::rand_core::UnwrapErr(rand10::rngs::SysRng))
 }
 
 /// `check_name` refuses `claimed` for the bundle at `bundle`, whose bytes

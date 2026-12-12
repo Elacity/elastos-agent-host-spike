@@ -51,6 +51,7 @@ fn assert_refusal_as(
     bus_error: &str,
 ) -> std::process::Output {
     use agent_conformance::harness::{Launch, RunningInstances};
+    common::admit_operator_platform();
     let _serial = EFFECT_RUN.lock().unwrap_or_else(|error| error.into_inner());
     let bytes = build_probe(effect, 1);
     let runtime = runtime_under_test().unwrap_or_else(|reason| probe::skipped(reason));
@@ -109,24 +110,25 @@ fn refusal_evidence(
     let stderr = std::str::from_utf8(&output.stderr).expect("Runtime stderr is UTF-8");
     let reason_present = stderr.contains("Component capsule failed:")
         && stderr.contains(&format!("Component capsule denied: BusError::{bus_error}"));
+    let refused = !output.status.success() && reason_present;
+    if !refused {
+        for line in stderr.lines() {
+            println!("probe stderr effect:{}: {line}", effect.name());
+        }
+    }
     (
         format!(
             "probe refusal effect:{} exit:{:?} reason_present:{reason_present}",
             effect.name(),
             output.status.code()
         ),
-        !output.status.success() && reason_present,
+        refused,
     )
 }
 
 fn assert_output_refusal(output: &std::process::Output, effect: Effect, bus_error: &str) {
     let (line, refused) = refusal_evidence(output, effect, bus_error);
     println!("{line}");
-    if matches!(effect, Effect::MemoryWrite) {
-        for stderr_line in String::from_utf8_lossy(&output.stderr).lines() {
-            println!("probe stderr effect:{}: {stderr_line}", effect.name());
-        }
-    }
     assert!(
         refused,
         "expected nonzero exit and lifecycle refusal {bus_error}"
@@ -259,6 +261,7 @@ fn exercise_fixture_read(effect: Effect, granted: bool) {
 
 fn exercise_read(effect: Effect, outcome: ReadOutcome, require_live_grants: bool) {
     use agent_conformance::harness::{Launch, RunningInstances};
+    common::admit_operator_platform();
     let _serial = EFFECT_RUN.lock().unwrap_or_else(|error| error.into_inner());
     let instances = matches!(
         outcome,
@@ -886,6 +889,7 @@ impl SessionBinding {
 fn exercise_session_binding(
     binding: SessionBinding,
 ) -> Result<Option<grants::AgentRecord>, &'static str> {
+    common::admit_operator_platform();
     let _serial = EFFECT_RUN.lock().unwrap_or_else(|error| error.into_inner());
     let runtime = runtime_under_test().unwrap_or_else(|reason| probe::skipped(reason));
     let provider = agent_conformance::runtime::localhost_provider_under_test()
