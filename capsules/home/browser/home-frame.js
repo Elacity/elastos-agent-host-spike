@@ -45,7 +45,9 @@ export function paintFrame(root, frame, readImage, press, authorized, submit) {
     else root.removeAttribute("hidden");
     return;
   }
-  if (last) dismissModals(last);
+  // A repaint retires an open confirmation. Focus moves to the opener that
+  // replaces it, after the old opener is gone.
+  const dismissedConfirm = last ? dismissModals(last, false) : -1;
   if ((last && last.app !== app) || app === "") clearStatus(root, doc);
   const activeEl = doc && doc.activeElement ? doc.activeElement : null;
   const drafts = sameSession ? last.drafts : new Map();
@@ -243,6 +245,7 @@ export function paintFrame(root, frame, readImage, press, authorized, submit) {
   // A rebuilt document gets fresh presses. Reused tabs and confirmations
   // keep their elements, so rearm them the way a new control starts.
   rearmControls(paint);
+  if (dismissedConfirm >= 0) focusCurrentOpener(root, dismissedConfirm);
 }
 
 function buttonStillShown(state, button) {
@@ -265,9 +268,32 @@ function rearmControls(state) {
   for (const control of state.controls) control.rearm();
 }
 
-function dismissModals(state) {
-  if (!state || !Array.isArray(state.modals)) return;
-  for (const close of state.modals) close();
+function confirmOpenerButtons(node, found = []) {
+  if (!node) return found;
+  const tag = String(node.tagName || node.tag || "").toLowerCase();
+  const popup = typeof node.getAttribute === "function" ? node.getAttribute("aria-haspopup") : null;
+  if (tag === "button" && popup === "dialog") found.push(node);
+  const children = node.children;
+  if (children) {
+    for (let i = 0; i < children.length; i += 1) confirmOpenerButtons(children[i], found);
+  }
+  return found;
+}
+
+function focusCurrentOpener(root, index) {
+  const opener = confirmOpenerButtons(root)[index];
+  if (!opener || opener.disabled === true || typeof opener.focus !== "function") return;
+  if (!containsNode(root, opener)) return;
+  opener.focus({ preventScroll: true });
+}
+
+function dismissModals(state, restoreFocus = true) {
+  if (!state || !Array.isArray(state.modals)) return -1;
+  let opened = -1;
+  for (let i = 0; i < state.modals.length; i += 1) {
+    if (state.modals[i](restoreFocus) === true) opened = i;
+  }
+  return opened;
 }
 
 function ensureButtonStatus(button, doc) {
@@ -518,11 +544,18 @@ function pressControl(control, read, status) {
       retryable = false;
       status.textContent = "";
       try {
-        await api.invoke(control.action);
+        const result = await api.invoke(control.action);
+        if (result && result.retry) {
+          locked = false;
+          retryable = true;
+          if (api.shown()) {
+            status.textContent = "Home could not confirm this action. Try again.";
+          }
+        }
       } catch (error) {
-        if (!api.shown()) return;
         locked = !!error?.status && error.status !== 503;
         retryable = !locked;
+        if (!api.shown()) return;
         status.textContent = locked
           ? "This action is no longer available."
           : "Home could not confirm this action. Try again.";
@@ -649,10 +682,11 @@ function paintConfirm(doc, block, read) {
   wrap.appendChild(opener);
   wrap.appendChild(dialog);
   wrap.appendChild(status);
-  const close = () => {
-    if (!dialog.open) return;
+  const close = (restoreFocus = true) => {
+    if (!dialog.open) return false;
     dialog.close();
-    if (control.shown()) opener.focus();
+    if (restoreFocus !== false && control.shown()) opener.focus();
+    return true;
   };
   read.modals.push(close);
   let outside = false;
@@ -971,7 +1005,8 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
           const currentApp = () =>
             root.dataset && root.dataset.app ? String(root.dataset.app) : "";
           const handled = { handled: true };
-          if (!payload || !payload.app || currentApp() !== payload.app) return handled;
+          const retry = { handled: true, retry: true };
+          if (!payload || !payload.app || currentApp() !== payload.app) return retry;
           try {
             const answer = await Promise.resolve(options.press(payload));
             if (currentApp() !== payload.app) return handled;
@@ -1006,11 +1041,12 @@ export function startHomeFrame(root, readFrame, intervalMs = 2000, options = {})
               }
             }
             setStatus(text || "Could not complete that action. Try again.");
+            return retry;
           } catch {
-            if (currentApp() !== payload.app) return handled;
+            if (currentApp() !== payload.app) return retry;
             setStatus("Could not reach Home. Try again.");
+            return retry;
           }
-          return handled;
         }
       : undefined;
   const tick = async () => {

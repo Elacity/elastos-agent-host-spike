@@ -1200,17 +1200,48 @@ test("tabs switch locally with roving focus and send one declared selection", as
   await second.onclick();
   await third.onclick();
   await third.onclick();
+  // A delivered press stays locked. Walking away and back must not send it again.
+  await second.onclick();
+  await third.onclick();
+  assert.deepEqual(w.sent, [
+    { app: "notes", revision: 7, action: "second" },
+    { app: "notes", revision: 7, action: "third" },
+  ]);
   w.paint(8, nodes);
-  const [currentFirst, , currentThird] = w.find((n) => n.role === "tablist").children;
+  const reusedList = w.find((n) => n.role === "tablist");
+  const [currentFirst, currentSecond, currentThird] = reusedList.children;
+  assert.equal(currentThird, third, "identical tabs stay in place");
   assert.equal(currentThird["aria-selected"], "true");
   assert.equal(w.doc.activeElement, currentThird);
   await currentFirst.onclick();
   assert.equal(currentFirst["aria-selected"], "true");
   assert.equal(secondPanel.hidden, true);
+  // The revision rearm unlocks the press that revision 7 already delivered.
+  await currentSecond.onclick();
+  assert.equal(currentSecond["aria-selected"], "true");
   assert.deepEqual(w.sent, [
     { app: "notes", revision: 7, action: "second" },
     { app: "notes", revision: 7, action: "third" },
+    { app: "notes", revision: 8, action: "second" },
   ]);
+  const revised = [{
+    kind: "tabs",
+    tabs: [
+      nodes[0].tabs[0],
+      { ...nodes[0].tabs[1], content: label("Second panel revised") },
+      nodes[0].tabs[2],
+    ],
+  }];
+  w.paint(9, revised);
+  const rebuilt = w.find((n) => n.role === "tablist");
+  assert.notEqual(rebuilt, reusedList);
+  const [, rebuiltSecond] = rebuilt.children;
+  assert.notEqual(rebuiltSecond, currentSecond);
+  assert.equal(rebuiltSecond["aria-selected"], "true");
+  assert.equal(w.doc.activeElement, rebuiltSecond);
+  const rebuiltPanel = w.find((n) => n.id === rebuiltSecond["aria-controls"]);
+  assert.equal(rebuiltPanel.hidden, false);
+  assert.match(texts(rebuiltPanel).join(""), /Second panel revised/);
 });
 
 for (const how of ["confirm", "cancel", "escape", "outside", "stale"]) {
@@ -1228,6 +1259,17 @@ for (const how of ["confirm", "cancel", "escape", "outside", "stale"]) {
     assert.equal(w.doc.activeElement, cancel);
     if (how === "stale") {
       w.paint(8, [confirmBlock]);
+      const still = w.find((n) => n.tag === "button" && n["aria-haspopup"] === "dialog");
+      assert.equal(still, opener);
+      assert.equal(w.doc.activeElement, opener);
+      await confirm.onclick();
+      opener.onclick();
+      assert.equal(dialog.open, true);
+      w.paint(9, [{ ...confirmBlock, prompt: label("Remove the renamed note?") }]);
+      const current = w.find((n) => n.tag === "button" && n["aria-haspopup"] === "dialog");
+      assert.notEqual(current, opener);
+      assert.equal(w.doc.activeElement, current);
+      assert.match(texts(w.find((n) => n.tag === "p")).join(""), /renamed/);
       await confirm.onclick();
     } else {
       if (how === "confirm") {
@@ -1249,3 +1291,116 @@ for (const how of ["confirm", "cancel", "escape", "outside", "stale"]) {
     assert.deepEqual(w.sent, how === "confirm" ? [{ app: "notes", revision: 7, action: "remove" }] : []);
   });
 }
+
+function frameStatus(panel) {
+  const status = element("p", panel.ownerDocument);
+  status.id = "home-v2-frame-status";
+  panel.ownerDocument.registerElement(status);
+  panel.id = "home-v2-frame";
+  panel.setAttribute("aria-describedby", status.id);
+  return status;
+}
+
+for (const failure of ["throw", "status"]) {
+  test(`a ${failure === "throw" ? "lost" : "refused"} tab or confirmation press can be retried`, async () => {
+    const panel = root();
+    panel.dataset.app = "notes";
+    const doc = panel.ownerDocument;
+    const status = frameStatus(panel);
+    doc.createElement = (tag) => {
+      const node = element(tag);
+      node.focus = () => { doc.activeElement = node; };
+      node.showModal = () => { node.open = true; };
+      node.close = () => { node.open = false; };
+      return node;
+    };
+    const find = (node, match) => match(node) ? node : node.children.map((child) => find(child, match)).find(Boolean);
+    const presses = [];
+    const timer = startHomeFrame(panel, async () => ({
+      revision: 7,
+      nodes: [
+        { kind: "tabs", tabs: [
+          { spans: label("One"), content: label("One panel") },
+          { spans: label("Two"), content: label("Two panel"), action: "two", disabled: false },
+        ] },
+        confirmBlock,
+      ],
+    }), 60000, {
+      hidden: () => false,
+      setInterval() { return 0; },
+      press: async (body) => {
+        presses.push(body);
+        if (failure === "throw") throw new Error("connection lost");
+        return { ok: false, status: 500, text: "" };
+      },
+    });
+    const until = async (done) => {
+      const start = Date.now();
+      while (!done()) {
+        if (Date.now() - start > 1000) throw new Error("timed out waiting for frame");
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+    };
+    try {
+      await until(() => find(panel, (n) => n.role === "tablist"));
+      const two = find(panel, (n) => n.role === "tablist").children[1];
+      await two.onclick();
+      assert.match(status.textContent, /Try again/);
+      await two.onclick();
+      const opener = find(panel, (n) => n.tag === "button" && n["aria-haspopup"] === "dialog");
+      const confirm = find(panel, (n) => n.textContent === "Confirm");
+      opener.onclick();
+      await confirm.onclick();
+      assert.match(status.textContent, /Try again/);
+      opener.onclick();
+      await confirm.onclick();
+      assert.deepEqual(presses.map((press) => press.action), ["two", "two", "remove", "remove"]);
+    } finally {
+      clearInterval(timer);
+    }
+  });
+}
+
+test("a delivered tab press stays locked until a new revision", async () => {
+  const panel = root();
+  panel.dataset.app = "notes";
+  const doc = panel.ownerDocument;
+  doc.createElement = (tag) => {
+    const node = element(tag);
+    node.focus = () => { doc.activeElement = node; };
+    return node;
+  };
+  const find = (node, match) => match(node) ? node : node.children.map((child) => find(child, match)).find(Boolean);
+  const presses = [];
+  const timer = startHomeFrame(panel, async () => ({
+    revision: 7,
+    nodes: [{ kind: "tabs", tabs: [
+      { spans: label("One"), content: label("One panel"), action: "one", disabled: false },
+      { spans: label("Two"), content: label("Two panel"), action: "two", disabled: false },
+    ] }],
+  }), 60000, {
+    hidden: () => false,
+    setInterval() { return 0; },
+    press: async (body) => {
+      presses.push(body);
+      return { ok: true, status: 204, text: "" };
+    },
+  });
+  const until = async (done) => {
+    const start = Date.now();
+    while (!done()) {
+      if (Date.now() - start > 1000) throw new Error("timed out waiting for frame");
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+  };
+  try {
+    await until(() => find(panel, (n) => n.role === "tablist"));
+    const [one, two] = find(panel, (n) => n.role === "tablist").children;
+    await two.onclick();
+    await one.onclick();
+    await two.onclick();
+    assert.deepEqual(presses.map((press) => press.action), ["two", "one"]);
+  } finally {
+    clearInterval(timer);
+  }
+});
