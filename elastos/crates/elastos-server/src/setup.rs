@@ -6388,9 +6388,11 @@ fn installed_bytes_differ(
             return false;
         };
         let mut session = crate::release_closure::Session::new(data, None);
-        futures_lite::future::block_on(
-            session.open_artifact(&row, crate::bundle_admission::BUNDLE_WALK_BUDGET),
-        )
+        futures_lite::future::block_on(session.open_artifact(
+            &row,
+            crate::bundle_admission::BUNDLE_WALK_BUDGET,
+            None,
+        ))
         .is_err()
     }
     #[cfg(not(unix))]
@@ -6551,12 +6553,12 @@ async fn judge_installed_closure(
     );
     crate::bundle_admission::admit_capsule(
         crate::bundle_admission::CapsuleSource::ReleaseFolder(&folder),
-        pins,
-        row,
+        crate::bundle_admission::AdmissionPolicy::Release { pins, row },
         crate::bundle_admission::BUNDLE_WALK_BUDGET,
         store,
     )
     .await
+    .map(|_| ())
     .map_err(anyhow::Error::new)
 }
 

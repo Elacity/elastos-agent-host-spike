@@ -61,7 +61,23 @@ pub async fn run_staged_folder(
     folder: &Path,
     args: Vec<String>,
 ) -> Result<(CapsuleHandle, AcceptedSignature), BundleRefusal> {
+    run_staged_folder_expected(runtime, data_dir, folder, args, None).await
+}
+
+pub async fn run_staged_folder_expected(
+    runtime: &Runtime,
+    data_dir: &Path,
+    folder: &Path,
+    args: Vec<String>,
+    expected_cid: Option<&LabCid>,
+) -> Result<(CapsuleHandle, AcceptedSignature), BundleRefusal> {
     let cid = bundle_cid(folder)?;
+    if let Some(asked) = expected_cid.filter(|asked| cid != asked.to_string()) {
+        return Err(BundleRefusal::CidMismatch {
+            asked: asked.to_string(),
+            computed: cid,
+        });
+    }
     runtime.run_by_bundle(data_dir, &cid, args, None).await
 }
 
@@ -972,9 +988,11 @@ mod tests {
         // uses the closure walk for its signed root below.
         // Update comparison makes one counted walk site for the stored old
         // and new authority surfaces.
-        assert_eq!(walks, 9, "the walks the server makes");
+        // The CLI share regression fixture also computes the CID to sign.
+        // That bounded walk is test setup, not a second walk at launch.
+        assert_eq!(walks, 10, "the walks the server makes");
         assert_eq!(of_a_start, 1, "the one walk under what is left");
-        // The same budget binds all nineteen calls: the bundle verifiers,
+        // The same budget binds all twenty-one calls: the bundle verifiers,
         // folder walks, artifact closure, legacy archive root and acquired
         // capsule checks. Release payload parity streams file digests; an
         // explicit bundle CID still enters the bounded identity walk.
@@ -983,7 +1001,9 @@ mod tests {
         for file in &files {
             closure_walks += closure_calls_under_budget(file, &fs::read_to_string(file).unwrap());
         }
-        assert_eq!(closure_walks, 19, "the closure walks the server makes");
+        // Trusted standalone admission adds its root walk. The preview snapshot
+        // checks its copied bytes with the same bounded walk.
+        assert_eq!(closure_walks, 21, "the closure walks the server makes");
     }
 
     /// One folder walk or closure check. Its span names `BUNDLE_WALK_BUDGET`,

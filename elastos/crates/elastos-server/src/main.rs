@@ -2023,29 +2023,183 @@ async fn get_tunnel_bridge() -> anyhow::Result<TunnelBridge> {
     Ok(TunnelBridge::new(Arc::new(bridge)))
 }
 
+fn requested_bundle_cid(cid: &str) -> anyhow::Result<elastos_bundle_identity::LabCid> {
+    cid.parse().map_err(|error| {
+        anyhow::anyhow!("bundle_cid_invalid: signed folder starts require a Lab CID: {error}")
+    })
+}
+
+#[derive(Debug)]
+struct AdmittedWebFolders {
+    manifest: elastos_common::CapsuleManifest,
+    serve_dir: PathBuf,
+    data_dir: Option<PathBuf>,
+    viewer_entrypoint: Option<String>,
+    static_documents: bool,
+    root_cid: String,
+    viewer_cid: Option<String>,
+}
+
+async fn admitted_web_folders(
+    runtime: &Runtime,
+    capsule_dir: &std::path::Path,
+    expected_cid: Option<&elastos_bundle_identity::LabCid>,
+) -> anyhow::Result<AdmittedWebFolders> {
+    let root = runtime
+        .admit_folder_with_signer(capsule_dir, expected_cid)
+        .await?;
+    let manifest = elastos_server::bundle_admission::ordinary_manifest(root.manifest())?;
+    manifest.validate().map_err(anyhow::Error::msg)?;
+
+    if manifest.capsule_type == elastos_common::CapsuleType::Data {
+        if let Some(field) = manifest
+            .active_fields()
+            .into_iter()
+            .find(|field| !matches!(*field, "requires" | "viewer"))
+        {
+            return Err(
+                elastos_server::bundle_admission::BundleRefusal::ContentNotPassive(
+                    field.to_owned(),
+                )
+                .into(),
+            );
+        }
+    }
+
+    let mut static_documents = false;
+    let (serve_dir, data_dir, viewer_entrypoint, viewer_cid) = if let Some(viewer_path) =
+        &manifest.viewer
+    {
+        let relative_dir = capsule_dir.join(viewer_path);
+        let inline = relative_dir.exists();
+        let viewer_dir = if inline {
+            relative_dir
+        } else {
+            elastos_server::ipfs::find_viewer_dir(viewer_path)?
+        };
+        let pinned = elastos_common::PinnedManifest::parse(root.manifest())
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        let viewer_pin = pinned
+            .pins()
+            .iter()
+            .find(|(name, _)| name == viewer_path)
+            .map(|(_, cid)| cid.parse())
+            .transpose()?;
+        let admission = runtime
+            .admit_folder_with_signer(&viewer_dir, viewer_pin.as_ref())
+            .await;
+        let viewer_admission = if inline {
+            admission?
+        } else {
+            admission.map_err(|error| anyhow::anyhow!(
+                "{error}. Install viewer '{viewer_path}' with `elastos setup --with {viewer_path}` on a signed release, or sign and stage the source viewer with a trusted publisher key."
+            ))?
+        };
+        let viewer =
+            elastos_server::bundle_admission::ordinary_manifest(viewer_admission.manifest())?;
+        viewer.validate().map_err(anyhow::Error::msg)?;
+        // AP5 Documents is a Component. Its web preview uses the same static
+        // page as a shared document, after admission of both signed folders.
+        static_documents = viewer_path == "documents"
+            && viewer.name == "documents"
+            && viewer.is_component_capsule();
+        let entrypoint = if static_documents {
+            "index.html".to_owned()
+        } else {
+            viewer.entrypoint
+        };
+        (
+            viewer_dir,
+            Some(capsule_dir.to_path_buf()),
+            Some(entrypoint),
+            Some(viewer_admission.cid().to_owned()),
+        )
+    } else {
+        (capsule_dir.to_path_buf(), None, None, None)
+    };
+    Ok(AdmittedWebFolders {
+        manifest,
+        serve_dir,
+        data_dir,
+        viewer_entrypoint,
+        static_documents,
+        root_cid: root.cid().to_owned(),
+        viewer_cid,
+    })
+}
+
+impl AdmittedWebFolders {
+    /// Copy only the bytes of a checked walk whose CID matches admission.
+    /// The HTTP router reads this private tree, never the source paths.
+    fn snapshot(&self) -> anyhow::Result<tempfile::TempDir> {
+        let snapshot = tempfile::tempdir()?;
+        use elastos_server::bundle_admission::snapshot_admitted_folder;
+        let viewer = snapshot.path().join("viewer");
+        let component = snapshot.path().join("component");
+        snapshot_admitted_folder(
+            &self.serve_dir,
+            self.viewer_cid.as_deref().unwrap_or(&self.root_cid),
+            if self.static_documents {
+                &component
+            } else {
+                &viewer
+            },
+        )?;
+        if let Some(data_dir) = &self.data_dir {
+            let data = snapshot.path().join("data");
+            snapshot_admitted_folder(data_dir, &self.root_cid, &data)?;
+            if self.static_documents {
+                let entry = &self.manifest.entrypoint;
+                anyhow::ensure!(
+                    !entry
+                        .split('/')
+                        .any(|part| matches!(part, "" | "." | "..") || part.contains('\\')),
+                    "Invalid capsule document path"
+                );
+                let body = std::fs::read_to_string(data.join(entry))?;
+                let page = elastos_server::documents::documents_static_page(&body)?;
+                std::fs::create_dir(&viewer)?;
+                std::fs::write(viewer.join("index.html"), page)?;
+            }
+        }
+        Ok(snapshot)
+    }
+}
+
+fn web_preview_url(
+    origin: &str,
+    viewer_entrypoint: Option<&str>,
+    data_entrypoint: &str,
+) -> anyhow::Result<String> {
+    let Some(viewer_entrypoint) = viewer_entrypoint else {
+        return Ok(origin.to_owned());
+    };
+    let mut url = url::Url::parse(origin)?;
+    url.path_segments_mut()
+        .map_err(|()| anyhow::anyhow!("Invalid preview origin"))?
+        .pop_if_empty()
+        .extend(viewer_entrypoint.split('/'));
+    url.query_pairs_mut()
+        .append_pair("capsule_entry", data_entrypoint);
+    Ok(url.into())
+}
+
 /// Serve a web capsule (or data capsule with viewer) with full runtime infrastructure.
 ///
 /// Sets up sessions, shell, storage providers, and the API server.
 /// Used by both `Commands::Run` (for data capsules) and `Commands::Serve` (for web capsules).
 async fn serve_web_capsule(
     runtime: Runtime,
-    capsule_dir: PathBuf,
+    folders: AdmittedWebFolders,
     addr: &str,
     auto_open_browser: bool,
     public_preview_timeout_secs: Option<u64>,
 ) -> anyhow::Result<()> {
-    // Read manifest if present (may have viewer field)
-    let manifest_path = capsule_dir.join("capsule.json");
-    let manifest: Option<elastos_common::CapsuleManifest> = if manifest_path.exists() {
-        let data = elastos_common::capsule_manifest_file::read(&manifest_path)?;
-        let m: elastos_common::CapsuleManifest = serde_json::from_slice(&data)?;
-        m.validate()
-            .map_err(|e| anyhow::anyhow!("Invalid manifest: {}", e))?;
-        Some(m)
-    } else {
-        None
-    };
-
+    let snapshot = folders.snapshot()?;
+    let serve_dir = snapshot.path().join("viewer");
+    let data_dir = folders.data_dir.map(|_| snapshot.path().join("data"));
+    let manifest = folders.manifest;
+    let viewer_entrypoint = folders.viewer_entrypoint;
     let infra = setup_server_infrastructure(&runtime).await?;
     let shutdown_registry = infra.provider_registry.clone();
     let runtime = Arc::new(runtime);
@@ -2063,24 +2217,6 @@ async fn serve_web_capsule(
             }
         });
 
-        // Resolve viewer: if manifest has a viewer field, serve viewer as web root
-        // and data capsule files at /capsule-data/
-        let (serve_dir, data_dir) = match manifest.as_ref().and_then(|m| m.viewer.as_ref()) {
-            Some(viewer_path) => {
-                // Try relative path first (e.g. "../gba-emulator"), then search standard locations
-                let relative_dir = capsule_dir.join(viewer_path);
-                let viewer_dir = if relative_dir.exists() {
-                    relative_dir.canonicalize().unwrap_or(relative_dir)
-                } else {
-                    elastos_server::ipfs::find_viewer_dir(viewer_path)?
-                };
-                tracing::info!("Viewer capsule: {}", viewer_dir.display());
-                tracing::info!("Data capsule: {}", capsule_dir.display());
-                (viewer_dir, Some(capsule_dir.clone()))
-            }
-            None => (capsule_dir.clone(), None),
-        };
-
         // Create sessions
         let shell_session = infra
             .session_registry
@@ -2094,10 +2230,7 @@ async fn serve_web_capsule(
         // Set a stable owner so storage paths persist across server restarts.
         // Without this, session_user_id() hashes the random session ID, creating
         // a new storage directory each time the server starts.
-        let stable_owner = manifest
-            .as_ref()
-            .map(|m| m.name.clone())
-            .unwrap_or_else(|| "local".to_string());
+        let stable_owner = manifest.name.clone();
         infra
             .session_registry
             .get_session_mut(&app_session.token, |s| {
@@ -2139,10 +2272,7 @@ async fn serve_web_capsule(
             None
         };
 
-        let capsule_name = manifest
-            .as_ref()
-            .map(|m| m.name.as_str())
-            .unwrap_or("web-capsule");
+        let capsule_name = manifest.name.as_str();
         let local_url = format!("http://{}", addr);
         let mut public_tunnel = None;
         let public_url = match public_preview_timeout_secs {
@@ -2165,8 +2295,13 @@ async fn serve_web_capsule(
 
         println!();
         println!("Serving: {}", capsule_name);
-        println!("  Local preview: {}", local_url);
-        if let Some(public_url) = public_url.as_ref() {
+        let preview_url = |origin: &str| {
+            web_preview_url(origin, viewer_entrypoint.as_deref(), &manifest.entrypoint)
+        };
+        let local_preview = preview_url(&local_url)?;
+        let public_preview = public_url.as_deref().map(preview_url).transpose()?;
+        println!("  Local preview: {}", local_preview);
+        if let Some(public_url) = public_preview.as_ref() {
             println!("  Public preview: {}", public_url);
         }
         if public_url.is_some()
@@ -2180,7 +2315,7 @@ async fn serve_web_capsule(
         println!();
 
         if auto_open_browser {
-            open_browser(public_url.as_deref().unwrap_or(&local_url));
+            open_browser(public_preview.as_deref().unwrap_or(&local_preview));
         }
 
         let server_result = api::server::start_server_with_sessions(api::server::ServerConfig {
@@ -2508,7 +2643,19 @@ pub(crate) fn open_browser(url: &str) {
 pub(crate) async fn create_runtime(
     storage_path: impl AsRef<std::path::Path>,
 ) -> anyhow::Result<Runtime> {
-    let path = storage_path.as_ref();
+    create_runtime_with_vm(storage_path.as_ref(), true).await
+}
+
+pub(crate) async fn create_folder_runtime(
+    storage_path: impl AsRef<std::path::Path>,
+) -> anyhow::Result<Runtime> {
+    create_runtime_with_vm(storage_path.as_ref(), false).await
+}
+
+async fn create_runtime_with_vm(
+    path: &std::path::Path,
+    _enable_vm: bool,
+) -> anyhow::Result<Runtime> {
     let storage = LocalFSProvider::new(path.to_path_buf())
         .await
         .map_err(|e| anyhow::anyhow!("cannot open storage {}: {e}", path.display()))?;
@@ -2522,7 +2669,7 @@ pub(crate) async fn create_runtime(
     #[cfg(unix)]
     let mut compute_providers = compute_providers;
     #[cfg(unix)]
-    if elastos_crosvm::is_supported() {
+    if _enable_vm && elastos_crosvm::is_supported() {
         match CrosvmProvider::new(CrosvmConfig::default()) {
             Ok(provider) => {
                 if let Err(e) = provider.init().await {
@@ -3175,33 +3322,377 @@ mod tests {
         }
     }
 
-    const PINNED: &str = r#"{"schema":"elastos.capsule/v1","name":"pinned-fixture","version":"0.1.0","role":"app","type":"wasm","entrypoint":"app.wasm","requires":[{"name":"viewer","kind":"capsule","cid":"bafybeicesjf2ejdmnav65ijpbr3qq2blx4ldp6c5tdtczmv5bwim3ndbsy"}]}"#;
+    #[cfg(unix)]
+    pub(crate) fn sign_folder(
+        store: &std::path::Path,
+        folder: &std::path::Path,
+        key: &ed25519_dalek::SigningKey,
+    ) -> elastos_bundle_identity::LabCid {
+        use ed25519_dalek::Signer;
+        use elastos_server::bundle_admission::*;
+        let cid = elastos_bundle_identity::checked_bundle_within(folder, BUNDLE_WALK_BUDGET)
+            .unwrap()
+            .cid();
+        let digest = elastos_server::crypto::domain_separated_digest(
+            BUNDLE_SIGNATURE_DOMAIN,
+            cid.to_string().as_bytes(),
+        );
+        let file = bundle_signature_path(store, &cid);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(
+            file,
+            serde_json::to_vec(&serde_json::json!({
+                "schema": BUNDLE_SIGNATURE_SCHEMA,
+                "cid": cid.to_string(),
+                "signer_did": elastos_server::crypto::encode_did_key(&key.verifying_key()).unwrap(),
+                "signature": hex::encode(key.sign(&digest).to_bytes())
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        cid
+    }
 
-    /// The web-serve entry, called directly: through `run`, `serve` or
-    /// `share` an earlier parse of the same type would stop first. It
-    /// returns its own parse's error before it sets up any server.
+    #[cfg(unix)]
+    pub(crate) async fn assert_preview_response(
+        preview: &super::AdmittedWebFolders,
+        path: &str,
+        expected: &str,
+    ) {
+        use axum::{body::Body, http::Request};
+        use elastos_runtime::{
+            capability::{CapabilityManager, CapabilityStore, PendingRequestStore},
+            primitives::{audit::AuditLog, metrics::MetricsManager},
+            session::SessionRegistry,
+        };
+        use std::sync::Arc;
+        use tower::ServiceExt as _;
+
+        let snapshot = preview.snapshot().unwrap();
+        let audit = Arc::new(AuditLog::new());
+        let store = Arc::new(CapabilityStore::new());
+        let temp = tempfile::tempdir().unwrap();
+        let storage = elastos_storage::providers::LocalFSProvider::new(temp.path().join("storage"))
+            .await
+            .unwrap();
+        let runtime =
+            super::Runtime::with_providers_and_component(Arc::new(storage), Vec::new(), None);
+        let app =
+            elastos_server::api::server::build_router(elastos_server::api::server::ServerConfig {
+                runtime: Arc::new(runtime),
+                session_registry: Arc::new(SessionRegistry::new(Arc::clone(&audit))),
+                capability_manager: Arc::new(CapabilityManager::new(
+                    Arc::clone(&store),
+                    Arc::clone(&audit),
+                    Arc::new(MetricsManager::new()),
+                )),
+                capability_store: store,
+                pending_store: Arc::new(PendingRequestStore::new(audit)),
+                capsule_dir: Some(snapshot.path().join("viewer")),
+                data_dir: preview
+                    .data_dir
+                    .as_ref()
+                    .map(|_| snapshot.path().join("data")),
+                addr: "127.0.0.1:8765".into(),
+                namespace_store: None,
+                provider_registry: None,
+                audit_log: None,
+                identity_state: None,
+                docs_dir: None,
+                local_apps_dir: None,
+                tls_config: None,
+                supervisor: None,
+                ready_tx: None,
+                attach_secret: None,
+                host_helpers: Vec::new(),
+                agents_only: false,
+                listener: None,
+            })
+            .unwrap();
+        let response = app
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK, "{path}");
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        assert!(
+            text.contains(expected),
+            "{path} did not serve the expected content"
+        );
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
-    async fn serve_web_capsule_stops_at_its_manifest_parse_for_a_pinned_requirement() {
+    async fn init_content_previews_with_a_signed_name_based_viewer() {
+        use crate::home_cmd::{tests::HOME_CMD_ENV_LOCK, ScopedEnvVar};
+        use elastos_server::{init::init_content_capsule_in, publisher_key, stage_cmd};
+
+        let _guard = HOME_CMD_ENV_LOCK.lock().await;
+        let fixture = tempfile::tempdir().unwrap();
+        let home = fixture.path().join("home");
+        let _home = ScopedEnvVar::set("HOME", home.clone());
+        let _xdg = ScopedEnvVar::set("XDG_DATA_HOME", home.join(".local/share"));
+        let store = super::default_data_dir();
+        let key = publisher_key::open_publisher_key(&store).unwrap();
+        fs::write(
+            store.join("config.toml"),
+            format!(
+                "trusted_keys = [\"{}\"]\n",
+                hex::encode(key.signing_key().verifying_key().as_bytes())
+            ),
+        )
+        .unwrap();
+
+        init_content_capsule_in(fixture.path(), "my-docs").unwrap();
+        let capsule = fixture.path().join("my-docs");
+        let viewer = store.join("capsules/documents");
+        fs::create_dir_all(&viewer).unwrap();
+        fs::write(
+            viewer.join("capsule.json"),
+            include_bytes!("../../../../capsules/documents/capsule.json"),
+        )
+        .unwrap();
+        fs::write(viewer.join("documents.component.wasm"), b"fixture").unwrap();
+
+        let runtime = super::create_folder_runtime(store.join("storage"))
+            .await
+            .unwrap();
+        let sign_and_stage = |folder: std::path::PathBuf| {
+            let runtime = &runtime;
+            let store = &store;
+            async move {
+                let signed = publisher_key::sign_bundle(store, &folder, None).unwrap();
+                stage_cmd::stage_bundle(runtime, store, &folder, &signed.signature_file)
+                    .await
+                    .unwrap();
+            }
+        };
+        sign_and_stage(capsule.clone()).await;
+        let error = super::admitted_web_folders(&runtime, &capsule, None)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("bundle_unsigned"), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("sign and stage the source viewer"),
+            "{error}"
+        );
+
+        sign_and_stage(viewer.clone()).await;
+        let preview = super::admitted_web_folders(&runtime, &capsule, None)
+            .await
+            .unwrap();
+        assert_eq!(preview.serve_dir, viewer);
+        assert_eq!(preview.data_dir.as_deref(), Some(capsule.as_path()));
+        assert_eq!(
+            super::web_preview_url(
+                "http://127.0.0.1:8765",
+                preview.viewer_entrypoint.as_deref(),
+                &preview.manifest.entrypoint
+            )
+            .unwrap(),
+            "http://127.0.0.1:8765/index.html?capsule_entry=README.md"
+        );
+        assert_preview_response(
+            &preview,
+            "/index.html?capsule_entry=README.md",
+            "<h1>my-docs</h1>",
+        )
+        .await;
+        assert_preview_response(&preview, "/capsule-data/README.md", "# my-docs").await;
+        assert!(
+            fs::read_to_string(capsule.join(&preview.manifest.entrypoint))
+                .unwrap()
+                .starts_with("# my-docs")
+        );
+        let mut manifest = serde_json::to_value(&preview.manifest).unwrap();
+        manifest["entrypoint"] = "chapter one/README.md".into();
+        fs::create_dir(capsule.join("chapter one")).unwrap();
+        fs::write(capsule.join("chapter one/README.md"), "# My docs\n\nHello.").unwrap();
+        fs::write(capsule.join("capsule.json"), manifest.to_string()).unwrap();
+        sign_and_stage(capsule.clone()).await;
+        let mut nested = super::admitted_web_folders(&runtime, &capsule, None)
+            .await
+            .unwrap();
+        assert_preview_response(&nested, "/", "<h1>My docs</h1>").await;
+        assert_preview_response(
+            &nested,
+            "/capsule-data/chapter%20one/README.md",
+            "# My docs\n\nHello.",
+        )
+        .await;
+        let snapshot = nested.snapshot().unwrap();
+        assert!(!snapshot
+            .path()
+            .join("viewer/documents.component.wasm")
+            .exists());
+        nested.manifest.entrypoint = "../private.md".into();
+        let refusal = nested.snapshot().unwrap_err();
+        assert!(
+            refusal
+                .to_string()
+                .contains("Invalid capsule document path"),
+            "{refusal}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn web_folders_require_signatures_and_close_requirements_before_serving() {
         let directory = tempfile::tempdir().unwrap();
-        let storage =
-            elastos_storage::providers::LocalFSProvider::new(directory.path().join("storage"))
-                .await
-                .unwrap();
+        let store = directory.path();
+        let storage = elastos_storage::providers::LocalFSProvider::new(store.join("storage"))
+            .await
+            .unwrap();
         let runtime = elastos_server::runtime::Runtime::with_providers_and_component(
             std::sync::Arc::new(storage),
             Vec::new(),
             None,
         );
-        let capsule = directory.path().join("capsule");
-        fs::create_dir_all(&capsule).unwrap();
-        fs::write(capsule.join("capsule.json"), PINNED).unwrap();
-        let error = super::serve_web_capsule(runtime, capsule, "127.0.0.1:0", false, None)
+        let key = ed25519_dalek::SigningKey::from_bytes(&[29; 32]);
+        runtime
+            .configure_capsule_admission(
+                store,
+                &[hex::encode(key.verifying_key().to_bytes())],
+                false,
+            )
             .await
-            .unwrap_err();
-        assert!(
-            error.to_string().starts_with("unknown field `cid`"),
-            "{error}"
+            .unwrap();
+        let capsule = store.join("content");
+        fs::create_dir(&capsule).unwrap();
+        let data = capsule.join("data.txt");
+        let manifest_file = capsule.join("capsule.json");
+        let base = serde_json::json!({
+            "schema":"elastos.capsule/v1", "name":"fixture", "version":"0.1.0",
+            "role":"content", "type":"data", "projections":["content"], "entrypoint":"data.txt"
+        });
+        let write_manifest = |value: &serde_json::Value| {
+            fs::write(&manifest_file, serde_json::to_vec(value).unwrap()).unwrap();
+        };
+        async fn error(
+            runtime: &super::Runtime,
+            capsule: &std::path::Path,
+            expected: Option<&elastos_bundle_identity::LabCid>,
+        ) -> String {
+            super::admitted_web_folders(runtime, capsule, expected)
+                .await
+                .unwrap_err()
+                .to_string()
+        }
+        let refusal = error(&runtime, &capsule, None).await;
+        assert!(refusal.contains("bundle_walk_no_manifest"), "{refusal}");
+        fs::write(&data, b"a").unwrap();
+        write_manifest(&base);
+        let refusal = error(&runtime, &capsule, None).await;
+        assert!(refusal.contains("bundle_unsigned"), "{refusal}");
+        sign_folder(
+            store,
+            &capsule,
+            &ed25519_dalek::SigningKey::from_bytes(&[9; 32]),
         );
+        let refusal = error(&runtime, &capsule, None).await;
+        assert!(
+            refusal.contains("bundle_signature_not_accepted"),
+            "{refusal}"
+        );
+        let cid = sign_folder(store, &capsule, &key);
+        fs::write(&data, b"b").unwrap();
+        let refusal = error(&runtime, &capsule, Some(&cid)).await;
+        assert!(refusal.contains("bundle_cid_mismatch"), "{refusal}");
+        fs::write(&data, b"a").unwrap();
+        assert!(super::admitted_web_folders(&runtime, &capsule, Some(&cid))
+            .await
+            .is_ok());
+
+        let mut requires = base.clone();
+        requires["requires"] = serde_json::json!([{"name":"viewer","kind":"capsule"}]);
+        write_manifest(&requires);
+        sign_folder(store, &capsule, &key);
+        let refusal = error(&runtime, &capsule, None).await;
+        assert!(refusal.contains("bundle_requirement_unpinned"), "{refusal}");
+        requires["requires"][0]["cid"] =
+            serde_json::json!("bafybeicesjf2ejdmnav65ijpbr3qq2blx4ldp6c5tdtczmv5bwim3ndbsy");
+        write_manifest(&requires);
+        sign_folder(store, &capsule, &key);
+        let refusal = error(&runtime, &capsule, None).await;
+        assert!(refusal.contains("bundle_missing"), "{refusal}");
+
+        let mut with_viewer = base;
+        with_viewer["viewer"] = serde_json::json!("viewer");
+        let viewer = capsule.join("viewer");
+        fs::create_dir(&viewer).unwrap();
+        let viewer_manifest = serde_json::json!({
+            "schema":"elastos.capsule/v1", "name":"viewer", "version":"0.1.0",
+            "role":"viewer", "type":"web-projection", "execution":"web-projection",
+            "runtime_abi":"elastos.runtime-projection/v1", "entrypoint":"index.html",
+            "bus_contract":"elastos.runtime-projection/v1", "projections":["web"]
+        });
+        let viewer_file = viewer.join("capsule.json");
+        let viewer_page = viewer.join("index.html");
+        let write_viewer = |manifest: &serde_json::Value| {
+            fs::write(&viewer_file, serde_json::to_vec(manifest).unwrap()).unwrap();
+        };
+        fs::write(&viewer_page, b"viewer").unwrap();
+        write_manifest(&with_viewer);
+        sign_folder(store, &capsule, &key);
+        let refusal = error(&runtime, &capsule, None).await;
+        assert!(refusal.contains("bundle_walk_no_manifest"), "{refusal}");
+
+        write_viewer(&viewer_manifest);
+        sign_folder(store, &capsule, &key);
+        let refusal = error(&runtime, &capsule, None).await;
+        assert!(refusal.contains("bundle_unsigned"), "{refusal}");
+
+        sign_folder(
+            store,
+            &viewer,
+            &ed25519_dalek::SigningKey::from_bytes(&[9; 32]),
+        );
+        let refusal = error(&runtime, &capsule, None).await;
+        assert!(
+            refusal.contains("bundle_signature_not_accepted"),
+            "{refusal}"
+        );
+
+        sign_folder(store, &viewer, &key);
+        fs::write(&viewer_page, b"vieweR").unwrap();
+        sign_folder(store, &capsule, &key);
+        let refusal = error(&runtime, &capsule, None).await;
+        assert!(refusal.contains("bundle_unsigned"), "{refusal}");
+
+        let mut loose_viewer = viewer_manifest.clone();
+        loose_viewer["requires"] = serde_json::json!([{"name":"dep","kind":"capsule"}]);
+        write_viewer(&loose_viewer);
+        sign_folder(store, &viewer, &key);
+        sign_folder(store, &capsule, &key);
+        let refusal = error(&runtime, &capsule, None).await;
+        assert!(refusal.contains("bundle_requirement_unpinned"), "{refusal}");
+
+        write_viewer(&viewer_manifest);
+        sign_folder(store, &viewer, &key);
+        sign_folder(store, &capsule, &key);
+        let folders = super::admitted_web_folders(&runtime, &capsule, None)
+            .await
+            .unwrap();
+        assert_eq!(folders.serve_dir, viewer);
+        assert_eq!(folders.data_dir.as_deref(), Some(capsule.as_path()));
+        let snapshot = folders.snapshot().unwrap();
+        fs::write(&viewer_page, b"changed after admission").unwrap();
+        let error = folders.snapshot().unwrap_err();
+        assert!(error.to_string().contains("bundle_cid_mismatch"), "{error}");
+        assert_eq!(
+            fs::read(snapshot.path().join("viewer/index.html")).unwrap(),
+            b"vieweR",
+        );
+
+        fs::write(&viewer_page, b"vieweR").unwrap();
+        fs::write(&data, b"changed data after admission").unwrap();
+        let error = folders.snapshot().unwrap_err();
+        assert!(error.to_string().contains("bundle_cid_mismatch"), "{error}");
     }
 }
 

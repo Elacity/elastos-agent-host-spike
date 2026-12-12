@@ -524,8 +524,9 @@ fn hook6_stage_writes_the_slot_and_run_starts_by_fingerprint_today() {
     ));
     launch_calls.extend(calls_in_functions(
         "elastos/crates/elastos-server/src/main.rs",
-        &["create_runtime"],
+        &["create_runtime", "create_runtime_with_vm"],
         &[
+            &join(&["create_runtime_", "with_vm"]),
             &join(&["with_providers_", "and_component"]),
             &join(&["configure_capsule_", "admission"]),
             &join(&["configure_home_capsule_", "admission"]),

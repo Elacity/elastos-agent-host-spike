@@ -793,7 +793,8 @@ fn documents_static_blocks(body: &str, remaining: &mut usize) -> anyhow::Result<
     Ok(content)
 }
 
-fn documents_static_page(body: &str) -> anyhow::Result<String> {
+/// Render a read-only document for publication or an admitted CLI preview.
+pub fn documents_static_page(body: &str) -> anyhow::Result<String> {
     let mut remaining = model::MAX_BLOCKS;
     let content = documents_static_blocks(body, &mut remaining)?;
     Ok(documents_static_html(&content))

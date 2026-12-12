@@ -1645,15 +1645,44 @@ pub(crate) mod tests {
         assert!(err.1.contains("not authorized"));
     }
 
-    /// `POST /api/capsules` with a launch grant, for a pinned manifest. The
-    /// walk accepts the pin, so the grant is checked against this Home's
-    /// gateway identity, and the handler's own manifest parse then refuses it.
+    #[cfg(unix)]
+    fn sign_folder_fixture(
+        store: &std::path::Path,
+        folder: &std::path::Path,
+        key: &ed25519_dalek::SigningKey,
+    ) {
+        use crate::bundle_admission::{self, BUNDLE_WALK_BUDGET};
+        let cid = bundle_admission::walk_folder(folder, BUNDLE_WALK_BUDGET)
+            .unwrap()
+            .bundle
+            .cid();
+        let signature = bundle_admission::bundle_signature_path(store, &cid);
+        std::fs::create_dir_all(signature.parent().unwrap()).unwrap();
+        std::fs::write(
+            signature,
+            bundle_admission::tests::signed(&cid.to_string(), key),
+        )
+        .unwrap();
+    }
+
+    /// A launch grant authorizes the caller. The signed folder still needs
+    /// every pinned requirement before compute can load it.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_launch_with_a_grant_stops_at_its_manifest_parse_for_a_pinned_requirement() {
+    async fn a_launch_with_a_grant_refuses_a_signed_folder_with_a_missing_pin() {
         use crate::runtime::tests::{test_runtime, write_fixture_capsule, PINNED_MANIFEST};
         let (runtime, temp) = test_runtime().await;
         let capsule_dir = write_fixture_capsule(temp.path(), PINNED_MANIFEST);
+        let key = crate::bundle_admission::tests::key(29);
+        runtime
+            .configure_capsule_admission(
+                temp.path(),
+                &[hex::encode(key.verifying_key().to_bytes())],
+                false,
+            )
+            .await
+            .unwrap();
+        sign_folder_fixture(temp.path(), &capsule_dir, &key);
         let context = gateway::bind_device_session_grant(temp.path(), &["pinned-fixture"]).unwrap();
         let grant =
             gateway::issue_home_launch_token_with_context(temp.path(), "pinned-fixture", &context)
@@ -1676,8 +1705,10 @@ pub(crate) mod tests {
             panic!("a pinned manifest was launched");
         };
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        let expected = "Invalid manifest: Failed to parse capsule.json: unknown field `cid`";
-        assert!(message.starts_with(expected), "{message}");
+        assert!(
+            message.starts_with("Invalid manifest: bundle_missing:"),
+            "{message}"
+        );
         assert!(audit_log.recent_events(2).is_empty());
     }
 
@@ -1774,15 +1805,15 @@ pub(crate) mod tests {
     }
 
     /// S1: the audit for the real instance handle names the verified signer.
+    #[cfg(unix)]
     #[tokio::test]
     async fn launch_audit_names_the_verified_signer_on_the_instance_handle() {
         use crate::runtime::tests::test_runtime;
         use elastos_runtime::primitives::audit::AuditEvent;
-        use elastos_runtime::signature::{hash_content, sign_capsule, SigningKey};
 
         let (runtime, temp) = test_runtime().await;
         let runtime = std::sync::Arc::new(runtime);
-        let key = SigningKey::from_bytes(&[0x44; 32]);
+        let key = crate::bundle_admission::tests::key(0x44);
         runtime
             .configure_capsule_admission(
                 temp.path(),
@@ -1793,18 +1824,12 @@ pub(crate) mod tests {
             .unwrap();
         let capsule_dir = temp.path().join("signed-app");
         std::fs::create_dir_all(&capsule_dir).unwrap();
-        let entrypoint = b"microvm image";
-        std::fs::write(capsule_dir.join("rootfs.ext4"), entrypoint).unwrap();
-        let mut manifest: elastos_common::CapsuleManifest = serde_json::from_str(
-            r#"{"schema":"elastos.capsule/v1","version":"0.1.0","name":"signed-app","role":"app","type":"microvm","entrypoint":"rootfs.ext4"}"#,
-        )
-        .unwrap();
-        sign_capsule(&key, &mut manifest, &hash_content(entrypoint)).unwrap();
+        std::fs::write(capsule_dir.join("rootfs.ext4"), b"microvm image").unwrap();
         std::fs::write(
             capsule_dir.join("capsule.json"),
-            serde_json::to_vec(&manifest).unwrap(),
-        )
-        .unwrap();
+            r#"{"schema":"elastos.capsule/v1","version":"0.1.0","name":"signed-app","role":"app","type":"microvm","entrypoint":"rootfs.ext4"}"#,
+        ).unwrap();
+        sign_folder_fixture(temp.path(), &capsule_dir, &key);
 
         let audit_log = std::sync::Arc::new(AuditLog::new());
         let response = launch_capsule(
@@ -1851,6 +1876,7 @@ pub(crate) mod tests {
     /// body without a kind, launched for real, so the refusals cannot pass
     /// because the route refuses everything. Every violated check is reported
     /// in one run, so a plant shows all of them.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_forged_kind_is_refused_through_the_launch_route_and_mints_nothing() {
         use crate::runtime::tests::test_runtime;
@@ -1858,12 +1884,11 @@ pub(crate) mod tests {
         use axum::http::Request;
         use axum::routing::post;
         use elastos_runtime::primitives::audit::AuditEvent;
-        use elastos_runtime::signature::{hash_content, sign_capsule, SigningKey};
         use tower::ServiceExt;
 
         let (runtime, temp) = test_runtime().await;
         let runtime = Arc::new(runtime);
-        let key = SigningKey::from_bytes(&[0x44; 32]);
+        let key = crate::bundle_admission::tests::key(0x44);
         runtime
             .configure_capsule_admission(
                 temp.path(),
@@ -1874,18 +1899,12 @@ pub(crate) mod tests {
             .unwrap();
         let capsule_dir = temp.path().join("signed-app");
         std::fs::create_dir_all(&capsule_dir).unwrap();
-        let entrypoint = b"microvm image";
-        std::fs::write(capsule_dir.join("rootfs.ext4"), entrypoint).unwrap();
-        let mut manifest: elastos_common::CapsuleManifest = serde_json::from_str(
-            r#"{"schema":"elastos.capsule/v1","version":"0.1.0","name":"signed-app","role":"app","type":"microvm","entrypoint":"rootfs.ext4"}"#,
-        )
-        .unwrap();
-        sign_capsule(&key, &mut manifest, &hash_content(entrypoint)).unwrap();
+        std::fs::write(capsule_dir.join("rootfs.ext4"), b"microvm image").unwrap();
         std::fs::write(
             capsule_dir.join("capsule.json"),
-            serde_json::to_vec(&manifest).unwrap(),
-        )
-        .unwrap();
+            r#"{"schema":"elastos.capsule/v1","version":"0.1.0","name":"signed-app","role":"app","type":"microvm","entrypoint":"rootfs.ext4"}"#,
+        ).unwrap();
+        sign_folder_fixture(temp.path(), &capsule_dir, &key);
 
         let audit_log = Arc::new(AuditLog::new());
         // The shell-only and auth layers sit in `api/server.rs:476-496`; this

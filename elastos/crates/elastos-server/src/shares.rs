@@ -68,6 +68,9 @@ pub struct ShareEntry {
     pub content_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance_cid: Option<String>,
+    /// The signed local bundle name, without provider object metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_bundle_cid: Option<String>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
@@ -1414,6 +1417,7 @@ mod tests {
             created_at: 1000,
             content_digest: Some("sha256:abc".to_string()),
             provenance_cid: None,
+            preview_bundle_cid: None,
         };
         let json = serde_json::to_string(&entry).unwrap();
         assert!(json.contains("content_digest"));

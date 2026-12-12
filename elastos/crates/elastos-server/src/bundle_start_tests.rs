@@ -534,6 +534,19 @@ async fn legacy_component_correctly_signed_cid_starts() {
     assert_eq!(bundle_cid(&folder).unwrap(), cid);
     assert_eq!(handle.manifest.name, "signed");
     assert_eq!(accepted.signer_did, did(&publisher.verifying_key()));
+
+    let requested = cid.parse().unwrap();
+    fs::write(folder.join(ENTRYPOINT), b"changed fixture bytes").unwrap();
+    let refusal = crate::stage_cmd::run_staged_folder_expected(
+        &home.runtime,
+        &home.data(),
+        &folder,
+        Vec::new(),
+        Some(&requested),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refusal.code(), "bundle_cid_mismatch");
 }
 
 /// The bus fixture component: it calls the bridge once when it runs for
@@ -1863,16 +1876,17 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
     let production = &source[..source.find("\npub(crate) mod tests {").unwrap()];
     assert_eq!(production.matches(".admit_closure_member(").count(), 2);
     assert_eq!(production.matches("admit_bundle_manifest(").count(), 1);
-    // The budget of a start is the server's one walk budget and nothing
-    // else: the start hands it over to its observed form, and the folder
-    // gate's two walks name the same constant. What is left starts as that
-    // budget and is changed at two places, each of which only takes away
-    // from it.
-    // Folder admission also subtracts its reported root walk from that budget.
-    assert_eq!(production.matches("BUNDLE_WALK_BUDGET").count(), 4);
-    assert!(
-        production.contains("budget_after(bundle_admission::BUNDLE_WALK_BUDGET, &walked.report)")
+    // Folder admission passes the same budget into both policy branches.
+    // These references do not add reads to the start-by-CID path.
+    let folder = body_of("async fn admit_folder_on_unix(");
+    assert_eq!(folder.matches("admit_capsule(").count(), 2);
+    assert_eq!(
+        folder
+            .matches("bundle_admission::BUNDLE_WALK_BUDGET,")
+            .count(),
+        2
     );
+    assert_eq!(production.matches("BUNDLE_WALK_BUDGET").count(), 6);
     let handed_over = "let budget = bundle_admission::BUNDLE_WALK_BUDGET;\n        \
                        self.run_by_bundle_observed(data_dir, cid, args, principal_id, budget, |_| {})";
     assert_eq!(production.matches(handed_over).count(), 1);

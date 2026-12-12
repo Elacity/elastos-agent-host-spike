@@ -3569,6 +3569,14 @@ pub async fn prepare_capsule_from_content_provider(
     registry: &ProviderRegistry,
     cid: &str,
 ) -> anyhow::Result<PathBuf> {
+    Ok(materialize_capsule_for_preview(registry, cid).await?.keep())
+}
+
+/// Keep the materialized files alive only for the duration of a preview.
+pub async fn materialize_capsule_for_preview(
+    registry: &ProviderRegistry,
+    cid: &str,
+) -> anyhow::Result<tempfile::TempDir> {
     let manifest_bytes = match fetch_bytes_via_provider(registry, cid, Some("capsule.json")).await {
         Ok(bytes) => bytes,
         Err(capsule_err) => {
@@ -3584,12 +3592,10 @@ pub async fn prepare_capsule_from_content_provider(
             }
         }
     };
-    let manifest_data = String::from_utf8(manifest_bytes.clone())
-        .map_err(|err| anyhow::anyhow!("Manifest is not valid UTF-8 for CID {}: {}", cid, err))?;
-    let manifest: elastos_common::CapsuleManifest = serde_json::from_str(&manifest_data)?;
-    manifest
-        .validate()
-        .map_err(|err| anyhow::anyhow!("Invalid manifest from CID {}: {}", cid, err))?;
+    // Materialization needs the ordinary fields. The folder admission gate
+    // closes the pins on the original manifest bytes after the fetch.
+    let manifest = crate::bundle_admission::ordinary_manifest(&manifest_bytes)
+        .map_err(|err| anyhow::anyhow!("Invalid manifest from CID {cid}: {err}"))?;
 
     tracing::info!(
         "Loading capsule '{}' ({:?}) through content availability",
@@ -3620,7 +3626,7 @@ pub async fn prepare_capsule_from_content_provider(
         }
     }
 
-    Ok(temp_dir.keep())
+    Ok(temp_dir)
 }
 
 #[async_trait]
@@ -17112,35 +17118,24 @@ mod tests {
         );
     }
 
-    /// The prepare step behind `run --cid`, `serve --cid` and `share` stops
-    /// at its own manifest parse for a pinned manifest: the error is that
-    /// parse's own text, and the parse comes before any folder is made. The
-    /// same manifest without the pin gets past the parse, to the later
-    /// refusal of its type (the control).
+    /// A pin does not change which capsule types content can materialize.
     #[tokio::test]
-    async fn content_prepare_stops_at_its_manifest_parse_for_a_pinned_requirement() {
+    async fn content_prepare_refuses_microvm_with_or_without_a_requirement_pin() {
         use crate::runtime::tests::{unpinned_manifest, PINNED_MANIFEST};
         let (_data_dir, registry, ipfs, _content) = registry_with_content_and_ipfs().await;
-        let mut errors = Vec::new();
         for manifest in [PINNED_MANIFEST.to_string(), unpinned_manifest()] {
-            let mut cat_files = ipfs.cat_files.lock().await;
-            cat_files.insert("capsule.json".to_string(), manifest.into_bytes());
-            drop(cat_files);
+            ipfs.cat_files
+                .lock()
+                .await
+                .insert("capsule.json".to_string(), manifest.into_bytes());
             let error = prepare_capsule_from_content_provider(&registry, TEST_CID)
                 .await
                 .unwrap_err();
-            errors.push(error.to_string());
+            assert!(
+                error.to_string().starts_with("MicroVM capsule opens"),
+                "{error}"
+            );
         }
-        assert!(
-            errors[0].starts_with("unknown field `cid`"),
-            "{}",
-            errors[0]
-        );
-        assert!(
-            errors[1].starts_with("MicroVM capsule opens"),
-            "{}",
-            errors[1]
-        );
     }
 
     #[tokio::test]
@@ -17152,7 +17147,12 @@ mod tests {
             "name": "shared-doc",
             "role": "content",
             "type": "data",
-            "entrypoint": "index.html"
+            "entrypoint": "index.html",
+            "requires": [{
+                "name": "viewer",
+                "kind": "capsule",
+                "cid": "bafybeicesjf2ejdmnav65ijpbr3qq2blx4ldp6c5tdtczmv5bwim3ndbsy"
+            }]
         });
         let capsule_bytes = serde_json::to_vec(&capsule_json).unwrap();
         let index_bytes = b"<html>viewer</html>".to_vec();
@@ -17174,7 +17174,7 @@ mod tests {
 
         {
             let mut cat_files = ipfs.cat_files.lock().await;
-            cat_files.insert("capsule.json".to_string(), capsule_bytes);
+            cat_files.insert("capsule.json".to_string(), capsule_bytes.clone());
             cat_files.insert(OBJECT_MANIFEST_PATH.to_string(), object_manifest_bytes);
             cat_files.insert("index.html".to_string(), index_bytes.clone());
             cat_files.insert("docs/readme.md".to_string(), markdown_bytes.clone());
@@ -17183,6 +17183,11 @@ mod tests {
         let capsule_dir = prepare_capsule_from_content_provider(&registry, TEST_CID)
             .await
             .unwrap();
+        assert_eq!(
+            std::fs::read(capsule_dir.join("capsule.json")).unwrap(),
+            capsule_bytes,
+            "folder admission needs the original manifest and its pin"
+        );
         assert_eq!(
             std::fs::read(capsule_dir.join("index.html")).unwrap(),
             index_bytes

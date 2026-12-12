@@ -1,4 +1,9 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+use elastos_bundle_identity::LabCid;
+use elastos_runtime::provider::ProviderRegistry;
+use elastos_server::bundle_admission::bundle_signature_path;
+use elastos_server::publisher_key::{open_publisher_key, publisher_key_data_dir, sign_bundle};
 
 use elastos_server::content::{
     fetch_bytes_via_provider, parse_content_object_manifest, verify_content_object_file,
@@ -7,7 +12,7 @@ use elastos_server::content::{
 use elastos_server::shares::{
     build_share_bundle, create_provenance, derive_share_id, load_or_create_share_key,
     load_share_catalog, parse_share_uri, publish_channel_head_via_provider, save_share_catalog,
-    ChannelStatus, ShareChannel, ShareEntry, ShareMeta,
+    ChannelStatus, ShareCatalog, ShareChannel, ShareEntry, ShareMeta,
 };
 
 pub async fn run_share(
@@ -19,109 +24,7 @@ pub async fn run_share(
     public_timeout: u64,
 ) -> anyhow::Result<()> {
     let content_registry = crate::get_content_registry().await?;
-    let mut catalog = load_share_catalog()?;
-    let share_id = derive_share_id(&path, channel.as_deref())?;
-    let existing = catalog.channels.get(&share_id);
-    let version = existing.map(|ch| ch.latest_version + 1).unwrap_or(1);
-    let prev_cid =
-        existing.and_then(|ch| (!ch.latest_cid.is_empty()).then(|| ch.latest_cid.clone()));
-    let prev_head_cid = existing.and_then(|ch| ch.head_cid.clone());
-    let author_did = existing
-        .and_then(|ch| ch.author_did.clone())
-        .or_else(|| catalog.author_did.clone());
-
-    let (bundle, meta) = build_share_bundle(
-        &path,
-        &share_id,
-        version,
-        prev_cid.as_deref(),
-        author_did.as_deref(),
-    )?;
-
-    println!("Sharing '{}'...", path.display());
-    let cid = elastos_server::content::publish_directory_via_provider_with_kind(
-        &content_registry,
-        bundle.path(),
-        "share",
-        Some(&share_id),
-        author_did.as_deref(),
-    )
-    .await?;
-
-    let signing_key = load_or_create_share_key()?;
-    let provenance_cid = if no_attest {
-        None
-    } else {
-        let prov_bytes = create_provenance(&cid, &meta.content_digest, &signing_key)?;
-        Some(
-            elastos_server::content::publish_bytes_via_provider(
-                &content_registry,
-                "provenance.json",
-                &prov_bytes,
-                Some(&share_id),
-                author_did.as_deref(),
-            )
-            .await?,
-        )
-    };
-
-    let head_cid = if no_head {
-        None
-    } else {
-        publish_channel_head_via_provider(
-            &content_registry,
-            &share_id,
-            &cid,
-            meta.version,
-            &ChannelStatus::Active,
-            provenance_cid.as_deref(),
-            prev_head_cid.as_deref(),
-            None,
-            author_did.as_deref(),
-            &signing_key,
-        )
-        .await
-    };
-
-    let channel_entry = catalog
-        .channels
-        .entry(share_id.clone())
-        .or_insert_with(ShareChannel::default);
-    channel_entry.latest_cid = cid.clone();
-    channel_entry.latest_version = meta.version;
-    channel_entry.updated_at = meta.created_at;
-    channel_entry.status = ChannelStatus::Active;
-    channel_entry.author_did = author_did.clone();
-    channel_entry.head_cid = head_cid.clone();
-    channel_entry.history.push(ShareEntry {
-        cid: cid.clone(),
-        version: meta.version,
-        created_at: meta.created_at,
-        content_digest: Some(meta.content_digest.clone()),
-        provenance_cid: provenance_cid.clone(),
-    });
-    save_share_catalog(&catalog)?;
-
-    println!();
-    println!("Shared: elastos://{}", cid);
-    println!();
-    println!(
-        "  Preview local:   elastos open elastos://{} --browser",
-        cid
-    );
-    println!(
-        "  Open elsewhere:  after installing Documents and the content backend, run `elastos open elastos://{} --browser`",
-        cid
-    );
-    println!(
-        "  Public link:     run `elastos share --public {}`",
-        path.display()
-    );
-    if let Some(pcid) = provenance_cid {
-        println!("  Provenance:      {}", pcid);
-    }
-    println!();
-    println!("  Channel: {}  Version: {}", share_id, meta.version);
+    let cid = publish_share(&content_registry, &path, channel, no_attest, no_head).await?;
 
     if !public {
         return Ok(());
@@ -141,6 +44,127 @@ pub async fn run_share(
         eprintln!("Warning: failed to stop public share cleanly: {}", err);
     }
     Ok(())
+}
+
+async fn publish_share(
+    content_registry: &ProviderRegistry,
+    path: &Path,
+    channel: Option<String>,
+    no_attest: bool,
+    no_head: bool,
+) -> anyhow::Result<String> {
+    let mut catalog = load_share_catalog()?;
+    let share_id = derive_share_id(path, channel.as_deref())?;
+    let existing = catalog.channels.get(&share_id);
+    let version = existing.map(|ch| ch.latest_version + 1).unwrap_or(1);
+    let prev_cid =
+        existing.and_then(|ch| (!ch.latest_cid.is_empty()).then(|| ch.latest_cid.clone()));
+    let prev_head_cid = existing.and_then(|ch| ch.head_cid.clone());
+    let author_did = existing
+        .and_then(|ch| ch.author_did.clone())
+        .or_else(|| catalog.author_did.clone());
+
+    let (bundle, meta) = build_share_bundle(
+        path,
+        &share_id,
+        version,
+        prev_cid.as_deref(),
+        author_did.as_deref(),
+    )?;
+
+    let data_dir = publisher_key_data_dir()?;
+    let preview_cid: LabCid = elastos_server::stage_cmd::bundle_cid(bundle.path())?.parse()?;
+    println!("Sharing '{}'...", path.display());
+    let cid = elastos_server::content::publish_directory_via_provider_with_kind(
+        content_registry,
+        bundle.path(),
+        "share",
+        Some(&share_id),
+        author_did.as_deref(),
+    )
+    .await?;
+
+    let signing_key = load_or_create_share_key()?;
+    let provenance_cid = if no_attest {
+        None
+    } else {
+        let prov_bytes = create_provenance(&cid, &meta.content_digest, &signing_key)?;
+        Some(
+            elastos_server::content::publish_bytes_via_provider(
+                content_registry,
+                "provenance.json",
+                &prov_bytes,
+                Some(&share_id),
+                author_did.as_deref(),
+            )
+            .await?,
+        )
+    };
+
+    let head_cid = if no_head {
+        None
+    } else {
+        publish_channel_head_via_provider(
+            content_registry,
+            &share_id,
+            &cid,
+            meta.version,
+            &ChannelStatus::Active,
+            provenance_cid.as_deref(),
+            prev_head_cid.as_deref(),
+            None,
+            author_did.as_deref(),
+            &signing_key,
+        )
+        .await
+    };
+
+    let signature = bundle_signature_path(&data_dir, &preview_cid);
+    let signed = sign_bundle(&data_dir, bundle.path(), Some(&signature))?;
+    anyhow::ensure!(
+        signed.cid == preview_cid.to_string(),
+        "Share changed during signing"
+    );
+
+    let channel_entry = catalog
+        .channels
+        .entry(share_id.clone())
+        .or_insert_with(ShareChannel::default);
+    channel_entry.latest_cid = cid.clone();
+    channel_entry.latest_version = meta.version;
+    channel_entry.updated_at = meta.created_at;
+    channel_entry.status = ChannelStatus::Active;
+    channel_entry.author_did = author_did.clone();
+    channel_entry.head_cid = head_cid.clone();
+    channel_entry.history.push(ShareEntry {
+        cid: cid.clone(),
+        version: meta.version,
+        created_at: meta.created_at,
+        content_digest: Some(meta.content_digest.clone()),
+        provenance_cid: provenance_cid.clone(),
+        preview_bundle_cid: Some(signed.cid),
+    });
+    save_share_catalog(&catalog)?;
+
+    println!();
+    println!("Shared: elastos://{}", cid);
+    println!();
+    println!(
+        "  Preview local:   elastos open elastos://{} --browser",
+        cid
+    );
+    println!("  Use this Home to preview the share with its local publisher signature.");
+    println!(
+        "  Public link:     run `elastos share --public {}`",
+        path.display()
+    );
+    if let Some(pcid) = provenance_cid {
+        println!("  Provenance:      {}", pcid);
+    }
+    println!();
+    println!("  Channel: {}  Version: {}", share_id, meta.version);
+
+    Ok(cid)
 }
 
 pub async fn run_open(uri: String, browser: bool, port: Option<u16>) -> anyhow::Result<()> {
@@ -176,20 +200,88 @@ pub async fn run_open(uri: String, browser: bool, port: Option<u16>) -> anyhow::
         crate::print_share_open_warnings(&content_registry, &catalog, &cid, meta).await;
     }
 
-    let capsule_dir =
-        elastos_server::content::prepare_capsule_from_content_provider(&content_registry, &cid)
-            .await?;
+    let (capsule_dir, preview_cid) =
+        materialize_share_preview(&content_registry, &catalog, &cid).await?;
+    let expected_cid = share_preview_identity(&cid, preview_cid.as_ref())?;
     let addr = crate::choose_local_open_addr(port)?;
-    open_capsule_dir(capsule_dir, &addr, browser).await
+    open_capsule_dir(
+        capsule_dir.path().to_path_buf(),
+        &addr,
+        browser,
+        Some(&expected_cid),
+        preview_cid.is_some(),
+    )
+    .await
+}
+
+fn share_preview_identity(cid: &str, preview_cid: Option<&LabCid>) -> anyhow::Result<LabCid> {
+    match preview_cid {
+        Some(local) => Ok(*local),
+        None => crate::requested_bundle_cid(cid),
+    }
+}
+
+async fn materialize_share_preview(
+    registry: &ProviderRegistry,
+    catalog: &ShareCatalog,
+    cid: &str,
+) -> anyhow::Result<(tempfile::TempDir, Option<LabCid>)> {
+    let preview_cid = catalog
+        .channels
+        .values()
+        .flat_map(|channel| &channel.history)
+        .filter(|entry| entry.cid == cid)
+        .find_map(|entry| entry.preview_bundle_cid.as_deref())
+        .map(str::parse)
+        .transpose()?;
+    let folder = elastos_server::content::materialize_capsule_for_preview(registry, cid).await?;
+    if preview_cid.is_some() {
+        // The provider adds its transport manifest after the Home signs.
+        // Admission still checks every published payload file against the signed bundle CID.
+        tokio::fs::remove_file(folder.path().join(CONTENT_OBJECT_MANIFEST_PATH)).await?;
+    }
+    Ok((folder, preview_cid))
 }
 
 /// Serves a fetched shared capsule on Runtime storage under the Home.
-async fn open_capsule_dir(capsule_dir: PathBuf, addr: &str, browser: bool) -> anyhow::Result<()> {
+async fn open_capsule_dir(
+    capsule_dir: PathBuf,
+    addr: &str,
+    browser: bool,
+    expected_cid: Option<&LabCid>,
+    local_preview: bool,
+) -> anyhow::Result<()> {
     let data_dir = crate::default_data_dir();
     let _host_lock =
         elastos_server::host_lock::acquire_host_process_lock(&data_dir, "share", addr)?;
-    let runtime = crate::create_runtime(data_dir.join("storage")).await?;
-    crate::serve_web_capsule(runtime, capsule_dir, addr, browser, None).await
+    let runtime = crate::create_folder_runtime(data_dir.join("storage")).await?;
+    let folders = if local_preview {
+        let cid = expected_cid.ok_or_else(|| anyhow::anyhow!("Missing signed preview CID"))?;
+        admit_local_share(&runtime, &data_dir, &capsule_dir, cid).await?
+    } else {
+        crate::admitted_web_folders(&runtime, &capsule_dir, expected_cid).await?
+    };
+    crate::serve_web_capsule(runtime, folders, addr, browser, None).await
+}
+
+/// Trust the Home's publisher for this admission only, not for the preview server.
+async fn admit_local_share(
+    runtime: &crate::Runtime,
+    data_dir: &Path,
+    capsule_dir: &Path,
+    cid: &LabCid,
+) -> anyhow::Result<crate::AdmittedWebFolders> {
+    let key = open_publisher_key(&publisher_key_data_dir()?)?;
+    let public_key = hex::encode(key.signing_key().verifying_key().as_bytes());
+    let (config, _) = elastos_runtime::bootstrap::RuntimeConfig::load(data_dir);
+    runtime
+        .configure_capsule_admission(data_dir, &[public_key], false)
+        .await?;
+    let result = crate::admitted_web_folders(runtime, capsule_dir, Some(cid)).await;
+    runtime
+        .configure_home_capsule_admission(data_dir, &config.trusted_keys, config.dev_mode)
+        .await?;
+    result
 }
 
 async fn open_release_object_if_applicable(
@@ -301,6 +393,241 @@ fn print_json_field(label: &str, value: Option<&serde_json::Value>) {
 mod tests {
     use crate::home_cmd::{tests::HOME_CMD_ENV_LOCK, ScopedEnvVar};
 
+    #[cfg(unix)]
+    mod preview_journey {
+        use super::*;
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        use elastos_runtime::provider::{
+            Provider, ProviderError, ResourceRequest, ResourceResponse,
+        };
+        use serde_json::{json, Value};
+        use sha2::{Digest, Sha256};
+        use std::{collections::BTreeMap, sync::Arc};
+
+        const CID: &str = "QmTHps514SCRS6tLXYihTGabLYHoCBkpByQJg39J3Jpcdw";
+
+        #[derive(Default)]
+        struct ContentFixture(tokio::sync::Mutex<BTreeMap<String, Vec<u8>>>);
+
+        #[async_trait::async_trait]
+        impl Provider for ContentFixture {
+            async fn handle(&self, _: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+                unreachable!("share preview uses the raw content protocol")
+            }
+
+            fn schemes(&self) -> Vec<&'static str> {
+                Vec::new()
+            }
+
+            fn name(&self) -> &'static str {
+                "share-preview-fixture"
+            }
+
+            async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
+                let mut files = self.0.lock().await;
+                match request["op"].as_str().unwrap() {
+                    "publish" if request["kind"] == "file" => {
+                        assert!(matches!(
+                            request["filename"].as_str(),
+                            Some("provenance.json" | "head.json")
+                        ));
+                        Ok(
+                            json!({"status":"ok","data":{"cid":"QmYwAPJzv5CZsnAzt8auVZRnGiDW84FK6iqBJjRitkQMFJ"}}),
+                        )
+                    }
+                    "publish" => {
+                        assert_eq!(request["object_kind"], "share");
+                        for entry in request["files"].as_array().unwrap() {
+                            files.insert(
+                                entry["path"].as_str().unwrap().into(),
+                                STANDARD.decode(entry["data"].as_str().unwrap()).unwrap(),
+                            );
+                        }
+                        let entries = files
+                            .iter()
+                            .map(|(path, bytes)| {
+                                json!({
+                                    "path": path, "size": bytes.len(),
+                                    "sha256": hex::encode(Sha256::digest(bytes)),
+                                })
+                            })
+                            .collect::<Vec<_>>();
+                        files.insert(
+                            super::super::CONTENT_OBJECT_MANIFEST_PATH.into(),
+                            serde_json::to_vec(&json!({
+                                "schema": "elastos.content.object.manifest/v1",
+                                "kind": "share", "content_digest": "sha256:test", "files": entries,
+                            }))
+                            .unwrap(),
+                        );
+                        Ok(json!({"status":"ok","data":{"cid": CID}}))
+                    }
+                    "fetch" => {
+                        assert_eq!(request["cid"], CID);
+                        let data = files.get(request["path"].as_str().unwrap()).unwrap();
+                        Ok(json!({"status":"ok","data":{"data": STANDARD.encode(data)}}))
+                    }
+                    op => panic!("unexpected operation {op}"),
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn just_shared_uri_materializes_and_admits_the_signed_preview() {
+            use super::super::*;
+            let _guard = HOME_CMD_ENV_LOCK.lock().await;
+            let temp = tempfile::tempdir().unwrap();
+            let home = temp.path().join("home");
+            let _home = ScopedEnvVar::set("HOME", home.clone());
+            let _xdg = ScopedEnvVar::set("XDG_DATA_HOME", home.join(".local/share"));
+            let data = crate::default_data_dir();
+            let md = temp.path().join("notes.md");
+            std::fs::write(&md, "# Shared notes").unwrap();
+
+            let registry = ProviderRegistry::new();
+            registry
+                .register_sub_provider("content", Arc::new(ContentFixture::default()))
+                .await
+                .unwrap();
+            let published = publish_share(&registry, &md, None, false, false)
+                .await
+                .unwrap();
+            let cid = parse_share_uri(&format!("elastos://{published}")).unwrap();
+            let (folder, preview_cid) =
+                materialize_share_preview(&registry, &load_share_catalog().unwrap(), &cid)
+                    .await
+                    .unwrap();
+            let preview_cid = preview_cid.expect("share records its signed bundle");
+            assert_ne!(preview_cid.to_string(), cid);
+            assert_eq!(
+                share_preview_identity(&cid, Some(&preview_cid)).unwrap(),
+                preview_cid
+            );
+            let foreign_cid = "QmYwAPJzv5CZsnAzt8auVZRnGawJ2tPdQZysTmvyM5KqgA";
+            let error = share_preview_identity(foreign_cid, None).unwrap_err();
+            assert!(error.to_string().contains("bundle_cid_invalid"), "{error}");
+            let runtime = crate::create_folder_runtime(data.join("storage"))
+                .await
+                .unwrap();
+            let preview = admit_local_share(&runtime, &data, folder.path(), &preview_cid)
+                .await
+                .unwrap();
+            assert_eq!(preview.serve_dir, folder.path());
+            crate::tests::assert_preview_response(&preview, "/", "<h1>Shared notes</h1>").await;
+            crate::tests::assert_preview_response(&preview, "/", "default-src 'none'").await;
+            crate::tests::assert_preview_response(&preview, "/notes.md", "# Shared notes").await;
+            assert_eq!(
+                std::fs::read_to_string(preview.serve_dir.join("notes.md")).unwrap(),
+                "# Shared notes"
+            );
+
+            // A signature for a local preview does not extend the server's general trust.
+            let error = crate::admitted_web_folders(&runtime, folder.path(), Some(&preview_cid))
+                .await
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("bundle_trust_set_empty"),
+                "{error}"
+            );
+
+            // A Home without the local record keeps the ordinary foreign-CID refusal.
+            let (foreign, local) =
+                materialize_share_preview(&registry, &ShareCatalog::default(), &cid)
+                    .await
+                    .unwrap();
+            assert!(local.is_none());
+            let error = super::super::open_capsule_dir(
+                foreign.path().into(),
+                "127.0.0.1:0",
+                false,
+                None,
+                false,
+            )
+            .await
+            .unwrap_err();
+            assert!(error.to_string().contains("bundle_unsigned"), "{error}");
+
+            std::fs::write(folder.path().join("notes.md"), "changed").unwrap();
+            assert!(
+                admit_local_share(&runtime, &data, folder.path(), &preview_cid)
+                    .await
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("bundle_cid_mismatch")
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fetched_folder_refuses_before_open() {
+        let _guard = HOME_CMD_ENV_LOCK.lock().await;
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let _home = ScopedEnvVar::set("HOME", home.clone());
+        let _xdg = ScopedEnvVar::set("XDG_DATA_HOME", home.join(".local/share"));
+        let store = crate::default_data_dir();
+        let trusted = ed25519_dalek::SigningKey::from_bytes(&[29; 32]);
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(
+            store.join("config.toml"),
+            format!(
+                "trusted_keys = [\"{}\"]\n",
+                hex::encode(trusted.verifying_key().to_bytes())
+            ),
+        )
+        .unwrap();
+        let folder = temp.path().join("fetched");
+        std::fs::create_dir(&folder).unwrap();
+        let mut manifest = serde_json::json!({
+            "schema":"elastos.capsule/v1", "version":"0.1.0", "name":"share-fixture",
+            "role":"content", "type":"data", "entrypoint":"entry"
+        });
+        let mut cid = None;
+        for (plant, code) in [
+            (0, "bundle_walk_no_manifest"),
+            (1, "bundle_unsigned"),
+            (2, "bundle_signature_not_accepted"),
+            (3, "bundle_cid_mismatch"),
+            (4, "bundle_requirement_unpinned"),
+        ] {
+            if plant == 4 {
+                manifest["requires"] = serde_json::json!([{"name":"dep","kind":"capsule"}]);
+            }
+            if plant > 0 {
+                std::fs::write(
+                    folder.join("capsule.json"),
+                    serde_json::to_vec(&manifest).unwrap(),
+                )
+                .unwrap();
+                std::fs::write(folder.join("entry"), b"a").unwrap();
+            }
+            match plant {
+                2 => {
+                    crate::tests::sign_folder(
+                        &store,
+                        &folder,
+                        &ed25519_dalek::SigningKey::from_bytes(&[9; 32]),
+                    );
+                }
+                3 => {
+                    cid = Some(crate::tests::sign_folder(&store, &folder, &trusted));
+                    std::fs::write(folder.join("entry"), b"b").unwrap();
+                }
+                4 => {
+                    cid = Some(crate::tests::sign_folder(&store, &folder, &trusted));
+                }
+                _ => {}
+            }
+            let error =
+                super::open_capsule_dir(folder.clone(), "127.0.0.1:0", false, cid.as_ref(), false)
+                    .await
+                    .unwrap_err();
+            assert!(error.to_string().contains(code), "plant {plant}: {error}");
+        }
+    }
+
     /// `elastos open` must fetch the capsule through ipfs-provider first, so
     /// this enters at the step that opens storage, with HOME in a temp dir and
     /// a file where the Home storage directory belongs.
@@ -321,7 +648,8 @@ mod tests {
         let storage = home.join(".local/share/elastos/storage");
         std::fs::create_dir_all(storage.parent().unwrap()).unwrap();
         std::fs::write(&storage, b"not a directory").unwrap();
-        let open = super::open_capsule_dir(temp.path().to_path_buf(), "127.0.0.1:0", false);
+        let open =
+            super::open_capsule_dir(temp.path().to_path_buf(), "127.0.0.1:0", false, None, false);
         let deadline = std::time::Duration::from_secs(60);
         // A spawned task turns any panic past the storage step into an outcome.
         let outcome = tokio::time::timeout(deadline, tokio::spawn(open)).await;

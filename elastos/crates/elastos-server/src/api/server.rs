@@ -197,7 +197,7 @@ pub(crate) fn resident_frame_routes(
 ///
 /// `start_server_with_sessions` serves this router, and the test server
 /// builds it too, so tests reach the routes `elastos serve` serves.
-pub(crate) fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
+pub fn build_router(config: ServerConfig) -> anyhow::Result<Router> {
     if config.agents_only {
         return crate::api::agent_plane::router(config);
     }
