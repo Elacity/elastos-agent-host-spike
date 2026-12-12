@@ -41,7 +41,11 @@ separate `llama-server` child through `child::start`, using `model_plan.rs` and
 On Linux x86_64 and aarch64, both use Landlock and seccomp confinement.
 The Linux engine also starts in its own user and network namespace, because
 abstract Unix socket names belong to a network namespace and neither Landlock
-nor the bind rule covers them. Runtime refuses engine start if it cannot create
+nor the bind rule covers them. Runtime requires this private namespace for
+Linux engine starts. If the host refuses it, Runtime refuses the start with
+"engine network isolation unavailable on this host" before the engine payload
+runs. Runtime also confirms the engine's private namespace in the parent
+before it accepts the start. Runtime refuses engine start if it cannot create
 and confirm this namespace. The refusal names an AppArmor user namespace
 restriction when applicable and points to the operator remedies in
 [Model provider](docs/MODEL_PROVIDER.md#linux-user-namespaces).

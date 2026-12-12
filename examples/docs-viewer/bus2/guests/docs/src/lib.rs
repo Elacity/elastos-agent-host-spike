@@ -20,12 +20,13 @@
 
 wit_bindgen::generate!({ path: "../../../../bus2-proof/wit", world: "product-capsule-v2" });
 
+use capsule_kit_guest::v2::{self, read_bounded, resident};
 use docs_model::text;
 use docs_model::{Block, Kind, ModelError, Span, Style};
 use elastos::bus::types::{BusError, Event, InvokeRequest};
 use elastos::bus::ui::{Block as UiBlock, Image, Item, Nested, Span as UiSpan};
 use elastos::bus::{capabilities, providers, ui};
-use wit_bindgen::StreamResult;
+use wit_bindgen::{StreamReader, StreamResult};
 
 pub use elastos_frame_rules::{
     control_refusal, is_image, ANSWER_DOES_NOT_FIT, MAX_ANSWER_BYTES, MAX_BLOCKS, MAX_DEPTH,
@@ -37,8 +38,6 @@ const PLAIN_NOT_SHOWN: &str = "Not shown: the name has a control character";
 /// A present the host refused for a reason that is not a limit.
 const NOT_DISPLAYED: &str = "Not shown: this document could not be displayed";
 
-/// Bytes the guest asks for per read of the stream.
-const READ_BUFFER: usize = 16 * 1024;
 /// The same block cap as `elastos_frame_rules`, which the Runtime and the proof host use.
 const MAX_NODES: usize = MAX_BLOCKS;
 const TRUNCATION_NOTICE: &str = "… more content is not shown";
@@ -59,6 +58,10 @@ const _: () = assert!(
 );
 
 struct Reader;
+
+capsule_kit_guest::v2_error_conversions!(BusError);
+capsule_kit_guest::v2_byte_stream!(Stream, StreamReader<u8>, StreamResult);
+capsule_kit_guest::v2_event_stream!(Events, StreamReader<Event>, Event);
 
 /// Why a document is not shown. Authority failures are not here: they end
 /// the run.
@@ -82,31 +85,22 @@ async fn read_document(uri: &str) -> Result<Result<(String, Vec<u8>), String>, B
         grant: Some(grant.id),
         params: format!(r#"{{"max_bytes":{MAX_DOCUMENT_BYTES}}}"#).into_bytes(),
     };
-    let (_status, mut stream, trailer) = match providers::invoke(request, None).await {
+    let (_status, stream, trailer) = match providers::invoke(request, None).await {
         Ok(read) => read,
         Err(BusError::Denied(why)) => return Err(BusError::Denied(why)),
         Err(other) => return Ok(Err(reason(&other))),
     };
-    let mut bytes = Vec::new();
-    loop {
-        let (result, chunk) = stream.read(Vec::with_capacity(READ_BUFFER)).await;
-        if bytes.len() + chunk.len() > MAX_DOCUMENT_BYTES {
-            return Ok(Err(format!(
-                "sent more than the {MAX_DOCUMENT_BYTES} bytes asked for; none are used"
-            )));
-        }
-        bytes.extend_from_slice(&chunk);
-        match result {
-            StreamResult::Complete(_) => continue,
-            StreamResult::Dropped => break,
-            StreamResult::Cancelled => return Ok(Err("could not be read whole".to_string())),
-        }
-    }
-    // Only the trailing future says whether these bytes are the document.
-    match trailer.await {
-        Ok(()) => Ok(Ok((grant_id, bytes))),
-        Err(BusError::Denied(why)) => Err(BusError::Denied(why)),
-        Err(other) => Ok(Err(reason(&other))),
+    match read_bounded(
+        Stream(stream),
+        async { trailer.await.map_err(Into::into) },
+        MAX_DOCUMENT_BYTES,
+        MAX_DOCUMENT_BYTES,
+    )
+    .await
+    {
+        Ok(bytes) => Ok(Ok((grant_id, bytes))),
+        Err(v2::BusError::Denied(why)) => Err(BusError::Denied(why)),
+        Err(other) => Ok(Err(reason(&other.into()))),
     }
 }
 
@@ -557,31 +551,36 @@ async fn nodes_for(uri: &str) -> Result<Vec<UiBlock>, BusError> {
     Ok(fit(resolved))
 }
 
-impl exports::elastos::bus::lifecycle::Guest for Reader {
-    async fn run(mut events: wit_bindgen::StreamReader<Event>) -> Result<(), BusError> {
-        while let Some(event) = events.next().await {
-            if let Event::Message(uri) = event {
-                let uri = String::from_utf8(uri)
-                    .map_err(|_| BusError::Invalid("a document URI is UTF-8".to_string()))?;
-                let nodes = nodes_for(&uri).await?;
-                if let Err(error) = ui::present(nodes).await {
-                    // Denied ends the run. Any other refusal, including
-                    // Invalid, is one visible line and the reader continues.
-                    if matches!(error, BusError::Denied(_)) {
-                        return Err(error);
-                    }
-                    // The answer size is the one limit `fit` cannot see, so
-                    // it stays a "more" line. Any other refusal is plain.
-                    let line = match &error {
-                        BusError::Invalid(why) if why == ANSWER_DOES_NOT_FIT => {
-                            "… more is not shown"
-                        }
-                        _ => NOT_DISPLAYED,
-                    };
-                    ui::present(vec![paragraph(line)]).await?;
+impl resident::Resident for Reader {
+    type Event = Event;
+    async fn handle(&mut self, event: Event) -> Result<resident::Flow, v2::BusError> {
+        if let Event::Message(uri) = event {
+            let uri = String::from_utf8(uri)
+                .map_err(|_| BusError::Invalid("a document URI is UTF-8".to_string()))?;
+            let nodes = nodes_for(&uri).await?;
+            if let Err(error) = ui::present(nodes).await {
+                // Denied ends the run. Any other refusal, including
+                // Invalid, is one visible line and the reader continues.
+                if matches!(error, BusError::Denied(_)) {
+                    return Err(error.into());
                 }
+                // The answer size is the one limit `fit` cannot see, so
+                // it stays a "more" line. Any other refusal is plain.
+                let line = match &error {
+                    BusError::Invalid(why) if why == ANSWER_DOES_NOT_FIT => "… more is not shown",
+                    _ => NOT_DISPLAYED,
+                };
+                ui::present(vec![paragraph(line)]).await?;
             }
         }
+        Ok(resident::Flow::Continue)
+    }
+    fn cleanup(&mut self) {}
+}
+
+impl exports::elastos::bus::lifecycle::Guest for Reader {
+    async fn run(events: StreamReader<Event>) -> Result<(), BusError> {
+        resident::run(Events(events), &mut Reader).await?;
         Ok(())
     }
 }

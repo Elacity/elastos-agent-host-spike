@@ -80,15 +80,25 @@ impl Fixture {
         Self::with_bundle(dynamic, false)
     }
     fn with_bundle(dynamic: bool, bundled: bool) -> Self {
-        Self::build(dynamic, bundled, 0, false)
+        Self::build(dynamic, bundled, 0, false, false)
     }
     fn with_cold_delay(ms: u64) -> Self {
-        Self::build(false, false, ms, false)
+        Self::build(false, false, ms, false, false)
     }
     fn with_cold_hold() -> Self {
-        Self::build(false, false, 0, true)
+        Self::build(false, false, 0, true, false)
     }
-    fn build(dynamic: bool, bundled: bool, cold_delay_ms: u64, cold_hold: bool) -> Self {
+    #[cfg(target_os = "linux")]
+    fn with_startup_witness() -> Self {
+        Self::build(false, false, 0, false, true)
+    }
+    fn build(
+        dynamic: bool,
+        bundled: bool,
+        cold_delay_ms: u64,
+        cold_hold: bool,
+        start_witness: bool,
+    ) -> Self {
         let root = match std::env::var_os("ELASTOS_S3_OWNER_RECEIPT") {
             Some(receipt) => {
                 tempfile::tempdir_in(std::path::Path::new(&receipt).parent().unwrap()).unwrap()
@@ -166,6 +176,10 @@ impl Fixture {
             std::os::unix::fs::symlink(library_name, bundle.join(alias)).unwrap();
         }
         let mut compiler = compiler();
+        #[cfg(target_os = "linux")]
+        if start_witness {
+            compiler.arg(r#"-DENGINE_START_WITNESS="ENGINE_STARTED\n""#);
+        }
         if cold_hold {
             compiler.arg("-DCOLD_HOLD");
         }
@@ -194,7 +208,7 @@ impl Fixture {
             compiler.args(["-pthread", "-Wl,--no-as-needed", "-lstdc++"]);
         }
         #[cfg(not(target_os = "linux"))]
-        let _ = dynamic;
+        let _ = (dynamic, start_witness);
         let output = compiler
             .args(["-D_GNU_SOURCE", "-O2"])
             .arg(format!(
@@ -553,7 +567,7 @@ async fn s3_f_engine_weight_bind_and_separate_authority_probes() {
         (alias, listener)
     };
     let (socket, generation) = owner.ensure("slot-a").await.unwrap();
-    let mut stream = UnixStream::connect(socket).await.unwrap();
+    let mut stream = UnixStream::connect(&socket).await.unwrap();
     assert!(local_model_broker::matches_generation(&stream, generation));
     stream
         .write_all(b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
@@ -575,7 +589,10 @@ async fn s3_f_engine_weight_bind_and_separate_authority_probes() {
         let name = std::os::unix::net::SocketAddr::from_abstract_name(&alias).unwrap();
         std::os::unix::net::UnixStream::connect_addr(&name)
     };
+    let answer = broker_request(socket.to_str().unwrap(), b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nContent-Type: application/json\r\n\r\n{}").await;
     owner.release(Some("slot-a")).await.unwrap();
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert!(answer.contains("\"answer\":\"answer\""), "{answer}");
     assert_eq!(
         body["probes"],
         if cfg!(target_os = "linux") { 4095 } else { 511 },
@@ -599,6 +616,256 @@ async fn s3_f_engine_weight_bind_and_separate_authority_probes() {
     assert_eq!(owner.network_isolation().await, None);
 }
 
+// Start through the same engine fence as the owner, retaining stdout before
+// child::start consumes the spec. No output drainer competes with the witness.
+#[cfg(target_os = "linux")]
+fn start_witness_child(
+    offer: &Offer,
+    bind: &std::path::Path,
+    netns: engine_plan::Netns,
+) -> (Result<child::Child, String>, OwnedFd) {
+    let authority = authority();
+    let inputs = engine_plan::EngineInputs {
+        copy: offer.engine.path.clone(),
+        lib_dir: PathBuf::new(),
+        weight: offer.weight.path.clone(),
+        bind_dir: bind.to_path_buf(),
+        netns,
+    };
+    let staged = engine_plan::StagedLibraries {
+        files: Vec::new(),
+        entries: Vec::new(),
+    };
+    let meta = fs::metadata(bind).unwrap();
+    let (stdin, to_child) = pipe().unwrap();
+    let (from_child, stdout) = pipe().unwrap();
+    let observer = from_child.try_clone().unwrap();
+    // #2076 (merged into main) passes the verified weight file's open descriptor to the engine start.
+    let weight = fs::File::open(&offer.weight.path).unwrap();
+    let result = child::start(child::ChildSpec {
+        model: None,
+        engine: Some((
+            &authority,
+            &inputs,
+            &staged,
+            std::os::fd::AsFd::as_fd(&weight),
+        )),
+        root: os_entry::CheckedDirectory {
+            path: bind,
+            dev: meta.dev(),
+            ino: meta.ino(),
+        },
+        provider: RuntimeProviderId::Model,
+        admitted: rights::admit_engine(&authority).unwrap(),
+        executable: CheckedExecutable::pinned(&offer.engine.path, &offer.engine.digest)
+            .unwrap()
+            .with_home_data_dir(&offer.base),
+        args: engine_args(offer, &engine_plan::socket_path(bind).unwrap()).unwrap(),
+        stdio: os_entry::ChildStdio {
+            stdin,
+            stdout,
+            to_child,
+            from_child,
+        },
+    });
+    (result, observer)
+}
+
+#[cfg(target_os = "linux")]
+fn read_start_witness(observer: OwnedFd, to_eof: bool) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut reader = fs::File::from(observer);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut bytes = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(format!("startup witness timed out: {bytes:?}"));
+        }
+        let mut poll = libc::pollfd {
+            fd: reader.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut poll, 1, remaining.as_millis().max(1) as i32) };
+        if ready == 0 {
+            continue;
+        }
+        if ready < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error.to_string());
+        }
+        let mut buffer = [0; 256];
+        match reader.read(&mut buffer) {
+            Ok(0) => return Ok(bytes),
+            Ok(count) => {
+                bytes.extend_from_slice(&buffer[..count]);
+                if !to_eof {
+                    return Ok(bytes);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+}
+
+// The child receives the host's EPERM answer before any engine instruction.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn s4_refused_namespace_runs_no_engine_payload() {
+    let fixture = Fixture::with_startup_witness();
+    let owner = fixture.owner(authority()).await;
+    let offer = owner.assigned("slot-a").await.unwrap();
+    let bind = tempfile::Builder::new()
+        .prefix("s4-witness-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    fs::set_permissions(bind.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    // Positive control runs under engine seccomp + Landlock + private netns.
+    let (started, observer) = start_witness_child(&offer, bind.path(), Default::default());
+    let mut child = started.unwrap();
+    let isolation = child.network;
+    let witness = read_start_witness(observer, false);
+    child.request_stop();
+    let reaped = child.process.status_mut().await;
+    child.process.mark_reaped();
+    reaped.unwrap();
+    assert_eq!(isolation, engine_plan::NetworkIsolation::Private);
+    assert_eq!(witness.unwrap(), b"ENGINE_STARTED\n");
+    let (started, observer) = start_witness_child(
+        &offer,
+        bind.path(),
+        engine_plan::Netns {
+            deny_for_test: true,
+            ..Default::default()
+        },
+    );
+    // Reap even an incorrectly accepted child before checking its output.
+    let refusal = match started {
+        Ok(mut child) => {
+            child.request_stop();
+            let reaped = child.process.status_mut().await;
+            child.process.mark_reaped();
+            reaped.unwrap();
+            "engine unexpectedly started".to_string()
+        }
+        Err(error) => error,
+    };
+    let bytes = read_start_witness(observer, true).unwrap();
+    assert!(
+        bytes.is_empty(),
+        "engine payload ran after namespace refusal: {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert!(
+        refusal.contains(engine_plan::NETWORK_ISOLATION_UNAVAILABLE),
+        "{refusal}"
+    );
+    owner.release(None).await.unwrap();
+    let owner = fixture
+        .owner_with(
+            authority(),
+            engine_plan::Netns {
+                deny_for_test: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    let result = owner.ensure("slot-a").await;
+    let isolation = owner.network_isolation().await;
+    owner.release(None).await.unwrap();
+    assert_eq!(isolation, None);
+    assert!(engine_dirs(&fixture).is_empty());
+    let refusal = result.unwrap_err();
+    assert!(
+        refusal
+            .to_string()
+            .contains(engine_plan::NETWORK_ISOLATION_UNAVAILABLE),
+        "{refusal}"
+    );
+}
+
+// Skipping unshare keeps a live child in the parent's namespace. The parent
+// must reject it after exec and reap it before returning the named refusal.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn s4_unconfirmed_namespace_refuses_and_reaps_engine() {
+    let fixture = Fixture::with_cold_hold();
+    let policy = engine_plan::Netns {
+        skip_unshare_for_test: true,
+        ..Default::default()
+    };
+    let owner = fixture.owner_with(authority(), policy).await;
+    let offer = owner.assigned("slot-a").await.unwrap();
+    // Under /tmp at 0700, like the positive control: a group-writable parent
+    // (umask 0002) or a long base path must not fail the bind before fork.
+    let bind = tempfile::Builder::new()
+        .prefix("s4-unconfirmed-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    fs::set_permissions(bind.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let (started, observer) = start_witness_child(&offer, bind.path(), policy);
+    let refusal = match started {
+        Ok(mut child) => {
+            child.request_stop();
+            let reaped = child.process.status_mut().await;
+            child.process.mark_reaped();
+            reaped.unwrap();
+            panic!("engine unexpectedly started in the parent's namespace");
+        }
+        Err(refusal) => refusal,
+    };
+    assert!(
+        refusal.contains("the private network namespace is unconfirmed"),
+        "{refusal}"
+    );
+    let pid: libc::pid_t = refusal
+        .split("(child pid ")
+        .nth(1)
+        .and_then(|tail| tail.split(')').next())
+        .expect("refusal names the child pid")
+        .parse()
+        .unwrap();
+    let waited = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
+    let errno = std::io::Error::last_os_error().raw_os_error();
+    if waited == 0 {
+        // A missing parent reap must fail without leaving the held child alive.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+            libc::waitpid(pid, std::ptr::null_mut(), 0);
+        }
+    }
+    assert_eq!(waited, -1, "parent must have reaped the refused child");
+    assert_eq!(errno, Some(libc::ECHILD));
+    assert_eq!(local_model_broker::process_birth(pid as u32), None);
+    assert!(!bind.path().join("engine.sock").exists());
+    assert!(engine_dirs(&fixture).is_empty());
+    // COLD_HOLD runs before bind and writes no stdout; EOF proves it is gone.
+    assert!(read_start_witness(observer, true).unwrap().is_empty());
+
+    let result = owner.ensure("slot-a").await;
+    let isolation = owner.network_isolation().await;
+    owner.release(None).await.unwrap();
+    assert_eq!(isolation, None);
+    assert!(engine_dirs(&fixture).is_empty());
+    let refusal = result.unwrap_err();
+    assert!(
+        refusal
+            .to_string()
+            .contains("the private network namespace is unconfirmed"),
+        "{refusal}"
+    );
+}
+
+#[test]
+fn s4_default_namespace_policy() {
+    assert!(engine_plan::Netns::default().test_override().is_none());
+}
+
 /// The injected kernel refusal exercises the same fail-closed launch path.
 #[cfg(all(target_os = "linux", not(elastos_unsupported_os_check)))]
 #[tokio::test]
@@ -609,6 +876,7 @@ async fn linux_refused_userns_fails_closed() {
             authority(),
             engine_plan::Netns {
                 deny_for_test: true,
+                ..Default::default()
             },
         )
         .await;
@@ -2268,23 +2536,138 @@ async fn r24_launch_checks_cancellation_during_artifact_verification() {
     owner.release(None).await.unwrap();
 }
 
-#[tokio::test]
+// Other engine_owner tests hash at the same time. Only this license carries the
+// marker, so only this admission pauses inside the hash.
+const ADMISSION_HASH_YIELD_MARKER: &[u8] = b"ELASTOS_ADMISSION_HASH_YIELD_PROBE_v1";
+
+struct AdmissionHashPause {
+    worker: std::thread::ThreadId,
+    entered: tokio::sync::oneshot::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+static ADMISSION_HASH_PAUSE: std::sync::Mutex<Option<AdmissionHashPause>> =
+    std::sync::Mutex::new(None);
+
+struct ClearAdmissionHashPause;
+
+impl Drop for ClearAdmissionHashPause {
+    fn drop(&mut self) {
+        if let Ok(mut pause) = ADMISSION_HASH_PAUSE.lock() {
+            *pause = None;
+        }
+    }
+}
+
+fn chunk_has_admission_hash_marker(chunk: &[u8]) -> bool {
+    let marker = ADMISSION_HASH_YIELD_MARKER;
+    chunk.len() >= marker.len() && chunk.windows(marker.len()).any(|window| window == marker)
+}
+
+fn pause_admission_hash_when_marked(chunk: &[u8]) {
+    if !chunk_has_admission_hash_marker(chunk) {
+        return;
+    }
+    let Some(pause) = ADMISSION_HASH_PAUSE
+        .lock()
+        .expect("admission hash pause")
+        .take()
+    else {
+        return;
+    };
+    // Same thread as the current_thread worker: blocking here would stall the
+    // probe. Leave the counter unchanged so the test fails instead of hanging.
+    if std::thread::current().id() == pause.worker {
+        return;
+    }
+    let _ = pause.entered.send(());
+    let _ = pause.release.recv();
+}
+
+fn stamp_admission_hash_marker(config: &mut ProviderConfig) {
+    let engine = std::path::PathBuf::from(
+        config.extra["offers"][0]["adapter"]["engine"]["path"]
+            .as_str()
+            .expect("engine path"),
+    );
+    let bundle = engine.parent().expect("engine bundle");
+    let license = bundle.join("licenses/vendor/LICENSE");
+    let receipt_path = bundle.join(".elastos-engine.json");
+    let engine_bytes = fs::read(&engine).expect("engine");
+    let receipt_bytes = fs::read(&receipt_path).expect("receipt");
+    assert!(
+        !chunk_has_admission_hash_marker(&engine_bytes)
+            && !chunk_has_admission_hash_marker(&receipt_bytes),
+        "yield marker must be unique to the license"
+    );
+    let mut license_bytes = fs::read(&license).expect("license");
+    assert!(
+        license_bytes.len() + ADMISSION_HASH_YIELD_MARKER.len() < 1024 * 1024,
+        "yield marker must sit in one hash chunk"
+    );
+    assert!(!chunk_has_admission_hash_marker(&license_bytes));
+    license_bytes.extend_from_slice(ADMISSION_HASH_YIELD_MARKER);
+    fs::write(&license, &license_bytes).expect("stamp license");
+    let mut receipt: serde_json::Value =
+        serde_json::from_slice(&receipt_bytes).expect("receipt json");
+    let license_digest = format!("sha256:{:x}", Sha256::digest(&license_bytes));
+    let mut stamped = false;
+    for entry in receipt["entries"].as_array_mut().expect("receipt entries") {
+        if entry["path"] == "licenses/vendor/LICENSE" {
+            entry["sha256"] = serde_json::json!(license_digest);
+            stamped = true;
+        }
+    }
+    assert!(stamped, "license receipt entry");
+    fs::set_permissions(&receipt_path, fs::Permissions::from_mode(0o600)).expect("receipt mode");
+    fs::write(
+        &receipt_path,
+        serde_json::to_vec(&receipt).expect("receipt bytes"),
+    )
+    .expect("write receipt");
+    fs::set_permissions(&receipt_path, fs::Permissions::from_mode(0o400)).expect("receipt mode");
+    config.extra["runtime_engine_receipts"]["a"] = serde_json::json!(digest(&receipt_path));
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn r24_offer_admission_yields_the_tokio_worker_while_hashing() {
-    let fixture = Fixture::new();
+    let mut fixture = Fixture::new();
+    stamp_admission_hash_marker(&mut fixture.config);
     let owner = fixture.owner(authority()).await;
-    let progressed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (entered, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let _clear = ClearAdmissionHashPause;
+    *ADMISSION_HASH_PAUSE.lock().expect("admission hash pause") = Some(AdmissionHashPause {
+        worker: std::thread::current().id(),
+        entered,
+        release: release_rx,
+    });
+    let _hook = elastos_common::local_engine::install_admission_hash_chunk_hook(
+        pause_admission_hash_when_marked,
+    );
+    let progressed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let observer = progressed.clone();
-    let task = tokio::spawn(async move {
-        observer.store(true, std::sync::atomic::Ordering::Release);
+    let probe = tokio::spawn(async move {
+        if entered_rx.await.is_ok() {
+            observer.fetch_add(1, std::sync::atomic::Ordering::Release);
+            let _ = release_tx.send(());
+        }
     });
     let mut config = fixture.config.clone();
-    owner.prepare_refresh(&mut config, false).await.unwrap();
-    assert!(
+    owner
+        .prepare_refresh(&mut config, false)
+        .await
+        .expect("admission");
+    // Close the probe's channel if admission finished without reaching the hook.
+    drop(_hook);
+    drop(_clear);
+    probe.await.expect("probe");
+    assert_eq!(
         progressed.load(std::sync::atomic::Ordering::Acquire),
+        1,
         "admission hashing held the Tokio worker"
     );
-    task.await.unwrap();
-    owner.release(None).await.unwrap();
+    owner.release(None).await.expect("release");
 }
 
 #[tokio::test]
