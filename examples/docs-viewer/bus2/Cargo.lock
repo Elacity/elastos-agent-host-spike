@@ -380,6 +380,7 @@ dependencies = [
 name = "docs-bus2-guest"
 version = "0.1.0"
 dependencies = [
+ "capsule-kit-guest",
  "docs-model",
  "elastos-frame-rules",
  "serde",

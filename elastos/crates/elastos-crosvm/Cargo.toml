@@ -6,6 +6,7 @@ license.workspace = true
 description = "ElastOS crosvm Compute Provider - Run capsules in crosvm VMs"
 
 [dependencies]
+elastos-runtime = { path = "../elastos-runtime" }
 elastos-common = { path = "../elastos-common" }
 elastos-compute = { path = "../elastos-compute" }
 

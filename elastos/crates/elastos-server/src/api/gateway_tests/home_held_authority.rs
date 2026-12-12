@@ -534,6 +534,13 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-server/src/api/gateway_home_system.rs",
+        "home_v2_frame_press",
+        "bearer_auth",
+        1,
+        mark("home-own", "managed Runtime attach shell token", "Home", "Home uses the verified principal's shell token to send the press to the managed Runtime"),
+    ),
+    row(
+        "elastos-server/src/api/gateway_home_system.rs",
         "local_model_offer_is_shared",
         "HomeLaunchTokenContext::resolved",
         1,
@@ -1016,7 +1023,7 @@ fn rows() -> Vec<HeldRow> {
     row(
         "elastos-server/src/auth.rs",
         "load_audit_chain_activation_unlocked",
-        "load_or_create_did",
+        "load_authority_did",
         1,
         mark("home-own", "audit chain", "Home", "Home reads its audit chain with this device"),
     ),
@@ -1030,7 +1037,7 @@ fn rows() -> Vec<HeldRow> {
     row(
         "elastos-server/src/auth.rs",
         "persist_audit_chain_activation_unlocked",
-        "load_or_create_did",
+        "load_authority_did",
         1,
         mark("home-own", "audit chain", "Home", "Home writes its audit chain with this device"),
     ),
@@ -1065,7 +1072,7 @@ fn rows() -> Vec<HeldRow> {
     row(
         "elastos-server/src/auth.rs",
         "verify_audit_chain_from",
-        "load_or_create_did",
+        "load_authority_did",
         1,
         mark("home-own", "audit chain check", "Home", "Home checks its audit chain with this device"),
     ),
@@ -1421,17 +1428,17 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-server/src/resource_bridge.rs",
-        "handle_request",
+        "handle_request_with_launch",
         "capability_manager.grant",
-        1,
-        mark("runtime-own", "launch capability", "capsule", "The bridge grants a launch-bound capability"),
+        2,
+        mark("runtime-own", "launch capability", "capsule", "The bridge grants access to bound launch content or output, or grants a single-use read after the component provider approves the document claim"),
     ),
     row(
         "elastos-server/src/resource_bridge.rs",
-        "handle_request",
+        "handle_request_with_launch",
         "encode_bridge_capability_token",
-        2,
-        mark("runtime-own", "bridge capability", "capsule", "The bridge encodes launch-bound capabilities"),
+        3,
+        mark("runtime-own", "bridge capability", "capsule", "The bridge encodes launch content or output grants, single-use document read grants, and shell-approved grants"),
     ),
     row(
         "elastos-server/src/resource_bridge.rs",
@@ -1802,6 +1809,7 @@ fn needles() -> Vec<(String, String)> {
         call(&["read_kept_", "launch"]),
         call(&["read_kept_", "page_file"]),
         call(&["load_or_", "create_did"]),
+        call(&["load_authority_", "did"]),
         call(&["load_existing_", "did"]),
         call(&["load_existing_", "device_signing_key"]),
         call(&["load_or_", "create_device_key"]),
@@ -1831,6 +1839,7 @@ fn sources() -> &'static BTreeMap<String, String> {
 fn device_key_labels() -> BTreeSet<String> {
     [
         ["load_or_", "create_did"].concat(),
+        ["load_authority_", "did"].concat(),
         ["load_existing_", "did"].concat(),
         ["load_existing_", "device_signing_key"].concat(),
         ["load_or_", "create_device_key"].concat(),
