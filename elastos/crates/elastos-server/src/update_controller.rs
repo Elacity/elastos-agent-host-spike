@@ -60,9 +60,16 @@ const UPDATE_CARRIER_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 // Every Home start shares runtime_control::RUNTIME_READY_TIMEOUT. One update is
 // bounded by a candidate start plus one rollback start.
 use crate::runtime_control::RUNTIME_READY_TIMEOUT as READY_TIMEOUT;
-// A recovery run starts the restored previous release at most this often, so it
-// stays within the same bound as one update's candidate and rollback starts.
+// This budget covers the original rollback and every later recovery run.
 const PREVIOUS_START_ATTEMPTS: usize = 2;
+const RECOVERY_ATTEMPTS: &str = "recovery-attempts.json";
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryAttempts {
+    request_id: String,
+    count: usize,
+}
 const RUNTIME_LOG: &str = "runtime.log";
 const PREVIOUS_RUNTIME_LOG: &str = "runtime.previous.log";
 // Each start appends to runtime.log; past this size the next start moves it aside once.
@@ -773,7 +780,7 @@ fn bootstrap_controller(
     directory: impl FnOnce(&Path) -> Result<PathBuf>,
     lease: impl FnOnce(&Path) -> Result<FileLock>,
     writer: impl FnOnce(&Path) -> Result<crate::install_transaction::InstallationGuard>,
-) -> Result<Option<ControllerBootstrap>> {
+) -> Result<ControllerBootstrap> {
     crate::install_transaction::refuse_pending_home_start(data, binary)?;
     crate::installed_release::read_without_migration(data, binary, source)?;
     let result = (|| {
@@ -795,16 +802,13 @@ fn bootstrap_controller(
         })
     })();
     match result {
-        Ok(bootstrap) => Ok(Some(bootstrap)),
         Err(error) if controller_space_error(&error) => {
             crate::install_transaction::refuse_pending_home_start(data, binary)?;
-            if first_start_without_controller_authority(data)? {
-                Ok(None)
-            } else {
-                Err(error)
-            }
+            // Keep existing controller or lease refusals ahead of the space error.
+            recheck_first_start_controller_lease(data)?;
+            Err(error)
         }
-        Err(error) => Err(error),
+        result => result,
     }
 }
 
@@ -836,36 +840,56 @@ fn reuse_home_inputs_after_space_refusal(
     match result {
         Err(error) if controller_space_error(&error) => {
             let installed = crate::installed_release::read_without_migration(data, binary, source)?;
-            if prepare_controller(directory, binary, &installed.binary_sha256, |_, _| {
+            match prepare_controller(directory, binary, &installed.binary_sha256, |_, _| {
                 Err(storage_full_error().into())
-            })? {
-                Ok(installed)
-            } else {
-                Err(error)
+            }) {
+                Ok(()) => Ok(installed),
+                Err(check) if controller_space_error(&check) => Err(error),
+                Err(check) => Err(check),
             }
         }
         result => result,
     }
 }
 
-fn first_start_without_controller_authority(data: &Path) -> Result<bool> {
+fn recheck_first_start_controller_lease(data: &Path) -> Result<()> {
     let directory = data.join(DIRECTORY);
     if !path_present(&directory)? {
-        return Ok(true);
+        return Ok(());
     }
     check_controller_directory(&directory)?;
     let mut lease = None;
     for entry in fs::read_dir(&directory)? {
         let entry = entry?;
         if entry.file_name() != "controller.lock" {
-            return Ok(false);
+            return Ok(());
         }
         // An empty safe lock carries no receipt authority, but an active lease
         // still owns startup even before its first controller copy.
         lease = Some(acquire_lease(&directory)?);
     }
     drop(lease);
-    Ok(true)
+    Ok(())
+}
+
+/// When `ELASTOS_HOME_LOW_SPACE_FAULT` names this step, the step returns ENOSPC.
+/// Any other value leaves the step on its normal path.
+///
+/// `cargo test` builds this binary with debug assertions, so the real-binary
+/// exit test can inject the fault. A release build does not compile the read.
+#[cfg(debug_assertions)]
+fn injected_home_low_space_fault(step: &str) -> Result<()> {
+    if std::env::var("ELASTOS_HOME_LOW_SPACE_FAULT").as_deref() == Ok(step) {
+        Err(storage_full_error().into())
+    } else {
+        Ok(())
+    }
+}
+
+/// Release builds have no environment fault injection for this step.
+#[cfg(not(debug_assertions))]
+fn injected_home_low_space_fault(_step: &str) -> Result<()> {
+    Ok(())
 }
 
 /// Used by the existing Home browser entry. Source Homes keep their current launcher.
@@ -894,17 +918,24 @@ pub async fn enter_browser_home(no_open: bool) -> Result<()> {
                 &data,
                 &binary,
                 &source,
-                controller_directory,
+                |root| {
+                    injected_home_low_space_fault("bootstrap")?;
+                    controller_directory(root)
+                },
                 acquire_lease,
                 crate::install_transaction::InstallationGuard::acquire,
             )
         },
         |directory, binary, expected| {
             prepare_controller(directory, binary, expected, |path, needed| {
+                injected_home_low_space_fault("prepare")?;
                 crate::install_transaction::require_controller_update_space(path, needed)
             })
         },
-        write_private,
+        |path, receipt| {
+            injected_home_low_space_fault("receipt")?;
+            write_private(path, receipt)
+        },
     )
 }
 
@@ -913,26 +944,19 @@ fn enter_browser_home_controller(
     data: &Path,
     binary: &Path,
     source: &TrustedSource,
-    bootstrap: impl FnOnce() -> Result<Option<ControllerBootstrap>>,
-    prepare: impl FnOnce(&Path, &Path, &str) -> Result<bool>,
+    bootstrap: impl FnOnce() -> Result<ControllerBootstrap>,
+    prepare: impl FnOnce(&Path, &Path, &str) -> Result<()>,
     write_receipt: impl FnOnce(&Path, &Receipt) -> Result<()>,
 ) -> Result<()> {
-    let Some(ControllerBootstrap {
+    let ControllerBootstrap {
         directory,
         lease,
         writer,
         signed,
         expected,
-    }) = bootstrap()?
-    else {
-        eprintln!("{}", controller_space_notice(no_open));
-        return Ok(());
-    };
+    } = bootstrap().map_err(|error| home_start_error(error, no_open))?;
     let controller = directory.join("runtime");
-    if !prepare(&directory, binary, &expected)? {
-        eprintln!("{}", controller_space_notice(no_open));
-        return Ok(());
-    }
+    prepare(&directory, binary, &expected).map_err(|error| home_start_error(error, no_open))?;
     let launch = LaunchPlan::capture(no_open)?;
     let receipt = Receipt {
         schema: "elastos.update-controller/v1".into(),
@@ -946,22 +970,23 @@ fn enter_browser_home_controller(
         launch,
     };
     let path = directory.join(RECEIPT);
-    if let Err(error) = write_receipt(&path, &receipt) {
-        if controller_space_error(&error) {
-            eprintln!("{}", controller_space_notice(no_open));
-            return Ok(());
-        }
-        return Err(error);
-    }
+    write_receipt(&path, &receipt).map_err(|error| home_start_error(error, no_open))?;
     drop(writer);
     Err(exec_controller(&controller, &path, &lease))
 }
 
-fn controller_space_notice(no_open: bool) -> &'static str {
-    if no_open {
-        "Home will start. Free some disk space before updating."
+fn home_start_error(error: anyhow::Error, no_open: bool) -> anyhow::Error {
+    if controller_space_error(&error) {
+        let command = if no_open {
+            "elastos home --browser --no-open"
+        } else {
+            "elastos home --browser"
+        };
+        error.context(format!(
+            "Home needs more free disk space. Free some disk space and run `{command}` again."
+        ))
     } else {
-        "Home will open. Free some disk space before updating."
+        error
     }
 }
 
@@ -1244,6 +1269,11 @@ impl Controller {
             fs::remove_file(path)?;
             File::open(&self.directory)?.sync_all()?;
         }
+        let attempts = self.directory.join(RECOVERY_ATTEMPTS);
+        if path_present(&attempts)? {
+            fs::remove_file(attempts)?;
+            File::open(&self.directory)?.sync_all()?;
+        }
         Ok(())
     }
     async fn complete_reconciliation(&mut self) -> Result<()> {
@@ -1296,6 +1326,7 @@ impl Controller {
             self.spawn(
                 &generation,
                 false,
+                false,
                 &expected,
                 &format!("Home {} start", source.installed_version),
             )?;
@@ -1329,6 +1360,7 @@ impl Controller {
         &mut self,
         generation: &str,
         restarting: bool,
+        in_place: bool,
         expected: &str,
         purpose: &str,
     ) -> Result<()> {
@@ -1336,10 +1368,14 @@ impl Controller {
             self.child.is_none(),
             "controller already owns a Home process"
         );
-        let prepared = crate::setup::verified_executable::VerifiedExecutable::prepare(
-            &self.receipt.binary,
-            &format!("sha256:{expected}"),
-        )?;
+        use crate::setup::verified_executable::VerifiedExecutable;
+
+        let checksum = format!("sha256:{expected}");
+        let prepared = if in_place {
+            VerifiedExecutable::prepare_in_place(&self.receipt.binary, &checksum)?
+        } else {
+            VerifiedExecutable::prepare(&self.receipt.binary, &checksum)?
+        };
         let log = open_start_log(&self.directory, purpose, generation)?;
         let mut command =
             self.receipt
@@ -1780,31 +1816,71 @@ impl Controller {
         Ok(())
     }
 
-    /// The restored previous release gets the full budget, at most
-    /// PREVIOUS_START_ATTEMPTS times. Each retry follows a stop that proved the failed
-    /// generation gone. The failed new release is never started again.
+    fn previous_start_count(&self, request_id: &str) -> Result<usize> {
+        let path = self.directory.join(RECOVERY_ATTEMPTS);
+        if !path_present(&path)? {
+            return Ok(0);
+        }
+        let attempts: RecoveryAttempts = read_private_json(&path)?;
+        Ok(if attempts.request_id == request_id {
+            attempts.count
+        } else {
+            0
+        })
+    }
+
+    fn reserve_previous_start(&self, request_id: &str) -> Result<()> {
+        let count = self.previous_start_count(request_id)?;
+        anyhow::ensure!(
+            count < PREVIOUS_START_ATTEMPTS,
+            "{}",
+            self.previous_start_limit_message()
+        );
+        // Persist before spawn so an interrupted controller still spends its
+        // attempt. Older releases only read the install journal.
+        write_private(
+            &self.directory.join(RECOVERY_ATTEMPTS),
+            &RecoveryAttempts {
+                request_id: request_id.to_owned(),
+                count: count + 1,
+            },
+        )
+    }
+
+    fn previous_start_limit_message(&self) -> String {
+        format!(
+            "PreviousStartLimitExceeded: The previous Home did not start after {PREVIOUS_START_ATTEMPTS} attempts. Recovery files are kept. Check {} for the start failure. After you fix the failure, remove only the file at \"{}\". Then run `elastos home --browser`.",
+            self.directory.join(RUNTIME_LOG).display(),
+            self.directory.join(RECOVERY_ATTEMPTS).display()
+        )
+    }
+
+    /// Each retry follows a stop that proved the failed generation gone.
+    /// The failed new release is never started again.
     async fn start_restored_previous(&mut self, transaction: &InstallTransaction) -> Result<()> {
-        let mut attempt = 1;
+        let request_id = transaction.restart_record()?.plan.request_id;
         loop {
+            let count = self.previous_start_count(&request_id)?;
+            anyhow::ensure!(
+                count < PREVIOUS_START_ATTEMPTS,
+                "{}",
+                self.previous_start_limit_message()
+            );
             let record = transaction.claim_start(true)?;
             let Err(error) = crate::update::RestartOwner::start(self, transaction, record).await
             else {
                 return Ok(());
             };
             self.stop_child().await?;
-            let last = attempt == PREVIOUS_START_ATTEMPTS;
-            // No later owner can prove a claim without a process receipt gone.
-            if !last || transaction.restart_record()?.phase == RestartPhase::PreviousStartClaimed {
-                crate::update::retire_stopped_previous_start(transaction)?;
+            crate::update::retire_stopped_previous_start(transaction)?;
+            let updated = self.previous_start_count(&request_id)?;
+            if updated == count {
+                return Err(error);
             }
-            if last {
-                return Err(error.context(format!(
-                    "The previous Home did not start after {PREVIOUS_START_ATTEMPTS} attempts. Recovery files are kept. Check {}, then run `elastos home --browser` to try again.",
-                    self.directory.join(RUNTIME_LOG).display()
-                )));
+            if updated >= PREVIOUS_START_ATTEMPTS {
+                return Err(error.context(self.previous_start_limit_message()));
             }
             eprintln!("The previous Home did not start ({error:#}). Trying again.");
-            attempt += 1;
         }
     }
 }
@@ -1905,9 +1981,13 @@ impl crate::update::RestartOwner for Controller {
                     "Previous Runtime differs from verified rollback"
                 );
             }
+            if previous {
+                self.reserve_previous_start(&record.plan.request_id)?;
+            }
             self.spawn(
                 &record.generation,
                 true,
+                previous,
                 &expected,
                 &format!(
                     "Home {version} {} start",
@@ -2022,7 +2102,7 @@ fn admit_release_digest(signed: &[u8], source: &TrustedSource) -> Result<String>
 fn validate_receipt(receipt: &Receipt) -> Result<()> {
     validate_retained_receipt(receipt)?;
     anyhow::ensure!(
-        crate::runtime_control::sha256_file(&std::env::current_exe()?)?
+        crate::running_executable::RunningExecutable::current()?.sha256
             == receipt.controller_sha256,
         "Controller process differs from its signed receipt."
     );
@@ -2180,7 +2260,7 @@ fn prepare_controller(
     binary: &Path,
     expected: &str,
     require_space: impl FnOnce(&Path, u64) -> Result<()>,
-) -> Result<bool> {
+) -> Result<()> {
     crate::install_transaction::refuse_pending_home_start(directory.parent().unwrap(), binary)?;
     let controller = directory.join("runtime");
     controller_file_digest(&controller.with_extension("partial"))?;
@@ -2205,15 +2285,11 @@ fn prepare_controller(
     }
     if existing.as_deref() == Some(expected) {
         // Also repairs a crash after current signed bytes replaced an older receipt's bytes.
-        return Ok(true);
+        return Ok(());
     }
-    let result = require_space(directory, fs::metadata(binary)?.len() + MAX_PRIVATE_JSON)
-        .and_then(|()| copy_controller(binary, &controller, expected));
-    match result {
-        Ok(()) => Ok(true),
-        Err(error) if controller_space_error(&error) => Ok(false),
-        Err(error) => Err(error),
-    }
+    require_space(directory, fs::metadata(binary)?.len() + MAX_PRIVATE_JSON)?;
+    copy_controller(binary, &controller, expected)?;
+    Ok(())
 }
 
 /// Held while pass two replaces localhost files. `None` means that pass holds it.
@@ -3093,4 +3169,46 @@ fn windows_refuses_controller_before_creating_state() {
         Some(std::io::ErrorKind::Unsupported)
     );
     assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn release_hook_does_not_read_the_low_space_fault_env() {
+    let source = include_str!("update_controller.rs");
+    let production = source
+        .split("#[cfg(test)]\npub(crate) mod tests;")
+        .next()
+        .expect("production source");
+    let name = "ELASTOS_HOME_LOW_SPACE_FAULT";
+    let debug_at = production
+        .find("#[cfg(debug_assertions)]\nfn injected_home_low_space_fault")
+        .expect("debug fault hook");
+    let release_at = production
+        .find("#[cfg(not(debug_assertions))]\nfn injected_home_low_space_fault")
+        .expect("release fault hook");
+    assert!(debug_at < release_at);
+    let debug_fn = &production[debug_at..release_at];
+    assert_eq!(debug_fn.matches(name).count(), 1);
+    assert_eq!(
+        debug_fn.matches("std::env::var").count(),
+        1,
+        "debug hook must read the fault variable once"
+    );
+    let release = &production[release_at..];
+    let release_end = release.find("\n}\n").expect("release fault hook end");
+    let release_fn = &release[..release_end];
+    assert!(
+        !release_fn.contains(name),
+        "release hook names the fault variable"
+    );
+    assert!(
+        !release_fn.contains("env::"),
+        "release hook reads the environment"
+    );
+    assert!(
+        !release[release_end..].contains(name),
+        "fault variable appears after the release hook"
+    );
+    let read = format!("std::env::var(\"{name}\")");
+    assert_eq!(production.matches(read.as_str()).count(), 1);
 }

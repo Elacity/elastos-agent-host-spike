@@ -10,7 +10,6 @@ use elastos_crosvm::{CrosvmConfig, CrosvmProvider};
 #[cfg(unix)]
 use elastos_runtime::capsule::check_entrypoint_file;
 use elastos_runtime::{bootstrap, session};
-use sha2::Digest as _;
 
 #[rustfmt::skip]
 fn refuse_bounded_v2(manifest: &elastos_common::CapsuleManifest) -> anyhow::Result<()> {
@@ -44,7 +43,7 @@ pub async fn run_serve(
         )?)
     };
     if !subordinate_host {
-        // On macOS this watch follows the signed install, not the private copy.
+        // This watch follows the signed install, even when the Runtime starts from a copy.
         // A route on the serve router may admit this process: the copy stays
         // for the process lifetime, and admission hashes those bytes.
         elastos_server::host_lock::spawn_installed_binary_supersession_watch(&data_dir, "serve");
@@ -475,7 +474,7 @@ pub async fn run_serve(
             }
             s.set_capability_manager(infra.capability_manager.clone());
             s.set_pending_store(infra.pending_store.clone());
-            s.set_v2_guests(runtime.component_guests());
+            s.set_host_state(Some(runtime.host_state()));
             Some(Arc::new(s))
         } else {
             None
@@ -493,10 +492,13 @@ pub async fn run_serve(
         .ok()
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| crate::runtime_control::RUNTIME_KIND_OPERATOR.to_string());
-    let binary_sha256 = match std::env::var("ELASTOS_RUNTIME_BINARY_SHA256") {
-        Ok(value) if !value.trim().is_empty() => value,
-        _ => current_binary_sha256().unwrap_or_default(),
-    };
+    let binary_sha256 = current_binary_sha256()?;
+    if let Ok(expected) = std::env::var("ELASTOS_RUNTIME_BINARY_SHA256") {
+        anyhow::ensure!(
+            expected.trim().is_empty() || expected == binary_sha256,
+            "Running Runtime digest differs from the managed start digest."
+        );
+    }
     let policy_sha256 = std::env::var("ELASTOS_RUNTIME_POLICY_SHA256").unwrap_or_default();
     let dependency_sha256 = std::env::var("ELASTOS_RUNTIME_DEPENDENCY_SHA256").unwrap_or_default();
     let coords = crate::runtime_control::RuntimeCoords {
@@ -665,10 +667,7 @@ async fn load_serve_microvm(
 }
 
 fn current_binary_sha256() -> anyhow::Result<String> {
-    let self_exe = std::env::current_exe()
-        .map_err(|e| anyhow::anyhow!("Failed to determine runtime binary: {}", e))?;
-    let bytes = std::fs::read(self_exe)?;
-    Ok(format!("{:x}", sha2::Sha256::digest(bytes)))
+    Ok(elastos_server::running_executable::RunningExecutable::current()?.sha256)
 }
 
 #[cfg(test)]

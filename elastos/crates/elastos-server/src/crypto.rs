@@ -712,4 +712,58 @@ mod tests {
         verify_signature_digest_with_cache(&cache, &key, &digest, &signature).unwrap();
         assert!(verify_signature_digest_with_cache(&cache, &key, &[56; 32], &signature).is_err());
     }
+
+    #[test]
+    fn access_proof_verifier_interoperates_with_ed25519_dalek_and_identity_did_key() {
+        let (signing_key, verifying_key) = generate_keypair();
+        let signer_did = encode_signing_key_did(&signing_key);
+        assert_eq!(
+            elastos_common::access_proof::encode_did_key_ed25519(verifying_key.as_bytes()).unwrap(),
+            signer_did
+        );
+        assert_eq!(
+            elastos_common::access_proof::decode_did_key_ed25519(&signer_did).unwrap(),
+            *verifying_key.as_bytes()
+        );
+
+        let proof = elastos_common::AccessProof {
+            item_id: "esc:0x2222222222222222222222222222222222222222:7".to_string(),
+            holder_did: "did:elastos:holder-interop".to_string(),
+            block: 123_456,
+            session: "launch-session-interop".to_string(),
+            expires_at: 1_800_000_600,
+            signer_did: signer_did.clone(),
+        };
+        let message = proof.canonical_bytes().unwrap();
+        let signature = signing_key.sign(&message).to_bytes();
+
+        let trusted = [signer_did.as_str()];
+        assert_eq!(
+            elastos_common::access_proof::verify(
+                &proof,
+                &signature,
+                &trusted,
+                &proof.item_id,
+                &proof.holder_did,
+                &proof.session,
+                1_800_000_000,
+            ),
+            Ok(())
+        );
+
+        let mut mutated = proof.clone();
+        mutated.block += 1;
+        assert_eq!(
+            elastos_common::access_proof::verify(
+                &mutated,
+                &signature,
+                &trusted,
+                &proof.item_id,
+                &proof.holder_did,
+                &proof.session,
+                1_800_000_000,
+            ),
+            Err(elastos_common::AccessProofError::InvalidSignature)
+        );
+    }
 }

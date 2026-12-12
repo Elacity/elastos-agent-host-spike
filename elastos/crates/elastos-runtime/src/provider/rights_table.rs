@@ -31,8 +31,13 @@ pub(super) static RIGHTS: &[RightRow] = &[
             // X4 measured AGXMetalG17X on M5. The AGXMetal bundle family is
             // the narrowest rule that also starts the engine on other Apple GPUs.
             r#"(allow file-read* (regex "^/System/Library/Extensions/AGXMetal[A-Za-z0-9_]+\\.bundle(/.*)?$"))"#,
-            // macOS probe X5: the pinned engine initializes Metal at gpu_layers 0.
-            r#"(allow iokit-open-user-client (iokit-user-client-class "AGXDeviceUserClient") (iokit-user-client-class "IOSurfaceRootUserClient"))"#,
+            // MetalPluginName on the paravirtual GPU. One bundle, not every extension.
+            r#"(allow file-read* (subpath "/System/Library/Extensions/AppleParavirtGPUMetalIOGPUFamily.bundle"))"#,
+            // 15.6.1 VZ probe: the window server holds IOGPUDeviceUserClient.
+            // IOGPUFamily names that class as the device user client. The probe
+            // found no AppleParavirtDeviceUserClient. One iokit-open line names
+            // AGX, IOSurface, and this device client.
+            r#"(allow iokit-open-user-client (iokit-user-client-class "AGXDeviceUserClient") (iokit-user-client-class "IOSurfaceRootUserClient") (iokit-user-client-class "IOGPUDeviceUserClient"))"#,
             // macOS probe X6: the only measured compiler service name.
             r#"(allow mach-lookup (global-name "com.apple.MTLCompilerService"))"#,
         ],
@@ -77,6 +82,7 @@ pub(super) enum RuntimeProviderId {
     Localhost,
     Object,
     Chain,
+    Worker,
 }
 
 impl RuntimeProviderId {
@@ -100,12 +106,14 @@ impl RuntimeProviderId {
             "localhost-provider" => Some(Self::Localhost),
             "object-provider" => Some(Self::Object),
             "chain-provider" => Some(Self::Chain),
+            "elastos-component-worker" => Some(Self::Worker),
             _ => None,
         }
     }
 
     pub(super) fn rights(self) -> &'static [&'static str] {
         match self {
+            Self::Worker => &[],
             Self::Did | Self::BundleProvider => DID_RIGHT_IDS,
             Self::Wallet => WALLET_RIGHT_IDS,
             Self::Model => MODEL_RIGHT_IDS,
@@ -153,6 +161,7 @@ impl RuntimeProviderId {
     /// and aarch64. Model also needs musl startup; DID and Wallet keep their grants.
     pub(super) fn measured_syscalls(self) -> &'static str {
         match self {
+            Self::Worker => "execve execveat exit getcwd munmap set_tid_address rseq rt_sigprocmask",
             Self::Localhost => "munmap readlink rmdir set_tid_address stat lstat",
             Self::Object => "flock getpid munmap readlink rename renameat rmdir set_tid_address stat lstat",
             Self::Chain => "connect recvfrom sendmmsg epoll_create1 epoll_ctl epoll_pwait epoll_wait eventfd2 exit munmap rseq rt_sigprocmask rename renameat set_tid_address stat lstat",
@@ -272,6 +281,7 @@ mod tests {
             RuntimeProviderId::Localhost,
             RuntimeProviderId::Object,
             RuntimeProviderId::Chain,
+            RuntimeProviderId::Worker,
         ] {
             assert_eq!(
                 resolve(provider, &expanded)

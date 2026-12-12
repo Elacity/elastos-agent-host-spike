@@ -1,0 +1,20 @@
+# Archive Manager on Bus v2, run by the Bus v2 proof's stub host
+# (examples/bus2-proof/host). Its own workspace, like docs-viewer/bus2: Rust
+# 1.95.0 (rust-toolchain.toml) for Wasmtime 48.0.11, outside the ElastOS
+# workspace and release lists.
+[workspace]
+resolver = "2"
+members = ["host-test", "guests/archive"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
+publish = false
+
+# The proof's release profile.
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
