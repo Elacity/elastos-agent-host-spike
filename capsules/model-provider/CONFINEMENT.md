@@ -1,23 +1,28 @@
 # model-provider confinement
 
-`confine.sb` is the one oracle for the model provider's confinement profile
-(one file, P10): the profile the Runtime generates for this provider must match
-it. Runtime source renders the model profile. The production model start does
-not use that profile: `spawn_confined_model_with_engine_bundle` in
-`provider/bridge.rs` applies the bridge's own inline Seatbelt policy. Installed Mac
-engine acceptance is tracked under B3-R. The file starts
-with `(version 1)`, then
-`(deny default)`, then `(deny network*)`. The provider reads line-delimited
-JSON on stdin and writes one JSON answer per line on stdout. The profile
-grants it no socket and no listener. Every operation that no rule grants is
-refused (P3, P11).
+`confine.sb` is the one oracle for the model provider's lab file-profile
+contract (one file, P10), with `tests/fixtures/confine/declared-rights.json`
+as its rights source. The shared test generator must match this oracle.
+Production starts use `ProviderBridge::spawn_model_checked` in
+`provider/bridge.rs`, `model_plan::ModelInputs::new`, and `child::start`.
+On macOS, `ModelInputs::render` in `provider/model_plan.rs` supplies the
+Seatbelt profile through the pinned Runtime watcher. On Linux x86_64 and
+aarch64, Runtime applies Landlock and seccomp. `SECURITY.md` and
+`docs/MODEL_PROVIDER.md` describe the same ownership boundary.
+
+The oracle starts with `(version 1)`, then `(deny default)`, then
+`(deny network*)`. The provider reads line-delimited JSON on stdin and writes
+one JSON answer per line on stdout. The oracle grants storage and executable
+access; production adds the Runtime-selected broker socket grants.
+Every operation that the applied policy does not grant is refused (P3, P11).
 
 ## Parameters
 
 This file uses only the three parameter tokens every file profile binds. The
 generated profile binds the same three, and the tests pass them with
-`sandbox-exec -D`. The Runtime renders the profile; the production model start
-uses the bridge's inline policy instead (see "Runtime source" below).
+`sandbox-exec -D`. Production `model_plan::ModelInputs::render` uses checked
+literal paths instead of these lab parameter tokens (see "The Runtime half"
+below).
 
 - `PROVIDER_EXECUTABLE`: the canonical path of the provider binary.
 - `STORAGE_ROOT`: the model journal root. That is
@@ -25,8 +30,9 @@ uses the bridge's inline policy instead (see "Runtime source" below).
   `journal_dir`.
 - `STORAGE_PARENT`: the parent of `STORAGE_ROOT`. The tests create it before
   launch. `model_provider_ops_under_profile` shows the provider then creates
-  `STORAGE_ROOT` itself at its first `init`. The production model start uses
-  the bridge's inline policy, and this lab test does not prove an installed start.
+  `STORAGE_ROOT` itself at its first `init`. Production checks the journal
+  root before `child::start`; this lab test covers the oracle launcher.
+  Installed acceptance uses the production path.
 
 All three are resolved paths. The sandbox matches the resolved path, so a
 path through a link (macOS `/var` is `/private/var`) would match nothing.
@@ -35,13 +41,12 @@ path through a link (macOS `/var` is `/private/var`) would match nothing.
 
 The model provider presents the same file-profile contract as `did-provider`
 and `wallet-provider`, as an oracle: one profile file, the same head forms,
-the same three parameter tokens and the same three shared rules. Its Runtime
-half is "The Runtime bridge change" in `../did-provider/CONFINEMENT.md` and
-`../wallet-provider/CONFINEMENT.md`: the Runtime generates each provider's
-profile from its approved declared rights, one generator covers
-`model-provider` too, and the profile it generates for this provider must
-match this file, with the same three parameters bound to the same paths. A
-lab generator, `generate_profile` in
+the same three parameter tokens and the same three shared rules. "The Runtime
+bridge change" in `../did-provider/CONFINEMENT.md` and
+`../wallet-provider/CONFINEMENT.md` describes that file-profile contract.
+The production model plan uses checked paths and adds broker socket access;
+the lab generator checks the oracle's storage and executable rights.
+The lab generator, `generate_profile` in
 `capsules/wallet-provider/tests/common/profile_generator.rs`, builds a
 profile from a declared-rights file and the contract head. The model test
 target includes that one file by `#[path]`, as the did and wallet targets
@@ -68,16 +73,18 @@ stand-in counts zero connections, and this is not the Runtime's refusal.
 generated text, `Launch::Profile` applies that file, and `init` answers
 `journal_access_denied`. This is not the Runtime's refusal.
 `model_declared_rights_read_on_the_did_and_wallet_template` reads this oracle
-and this declared-rights file. Runtime profile rendering and comparison source
-live in `elastos/crates/elastos-runtime/src/provider/macos_profile.rs`; the
-generic macOS entry in `provider/os_entry.rs` can start a provider under a
-rendered profile through `/usr/bin/sandbox-exec`, but no production caller
-starts the model through it. The model's production launch is
-`spawn_confined_model_with_engine_bundle` in `provider/bridge.rs`, which applies
-the bridge's own inline Seatbelt policy; installed Mac engine behavior is
-assessed under B3-R.
-The `sandbox-exec -f confine.sb` launch is the tests' launch (see "Tests"),
-not the Runtime's.
+and this declared-rights file. The generic macOS file-profile renderer lives
+in `elastos/crates/elastos-runtime/src/provider/macos_profile.rs`.
+Production model launch uses `ProviderBridge::spawn_model_checked`, which
+builds `model_plan::ModelInputs` and passes it to `child::start`.
+On macOS, `model_plan::ModelInputs::render` starts with `(deny default)` and
+`(deny network*)`, grants checked storage paths and selected broker sockets,
+and the pinned Runtime watcher applies the result. Runtime's `engine_plan.rs`
+and `engine_owner.rs` separately confine and own the engine process, health,
+memory admission, release, and reap. The provider owns journaling, token
+counting, protocol adaptation, and cancel/release signaling.
+The `sandbox-exec -f confine.sb` launch is the tests' oracle launch.
+Installed acceptance exercises the production provider and engine plans.
 
 `allow_rules_trace_to_declared_rights` traces every allow rule in this oracle
 to exactly one approved declared right in the `rights` array of
@@ -341,9 +348,10 @@ The launcher starts the provider no other way, as F-cc19a shows. The reason
 reaches the test through the launcher's stderr channel, as F-cc19b shows.
 For the Runtime's refusal of such a start, see "The Runtime bridge change"
 in `../did-provider/CONFINEMENT.md`. The lab writer in that did section is
-test code. Runtime source for profile rendering, the generic macOS entry and
-the model's inline launch policy lives in `elastos/crates/elastos-runtime/src/provider/`; installed acceptance
-is B3-R.
+test code. Runtime source in `elastos/crates/elastos-runtime/src/provider/`
+uses `model_plan.rs` and `child::start` for the model provider and
+`engine_plan.rs` with `engine_owner.rs` for its engine. Installed acceptance
+exercises those production paths.
 
 `standin_refuses_a_start_it_cannot_apply` refuses a declared value with no
 rights list and starts nothing, and a generated profile whose last `)` is
@@ -363,51 +371,32 @@ The recorded path is that file. This evidence is for the lab launcher.
 
 ### The local engine
 
-A local model run needs three things, and this profile grants none of them:
+Runtime owns local engine admission and execution. The provider accepts local
+offer descriptors at `init`; `ProviderInitExtra::validate` in
+`src/config.rs` validates the Runtime socket map. The provider uses
+`runtime_local_sockets` and `runtime_local_aliases` through
+`LocalLlamaEngines::with_runtime_sockets` and its ensure path in
+`src/local_llama.rs`. It sends ensure and inference requests over the
+Runtime broker's Unix socket with the Runtime-selected alias.
 
-- Reads of the engine and model files under `base_path`, outside
-  `STORAGE_ROOT`. The `init` check reads them (`src/config.rs:815`), and so
-  does the run's hash (`src/config.rs:858`).
-- Executing the configured engine. `PROVIDER_EXECUTABLE` covers the guard,
-  which re-executes the provider binary (`src/local_llama.rs:550`), but not
-  the engine itself.
-- The engine transport: a loopback port the provider reserves for each start
-  (`src/local_llama.rs:704`), or the Unix socket an init config passes in
-  `runtime_local_sockets`.
+Runtime's `engine_plan.rs` grants the engine its executable, weight reads,
+and private socket bind. Runtime's `engine_owner.rs` verifies admission and
+owns start, health, release, and reap. The provider owns protocol adaptation
+and journal storage. Production `model_plan.rs` grants the provider access to
+selected broker sockets. The lab oracle grants only its file-profile rights,
+so a local inference request under that oracle is refused.
 
-The first step the profile refuses is `init`, so no run, engine start or port
-is ever reached. The `init` check resolves `base_path` before it reads either
-file, and the profile grants no read of `base_path` or of the directories
-above it. `init` answers `status: error`, `code: internal_error`,
-`message: model provider failed`, and the provider logs
-`[model-provider] internal_error: invalid model provider init config: base_path is unavailable`.
-The check runs before the journal opens, so nothing is written, not even
-`STORAGE_ROOT`. The provider stays in service: a later `init` with the hosted
-offer succeeds.
-
-- `model_local_offer_fails_closed_under_profile` proves this under the
-  profile. It also checks that the engine and model folders keep their
-  entries and bytes.
+- `model_local_offer_metadata_is_accepted_under_profile` proves the confined
+  `init` answers ok, creates `runs/` under `STORAGE_ROOT`, and leaves the
+  engine and model folders' entries and bytes unchanged.
 - `model_local_offer_accepted_when_unconfined` is the control: the same
   `init` without the profile answers `status: ok` with the offer ready.
 
-The provider drops the OS error at that step, so the log line carries no
-EPERM. Three things show that the sandbox refused, not a bad fixture: the
-control, F-cc7a (`(allow default)`) and F-cc7b, which keeps `(deny default)`
-and adds only `(allow file-read*)`. Under each falsifier the same `init`
-answers `ok`. So the first engine need this profile does not grant is a read.
-
-The storage operations work under this profile; a configuration with a local
-model offer does not. Do not use this profile for a provider configured with a
-local model offer.
-
-Granting the engine is an open decision for Sasha and Rong. A grant that lets
-a local run complete changes the shared file-profile contract: its one check,
+The oracle keeps engine authority with Runtime. A grant that lets a local run
+complete changes the shared file-profile contract: its one check,
 `both_file_profiles_bind_one_storage_parameter_contract` (see Tests), and its
 Runtime half, "The Runtime bridge change" in `../did-provider/CONFINEMENT.md`.
-The Runtime half of any extension is Anders's (P4). Until the decision lands,
-this profile has no engine grant, and
-`model_local_offer_fails_closed_under_profile` holds the edge closed.
+The Runtime half of any extension is Anders's (P4).
 
 ### The hosted transport
 
@@ -505,8 +494,8 @@ keys of the value the handler returns. A right, an effect, a macOS rule or a
 test is written only where a named test in `tests/confine/main.rs` shows it.
 A call a named test already showed needs no declared right says
 `none: needs no declared right` in its Right cell. The
-startup grants stay in "What the profile allows". A local offer's refusal
-stays the citation in "The local engine". The hosted edge stays in "The hosted
+startup grants stay in "What the profile allows". A local offer's descriptor
+init stays the citation in "The local engine". The hosted edge stays in "The hosted
 transport".
 
 This table records the model provider's Linux half beside its macOS half. Every
@@ -547,10 +536,10 @@ stat'ed. The Linux cell form and its binding are the ones the row check in
 
 | Operation | Inputs | Outputs | Right | Effect | macOS rule and test | Linux |
 | --- | --- | --- | --- | --- | --- | --- |
-| init | `op`, `config` | ok: `status`, `data` (`provider`, `protocol_version`, `offers_ready` from `StatusResponse`). error: `status`, `code`, `message`. | `storage` | writes: creates `runs/` under `STORAGE_ROOT`. refuses: an outside `init` answers `journal_corrupt`; the refused create answers `journal_access_denied`. A local offer's refusal is the citation in "The local engine" and `model_local_offer_fails_closed_under_profile`. | `model_provider_ops_under_profile` shows the creation of `runs/` under `STORAGE_ROOT`. The parent read rule is `(allow file-read* (literal (param "STORAGE_PARENT")))`; removing it is F-cc1-rm-parent and `model_provider_ops_under_profile` fails. The `STORAGE_ROOT` subpath rule is `(allow file-read* file-write* (subpath (param "STORAGE_ROOT")))`; removing it is F-cc1-rm-storage and `model_provider_ops_under_profile` fails. `model_outside_write_denied` shows an outside `init` answers `journal_corrupt`. `model_outside_create_reports_access_denied` shows the refused create answers `journal_access_denied`. | enforced on the recorded Linux host: `../wallet-provider/tests/confine.rs::linux_model_journey_runs_under_the_seccomp_allow_list` and `../wallet-provider/tests/confine.rs::linux_model_file_row_is_refused_outside_storage_root` |
+| init | `op`, `config` | ok: `status`, `data` (`provider`, `protocol_version`, `offers_ready` from `StatusResponse`). error: `status`, `code`, `message`. | `storage` | writes: creates `runs/` under `STORAGE_ROOT`. refuses: an outside `init` answers `journal_corrupt`; the refused create answers `journal_access_denied`. A local offer's descriptor init is the citation in "The local engine" and `model_local_offer_metadata_is_accepted_under_profile`. | `model_provider_ops_under_profile` shows the creation of `runs/` under `STORAGE_ROOT`. The parent read rule is `(allow file-read* (literal (param "STORAGE_PARENT")))`; removing it is F-cc1-rm-parent and `model_provider_ops_under_profile` fails. The `STORAGE_ROOT` subpath rule is `(allow file-read* file-write* (subpath (param "STORAGE_ROOT")))`; removing it is F-cc1-rm-storage and `model_provider_ops_under_profile` fails. `model_outside_write_denied` shows an outside `init` answers `journal_corrupt`. `model_outside_create_reports_access_denied` shows the refused create answers `journal_access_denied`. | enforced on the recorded Linux host: `../wallet-provider/tests/confine.rs::linux_model_journey_runs_under_the_seccomp_allow_list` and `../wallet-provider/tests/confine.rs::linux_model_file_row_is_refused_outside_storage_root` |
 | status | `op` | ok: `status`, `data` (`provider`, `protocol_version`, `offers_ready` from `StatusResponse`). error: `status`, `code`, `message`. | none: needs no declared right | the storage tree after `init` is unchanged | `model_provider_ops_under_profile` shows the answer equals `init`'s. `model_status_offers_and_shutdown_leave_storage_unchanged` shows the storage tree after `init` is the same after this call. The snapshot cannot see a read or a write that restores the original bytes, and it counts no syscalls. The profile still grants `file-read*` on the literal `STORAGE_PARENT`. The same journey runs under the stand-in file, which has no `;;` line. | enforced on the recorded Linux host: `../wallet-provider/tests/confine.rs::linux_model_journey_runs_under_the_seccomp_allow_list` |
 | shutdown | `op` | ok: `status`, `data` (`shutdown`). error: `status`, `code`, `message`. | none: needs no declared right | the storage tree after `init` is unchanged | `Provider::shutdown`, used by `model_provider_ops_under_profile` and `model_bound_copy_serves_under_profile`, shows `data.shutdown` true and a clean exit. `model_status_offers_and_shutdown_leave_storage_unchanged` shows the storage tree after `init` is the same after this call. The snapshot cannot see a read or a write that restores the original bytes, and it counts no syscalls. The profile still grants `file-read*` on the literal `STORAGE_PARENT`. The same journey runs under the stand-in file, which has no `;;` line. | enforced on the recorded Linux host: `../wallet-provider/tests/confine.rs::linux_model_journey_runs_under_the_seccomp_allow_list` |
-| offers_list | `op` | ok: `status`, `data` (`schema`, `provider`, `protocol_version`, `offers`, `offer_revisions`). error: `status`, `code`, `message`. | none: needs no declared right | the storage tree after `init` is unchanged | `model_provider_ops_under_profile` shows `data.offers` and the configured offer id. The same call answers again in `model_outside_read_denied`, `model_local_offer_fails_closed_under_profile` and `model_hosted_run_fails_closed_under_profile`. `model_status_offers_and_shutdown_leave_storage_unchanged` shows the storage tree after `init` is the same after this call. The snapshot cannot see a read or a write that restores the original bytes, and it counts no syscalls. The profile still grants `file-read*` on the literal `STORAGE_PARENT`. The same journey runs under the stand-in file, which has no `;;` line. | enforced on the recorded Linux host: `../wallet-provider/tests/confine.rs::linux_model_journey_runs_under_the_seccomp_allow_list` |
+| offers_list | `op` | ok: `status`, `data` (`schema`, `provider`, `protocol_version`, `offers`, `offer_revisions`). error: `status`, `code`, `message`. | none: needs no declared right | the storage tree after `init` is unchanged | `model_provider_ops_under_profile` shows `data.offers` and the configured offer id. The same call answers again in `model_outside_read_denied`, `model_local_offer_metadata_is_accepted_under_profile` and `model_hosted_run_fails_closed_under_profile`. `model_status_offers_and_shutdown_leave_storage_unchanged` shows the storage tree after `init` is the same after this call. The snapshot cannot see a read or a write that restores the original bytes, and it counts no syscalls. The profile still grants `file-read*` on the literal `STORAGE_PARENT`. The same journey runs under the stand-in file, which has no `;;` line. | enforced on the recorded Linux host: `../wallet-provider/tests/confine.rs::linux_model_journey_runs_under_the_seccomp_allow_list` |
 | runs_create | `op`, `offer_id`, `operation`, `input`, `runtime_binding`, `expected_execution_binding_hash` | ok: `status`, `data` (`schema`, `run_id`, `offer_id`, `operation`, `status`, `sequence_cursor`, `terminal` from `RunView`). error: `status`, `code`, `message`. | `storage` | writes one run under `STORAGE_ROOT`. | `model_outside_read_denied` stores one run with this op before `runs_get` reads it back. `model_hosted_run_fails_closed_under_profile` sends `runs_create`, then `runs_get` until the run is terminal, and the hosted Runtime socket stand-in counts zero connections. The run's `status` is `failed` and `terminal.error.code` is `transport_interrupted`. The profile rule is `(deny network*)`. The test does not show which call connects. `generated_profile_denies_the_hosted_connect` launches this denial under the stand-in text, the stand-in counts zero connections, and `terminal.error.code` is `transport_interrupted`. `(allow file-read* file-write* (subpath (param "STORAGE_ROOT")))` for the `STORAGE_ROOT` write. The profile denies the hosted Runtime socket with `(deny network*)`. That denial is not a grant. | enforced on the recorded Linux host: `../wallet-provider/tests/confine.rs::linux_model_journey_runs_under_the_seccomp_allow_list` and `../wallet-provider/tests/confine.rs::linux_model_file_row_is_refused_outside_storage_root` |
 | runs_get | `op`, `run_id`, `runtime_binding` | ok: `status`, `data` (`schema`, `run_id`, `offer_id`, `operation`, `status`, `sequence_cursor`, `terminal` from `RunView`). error: `status`, `code`, `message`. | `storage` | reads inside `STORAGE_ROOT`. refuses that read once the record is outside it. The hosted test settles by reading this op until the run is terminal. | `model_outside_read_denied` shows the read inside `STORAGE_ROOT` and `journal_corrupt` once the record is outside it. A `STORAGE_ROOT` read under `(allow file-read* file-write* (subpath (param "STORAGE_ROOT")))`. The outside read is refused under the fixture profile `READ_FIXTURE_RULE`. That refusal is a denial, not a grant. `model_hosted_run_fails_closed_under_profile` sends `runs_create`, then `runs_get` until the run is terminal, and the hosted Runtime socket stand-in counts zero connections. The run's `status` is `failed` and `terminal.error.code` is `transport_interrupted`. The profile rule is `(deny network*)`. The profile denies the hosted Runtime socket with `(deny network*)`. That denial is not a grant. The test does not show which call connects. | enforced on the recorded Linux host: `../wallet-provider/tests/confine.rs::linux_model_journey_runs_under_the_seccomp_allow_list` and `../wallet-provider/tests/confine.rs::linux_model_file_row_is_refused_outside_storage_root` |
 | runs_events | `op`, `run_id`, `after_sequence`, `runtime_binding` | ok: `status`, `data` (`schema`, `run_id`, `next_cursor`, `has_more`, `events` from `RunEventsPage`). error: `status`, `code`, `message`. | `storage` | reads the stored terminal run and does not write. | `model_terminal_run_page_and_cancel_read_under_profile` shows `schema` `elastos.model.run-events/v1`, `run_id` equal to the create data's `run_id`, `has_more` false, and a last event whose `kind` is `failed`. The storage snapshot after both calls equals the snapshot after create. A live cancel is not shown. The same journey runs under the stand-in file, which has no `;;` line. | enforced on the recorded Linux host: `../wallet-provider/tests/confine.rs::linux_model_journey_runs_under_the_seccomp_allow_list` and `../wallet-provider/tests/confine.rs::linux_model_file_row_is_refused_outside_storage_root` |
@@ -596,9 +585,9 @@ paths, and speaks the normal stdin/stdout protocol. `sandbox-exec` reads
 profile takes effect without a rebuild. A fixture launch runs a test-time copy
 of `confine.sb` with fixture rules appended. The copy is read from the same
 source, so a profile edit reaches it too. The `init` config carries one hosted
-offer, which touches no file at `init`. A local engine offer reads files
-outside `STORAGE_ROOT`, and this profile does not grant them: see "What the
-profile does not grant".
+offer, which touches no file at `init`. A local offer supplies metadata;
+Runtime owns engine and weight access, as described in "What the profile
+does not grant".
 
 - `model_provider_ops_under_profile`: `STORAGE_PARENT` exists at launch and
   `STORAGE_ROOT` does not. The test drives `init`, `status` and `offers_list`,
@@ -654,9 +643,9 @@ profile does not grant".
   `journal_access_denied`. Its control is
   `redirect_journal_materializes_outside_when_unconfined`. The evidence is
   for the lab launcher. See "Writes outside the storage root".
-- `model_local_offer_fails_closed_under_profile`: an `init` whose one offer is
-  a local engine offer fails closed under the profile, writes nothing, and
-  leaves the provider in service. See "What the profile does not grant".
+- `model_local_offer_metadata_is_accepted_under_profile`: an `init` whose one offer is
+  a local engine offer answers ok under the profile, creates `runs/` under
+  `STORAGE_ROOT`, and leaves the engine and model bytes unchanged. See "What the profile does not grant".
 - `model_local_offer_accepted_when_unconfined`: the control. The same fixture
   and the same `init`, without the profile, answer `status: ok` with the offer
   ready. It sends no `runs_create`, so no engine starts.
@@ -804,9 +793,9 @@ profile does not grant".
   `applied_profile` records after `Launch::Profile` starts, and that file's
   sorted allow lines match this oracle. The post-start non-comment compare
   requires the launched file's sorted non-comment lines to equal this oracle.
-- `generated_profile_permits_init_and_denies_the_local_offer`: `Launch::Profile`
-  applies the generated text, hosted init creates `runs/`, and the local offer
-  answers `internal_error`.
+- `generated_profile_permits_hosted_and_local_descriptor_init`: `Launch::Profile`
+  applies the generated text. Hosted init creates `runs/`. A local offer's
+  descriptor init answers ok and `offers_list` answers.
 - `standin_refuses_a_start_it_cannot_apply`: a declared value with no rights
   list is refused and starts nothing, and a generated profile whose last `)`
   is removed exits 65 through `assert_startup_is_refused`. The value is
@@ -893,7 +882,7 @@ keeps none of the stderr lines `Provider::ended` reads, and F-cc29a skips
 the digest compare in refuse_changed_provider_executable, and F-cc31a
 renames `model_provider_ops_under_profile`, and F-cc30b,
 F-cc30c, F-cc30d and F-cc30e each change the declared-rights path in
-allow_rules_trace_to_declared_rights. F-cc40a makes falsifier_section_ids_match return Ok before it compares. The six shared-generator entries are F-cc41a, F-cc42a, F-cc43a, F-cc44a, F-cc48a and F-cc53a. F-cc41a makes generate_profile return the oracle file and ignore the declared value. F-cc42a makes write_generated_profile write an allow-default profile and ignore the generated text, so generated_profile_permits_init_and_denies_the_local_offer and model_outside_write_denied fail. F-cc43a makes declared_entries accept a missing rights list, so standin_refuses_a_start_it_cannot_apply and generated_model_profile_matches_the_oracle fail. F-cc44a makes PROFILE_HEAD emit (allow network*) instead of (deny network*). F-cc48a appends one allow rule after the joined rules, so generated_model_profile_matches_its_committed_oracle and generated_model_profile_matches_the_oracle fail. F-cc53a drops the process-exec rule generate_profile emits, so generated_model_profile_matches_its_committed_oracle fails. F-cc45a makes standin_launch_uses_the_generated_profile start under the committed oracle instead of the generated file. F-cc46a makes Launch::Program pass the committed oracle to sandboxed instead of the profile it was given, so generated_profile_refuses_an_unbound_copy fails because the recorded profile path is the committed oracle. F-cc47a makes generated_profile_refuses_an_unbound_root start under the committed oracle instead of the stand-in file, so that test fails because the recorded profile path is the committed oracle. Both files exit 65. F-cc49a drops the `generated_` acceptance in `cited_test_name`, so the in-memory stand-in citation fails. F-cc50a drops the exact `allow_rules_trace_to_declared_rights` return in `cited_test_name`, so the in-memory trace citation fails. F-cc51a appends `(allow file-read-data (literal "/tmp/cc-launched-extra"))` inside `sandboxed` after the path is recorded, so `generated_profile_launch_matches_the_oracle` fails at the post-start allow-line compare. F-cc52a drops `(deny network*)` inside `sandboxed` after the path is recorded, so `generated_profile_launch_matches_the_oracle` fails at the post-start non-comment compare.
+allow_rules_trace_to_declared_rights. F-cc40a makes falsifier_section_ids_match return Ok before it compares. The six shared-generator entries are F-cc41a, F-cc42a, F-cc43a, F-cc44a, F-cc48a and F-cc53a. F-cc41a makes generate_profile return the oracle file and ignore the declared value. F-cc42a makes write_generated_profile write an allow-default profile and ignore the generated text, so generated_profile_permits_hosted_and_local_descriptor_init and model_outside_write_denied fail. F-cc43a makes declared_entries accept a missing rights list, so standin_refuses_a_start_it_cannot_apply and generated_model_profile_matches_the_oracle fail. F-cc44a makes PROFILE_HEAD emit (allow network*) instead of (deny network*). F-cc48a appends one allow rule after the joined rules, so generated_model_profile_matches_its_committed_oracle and generated_model_profile_matches_the_oracle fail. F-cc53a drops the process-exec rule generate_profile emits, so generated_model_profile_matches_its_committed_oracle fails. F-cc45a makes standin_launch_uses_the_generated_profile start under the committed oracle instead of the generated file. F-cc46a makes Launch::Program pass the committed oracle to sandboxed instead of the profile it was given, so generated_profile_refuses_an_unbound_copy fails because the recorded profile path is the committed oracle. F-cc47a makes generated_profile_refuses_an_unbound_root start under the committed oracle instead of the stand-in file, so that test fails because the recorded profile path is the committed oracle. Both files exit 65. F-cc49a drops the `generated_` acceptance in `cited_test_name`, so the in-memory stand-in citation fails. F-cc50a drops the exact `allow_rules_trace_to_declared_rights` return in `cited_test_name`, so the in-memory trace citation fails. F-cc51a appends `(allow file-read-data (literal "/tmp/cc-launched-extra"))` inside `sandboxed` after the path is recorded, so `generated_profile_launch_matches_the_oracle` fails at the post-start allow-line compare. F-cc52a drops `(deny network*)` inside `sandboxed` after the path is recorded, so `generated_profile_launch_matches_the_oracle` fails at the post-start non-comment compare.
 
 | Id | Mutation | Named test | Why the test fails |
 | --- | --- | --- | --- |
@@ -907,8 +896,8 @@ allow_rules_trace_to_declared_rights. F-cc40a makes falsifier_section_ids_match 
 | F-cc1c | The `STORAGE_PARENT` read becomes `subpath`, so it covers the parent's whole subtree | `model_outside_read_denied` | The outside `runs_get` answers `ok` with the run: the record outside the root is read and returned. |
 | F-cc1d | The `STORAGE_ROOT` grant keeps `file-write*` and loses `file-read*` | `model_outside_read_denied` | The first `init` answers `journal_corrupt`: the provider cannot inspect its own journal root, so the test fails before its in-root read. |
 | F-cc1e | Remove the outside-read fixture rule from the test | `model_outside_read_denied` | `runs_get` stops at the record's existence check (`model run is unreadable`), before the open, so the check for EPERM on the open fails. |
-| F-cc7a | `(deny default)` becomes `(allow default)`; `(version 1)` stays first | `model_local_offer_fails_closed_under_profile` | The local offer's `init` answers `ok`. `(deny network*)` stays, so no run could complete; the test sends none. |
-| F-cc7b | One line, `(allow file-read*)`, is added after the last rule; `(deny default)` and every other rule stay | `model_local_offer_fails_closed_under_profile` | With reads alone added, the same `init` answers `ok`. So the test watches the profile's read boundary at `base_path`, not only `(deny default)`. |
+| F-cc7a | `(deny default)` becomes `(allow default)`; `(version 1)` stays first | `model_engine_and_weight_reads_denied_outside_storage_root` | The probe reads engine and weight canaries outside `STORAGE_ROOT`, so its denial assertion fails. |
+| F-cc7b | One line, `(allow file-read*)`, is added after the last rule; `(deny default)` and every other rule stay | `model_engine_and_weight_reads_denied_outside_storage_root` | The added read grant exposes the engine and weight canaries outside `STORAGE_ROOT`, so the read-denial assertion fails. |
 | F-cc8a | `(deny default)` becomes `(allow default)`; `(version 1)` stays first | `model_outside_create_reports_access_denied` | The plant edits `confine.sb` and the stand-in case launches the generated file. The oracle copy's redirected `init` answers `ok`. |
 | F-cc8c | One line, `(allow file-write* (subpath (param "STORAGE_PARENT")))`, is added after the `STORAGE_ROOT` rule; `(deny default)` and every other rule stay | `model_outside_create_reports_access_denied` | The plant edits `confine.sb` and the stand-in case launches the generated file. The oracle copy's create succeeds and `runs/` appears under the outside sibling. The provider's next inspect, of the new `runs/`, is refused, so `init` answers `journal_corrupt`, not `journal_access_denied`. So the test watches the write grant itself. |
 | F-cc8-rm-journal | Remove the outside-create fixture grant from the test | `model_outside_create_reports_access_denied` | The sandbox refuses the inspect of the outside journal root before the create, so `init` answers `journal_corrupt`. |
@@ -949,7 +938,7 @@ allow_rules_trace_to_declared_rights. F-cc40a makes falsifier_section_ids_match 
 | F-cc39a | A line `(` is written after the root pin, then `allow file-read* (literal "/tmp/cc-split-allow"))` on the next line | `platform_baseline_rules_stay_narrow` and `allow_rules_trace_to_declared_rights` | The allow form does not close. |
 | F-cc40a | In the test, `falsifier_section_ids_match` returns `Ok` before it compares | `falsifier_section_names_every_list_id` | A table that drops F-cc39a is accepted. |
 | F-cc41a | In the shared generator, `generate_profile` returns the oracle file and ignores the declared value | `generated_model_profile_matches_the_oracle` | A changed declared rule still matches the oracle. |
-| F-cc42a | In the shared writer, `write_generated_profile` writes an allow-default profile and ignores the generated text | `generated_profile_permits_init_and_denies_the_local_offer` and `model_outside_write_denied` | The local offer's init answers ok, and the generated case's redirected `init` answers `ok`. |
+| F-cc42a | In the shared writer, `write_generated_profile` writes an allow-default profile and ignores the generated text | `generated_profile_permits_hosted_and_local_descriptor_init` and `model_outside_write_denied` | The local offer's init answers ok, and the generated case's redirected `init` answers `ok`. |
 | F-cc43a | In the shared generator, `declared_entries` accepts a file without a rights list | `standin_refuses_a_start_it_cannot_apply` and `generated_model_profile_matches_the_oracle` | The missing rights list is accepted. |
 | F-cc44a | In the shared file, `PROFILE_HEAD` emits `(allow network*)` instead of `(deny network*)` | `generated_profile_denies_the_hosted_connect` and `generated_model_profile_matches_the_oracle` | The stand-in counts a connection and the generated head's third line is `(allow network*)`. |
 | F-cc45a | In the test, the launch uses the committed oracle instead of the generated file | `standin_launch_uses_the_generated_profile` | `init` answers ok because the launch uses the committed oracle, which still has the storage write. |

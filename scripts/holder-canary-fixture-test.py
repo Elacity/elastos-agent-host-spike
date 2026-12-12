@@ -25,6 +25,12 @@ CANONICAL_SOURCE_DID = "did:key:z6MkgwHd2BCWe1jHMXPiR6H1q1RFPcv1YzhMbK5G1kBarbfe
 CANONICAL_SIGNER_DID = "did:key:z6MkvDqGT54cXesYGvABpF1UapVNwjCqRcafi4Px6Thv5T3Z"
 
 
+def unchanged_metadata(info):
+    # Reads and directory traversal can change access time.
+    return (info.st_ino, info.st_dev, info.st_mode, info.st_size,
+            info.st_mtime_ns, info.st_ctime_ns, info.st_nlink, info.st_uid, info.st_gid)
+
+
 class HolderFixtureTests(unittest.TestCase):
     def setUp(self):
         # These tests mock Runtime signing. Folder naming is independently
@@ -108,6 +114,43 @@ class HolderFixtureTests(unittest.TestCase):
                         with self.assertRaisesRegex(AssertionError, "installed bytes differ"):
                             fixture.prepare_installed_components(data)
                     self.assertFalse((data / "capsules/services/.elastos-artifact-sha256").exists())
+
+    def test_source_documents_archive_binds_signed_component_and_receipts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data = Path(directory)
+            folder = data / "capsules/documents"
+            folder.mkdir(parents=True)
+            capsule = folder / "capsule.json"
+            capsule.write_text(json.dumps({"name": "documents"}))
+            (folder / "documents.component.wasm").write_bytes(b"component bytes")
+            catalogue = data / "components.json"
+            platform_key = fixture.component_platform()
+            catalogue.write_text(json.dumps({"external": {"documents": {
+                "install_path": "capsules/documents",
+                "platforms": {platform_key: {"strategy": "source-build"}},
+            }}}))
+            key = data / ".fixture-key"
+
+            def run(command, selected, option, key_path):
+                self.assertEqual((command, selected, option, key_path),
+                                 ("sign", folder, "--key", key))
+                capsule.write_text(json.dumps({"name": "documents", "signature": "fixture"}))
+
+            self.assertEqual(fixture.pack_source_documents(data, run, key), folder)
+            fixture.prepare_installed_components(data)
+            manifest = json.loads(catalogue.read_text())
+            entry = manifest["capsules"]["documents"]
+            info = manifest["external"]["documents"]["platforms"][platform_key]
+            archive = data / "capsules/.archives" / entry["sha256"]
+            self.assertEqual(fixture.descriptor(archive),
+                             {field: entry[field] for field in ("cid", "sha256", "size")})
+            self.assertEqual(info["checksum"], "sha256:" + entry["sha256"])
+            self.assertEqual((folder / ".elastos-cid").read_text().strip(), entry["cid"])
+            self.assertEqual((folder / ".elastos-artifact-sha256").read_text().strip(), entry["sha256"])
+            with tarfile.open(archive) as package:
+                self.assertEqual(package.extractfile("documents/capsule.json").read(),
+                                 capsule.read_bytes())
+                self.assertNotIn("documents/.elastos-cid", package.getnames())
 
     def test_malformed_catalogue_checksum_still_fails(self):
         digests = (
@@ -383,17 +426,17 @@ class HolderFixtureTests(unittest.TestCase):
             capsule = data / "capsules/kubo"
 
             def snapshot():
-                return {p.relative_to(data): (p.read_bytes(), p.stat())
+                return {p.relative_to(data): (p.read_bytes(), unchanged_metadata(p.stat()))
                         for p in [data / "components.json", capsule, *capsule.rglob("*")]
                         if p.is_file()}
 
             before = snapshot()
-            capsule_stat = capsule.stat()
+            capsule_stat = unchanged_metadata(capsule.stat())
             with patch.object(fixture.subprocess, "run", side_effect=self._sign_reply), \
                  patch.object(fixture, "component_platform", return_value="linux-amd64"):
                 fixture.sign_install(home, data, runtime, lambda path: {})
             self.assertEqual(snapshot(), before)
-            self.assertEqual(capsule.stat(), capsule_stat)
+            self.assertEqual(unchanged_metadata(capsule.stat()), capsule_stat)
             marker = capsule / ".elastos-executable-sha256"
             expected = (fixture.sha(data / "bin/kubo") + "\n").encode()
             self.assertEqual(marker.read_bytes(), expected)
@@ -423,7 +466,7 @@ class HolderFixtureTests(unittest.TestCase):
                         os.link(target, marker)
                     else:
                         marker.write_bytes(b"0" * 64 + b"\n" if case == "tampered" else b"x" * 129)
-                    before = marker.read_bytes(), marker.lstat()
+                    before = marker.read_bytes(), unchanged_metadata(marker.lstat())
                     result = seed("--verify-installed")
                     self.assertNotEqual(result.returncode, 0, result.stdout)
                     message = {"tampered": "Installed Kubo executable receipt differs from its recipe",
@@ -431,7 +474,7 @@ class HolderFixtureTests(unittest.TestCase):
                                "hardlink": "single-link regular file",
                                "oversized": "executable receipt exceeds its size bound"}[case]
                     self.assertIn(message, result.stderr)
-                    self.assertEqual((marker.read_bytes(), marker.lstat()), before)
+                    self.assertEqual((marker.read_bytes(), unchanged_metadata(marker.lstat())), before)
                     self.assertEqual(target.read_bytes(), expected)
             self.assertFalse(list(marker.parent.glob(".elastos-executable-sha256-*")))
 

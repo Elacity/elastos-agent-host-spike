@@ -20,6 +20,119 @@ ROOT = Path(__file__).resolve().parent.parent
 JOURNEY = runpy.run_path(str(ROOT / 'scripts/ci-installed-journeys.py'))
 
 
+def preserved_file_snapshot(path):
+    # Reads may change access time without modifying or replacing the file.
+    info = path.lstat()
+    metadata = (info.st_ino, info.st_dev, info.st_mode, info.st_size,
+                info.st_mtime_ns, info.st_ctime_ns)
+    return metadata, path.read_bytes()
+
+
+class TwoHomeHandoffTests(unittest.TestCase):
+    def test_replaced_open_file_still_fails_ownership_check(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "request.json"
+            JOURNEY["private_json"](path, {"id": 1, "action": "stop_b"})
+            fstat = os.fstat
+
+            def replace(fd):
+                JOURNEY["private_json"](path, {"id": 2, "action": "start_b"})
+                self.assertEqual(fstat(fd).st_nlink, 0)
+                return fstat(fd)
+
+            with mock.patch.object(os, "fstat", side_effect=replace):
+                with self.assertRaisesRegex(RuntimeError, "finite journey control ownership differs"):
+                    JOURNEY["private_json"](path)
+
+    def test_two_home_consumes_once_before_action_proof_and_response(self):
+        handle = JOURNEY["handle_two_home_request"]
+        with tempfile.TemporaryDirectory() as temporary:
+            control = Path(temporary)
+            path, response = control / "request.json", control / "response.json"
+            reads, calls = [], []
+            fstat = os.fstat
+
+            def race_on_reread(fd):
+                inode = fstat(fd).st_ino
+                if inode in reads:
+                    JOURNEY["private_json"](path, {"id": 2, "action": "start_b"})
+                reads.append(inode)
+                return fstat(fd)
+
+            def action():
+                self.assertFalse(path.exists())
+                self.assertFalse(response.exists())
+                calls.append("action")
+                return {"ready": True}
+
+            def prove(stage):
+                self.assertFalse(path.exists())
+                self.assertFalse(response.exists())
+                calls.append(stage)
+
+            last = 0
+            # Retain the old inodes so filesystem inode reuse cannot mimic a reread.
+            held = []
+            try:
+                for ident, name in ((1, "stop_b"), (2, "start_b")):
+                    JOURNEY["private_json"](path, {"id": ident, "action": name})
+                    held.append(os.open(path, os.O_RDONLY))
+                    with mock.patch.object(os, "fstat", side_effect=race_on_reread):
+                        last = handle(control, last, {name: action}, {name: name}, prove)
+                        for _ in range(3):
+                            self.assertEqual(handle(control, last, {name: action}, {}, prove), last)
+                    self.assertEqual(last, ident)
+                    self.assertEqual(JOURNEY["private_json"](response),
+                                     {"id": ident, "status": "passed", "ready": True})
+                    response.unlink()
+            finally:
+                for fd in held:
+                    os.close(fd)
+            self.assertEqual(len(reads), 2)
+            self.assertEqual(calls, ["action", "stop_b", "action", "start_b"])
+
+    def test_two_home_rejects_replayed_or_malformed_requests(self):
+        handle = JOURNEY["handle_two_home_request"]
+        # The next id is last + 1. True == 1 and 1.0 == 1, so a bool or a
+        # float is refused only by the int type check when last is 0.
+        cases = (
+            ({"id": 1, "action": "stop_b"}, 1),
+            ({"id": True, "action": "stop_b"}, 1),
+            ({"id": 3, "action": "stop_b"}, 1),
+            ({"id": 2, "action": "unknown"}, 1),
+            ({"id": 2, "action": "stop_b", "extra": True}, 1),
+            ({"id": True, "action": "stop_b"}, 0),
+            ({"id": "1", "action": "stop_b"}, 0),
+            ({"id": 1.0, "action": "stop_b"}, 0),
+            ({"id": None, "action": "stop_b"}, 0),
+        )
+        for value, last in cases:
+            with self.subTest(value=value, last=last), tempfile.TemporaryDirectory() as temporary:
+                control = Path(temporary)
+                JOURNEY["private_json"](control / "request.json", value)
+                action = mock.Mock()
+                with self.assertRaises(AssertionError):
+                    handle(control, last, {"stop_b": action}, {}, mock.Mock())
+                action.assert_not_called()
+                self.assertFalse((control / "response.json").exists())
+
+    def test_two_home_preserves_and_refuses_non_object_requests(self):
+        handle = JOURNEY["handle_two_home_request"]
+        for value in (None, [], 1, "x", True):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as temporary:
+                control = Path(temporary)
+                path = control / "request.json"
+                path.write_text(json.dumps(value))
+                path.chmod(0o600)
+                before = preserved_file_snapshot(path)
+                action = mock.Mock()
+                with self.assertRaisesRegex(RuntimeError, "^finite journey control must be an object$"):
+                    handle(control, 0, {"stop_b": action}, {}, mock.Mock())
+                self.assertEqual(preserved_file_snapshot(path), before)
+                action.assert_not_called()
+                self.assertFalse((control / "response.json").exists())
+
+
 class TwoHomeReceiptTests(unittest.TestCase):
     def test_delivery_warning_count_covers_only_the_blocked_network_interval(self):
         observe = JOURNEY['observe_delivery_warnings']

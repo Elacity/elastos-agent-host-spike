@@ -45,6 +45,7 @@
     "elastos/crates/elastos-server/src/api/handlers/settle.rs",
     "elastos/crates/elastos-server/src/api/handlers/supervisor_api.rs",
     "elastos/crates/elastos-server/src/auth.rs",
+    "elastos/crates/elastos-server/src/auth/reads.rs",
     "elastos/crates/elastos-server/src/auth/wallet_signin.rs",
     "elastos/crates/elastos-server/src/auth_state_files.rs",
     "elastos/crates/elastos-server/src/object_authority.rs",
