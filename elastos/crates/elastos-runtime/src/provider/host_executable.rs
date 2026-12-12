@@ -392,6 +392,30 @@ mod tests {
 
     #[test]
     fn checked_executable_release_prepared_helpers_launch_only_with_correct_signed_pins() {
+        // verify_at_spawn writes the private copy that bind_command executes.
+        // Run this fixture alone in a child so a sibling test cannot fork
+        // with that copy open for writing and cause ETXTBSY on Linux.
+        const ISOLATED: &str = "ELASTOS_HOST_EXECUTABLE_PINS_ISOLATED";
+        if std::env::var_os(ISOLATED).is_none() {
+            let test = concat!(
+                "provider::host_executable::tests::",
+                "checked_executable_release_prepared_helpers_launch_only_with_correct_signed_pins"
+            );
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test])
+                .env(ISOLATED, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed;"),
+                "isolated helper test failed ({}):\n{stdout}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
         // Use the real native release producer, with local disposable inputs.
         // The fixture key signs the same components descriptor as publication.
         let producer = Path::new(env!("CARGO_MANIFEST_DIR"))
