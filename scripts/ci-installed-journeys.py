@@ -1328,10 +1328,12 @@ def serve_as_seed(data):
         path.mkdir(mode=0o700, exist_ok=True)
 
 
-def sign_fixture_install(home, data, bundle_cid_bin=None):
+def sign_fixture_install(home, data, bundle_cid_bin=None, *, package_documents=False):
     """Bind this journey's final component bytes to its disposable publisher."""
     command = [sys.executable, str(Path(__file__).with_name("holder-canary-fixture.py")),
                "sign-install", str(home), str(data), str(data / "bin/elastos"), "--freeze-installed"]
+    if package_documents:
+        command.append("--package-documents")
     if bundle_cid_bin is not None:
         command.extend(["--bundle-cid-bin", str(bundle_cid_bin)])
     subprocess.run(command, check=True, timeout=60)
@@ -1883,6 +1885,15 @@ def fresh_fixture(home, data, destination, include_engine=True):
     shutil.copy2(data / "components.json", target / "components.json")
     (target / "config.toml").write_text("dev_mode = true\ntrusted_keys = []\n")
     return target
+
+
+def prepare_documents_fixture(home, data, destination):
+    """Keep the source receipt intact and sign Documents only in its journey copy."""
+    copied = fresh_fixture(home, data, destination, include_engine=False)
+    receipt = json.loads((copied / "receipts/source-home-installation.json").read_text())
+    assert receipt["components_sha256"] == "sha256:" + digest(copied / "components.json")
+    sign_fixture_install(destination, copied, package_documents=True)
+    return copied
 
 
 def installed_message_identity(data, repo=None):

@@ -8,7 +8,7 @@ use std::io::Read;
 #[cfg(unix)]
 use std::io::Write;
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -181,8 +181,25 @@ pub(crate) fn read_signed_release(
     } else {
         require_no_pending(binary)?;
     }
+    require_current_source(data, source)?;
     read_signed_release_after_gate(data, binary, source, repair_version, for_host_start)
         .map(|(installed, components, _)| (installed.release, components))
+}
+
+#[cfg(unix)]
+pub(crate) fn read_catalogue_components(
+    data: &Path,
+    binary: &Path,
+    source: &TrustedSource,
+) -> Result<Vec<u8>> {
+    require_source_match(&crate::sources::load_catalogue_sources(data)?, source)?;
+    anyhow::ensure!(
+        Path::new(&source.install_path).is_absolute(),
+        "installed writer binary path must be absolute"
+    );
+    crate::install_transaction::authorize_catalogue_probe(data, binary)?;
+    read_signed_release_after_gate(data, binary, source, false, true)
+        .map(|(_, components, _)| components)
 }
 
 /// Tests drive the host-start gate with an explicit update generation and
@@ -199,6 +216,7 @@ pub(crate) fn read_signed_release_for_host_start_with_generation(
     crate::install_transaction::authorize_host_start_with_generation(
         data, binary, generation, process_id,
     )?;
+    require_current_source(data, source)?;
     let (installed, components, _) =
         read_signed_release_after_gate(data, binary, source, repair_version, true)?;
     Ok((installed.release, components))
@@ -211,7 +229,6 @@ fn read_signed_release_after_gate(
     repair_version: bool,
     for_host_start: bool,
 ) -> Result<(InstalledRelease, Vec<u8>, bool)> {
-    require_current_source(data, source)?;
     let private = consumed_present(
         data,
         for_host_start && InstallTransaction::has_pending_recovery(binary),
@@ -300,7 +317,13 @@ pub(crate) fn read_for_transaction(
 }
 
 fn require_current_source(data: &Path, source: &TrustedSource) -> Result<()> {
-    let current = crate::sources::load_trusted_sources(data)?;
+    require_source_match(&crate::sources::load_trusted_sources(data)?, source)
+}
+
+fn require_source_match(
+    current: &crate::sources::TrustedSourcesConfig,
+    source: &TrustedSource,
+) -> Result<()> {
     anyhow::ensure!(
         current
             .source_named(Some(&source.name))
@@ -356,9 +379,18 @@ fn read_pair_and_binary(
     private: bool,
     repair_version: bool,
 ) -> Result<(InstalledRelease, serde_json::Value)> {
-    check_parents(data, head.parent().context(REPAIR)?, private)?;
-    let head_bytes = read_regular(head, MAX_METADATA, private).context(REPAIR)?;
-    let release_bytes = read_regular(release, MAX_METADATA, private).context(REPAIR)?;
+    #[cfg(unix)]
+    let (head_bytes, release_bytes) =
+        elastos_runtime::provider::installed_release::read_pair(data, head, release, private)
+            .context(REPAIR)?;
+    #[cfg(windows)]
+    let (head_bytes, release_bytes) = {
+        check_parents(data, head.parent().context(REPAIR)?, private)?;
+        (
+            read_regular(head, MAX_METADATA, private)?,
+            read_regular(release, MAX_METADATA, private)?,
+        )
+    };
     admit_pair_and_binary(binary, source, &head_bytes, &release_bytes, repair_version)
         .context(REPAIR)
 }
@@ -421,36 +453,15 @@ fn admit_pair(
     release_bytes: &[u8],
     repair_version: bool,
 ) -> Result<serde_json::Value> {
-    anyhow::ensure!(
-        !source.publisher_dids.is_empty()
-            && source.publisher_dids.iter().all(|did| !did.is_empty()),
-        "Installed publisher pins are missing"
-    );
-    let (head, _) = crate::crypto::verify_release_envelope_against_dids(
+    let release = elastos_runtime::provider::release_admission::admit_pair(
+        &serde_json::to_value(source)?,
         head_bytes,
-        "elastos.release.head.v1",
-        &source.publisher_dids,
-    )?;
-    let (release, _) = crate::crypto::verify_release_envelope_against_dids(
         release_bytes,
-        "elastos.release.v1",
-        &source.publisher_dids,
+        repair_version
+            && !source.installed_version.is_empty()
+            && semver::Version::parse(&source.installed_version).is_err(),
     )?;
-    // Older verified installers saved an empty discovery pin. Their signed pair
-    // still binds the installed release; an independently saved pin remains exact.
-    if !source.head_cid.is_empty() {
-        crate::update::verify_release_metadata_cid(&source.head_cid, head_bytes)?;
-    }
-    let release_cid = head["payload"]["latest_release_cid"]
-        .as_str()
-        .context("Installed release CID is missing")?;
-    crate::update::verify_release_metadata_cid(release_cid, release_bytes)?;
-    crate::update::verify_release_binding(&head, release_bytes, &release)?;
-    crate::update::verify_installed_channel(
-        source,
-        head["payload"]["channel"].as_str().unwrap_or(""),
-    )?;
-    let signed_version = head["payload"]["version"]
+    let signed_version = release["payload"]["version"]
         .as_str()
         .context("Installed signed version missing")?;
     semver::Version::parse(signed_version)?;
@@ -572,25 +583,20 @@ fn present(path: &Path) -> Result<bool> {
 }
 
 fn consumed_present(data: &Path, allow_update_scratch: bool) -> Result<bool> {
-    let root = data.join("installation");
-    if !present(&root)? {
-        return Ok(false);
+    #[cfg(unix)]
+    {
+        elastos_runtime::provider::installed_release::consumed_present(data, allow_update_scratch)
+            .context(REPAIR)
     }
-    check_directory(&root, true)?;
-    let mut count = 0;
-    for entry in fs::read_dir(root)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if allow_update_scratch
-            && (name == ".elastos.update-stage" || name == ".elastos.update-rollback")
-        {
-            check_directory(&entry.path(), true)?;
-            continue;
+    #[cfg(windows)]
+    {
+        let _ = allow_update_scratch;
+        let root = data.join("installation");
+        if present(&root)? {
+            check_directory(&root, true)?;
         }
-        anyhow::ensure!(name == HEAD || name == RELEASE, "{REPAIR}");
-        count += 1;
+        Ok(false)
     }
-    Ok(count > 0)
 }
 
 fn check_directory(path: &Path, private: bool) -> Result<()> {
@@ -605,15 +611,8 @@ fn check_data_root(path: &Path) -> Result<()> {
 
 #[cfg(unix)]
 fn check_directory_mode(path: &Path, refused: u32, private: bool) -> Result<()> {
-    let metadata = fs::symlink_metadata(path)?;
-    anyhow::ensure!(
-        metadata.is_dir()
-            && metadata.uid() == unsafe { libc::geteuid() }
-            && metadata.mode() & refused == 0
-            && (!private || metadata.mode() & 0o7777 == 0o700),
-        "{REPAIR}"
-    );
-    Ok(())
+    elastos_runtime::provider::installed_release::check_directory_mode(path, refused, private)
+        .context(REPAIR)
 }
 
 #[cfg(windows)]
@@ -625,6 +624,13 @@ fn check_directory_mode(_path: &Path, _refused: u32, _private: bool) -> Result<(
     .into())
 }
 
+#[cfg(unix)]
+fn check_parents(data: &Path, parent: &Path, private: bool) -> Result<()> {
+    elastos_runtime::provider::installed_release::check_parents(data, parent, private)
+        .context(REPAIR)
+}
+
+#[cfg(windows)]
 fn check_parents(data: &Path, parent: &Path, private: bool) -> Result<()> {
     check_data_root(data)?;
     let relative = parent.strip_prefix(data).context(REPAIR)?;
@@ -639,20 +645,8 @@ fn check_parents(data: &Path, parent: &Path, private: bool) -> Result<()> {
 
 #[cfg(unix)]
 fn open_regular(path: &Path, private: bool) -> Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    let metadata = file.metadata()?;
-    anyhow::ensure!(
-        metadata.is_file()
-            && metadata.nlink() == 1
-            && metadata.uid() == unsafe { libc::geteuid() }
-            && metadata.mode() & 0o7022 == 0
-            && (!private || metadata.mode() & 0o7777 == 0o600),
-        "{REPAIR}"
-    );
-    Ok(file)
+    elastos_runtime::provider::host_executable::open_signed_input(path, private)
+        .with_context(|| REPAIR)
 }
 
 #[cfg(windows)]
@@ -801,6 +795,7 @@ pub(crate) fn project_verified_release(
 ) -> Result<()> {
     let runtime = fs::canonicalize(Path::new(&source.install_path))?;
     crate::install_transaction::authorize_host_start(parent, &runtime)?;
+    require_current_source(parent, source)?;
     let (installed, _, private) =
         read_signed_release_after_gate(parent, &runtime, source, false, true)?;
     let sources = read_bounded(&parent.join("sources.json"), MAX_METADATA)?;
@@ -834,10 +829,68 @@ pub(crate) fn project_verified_release(
     .into())
 }
 
+// This configuration belongs to the child. It locates the parent's capsule
+// installation but cannot select a different Home or a different release.
+#[cfg(unix)]
+const CAPSULE_PARENT_CONFIG: &str = "managed-home-capsule-parent.json";
+
+#[cfg(unix)]
+pub(crate) fn configure_managed_home_capsule_parent(parent: &Path, child: &Path) -> Result<()> {
+    let parent = fs::canonicalize(parent)?;
+    let child = fs::canonicalize(child)?;
+    anyhow::ensure!(
+        crate::runtime_control::managed_home_child_data_dir(&parent) == child,
+        "managed Home child is outside its expected data directory"
+    );
+    place_projected_file(
+        &child,
+        &child.join(CAPSULE_PARENT_CONFIG),
+        &serde_json::to_vec(&parent)?,
+    )?;
+    sync(&child)
+}
+
+#[cfg(unix)]
+pub(crate) fn verified_managed_home_capsule_parent(
+    child: &Path,
+) -> Result<Option<std::path::PathBuf>> {
+    let config = child.join(CAPSULE_PARENT_CONFIG);
+    match fs::symlink_metadata(&config) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        result => {
+            result?;
+        }
+    }
+    let parent: std::path::PathBuf = serde_json::from_slice(&read_bounded(&config, MAX_METADATA)?)?;
+    let child = fs::canonicalize(child)?;
+    let parent = fs::canonicalize(parent)?;
+    anyhow::ensure!(
+        crate::runtime_control::managed_home_child_data_dir(&parent) == child,
+        "managed Home capsule parent does not own the child data directory"
+    );
+    let child_source = crate::setup::installed_release_source(&child)?.context(REPAIR)?;
+    let parent_source = crate::setup::installed_release_source(&parent)?.context(REPAIR)?;
+    let binary = fs::canonicalize(&child_source.install_path)?;
+    anyhow::ensure!(
+        fs::canonicalize(&parent_source.install_path)? == binary
+            && parent_source.head_cid == child_source.head_cid
+            && parent_source.publisher_dids == child_source.publisher_dids,
+        "managed Home capsule parent differs from the projected release"
+    );
+    let child_release = read_signed_release(&child, &binary, &child_source, false, true)?;
+    let parent_release = read_signed_release(&parent, &binary, &parent_source, false, true)?;
+    anyhow::ensure!(
+        parent_release == child_release,
+        "managed Home capsule parent differs from the projected release"
+    );
+    Ok(Some(parent))
+}
+
 /// Remove a managed child's projected release. The parent no longer admits one,
 /// so the child must not keep the previous pair. Symlinks are removed, not followed.
 #[cfg(unix)]
 pub(crate) fn clear_projected_release(child: &Path) -> Result<()> {
+    remove_projected_file(&child.join(CAPSULE_PARENT_CONFIG))?;
     remove_projected_file(&child.join("sources.json"))?;
     remove_projected_file(&publisher_release_head_path(child))?;
     remove_projected_file(&publisher_release_manifest_path(child))?;

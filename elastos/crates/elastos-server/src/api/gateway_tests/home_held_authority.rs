@@ -534,6 +534,13 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-server/src/api/gateway_home_system.rs",
+        "home_v2_frame_press",
+        "bearer_auth",
+        1,
+        mark("home-own", "managed Runtime attach shell token", "Home", "Home uses the verified principal's shell token to send the press to the managed Runtime"),
+    ),
+    row(
+        "elastos-server/src/api/gateway_home_system.rs",
         "local_model_offer_is_shared",
         "HomeLaunchTokenContext::resolved",
         1,
@@ -1421,17 +1428,17 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-server/src/resource_bridge.rs",
-        "handle_request",
+        "handle_request_with_launch",
         "capability_manager.grant",
-        1,
-        mark("runtime-own", "launch capability", "capsule", "The bridge grants a launch-bound capability"),
+        2,
+        mark("runtime-own", "launch capability", "capsule", "The bridge grants access to bound launch content or output, or grants a single-use read after the component provider approves the document claim"),
     ),
     row(
         "elastos-server/src/resource_bridge.rs",
-        "handle_request",
+        "handle_request_with_launch",
         "encode_bridge_capability_token",
-        2,
-        mark("runtime-own", "bridge capability", "capsule", "The bridge encodes launch-bound capabilities"),
+        3,
+        mark("runtime-own", "bridge capability", "capsule", "The bridge encodes launch content or output grants, single-use document read grants, and shell-approved grants"),
     ),
     row(
         "elastos-server/src/resource_bridge.rs",
