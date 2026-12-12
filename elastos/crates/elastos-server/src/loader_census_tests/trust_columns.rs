@@ -1799,12 +1799,21 @@ fn trust_columns_cover_each_loader_and_bind_to_source() {
             assert!(column.os_path.is_empty(), "unexpected OS path");
         }
         if column.class == "own-binary" {
-            let origin = ["current", "_exe("].concat();
+            // The caller takes its executable from the shared admission door.
+            // The door, not the caller, owns the running image lookup.
+            let key = (column.file, column.function, column.call);
+            let position = |expression: &str| {
+                code.match_indices(expression)
+                    .find(|(at, _)| source::enclosing_fn(&code, *at) == column.function)
+                    .map(|(at, _)| at)
+                    .unwrap_or_else(|| panic!("own binary lost {expression}: {key:?}"))
+            };
+            let admission = position("::checked_running_runtime(");
+            let preparation = position("prepared = admitted.prepare()?");
+            let command = position(&column.evidence);
             assert!(
-                text.match_indices(origin.as_str())
-                    .any(|(at, _)| source::enclosing_fn(&code, at) == column.function),
-                "own binary path is no longer current_exe: {key:?}",
-                key = (column.file, column.function, column.call)
+                admission < preparation && preparation < command,
+                "own binary must admit and prepare the running Runtime before command creation: {key:?}"
             );
         }
     }
@@ -2312,6 +2321,19 @@ fn dev_opt_in_start_is_one_honest_row_behind_the_installed_release() {
 #[test]
 fn own_runtime_starts_admit_the_running_binary_before_exec() {
     let sources = source::production_sources();
+    let admission_source = source::code_only(&sources["elastos-server/src/binaries.rs"]);
+    for expression in [
+        "RunningExecutable::current()?.sha256",
+        "std::env::current_exe()?",
+    ] {
+        assert!(
+            admission_source
+                .match_indices(expression)
+                .any(|(at, _)| source::enclosing_fn(&admission_source, at)
+                    == "checked_running_runtime"),
+            "shared running Runtime admission lost {expression}"
+        );
+    }
     let door = "checked_running_runtime(";
     let exec = ["Command::new(prepared", ".exec_path())"].concat();
     for (file, function) in [
