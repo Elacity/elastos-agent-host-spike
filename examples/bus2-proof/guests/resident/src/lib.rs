@@ -75,6 +75,7 @@ impl resident::Resident for Session {
                     .await?;
                 panic!("asked to panic while holding a grant");
             }
+            Event::TabSelected(_) | Event::Confirmed(_) => {}
             Event::Pressed(_)
             | Event::TextSubmitted(_)
             | Event::StopRequested

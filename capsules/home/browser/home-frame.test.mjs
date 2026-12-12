@@ -1149,3 +1149,359 @@ for (const scope of ["same app and sign-in", "another app", "another sign-in"]) 
     assert.equal(editor().value, scope === "same app and sign-in" ? "keep this draft" : "");
   });
 }
+
+function widgets(press) {
+  const panel = root();
+  panel.id = "frame";
+  panel.dataset.app = "notes";
+  const doc = panel.ownerDocument;
+  doc.createElement = (tag) => {
+    const node = element(tag);
+    node.focus = () => { doc.activeElement = node; };
+    node.showModal = () => { node.open = true; };
+    node.close = () => { node.open = false; };
+    return node;
+  };
+  const find = (node, match) => match(node) ? node : node.children.map((child) => find(child, match)).find(Boolean);
+  const sent = [];
+  const paint = (revision, nodes) => paintFrame(panel, { revision, nodes }, undefined, async (body) => {
+    sent.push(body);
+    return press?.(body);
+  });
+  return { panel, doc, sent, paint, find: (match) => find(panel, match) };
+}
+
+const label = (text) => [{ text }];
+const confirmBlock = {
+  kind: "modal-confirm", spans: label("Remove"), prompt: label("Remove this note?"),
+  action: "remove", disabled: false,
+};
+
+test("tabs switch locally with roving focus and send one declared selection", async () => {
+  const w = widgets();
+  const nodes = [{ kind: "tabs", tabs: [
+    { spans: label("First"), content: label("First panel") },
+    { spans: label("Second"), content: label("Second panel"), action: "second", disabled: false },
+    { spans: label("Third"), content: label("Third panel"), action: "third", disabled: false },
+  ] }];
+  w.paint(7, nodes);
+  const list = w.find((n) => n.role === "tablist");
+  assert.ok(list);
+  const [first, second, third] = list.children;
+  const secondPanel = w.find((n) => n.id === second["aria-controls"]);
+  assert.equal(secondPanel.hidden, true);
+  assert.equal(first.tabIndex, 0);
+  assert.equal(second.tabIndex, -1);
+  await first.onkeydown({ key: "ArrowRight", preventDefault() {} });
+  assert.equal(w.doc.activeElement, second);
+  assert.equal(second.tabIndex, 0);
+  assert.equal(first.tabIndex, -1);
+  assert.equal(secondPanel.hidden, false);
+  assert.equal(secondPanel.tabIndex, 0);
+  await second.onclick();
+  await third.onclick();
+  await third.onclick();
+  // A delivered press stays locked. Walking away and back must not send it again.
+  await second.onclick();
+  await third.onclick();
+  assert.deepEqual(w.sent, [
+    { app: "notes", revision: 7, action: "second" },
+    { app: "notes", revision: 7, action: "third" },
+  ]);
+  w.paint(8, nodes);
+  const reusedList = w.find((n) => n.role === "tablist");
+  const [currentFirst, currentSecond, currentThird] = reusedList.children;
+  assert.equal(currentThird, third, "identical tabs stay in place");
+  assert.equal(currentThird["aria-selected"], "true");
+  assert.equal(w.doc.activeElement, currentThird);
+  await currentFirst.onclick();
+  assert.equal(currentFirst["aria-selected"], "true");
+  assert.equal(secondPanel.hidden, true);
+  // The revision rearm unlocks the press that revision 7 already delivered.
+  await currentSecond.onclick();
+  assert.equal(currentSecond["aria-selected"], "true");
+  assert.deepEqual(w.sent, [
+    { app: "notes", revision: 7, action: "second" },
+    { app: "notes", revision: 7, action: "third" },
+    { app: "notes", revision: 8, action: "second" },
+  ]);
+  const revised = [{
+    kind: "tabs",
+    tabs: [
+      nodes[0].tabs[0],
+      { ...nodes[0].tabs[1], content: label("Second panel revised") },
+      nodes[0].tabs[2],
+    ],
+  }];
+  w.paint(9, revised);
+  const rebuilt = w.find((n) => n.role === "tablist");
+  assert.notEqual(rebuilt, reusedList);
+  const [, rebuiltSecond] = rebuilt.children;
+  assert.notEqual(rebuiltSecond, currentSecond);
+  assert.equal(rebuiltSecond["aria-selected"], "true");
+  assert.equal(w.doc.activeElement, rebuiltSecond);
+  const rebuiltPanel = w.find((n) => n.id === rebuiltSecond["aria-controls"]);
+  assert.equal(rebuiltPanel.hidden, false);
+  assert.match(texts(rebuiltPanel).join(""), /Second panel revised/);
+});
+
+for (const how of ["confirm", "cancel", "escape", "outside", "stale"]) {
+  test(`modal ${how} only sends a current confirmation and restores focus on close`, async () => {
+    const w = widgets();
+    w.paint(7, [confirmBlock]);
+    const opener = w.find((n) => n.tag === "button");
+    const dialog = w.find((n) => n.tag === "dialog");
+    assert.ok(dialog);
+    const cancel = w.find((n) => n.textContent === "Cancel");
+    const confirm = w.find((n) => n.textContent === "Confirm");
+    opener.focus();
+    opener.onclick();
+    assert.equal(dialog.open, true);
+    assert.equal(w.doc.activeElement, cancel);
+    if (how === "stale") {
+      w.paint(8, [confirmBlock]);
+      const still = w.find((n) => n.tag === "button" && n["aria-haspopup"] === "dialog");
+      assert.equal(still, opener);
+      assert.equal(w.doc.activeElement, opener);
+      await confirm.onclick();
+      opener.onclick();
+      assert.equal(dialog.open, true);
+      w.paint(9, [{ ...confirmBlock, prompt: label("Remove the renamed note?") }]);
+      const current = w.find((n) => n.tag === "button" && n["aria-haspopup"] === "dialog");
+      assert.notEqual(current, opener);
+      assert.equal(w.doc.activeElement, current);
+      assert.match(texts(w.find((n) => n.tag === "p")).join(""), /renamed/);
+      await confirm.onclick();
+    } else {
+      if (how === "confirm") {
+        await confirm.onclick();
+        await confirm.onclick();
+      }
+      if (how === "cancel") cancel.onclick();
+      if (how === "escape") dialog.oncancel({ preventDefault() {} });
+      if (how === "outside") {
+        dialog.onpointerdown({ target: cancel });
+        dialog.onclick({ target: dialog });
+        assert.equal(dialog.open, true);
+        dialog.onpointerdown({ target: dialog });
+        dialog.onclick({ target: dialog });
+      }
+      assert.equal(w.doc.activeElement, opener);
+    }
+    assert.equal(dialog.open, false);
+    assert.deepEqual(w.sent, how === "confirm" ? [{ app: "notes", revision: 7, action: "remove" }] : []);
+  });
+}
+
+for (const change of ["reorder", "remove earlier"]) {
+  test(`a confirmation follows its action when openers change (${change})`, () => {
+    const w = widgets();
+    const archive = { ...confirmBlock, action: "archive", spans: label("Archive") };
+    const opener = (name) => w.find((n) => n["aria-haspopup"] === "dialog" && texts(n).join("") === name);
+    w.paint(7, change === "reorder" ? [confirmBlock, archive] : [archive, confirmBlock]);
+    const old = opener("Remove");
+    old.onclick();
+    assert.equal(w.doc.activeElement.textContent, "Cancel");
+    const renamed = { ...confirmBlock, spans: label("Remove note") };
+    w.paint(8, change === "reorder" ? [archive, renamed] : [renamed]);
+    const current = opener("Remove note");
+    assert.ok(current);
+    assert.notEqual(current, old);
+    assert.equal(w.doc.activeElement, current);
+  });
+}
+
+const retryTabs = { kind: "tabs", tabs: [
+  { spans: label("One"), content: label("One panel") },
+  { spans: label("Two"), content: label("Two panel"), action: "two", disabled: false },
+] };
+
+for (const [kind, action] of [["tab", "two"], ["confirmation", "remove"]]) {
+  const nodes = [kind === "tab" ? retryTabs : confirmBlock];
+  const send = (w) => {
+    if (kind === "tab") return w.find((n) => n.role === "tablist").children[1].onclick();
+    w.find((n) => n["aria-haspopup"] === "dialog").onclick();
+    return w.find((n) => n.textContent === "Confirm").onclick();
+  };
+  for (const failure of ["retry response", "rejection"]) {
+    test(`a late ${failure} cannot unlock a delivered ${kind} press`, async () => {
+      let fail;
+      const pending = new Promise((resolve, reject) => {
+        fail = () => failure === "rejection" ? reject(new Error("lost")) : resolve({ retry: true });
+      });
+      const w = widgets(({ revision }) => revision === 7 ? pending : { handled: true });
+      w.paint(7, nodes);
+      const first = send(w);
+      w.paint(8, nodes);
+      if (kind === "tab") await w.find((n) => n.role === "tablist").children[0].onclick();
+      await send(w);
+      fail();
+      await first;
+      await send(w);
+      assert.deepEqual(w.sent, [7, 8].map((revision) => ({ app: "notes", revision, action })));
+      assert.equal(w.find((n) => n.role === "status").textContent, "");
+    });
+  }
+
+  test(`a rejected ${kind} press can be retried until the revision changes`, async () => {
+    const w = widgets(() => { throw Object.assign(new Error("failed"), { status: 500 }); });
+    w.paint(7, nodes);
+    await send(w);
+    const status = w.find((n) => n.role === "status");
+    assert.match(status.textContent, /Try again/);
+    w.paint(7, nodes);
+    assert.match(status.textContent, /Try again/);
+    await send(w);
+    assert.deepEqual(w.sent.map((body) => body.revision), [7, 7]);
+    w.paint(8, nodes);
+    assert.equal(status.textContent, "");
+  });
+}
+
+function frameStatus(panel) {
+  const status = element("p", panel.ownerDocument);
+  status.id = "home-v2-frame-status";
+  panel.ownerDocument.registerElement(status);
+  panel.id = "home-v2-frame";
+  panel.setAttribute("aria-describedby", status.id);
+  return status;
+}
+
+test("the frame drops retry messages from earlier revisions, including late replies", async () => {
+  const w = widgets();
+  const status = frameStatus(w.panel);
+  let revision = 7;
+  let poll;
+  let fail;
+  const pending = new Promise((resolve) => { fail = resolve; });
+  startHomeFrame(w.panel, async () => ({ revision, nodes: [retryTabs] }), 60000, {
+    hidden: () => !poll,
+    setInterval(callback) { poll = callback; },
+    press: ({ revision }) => revision === 7 ? { status: 500 } : pending,
+  });
+  await poll();
+  const [one, two] = w.find((n) => n.role === "tablist").children;
+  await two.onclick();
+  assert.match(status.textContent, /Try again/);
+  assert.match(w.find((n) => n.role === "status").textContent, /Try again/);
+  revision = 8;
+  await poll();
+  assert.equal(status.textContent, "");
+  assert.equal(w.find((n) => n.role === "status").textContent, "");
+  await one.onclick();
+  const second = two.onclick();
+  revision = 9;
+  await poll();
+  // A repeated revision number cannot make a retired press current again.
+  revision = 8;
+  await poll();
+  fail({ status: 500 });
+  await second;
+  assert.equal(status.textContent, "");
+  assert.equal(w.find((n) => n.role === "status").textContent, "");
+});
+
+for (const failure of ["throw", "status"]) {
+  test(`a ${failure === "throw" ? "lost" : "refused"} tab or confirmation press can be retried`, async () => {
+    const panel = root();
+    panel.dataset.app = "notes";
+    const doc = panel.ownerDocument;
+    const status = frameStatus(panel);
+    doc.createElement = (tag) => {
+      const node = element(tag);
+      node.focus = () => { doc.activeElement = node; };
+      node.showModal = () => { node.open = true; };
+      node.close = () => { node.open = false; };
+      return node;
+    };
+    const find = (node, match) => match(node) ? node : node.children.map((child) => find(child, match)).find(Boolean);
+    const presses = [];
+    const timer = startHomeFrame(panel, async () => ({
+      revision: 7,
+      nodes: [
+        { kind: "tabs", tabs: [
+          { spans: label("One"), content: label("One panel") },
+          { spans: label("Two"), content: label("Two panel"), action: "two", disabled: false },
+        ] },
+        confirmBlock,
+      ],
+    }), 60000, {
+      hidden: () => false,
+      setInterval() { return 0; },
+      press: async (body) => {
+        presses.push(body);
+        if (failure === "throw") throw new Error("connection lost");
+        return { ok: false, status: 500, text: "" };
+      },
+    });
+    const until = async (done) => {
+      const start = Date.now();
+      while (!done()) {
+        if (Date.now() - start > 1000) throw new Error("timed out waiting for frame");
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+    };
+    try {
+      await until(() => find(panel, (n) => n.role === "tablist"));
+      const two = find(panel, (n) => n.role === "tablist").children[1];
+      await two.onclick();
+      assert.match(status.textContent, /Try again/);
+      await two.onclick();
+      status.textContent = "";
+      const opener = find(panel, (n) => n.tag === "button" && n["aria-haspopup"] === "dialog");
+      const confirm = find(panel, (n) => n.textContent === "Confirm");
+      opener.onclick();
+      await confirm.onclick();
+      assert.match(status.textContent, /Try again/);
+      opener.onclick();
+      await confirm.onclick();
+      assert.deepEqual(presses.map((press) => press.action), ["two", "two", "remove", "remove"]);
+    } finally {
+      clearInterval(timer);
+    }
+  });
+}
+
+test("a delivered tab press stays locked until a new revision", async () => {
+  const panel = root();
+  panel.dataset.app = "notes";
+  const doc = panel.ownerDocument;
+  doc.createElement = (tag) => {
+    const node = element(tag);
+    node.focus = () => { doc.activeElement = node; };
+    return node;
+  };
+  const find = (node, match) => match(node) ? node : node.children.map((child) => find(child, match)).find(Boolean);
+  const presses = [];
+  const timer = startHomeFrame(panel, async () => ({
+    revision: 7,
+    nodes: [{ kind: "tabs", tabs: [
+      { spans: label("One"), content: label("One panel"), action: "one", disabled: false },
+      { spans: label("Two"), content: label("Two panel"), action: "two", disabled: false },
+    ] }],
+  }), 60000, {
+    hidden: () => false,
+    setInterval() { return 0; },
+    press: async (body) => {
+      presses.push(body);
+      return { ok: true, status: 204, text: "" };
+    },
+  });
+  const until = async (done) => {
+    const start = Date.now();
+    while (!done()) {
+      if (Date.now() - start > 1000) throw new Error("timed out waiting for frame");
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+  };
+  try {
+    await until(() => find(panel, (n) => n.role === "tablist"));
+    const [one, two] = find(panel, (n) => n.role === "tablist").children;
+    await two.onclick();
+    await one.onclick();
+    await two.onclick();
+    assert.deepEqual(presses.map((press) => press.action), ["two", "one"]);
+  } finally {
+    clearInterval(timer);
+  }
+});
