@@ -308,6 +308,8 @@
 # The shared Landlock pin is 16940. This side measured 17318. The other side
 # measured 16962, 22 lines after that pin. 17318 + 22 = 17340. python3
 # scripts/core-size.py measured 17340 code lines on this merged tree, 11 Dec 2026.
+# +2: the engine's macOS GPU right names the paravirtual Metal client used by
+# macOS virtual machines (GitHub's macos-15). Measured with scripts/core-size.py (16940 -> 16942).
 # #1961: P2-13 S1 confined key-free worker launch, supervision, and the worker flag in the Linux filter. Measured 17340 -> 17764 (+424) with python3 scripts/core-size.py.
-# #2023: P2-13 S3a worker pipe channel and Linux launcher recovery add 431 lines to the merged #1961 base. Measured 17764 -> 18195 with python3 scripts/core-size.py.
-18195
+# #2023: P2-13 S3a worker pipe channel and Linux launcher recovery add 431 lines; main is now 17766. Measured 17766 -> 18197 with python3 scripts/core-size.py.
+18197

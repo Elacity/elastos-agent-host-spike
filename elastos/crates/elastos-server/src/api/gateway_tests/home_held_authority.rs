@@ -1023,7 +1023,7 @@ fn rows() -> Vec<HeldRow> {
     row(
         "elastos-server/src/auth.rs",
         "load_audit_chain_activation_unlocked",
-        "load_or_create_did",
+        "load_authority_did",
         1,
         mark("home-own", "audit chain", "Home", "Home reads its audit chain with this device"),
     ),
@@ -1037,7 +1037,7 @@ fn rows() -> Vec<HeldRow> {
     row(
         "elastos-server/src/auth.rs",
         "persist_audit_chain_activation_unlocked",
-        "load_or_create_did",
+        "load_authority_did",
         1,
         mark("home-own", "audit chain", "Home", "Home writes its audit chain with this device"),
     ),
@@ -1072,7 +1072,7 @@ fn rows() -> Vec<HeldRow> {
     row(
         "elastos-server/src/auth.rs",
         "verify_audit_chain_from",
-        "load_or_create_did",
+        "load_authority_did",
         1,
         mark("home-own", "audit chain check", "Home", "Home checks its audit chain with this device"),
     ),
@@ -1809,6 +1809,7 @@ fn needles() -> Vec<(String, String)> {
         call(&["read_kept_", "launch"]),
         call(&["read_kept_", "page_file"]),
         call(&["load_or_", "create_did"]),
+        call(&["load_authority_", "did"]),
         call(&["load_existing_", "did"]),
         call(&["load_existing_", "device_signing_key"]),
         call(&["load_or_", "create_device_key"]),
@@ -1838,6 +1839,7 @@ fn sources() -> &'static BTreeMap<String, String> {
 fn device_key_labels() -> BTreeSet<String> {
     [
         ["load_or_", "create_did"].concat(),
+        ["load_authority_", "did"].concat(),
         ["load_existing_", "did"].concat(),
         ["load_existing_", "device_signing_key"].concat(),
         ["load_or_", "create_device_key"].concat(),
