@@ -11186,6 +11186,29 @@ pub(crate) mod tests {
         );
     }
 
+    /// Compile the shipped guest once per test process. Each caller reads its
+    /// own manifest and admits a private copy of the bytes into its Runtime.
+    #[cfg(unix)]
+    fn documents_fixture() -> (CapsuleManifest, Vec<u8>) {
+        static WASM: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capsules/documents");
+        let source_wasm = source.join("documents.component.wasm");
+        let before = std::fs::read(&source_wasm).ok();
+        let manifest: CapsuleManifest =
+            serde_json::from_slice(&std::fs::read(source.join("capsule.json")).unwrap()).unwrap();
+        let bytes = WASM.get_or_init(|| {
+            let built = tempfile::tempdir().unwrap();
+            build_documents_component(&source, built.path());
+            std::fs::read(built.path().join(&manifest.entrypoint)).unwrap()
+        });
+        assert_eq!(
+            std::fs::read(&source_wasm).ok(),
+            before,
+            "cargo test rewrote the source component"
+        );
+        (manifest, bytes.clone())
+    }
+
     /// Exercise the shipped guest against the real bridge and protected object
     /// storage, with the same per-document launch binding as Home.
     #[cfg(unix)]
@@ -11247,24 +11270,8 @@ pub(crate) mod tests {
                 temp.path().into(),
             )
             .await;
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capsules/documents");
-        // The component is generated, so a clean checkout has only its source.
-        // Build the real guest into this test's directory. The source tree stays
-        // as it was, including when the wasm file is absent.
-        let source_wasm = source.join("documents.component.wasm");
-        let before = std::fs::read(&source_wasm).ok();
-        let built = temp.path().join("component-build");
-        std::fs::create_dir_all(&built).unwrap();
-        build_documents_component(&source, &built);
-        assert_eq!(
-            std::fs::read(&source_wasm).ok(),
-            before,
-            "cargo test rewrote the source component"
-        );
-        let manifest: CapsuleManifest =
-            serde_json::from_slice(&std::fs::read(source.join("capsule.json")).unwrap()).unwrap();
+        let (manifest, bytes) = documents_fixture();
         assert!(manifest.resource_authority_bounds().is_empty());
-        let bytes = std::fs::read(built.join(&manifest.entrypoint)).unwrap();
         let probe = component
             .load_admitted(bytes.clone(), manifest.clone())
             .await
@@ -11697,20 +11704,7 @@ pub(crate) mod tests {
                 temp.path().into(),
             )
             .await;
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capsules/documents");
-        let source_wasm = source.join("documents.component.wasm");
-        let before = std::fs::read(&source_wasm).ok();
-        let built = temp.path().join("component-build");
-        std::fs::create_dir_all(&built).unwrap();
-        build_documents_component(&source, &built);
-        assert_eq!(
-            std::fs::read(&source_wasm).ok(),
-            before,
-            "cargo test rewrote the source component"
-        );
-        let manifest: CapsuleManifest =
-            serde_json::from_slice(&std::fs::read(source.join("capsule.json")).unwrap()).unwrap();
-        let bytes = std::fs::read(built.join(&manifest.entrypoint)).unwrap();
+        let (manifest, bytes) = documents_fixture();
         let write_doc = |name: &str, body: &str| {
             let object = format!("{root}/Documents/{name}");
             let path = elastos_common::localhost::rooted_localhost_fs_path(

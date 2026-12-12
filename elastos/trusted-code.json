@@ -37,6 +37,7 @@
     "elastos/crates/elastos-common/src/elf_needed.rs",
     "elastos/crates/elastos-common/src/localhost.rs",
     "elastos/crates/elastos-server/src/capsule_record.rs",
+    "elastos/crates/elastos-module-record/src/lib.rs",
     "elastos/crates/elastos-server/src/installed_release.rs",
     "elastos/crates/elastos-server/src/api/viewer_gateway.rs",
     "elastos/crates/elastos-server/src/api/handlers/capability.rs",

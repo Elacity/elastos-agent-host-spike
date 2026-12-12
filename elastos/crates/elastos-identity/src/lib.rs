@@ -56,3 +56,47 @@ pub use webauthn::{
     PublicKeyCredentialCreationOptions, PublicKeyCredentialRequestOptions, RegistrationOutcome,
     RegistrationResponse, RelyingParty, RequestOptions, UserEntity,
 };
+
+#[cfg(test)]
+mod module_record_did_parity {
+    #[test]
+    fn module_record_did_matches_elastos_identity() {
+        let fixture = "did:key:z6MktwupdmLXVVqTzCw4i46r4uGyosGXRnR3XjN4Zq7oMMsw";
+        let key = crate::decode_did_key(fixture).unwrap();
+        let encoded = elastos_module_record::encode_ed25519_did_key(key.as_bytes()).unwrap();
+        assert_eq!(encoded, fixture);
+        assert_eq!(encoded, crate::encode_did_key(&key).unwrap());
+        let decoded = elastos_module_record::decode_canonical_ed25519_did_key(fixture).unwrap();
+        assert_eq!(decoded.to_bytes(), key.to_bytes());
+
+        for seed in [1u8, 7, 43, 255] {
+            let signing = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+            let did = crate::encode_signing_key_did(&signing);
+            let bytes = signing.verifying_key().to_bytes();
+            assert_eq!(
+                elastos_module_record::encode_ed25519_did_key(&bytes).unwrap(),
+                did
+            );
+            assert_eq!(
+                crate::encode_did_key(&signing.verifying_key()).unwrap(),
+                did
+            );
+            let decoded = elastos_module_record::decode_canonical_ed25519_did_key(&did).unwrap();
+            assert_eq!(decoded.to_bytes(), bytes);
+            assert_eq!(crate::decode_did_key(&did).unwrap().to_bytes(), bytes);
+        }
+
+        let weak = [
+            236, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+            255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 127,
+        ];
+        let torsion = (curve25519_dalek::constants::ED25519_BASEPOINT_POINT
+            + curve25519_dalek::constants::EIGHT_TORSION[1])
+            .compress()
+            .to_bytes();
+        for bytes in [weak, torsion] {
+            assert!(crate::validate_canonical_ed25519_verifying_key_bytes(bytes).is_err());
+            assert!(elastos_module_record::encode_ed25519_did_key(&bytes).is_err());
+        }
+    }
+}

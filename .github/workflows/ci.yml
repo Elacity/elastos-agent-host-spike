@@ -662,6 +662,11 @@ jobs:
           bash scripts/check-bus-v2-fixture-drift.sh
           # The effects rows build the elastos binary offline; fetch its workspace first.
           cargo fetch --locked --manifest-path elastos/Cargo.toml
+      # P2-12: the elastos.module.v1 verifier stays buildable inside a wasm32
+      # guest, so a capsule's own loader can check every piece it loads.
+      - name: module-record guest verifier builds for wasm32
+        working-directory: elastos
+        run: cargo build --locked --offline --target wasm32-unknown-unknown --release -p elastos-module-record-guest
       # Every PR, including spark/*, exercises the generated Bus v2 guest.
       # Keep the full build, admission, presentation and stop assertions in this row.
       - name: generated Bus v2 scaffold journey
@@ -1241,6 +1246,8 @@ jobs:
               - 'elastos/crates/elastos-common/**'
               - 'elastos/crates/elastos-guest/**'
               - 'elastos/crates/elastos-identity/**'
+              # Cargo reads this dev-dependency manifest and does not compile it.
+              - 'elastos/crates/elastos-module-record/Cargo.toml'
               # Targeted, not the whole elastos-server crate (which would
               # fire this 60-minute job on most PRs): exactly the modules
               # this smoke actually exercises -- Carrier transport/dial,
