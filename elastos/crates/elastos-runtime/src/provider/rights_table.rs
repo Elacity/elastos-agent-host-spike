@@ -47,9 +47,6 @@ pub(super) static RIGHTS: &[RightRow] = &[
         id: "carrier-network",
         rules: &[
             "(allow network-outbound (remote ip))",
-            // Carrier needs peer name resolution. Allow lookup of mDNSResponder's
-            // DNS service by its exact Mach name, keeping Unix sockets denied.
-            r#"(allow mach-lookup (global-name "com.apple.dnssd.service"))"#,
             "(allow network-bind (local ip))",
             "(allow network-inbound (local ip))",
         ],
@@ -260,7 +257,6 @@ mod tests {
                     .collect::<Vec<_>>(),
                 [
                     "(allow network-outbound (remote ip))",
-                    r#"(allow mach-lookup (global-name "com.apple.dnssd.service"))"#,
                     "(allow network-bind (local ip))",
                     "(allow network-inbound (local ip))",
                 ]
