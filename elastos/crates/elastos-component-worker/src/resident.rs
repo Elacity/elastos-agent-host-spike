@@ -42,7 +42,7 @@ pub(super) fn run(
             if ready().is_err() {
                 std::process::exit(1);
             }
-        }),
+        })?,
         2 => elastos_compute::providers::run_v2_guest(bytes, ready)?,
         _ => return Err(io::ErrorKind::InvalidData.into()),
     };

@@ -421,7 +421,9 @@ async fn exchange(
     use elastos_common::worker_load::{Admitted, Load};
     use serde_json::json;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let chunk = if bus == 2 {
+    let chunk = if case == "cross" {
+        v2_bytes("returned")
+    } else if bus == 2 {
         v2_bytes(case)
     } else {
         v1_bytes(case)
@@ -449,7 +451,13 @@ async fn exchange(
     };
     assert_eq!(read_loaded(&mut output).await, record("loaded", 1));
     let mut run = record("run", 2);
-    run["bus"] = json!(if case == "v2" { 2 } else { bus });
+    run["bus"] = json!(if case == "v2" {
+        2
+    } else if case == "cross" {
+        1
+    } else {
+        bus
+    });
     if case == "digest" {
         run["digest"] = json!("00".repeat(32));
     }
@@ -462,13 +470,13 @@ async fn exchange(
     write_load(&mut input, run.clone()).await;
     let ready = !matches!(
         case,
-        "start_trap" | "start_limit" | "missing_events" | "import" | "digest" | "v2"
+        "start_trap" | "start_limit" | "missing_events" | "import" | "digest" | "v2" | "cross"
     );
     if ready {
         assert_eq!(read_loaded(&mut output).await, record("guest_ready", 2));
     }
     match case {
-        "digest" | "v2" => (),
+        "digest" | "v2" | "cross" => (),
         "replay" => write_load(&mut input, run).await,
         "parked" => {
             assert!(
@@ -502,6 +510,19 @@ async fn confined_v1() {
     tokio::time::timeout(std::time::Duration::from_secs(7), async {
         exchange(input, output, 1, "returned").await;
         assert_eq!(*exit.wait_for(Option::is_some).await.unwrap(), Some(0));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn worker_refuses_the_other_bus_lifecycle_without_ended() {
+    // v1 bytes on bus 2 are the existing "v2" refusal. This is the other
+    // direction: a v2 lifecycle on bus 1 exits without Ended, the same way.
+    let (mut child, mut input, output) = ready_worker().await;
+    tokio::time::timeout(std::time::Duration::from_secs(7), async {
+        exchange(&mut input, output, 1, "cross").await;
+        assert!(!child.wait().await.unwrap().success());
     })
     .await
     .unwrap();

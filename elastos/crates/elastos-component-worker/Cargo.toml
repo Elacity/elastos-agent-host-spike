@@ -13,6 +13,10 @@ sha2 = "0.10"
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(elastos_unsupported_os_check)"] }
 
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dev-dependencies]
+# The spawned test binary takes the compute test budget. A normal build does not.
+elastos-compute = { path = "../elastos-compute", features = ["test-hooks"] }
+
 [dev-dependencies]
 elastos-runtime = { path = "../elastos-runtime" }
 serde_json = "1.0"
