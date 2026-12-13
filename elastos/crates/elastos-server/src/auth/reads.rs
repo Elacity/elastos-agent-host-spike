@@ -1,4 +1,4 @@
-//! One verified Auth snapshot, reused by readiness.
+//! Verified Auth snapshots for readiness and audit-chain reads.
 
 use std::path::Path;
 
@@ -26,6 +26,54 @@ impl VerifiedAuth {
 pub(crate) fn verify_ready(data_dir: &Path) -> anyhow::Result<VerifiedAuth> {
     let (state, _) = super::load_auth_state_with_identity(data_dir)?;
     Ok(VerifiedAuth { state })
+}
+
+/// Retained rows and their boundary from one verified read.
+pub(crate) struct AuditChainView {
+    verified: VerifiedAuth,
+}
+
+impl AuditChainView {
+    pub(crate) fn read(data_dir: &Path) -> anyhow::Result<Self> {
+        Ok(Self {
+            verified: verify_ready(data_dir)?,
+        })
+    }
+
+    pub(crate) fn rows(&self) -> &[RuntimeAuditEventV1] {
+        &self.verified.state.audit
+    }
+
+    pub(crate) fn into_rows(self) -> Vec<RuntimeAuditEventV1> {
+        self.verified.state.audit
+    }
+
+    /// Resolve a failed stop's actor from the same snapshot as the chain.
+    pub(crate) fn stop_principal(&self, id: &str) -> Option<&PrincipalRecord> {
+        self.verified
+            .state
+            .principals
+            .iter()
+            .find(|principal| principal.principal_id == id)
+    }
+
+    pub(crate) fn chain_rolled_off(&self, at: u64) -> bool {
+        row_rolled_off(self.verified.state(), at)
+    }
+
+    pub(crate) fn landed(
+        &self,
+        at: u64,
+        matches: impl FnMut(&RuntimeAuditEventV1) -> bool,
+    ) -> bool {
+        self.rows().iter().any(matches) || self.chain_rolled_off(at)
+    }
+}
+
+// With an anchor, only a strictly older retained event proves coverage.
+fn row_rolled_off(state: &AuthState, at: u64) -> bool {
+    let oldest = state.audit.first().map(|event| event.occurred_at);
+    !(state.audit_chain_anchor.is_none() || oldest.is_some_and(|oldest| oldest < at))
 }
 
 fn with_verified_snapshot<T>(

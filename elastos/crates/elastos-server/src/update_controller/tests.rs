@@ -4684,6 +4684,12 @@ fn installed_home_low_space_retry_fixture() {
     let step = std::env::var("QUIET_START_SPACE_STEP").unwrap();
     let no_open = std::env::var("QUIET_START_SPACE_NO_OPEN").unwrap() == "1";
     let fixture = PrivateFixture::new();
+    let key = elastos_identity::load_or_create_device_key(&fixture.data).unwrap();
+    let key_path = elastos_identity::device_key_path(&fixture.data);
+    let key_bytes = fs::read(&key_path).unwrap();
+    let did = elastos_identity::derive_did(&key).1;
+    fixture.file(&fixture.data.join("legacy-key-before"), &key_bytes, 0o600);
+    require_legacy_home_launch(&fixture.data).unwrap();
     fs::write(
         &fixture.binary,
         br#"#!/bin/sh
@@ -4694,6 +4700,8 @@ test "$2" = --receipt
 test "${3##*/}" = receipt.json
 test -s "$3"
 test -n "$ELASTOS_UPDATE_CONTROLLER_LEASE"
+root="${3%/*/*}"
+cmp "$root/legacy-key-before" "$root/identity/device.key"
 printf '\ncontroller started with receipt\n'
 "#,
     )
@@ -4746,6 +4754,9 @@ printf '\ncontroller started with receipt\n'
     eprintln!("{error:#}");
     assert!(!fixture.directory.join(RECEIPT).exists());
     assert!(acquire_lease(&fixture.directory).is_ok());
+    assert_eq!(fs::read(key_path).unwrap(), key_bytes);
+    let current = elastos_identity::load_or_create_device_key(&fixture.data).unwrap();
+    assert_eq!(elastos_identity::derive_did(&current).1, did);
     // The failed launch ends here. A later start, after the fault is gone,
     // is the recovery below.
     if std::env::var("QUIET_START_SPACE_EXIT").as_deref() == Ok("1") {
@@ -9699,4 +9710,74 @@ async fn download_progress_startup_removes_only_stale_private_temp_files_under_l
         );
     }
     assert_eq!(fs::read(target).unwrap(), b"keep target");
+}
+
+#[tokio::test]
+async fn managed_home_refuses_before_controller_handoff() {
+    // The admission calls read this process's data directory. The child half
+    // runs them against a temporary home; a suite run must not touch the real one.
+    if std::env::var_os("MANAGED_HOME_ADMISSION_FIXTURE").is_some() {
+        managed_home_admission().await;
+        return;
+    }
+    for (source, host, expected) in [
+        ("missing", "0", "trusted source"),
+        ("present", "0", "system service"),
+        ("present", "1", "system service"),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "update_controller::tests::managed_home_refuses_before_controller_handoff",
+                "--nocapture",
+            ])
+            .env("HOME", home.path())
+            .env("XDG_DATA_HOME", home.path())
+            .env(HOST_ENV, host)
+            .env("MANAGED_HOME_ADMISSION_FIXTURE", "1")
+            .env("MANAGED_SOURCE_FIXTURE", source)
+            .env("MANAGED_EXPECTED_REFUSAL", expected)
+            .output()
+            .unwrap();
+        let reported = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output.status.success() && reported.contains("1 passed"),
+            "{source}/{host}: {reported}"
+        );
+    }
+}
+
+async fn managed_home_admission() {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let data = crate::sources::default_data_dir();
+    assert!(data.starts_with(&home));
+    fs::create_dir_all(data.join("managed-install")).unwrap();
+    let key = elastos_identity::load_or_create_device_key(&data).unwrap();
+    let key_path = data.join("identity/device.key");
+    let bytes = fs::read(&key_path).unwrap();
+    let (_, did) = elastos_identity::derive_did(&key);
+    if std::env::var("MANAGED_SOURCE_FIXTURE").unwrap() == "present" {
+        let config = source_config(&data.join("installed-runtime"));
+        crate::sources::save_trusted_sources(&data, &config).unwrap();
+    }
+    let expected = std::env::var("MANAGED_EXPECTED_REFUSAL").unwrap();
+    let recovery = resume_restart_recovery();
+    let launch = enter_browser_home(true).await;
+    assert_eq!(fs::read(&key_path).unwrap(), bytes);
+    let current = elastos_identity::load_or_create_device_key(&data).unwrap();
+    assert_eq!(elastos_identity::derive_did(&current).1, did);
+    assert!(!data.join(DIRECTORY).exists());
+    for result in [recovery, launch] {
+        let error = result.expect_err("managed start must stop before controller handoff");
+        assert!(error.to_string().contains(&expected), "{error:#}");
+        assert!(
+            error.to_string().contains("Ask your administrator"),
+            "{error:#}"
+        );
+    }
 }
