@@ -43,12 +43,12 @@ pub(super) fn worker_binary() -> &'static [u8] {
     BYTES.get_or_init(|| built_worker(None)).as_slice()
 }
 
-/// The installed journey binary. Its v1 fuel is the budget the v1 engine
-/// accepts, not the parent activation's fuel field.
+/// The installed journey binary. `journey-spin` sets that binary's own v1
+/// fuel. The worker package tests are not built with it.
 pub(super) fn worker_spin_binary() -> &'static [u8] {
     static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
     BYTES
-        .get_or_init(|| built_worker(Some("test-hooks")))
+        .get_or_init(|| built_worker(Some("journey-spin")))
         .as_slice()
 }
 

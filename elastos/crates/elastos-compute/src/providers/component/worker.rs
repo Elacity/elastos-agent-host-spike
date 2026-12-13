@@ -73,18 +73,25 @@ pub fn run_v1(bytes: Vec<u8>, stop: &WorkerStop, ready: impl FnOnce()) -> Outcom
         return Outcome::Trapped;
     };
     drop(bytes);
-    // The Run frame has no fuel field. `prepare_stop_target_for_test` writes
-    // the parent entry only. On this v1 engine `Store::set_fuel(u64::MAX)`
-    // round-trips through `get_fuel`, and Wasmtime refills at most `i64::MAX`
-    // at a time. A spin of the shipped 100_000_000 ended by fuel in under 40 ms.
-    #[cfg(feature = "test-hooks")]
+    // The Run frame carries no fuel field, so this binary sets its own budget.
+    // `prepare_stop_target_for_test` writes the parent entry only.
+    // `journey-spin` is the installed-journey build. The worker package tests
+    // do not enable it, so they keep `COMPONENT_FUEL` and the 10 s deadline.
+    // `the_v1_store_reaches_the_stop_target_fuel` measures this v1 `Store`:
+    // `set_fuel` then `get_fuel` round-trips for `u64::MAX`, for `i64::MAX as u64`,
+    // and for one above `i64::MAX`. A `COMPONENT_FUEL` spin's wall time, from
+    // the thread's start until the `fuel-exhausted` trap, is asserted under
+    // 10 s. That sample is wall time, not CPU time. A `u64::MAX` spin is only
+    // checked to be unfinished 400 ms after its thread is spawned, before the
+    // test has confirmed that the guest is executing.
+    #[cfg(feature = "journey-spin")]
     let state = {
         let mut state = sealed_state(stop);
         state.fuel = u64::MAX;
         state.run_deadline = std::time::Duration::from_secs(30);
         state
     };
-    #[cfg(not(feature = "test-hooks"))]
+    #[cfg(not(feature = "journey-spin"))]
     let state = sealed_state(stop);
     let mut linker = Linker::new(&engine);
     if linker.instance("elastos:bus/types@1.0.0").is_err() {

@@ -411,6 +411,17 @@ impl ActivationOrder {
             .is_some()
     }
 
+    /// Run `write` while this order is held, and only when no exit is recorded.
+    /// An exit that arrives during `write` waits until `write` returns, so
+    /// Running cannot be published after that exit was observed.
+    pub fn publish_unless_exited(&self, write: impl FnOnce() -> bool) -> bool {
+        let order = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        if order.exit.is_some() {
+            return false;
+        }
+        write()
+    }
+
     fn observe_outcome(&self, outcome: Option<&ActivationOutcome>) {
         self.observe_end(outcome.is_some_and(ActivationOutcome::is_runtime_limit));
     }
@@ -911,6 +922,18 @@ impl ComponentProvider {
                 .expect("grant book")
                 .note_bytes(grant, bytes);
         }
+    }
+
+    /// Whether [`Self::testing_note_read`] still has a record for `grant`.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub async fn testing_read_noted(&self, id: &CapsuleId, grant: &str) -> bool {
+        self.instances.read().await.get(id).is_some_and(|instance| {
+            instance
+                .grants
+                .lock()
+                .expect("grant book")
+                .testing_read_noted(grant)
+        })
     }
 
     pub fn host_state(&self) -> Arc<HostState> {
@@ -2266,6 +2289,7 @@ impl ComponentProvider {
                 Ok(UpdateDeadline::Continue(1))
             }
         });
+        note_local_engine();
         let bindings =
             match v2::ProductCapsuleV2::instantiate_async(&mut store, &component, &linker).await {
                 Ok(bindings) => bindings,
@@ -2299,6 +2323,7 @@ impl ComponentProvider {
         )
         .map_err(|err| run_error("Failed to open v2 events", err))?;
         ready(Ok(())).await?;
+        note_local_engine();
         let ran = store
             .run_concurrent(async move |accessor| {
                 bindings
@@ -9921,9 +9946,13 @@ mod tests {
         );
     }
 
-    /// What `prepare_stop_target_for_test` stores is reachable on this engine:
-    /// `set_fuel(u64::MAX)` round-trips, the shipped 100_000_000 ends a spin
-    /// by fuel before 10 s, and `u64::MAX` is still running at 400 ms.
+    /// What this v1 `Store` does, measured here and not as a general bound.
+    /// `set_fuel` then `get_fuel` round-trips for `u64::MAX`, for `i64::MAX as u64`,
+    /// and for one above `i64::MAX`. A `COMPONENT_FUEL` spin's wall time, from
+    /// the thread's start until the `fuel-exhausted` trap, is under 10 s.
+    /// That is wall time, not CPU time. A `u64::MAX` spin is only checked to
+    /// be unfinished 400 ms after its thread is spawned, before this test has
+    /// confirmed that the guest is executing.
     #[test]
     fn the_v1_store_reaches_the_stop_target_fuel() {
         let engine = ComponentProvider::engine().expect("component engine");
@@ -9967,7 +9996,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(400));
         assert!(
             ended.try_recv().is_err(),
-            "u64::MAX spin ended before 400 ms"
+            "the u64::MAX spin's thread had already sent a result 400 ms after it was spawned"
         );
         stop.store(true, Ordering::Release);
         let (stopped, _) = ended
@@ -9978,8 +10007,50 @@ mod tests {
             "{stopped:?}"
         );
         eprintln!(
-            "CORE3-S2F-MEASURE set_fuel(u64::MAX) round-trips; shipped spin {lasted:?}; u64::MAX still running at 400ms"
+            "CORE3-S2F-MEASURE v1 Store set_fuel/get_fuel round-trip; COMPONENT_FUEL spin wall time from thread start to fuel-exhausted: {lasted:?}; u64::MAX spin had not finished 400 ms after its thread was spawned"
         );
+    }
+
+    #[test]
+    fn an_exit_already_observed_is_not_published() {
+        let order = ActivationOrder::default();
+        order.observe_exit();
+        let mut wrote = false;
+        let published = order.publish_unless_exited(|| {
+            wrote = true;
+            true
+        });
+        assert!(!published);
+        assert!(!wrote);
+    }
+
+    #[test]
+    fn an_exit_during_publication_cannot_land_before_the_write() {
+        let order = Arc::new(ActivationOrder::default());
+        let inside = Arc::new(AtomicBool::new(false));
+        let exit_done = Arc::new(AtomicBool::new(false));
+        let order_exit = Arc::clone(&order);
+        let inside_exit = Arc::clone(&inside);
+        let exit_done_exit = Arc::clone(&exit_done);
+        let exit_thread = std::thread::spawn(move || {
+            while !inside_exit.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            order_exit.observe_exit();
+            exit_done_exit.store(true, Ordering::Release);
+        });
+        let published = order.publish_unless_exited(|| {
+            inside.store(true, Ordering::Release);
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(
+                !exit_done.load(Ordering::Acquire),
+                "exit was recorded during publication"
+            );
+            true
+        });
+        exit_thread.join().unwrap();
+        assert!(published);
+        assert!(order.exit_observed());
     }
 
     #[test]

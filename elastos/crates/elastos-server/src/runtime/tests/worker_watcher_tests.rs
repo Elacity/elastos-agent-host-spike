@@ -7,10 +7,11 @@ use super::{
     RunningCapsuleInfo, Runtime, CAPSULE_FAILED, CAPSULE_RUNNING, CAPSULE_STARTING,
     CAPSULE_STOPPED, CAUSE_COMPLETED, ELASTOS_BUS_V2_CONTRACT,
 };
-use elastos_runtime::capability::{Action, RequestStatus, ResourceId};
+use elastos_runtime::capability::{Action, RequestStatus, ResourceId, Settler};
 use elastos_runtime::primitives::audit::AuditEvent;
 use elastos_runtime::provider::bridge::WORKER_TRANSFERS;
 use elastos_runtime::session::SessionId;
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -95,6 +96,44 @@ async fn until_running(runtime: &Runtime, id: &str) {
     .expect("running");
 }
 
+async fn stays_starting(runtime: &Runtime, id: &str) {
+    for _ in 0..20 {
+        let row = runtime.get_capsule(id).await.expect("row");
+        assert_eq!(row.status, CAPSULE_STARTING, "{row:?}");
+        assert!(row.ended_at.is_none(), "{row:?}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn ended_without_running(runtime: &Runtime, id: &str) -> RunningCapsuleInfo {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Some(row) = runtime.get_capsule(id).await {
+                assert_ne!(row.status, CAPSULE_RUNNING, "{row:?}");
+                if row.ended_at.is_some() {
+                    return row;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("ended without running")
+}
+
+fn exit_observed(runtime: &Runtime, id: &str) -> bool {
+    runtime
+        .activation_stops
+        .read()
+        .unwrap_or_else(|err| err.into_inner())
+        .get(id)
+        .is_some_and(|stop| stop.order.exit_observed())
+}
+
+fn kill_child(pid: u32) {
+    assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0, "{pid}");
+}
+
 async fn until_ended(runtime: &Runtime, id: &str) -> RunningCapsuleInfo {
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
@@ -167,6 +206,29 @@ async fn installed_residents_are_separate_children() {
         Vec::<u32>::new(),
         "a local start has no worker child"
     );
+
+    let local_v2 = place(&data, &key, "local-v2", &v2_home_bytes("stay"), true);
+    let kids = super::super::worker_load_installed_tests::children();
+    let before_engine = engine_entries();
+    let guest = started(&runtime, &local_v2).await;
+    until_running(&runtime, guest.id.as_str()).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if engine_entries() >= before_engine + 3 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("v2 compile, instantiate and run were not all counted");
+    assert_eq!(
+        born(&kids),
+        Vec::<u32>::new(),
+        "a local v2 start has no worker child"
+    );
+    runtime.stop_capsule_by_id(guest.id.as_str()).await.unwrap();
+    until_ended(&runtime, guest.id.as_str()).await;
 
     super::super::worker_load_installed_tests::install_worker(
         &data,
@@ -278,6 +340,10 @@ async fn installed_residents_are_separate_children() {
     component
         .testing_note_read(&guest_a.id, "grant-a", b"seed-read")
         .await;
+    assert!(
+        component.testing_read_noted(&guest_a.id, "grant-a").await,
+        "the seeded read was not recorded"
+    );
     component.testing_store_frame(guest_a.id.as_str());
     assert!(component
         .read_v2_frame(None, guest_a.id.as_str())
@@ -319,14 +385,31 @@ async fn installed_residents_are_separate_children() {
         .await
         .is_none());
     assert!(!component.guest_holds_grant(&guest_a.id, "grant-a").await);
+    assert!(
+        !component.testing_read_noted(&guest_a.id, "grant-a").await,
+        "the seeded read was still recorded"
+    );
     assert!(component
         .read_v2_frame(None, guest_a.id.as_str())
         .await
         .is_none());
-    let RequestStatus::Denied { .. } = pending_store.get_request(&pending_id).await.unwrap().status
+    let RequestStatus::Denied { reason, settled_by } =
+        pending_store.get_request(&pending_id).await.unwrap().status
     else {
         panic!("the pending request was not denied");
     };
+    assert_eq!(settled_by, Settler::Runtime);
+    let denials = || {
+        audit
+            .recent_events(usize::MAX)
+            .into_iter()
+            .filter(|event| {
+                matches!(event, AuditEvent::CapabilityDenied { request_id, .. } if request_id == &pending_id)
+            })
+            .count()
+    };
+    assert_eq!(denials(), 1);
+    let denied_reason = reason;
     let stops = || {
         audit
             .recent_events(usize::MAX)
@@ -339,6 +422,14 @@ async fn installed_residents_are_separate_children() {
     assert_eq!(stops(), 1);
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(stops(), 1, "the end audited a second stop");
+    assert_eq!(denials(), 1, "the end denied the request twice");
+    let RequestStatus::Denied { reason, settled_by } =
+        pending_store.get_request(&pending_id).await.unwrap().status
+    else {
+        panic!("the pending request was not denied");
+    };
+    assert_eq!(settled_by, Settler::Runtime);
+    assert_eq!(reason, denied_reason);
 
     let folder_c = place(&data, &key, "stay-c", &stay_bytes, true);
     let before_c = super::super::worker_load_installed_tests::children();
@@ -442,8 +533,7 @@ async fn installed_residents_are_separate_children() {
     tokio::time::timeout(Duration::from_secs(15), waiting)
         .await
         .expect("ready hold");
-    let row = runtime.get_capsule(gap.0.id.as_str()).await.unwrap();
-    assert_ne!(row.status, CAPSULE_RUNNING);
+    stays_starting(&runtime, gap.0.id.as_str()).await;
     let mut stopping = std::pin::pin!(runtime.stop_capsule_by_id(gap.0.id.as_str()));
     tokio::select! {
         biased;
@@ -458,6 +548,7 @@ async fn installed_residents_are_separate_children() {
 
     let folder_swap = place(&data, &key, "swapped", &stay_bytes, true);
     let entry = folder_swap.join("app.component.wasm");
+    let _ = super::super::worker_load_home::take_acknowledged_digests();
     let before_engine = engine_entries();
     let swapped = runtime
         .select_component(
@@ -474,6 +565,14 @@ async fn installed_residents_are_separate_children() {
         panic!("worker did not start");
     };
     until_running(&runtime, swapped.0.id.as_str()).await;
+    let admitted: [u8; 32] = Sha256::digest(&stay_bytes).into();
+    let replaced: [u8; 32] = Sha256::digest(b"replaced").into();
+    assert_ne!(admitted, replaced);
+    assert_eq!(
+        super::super::worker_load_home::take_acknowledged_digests(),
+        vec![admitted],
+        "the worker did not acknowledge the bytes it was given"
+    );
     assert_eq!(std::fs::read(&entry).unwrap(), b"replaced");
     assert_ne!(
         super::super::hash_content(b"replaced"),
@@ -508,6 +607,122 @@ async fn installed_residents_are_separate_children() {
     let ended = until_ended(&runtime, dropped.id.as_str()).await;
     assert_eq!(ended.status, CAPSULE_FAILED, "{ended:?}");
     assert_eq!(ended.cause.as_deref(), Some(super::super::CAUSE_TASK_LOST));
+
+    let before_phase = super::super::worker_load_installed_tests::children();
+    let launcher = super::super::worker_load_home::arm_load_phase("launcher-ready");
+    let loaded = super::super::worker_load_home::arm_load_phase("loaded");
+    let folder_phase = place(&data, &key, "phases", &stay_bytes, true);
+    let mut launcher_wait = std::pin::pin!(launcher.entered.notified());
+    let mut loaded_wait = std::pin::pin!(loaded.entered.notified());
+    let mut starting = std::pin::pin!(runtime.start_local_with_signer(
+        &folder_phase,
+        Vec::new(),
+        None,
+        None,
+        None,
+    ));
+    let phase = tokio::select! {
+        biased;
+        result = &mut starting => result.expect("phase start"),
+        _ = &mut launcher_wait => panic!("launcher-ready before the handle"),
+        _ = &mut loaded_wait => panic!("loaded before the handle"),
+    };
+    tokio::time::timeout(Duration::from_secs(15), launcher_wait)
+        .await
+        .expect("launcher-ready hold");
+    let phase_child = born(&before_phase);
+    assert_eq!(phase_child.len(), 1, "{phase_child:?}");
+    stays_starting(&runtime, phase.0.id.as_str()).await;
+    launcher.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(15), loaded_wait)
+        .await
+        .expect("loaded hold");
+    assert_eq!(born(&before_phase), phase_child);
+    stays_starting(&runtime, phase.0.id.as_str()).await;
+    loaded.release.notify_one();
+    until_running(&runtime, phase.0.id.as_str()).await;
+    runtime
+        .stop_capsule_by_id(phase.0.id.as_str())
+        .await
+        .unwrap();
+    until_ended(&runtime, phase.0.id.as_str()).await;
+
+    let before_early = super::super::worker_load_installed_tests::children();
+    let early_loaded = super::super::worker_load_home::arm_load_phase("loaded");
+    let mut early_wait = std::pin::pin!(early_loaded.entered.notified());
+    let folder_early = place(&data, &key, "early-loss", &stay_bytes, true);
+    let mut starting = std::pin::pin!(runtime.start_local_with_signer(
+        &folder_early,
+        Vec::new(),
+        None,
+        None,
+        None,
+    ));
+    let early = tokio::select! {
+        biased;
+        result = &mut starting => result.expect("early start"),
+        _ = &mut early_wait => panic!("loaded before the handle"),
+    };
+    tokio::time::timeout(Duration::from_secs(15), early_wait)
+        .await
+        .expect("loaded hold");
+    stays_starting(&runtime, early.0.id.as_str()).await;
+    let early_child = born(&before_early);
+    assert_eq!(early_child.len(), 1, "{early_child:?}");
+    kill_child(early_child[0]);
+    early_loaded.release.notify_one();
+    let ended = ended_without_running(&runtime, early.0.id.as_str()).await;
+    assert_eq!(ended.status, CAPSULE_FAILED, "{ended:?}");
+
+    let before_race = super::super::worker_load_installed_tests::children();
+    let publish = runtime.arm_watch_pause_for_test("publish");
+    let folder_race = place(&data, &key, "publish-race", &stay_bytes, true);
+    let race = started(&runtime, &folder_race).await;
+    tokio::time::timeout(Duration::from_secs(15), publish.entered.notified())
+        .await
+        .expect("publish hold");
+    let row = runtime.get_capsule(race.id.as_str()).await.unwrap();
+    assert_eq!(row.status, CAPSULE_STARTING, "{row:?}");
+    let race_child = born(&before_race);
+    assert_eq!(race_child.len(), 1, "{race_child:?}");
+    kill_child(race_child[0]);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if exit_observed(&runtime, race.id.as_str()) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the exit was not observed before publication");
+    let row = runtime.get_capsule(race.id.as_str()).await.unwrap();
+    assert_ne!(row.status, CAPSULE_RUNNING, "{row:?}");
+    publish.release.notify_one();
+    let ended = ended_without_running(&runtime, race.id.as_str()).await;
+    assert_eq!(ended.status, CAPSULE_FAILED, "{ended:?}");
+
+    let publish = runtime.arm_watch_pause_for_test("publish");
+    let folder_deadline = place(&data, &key, "start-deadline", &spinning_guest(false), false);
+    let deadline = started(&runtime, &folder_deadline).await;
+    tokio::time::timeout(Duration::from_secs(15), publish.entered.notified())
+        .await
+        .expect("publish hold");
+    let row = runtime.get_capsule(deadline.id.as_str()).await.unwrap();
+    assert_eq!(row.status, CAPSULE_STARTING, "{row:?}");
+    let registry = runtime.running_capsules.write().await;
+    publish.release.notify_one();
+    tokio::time::sleep(Runtime::WORKER_START_DEADLINE + Duration::from_secs(2)).await;
+    drop(registry);
+    let ended = until_ended(&runtime, deadline.id.as_str()).await;
+    assert_eq!(ended.status, CAPSULE_STOPPED, "{ended:?}");
+    assert!(
+        ended
+            .cause
+            .as_deref()
+            .is_some_and(|cause| cause.contains(Runtime::WORKER_START_DEADLINE_REASON)),
+        "{ended:?}"
+    );
 
     let quiet_worker = place(&data, &key, "quiet-worker", &quiet_component(), false);
     let natural = started(&runtime, &quiet_worker).await;

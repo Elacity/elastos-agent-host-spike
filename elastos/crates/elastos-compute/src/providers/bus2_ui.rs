@@ -196,6 +196,14 @@ impl GrantBook {
         }
     }
 
+    /// Whether a finished read is still recorded on this grant.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub fn testing_read_noted(&self, id: &str) -> bool {
+        self.grants
+            .iter()
+            .any(|grant| grant.id == id && grant.image.is_some())
+    }
+
     /// A successful read spends one use. An unlimited grant stays unlimited.
     pub fn spend(&mut self, id: &str) {
         if let Some(held) = self.grants.iter_mut().find(|grant| grant.id == id) {

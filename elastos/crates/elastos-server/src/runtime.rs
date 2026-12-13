@@ -2399,6 +2399,32 @@ struct ComponentBridgeTables {
     plan_book: Arc<StdMutex<PlanBook>>,
 }
 
+fn publish_worker_row(
+    rows: &mut HashMap<String, RunningCapsuleInfo>,
+    id: &str,
+    handle_id: &elastos_common::CapsuleId,
+    publish: &std::sync::Mutex<bool>,
+    committed: bool,
+) -> bool {
+    let suppress = publish.lock().unwrap_or_else(|err| err.into_inner());
+    if *suppress || committed {
+        return false;
+    }
+    let Some(info) = rows.get_mut(id) else {
+        return false;
+    };
+    if info.ended_at.is_some()
+        || info
+            .handle
+            .as_ref()
+            .is_none_or(|item| item.id != *handle_id)
+    {
+        return false;
+    }
+    info.status = CAPSULE_RUNNING.to_string();
+    true
+}
+
 impl Runtime {
     /// Home's shared grant and frame projection, also used by the Supervisor.
     pub fn host_state(&self) -> Arc<elastos_compute::providers::HostState> {
@@ -6013,6 +6039,12 @@ impl Runtime {
         }
     }
 
+    /// How long the watcher waits to publish `running` after the worker is ready.
+    /// If the registry lock is still held then, the watcher stops that worker
+    /// and records `WORKER_START_DEADLINE_REASON`.
+    const WORKER_START_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+    const WORKER_START_DEADLINE_REASON: &str = "start deadline elapsed before running";
+
     /// Starts this activation and waits for its worker to publish its outcome, then ends it
     /// through [`ActivationContextHeld::end_instance`]: the entry is `stopped`
     /// with cause `completed` on a natural return, or `failed` with the
@@ -6079,35 +6111,39 @@ impl Runtime {
                         }
                         RunningPublication::Ended => {}
                         RunningPublication::Worker { publish, order } => {
-                            for _ in 0..8 {
-                                let busy = {
-                                    let suppress =
-                                        publish.lock().unwrap_or_else(|err| err.into_inner());
-                                    let ended = *suppress
-                                        || order.as_ref().is_some_and(|item| item.exit_observed())
-                                        || held.stop.committed();
-                                    if ended {
-                                        false
-                                    } else if let Ok(mut rows) = registry.try_write() {
-                                        if let Some(info) = rows.get_mut(&id.0) {
-                                            if info.ended_at.is_none()
-                                                && info
-                                                    .handle
-                                                    .as_ref()
-                                                    .is_some_and(|item| item.id == handle.id)
-                                            {
-                                                info.status = CAPSULE_RUNNING.to_string();
-                                            }
-                                        }
-                                        false
+                            // The pause is before the lock wait, so a test can
+                            // record an exit and then see that Running is not
+                            // published afterwards. The deadline starts after
+                            // the pause.
+                            #[cfg(all(test, unix))]
+                            pause_watch(&held.plant_key, "publish").await;
+                            match tokio::time::timeout(
+                                Runtime::WORKER_START_DEADLINE,
+                                registry.write(),
+                            )
+                            .await
+                            {
+                                Ok(mut rows) => {
+                                    let committed = held.stop.committed();
+                                    let mut write_row = || {
+                                        publish_worker_row(
+                                            &mut rows, &id.0, &handle.id, &publish, committed,
+                                        )
+                                    };
+                                    if let Some(order) = order.as_ref() {
+                                        order.publish_unless_exited(&mut write_row);
                                     } else {
-                                        true
+                                        write_row();
                                     }
-                                };
-                                if !busy {
-                                    break;
                                 }
-                                tokio::task::yield_now().await;
+                                Err(_elapsed) => {
+                                    let ticket = OpenStop::stage(
+                                        &held.stop,
+                                        Runtime::WORKER_START_DEADLINE_REASON,
+                                    );
+                                    let _ = provider.stop(&handle).await;
+                                    ticket.commit();
+                                }
                             }
                         }
                     }

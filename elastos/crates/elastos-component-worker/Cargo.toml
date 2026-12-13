@@ -12,6 +12,7 @@ sha2 = "0.10"
 
 [features]
 test-hooks = ["elastos-compute/test-hooks"]
+journey-spin = ["elastos-compute/journey-spin"]
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(elastos_unsupported_os_check)"] }

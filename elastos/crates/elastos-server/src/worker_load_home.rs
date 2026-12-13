@@ -79,6 +79,9 @@ pub(super) async fn spawn(home: PathBuf, bytes: Vec<u8>, resident: Option<Reside
         Default::default(),
     )
     .await?;
+    // `spawn_path_allow` returns after the worker's launcher Ready line.
+    #[cfg(test)]
+    pause_load_phase("launcher-ready").await;
     let Some(exit) = confined.bridge().clone_exit_watch().await else {
         if let Some(request) = resident {
             request.order.observe_exit();
@@ -128,6 +131,9 @@ async fn exchange_load(
                 _ = &mut request.stop => return Ok(Either::Right(Outcome::Stopped)),
                 receipt = transfer => receipt?,
             };
+            // Loaded is acknowledged. Run, and guest Ready, have not been sent.
+            #[cfg(test)]
+            pause_load_phase("loaded").await;
             let outcome = drive(&mut owner, &mut exit, receipt, request).await?;
             Ok(Either::Right(outcome))
         } else {
@@ -195,10 +201,13 @@ async fn transfer(
         channel.read_exact(&mut header).await?;
         let mut body = vec![0; body_length(header)?];
         channel.read_exact(&mut body).await?;
-        ensure!(
-            Loaded::decode(&body)? == expected,
-            "worker acknowledgement mismatch"
-        );
+        let acknowledged = Loaded::decode(&body)?;
+        #[cfg(test)]
+        ACKNOWLEDGED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .push(acknowledged.digest);
+        ensure!(acknowledged == expected, "worker acknowledgement mismatch");
         Ok(())
     })
     .await?;
@@ -228,6 +237,58 @@ mod tests;
 #[cfg(test)]
 thread_local! {
     pub(super) static REAPED: std::cell::RefCell<Vec<i32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+static ACKNOWLEDGED: std::sync::Mutex<Vec<[u8; 32]>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(super) fn take_acknowledged_digests() -> Vec<[u8; 32]> {
+    std::mem::take(&mut ACKNOWLEDGED.lock().unwrap_or_else(|err| err.into_inner()))
+}
+
+#[cfg(test)]
+pub(super) struct LoadPhaseHold {
+    pub entered: std::sync::Arc<tokio::sync::Notify>,
+    pub release: std::sync::Arc<tokio::sync::Notify>,
+}
+
+#[cfg(test)]
+struct LoadPhase {
+    name: &'static str,
+    entered: std::sync::Arc<tokio::sync::Notify>,
+    release: std::sync::Arc<tokio::sync::Notify>,
+}
+
+#[cfg(test)]
+static LOAD_PHASES: std::sync::Mutex<Vec<LoadPhase>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(super) fn arm_load_phase(name: &'static str) -> LoadPhaseHold {
+    let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    LOAD_PHASES
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .push(LoadPhase {
+            name,
+            entered: std::sync::Arc::clone(&entered),
+            release: std::sync::Arc::clone(&release),
+        });
+    LoadPhaseHold { entered, release }
+}
+
+#[cfg(test)]
+async fn pause_load_phase(name: &'static str) {
+    let phase = {
+        let mut phases = LOAD_PHASES.lock().unwrap_or_else(|err| err.into_inner());
+        let pos = phases.iter().rposition(|phase| phase.name == name);
+        pos.map(|pos| phases.swap_remove(pos))
+    };
+    if let Some(phase) = phase {
+        phase.entered.notify_one();
+        phase.release.notified().await;
+    }
 }
 
 #[cfg(test)]
