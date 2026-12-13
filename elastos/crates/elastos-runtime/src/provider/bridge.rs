@@ -39,6 +39,9 @@ use super::CheckedExecutable;
 #[cfg(any(target_os = "linux", test))]
 mod startup_stderr;
 
+#[cfg(all(test, not(target_os = "linux")))]
+use tests::spawn_browser_fixture;
+
 #[cfg(test)]
 thread_local! {
     static AFTER_VERIFY_SWAP: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
@@ -1600,15 +1603,15 @@ impl ProviderBridge {
         Self::spawn_planned(binary_path, config, plan, true).await
     }
 
-    /// Include the bounded stderr tail only for the Linux Browser lifetime fixture.
-    #[cfg(all(target_os = "linux", feature = "test-hooks"))]
-    pub async fn spawn_browser_engine_for_test(
+    /// Include the bounded stderr tail only for the Browser fixture.
+    #[cfg(any(test, all(target_os = "linux", feature = "test-hooks")))]
+    pub fn spawn_browser_engine_for_test(
         binary_path: &CheckedExecutable,
         config: ProviderConfig,
-    ) -> Result<Self, BridgeError> {
-        startup_stderr::BROWSER_FIXTURE
-            .scope((), Self::spawn_browser_engine(binary_path, config))
-            .await
+    ) -> impl std::future::Future<Output = Result<Self, BridgeError>> + '_ {
+        #[cfg(target_os = "linux")]
+        let spawn_browser_fixture = Self::spawn_browser_engine;
+        startup_stderr::BROWSER_FIXTURE.scope((), spawn_browser_fixture(binary_path, config))
     }
 
     /// The block graph reads the Kubo coord file and opens loopback HTTP.
@@ -6637,6 +6640,27 @@ int main(int argc, char **argv) {
             .unwrap_or(false)
     }
 
+    // Other platforms inherit stderr in production. Exercise the same
+    // bridge transport with a piped fixture on the development host.
+    #[cfg(not(target_os = "linux"))]
+    pub(super) async fn spawn_browser_fixture(
+        checked: &CheckedExecutable,
+        config: ProviderConfig,
+    ) -> Result<ProviderBridge, BridgeError> {
+        let prepared = checked.verify_at_spawn().map_err(BridgeError::Refused)?;
+        let command = test_provider_command(&prepared)?;
+        ProviderBridge::spawn_command(
+            prepared,
+            BridgeCommand::TransportFixture(Box::new(command)),
+            config,
+            INIT_TIMEOUT,
+            SHUTDOWN_TIMEOUT,
+            std::process::Stdio::piped(),
+            false,
+        )
+        .await
+    }
+
     #[tokio::test]
     async fn startup_stderr_names_denial_without_private_text() {
         let temp = tempfile::tempdir().unwrap();
@@ -6655,23 +6679,8 @@ exit 1
         #[cfg(target_os = "linux")]
         let result =
             ProviderBridge::spawn_browser_engine(&checked, ProviderConfig::default()).await;
-        // Other platforms inherit stderr in production. Exercise the same
-        // bridge transport with a piped fixture on the development host.
         #[cfg(not(target_os = "linux"))]
-        let result = {
-            let prepared = checked.verify_at_spawn().unwrap();
-            let command = test_provider_command(&prepared).unwrap();
-            ProviderBridge::spawn_command(
-                prepared,
-                BridgeCommand::TransportFixture(Box::new(command)),
-                ProviderConfig::default(),
-                INIT_TIMEOUT,
-                SHUTDOWN_TIMEOUT,
-                std::process::Stdio::piped(),
-                false,
-            )
-            .await
-        };
+        let result = spawn_browser_fixture(&checked, ProviderConfig::default()).await;
         let error = result.err().expect("helper exited before Init");
         let BridgeError::InitFailed(detail) = error else {
             panic!("unexpected error: {error}");
@@ -6681,7 +6690,6 @@ exit 1
         assert!(!detail.contains("private-value"));
     }
 
-    #[cfg(all(target_os = "linux", feature = "test-hooks"))]
     #[tokio::test]
     async fn browser_fixture_reports_early_exit_stderr_in_init_failed() {
         let temp = tempfile::tempdir().unwrap();

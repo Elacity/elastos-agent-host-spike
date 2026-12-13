@@ -305,6 +305,7 @@ fn filter(writes: bool, role: &Role, supervisor: Option<i32>) -> Vec<libc::sock_
         // The Browser service has its own session and inherits the Runtime
         // lifetime pipe. libuv uses a private socket pair for cancellation.
         for call in [
+            libc::SYS_uname, // Node loads node:os through libuv's uv_os_uname.
             libc::SYS_setsid,
             libc::SYS_getsockname,
             libc::SYS_getsockopt,
@@ -1513,6 +1514,7 @@ mod tests {
             ));
             assert!(!allows(libc::SYS_socket, pair));
             assert_eq!(allows(libc::SYS_setsid, [0; 3]), browser);
+            assert_eq!(allows(libc::SYS_uname, [0; 3]), browser);
             assert_eq!(
                 allows(libc::SYS_ioctl, [3, libc::FIONBIO as u32, 0]),
                 browser
