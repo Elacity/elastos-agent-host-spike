@@ -17,6 +17,7 @@ pub(super) enum Protocol {
 pub(super) struct Channel {
     pub protocol: Protocol,
     pub stopped: bool,
+    pub assembling: bool,
 }
 
 impl Channel {
@@ -26,6 +27,18 @@ impl Channel {
                 loaded.check_stop(body, *chunks).map_err(wire_error)?;
             }
             Protocol::Bus(session) => match session.receive(body).map_err(wire_error)? {
+                None => {
+                    self.assembling = true;
+                    return Ok(());
+                }
+                Some(Message::Data(_, Payload::Reply(reply))) => {
+                    self.assembling = false;
+                    return stop
+                        .port
+                        .as_ref()
+                        .ok_or(io::ErrorKind::InvalidData)?
+                        .complete(reply);
+                }
                 Some(Message::Stop) => (),
                 Some(Message::Data(_, Payload::Event(bytes))) => {
                     return stop.deliver_message(bytes)
@@ -43,12 +56,12 @@ pub(super) fn fatal() -> ! {
     unsafe { libc::_exit(1) }
 }
 
-type Command = (Event, mpsc::SyncSender<bool>);
+type Command = (Outbound, mpsc::SyncSender<bool>);
 
 pub(super) fn writer(
     channel: Arc<Mutex<Channel>>,
     output: io::Stdout,
-) -> io::Result<impl Fn(Event) -> bool> {
+) -> io::Result<impl Fn(Outbound) -> bool + Clone> {
     let (tx, rx) = mpsc::sync_channel(1);
     std::thread::Builder::new().spawn(move || {
         if write_loop(channel, output, rx).is_err() {
@@ -76,21 +89,22 @@ fn write_loop(
         let mut frame = Vec::new();
         let mut state = channel.lock().expect("worker protocol");
         // Stop can win after the engine proposes Ready but before publication.
-        if state.stopped && event == Event::GuestReady {
+        if state.stopped && !matches!(event, Outbound::Control(Event::Ended(_))) {
             let _ = ack.send(false);
             continue;
         }
         match &mut state.protocol {
             Protocol::Lifecycle(loaded, _) => {
+                let Outbound::Control(event) = event else {
+                    return Err(io::ErrorKind::InvalidData.into());
+                };
                 loaded
                     .write_event(&mut frame, seq, event)
                     .map_err(wire_error)?;
                 seq += 1;
             }
             Protocol::Bus(session) => {
-                session
-                    .send(&mut frame, Outbound::Control(event))
-                    .map_err(wire_error)?;
+                session.send(&mut frame, event).map_err(wire_error)?;
             }
         }
         drop(state);

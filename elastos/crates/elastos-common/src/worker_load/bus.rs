@@ -103,6 +103,13 @@ fn encode(value: impl Serialize) -> Result<Vec<u8>, WireError> {
     Ok(out.0)
 }
 
+impl Call {
+    /// Check the complete wire payload before committing a call to a session.
+    pub fn validate(&self) -> Result<(), WireError> {
+        encode(self).map(drop)
+    }
+}
+
 impl Payload {
     fn check(&self) -> Result<(), WireError> {
         match self {
