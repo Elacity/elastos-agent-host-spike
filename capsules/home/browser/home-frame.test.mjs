@@ -1110,6 +1110,85 @@ test("a composer keeps a failed draft, bounds bytes, and discards another sign-i
   assert.equal(editor().value, "");
 });
 
+test("toggle and select use native change and send one typed value each", async () => {
+  const panel = root();
+  panel.dataset.app = "notes";
+  const sent = [];
+  paintFrame(panel, { revision: 2, nodes: [
+    { kind: "toggle", action: "alerts", spans: [], disabled: false, checked: true },
+    { kind: "select", action: "mode", spans: [], disabled: false, options: ["quiet", "loud"], selected: "quiet" },
+  ] }, null, null, () => true, null, (body) => sent.push(body));
+  const controls = panel.children[1].children.map((row) => row.children[0]?.children.at(-1));
+  const [toggle, select] = controls;
+  assert.equal(toggle?.type, "checkbox");
+  assert.equal(toggle.checked, true);
+  assert.equal(select.tag, "select");
+  assert.equal(select.value, "quiet");
+  assert.deepEqual(select.children.map((option) => option.value), ["quiet", "loud"]);
+  for (const control of controls) {
+    assert.equal(control.onclick, undefined);
+    assert.equal(control.onkeydown, undefined);
+  }
+  toggle.checked = false;
+  await toggle.onchange();
+  select.value = "loud";
+  await select.onchange();
+  await toggle.onchange();
+  await select.onchange();
+  assert.deepEqual(sent, [
+    { app: "notes", revision: 2, action: "alerts", value: false },
+    { app: "notes", revision: 2, action: "mode", value: "loud" },
+  ]);
+});
+
+test("a reused select sends only a declared option for the current poll revision", async () => {
+  const panel = root();
+  panel.dataset.app = "notes";
+  const sent = [];
+  let revision = 1;
+  let hidden = true;
+  let tick;
+  let refuse;
+  startHomeFrame(panel, async () => ({
+    revision,
+    nodes: [{ kind: "select", action: "mode", spans: [], disabled: false,
+      options: ["quiet", "loud"], selected: "quiet" }],
+  }), 2000, {
+    hidden: () => hidden,
+    setInterval(callback) { tick = callback; },
+    change(body) {
+      sent.push(body);
+      if (body.revision === 1) return new Promise((_, reject) => { refuse = reject; });
+    },
+  });
+  hidden = false;
+  await tick();
+  const select = () => panel.children[1].children[0].children[0].children[0];
+  const control = select();
+  control.value = "undeclared";
+  await control.onchange();
+  assert.equal(control.value, "quiet");
+  control.value = "loud";
+  const first = control.onchange();
+  await tick();
+  assert.equal(control.disabled, true);
+  revision = 2;
+  await tick();
+  assert.equal(select(), control);
+  assert.equal(control.disabled, false);
+  assert.equal(control.value, "quiet");
+  control.value = "loud";
+  await control.onchange();
+  refuse(new Error("late reply"));
+  await first;
+  assert.equal(control.value, "loud");
+  assert.equal(control.disabled, true);
+  assert.deepEqual(sent, [
+    { app: "notes", revision: 1, action: "mode", value: "loud" },
+    { app: "notes", revision: 2, action: "mode", value: "loud" },
+  ]);
+});
+
 for (const scope of ["same app and sign-in", "another app", "another sign-in"]) {
   test(`after two failed polls, Home restores the draft only for the same app and sign-in (${scope})`, async () => {
     const panel = root();

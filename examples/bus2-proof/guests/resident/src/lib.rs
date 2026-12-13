@@ -78,6 +78,8 @@ impl resident::Resident for Session {
             Event::TabSelected(_) | Event::Confirmed(_) => {}
             Event::Pressed(_)
             | Event::TextSubmitted(_)
+            | Event::ToggleChanged(_)
+            | Event::SelectChanged(_)
             | Event::StopRequested
             | Event::GrantRevoked(_)
             | Event::Opened

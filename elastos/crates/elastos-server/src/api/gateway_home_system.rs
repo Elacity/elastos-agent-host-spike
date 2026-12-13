@@ -1472,6 +1472,20 @@ pub(super) async fn home_v2_frame_submit(
     .await
 }
 
+pub(super) async fn home_v2_frame_change(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    forward_frame_input(
+        &state,
+        &headers,
+        || crate::api::routes::ResidentFrameChange::parse(&body),
+        "change",
+    )
+    .await
+}
+
 async fn forward_frame_input<T: serde::Serialize>(
     state: &GatewayState,
     headers: &HeaderMap,
@@ -1518,11 +1532,12 @@ async fn forward_frame_input<T: serde::Serialize>(
     };
     let status = response.status();
     if status == StatusCode::OK {
-        return if kind == "submit" {
-            Json(serde_json::json!({ "submitted": true })).into_response()
-        } else {
-            Json(serde_json::json!({ "pressed": true })).into_response()
+        let key = match kind {
+            "submit" => "submitted",
+            "change" => "changed",
+            _ => "pressed",
         };
+        return Json(serde_json::json!({ key: true })).into_response();
     }
     if status == StatusCode::UNAUTHORIZED {
         drop_frame_shell(
