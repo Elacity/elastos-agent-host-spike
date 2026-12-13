@@ -3075,9 +3075,12 @@ impl Runtime {
             }));
         }
         let store = store.ok_or_else(|| map_error(BundleRefusal::Unsigned))?;
-        let pins = crate::setup::installed_launch_release_pins(store)
+        // A two-process managed Home keeps detached signatures and pins in the
+        // parent directory. The child Runtime's own directory is not that store.
+        let bundle_store = shared_home_bundle_and_trust_dir(store);
+        let pins = crate::setup::installed_launch_release_pins(&bundle_store)
             .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?;
-        if let Some(pins) = pins.filter(|pins| pins.member(store, path)) {
+        if let Some(pins) = pins.filter(|pins| pins.member(&bundle_store, path)) {
             let name = std::fs::canonicalize(path)?
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -3104,7 +3107,7 @@ impl Runtime {
                     row: &row,
                 },
                 bundle_admission::BUNDLE_WALK_BUDGET,
-                store,
+                &bundle_store,
             )
             .await
             .map_err(map_error)?;
@@ -3115,7 +3118,7 @@ impl Runtime {
                 signer: Signer::InstalledRelease,
             });
         }
-        let trust = self.signature_verifier.read().await;
+        let trust = self.trust_now().await;
         let admitted = admit_capsule(
             CapsuleSource::Folder(path),
             AdmissionPolicy::Trusted {
@@ -3123,7 +3126,7 @@ impl Runtime {
                 expected_cid,
             },
             bundle_admission::BUNDLE_WALK_BUDGET,
-            store,
+            &bundle_store,
         )
         .await
         .map_err(map_error)?;

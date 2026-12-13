@@ -1901,12 +1901,12 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
     );
     assert_eq!(
         production.matches("self.signature_verifier.read()").count(),
-        3,
-        "trust_now reads the verifier twice, and folder admission reads it once"
+        2,
+        "only trust_now reads signature_verifier directly"
     );
     assert_eq!(
         production.matches("self.trust_now().await").count(),
-        6,
+        7,
         "every admission site reads trust via trust_now()"
     );
     // Main's five budget names are the two by-CID hand-offs, the closure
@@ -10199,4 +10199,218 @@ async fn start_beginning_after_publisher_revoke_is_refused_while_in_flight_start
         .unwrap()
         .unwrap();
     assert_eq!(stopped.status, crate::runtime::CAPSULE_STOPPED);
+}
+
+#[cfg(unix)]
+fn passive_content(name: &str) -> String {
+    serde_json::json!({
+        "schema": "elastos.capsule/v1",
+        "name": name,
+        "version": "0.1.0",
+        "role": "content",
+        "type": "data",
+        "projections": ["content"],
+        "entrypoint": ENTRYPOINT
+    })
+    .to_string()
+}
+
+#[cfg(unix)]
+fn content_pinning(name: &str, pin_name: &str, pin_cid: &str) -> String {
+    serde_json::json!({
+        "schema": "elastos.capsule/v1",
+        "name": name,
+        "version": "0.1.0",
+        "role": "content",
+        "type": "data",
+        "projections": ["content"],
+        "entrypoint": ENTRYPOINT,
+        "requires": [{"name": pin_name, "kind": "capsule", "cid": pin_cid}]
+    })
+    .to_string()
+}
+
+#[cfg(unix)]
+fn write_bundle_folder(parent: &Path, name: &str, manifest: &str) -> PathBuf {
+    let folder = parent.join(name);
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("capsule.json"), manifest).unwrap();
+    fs::write(folder.join(ENTRYPOINT), format!("payload-{name}")).unwrap();
+    folder
+}
+
+#[cfg(unix)]
+fn plant_signature(store: &Path, cid: &str, signer: &SigningKey) {
+    let parsed: elastos_bundle_identity::LabCid = cid.parse().unwrap();
+    let path = bundle_signature_path(store, &parsed);
+    fs::create_dir_all(path.parent().expect("signature directory")).unwrap();
+    fs::write(path, signed(cid, signer)).unwrap();
+}
+
+#[cfg(unix)]
+fn plant_slot(store: &Path, folder: &Path, cid: &str, signer: &SigningKey) {
+    let parsed: elastos_bundle_identity::LabCid = cid.parse().unwrap();
+    let slot = bundle_slot(store, &parsed);
+    fs::create_dir_all(&slot).unwrap();
+    fs::copy(folder.join("capsule.json"), slot.join("capsule.json")).unwrap();
+    fs::copy(folder.join(ENTRYPOINT), slot.join(ENTRYPOINT)).unwrap();
+    plant_signature(store, cid, signer);
+}
+
+/// A non-component folder whose detached signature and one pin live in `store`.
+#[cfg(unix)]
+struct SignedContentLaunch {
+    folder: PathBuf,
+    cid: elastos_bundle_identity::LabCid,
+}
+
+#[cfg(unix)]
+fn signed_content_launch(sources: &Path, store: &Path, signer: &SigningKey) -> SignedContentLaunch {
+    let pin = write_bundle_folder(sources, "picture", &passive_content("picture"));
+    let pin_cid = bundle_cid(&pin).unwrap();
+    plant_slot(store, &pin, &pin_cid, signer);
+    let folder = write_bundle_folder(
+        sources,
+        "album",
+        &content_pinning("album", "picture", &pin_cid),
+    );
+    let cid_text = bundle_cid(&folder).unwrap();
+    plant_signature(store, &cid_text, signer);
+    SignedContentLaunch {
+        folder,
+        cid: cid_text.parse().unwrap(),
+    }
+}
+
+#[cfg(unix)]
+async fn runtime_refusing_unsigned(data_dir: &Path, base_keys: &[&SigningKey]) -> Arc<Runtime> {
+    let storage = Arc::new(
+        LocalFSProvider::new(data_dir.join("storage"))
+            .await
+            .unwrap(),
+    );
+    let runtime = Arc::new(Runtime::with_providers_and_component(
+        storage,
+        Vec::new(),
+        Some(Arc::new(ComponentProvider::new())),
+    ));
+    let keys: Vec<String> = base_keys
+        .iter()
+        .map(|key| hex::encode(key.verifying_key().to_bytes()))
+        .collect();
+    runtime
+        .configure_capsule_admission(data_dir, &keys, false)
+        .await
+        .unwrap();
+    runtime
+}
+
+/// A publisher approved in `config.toml` at startup is refused on the next
+/// folder launch after the owner revokes that row, and a later approval admits
+/// the same folder without configuring admission again.
+#[cfg(unix)]
+#[tokio::test]
+async fn revoking_a_publisher_refuses_the_next_signed_folder_launch() {
+    let anchor = key(139);
+    let publisher = key(140);
+    let home = tempfile::tempdir().unwrap();
+    write_approved_publishers_config(home.path(), &[&publisher]);
+    let runtime = runtime_refusing_unsigned(home.path(), &[&anchor]).await;
+    let launch = signed_content_launch(&home.path().join("sources"), home.path(), &publisher);
+
+    let admitted = runtime
+        .admit_folder(&launch.folder, Some(&launch.cid))
+        .await
+        .expect("approved publisher admits the folder");
+    assert_eq!(
+        admitted,
+        fs::read(launch.folder.join("capsule.json")).unwrap()
+    );
+    match runtime
+        .run_signed_folder(&launch.folder, Vec::new(), Some(&launch.cid))
+        .await
+    {
+        Ok(_) => {}
+        Err(error) => {
+            let text = error.to_string();
+            assert!(
+                !text.contains("bundle_signature_not_accepted")
+                    && !text.contains("bundle_unsigned"),
+                "approved publisher was refused at folder launch: {text}"
+            );
+        }
+    }
+
+    write_approved_publishers_config(home.path(), &[]);
+    let refused = runtime
+        .admit_folder(&launch.folder, Some(&launch.cid))
+        .await;
+    let text = refused
+        .as_ref()
+        .err()
+        .map(|error| error.to_string())
+        .unwrap_or_else(|| format!("revoked publisher was still admitted: {refused:?}"));
+    assert!(text.contains("bundle_signature_not_accepted"), "{text}");
+    let launched = runtime
+        .run_signed_folder(&launch.folder, Vec::new(), Some(&launch.cid))
+        .await
+        .expect_err("revoked publisher was still launched");
+    assert!(
+        launched
+            .to_string()
+            .contains("bundle_signature_not_accepted"),
+        "{launched}"
+    );
+
+    write_approved_publishers_config(home.path(), &[&publisher]);
+    runtime
+        .admit_folder(&launch.folder, Some(&launch.cid))
+        .await
+        .expect("a publisher approved after start is admitted without a restart");
+}
+
+/// On a two-process managed Home the child Runtime's own directory is not the
+/// bundle store. Detached signatures and pins are read from the parent Home
+/// directory, and the same bytes placed only in the child are refused.
+#[cfg(unix)]
+#[tokio::test]
+async fn two_process_managed_home_reads_folder_signatures_and_pins_from_the_parent() {
+    let publisher = key(141);
+    let parent = tempfile::tempdir().unwrap();
+    let child = tempfile::tempdir().unwrap();
+    let _guard = crate::api::gateway::set_test_home_launch_auth_data_dir(parent.path());
+    assert_eq!(
+        crate::runtime::shared_home_bundle_and_trust_dir(child.path()),
+        parent.path()
+    );
+    let runtime = runtime_refusing_unsigned(child.path(), &[&publisher]).await;
+    let launch = signed_content_launch(&parent.path().join("sources"), parent.path(), &publisher);
+    assert!(
+        !child.path().join("capsules").exists(),
+        "the child store holds no signature and no pin"
+    );
+
+    let admitted = runtime
+        .admit_folder(&launch.folder, Some(&launch.cid))
+        .await
+        .expect("parent store admits the signed folder");
+    assert_eq!(
+        admitted,
+        fs::read(launch.folder.join("capsule.json")).unwrap()
+    );
+
+    fs::rename(
+        parent.path().join("capsules"),
+        child.path().join("capsules"),
+    )
+    .unwrap();
+    let child_only = runtime
+        .admit_folder(&launch.folder, Some(&launch.cid))
+        .await
+        .expect_err("the child store is not the Home bundle store");
+    let text = child_only.to_string();
+    assert!(
+        text.contains("bundle_unsigned") || text.contains("bundle_missing"),
+        "{text}"
+    );
 }
