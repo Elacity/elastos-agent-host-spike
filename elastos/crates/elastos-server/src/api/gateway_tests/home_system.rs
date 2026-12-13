@@ -134,6 +134,34 @@ async fn gateway_home_frame_submit_requires_home_authority_and_a_managed_runtime
     }
 }
 
+#[tokio::test]
+async fn gateway_home_frame_change_requires_home_authority_and_a_managed_runtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    let app = gateway_router(test_state(dir.path()));
+    for (token, expected) in [
+        ("invalid", StatusCode::FORBIDDEN),
+        (owner.home_token.as_str(), StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                test_browser_request("localhost:61180", "http://localhost:61180")
+                    .method("POST")
+                    .uri("/api/apps/home/frame/change")
+                    .header("x-elastos-home-token", token)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"app":"notes","revision":1,"action":"save","value":true}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+    }
+}
+
 async fn frame_press_guest() -> (
     Arc<elastos_compute::providers::ComponentProvider>,
     elastos_compute::CapsuleHandle,
@@ -155,7 +183,10 @@ async fn frame_press_guest() -> (
 
 #[tokio::test]
 async fn gateway_home_resident_inputs_deliver_only_the_current_owners_enabled_actions() {
-    use elastos_compute::{providers::bus2_ui::Block, ComputeProvider};
+    use elastos_compute::{
+        providers::bus2_ui::{Block, Choice},
+        ComputeProvider,
+    };
     use elastos_runtime::session::{SessionRegistry, SessionType};
 
     let dir = tempfile::tempdir().unwrap();
@@ -194,6 +225,30 @@ async fn gateway_home_resident_inputs_deliver_only_the_current_owners_enabled_ac
                 spans: Vec::new(),
                 grant: Some("expiring".into()),
                 disabled: false,
+            },
+            Block::Choice {
+                action: "alerts".into(),
+                spans: Vec::new(),
+                grant: None,
+                disabled: false,
+                state: Choice::Toggle(true),
+            },
+            Block::Choice {
+                action: "mode".into(),
+                spans: Vec::new(),
+                grant: None,
+                disabled: false,
+                state: Choice::Select {
+                    options: vec!["quiet".into(), "loud".into()],
+                    selected: "quiet".into(),
+                },
+            },
+            Block::Choice {
+                action: "choice-expired".into(),
+                spans: Vec::new(),
+                grant: Some("expiring".into()),
+                disabled: false,
+                state: Choice::Toggle(false),
             },
         ],
     );
@@ -400,8 +455,145 @@ async fn gateway_home_resident_inputs_deliver_only_the_current_owners_enabled_ac
         tokio::time::timeout(Duration::from_secs(3), events.recv())
             .await
             .unwrap(),
-        Some(("send".into(), Some(text)))
+        Some(("send".into(), Some(json!(text))))
     );
+    for (token, revision, action, value, status, why) in [
+        (
+            "unknown",
+            revision,
+            "alerts",
+            json!(false),
+            StatusCode::UNAUTHORIZED,
+            "no session",
+        ),
+        (
+            guest.token.as_str(),
+            revision,
+            "alerts",
+            json!(false),
+            StatusCode::FORBIDDEN,
+            "guest session",
+        ),
+        (
+            other.token.as_str(),
+            revision,
+            "alerts",
+            json!(false),
+            StatusCode::CONFLICT,
+            "the frame belongs to another principal",
+        ),
+        (
+            owner.token.as_str(),
+            revision + 1,
+            "alerts",
+            json!(false),
+            StatusCode::CONFLICT,
+            "the frame revision is stale",
+        ),
+        (
+            owner.token.as_str(),
+            revision,
+            "save",
+            json!(false),
+            StatusCode::CONFLICT,
+            "the frame does not declare this action",
+        ),
+        (
+            owner.token.as_str(),
+            revision,
+            "missing",
+            json!(false),
+            StatusCode::CONFLICT,
+            "the frame does not declare this action",
+        ),
+        (
+            owner.token.as_str(),
+            revision,
+            "alerts",
+            json!("false"),
+            StatusCode::CONFLICT,
+            "a toggle value must be a boolean",
+        ),
+        (
+            owner.token.as_str(),
+            revision,
+            "mode",
+            json!("unknown"),
+            StatusCode::CONFLICT,
+            "the select does not declare this option",
+        ),
+        (
+            owner.token.as_str(),
+            revision,
+            "choice-expired",
+            json!(true),
+            StatusCode::CONFLICT,
+            "the choice grant has expired",
+        ),
+        (
+            owner.token.as_str(),
+            revision,
+            "alerts",
+            json!(false),
+            StatusCode::OK,
+            r#"{"changed":true}"#,
+        ),
+        (
+            owner.token.as_str(),
+            revision,
+            "mode",
+            json!("loud"),
+            StatusCode::OK,
+            r#"{"changed":true}"#,
+        ),
+        (
+            owner.token.as_str(),
+            revision,
+            "alerts",
+            json!(false),
+            StatusCode::CONFLICT,
+            "the choice already changed",
+        ),
+        (
+            owner.token.as_str(),
+            revision,
+            "mode",
+            json!("loud"),
+            StatusCode::CONFLICT,
+            "the choice already changed",
+        ),
+    ] {
+        let answer = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/residents/frame/change")
+                    .header(AUTHORIZATION, format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "app": handle.id.as_str(), "revision": revision,
+                            "action": action, "value": value,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(answer.status(), status, "{action}: {why}");
+        let answer = axum::body::to_bytes(answer.into_body(), 256).await.unwrap();
+        assert_eq!(answer.as_ref(), why.as_bytes());
+    }
+    for (action, value) in [("alerts", json!(false)), ("mode", json!("loud"))] {
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), events.recv())
+                .await
+                .unwrap(),
+            Some((action.into(), Some(value))),
+        );
+    }
     ComputeProvider::stop(provider.as_ref(), &handle)
         .await
         .unwrap();
