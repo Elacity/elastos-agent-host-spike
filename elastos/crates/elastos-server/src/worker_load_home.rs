@@ -1,5 +1,9 @@
 //! Home owns a single admitted worker from Ready through reaped exit.
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::{path::PathBuf, time::Duration};
+
+use elastos_compute::providers::ActivationOrder;
 
 #[cfg(test)]
 use crate::worker_resident::TestStop;
@@ -16,7 +20,7 @@ use tokio::sync::oneshot;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::watch,
-    time::{timeout_at, Instant},
+    time::{timeout, timeout_at, Instant},
 };
 
 pub(super) async fn load(home: PathBuf, bytes: Vec<u8>) -> Result<Loaded> {
@@ -116,6 +120,45 @@ pub(super) async fn spawn(home: PathBuf, bytes: Vec<u8>, resident: Option<Reside
 
 const FRAME: Duration = Duration::from_secs(5);
 const EXCHANGE: Duration = Duration::from_secs(30);
+const REAP_STATUS: Duration = Duration::from_secs(15);
+
+// Dropping the channel reaps the child. The slot is confirmed after that
+// return, including when the task is aborted and this Drop runs instead of
+// the tail. A failed thread start still drops the value, so the same order
+// runs.
+struct ReapThenConfirm<T> {
+    channel: Option<T>,
+    order: Option<Arc<ActivationOrder>>,
+}
+
+impl<T> Drop for ReapThenConfirm<T> {
+    fn drop(&mut self) {
+        drop(self.channel.take());
+        if let Some(order) = self.order.take() {
+            order.confirm_reap();
+        }
+    }
+}
+
+struct HeldChild<T: Send + 'static> {
+    channel: Option<T>,
+    order: Option<Arc<ActivationOrder>>,
+}
+
+impl<T: Send + 'static> Drop for HeldChild<T> {
+    fn drop(&mut self) {
+        let reap = ReapThenConfirm {
+            channel: self.channel.take(),
+            order: self.order.take(),
+        };
+        if reap.channel.is_none() && reap.order.is_none() {
+            return;
+        }
+        let _ = std::thread::Builder::new()
+            .name("worker-reap".into())
+            .spawn(move || drop(reap));
+    }
+}
 
 // A ready future can win a Tokio timeout even after its deadline.
 async fn bounded<T>(end: Instant, op: impl std::future::Future<Output = Result<T>>) -> Result<T> {
@@ -128,7 +171,7 @@ async fn bounded<T>(end: Instant, op: impl std::future::Future<Output = Result<T
 // The task owns the slot until reap even when the caller leaves or the
 // result deadline expires. Only the blocking pool drops a live child.
 async fn exchange_load<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
-    mut channel: T,
+    channel: T,
     mut exit: Exit,
     bytes: Vec<u8>,
     resident: Option<Resident>,
@@ -143,25 +186,38 @@ async fn exchange_load<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         signal_kill(channel);
         SIGKILLS.lock().unwrap().extend(take_sigkills());
     };
+    let signaled = AtomicBool::new(false);
     let order = resident.as_ref().map(|r| r.order.clone());
+    let mut held = HeldChild {
+        channel: Some(channel),
+        order: order.clone(),
+    };
     let exchange = async {
+        let signal_kill = |channel: &mut T| {
+            signaled.store(true, Ordering::Release);
+            signal_kill(channel);
+        };
+        let channel = held
+            .channel
+            .as_mut()
+            .expect("the worker channel is still held");
         let end = Instant::now() + EXCHANGE;
         if let Some(mut request) = resident {
             let receipt = tokio::select! {
                 biased;
                 _ = &mut request.stop => return Ok(Either::Right(Outcome::Stopped)),
-                receipt = transfer(&mut channel, bytes, end) => receipt?,
+                receipt = transfer(channel, bytes, end) => receipt?,
             };
             // Loaded is acknowledged. Run, and guest Ready, have not been sent.
             #[cfg(test)]
             if pause_load_phase("loaded").await {
-                signal_kill(&mut channel);
+                signal_kill(channel);
             }
-            let outcome = drive(&mut channel, signal_kill, &mut exit, receipt, request).await?;
+            let outcome = drive(channel, signal_kill, &mut exit, receipt, request).await?;
             Ok(Either::Right(outcome))
         } else {
-            let receipt = transfer(&mut channel, bytes, end).await?;
-            close_worker(&mut channel, &mut exit, end).await?;
+            let receipt = transfer(channel, bytes, end).await?;
+            close_worker(channel, &mut exit, end).await?;
             Ok(Either::Left(receipt))
         }
     };
@@ -170,20 +226,34 @@ async fn exchange_load<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         _ = done.closed() => Err(anyhow::anyhow!("worker caller left")),
         result = exchange => result,
     };
-    if let Some(order) = order {
+    if let Some(order) = order.as_ref() {
         match &result {
             Ok(Either::Right(outcome)) => order.observe_worker_end(*outcome),
             _ => order.observe_exit(),
         }
     }
-    let cleanup = tokio::task::spawn_blocking(move || drop(channel));
+    // The caller's result keeps the load's own deadline. Drop starts first so
+    // a child that exits only on close can publish during the wait. A signal
+    // can lose the race with the Run write, so that wait is bounded and the
+    // word is recorded after it. A load that has not signaled stays on the
+    // reaper with no second timer. Confirm runs after the channel drop.
+    let reap = ReapThenConfirm {
+        channel: held.channel.take(),
+        order: held.order.take(),
+    };
+    let cleanup = tokio::task::spawn_blocking(move || drop(reap));
+    let _ = done.send(result);
+    let published = exit.borrow().is_some();
+    if !published {
+        if signaled.load(Ordering::Acquire) {
+            let _ = timeout(REAP_STATUS, exit.wait_for(Option::is_some)).await;
+        } else {
+            let _ = exit.wait_for(Option::is_some).await;
+        }
+    }
     #[cfg(test)]
     if let Some(word) = *exit.borrow() {
         REAPED.lock().unwrap().push(word);
-    }
-    let _ = done.send(result);
-    if exit.borrow().is_none() {
-        let _ = exit.wait_for(Option::is_some).await;
     }
     let _ = cleanup.await;
 }

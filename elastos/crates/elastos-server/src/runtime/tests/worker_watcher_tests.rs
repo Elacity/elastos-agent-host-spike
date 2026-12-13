@@ -296,6 +296,9 @@ async fn worker_owner_reaps_and_publishes_once() {
     until_ended(&runtime, guest.id.as_str(), false).await;
 
     runtime.select_worker_starts_for_test(true);
+    // One baseline for the whole worker-selected journey. A local engine
+    // entry on any launch below, including peer and child-loss, fails it.
+    let worker_journey_engine = LOCAL_ENGINE_ENTRIES.load(Ordering::Relaxed);
     let audit = Arc::new(AuditLog::new());
     let pending =
         Arc::new(elastos_runtime::capability::pending::PendingRequestStore::new(audit.clone()));
@@ -767,6 +770,11 @@ async fn worker_owner_reaps_and_publishes_once() {
     assert_eq!(words, vec![0], "peer wait status {words:?}");
     assert!(kills.is_empty(), "peer {peer_pid} was killed: {kills:?}");
     runtime.stop_capsule_by_id(reuse.id.as_str()).await.unwrap();
+    assert_eq!(
+        LOCAL_ENGINE_ENTRIES.load(Ordering::Relaxed),
+        worker_journey_engine,
+        "local execution ran beside the worker"
+    );
 }
 
 async fn held_spin(runtime: &Runtime, folder: &Path) -> (CapsuleHandle, u32) {

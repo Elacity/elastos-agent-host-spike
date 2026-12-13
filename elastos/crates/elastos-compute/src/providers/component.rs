@@ -242,6 +242,8 @@ struct Endpoint {
     reaped: watch::Receiver<bool>,
     #[cfg(test)]
     supervisor: Option<tokio::task::AbortHandle>,
+    #[cfg(test)]
+    driver_task: Arc<Mutex<Option<tokio::task::AbortHandle>>>,
 }
 
 struct ProcessStop {
@@ -384,8 +386,21 @@ pub enum ActivationOutcome {
 
 /// One sequence orders Runtime stop intents and the worker's observed exit.
 /// The worker records the exit before publishing its result or removing its slot.
-#[derive(Default)]
-pub struct ActivationOrder(Mutex<ActivationSequence>);
+pub struct ActivationOrder {
+    sequence: Mutex<ActivationSequence>,
+    /// Kept for the task that owns the child. The driver task's sender can
+    /// close while that owner still holds the child.
+    reap: Mutex<Option<watch::Sender<bool>>>,
+}
+
+impl Default for ActivationOrder {
+    fn default() -> Self {
+        Self {
+            sequence: Mutex::new(ActivationSequence::default()),
+            reap: Mutex::new(None),
+        }
+    }
+}
 
 #[derive(Default)]
 struct ActivationSequence {
@@ -413,7 +428,7 @@ impl ActivationSequence {
 impl ActivationOrder {
     /// Record a stop intent before the provider can end the guest.
     pub fn stop_intent(&self) -> u64 {
-        self.0
+        self.sequence
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .advance()
@@ -426,7 +441,7 @@ impl ActivationOrder {
 
     /// The first exit is already recorded. A later stop cannot be the cause.
     pub fn exit_observed(&self) -> bool {
-        self.0
+        self.sequence
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .exit
@@ -438,7 +453,7 @@ impl ActivationOrder {
     /// into `exit`. An exit that arrives during `write` waits until `write`
     /// returns, so Running cannot be published after that exit was observed.
     pub fn publish_unless_exited(&self, write: impl FnOnce() -> bool) -> bool {
-        let order = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        let order = self.sequence.lock().unwrap_or_else(|err| err.into_inner());
         if order.boundary().is_some() {
             return false;
         }
@@ -451,7 +466,7 @@ impl ActivationOrder {
 
     /// Keep the first process exit ahead of stops received during drain.
     pub fn observe_process_exit(&self) {
-        let mut order = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        let mut order = self.sequence.lock().unwrap_or_else(|err| err.into_inner());
         if order.boundary().is_none() {
             order.draining = Some(order.advance());
         }
@@ -463,7 +478,7 @@ impl ActivationOrder {
     }
 
     fn observe_end(&self, runtime_limit: bool) {
-        let mut order = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        let mut order = self.sequence.lock().unwrap_or_else(|err| err.into_inner());
         if order.exit.is_none() {
             let sequence = order.draining.take().unwrap_or_else(|| order.advance());
             order.exit = Some((sequence, runtime_limit));
@@ -472,7 +487,7 @@ impl ActivationOrder {
 
     /// Retain typed engine provenance when instantiation fails before `run`.
     pub fn ended_by_runtime_limit(&self) -> bool {
-        self.0
+        self.sequence
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .exit
@@ -481,8 +496,23 @@ impl ActivationOrder {
 
     /// A late stop answers the outcome that the worker already recorded.
     pub fn precedes_exit(&self, intent: u64) -> bool {
-        let order = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        let order = self.sequence.lock().unwrap_or_else(|err| err.into_inner());
         order.boundary().is_none_or(|exit| intent < exit)
+    }
+
+    /// Retain a sender for the task that owns the child. The driver task
+    /// holds another sender. Dropping the driver does not close this one.
+    fn install_reap(&self, sender: watch::Sender<bool>) {
+        *self.reap.lock().unwrap_or_else(|err| err.into_inner()) = Some(sender);
+    }
+
+    /// The owner of the child has reaped it. Driver cancellation does not
+    /// call this, and a closed driver sender is not this confirmation.
+    pub fn confirm_reap(&self) {
+        let guard = self.reap.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(sender) = guard.as_ref() {
+            sender.send_replace(true);
+        }
     }
 }
 
@@ -971,6 +1001,30 @@ impl ComponentProvider {
         abort.abort();
     }
 
+    /// Cancel the driver task. The channel owner can still hold the child.
+    #[cfg(test)]
+    pub async fn testing_abort_worker_driver(&self, id: &CapsuleId) {
+        let slot = {
+            let entries = self.instances.read().await;
+            let entry = entries.get(id).expect("worker entry");
+            let Execution::Worker(worker) = &entry.execution else {
+                panic!("not a worker");
+            };
+            Arc::clone(&worker.driver_task)
+        };
+        let abort = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(abort) = slot.lock().unwrap_or_else(|err| err.into_inner()).clone() {
+                    return abort;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("driver handle");
+        abort.abort();
+    }
+
     /// The supervisor's outcome sender is gone and it published nothing.
     #[cfg(test)]
     pub async fn testing_worker_outcome_closed(&self, id: &CapsuleId) -> bool {
@@ -1311,7 +1365,8 @@ impl ComponentProvider {
     /// for. The Runtime's one end path calls this, so a stopped, cancelled or
     /// failed activation leaves nothing the provider could still run, ask
     /// with, or hand a late call. An active process keeps its Stopping
-    /// entry until the driver confirms reap or that driver task is gone.
+    /// entry until the channel owner confirms reap. A lost supervisor and a
+    /// cancelled driver leave that entry in place until the confirmation.
     pub async fn forget_instance(&self, capsule_id: &CapsuleId) {
         let join = {
             let mut instances = self.instances.write().await;
@@ -1338,11 +1393,12 @@ impl ComponentProvider {
                 let host = self.host_state.clone();
                 drop(instances);
                 self.clear_bridge_principal(capsule_id).await;
-                // The driver and the supervisor are separate tasks. The driver
-                // publishes reap when its launch returns. A closed outcome
-                // sender only means the supervisor is gone, and that is not
-                // reap: the driver can still own the child. Free the slot when
-                // the driver publishes reap, or when the driver task is gone.
+                // The supervisor, the driver, and the channel owner are separate
+                // tasks. Free the slot only when the owner confirms reap.
+                // A closed sender means a task dropped its sender. The owner
+                // can still hold the child, so that close is not reap. There
+                // is no give-up: a lost supervisor must still release the slot
+                // when a later confirmation arrives.
                 if starting {
                     std::thread::Builder::new()
                         .name("worker-forget".into())
@@ -1352,25 +1408,15 @@ impl ComponentProvider {
                                 .build()
                                 .expect("worker forget runtime");
                             runtime.block_on(async move {
-                                let confirmed =
-                                    tokio::time::timeout(Duration::from_secs(5), async {
-                                        loop {
-                                            if *reaped.borrow() {
-                                                return true;
-                                            }
-                                            // A closed sender means the driver task is
-                                            // gone. An open sender means that task can
-                                            // still own the child, so the supervisor
-                                            // ending is not enough to free the slot.
-                                            if reaped.changed().await.is_err() {
-                                                return true;
-                                            }
-                                        }
-                                    })
-                                    .await;
-                                if matches!(confirmed, Ok(true)) {
-                                    instances_bg.write().await.remove(&id);
-                                    host.close_guest(&id);
+                                loop {
+                                    if *reaped.borrow() {
+                                        instances_bg.write().await.remove(&id);
+                                        host.close_guest(&id);
+                                        return;
+                                    }
+                                    if reaped.changed().await.is_err() {
+                                        return;
+                                    }
                                 }
                             });
                         })
@@ -1665,6 +1711,11 @@ impl ComponentProvider {
         let (send, mut control) = oneshot::channel();
         let (done, outcome) = watch::channel(None);
         let (reaped_tx, reaped) = watch::channel(false);
+        let reaped_wait = reaped.clone();
+        #[cfg(test)]
+        let driver_task = Arc::new(Mutex::new(None));
+        #[cfg(test)]
+        let driver_slot = Arc::clone(&driver_task);
         let stop = Arc::new(ProcessStop {
             send: Mutex::new(Some(send)),
             publish: Arc::new(Mutex::new(false)),
@@ -1678,6 +1729,8 @@ impl ComponentProvider {
             reaped,
             #[cfg(test)]
             supervisor: None,
+            #[cfg(test)]
+            driver_task,
         };
         let handle = self
             .register(id.clone(), manifest, false, Execution::Worker(endpoint))
@@ -1687,23 +1740,38 @@ impl ComponentProvider {
         #[cfg(test)]
         let supervisor_id = id.clone();
         let supervisor = tokio::spawn(async move {
+            let mut reaped_wait = reaped_wait;
             let Ok((order, reply)) = claim.await else {
                 return;
             };
+            let driver_started = AtomicBool::new(false);
             let run = async {
                 let permit = tokio::select! {
                     biased;
-                    _ = &mut control => return Ok(Outcome::Stopped),
+                    _ = &mut control => {
+                        // Stop won before a child existed. That is reap.
+                        reaped_tx.send_replace(true);
+                        return Ok(Outcome::Stopped);
+                    }
                     permit = Self::compile_permit(slot) => permit?,
                 };
                 let (ready, started) = oneshot::channel();
                 let driver_order = order.clone();
-                // Reap is this task's return, not the supervisor task ending.
+                // The channel owner confirms on `order` after it reaps the
+                // child. This task also confirms when its launch returns.
+                // Cancelling this task drops only this sender.
+                order.install_reap(reaped_tx.clone());
+                driver_started.store(true, Ordering::Release);
                 let driver = tokio::spawn(async move {
                     let result = launch(ready, control, driver_order).await;
                     reaped_tx.send_replace(true);
                     result
                 });
+                #[cfg(test)]
+                {
+                    *driver_slot.lock().unwrap_or_else(|err| err.into_inner()) =
+                        Some(driver.abort_handle());
+                }
                 if started.await.is_ok() {
                     #[cfg(feature = "test-fixtures")]
                     if let Some(hold) = take_worker_ready_hold() {
@@ -1713,7 +1781,7 @@ impl ComponentProvider {
                     let stop_owns_pipe = {
                         let mut entries = instances.write().await;
                         let live = stop.send.lock().unwrap_or_else(|err| err.into_inner());
-                        let sequence = order.0.lock().unwrap_or_else(|err| err.into_inner());
+                        let sequence = order.sequence.lock().unwrap_or_else(|err| err.into_inner());
                         let stop_owns_pipe = live.is_none();
                         if !stop_owns_pipe
                             && sequence.boundary().is_none()
@@ -1741,6 +1809,19 @@ impl ComponentProvider {
                     .map_err(|e| ElastosError::Compute(e.to_string()))?
             };
             let result = run.await;
+            let already_reaped = *reaped_wait.borrow();
+            // A failure before the driver exists has no child. Keep that
+            // error. After the driver starts, a closed sender is not reap:
+            // the channel owner may still hold the child.
+            if driver_started.load(Ordering::Acquire)
+                && !already_reaped
+                && reaped_wait.wait_for(|seen| *seen).await.is_err()
+            {
+                done.send_replace(Some(ActivationOutcome::Trapped(
+                    "worker driver ended before the child was reaped".into(),
+                )));
+                return;
+            }
             let end = match result {
                 Ok(Outcome::Returned) => ActivationOutcome::Returned,
                 Ok(Outcome::Trapped) => ActivationOutcome::Trapped("worker guest trapped".into()),
@@ -9923,10 +10004,13 @@ mod tests {
         order.observe_process_exit();
         let late = order.stop_intent();
         assert!(!order.precedes_exit(late));
-        assert!(order.0.lock().unwrap().exit.is_none());
+        assert!(order.sequence.lock().unwrap().exit.is_none());
         order.observe_process_exit();
         order.observe_worker_end(Outcome::Limited);
-        assert_eq!(order.0.lock().unwrap().exit, Some((before + 1, true)));
+        assert_eq!(
+            order.sequence.lock().unwrap().exit,
+            Some((before + 1, true))
+        );
         order.observe_exit();
         assert!(order.ended_by_runtime_limit());
         assert!(order.precedes_exit(before) && !order.precedes_exit(late));
@@ -10041,8 +10125,8 @@ mod tests {
             .unwrap();
         let mut activation = provider.start_resident(&handle).await.unwrap();
         provider.forget_instance(&handle.id).await;
-        // The forget thread uses its own clock. Five seconds is its bound.
         // The driver is still inside `hold`, so reap is not confirmed.
+        // Six seconds is past the old forget give-up.
         tokio::time::sleep(Duration::from_secs(6)).await;
         assert_eq!(
             provider.status(&handle).await.unwrap(),
@@ -10095,7 +10179,9 @@ mod tests {
         .expect("supervisor sender stayed open");
         let during = beats.load(Ordering::Relaxed);
         provider.forget_instance(&handle.id).await;
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        // Past the old five-second give-up. The driver is still running,
+        // and the later reap must still free the slot.
+        tokio::time::sleep(Duration::from_secs(6)).await;
         assert!(
             beats.load(Ordering::Relaxed) > during,
             "the driver died with the supervisor"
@@ -10117,6 +10203,47 @@ mod tests {
         })
         .await
         .expect("confirmed reap did not free the slot");
+    }
+
+    #[tokio::test]
+    async fn cancelled_driver_keeps_the_slot_until_the_channel_owner_reaps() {
+        let provider = ComponentProvider::new();
+        let local = load_v2_fixture(&provider, v2_variant(&[])).await;
+        let (release, hold) = oneshot::channel();
+        let handle = provider
+            .register_worker(local.manifest, move |ready, stop, order| async move {
+                drop(stop);
+                let owner = order.clone();
+                tokio::spawn(async move {
+                    let _ = hold.await;
+                    owner.confirm_reap();
+                });
+                ready.send(()).unwrap();
+                std::future::pending::<Result<Outcome>>().await
+            })
+            .await
+            .unwrap();
+        let _activation = provider.start_resident(&handle).await.unwrap();
+        provider.testing_abort_worker_driver(&handle.id).await;
+        provider.forget_instance(&handle.id).await;
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert_eq!(
+            provider.status(&handle).await.unwrap(),
+            CapsuleStatus::Stopping,
+            "a cancelled driver freed the slot before the channel owner reaped"
+        );
+        assert!(v2_slot(&provider.instances.read().await[&handle.id]));
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if provider.status(&handle).await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the channel owner's reap did not free the slot");
     }
 
     #[tokio::test]
@@ -10198,6 +10325,13 @@ mod tests {
 
     /// Runs the production activation on its own thread and gives up after
     /// 20 s, so a run that no deadline stops fails here instead of hanging.
+    ///
+    /// The returned duration is elapsed wall time from before the thread is
+    /// created through receipt of the result. It includes scheduling and
+    /// channel overhead. It is not guest CPU time. The historical
+    /// `COMPONENT_FUEL` sample of 38.730875 ms is that wall time. The
+    /// extended-fuel probe showed only that no result arrived within 400 ms.
+    /// Neither observation demonstrates a 30-second installed-worker timeout.
     fn run_to_its_end(
         component: Component,
         state: ComponentState,
@@ -10469,7 +10603,9 @@ mod tests {
 
     #[test]
     fn a_runaway_run_with_the_shipped_limits_ends_by_fuel_with_its_cause_and_name() {
-        // The shipped fuel and time limit: an ordinary loop uses up 100M fuel long before 10 s.
+        // Shipped limits are 100_000_000 fuel and 10 s. This checks the trap
+        // text. Wall time from `run_to_its_end` is not guest CPU time, and
+        // it is not the installed worker's 30 s deadline.
         let state = ComponentState::new(None, "capsule-1".into(), None);
         let (result, _) = run_to_its_end(lifecycle_component(true, false), state);
         let err = result
