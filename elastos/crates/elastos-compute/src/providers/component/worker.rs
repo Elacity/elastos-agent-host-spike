@@ -21,6 +21,7 @@ struct V2Task {
 
 #[derive(Default)]
 pub struct WorkerStop {
+    pub port: Option<Arc<super::worker_bus::WorkerPort>>,
     requested: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
     deadline: Arc<AtomicBool>,
@@ -46,6 +47,9 @@ impl WorkerStop {
     pub fn request_stop(self: &Arc<Self>) -> io::Result<()> {
         let mut slot = self.task.lock().expect("worker task");
         super::raise_flag(&self.requested, &self.wake);
+        if let Some(port) = &self.port {
+            port.close();
+        }
         let Some(task) = slot.take() else {
             return Ok(()); // compiling or synchronous v1
         };
@@ -88,9 +92,16 @@ pub fn run_v1(bytes: Vec<u8>, stop: &WorkerStop, ready: impl FnOnce() -> bool) -
         return Outcome::Trapped;
     };
     drop(bytes);
-    let state = sealed_state(stop);
+    let mut state = sealed_state(stop);
+    state.port = stop.port.clone();
     let mut linker = Linker::new(&engine);
-    if linker.instance("elastos:bus/types@1.0.0").is_err() {
+    if state.port.is_some() {
+        if super::ProductCapsuleV1::add_to_linker::<_, super::HasSelf<_>>(&mut linker, |s| s)
+            .is_err()
+        {
+            return Outcome::Trapped;
+        }
+    } else if linker.instance("elastos:bus/types@1.0.0").is_err() {
         return Outcome::Trapped;
     }
     if stop.requested.load(Ordering::Acquire) {
@@ -101,7 +112,11 @@ pub fn run_v1(bytes: Vec<u8>, stop: &WorkerStop, ready: impl FnOnce() -> bool) -
         if stop.requested.load(Ordering::Acquire) {
             return Err(ActivationOutcome::Stopped);
         }
-        ready().then_some(()).ok_or(ActivationOutcome::Stopped)
+        ready().then_some(()).ok_or(ActivationOutcome::Stopped)?;
+        if let Some(port) = &stop.port {
+            port.open();
+        }
+        Ok(())
     };
     match ComponentProvider::run_linked(&engine, &component, state, linker, publish) {
         Err(ActivationOutcome::Stopped) => Outcome::Stopped,

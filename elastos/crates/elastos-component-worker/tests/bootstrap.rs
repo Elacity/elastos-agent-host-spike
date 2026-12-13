@@ -557,6 +557,9 @@ async fn exchange(
     use std::time::{Duration, Instant};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::time::timeout;
+    if case == "offers" {
+        return offers(input, output, case).await;
+    }
     let calls =
         case.starts_with("bus_") || (case.starts_with("message") && case != "message_legacy");
     let case = case.strip_prefix("bus_").unwrap_or(case);
@@ -873,4 +876,128 @@ async fn kill_home(test: &str) {
         .await
         .expect(case);
     }
+}
+
+#[tokio::test]
+async fn confined_v1_ask_then_invoke() {
+    confined_exchange(1, "offers").await;
+}
+
+#[tokio::test]
+async fn worker_v1_ask_then_invoke() {
+    let valid = ["offers", "stop_ask", "stop_invoke", "stop_context", "early"];
+    for case in valid
+        .into_iter()
+        .chain(["unmatched", "duplicate", "wrong_method"])
+    {
+        let (mut child, mut input, output) = ready_worker().await;
+        tokio::time::timeout(std::time::Duration::from_secs(7), async {
+            offers(&mut input, output, case).await;
+            let status = child.wait().await.unwrap();
+            assert_eq!(status.success(), valid.contains(&case), "{case}");
+        })
+        .await
+        .unwrap();
+    }
+}
+
+async fn offers(
+    mut input: impl tokio::io::AsyncWrite + Unpin,
+    mut output: impl tokio::io::AsyncRead + Unpin,
+    case: &str,
+) {
+    use elastos_common::worker_load::{
+        bus::{Assembly, Payload},
+        Loaded,
+    };
+    use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut wat = include_str!("../../../tests/fixtures/components/non-agent-model.wat").replace(
+        "i32.const 0))\n  (core instance $guest-i",
+        // The body must be exactly {"s":37}.
+        r#"i32.const 784 i32.load i32.const 8 i32.ne if unreachable end
+           i32.const 780 i32.load i64.load i64.const 0x7d37333a2273227b i64.ne if unreachable end
+           i32.const 0))
+  (core instance $guest-i"#,
+    );
+    assert!(wat.contains("i64.ne"));
+    if case == "early" {
+        wat = wat.replace(
+            "(elem (i32.const 0) func $request $invoke))",
+            r#"
+            (elem (i32.const 0) func $request $invoke)
+            (func $early i32.const 256 i32.const 22 i32.const 352 i32.const 1
+              i32.const 328 i32.const 2 i32.const 512 call $request unreachable)
+            (start $early))"#,
+        );
+    }
+    let context = case == "stop_context";
+    let bytes = if context {
+        v1_bytes("import")
+    } else {
+        wat::parse_str(wat).unwrap()
+    };
+    let record = load_guest(&mut input, &mut output, bytes).await;
+    let loaded = Loaded::decode(record("loaded", 1).to_string().as_bytes()).unwrap();
+    let mut run = record("run", 2);
+    run["bus"] = json!(1);
+    run["calls"] = json!(true);
+    write_load(&mut input, run).await;
+    let ended = |seq, outcome: &str| {
+        let mut end = record("ended", seq);
+        end["outcome"] = json!(outcome);
+        end
+    };
+    if case == "early" {
+        assert_eq!(read_loaded(&mut output).await, ended(2, "trapped"));
+        return;
+    }
+    assert_eq!(read_loaded(&mut output).await, record("guest_ready", 2));
+    let resource = "elastos://model/offers";
+    let handle = "opaque-3d";
+    let ask = if context {
+        json!({"kind":"context"})
+    } else {
+        json!({"kind":"request","resource":resource,"action":"read","reason":"n9"})
+    };
+    let invoke = json!({"kind":"invoke","resource":resource,"operation":"offers_list","grant":handle,"body":{}});
+    for (id, expected) in [(1, ask), (2, invoke)] {
+        let seq = id + 2;
+        let frame = read_loaded(&mut output).await;
+        let raw = serde_json::to_vec(&frame).unwrap();
+        let (got, Payload::Call(call)) = Assembly::new(&loaded).push(seq, &raw).unwrap().unwrap()
+        else {
+            panic!("expected call")
+        };
+        assert_eq!((got, serde_json::to_value(call).unwrap()), (id, expected));
+        if context || matches!((case, id), ("stop_ask", 1) | ("stop_invoke", 2)) {
+            write_load(&mut input, record("stop", seq)).await;
+            assert_eq!(read_loaded(&mut output).await, ended(seq + 1, "stopped"));
+            break;
+        }
+        let reply = if (id == 1 && case != "wrong_method") || case == "duplicate" {
+            json!({"kind":"grant","handle":handle,"expires_at_ms":123})
+        } else {
+            // Split the reply across frames while keeping the guest's body check exact.
+            json!({"kind":"result","status":"ok","body":{"s":37},"audit":"x".repeat(32768)})
+        };
+        let reply = Payload::Reply(serde_json::from_value(reply).unwrap());
+        let reply_id = match case {
+            "duplicate" => 1,
+            "unmatched" => 9,
+            _ => id,
+        };
+        let mut wire = vec![];
+        for (index, part) in reply.parts(reply_id).unwrap().enumerate() {
+            part.write(&loaded, seq + index as u64, &mut wire).unwrap();
+        }
+        input.write_all(&wire).await.unwrap();
+        if case == "wrong_method" || reply_id != id {
+            break;
+        }
+        if id == 2 {
+            assert_eq!(read_loaded(&mut output).await, ended(5, "returned"));
+        }
+    }
+    assert_eq!(output.read(&mut [0]).await.unwrap(), 0, "{case}");
 }

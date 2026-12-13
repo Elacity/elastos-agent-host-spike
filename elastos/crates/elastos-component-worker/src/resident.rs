@@ -1,6 +1,6 @@
 use super::{bus, wire_error, PipeReader, FRAME_TIME};
-use elastos_common::worker_load::{read_frame, Event};
-use elastos_compute::providers::WorkerStop;
+use elastos_common::worker_load::{bus::Outbound, read_frame, Event};
+use elastos_compute::providers::{WorkerPort, WorkerStop};
 use std::io::{self, Read};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Instant;
@@ -30,7 +30,8 @@ fn read_control(
         if first[0] != 0 {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        pipe.deadline = Some(Instant::now() + FRAME_TIME);
+        pipe.deadline
+            .get_or_insert_with(|| Instant::now() + FRAME_TIME);
         let body = read_frame(&mut first.as_slice().chain(&mut pipe))
             .map_err(wire_error)?
             .ok_or(io::ErrorKind::UnexpectedEof)?;
@@ -40,8 +41,10 @@ fn read_control(
             if state.stopped {
                 break;
             }
+            if !state.assembling {
+                pipe.deadline = None;
+            }
         }
-        pipe.deadline = None;
         pipe.read_exact(&mut first)?;
     }
     if buffered {
@@ -58,27 +61,39 @@ pub(super) fn run(
     protocol: bus::Protocol,
     output: io::Stdout,
 ) -> io::Result<()> {
+    let calls = version == 1 && matches!(protocol, bus::Protocol::Bus(_));
     let channel = Arc::new(Mutex::new(bus::Channel {
         protocol,
         stopped: false,
+        assembling: false,
     }));
     let send = bus::writer(channel.clone(), output)?;
-    let stop = Arc::new(WorkerStop::default());
+    let mut stop = WorkerStop::default();
+    if calls {
+        let writer = send.clone();
+        stop.port = Some(Arc::new(WorkerPort::new(move |call| {
+            writer(Outbound::Call(call))
+        })));
+    }
+    let stop = Arc::new(stop);
     let reader = stop.clone();
     let (tx, rx) = mpsc::sync_channel(0);
     std::thread::Builder::new().spawn(move || {
         // EOF, a trailing byte or a bad control is fatal even during shutdown.
-        let _ = read_control(channel, reader, tx);
+        let _ = read_control(channel, reader.clone(), tx);
+        if let Some(port) = &reader.port {
+            port.close();
+        }
         bus::fatal();
     })?;
     rx.recv().map_err(|_| io::ErrorKind::BrokenPipe)?;
 
-    let ready = || send(Event::GuestReady);
+    let ready = || send(Outbound::Control(Event::GuestReady));
     let outcome = match version {
         1 => elastos_compute::providers::run_v1(bytes, &stop, ready),
         2 => elastos_compute::providers::run_v2_guest(bytes, &stop, ready)?,
         _ => return Err(io::ErrorKind::InvalidData.into()),
     };
-    send(Event::Ended(outcome));
+    send(Outbound::Control(Event::Ended(outcome)));
     Ok(())
 }

@@ -1,6 +1,7 @@
 //! WASM Component Model provider for the ElastOS component ABI.
 
 use async_trait::async_trait;
+use elastos_common::worker_load::bus::{Call, Reply};
 use elastos_common::worker_load::Outcome;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -41,9 +42,16 @@ use super::{BridgeHostcall, BridgeHostcallAsync, BridgeLegGuard, ComponentBridge
 bindgen!({
     path: "../../wit",
     world: "product-capsule-v1",
+    imports: {
+        "elastos:bus/identity.context": trappable,
+        "elastos:bus/capabilities.request": trappable,
+        "elastos:bus/providers.invoke": trappable,
+    },
 });
 
 pub(super) mod worker;
+pub(super) mod worker_bus;
+type V1Import<T> = wasmtime::Result<std::result::Result<T, elastos::bus::types::BusError>>;
 
 mod v2 {
     wasmtime::component::bindgen!({
@@ -513,6 +521,7 @@ const START_TASK_ENDED: &str = "v2 guest start task ended without answering";
 const BOOK_CLOSED: &str = "the grant book is closed";
 
 struct ComponentState {
+    port: Option<Arc<worker_bus::WorkerPort>>,
     /// A sealed activation's call to the bridge is refused here, before any
     /// handler is looked at.
     sealed: bool,
@@ -3457,6 +3466,7 @@ impl ComponentState {
     ) -> Self {
         Self {
             sealed: false,
+            port: None,
             hostcall,
             launch: LaunchContext {
                 session: capsule_id.clone(),
@@ -3901,13 +3911,16 @@ impl elastos::bus::runtime::Host for ComponentState {
 }
 
 impl elastos::bus::identity::Host for ComponentState {
-    fn context(&mut self) -> elastos::bus::types::IdentityContext {
-        elastos::bus::types::IdentityContext {
+    fn context(&mut self) -> wasmtime::Result<elastos::bus::types::IdentityContext> {
+        if self.port.is_some() {
+            return self.worker_identity();
+        }
+        Ok(elastos::bus::types::IdentityContext {
             principal: self.principal_id.clone(),
             capsule: self.capsule_id.clone(),
             session: self.capsule_id.clone(),
             device: None,
-        }
+        })
     }
 }
 
@@ -3925,6 +3938,25 @@ impl ComponentState {
         }
         let resource = request.resource;
         let action = request.actions[0].clone();
+        if self.port.is_some() {
+            let call = Call::Request {
+                resource: resource.clone(),
+                action,
+                reason: request.reason,
+            };
+            return match self.worker_call(call)? {
+                Reply::Grant {
+                    handle,
+                    expires_at_ms,
+                } => Ok(elastos::bus::types::CapabilityGrant {
+                    id: handle,
+                    resource,
+                    actions: request.actions,
+                    expires_at_ms,
+                }),
+                _ => Err(bus_error("internal", "expected grant")),
+            };
+        }
         let response = self.call_bridge(
             guest_bus::capability_request(guest_bus::CapabilityRequest {
                 resource: resource.clone(),
@@ -3955,9 +3987,9 @@ impl elastos::bus::capabilities::Host for ComponentState {
     fn request(
         &mut self,
         request: elastos::bus::types::CapabilityRequest,
-    ) -> std::result::Result<elastos::bus::types::CapabilityGrant, elastos::bus::types::BusError>
-    {
-        self.capability_request(request)
+    ) -> V1Import<elastos::bus::types::CapabilityGrant> {
+        let result = self.capability_request(request);
+        self.finish_import(result)
     }
 }
 
@@ -4053,6 +4085,16 @@ impl elastos::bus::providers::Host for ComponentState {
     fn invoke(
         &mut self,
         request: elastos::bus::types::InvokeRequest,
+    ) -> V1Import<elastos::bus::types::InvokeResponse> {
+        let result = self.provider_invoke(request);
+        self.finish_import(result)
+    }
+}
+
+impl ComponentState {
+    fn provider_invoke(
+        &mut self,
+        request: elastos::bus::types::InvokeRequest,
     ) -> std::result::Result<elastos::bus::types::InvokeResponse, elastos::bus::types::BusError>
     {
         let Some(grant) = request.grant.filter(|grant| !grant.is_empty()) else {
@@ -4061,6 +4103,32 @@ impl elastos::bus::providers::Host for ComponentState {
             ));
         };
         let body = json_body(&request.body)?;
+        if self.port.is_some() {
+            let serde_json::Value::Object(body) = body else {
+                return Err(bus_error("invalid", "expected an object"));
+            };
+            let call = Call::Invoke {
+                resource: request.resource,
+                operation: request.operation,
+                grant,
+                body: body.into_iter().collect(),
+            };
+            let (status, body, audit) = match self.worker_call(call)? {
+                Reply::Result {
+                    status,
+                    body,
+                    audit,
+                } => (status, body, audit),
+                _ => return Err(bus_error("internal", "expected result")),
+            };
+            let body =
+                serde_json::to_vec(&body).map_err(|_| bus_error("internal", "invalid result"))?;
+            return Ok(elastos::bus::types::InvokeResponse {
+                status,
+                body,
+                audit,
+            });
+        }
         let response = self.call_bridge(guest_bus::invoke_request(guest_bus::InvokeRequest {
             resource: request.resource,
             operation: request.operation,
@@ -5979,6 +6047,7 @@ mod tests {
                 grant: Some("g".into()),
             },
         )
+        .expect("v1 import did not trap")
         .expect("a v1 read slower than the v2 cap still succeeds");
         assert!(started.elapsed() >= Duration::from_secs(2));
         assert_eq!(response.status, "ok");
@@ -6395,6 +6464,7 @@ mod tests {
                 body: br#"{}"#.to_vec(),
             },
         )
+        .expect("v1 import did not trap")
         .expect("legacy peer dispatch");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
@@ -8489,6 +8559,7 @@ mod tests {
                     reason: "already held".into(),
                 },
             )
+            .expect("v1 import did not trap")
             .expect("the existing seam returns the grant")
         };
         let read = ask(&mut state, photo, "read");
@@ -10045,6 +10116,7 @@ mod tests {
                 reason: "test".into(),
             },
         )
+        .expect("v1 import did not trap")
         .expect("the grant");
         let wall = asked.elapsed();
         assert!(
@@ -10165,6 +10237,7 @@ mod tests {
                 grant: Some("grant-token".into()),
             },
         )
+        .expect("v1 import did not trap")
         .unwrap();
 
         assert_eq!(result.status, "ok");
@@ -10214,6 +10287,7 @@ mod tests {
                 grant: Some("wrong-action-token".into()),
             },
         )
+        .expect("v1 import did not trap")
         .unwrap_err();
 
         assert!(matches!(err, elastos::bus::types::BusError::Denied(_)));
@@ -10263,6 +10337,7 @@ mod tests {
                 grant: Some("grant-token".into()),
             },
         )
+        .expect("v1 import did not trap")
         .unwrap_err();
 
         assert!(
@@ -10298,6 +10373,7 @@ mod tests {
                     grant: Some("grant-token".into()),
                 },
             )
+            .expect("v1 import did not trap")
             .unwrap_err()
         };
         for code in [
@@ -10374,6 +10450,7 @@ mod tests {
                     grant,
                 },
             )
+            .expect("v1 import did not trap")
             .unwrap_err();
             assert!(matches!(err, elastos::bus::types::BusError::Denied(_)));
         }
@@ -10412,6 +10489,7 @@ mod tests {
                 reason: "test".into(),
             },
         )
+        .expect("v1 import did not trap")
         .unwrap();
 
         assert_eq!(grant.id, "grant-token");
