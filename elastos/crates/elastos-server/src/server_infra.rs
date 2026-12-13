@@ -14948,7 +14948,7 @@ fn main() {
         // native provider the Home starts. Sign that row without requiring a
         // capsule root in the Home before startup.
         let platform = elastos_server::setup::detect_platform();
-        let (mut v1, mut v2) = (Vec::new(), Vec::new());
+        let mut records = Vec::new();
         for name in [
             "object-provider",
             "did-provider",
@@ -14973,6 +14973,19 @@ fn main() {
             row["release_path"] = serde_json::json!(format!("{name}-{platform}"));
             row["cid"] = serde_json::json!(cid(&bytes));
             row["size"] = serde_json::json!(bytes.len());
+            records.push((name, version, row.clone()));
+        }
+        // A capsule member has a separate archive record, as does each dependency.
+        for (name, component) in components["external"].as_object().unwrap() {
+            for section in [component, &component["capsule_metadata"]] {
+                let row = &section["platforms"][&platform];
+                if row["extract_path"].is_string() && !omit.contains(&name.as_str()) {
+                    records.push((name.as_str(), component["version"].clone(), row.clone()));
+                }
+            }
+        }
+        let (mut v1, mut v2) = (Vec::new(), Vec::new());
+        for (name, version, row) in records {
             let payload = serde_json::json!({
                 "schema": "elastos.capsule.record/v1",
                 "name": name, "platform": platform, "capsule_version": version,
@@ -14989,7 +15002,7 @@ fn main() {
             );
             let mut payload = payload;
             payload["schema"] = serde_json::json!("elastos.capsule.record/v2");
-            payload["bundle_cid"] = row["cid"].clone();
+            payload["bundle_cid"] = row.get("bundle_cid").unwrap_or(&row["cid"]).clone();
             v2.push(
                 serde_json::from_slice::<serde_json::Value>(&signed(
                     payload,
@@ -15239,20 +15252,23 @@ fn main() {
             &data,
             &[("ipfs-provider", &outside), ("custody-provider", &outside)],
         );
-        let outside = outside.to_str().unwrap();
+        // Keep the signed bytes, basename and bin parent. Only the Home differs.
+        let alias = data.parent().unwrap().join("other/bin/ipfs-provider");
+        fs::create_dir_all(alias.parent().unwrap()).unwrap();
+        fs::copy(&installed[0], &alias).unwrap();
         for target in ["ipfs-provider", installed[0].to_str().unwrap()] {
             let plan = ProviderHostPlan::resolve(data.clone(), target, &[], None).unwrap();
             assert_eq!(plan.provider_names(), ["ipfs-provider"]);
             let extras = [target.to_owned()];
             ProviderHostPlan::resolve(data.clone(), "custody-provider", &extras, None).unwrap();
         }
-        for (target, extras) in [
-            (outside, vec![]),
-            ("custody-provider", vec![outside.to_owned()]),
-        ] {
-            let err = ProviderHostPlan::resolve(data.clone(), target, &extras, None)
-                .expect_err("the outside copy is not the installed provider path");
-            assert!(format!("{err:#}").contains("provider path"), "{err:#}");
+        for path in [&alias, &outside] {
+            let path = path.to_str().unwrap();
+            for (target, extras) in [(path, vec![]), ("custody-provider", vec![path.to_owned()])] {
+                let err = ProviderHostPlan::resolve(data.clone(), target, &extras, None)
+                    .expect_err("the outside copy is not the installed provider path");
+                assert!(format!("{err:#}").contains("provider path"), "{err:#}");
+            }
         }
     }
 
@@ -15264,6 +15280,10 @@ fn main() {
         let temp = Arc::new(TempDir::new().unwrap());
         let data = fs::canonicalize(temp.path()).unwrap().join("data");
         owner_only_test_dir(&data);
+        // Satisfy the custody prerequisite without creating a host identity.
+        let custody = elastos_server::protected_content_runtime::inactive_custody_state_root(&data);
+        owner_only_test_dir(&custody);
+        fs::write(data.join("config.toml"), "protected_content = false\n").unwrap();
         let source = write_mock_ipfs_provider(temp.path());
         let installed = install_signed_providers(
             &data,
@@ -15281,21 +15301,24 @@ fn main() {
         let error = TestProviderHost::compose(&permit, &temp, &plan)
             .await
             .err()
-            .unwrap();
-        assert!(
-            format!("{error:#}").contains("differs from signed release digest"),
-            "{error:#}"
-        );
+            .expect("composition must refuse the changed extra");
         for path in [
             "host-process.lock",
             "identity",
             "run/provider-host.ready.json",
         ] {
-            assert!(!data.join(path).exists(), "{path}");
+            assert!(
+                !data.join(path).exists(),
+                "composition created {path} before refusal: {error:#}"
+            );
         }
+        assert!(
+            format!("{error:#}").contains("differs from signed release digest"),
+            "{error:#}"
+        );
 
         fs::copy(&source, binary).unwrap();
-        elastos_server::setup::verify_provider_host_target(&data, "ipfs-provider", binary).unwrap();
+        ProviderHostPlan::resolve(data.clone(), binary.to_str().unwrap(), &[], None).unwrap();
         let checked = checked_native_provider_with_data_dir(&data, binary);
         checked.verify_at_spawn().unwrap();
         fs::write(binary, b"changed after admission").unwrap();
@@ -15313,6 +15336,88 @@ fn main() {
             format!("{err:#}").contains("provider signed release admission refused"),
             "{err:#}"
         );
+    }
+
+    fn install_host_capsule(
+        data: &Path,
+        manifest: serde_json::Value,
+        files: &[(&str, &[u8])],
+    ) -> serde_json::Value {
+        use sha2::{Digest as _, Sha256};
+        let name = manifest["name"].as_str().unwrap();
+        let folder = data.join("capsules").join(name);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(
+            folder.join("capsule.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        for (path, bytes) in files {
+            fs::write(folder.join(path), bytes).unwrap();
+        }
+        let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::fast(),
+        ));
+        tar.append_dir_all("pkg", &folder).unwrap();
+        let archive = tar.into_inner().unwrap().finish().unwrap();
+        let digest = hex::encode(Sha256::digest(&archive));
+        let cid = raw_artifact_cid(&archive);
+        let cache = data.join("capsules/.archives");
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(cache.join(&digest), &archive).unwrap();
+        fs::write(folder.join(".elastos-cid"), format!("{cid}\n")).unwrap();
+        fs::write(
+            folder.join(".elastos-artifact-sha256"),
+            format!("{digest}\n"),
+        )
+        .unwrap();
+        serde_json::json!({"platforms": {(elastos_server::setup::detect_platform()): {
+            "release_path": format!("{name}-capsule.tar.gz"), "extract_path": "pkg",
+            "install_path": format!("capsules/{name}"), "checksum": format!("sha256:{digest}"),
+            "size": archive.len(), "cid": cid, "bundle_cid": elastos_server::stage_cmd::bundle_cid(&folder).unwrap()
+        }}})
+    }
+
+    #[test]
+    fn provider_host_refuses_a_changed_dependency_of_a_signed_member() {
+        use crate::provider_host::ProviderHostPlan;
+        let temp = TempDir::new().unwrap();
+        let data = fs::canonicalize(temp.path()).unwrap().join("data");
+        owner_only_test_dir(&data);
+        let name = "ipfs-provider";
+        let source = write_mock_ipfs_provider(temp.path());
+        let installed = install_signed_providers(&data, &[(name, &source)]);
+        let path = data.join("components.json");
+        let mut components: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let mut manifest: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../capsules/ipfs-provider/capsule.json"
+        ))
+        .unwrap();
+        manifest["requires"] = serde_json::json!([{"name":"dep","kind":"capsule"}]);
+        components["external"][name]["capsule_metadata"] =
+            install_host_capsule(&data, manifest, &[]);
+        let dep = serde_json::json!({"schema":"elastos.capsule/v1","name":"dep","version":"0.1.0",
+            "role":"content","type":"data","projections":["content"],"entrypoint":"payload.bin","requires":[]});
+        components["external"]["dep"] =
+            install_host_capsule(&data, dep, &[("payload.bin", b"dep")]);
+        fs::write(path, serde_json::to_vec(&components).unwrap()).unwrap();
+        sign_test_home(&data);
+        let targets = [name, installed[0].to_str().unwrap()];
+        for target in targets {
+            ProviderHostPlan::resolve(data.clone(), target, &[], None).unwrap();
+        }
+        fs::write(data.join("capsules/dep/payload.bin"), b"bad").unwrap();
+        for target in targets {
+            let err = ProviderHostPlan::resolve(data.clone(), target, &[], None)
+                .expect_err("a changed dependency must stop provider resolution");
+            let message = format!("{err:#}");
+            assert!(
+                message.contains("dep") && message.contains("installed bytes differ"),
+                "{message}"
+            );
+        }
     }
 
     #[cfg(unix)]

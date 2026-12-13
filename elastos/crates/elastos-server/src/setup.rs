@@ -1395,7 +1395,11 @@ fn checked_installed_component_start(
     path: &Path,
 ) -> anyhow::Result<elastos_runtime::provider::CheckedExecutable> {
     let source = installed_release_source(data_dir)?.ok_or_else(|| {
-        anyhow::anyhow!("No trusted source configured. {name} requires a signed release.")
+        if name.ends_with("-provider") {
+            anyhow::anyhow!("No trusted source configured. {name} requires a signed release.")
+        } else {
+            missing_trusted_source_error()
+        }
     })?;
     let runtime = fs::canonicalize(&source.install_path)?;
     let (release, manifest) =
