@@ -8,6 +8,8 @@ use std::path::Path;
 use elastos_runtime::auth::RuntimeAuditEventV1;
 use sha2::{Digest, Sha256};
 
+use crate::auth::reads::AuditChainView;
+
 /// The file write stores the operation with the confirmation clear, then
 /// appends the audit row of those bytes. A second write of the same sequence
 /// sets the confirmation. If the append fails, the next open under the agent
@@ -24,8 +26,8 @@ pub(crate) fn repair_recorded_audit(
     let digest = hex::encode(Sha256::digest(file_bytes));
     let prefix = format!("audit:agent-records:{}:", pending.sequence);
     let seq = format!("seq={} ", pending.sequence);
-    let state = crate::auth::load_auth_state(data_dir)?;
-    let present = state.audit.iter().any(|event| {
+    let chain = AuditChainView::read(data_dir)?;
+    let present = chain.rows().iter().any(|event| {
         event.event_id.starts_with(&prefix)
             || (event.event_type == pending.operation
                 && event.principal_id.as_deref() == Some(pending.subject.as_str())
@@ -88,12 +90,8 @@ pub(crate) fn append_agent_row(data_dir: &Path, event: RuntimeAuditEventV1) -> a
 /// was marked and that mark has rolled off the anchor. A retry then clears
 /// the owed row and does not append a second one.
 fn settling_stop_landed(data_dir: &Path, session: &str) -> anyhow::Result<bool> {
-    let state = crate::auth::load_auth_state(data_dir)?;
-    if state.audit.iter().any(|row| {
-        row.event_type == "agent.stopped"
-            && row.result == "ok"
-            && row.session_id.as_deref() == Some(session)
-    }) {
+    let chain = AuditChainView::read(data_dir)?;
+    if has_signed_stop(&chain, session) {
         return Ok(true);
     }
     let owed = crate::agents::owed_stop_rows(data_dir);
@@ -106,27 +104,28 @@ fn settling_stop_landed(data_dir: &Path, session: &str) -> anyhow::Result<bool> 
     let Some(at) = confirm_marked_at(row) else {
         return Ok(false);
     };
-    Ok(chain_rolled_off(&state, at))
+    Ok(chain.chain_rolled_off(at))
 }
 
 pub(crate) fn signed_stop_kept(data_dir: &Path, session_id: &str) -> anyhow::Result<bool> {
-    let state = crate::auth::load_auth_state(data_dir)?;
-    Ok(state.audit.iter().any(|row| {
+    Ok(has_signed_stop(
+        &AuditChainView::read(data_dir)?,
+        session_id,
+    ))
+}
+
+fn has_signed_stop(chain: &AuditChainView, session_id: &str) -> bool {
+    chain.rows().iter().any(|row| {
         row.event_type == "agent.stopped"
             && row.result == "ok"
             && row.session_id.as_deref() == Some(session_id)
-    }))
+    })
 }
 
 fn confirm_marked_at(row: &RuntimeAuditEventV1) -> Option<u64> {
     let id = row.challenge_id.as_deref()?;
     let stamp = id.strip_prefix("audit:stop-confirm|")?;
     stamp.parse().ok()
-}
-
-fn chain_rolled_off(state: &crate::auth::AuthState, at: u64) -> bool {
-    let oldest = state.audit.first().map(|event| event.occurred_at);
-    !(state.audit_chain_anchor.is_none() || oldest.is_some_and(|oldest| oldest < at))
 }
 
 /// Remember the confirm time on the owed `stopping` row before the `ok` row
@@ -159,44 +158,37 @@ fn mark_confirm(data_dir: &Path, session: &str) -> anyhow::Result<()> {
 /// stop the file lost is owed again. A trimmed chain that no longer reaches
 /// an owed row's time does not sign it again.
 pub(crate) fn reconcile_owed_stops(data_dir: &Path) -> anyhow::Result<()> {
-    let state = crate::auth::load_auth_state(data_dir)?;
-    let oldest = state.audit.first().map(|event| event.occurred_at);
+    let chain = AuditChainView::read(data_dir)?;
     let mut clear = Vec::new();
     for owed in crate::agents::owed_stop_rows_or_refusal(data_dir)? {
-        if stopping_already_landed(&state, &owed) {
-            if !landed_stop_kept(&state, &owed) {
+        if stopping_already_landed(&chain, &owed) {
+            if !landed_stop_kept(&chain, &owed) {
                 let mut row = owed.clone();
                 row.result = "ok".to_string();
                 clear.push(row);
             }
             continue;
         }
-        let reached = state.audit_chain_anchor.is_none()
-            || oldest.is_some_and(|oldest| oldest < owed.occurred_at);
-        let present = state
-            .audit
-            .iter()
-            .any(|event| event.event_id == owed.event_id);
-        if reached && !present {
+        if !chain.landed(owed.occurred_at, |event| event.event_id == owed.event_id) {
             crate::auth::append_audit_event(data_dir, owed)?;
         }
     }
-    let mut signed = crate::auth::load_auth_state(data_dir)?.audit;
+    let mut signed = AuditChainView::read(data_dir)?.into_rows();
     signed.extend(clear);
     crate::agents::note_stop_rows(data_dir, &signed)
 }
 
 /// The owed row is the open `stopping` record, and the stop for this
 /// principal and session has already landed.
-fn stopping_already_landed(state: &crate::auth::AuthState, owed: &RuntimeAuditEventV1) -> bool {
-    owed.result == "stopping" && (landed_stop_kept(state, owed) || rolled_off_confirm(state, owed))
+fn stopping_already_landed(chain: &AuditChainView, owed: &RuntimeAuditEventV1) -> bool {
+    owed.result == "stopping" && (landed_stop_kept(chain, owed) || rolled_off_confirm(chain, owed))
 }
 
-fn landed_stop_kept(state: &crate::auth::AuthState, owed: &RuntimeAuditEventV1) -> bool {
+fn landed_stop_kept(chain: &AuditChainView, owed: &RuntimeAuditEventV1) -> bool {
     let Some(session) = owed.session_id.as_deref() else {
         return false;
     };
-    state.audit.iter().any(|row| {
+    chain.rows().iter().any(|row| {
         row.event_type == "agent.stopped"
             && matches!(row.result.as_str(), "ok" | "failed")
             && row.session_id.as_deref() == Some(session)
@@ -204,8 +196,8 @@ fn landed_stop_kept(state: &crate::auth::AuthState, owed: &RuntimeAuditEventV1) 
     })
 }
 
-fn rolled_off_confirm(state: &crate::auth::AuthState, owed: &RuntimeAuditEventV1) -> bool {
-    confirm_marked_at(owed).is_some_and(|at| chain_rolled_off(state, at))
+fn rolled_off_confirm(chain: &AuditChainView, owed: &RuntimeAuditEventV1) -> bool {
+    confirm_marked_at(owed).is_some_and(|at| chain.chain_rolled_off(at))
 }
 
 /// Sessions whose latest `agent.stopped` row is still `stopping`.
@@ -322,10 +314,8 @@ pub(crate) struct FailedAgentStop {
     pub(crate) reason: serde_json::Value,
 }
 
-pub(crate) fn latest_failed_agent_stops(data_dir: &Path) -> Vec<FailedAgentStop> {
-    let Ok(auth) = crate::auth::load_auth_state(data_dir) else {
-        return Vec::new();
-    };
+pub(crate) fn latest_failed_agent_stops(data_dir: &Path) -> anyhow::Result<Vec<FailedAgentStop>> {
+    let chain = AuditChainView::read(data_dir)?;
     let mut latest =
         std::collections::HashMap::<String, (String, String, serde_json::Value)>::new();
     for event in &crate::agents::owed_stop_rows(data_dir) {
@@ -356,12 +346,7 @@ pub(crate) fn latest_failed_agent_stops(data_dir: &Path) -> Vec<FailedAgentStop>
         if result != "failed" {
             continue;
         }
-        let Some(principal) = auth
-            .principals
-            .iter()
-            .find(|principal| principal.principal_id == principal_id)
-            .cloned()
-        else {
+        let Some(principal) = chain.stop_principal(&principal_id).cloned() else {
             continue;
         };
         failed.push(FailedAgentStop {
@@ -370,7 +355,7 @@ pub(crate) fn latest_failed_agent_stops(data_dir: &Path) -> Vec<FailedAgentStop>
             reason,
         });
     }
-    failed
+    Ok(failed)
 }
 
 #[cfg(test)]
