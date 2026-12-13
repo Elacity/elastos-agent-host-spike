@@ -8752,16 +8752,9 @@ pub(crate) mod tests {
             .configure_capsule_admission(&home.data, &[], false)
             .await
             .unwrap();
-        use bundle_admission::tests::DECISIONS;
-        DECISIONS.set(0);
         runtime.run_local(&dest, Vec::new()).await.unwrap();
-        let signed_count = DECISIONS.replace(0);
-        let admission = runtime.admit_folder_with_signer(&dest, None).await.unwrap();
-        runtime
-            .run_admitted_wasm_folder(&dest, &admission)
-            .await
-            .unwrap();
-        let serve_count = DECISIONS.replace(0);
+        let pin = runtime.admit_folder_with_signer(&dest, None).await.unwrap();
+        runtime.run_admitted_wasm_folder(&dest, &pin).await.unwrap();
         let (handle, signer) = runtime
             .start_local_with_signer(&dest, Vec::new(), None, None, None)
             .await
@@ -8792,15 +8785,12 @@ pub(crate) mod tests {
         std::fs::write(&file, signed(&cid.to_string(), &other)).unwrap();
         let member = before_load(&runtime, &dest).await;
         std::fs::remove_file(file).unwrap();
+        let outside = "bundle_not_release_row";
+        let refused = matches!(&serve, Err(e) if e.to_string().contains(outside));
         assert!(
-            local.contains("bundle_not_release_row")
-                && serve
-                    .as_ref()
-                    .is_err_and(|e| e.to_string().contains("bundle_not_release_row"))
-                && member.contains("bundle_signature_not_accepted"),
+            local.contains(outside) && refused && member.contains("bundle_signature_not_accepted"),
             "slot {local}, serve {serve:?}, member {member}"
         );
-        assert_eq!((signed_count, serve_count), (1, 1));
         // Positive controls leave ended entries; refusal cases add no entries.
         let completed_count = runtime.list_capsules().await.len();
         let runtime = Arc::new(runtime);
@@ -9331,6 +9321,36 @@ pub(crate) mod tests {
         assert!(!error.contains("'probe-manifest'"), "{error}");
         assert!(runtime.list_capsules().await.is_empty(), "nothing started");
     }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_installed_release_launch_admits_once() -> anyhow::Result<()> {
+        use crate::setup::release_closure_tests::{install_row, signed_closure_with_seed};
+        use bundle_admission::tests::DECISIONS;
+        let _heavy = crate::test_support::enter_heavy_test().await;
+        let manifest = serde_json::from_str(&component_manifest_json("app"))?;
+        let wasm: &[u8] = &quiet_component();
+        for size in [1, 33 * 1024 * 1024] {
+            let data = vec![0; size];
+            let files = [("app.component.wasm", wasm), ("a", &data), ("b", &data)];
+            let bytes = crate::setup::tests::pack_manifest(&manifest, &files);
+            let rows = [("app".into(), bytes)];
+            let (home, release, _) = signed_closure_with_seed(&rows, &[], &[], None);
+            install_row(&home, &release, "app", &rows[0].1, true).await;
+            let dest = home.data.join("capsules/app");
+            crate::setup::write_install_cid(&home.data, &dest, &dest)?;
+            let (rt, _storage) = component_runtime().await;
+            rt.configure_capsule_admission(&home.data, &[], false)
+                .await?;
+            DECISIONS.set(0);
+            rt.run_local(&dest, vec![]).await?;
+            assert_eq!(DECISIONS.replace(0), 1, "launch with {size}-byte files");
+            let admission = rt.admit_folder_with_signer(&dest, None).await?;
+            rt.run_admitted_wasm_folder(&dest, &admission).await?;
+            assert_eq!(DECISIONS.get(), 1, "serve with {size}-byte files");
+        }
+        Ok(())
+    }
+
     #[cfg(unix)]
     /// An installed folder starts from both entrances: the CLI's bounded
     /// start and the launch route's detached start.

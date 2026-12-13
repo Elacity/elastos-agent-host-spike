@@ -3265,10 +3265,12 @@ async fn an_installed_release_component_starts_with_its_closed_dependencies() {
         .configure_home_capsule_admission(&child, &[], false)
         .await
         .unwrap();
-    use crate::bundle_admission::tests::DECISIONS;
-    DECISIONS.set(0);
     runtime.run_local(&dest, Vec::new()).await.unwrap();
-    assert_eq!(DECISIONS.get(), 1);
+    let outside = child.join("root");
+    fs::rename(&dest, &outside).unwrap();
+    let result = crate::runtime::tests::before_load(&runtime, &outside).await;
+    fs::rename(&outside, &dest).unwrap();
+    assert!(result.contains("bundle_not_release_row"), "{result}");
     fs::write(home.data.join("capsules/dep/payload.bin"), b"changed").unwrap();
     let error = runtime
         .run_local(&dest, Vec::new())
@@ -4776,10 +4778,8 @@ async fn archive_launch_verifies_identity_and_charges_the_shared_budget() {
             row.info().cid.as_ref().unwrap().as_str()
         );
         let dest = home.data.join("capsules/large-component");
-        assert_eq!(
-            walk_folder(&dest, BUNDLE_WALK_BUDGET).unwrap_err().code(),
-            code
-        );
+        let limit = walk_folder(&dest, BUNDLE_WALK_BUDGET).unwrap_err();
+        assert_eq!(limit.code(), code);
         assert_eq!(row.info().cid.as_deref(), Some(archive_cid.as_str()));
         verify_installed_release_capsule(&home.data, "large-component", &dest).unwrap();
         let runtime = std::sync::Arc::new(crate::runtime::Runtime::with_providers_and_component(
@@ -4813,16 +4813,11 @@ async fn archive_launch_verifies_identity_and_charges_the_shared_budget() {
             assert!(runtime.list_capsules().await.is_empty());
             continue;
         }
-        use crate::bundle_admission::tests::DECISIONS;
-        DECISIONS.set(0);
         runtime
             .run_local(&dest, Vec::new())
             .await
             .unwrap_or_else(|error| panic!("{code}: {error}"));
 
-        if DECISIONS.get() != 1 {
-            failures.push(format!("{code}: {} admissions", DECISIONS.get()));
-        }
         let store = home.data.join("capsules").join(BUNDLE_STORE);
         fs::create_dir_all(&store).unwrap();
         let file = store.join(format!("{archive_cid}.sig.json"));
@@ -4831,9 +4826,7 @@ async fn archive_launch_verifies_identity_and_charges_the_shared_budget() {
         let launch = crate::runtime::tests::before_load(&runtime, &dest).await;
         let check = verify_installed_release_capsule(&home.data, "large-component", &dest);
         let refusal = "bundle_signature_not_accepted";
-        let refused = check
-            .as_ref()
-            .is_err_and(|e| format!("{e:#}").contains(refusal));
+        let refused = matches!(&check, Err(e) if format!("{e:#}").contains(refusal));
         if !launch.contains(refusal) || !refused {
             failures.push(format!("{code}: launch {launch}, check {check:?}"));
         }
