@@ -342,7 +342,10 @@ impl Room {
                 UiBlock::List((*ordered, out))
             }
             UiBlock::CodeBlock(text) => UiBlock::CodeBlock(self.text(text)),
-            UiBlock::Button(_) => {
+            UiBlock::Button(_)
+            | UiBlock::Composer(_)
+            | UiBlock::Tabs(_)
+            | UiBlock::ModalConfirm(_) => {
                 self.cut = true;
                 return None;
             }
@@ -382,6 +385,7 @@ fn nested_block(block: &Nested) -> UiBlock {
             UiBlock::List((*ordered, items.iter().cloned().map(Item::Spans).collect()))
         }
         Nested::Button(v) => UiBlock::Button(v.clone()),
+        Nested::Composer(v) => UiBlock::Composer(v.clone()),
         Nested::Rule => UiBlock::Rule,
         Nested::Image(v) => UiBlock::Image(v.clone()),
     }
@@ -404,6 +408,10 @@ fn as_nested(block: UiBlock) -> Nested {
                 .collect(),
         )),
         UiBlock::Button(v) => Nested::Button(v),
+        UiBlock::Composer(v) => Nested::Composer(v),
+        UiBlock::Tabs(_) | UiBlock::ModalConfirm(_) => {
+            unreachable!("Documents uses static nested blocks")
+        }
         UiBlock::Rule => Nested::Rule,
         UiBlock::Image(v) => Nested::Image(v),
     }
@@ -647,7 +655,12 @@ mod tests {
             UiBlock::CodeBlock(text) => text.len(),
             UiBlock::Rule => 0,
             UiBlock::Image(image) => image.alt.len(),
-            UiBlock::Button(button) => button.action.len() + span_len(&button.label),
+            UiBlock::Button(button) | UiBlock::Composer(button) => {
+                button.action.len() + span_len(&button.label)
+            }
+            UiBlock::Tabs(_) | UiBlock::ModalConfirm(_) => {
+                unreachable!("Documents only adds Outline and Document buttons")
+            }
         }
     }
 
