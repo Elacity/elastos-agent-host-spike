@@ -5697,6 +5697,7 @@ mod tests {
                 _ => panic!("unknown VM launch fixture"),
             }
             println!("checked forwarded image: {case}");
+            return;
         }
         boot_image_fixture(|_, launch| {
             let rejected = |request: &Value, field: &str| {

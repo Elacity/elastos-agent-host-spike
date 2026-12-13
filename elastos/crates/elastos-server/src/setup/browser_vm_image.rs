@@ -2195,10 +2195,11 @@ JSON
                 assert_eq!(request["verified_rootfs"], json!(seed));
                 assert_eq!(request["kernel_sha256"], sha(b"kernel"));
                 assert_eq!(request["initrd_sha256"], sha(b"initrd"));
-                // The process check uses both binaries built into the same target directory.
                 if platform == "darwin-arm64" {
-                    if let Some(bin) = std::env::var_os("ELASTOS_TEST_BROWSER_VM_BIN_DIR") {
-                        check_vm_dispatch(data, Path::new(&bin), &request);
+                    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+                        check_vm_dispatch(data, &request);
+                    } else {
+                        eprintln!("Skipping joined VZ dispatch: requires darwin-arm64");
                     }
                 }
             }
@@ -2224,19 +2225,41 @@ JSON
         }
     }
 
-    fn check_vm_dispatch(data: &Path, bin: &Path, request: &Value) {
+    fn check_vm_dispatch(data: &Path, request: &Value) {
         use std::io::Write;
         use std::process::{Command, Stdio};
-        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../scripts/browser-vm-image-launch.integration.mjs");
+        // Cargo shares the test executables in build-dir but each workspace
+        // has its own target directory unless CARGO_TARGET_DIR is set.
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let exe = std::env::current_exe().unwrap();
+        let deps = exe.parent().unwrap();
+        let profile = deps.parent().unwrap().file_name().unwrap();
+        let binary = |workspace: &str, name: &str| {
+            let target = std::env::var_os("CARGO_TARGET_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| repo.join(workspace).join("target"));
+            let path = std::env::var_os("ELASTOS_TEST_BROWSER_VM_BIN_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| target.join(profile))
+                .join(name);
+            assert!(
+                path.is_file(),
+                "Missing {name} at {}. Build it in {workspace} before the joined VZ test.",
+                path.display()
+            );
+            path
+        };
+        let adapter = binary("capsules/browser-engine-adapter", "browser-engine-adapter");
+        let supervisor = binary("elastos", "browser-vz-engine-supervisor");
+        let script = repo.join("scripts/browser-vm-image-launch.integration.mjs");
         let init = json!({"op":"init","config":{"adapters":[{
             "id":"browser-vm-product","kind":"chromium_microvm",
             "display_modes":["webrtc_remote_display"],"supervisor":{
-                "program":"/usr/bin/env", "args":["node",script,bin,data],
+                "program":"/usr/bin/env", "args":["node",script,supervisor,deps,data],
                 "timeout_ms":15000
             }
         }]}});
-        let mut child = Command::new(bin.join("browser-engine-adapter"))
+        let mut child = Command::new(adapter)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -2254,6 +2277,7 @@ JSON
             result["message"]
         );
         let forwarded: Value = serde_json::from_str(result["message"].as_str().unwrap()).unwrap();
+        assert_eq!(forwarded["rootfs_sha256"], sha(b"first-image"));
         for field in ["verified_rootfs", "kernel_sha256", "initrd_sha256"] {
             assert_eq!(forwarded[field], request[field], "{field}");
         }

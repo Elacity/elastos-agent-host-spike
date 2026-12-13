@@ -1,20 +1,19 @@
 // Private supervisor for the cold-install test. Pass the same launch through
 // the wire contracts on both sides of the control socket and into VZ.
-// Run from elastos/ on macOS under the build lease with a shared CARGO_TARGET_DIR:
+// Run from elastos/ on Apple silicon under the build lease:
 // cargo build --offline --manifest-path ../capsules/browser-engine-adapter/Cargo.toml
 // cargo build --offline -p elastos-vz --bin browser-vz-engine-supervisor
-// export ELASTOS_TEST_BROWSER_VM_BIN_DIR="$CARGO_TARGET_DIR/debug"
-// export ELASTOS_TEST_BROWSER_VZ_PARSER=$(cargo test --offline -p elastos-vz --bin browser-vz-engine-supervisor --no-run --message-format=json |
-//   python3 -c 'import json,sys; print(next(x["executable"] for x in map(json.loads,sys.stdin) if x.get("executable")))')
+// cargo test --offline -p elastos-vz --bin browser-vz-engine-supervisor --no-run
 // cargo test --offline -p elastos-server --lib browser_image_cold_install_admits_first_launch_without_rehash
 import assert from "node:assert/strict";
 import { spawnSync, execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { validateLaunchRequest, vmControlOpenRequest } from "./browser-vm-engine-supervisor.mjs";
 import { validateVmOpenRequest, vmLauncherRequest } from "./browser-vm-control-service.mjs";
 
-const [, , bin, data] = process.argv;
+const [, , supervisor, deps, data] = process.argv;
 assert.equal(process.env.ELASTOS_BROWSER_ENGINE_REQUEST, undefined);
 const launch = JSON.parse(fs.readFileSync(0, "utf8"));
 validateLaunchRequest(launch);
@@ -22,11 +21,25 @@ const body = JSON.parse(JSON.stringify(vmControlOpenRequest(launch, "darwin-arm6
 validateVmOpenRequest(body);
 const request = vmLauncherRequest(body);
 const input = JSON.stringify(request) + "\n";
-const supervisor = path.join(bin, "browser-vz-engine-supervisor");
+const preflight = "tests::admitted_boot_image_preflight";
+const parserBin = process.env.ELASTOS_TEST_BROWSER_VZ_PARSER ?? fs.readdirSync(deps)
+  .filter(name => /^browser_vz_engine_supervisor-[0-9a-f]+$/.test(name))
+  .map(name => path.join(deps, name))
+  .sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs)
+  .find(file => spawnSync(file, ["--list", "--exact", preflight],
+    { encoding: "utf8", timeout: 5000 }).stdout?.includes(`${preflight}: test`));
+assert.ok(parserBin, `Missing VZ parser in ${deps}. Run cargo test -p elastos-vz --bin browser-vz-engine-supervisor --no-run`);
 const host = JSON.parse(execFileSync(supervisor, ["--host-capabilities"]));
 const sessions = path.join(data, "sessions");
 const initrd = path.join(data, "test-initrd");
 fs.copyFileSync(path.join(data, "bin/initrd"), initrd);
+// Measure the admitted files before the refusal case replaces the initrd.
+const sha256 = file => createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+const kernel_sha256 = sha256(path.join(data, "bin/vmlinux"));
+const initrd_sha256 = sha256(initrd);
+const rootfs_sha256 = sha256(path.join(data, "browser-vm/rootfs.ext4"));
+assert.equal(request.launch_request.kernel_sha256, kernel_sha256);
+assert.equal(request.launch_request.initrd_sha256, initrd_sha256);
 for (const fixture of ["admitted", "swapped"]) {
   if (fixture === "swapped") fs.writeFileSync(initrd, "swapped");
   const options = {
@@ -43,9 +56,9 @@ for (const fixture of ["admitted", "swapped"]) {
       ELASTOS_BROWSER_VM_BOOT_ARGS: "elastos.browser_bootstrap_port=0",
     },
   };
-  const parser = spawnSync(process.env.ELASTOS_TEST_BROWSER_VZ_PARSER,
-    ["--exact", "tests::admitted_boot_image_preflight", "--nocapture"],
+  const parser = spawnSync(parserBin, ["--exact", preflight, "--nocapture"],
     { ...options, env: { ...options.env, ELASTOS_TEST_VM_LAUNCH_STDIN: fixture } });
+  if (parser.error) throw parser.error;
   assert.equal(parser.status, 0, parser.stderr);
   assert.ok(parser.stdout.includes(`checked forwarded image: ${fixture}`));
 
@@ -65,10 +78,10 @@ for (const fixture of ["admitted", "swapped"]) {
     assert.doesNotMatch(result.stderr, /stage=resolved_paths/);
   }
 }
-const { verified_rootfs, kernel_sha256, initrd_sha256 } = request.launch_request;
+const { verified_rootfs } = request.launch_request;
 console.error(JSON.stringify({
   schema: "elastos.browser.engine.launch-error/v1",
   code: "image_preflight_checked",
-  message: JSON.stringify({ verified_rootfs, kernel_sha256, initrd_sha256 }),
+  message: JSON.stringify({ verified_rootfs, rootfs_sha256, kernel_sha256, initrd_sha256 }),
 }));
 process.exitCode = 1;
