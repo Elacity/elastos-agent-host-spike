@@ -531,6 +531,8 @@ async fn resident_keeps_stdin_open_for_run() -> Result<()> {
                 } else {
                     libc::SIGKILL
                 }));
+                // A reaped child closes stdout, including after a partial write.
+                peer.shutdown().await?;
             }
             _ => {
                 let repeats = if case == "duplicate" { 2 } else { 1 };
@@ -585,6 +587,80 @@ async fn resident_keeps_stdin_open_for_run() -> Result<()> {
         }
         task.await?;
     }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn nonzero_exit_drains_buffered_limit() -> Result<()> {
+    buffered_limit(false, 1 << 8).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn forced_stop_drains_buffered_limit() -> Result<()> {
+    buffered_limit(true, libc::SIGKILL).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn unconfirmed_stop_drains_buffered_limit() -> Result<()> {
+    buffered_limit(true, 1 << 8).await
+}
+
+async fn buffered_limit(force: bool, word: i32) -> Result<()> {
+    use elastos_common::worker_load::Event::{Ended, GuestReady};
+    let json = crate::runtime::tests::component_manifest_json("app");
+    let (run, started, stop) = request(json.as_bytes(), TestStop::Cooperate)?;
+    let order = run.order.clone();
+    let before = order.stop_intent();
+    let (io, mut peer) = duplex(4096);
+    let (sender, exit) = watch::channel(None);
+    let (done, result) = oneshot::channel();
+    let (signal, mut killed) = tokio::sync::mpsc::unbounded_channel();
+    let owner = tokio::spawn(super::exchange_load(
+        io,
+        exit,
+        vec![42],
+        Some(run),
+        done,
+        move |_| signal.send(()).unwrap(),
+    ));
+    let ack = ack(receive(&mut peer).await);
+    let receipt = Loaded::decode(&serde_json::to_vec(&ack)?)?;
+    peer.write_all(&frame(ack)).await?;
+    assert_eq!(receipt.run_bus(&control_frame(&mut peer).await, 1)?, 1);
+    let mut bytes = Vec::new();
+    receipt.write_event(&mut bytes, 2, GuestReady)?;
+    peer.write_all(&bytes).await?;
+    started.await?;
+    if force {
+        stop.send(Instant::now()).unwrap();
+        receipt.check_stop(&control_frame(&mut peer).await, 1)?;
+        assert_eq!(killed.recv().await, Some(()));
+        assert!(!order.precedes_exit(order.stop_intent()));
+    }
+    bytes.clear();
+    receipt.write_event(&mut bytes, 3, Ended(Outcome::Limited))?;
+    // Queue the whole frame and the wait word in one turn. The biased
+    // select sees the wait first, with Ended still in the duplex buffer.
+    assert_eq!(peer.write(&bytes).await?, bytes.len());
+    sender.send_replace(Some(word));
+    peer.shutdown().await?;
+    let result = result.await?;
+    assert!(
+        order.ended_by_runtime_limit(),
+        "buffered Limited at completion"
+    );
+    assert!(order.precedes_exit(before) && !order.precedes_exit(order.stop_intent()));
+    if word == libc::SIGKILL {
+        assert!(matches!(result?, Either::Right(Outcome::Stopped)));
+    } else {
+        let reason = if force {
+            "unconfirmed worker stop"
+        } else {
+            "abnormal worker exit"
+        };
+        assert_eq!(result.unwrap_err().to_string(), reason);
+    }
+    owner.await?;
     Ok(())
 }
 
