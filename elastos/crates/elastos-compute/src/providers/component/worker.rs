@@ -14,6 +14,7 @@ use tokio::sync::{mpsc, oneshot};
 
 struct V2Task {
     abort: tokio::task::AbortHandle,
+    message_sent: bool,
     // Installed at the Ready decision, before the guest can enter run.
     events: Option<mpsc::UnboundedSender<super::v2::elastos::bus::types::Event>>,
 }
@@ -28,6 +29,20 @@ pub struct WorkerStop {
 }
 
 impl WorkerStop {
+    /// One launch Message per task, even if the guest never polls its stream.
+    pub fn deliver_message(&self, bytes: Vec<u8>) -> io::Result<()> {
+        let mut slot = self.task.lock().expect("worker task");
+        let task = slot
+            .as_mut()
+            .filter(|task| !task.message_sent && !task.abort.is_finished())
+            .ok_or(io::ErrorKind::InvalidData)?;
+        let events = task.events.as_ref().ok_or(io::ErrorKind::InvalidData)?;
+        task.message_sent = true;
+        events
+            .send(super::v2::elastos::bus::types::Event::Message(bytes))
+            .map_err(|_| io::ErrorKind::BrokenPipe.into())
+    }
+
     pub fn request_stop(self: &Arc<Self>) -> io::Result<()> {
         let mut slot = self.task.lock().expect("worker task");
         super::raise_flag(&self.requested, &self.wake);
@@ -68,7 +83,7 @@ fn sealed_state(stop: &WorkerStop) -> ComponentState {
     state
 }
 
-pub fn run_v1(bytes: Vec<u8>, stop: &WorkerStop, ready: impl FnOnce()) -> Outcome {
+pub fn run_v1(bytes: Vec<u8>, stop: &WorkerStop, ready: impl FnOnce() -> bool) -> Outcome {
     let Ok((engine, component)) = ComponentProvider::compile_component(&bytes, false) else {
         return Outcome::Trapped;
     };
@@ -86,8 +101,7 @@ pub fn run_v1(bytes: Vec<u8>, stop: &WorkerStop, ready: impl FnOnce()) -> Outcom
         if stop.requested.load(Ordering::Acquire) {
             return Err(ActivationOutcome::Stopped);
         }
-        ready();
-        Ok(())
+        ready().then_some(()).ok_or(ActivationOutcome::Stopped)
     };
     match ComponentProvider::run_linked(&engine, &component, state, linker, publish) {
         Err(ActivationOutcome::Stopped) => Outcome::Stopped,
@@ -100,7 +114,7 @@ pub fn run_v1(bytes: Vec<u8>, stop: &WorkerStop, ready: impl FnOnce()) -> Outcom
 pub fn run_v2_guest(
     bytes: Vec<u8>,
     stop: &WorkerStop,
-    ready: impl FnOnce() -> io::Result<()>,
+    ready: impl FnOnce() -> bool,
 ) -> io::Result<Outcome> {
     let Ok((engine, component)) = ComponentProvider::compile_component(&bytes, true) else {
         return Ok(Outcome::Trapped);
@@ -171,11 +185,12 @@ pub fn run_v2_guest(
         }
         *slot = Some(V2Task {
             abort: task.abort_handle(),
+            message_sent: false,
             events: None,
         });
     }
     rt.block_on(async {
-        // The caller owns the locked stdout. Keep run suspended until the flush succeeds.
+        // Keep run suspended until the writer confirms the Ready flush.
         if let Ok(flushed) = start.await {
             {
                 let mut slot = stop.task.lock().expect("worker task");
@@ -184,7 +199,9 @@ pub fn run_v2_guest(
                 };
                 task.events = Some(events);
             }
-            ready()?;
+            if !ready() {
+                return Ok(Outcome::Stopped);
+            }
             if flushed.send(()).is_err() && !deadline.load(Ordering::Acquire) {
                 return Err(io::ErrorKind::BrokenPipe.into());
             }
