@@ -1,6 +1,8 @@
 //! Child-count proof for the installed worker.
 //! The same source compiles on the parent. There the starts stay local, so the
-//! child count fails. Here `ELASTOS_TEST_WORKER_STARTS` selects the worker.
+//! child count fails. Observations for both v2 launches and both v1 launches
+//! are collected before any of those counts is asserted. Here
+//! `ELASTOS_TEST_WORKER_STARTS` selects the worker.
 use super::{
     component_manifest_json, component_runtime, elastos_bus_v2_wit_sha256, spin_component,
     v2_home_bytes, CAPSULE_RUNNING, ELASTOS_BUS_V2_CONTRACT,
@@ -133,7 +135,33 @@ async fn until_running(runtime: &super::Runtime, id: &str) {
     .expect("running");
 }
 
-async fn one_child(runtime: &super::Runtime, folder: &Path) -> (super::CapsuleHandle, u32) {
+struct LaunchObs {
+    name: &'static str,
+    kids: Vec<u32>,
+    transferred: Vec<u32>,
+}
+
+fn note_launch(
+    name: &'static str,
+    kids: Vec<u32>,
+    transferred: Vec<u32>,
+    faults: &mut Vec<String>,
+) {
+    if kids.len() != 1 {
+        faults.push(format!("{name} children {kids:?}, expected 1"));
+    }
+    if transferred != kids {
+        faults.push(format!(
+            "{name} owner {transferred:?} is not the child {kids:?}"
+        ));
+    }
+}
+
+async fn observe_child(
+    runtime: &super::Runtime,
+    folder: &Path,
+    name: &'static str,
+) -> (super::CapsuleHandle, LaunchObs) {
     let before = child_pids();
     let _ = take_worker_transfers();
     let (handle, _) = runtime
@@ -142,11 +170,16 @@ async fn one_child(runtime: &super::Runtime, folder: &Path) -> (super::CapsuleHa
         .unwrap();
     until_running(runtime, handle.id.as_str()).await;
     let kids = wait_born(&before, 1);
-    assert_eq!(kids.len(), 1, "{kids:?}");
     let mut transferred = take_worker_transfers();
     transferred.sort_unstable();
-    assert_eq!(transferred, kids, "the channel owner is not that child");
-    (handle, kids[0])
+    (
+        handle,
+        LaunchObs {
+            name,
+            kids,
+            transferred,
+        },
+    )
 }
 
 #[tokio::test]
@@ -177,10 +210,22 @@ async fn installed_residents_are_separate_children() {
         crate::setup::recorded_install_cid(&data, &folder_a).unwrap(),
         crate::setup::recorded_install_cid(&data, &folder_b).unwrap()
     );
-    let (guest_a, pid_a) = one_child(&runtime, &folder_a).await;
-    let (guest_b, pid_b) = one_child(&runtime, &folder_b).await;
-    assert_ne!(pid_a, pid_b);
-    assert!(child_pids().contains(&pid_a), "A left when B started");
+    let mut faults = Vec::new();
+    let (guest_a, v2_a) = observe_child(&runtime, &folder_a, "v2 A").await;
+    let (guest_b, v2_b) = observe_child(&runtime, &folder_b, "v2 B").await;
+    let pid_a = v2_a.kids.first().copied();
+    let pid_b = v2_b.kids.first().copied();
+    let a_after_b = pid_a.is_some_and(|pid| child_pids().contains(&pid));
+    note_launch(v2_a.name, v2_a.kids, v2_a.transferred, &mut faults);
+    note_launch(v2_b.name, v2_b.kids, v2_b.transferred, &mut faults);
+    if let (Some(pid_a), Some(pid_b)) = (pid_a, pid_b) {
+        if pid_a == pid_b {
+            faults.push(format!("v2 children share pid {pid_a}"));
+        }
+    }
+    if pid_a.is_some() && !a_after_b {
+        faults.push("v2 A left when v2 B started".to_string());
+    }
     runtime
         .stop_capsule_by_id(guest_a.id.as_str())
         .await
@@ -195,17 +240,23 @@ async fn installed_residents_are_separate_children() {
     let folder_spin_b = place(&data, &key, "spin-b", &spin, false);
     let before = child_pids();
     let spin_a = held_spin(&runtime, &folder_spin_a).await;
-    let kids = wait_born(&before, 1);
-    assert_eq!(kids.len(), 1, "{kids:?}");
-    let pid_spin_a = kids[0];
+    let kids_a = wait_born(&before, 1);
+    let pid_spin_a = kids_a.first().copied();
     let spin_b = held_spin(&runtime, &folder_spin_b).await;
-    let kids = wait_born(&before, 2);
-    assert_eq!(kids.len(), 2, "{kids:?}");
-    assert!(
-        kids.contains(&pid_spin_a),
-        "spin A left when spin B started"
-    );
+    let kids_b = wait_born(&before, 2);
+    if kids_a.len() != 1 {
+        faults.push(format!("v1 A children {kids_a:?}, expected 1"));
+    }
+    if kids_b.len() != 2 {
+        faults.push(format!("v1 A and B children {kids_b:?}, expected 2"));
+    }
+    if let Some(pid) = pid_spin_a {
+        if !kids_b.contains(&pid) {
+            faults.push("v1 A left when v1 B started".to_string());
+        }
+    }
     let _ = (spin_a, spin_b);
+    assert!(faults.is_empty(), "{faults:#?}");
 }
 
 async fn held_spin(runtime: &super::Runtime, folder: &Path) -> super::CapsuleHandle {

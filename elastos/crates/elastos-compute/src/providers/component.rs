@@ -237,6 +237,11 @@ struct Endpoint {
     start: Option<oneshot::Sender<WorkerClaim>>,
     stop: Arc<ProcessStop>,
     outcome: watch::Receiver<Option<ActivationOutcome>>,
+    /// Set by the driver task when its launch returns. That return is reap.
+    /// The supervisor's outcome sender is a different task.
+    reaped: watch::Receiver<bool>,
+    #[cfg(test)]
+    supervisor: Option<tokio::task::AbortHandle>,
 }
 
 struct ProcessStop {
@@ -952,6 +957,43 @@ impl ComponentProvider {
         }
     }
 
+    /// Drop the supervisor task. The driver task keeps the child.
+    #[cfg(test)]
+    pub async fn testing_abort_worker_supervisor(&self, id: &CapsuleId) {
+        let abort = {
+            let entries = self.instances.read().await;
+            let entry = entries.get(id).expect("worker entry");
+            let Execution::Worker(worker) = &entry.execution else {
+                panic!("not a worker");
+            };
+            worker.supervisor.clone().expect("supervisor handle")
+        };
+        abort.abort();
+    }
+
+    /// The supervisor's outcome sender is gone and it published nothing.
+    #[cfg(test)]
+    pub async fn testing_worker_outcome_closed(&self, id: &CapsuleId) -> bool {
+        let outcome = {
+            let entries = self.instances.read().await;
+            let Some(entry) = entries.get(id) else {
+                return false;
+            };
+            let Execution::Worker(worker) = &entry.execution else {
+                return false;
+            };
+            worker.outcome.clone()
+        };
+        let mut outcome = outcome;
+        if outcome.borrow().is_some() {
+            return false;
+        }
+        matches!(
+            tokio::time::timeout(Duration::from_millis(20), outcome.changed()).await,
+            Ok(Err(_))
+        )
+    }
+
     /// Whether [`Self::testing_note_read`] still has a record for `grant`.
     #[cfg(any(test, feature = "test-fixtures"))]
     pub async fn testing_read_noted(&self, id: &CapsuleId, grant: &str) -> bool {
@@ -1269,7 +1311,7 @@ impl ComponentProvider {
     /// for. The Runtime's one end path calls this, so a stopped, cancelled or
     /// failed activation leaves nothing the provider could still run, ask
     /// with, or hand a late call. An active process keeps its Stopping
-    /// entry until the supervisor observes reap.
+    /// entry until the driver confirms reap or that driver task is gone.
     pub async fn forget_instance(&self, capsule_id: &CapsuleId) {
         let join = {
             let mut instances = self.instances.write().await;
@@ -1283,7 +1325,7 @@ impl ComponentProvider {
             self.host_state.close_guest(capsule_id);
             drop(instance.events.take());
             if let Execution::Worker(worker) = &instance.execution {
-                let mut outcome = worker.outcome.clone();
+                let mut reaped = worker.reaped.clone();
                 worker.stop.request();
                 let starting = instance.starting;
                 if starting {
@@ -1296,9 +1338,11 @@ impl ComponentProvider {
                 let host = self.host_state.clone();
                 drop(instances);
                 self.clear_bridge_principal(capsule_id).await;
-                // The supervisor removes the entry after reap, then publishes
-                // the outcome. A lost watcher drops that task, so this end
-                // removes the entry only once that publication arrives.
+                // The driver and the supervisor are separate tasks. The driver
+                // publishes reap when its launch returns. A closed outcome
+                // sender only means the supervisor is gone, and that is not
+                // reap: the driver can still own the child. Free the slot when
+                // the driver publishes reap, or when the driver task is gone.
                 if starting {
                     std::thread::Builder::new()
                         .name("worker-forget".into())
@@ -1308,19 +1352,17 @@ impl ComponentProvider {
                                 .build()
                                 .expect("worker forget runtime");
                             runtime.block_on(async move {
-                                // The supervisor publishes the outcome after the
-                                // driver returns. A five-second wait that ends
-                                // while that sender is still open is not reap:
-                                // the child can still be running, so the slot stays.
-                                // A dropped sender means that supervisor task is
-                                // gone and its child owner dropped with it.
                                 let confirmed =
                                     tokio::time::timeout(Duration::from_secs(5), async {
                                         loop {
-                                            if outcome.borrow().is_some() {
+                                            if *reaped.borrow() {
                                                 return true;
                                             }
-                                            if outcome.changed().await.is_err() {
+                                            // A closed sender means the driver task is
+                                            // gone. An open sender means that task can
+                                            // still own the child, so the supervisor
+                                            // ending is not enough to free the slot.
+                                            if reaped.changed().await.is_err() {
                                                 return true;
                                             }
                                         }
@@ -1622,6 +1664,7 @@ impl ComponentProvider {
         let (start, claim) = oneshot::channel::<WorkerClaim>();
         let (send, mut control) = oneshot::channel();
         let (done, outcome) = watch::channel(None);
+        let (reaped_tx, reaped) = watch::channel(false);
         let stop = Arc::new(ProcessStop {
             send: Mutex::new(Some(send)),
             publish: Arc::new(Mutex::new(false)),
@@ -1632,13 +1675,18 @@ impl ComponentProvider {
             start: Some(start),
             stop: stop.clone(),
             outcome,
+            reaped,
+            #[cfg(test)]
+            supervisor: None,
         };
         let handle = self
             .register(id.clone(), manifest, false, Execution::Worker(endpoint))
             .await?;
         let instances = self.instances.clone();
         let slot = self.compile_slot.clone();
-        tokio::spawn(async move {
+        #[cfg(test)]
+        let supervisor_id = id.clone();
+        let supervisor = tokio::spawn(async move {
             let Ok((order, reply)) = claim.await else {
                 return;
             };
@@ -1649,7 +1697,13 @@ impl ComponentProvider {
                     permit = Self::compile_permit(slot) => permit?,
                 };
                 let (ready, started) = oneshot::channel();
-                let driver = tokio::spawn(launch(ready, control, order.clone()));
+                let driver_order = order.clone();
+                // Reap is this task's return, not the supervisor task ending.
+                let driver = tokio::spawn(async move {
+                    let result = launch(ready, control, driver_order).await;
+                    reaped_tx.send_replace(true);
+                    result
+                });
                 if started.await.is_ok() {
                     #[cfg(feature = "test-fixtures")]
                     if let Some(hold) = take_worker_ready_hold() {
@@ -1706,6 +1760,18 @@ impl ComponentProvider {
             }
             done.send_replace(Some(end));
         });
+        #[cfg(test)]
+        {
+            let abort = supervisor.abort_handle();
+            drop(supervisor);
+            if let Some(entry) = self.instances.write().await.get_mut(&supervisor_id) {
+                if let Execution::Worker(worker) = &mut entry.execution {
+                    worker.supervisor = Some(abort);
+                }
+            }
+        }
+        #[cfg(not(test))]
+        drop(supervisor);
         Ok(handle)
     }
 
@@ -9986,6 +10052,71 @@ mod tests {
         release.send(()).unwrap();
         assert_eq!(activation.ended().await, ActivationOutcome::Returned);
         assert!(provider.status(&handle).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn lost_supervisor_keeps_the_slot_until_the_driver_reaps() {
+        let provider = ComponentProvider::new();
+        let local = load_v2_fixture(&provider, v2_variant(&[])).await;
+        let (release, mut hold) = oneshot::channel();
+        let beats = Arc::new(AtomicUsize::new(0));
+        let pulse = Arc::clone(&beats);
+        let handle = provider
+            .register_worker(local.manifest, move |ready, stop, _| async move {
+                drop(stop);
+                ready.send(()).unwrap();
+                loop {
+                    pulse.fetch_add(1, Ordering::Relaxed);
+                    tokio::select! {
+                        biased;
+                        _ = &mut hold => break,
+                        _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+                    }
+                }
+                Ok(Outcome::Returned)
+            })
+            .await
+            .unwrap();
+        let _activation = provider.start_resident(&handle).await.unwrap();
+        assert!(
+            beats.load(Ordering::Relaxed) > 0,
+            "the driver never started"
+        );
+        provider.testing_abort_worker_supervisor(&handle.id).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if provider.testing_worker_outcome_closed(&handle.id).await {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("supervisor sender stayed open");
+        let during = beats.load(Ordering::Relaxed);
+        provider.forget_instance(&handle.id).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(
+            beats.load(Ordering::Relaxed) > during,
+            "the driver died with the supervisor"
+        );
+        assert_eq!(
+            provider.status(&handle).await.unwrap(),
+            CapsuleStatus::Stopping,
+            "a closed supervisor sender freed the slot before reap"
+        );
+        assert!(v2_slot(&provider.instances.read().await[&handle.id]));
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if provider.status(&handle).await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("confirmed reap did not free the slot");
     }
 
     #[tokio::test]

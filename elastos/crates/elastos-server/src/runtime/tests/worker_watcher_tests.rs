@@ -164,6 +164,79 @@ async fn gone(runtime: &Runtime, handle: &CapsuleHandle, pid: u32) {
         .is_empty());
 }
 
+async fn seed_authority(
+    runtime: &Runtime,
+    guest: &CapsuleHandle,
+    pending: &elastos_runtime::capability::pending::PendingRequestStore,
+    grant: &str,
+) -> String {
+    let provider = runtime.component_provider.as_ref().unwrap();
+    provider
+        .testing_hold_grant(&guest.id, grant, "elastos://content/publish", "read")
+        .await;
+    assert!(
+        provider.guest_holds_grant(&guest.id, grant).await,
+        "{grant} was not held"
+    );
+    provider
+        .testing_note_read(&guest.id, grant, b"seed-read")
+        .await;
+    assert!(provider.testing_read_noted(&guest.id, grant).await);
+    provider.testing_store_frame(guest.id.as_str());
+    assert!(provider
+        .read_v2_frame(None, guest.id.as_str())
+        .await
+        .is_some());
+    pending
+        .create_request(
+            SessionId::from_string(guest.id.as_str()),
+            ResourceId::new("elastos://content/publish"),
+            Action::Read,
+        )
+        .await
+        .id
+        .to_string()
+}
+
+async fn assert_authority_cleared(
+    runtime: &Runtime,
+    component: &ComponentProvider,
+    pending: &elastos_runtime::capability::pending::PendingRequestStore,
+    audit: &AuditLog,
+    guest: &CapsuleHandle,
+    grant: &str,
+    pending_id: &str,
+) {
+    assert!(runtime.provider_principal_for_test(guest).await.is_none());
+    assert!(!component.guest_holds_grant(&guest.id, grant).await);
+    assert!(!component.testing_read_noted(&guest.id, grant).await);
+    assert!(component
+        .read_v2_frame(None, guest.id.as_str())
+        .await
+        .is_none());
+    let status = pending.get_request(pending_id).await.unwrap().status;
+    let elastos_runtime::capability::RequestStatus::Denied { settled_by, .. } = status else {
+        panic!("the pending request was not denied");
+    };
+    assert_eq!(settled_by, Settler::Runtime);
+    let denials = audit
+        .recent_events(usize::MAX)
+        .into_iter()
+        .filter(|event| {
+            matches!(event, AuditEvent::CapabilityDenied { request_id, .. } if request_id == pending_id)
+        })
+        .count();
+    assert_eq!(denials, 1);
+    let stops = audit
+        .recent_events(usize::MAX)
+        .into_iter()
+        .filter(|event| {
+            matches!(event, AuditEvent::CapsuleStop { capsule_id, .. } if capsule_id == guest.id.as_str())
+        })
+        .count();
+    assert_eq!(stops, 1, "the end audited a second stop");
+}
+
 #[tokio::test]
 async fn worker_owner_reaps_and_publishes_once() {
     if !crate::binaries::run_isolated(ISOLATED) {
@@ -365,6 +438,7 @@ async fn worker_owner_reaps_and_publishes_once() {
         .await
         .expect("loaded hold");
     let early_pid = owner_pid(&before);
+    let early_pending = seed_authority(&runtime, &early.0, &pending, "grant-early").await;
     loaded.loss.notify_one();
     let ended = until_ended(&runtime, early.0.id.as_str(), true).await;
     assert_eq!(ended.status, CAPSULE_FAILED, "{ended:?}");
@@ -376,6 +450,16 @@ async fn worker_owner_reaps_and_publishes_once() {
         children().contains(&peer_pid),
         "the peer died with the early loss"
     );
+    assert_authority_cleared(
+        &runtime,
+        component,
+        &pending,
+        &audit,
+        &early.0,
+        "grant-early",
+        &early_pending,
+    )
+    .await;
 
     let engine_before = LOCAL_ENGINE_ENTRIES.load(Ordering::Relaxed);
     let spin = spin_component();
@@ -408,6 +492,7 @@ async fn worker_owner_reaps_and_publishes_once() {
         .await
         .expect("publish hold");
     let gap_pid = owner_pid(&gap_before);
+    let gap_pending = seed_authority(&runtime, &gap, &pending, "grant-gap").await;
     let (_, interrupt) = runtime.worker_control_for_test(index);
     interrupt.notify_one();
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -426,6 +511,16 @@ async fn worker_owner_reaps_and_publishes_once() {
     let ended = until_ended(&runtime, gap.id.as_str(), true).await;
     assert_eq!(ended.status, CAPSULE_FAILED, "{ended:?}");
     gone(&runtime, &gap, gap_pid).await;
+    assert_authority_cleared(
+        &runtime,
+        component,
+        &pending,
+        &audit,
+        &gap,
+        "grant-gap",
+        &gap_pending,
+    )
+    .await;
 
     let (entered, release) = ComponentProvider::testing_arm_worker_ready();
     let gate = runtime.arm_watch_pause_for_test("publish");
@@ -473,15 +568,43 @@ async fn worker_owner_reaps_and_publishes_once() {
     assert_eq!(ended.status, CAPSULE_STOPPED, "{ended:?}");
     assert_eq!(ended.cause.as_deref(), Some("stopped: user"), "{ended:?}");
 
-    // Exit first, then Stop. The recorded cause stays the exit, not the ticket.
+    // The child exits first. The watcher is held at outcome-ready, so the
+    // stop ticket is still open while the cause is chosen.
+    let outcome_ready = runtime.arm_watch_pause_for_test("outcome-ready");
     let exit_before = children();
     let exit_index = runtime.worker_control_len_for_test();
     let exit_folder = place(&data, &key, "exit-first", &stay, true);
     let exit_first = started(&runtime, &exit_folder).await;
     until_running(&runtime, exit_first.id.as_str()).await;
     let exit_pid = owner_pid(&exit_before);
+    let exit_pending = seed_authority(&runtime, &exit_first, &pending, "grant-exit").await;
     let (_, interrupt) = runtime.worker_control_for_test(exit_index);
     interrupt.notify_one();
+    tokio::time::timeout(Duration::from_secs(15), outcome_ready.entered.notified())
+        .await
+        .expect("outcome-ready");
+    let row = runtime.get_capsule(exit_first.id.as_str()).await.unwrap();
+    assert!(row.ended_at.is_none(), "{row:?}");
+    assert!(exit_observed(&runtime, exit_first.id.as_str()));
+    let committed = runtime.arm_committed_stop_gate(exit_first.id.as_str());
+    let stopping = {
+        let runtime = Arc::clone(&runtime);
+        let id = exit_first.id.as_str().to_string();
+        tokio::spawn(async move { runtime.stop_capsule_by_id(&id).await })
+    };
+    tokio::time::timeout(Duration::from_secs(15), committed.entered())
+        .await
+        .expect("late ticket commit");
+    assert_eq!(
+        runtime.requested_stop_for_test(exit_first.id.as_str()),
+        None,
+        "a ticket opened after the exit recorded a stop cause"
+    );
+    let row = runtime.get_capsule(exit_first.id.as_str()).await.unwrap();
+    assert!(row.ended_at.is_none(), "{row:?}");
+    outcome_ready.release.notify_one();
+    committed.release();
+    let _ = stopping.await.unwrap();
     let ended = until_ended(&runtime, exit_first.id.as_str(), false).await;
     assert_eq!(ended.status, CAPSULE_FAILED, "{ended:?}");
     assert_ne!(ended.cause.as_deref(), Some("stopped: user"), "{ended:?}");
@@ -493,6 +616,96 @@ async fn worker_owner_reaps_and_publishes_once() {
         .unwrap()
         .expect("the ended row is still listed");
     assert_eq!(again.cause, cause, "a late stop renamed the end");
+    assert_authority_cleared(
+        &runtime,
+        component,
+        &pending,
+        &audit,
+        &exit_first,
+        "grant-exit",
+        &exit_pending,
+    )
+    .await;
+
+    // The stop ticket is open before the owner kills the child.
+    let outcome = runtime.arm_watch_pause_for_test("outcome");
+    let after_exit = runtime.arm_watch_pause_for_test("outcome-ready");
+    let open_before = children();
+    let open_index = runtime.worker_control_len_for_test();
+    let open_folder = place(&data, &key, "open-ticket", &stay, true);
+    let open = started(&runtime, &open_folder).await;
+    until_running(&runtime, open.id.as_str()).await;
+    tokio::time::timeout(Duration::from_secs(15), outcome.entered.notified())
+        .await
+        .expect("outcome");
+    let open_pid = owner_pid(&open_before);
+    let open_pending = seed_authority(&runtime, &open, &pending, "grant-open").await;
+    assert!(!exit_observed(&runtime, open.id.as_str()));
+    let hold = runtime.arm_provider_stop_hold(open.id.as_str());
+    let committed = runtime.arm_committed_stop_gate(open.id.as_str());
+    let stopping = {
+        let runtime = Arc::clone(&runtime);
+        let id = open.id.as_str().to_string();
+        tokio::spawn(async move { runtime.stop_capsule_by_id(&id).await })
+    };
+    tokio::time::timeout(Duration::from_secs(15), hold.entered())
+        .await
+        .expect("open stop ticket");
+    assert_eq!(runtime.requested_stop_for_test(open.id.as_str()), None);
+    let (loss, interrupt) = runtime.worker_control_for_test(open_index);
+    loss.store(true, Ordering::Release);
+    interrupt.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if exit_observed(&runtime, open.id.as_str()) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("exit while the stop ticket was open");
+    let row = runtime.get_capsule(open.id.as_str()).await.unwrap();
+    assert!(row.ended_at.is_none(), "{row:?}");
+    assert_eq!(
+        runtime.requested_stop_for_test(open.id.as_str()),
+        None,
+        "an open ticket renamed the exit before it committed"
+    );
+    hold.release_one();
+    tokio::time::timeout(Duration::from_secs(15), committed.entered())
+        .await
+        .expect("preceding ticket commit");
+    assert_eq!(
+        runtime.requested_stop_for_test(open.id.as_str()).as_deref(),
+        Some("stopped: user"),
+        "the intent that preceded the exit did not commit"
+    );
+    let row = runtime.get_capsule(open.id.as_str()).await.unwrap();
+    assert!(row.ended_at.is_none(), "{row:?}");
+    outcome.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(15), after_exit.entered.notified())
+        .await
+        .expect("outcome-ready after the open ticket");
+    let row = runtime.get_capsule(open.id.as_str()).await.unwrap();
+    assert!(row.ended_at.is_none(), "{row:?}");
+    after_exit.release.notify_one();
+    committed.release();
+    let _ = stopping.await.unwrap();
+    let ended = until_ended(&runtime, open.id.as_str(), false).await;
+    assert_eq!(ended.status, CAPSULE_FAILED, "{ended:?}");
+    assert_ne!(ended.cause.as_deref(), Some("stopped: user"), "{ended:?}");
+    gone(&runtime, &open, open_pid).await;
+    assert_authority_cleared(
+        &runtime,
+        component,
+        &pending,
+        &audit,
+        &open,
+        "grant-open",
+        &open_pending,
+    )
+    .await;
 
     let drop_folder = place(&data, &key, "dropped", &stay, true);
     let pending_for_drop = Arc::clone(&pending);
@@ -514,34 +727,8 @@ async fn worker_owner_reaps_and_publishes_once() {
                         Some(None),
                         "the running activation had no principal binding"
                     );
-                    let provider = runtime.component_provider.as_ref().unwrap();
-                    provider
-                        .testing_hold_grant(
-                            &guest.id,
-                            "grant-a",
-                            "elastos://content/publish",
-                            "read",
-                        )
-                        .await;
-                    assert!(provider.guest_holds_grant(&guest.id, "grant-a").await);
-                    provider
-                        .testing_note_read(&guest.id, "grant-a", b"seed-read")
-                        .await;
-                    assert!(provider.testing_read_noted(&guest.id, "grant-a").await);
-                    provider.testing_store_frame(guest.id.as_str());
-                    assert!(provider
-                        .read_v2_frame(None, guest.id.as_str())
-                        .await
-                        .is_some());
-                    let pending_id = pending_for_drop
-                        .create_request(
-                            SessionId::from_string(guest.id.as_str()),
-                            ResourceId::new("elastos://content/publish"),
-                            Action::Read,
-                        )
-                        .await
-                        .id
-                        .to_string();
+                    let pending_id =
+                        seed_authority(&runtime, &guest, &pending_for_drop, "grant-a").await;
                     (guest, pid, pending_id)
                 });
                 drop(local);
@@ -554,10 +741,10 @@ async fn worker_owner_reaps_and_publishes_once() {
     assert_eq!(ended.status, CAPSULE_FAILED, "{ended:?}");
     assert_eq!(ended.cause.as_deref(), Some(super::super::CAUSE_TASK_LOST));
     gone(&runtime, &dropped.0, dropped.1).await;
-    assert!(runtime
-        .provider_principal_for_test(&dropped.0)
-        .await
-        .is_none());
+    assert_authority_cleared(
+        &runtime, component, &pending, &audit, &dropped.0, "grant-a", &dropped.2,
+    )
+    .await;
     let reuse_before = children();
     let reuse = started(&runtime, &place(&data, &key, "reuse", &stay, true)).await;
     until_running(&runtime, reuse.id.as_str()).await;
@@ -567,6 +754,7 @@ async fn worker_owner_reaps_and_publishes_once() {
         "the freed slot did not start"
     );
     assert!(children().contains(&peer_pid));
+    let _ = super::super::worker_load_home::take_evidence();
     runtime.stop_capsule_by_id(peer.id.as_str()).await.unwrap();
     let ended = until_ended(&runtime, peer.id.as_str(), false).await;
     assert_eq!(ended.status, CAPSULE_STOPPED, "{ended:?}");
@@ -575,33 +763,9 @@ async fn worker_owner_reaps_and_publishes_once() {
         !children().contains(&peer_pid),
         "stop left the child running"
     );
-    assert!(!component.guest_holds_grant(&dropped.0.id, "grant-a").await);
-    assert!(!component.testing_read_noted(&dropped.0.id, "grant-a").await);
-    assert!(component
-        .read_v2_frame(None, dropped.0.id.as_str())
-        .await
-        .is_none());
-    let status = pending.get_request(&dropped.2).await.unwrap().status;
-    let elastos_runtime::capability::RequestStatus::Denied { settled_by, .. } = status else {
-        panic!("the pending request was not denied");
-    };
-    assert_eq!(settled_by, Settler::Runtime);
-    let denials = audit
-        .recent_events(usize::MAX)
-        .into_iter()
-        .filter(|event| {
-            matches!(event, AuditEvent::CapabilityDenied { request_id, .. } if request_id == &dropped.2)
-        })
-        .count();
-    assert_eq!(denials, 1);
-    let stops = audit
-        .recent_events(usize::MAX)
-        .into_iter()
-        .filter(|event| {
-            matches!(event, AuditEvent::CapsuleStop { capsule_id, .. } if capsule_id == dropped.0.id.as_str())
-        })
-        .count();
-    assert_eq!(stops, 1, "the end audited a second stop");
+    let (words, kills) = super::super::worker_load_home::take_evidence();
+    assert_eq!(words, vec![0], "peer wait status {words:?}");
+    assert!(kills.is_empty(), "peer {peer_pid} was killed: {kills:?}");
     runtime.stop_capsule_by_id(reuse.id.as_str()).await.unwrap();
 }
 
