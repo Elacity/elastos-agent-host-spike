@@ -70,9 +70,7 @@ enum Request {
     Launch {
         #[serde(default)]
         verified_rootfs: Option<Value>,
-        #[serde(default)]
         kernel_sha256: Option<String>,
-        #[serde(default)]
         initrd_sha256: Option<String>,
         url: String,
         stream_session: Box<StreamSessionReceipt>,
@@ -700,8 +698,7 @@ fn engine_terminal_cleanup_result(
 }
 
 struct LaunchContext<'a> {
-    boot_hashes: Option<[String; 2]>,
-    verified_rootfs: Option<Value>,
+    verified_rootfs: Option<(Value, [String; 2])>,
     url: &'a str,
     stream_session: &'a StreamSessionReceipt,
     profile: BrowserProfileDescriptor,
@@ -802,29 +799,37 @@ impl BrowserEngineAdapter {
                     Ok(transport) => transport,
                     Err(message) => return Response::error("invalid_request", message),
                 };
-                let valid = |s: &str| {
-                    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-                };
-                let boot_hashes = match (&verified_rootfs, kernel_sha256, initrd_sha256) {
+                let verified_rootfs = match (verified_rootfs, kernel_sha256, initrd_sha256) {
                     (None, None, None) if transport.is_none() => None,
-                    (Some(seed), Some(k), Some(i)) if valid(&k) && valid(&i) => {
+                    (Some(seed), Some(k), Some(i)) => {
                         use elastos_common::browser_vm_seed::BrowserVmSeedIdentity;
                         if serde_json::from_value::<BrowserVmSeedIdentity>(seed.clone()).is_err() {
                             return Response::error("invalid_request", "Invalid verified_rootfs");
                         }
-                        Some([k, i])
+                        if !is_lower_hex_64(&k) || !is_lower_hex_64(&i) {
+                            return Response::error("invalid_request", "Invalid VM boot digest");
+                        }
+                        Some((seed, [k, i]))
                     }
-                    _ => {
+                    (seed, k, i) => {
+                        let fields = [
+                            ("verified_rootfs", seed.is_none()),
+                            ("kernel_sha256", k.is_none()),
+                            ("initrd_sha256", i.is_none()),
+                        ];
+                        let missing: Vec<_> = fields
+                            .into_iter()
+                            .filter_map(|(f, absent)| absent.then_some(f))
+                            .collect();
                         return Response::error(
                             "invalid_request",
-                            "VM launch requires verified_rootfs, kernel_sha256 and initrd_sha256",
-                        )
+                            format!("Missing {}", missing.join(", ")),
+                        );
                     }
                 };
                 self.launch_with_generation(
                     LaunchContext {
                         verified_rootfs,
-                        boot_hashes,
                         url: &url,
                         stream_session: &stream_session,
                         profile,
@@ -1504,7 +1509,6 @@ impl BrowserEngineAdapter {
     ) -> Response {
         self.launch_with_viewport(LaunchContext {
             verified_rootfs: None,
-            boot_hashes: None,
             url,
             stream_session,
             profile: BrowserProfileDescriptor {

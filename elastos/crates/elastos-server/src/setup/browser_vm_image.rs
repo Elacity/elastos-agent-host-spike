@@ -170,7 +170,7 @@ fn signed_image_receipt(entry: &VmImageEntry) -> Value {
 
 // Like AuthState's verified-file cache, use inode plus nanosecond change time:
 // a same-size rewrite with restored mtime still requires verification.
-use elastos_common::browser_vm_seed::{boot_path, BrowserVmSeedIdentity, FileIdentity};
+use elastos_common::browser_vm_seed::{BrowserVmSeedIdentity, FileIdentity};
 
 #[derive(Clone, PartialEq, Eq)]
 struct VerifiedSetKey {
@@ -277,15 +277,11 @@ fn verified_sets() -> &'static Mutex<VecDeque<VerifiedSet>> {
 
 /// Capture only identities whose bytes this process admitted. Alias links may
 /// select the verified target; changed target bytes require another admission.
-pub(crate) fn verified_launch_image(
+#[cfg(test)]
+pub(crate) fn verified_seed_identity(
     rootfs: &Path,
     platform: &str,
-) -> anyhow::Result<super::VerifiedBrowserImage> {
-    verified_launch_image_in(verified_sets(), rootfs, platform)
-}
-
-#[cfg(test)]
-fn verified_seed_identity(rootfs: &Path, platform: &str) -> anyhow::Result<BrowserVmSeedIdentity> {
+) -> anyhow::Result<BrowserVmSeedIdentity> {
     verified_seed_identity_in(verified_sets(), rootfs, platform)
 }
 
@@ -296,6 +292,13 @@ fn verified_seed_identity_in(
     platform: &str,
 ) -> anyhow::Result<BrowserVmSeedIdentity> {
     Ok(verified_launch_image_in(cache, rootfs, platform)?.0)
+}
+
+pub(crate) fn verified_launch_image(
+    rootfs: &Path,
+    platform: &str,
+) -> anyhow::Result<super::VerifiedBrowserImage> {
+    verified_launch_image_in(verified_sets(), rootfs, platform)
 }
 
 fn verified_launch_image_in(
@@ -320,10 +323,7 @@ fn verified_launch_image_in(
     let hashes = current
         .next()
         .context("Browser rootfs seed has no current Runtime admission; retry Browser open")?;
-    ensure!(
-        current.all(|other| other == hashes),
-        "conflicting Browser image admissions"
-    );
+    ensure!(current.all(|h| h == hashes), "Conflicting VM images");
     let [_, kernel, initrd] = hashes;
     Ok((identity, [kernel, initrd]))
 }
@@ -717,11 +717,20 @@ fn verify_legacy_with_cancel(
     // Existing source-home installations own these paths. Verify their bytes and
     // receipt in place; setup acquisition neither copies nor rewrites them.
     let image_aliases = aliases(platform);
+    let mut kernel = data.join(image_aliases[2].0);
+    if platform.starts_with("linux-")
+        && matches!(fs::symlink_metadata(&kernel), Err(err) if err.kind() == std::io::ErrorKind::NotFound)
+    {
+        // Source Home staged the guest kernel here before release image aliases.
+        // The receipt must still bind its bytes; an existing Browser alias wins,
+        // including a broken or corrupt alias that requires repair.
+        kernel = data.join("bin/vmlinux");
+    }
     let paths = [
         data.join(image_aliases[1].0),
         data.join(image_aliases[0].0),
-        boot_path(data, platform, "vmlinux"),
-        boot_path(data, platform, "initrd"),
+        kernel,
+        elastos_common::browser_vm_seed::boot_path(data, platform, "initrd"),
     ];
     verify_cached_payload(&paths, platform, "legacy", cancelled, || verify_payload_paths_with_cancel(&paths, platform, cancelled))
         .map(|_| ())

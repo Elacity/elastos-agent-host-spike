@@ -599,7 +599,6 @@ fn full_width_generation_omits_absent_viewport_from_private_vz_dispatch() {
     .unwrap();
     let context = LaunchContext {
         verified_rootfs: None,
-        boot_hashes: None,
         url: "https://glidefinance.io/",
         stream_session: &stream_receipt("adapter_ipc"),
         profile: test_browser_profile(),
@@ -766,7 +765,6 @@ fn exact_vz_did_not_act_settlement_survives_supervisor_failure() {
     .unwrap();
     let context = LaunchContext {
         verified_rootfs: None,
-        boot_hashes: None,
         url: "https://glidefinance.io/",
         stream_session: &stream_receipt("adapter_ipc"),
         profile: test_browser_profile(),
@@ -822,7 +820,6 @@ fn mismatched_vz_settlement_is_not_preserved() {
     .unwrap();
     let context = LaunchContext {
         verified_rootfs: None,
-        boot_hashes: None,
         url: "https://glidefinance.io/",
         stream_session: &stream_receipt("adapter_ipc"),
         profile: test_browser_profile(),
@@ -960,7 +957,6 @@ fn launch_rejects_invalid_browser_profile_descriptor() {
     assert_eq!(
         error_code(provider.launch_with_viewport(LaunchContext {
             verified_rootfs: None,
-            boot_hashes: None,
             url: "https://glidefinance.io/",
             stream_session: &stream_receipt("adapter_ipc"),
             profile,
@@ -981,7 +977,6 @@ fn launch_rejects_invalid_browser_profile_descriptor() {
     assert_eq!(
         error_code(provider.launch_with_viewport(LaunchContext {
             verified_rootfs: None,
-            boot_hashes: None,
             url: "https://glidefinance.io/",
             stream_session: &stream_receipt("adapter_ipc"),
             profile,
@@ -1006,7 +1001,6 @@ fn launch_rejects_unimplemented_product_display_modes() {
     assert_eq!(
         error_code(provider.launch_with_viewport(LaunchContext {
             verified_rootfs: None,
-            boot_hashes: None,
             url: "https://glidefinance.io/",
             stream_session: &stream_receipt("adapter_ipc"),
             profile: test_browser_profile(),
@@ -1031,7 +1025,6 @@ fn launch_rejects_mismatched_guarantee_level() {
     assert_eq!(
         error_code(provider.launch_with_viewport(LaunchContext {
             verified_rootfs: None,
-            boot_hashes: None,
             url: "https://glidefinance.io/",
             stream_session: &stream_receipt("adapter_ipc"),
             profile: test_browser_profile(),
@@ -1158,7 +1151,6 @@ fn launch_can_select_configured_adapter_id() {
 
     let response = serde_json::to_value(provider.launch_with_viewport(LaunchContext {
         verified_rootfs: None,
-        boot_hashes: None,
         url: "https://ela.city/",
         stream_session: &stream_receipt("adapter_ipc"),
         profile: test_browser_profile(),
@@ -1211,7 +1203,6 @@ fn launch_rejects_unknown_or_unsafe_adapter_id() {
     assert_eq!(
         error_code(provider.launch_with_viewport(LaunchContext {
             verified_rootfs: None,
-            boot_hashes: None,
             url: "https://ela.city/",
             stream_session: &stream_receipt("adapter_ipc"),
             profile: test_browser_profile(),
@@ -1228,7 +1219,6 @@ fn launch_rejects_unknown_or_unsafe_adapter_id() {
     assert_eq!(
         error_code(provider.launch_with_viewport(LaunchContext {
             verified_rootfs: None,
-            boot_hashes: None,
             url: "https://ela.city/",
             stream_session: &stream_receipt("adapter_ipc"),
             profile: test_browser_profile(),
@@ -1391,8 +1381,10 @@ fn supervisor_launch_preserves_typed_resources_in_use_failure() {
 
     let stream = stream_receipt("adapter_ipc");
     let response = serde_json::to_value(provider.launch_with_viewport(LaunchContext {
-        boot_hashes: Some(["a".repeat(64), "b".repeat(64)]),
-        verified_rootfs: Some(json!({"fixture": "process-admitted-seed"})),
+        verified_rootfs: Some((
+            json!({"fixture": "process-admitted-seed"}),
+            ["a".repeat(64), "b".repeat(64)],
+        )),
         url: "https://glidefinance.io/",
         stream_session: &stream,
         profile: test_browser_profile(),
@@ -1439,7 +1431,6 @@ fn native_adapter_can_declare_webrtc_display_mode() {
 
     let response = serde_json::to_value(provider.launch_with_viewport(LaunchContext {
         verified_rootfs: None,
-        boot_hashes: None,
         url: "https://glidefinance.io/",
         stream_session: &stream_receipt("adapter_ipc"),
         profile: test_browser_profile(),
@@ -1486,7 +1477,6 @@ fn webrtc_proof_surface_cannot_advertise_audio() {
     assert_eq!(
         error_code(provider.launch_with_viewport(LaunchContext {
             verified_rootfs: None,
-            boot_hashes: None,
             url: "https://youtube.com/",
             stream_session: &stream_receipt("adapter_ipc"),
             profile: test_browser_profile(),
@@ -1522,7 +1512,6 @@ fn webrtc_product_compositor_can_advertise_audio() {
 
     let response = serde_json::to_value(provider.launch_with_viewport(LaunchContext {
         verified_rootfs: None,
-        boot_hashes: None,
         url: "https://youtube.com/",
         stream_session: &stream_receipt("adapter_ipc"),
         profile: test_browser_profile(),
@@ -1569,7 +1558,6 @@ fn supervisor_launch_registers_page_scoped_control_session() {
 
     let response = serde_json::to_value(provider.launch_with_viewport(LaunchContext {
         verified_rootfs: None,
-        boot_hashes: None,
         url: "https://ela.city/",
         stream_session: &stream_receipt("adapter_ipc"),
         profile: test_browser_profile(),
@@ -1668,7 +1656,6 @@ fn launch_fails_closed_when_session_capacity_is_full() {
 
     let first = serde_json::to_value(provider.launch_with_viewport(LaunchContext {
         verified_rootfs: None,
-        boot_hashes: None,
         url: "https://ela.city/",
         stream_session: &stream_receipt("adapter_ipc"),
         profile: test_browser_profile(),
@@ -1691,7 +1678,6 @@ fn launch_fails_closed_when_session_capacity_is_full() {
     assert_eq!(
         error_code(provider.launch_with_viewport(LaunchContext {
             verified_rootfs: None,
-            boot_hashes: None,
             url: "https://glidefinance.io/",
             stream_session: &stream_receipt("adapter_ipc"),
             profile: test_browser_profile(),
@@ -1870,7 +1856,6 @@ fn launch_reaps_stale_isolated_vm_session_before_capacity_check() {
 
     let response = serde_json::to_value(provider.launch_with_viewport(LaunchContext {
         verified_rootfs: None,
-        boot_hashes: None,
         url: "https://ela.city/",
         stream_session: &stream_receipt("adapter_ipc"),
         profile: test_browser_profile(),
@@ -3702,7 +3687,6 @@ fn hosted_remote_browser_can_declare_product_compositor() {
 
     let response = serde_json::to_value(provider.launch_with_viewport(LaunchContext {
         verified_rootfs: None,
-        boot_hashes: None,
         url: "https://example.com/",
         stream_session: &stream_receipt("adapter_ipc"),
         profile: test_browser_profile(),
@@ -3746,7 +3730,6 @@ fn native_adapter_can_declare_native_surface_display_mode() {
 
     let response = serde_json::to_value(provider.launch_with_viewport(LaunchContext {
         verified_rootfs: None,
-        boot_hashes: None,
         url: "https://glidefinance.io/",
         stream_session: &stream_receipt("adapter_ipc"),
         profile: test_browser_profile(),
@@ -3929,24 +3912,23 @@ fn vm_launch_request(vz: bool) -> Value {
 #[test]
 fn omitted_boot_hashes_decode_as_absent() {
     let request = decode_request(&vm_launch_request(true).to_string()).unwrap();
-    assert!(matches!(
-        request,
-        Request::Launch {
-            kernel_sha256: None,
-            initrd_sha256: None,
-            ..
-        }
-    ));
+    let result = BrowserEngineAdapter::new().handle(request);
+    assert_eq!(
+        serde_json::to_value(result).unwrap()["message"],
+        "Missing verified_rootfs, kernel_sha256, initrd_sha256"
+    );
 }
 
 #[test]
 fn non_vm_launch_still_reaches_adapter_selection_without_boot_hashes() {
     let mut launch = vm_launch_request(false);
-    let mut adapter = BrowserEngineAdapter::new();
     for level in ["mechanism_microvm", "operator_rbi"] {
         launch["guarantee_level"] = json!(level);
         let decoded = decode_request(&launch.to_string()).unwrap();
-        assert_eq!(error_code(adapter.handle(decoded)), "engine_unavailable");
+        assert_eq!(
+            error_code(BrowserEngineAdapter::new().handle(decoded)),
+            "engine_unavailable"
+        );
     }
 }
 
@@ -3956,41 +3938,42 @@ fn admitted_boot_image_decodes() {
     let mut launch = vm_launch_request(true);
     let mut adapter = BrowserEngineAdapter::new();
     let keys = ["verified_rootfs", "kernel_sha256", "initrd_sha256"];
-    let seed = BrowserVmSeedIdentity::read(&std::env::current_exe().unwrap()).unwrap();
     decode_request(&launch.to_string()).unwrap();
-    launch[keys[0]] = json!(seed);
+    launch[keys[0]] =
+        json!(BrowserVmSeedIdentity::read(&std::env::current_exe().unwrap()).unwrap());
     launch[keys[1]] = json!(hex::encode(Sha256::digest(b"kernel")));
     launch[keys[2]] = json!(hex::encode(Sha256::digest(b"initrd")));
     assert!(decode_request(&launch.to_string()).is_ok());
-    for missing in [&keys[..], &keys[1..], &keys[1..2], &keys[2..], &keys[..1]] {
-        let mut bad = launch.clone();
-        for key in missing {
-            bad.as_object_mut().unwrap().remove(*key);
-        }
-        let result = adapter.handle(decode_request(&bad.to_string()).unwrap());
-        let error = serde_json::to_value(result).unwrap();
-        assert_eq!(error["code"], "invalid_request");
-        for key in missing {
-            assert!(error["message"].as_str().unwrap().contains(*key));
-        }
-    }
     let check = r#"test -z "$ELASTOS_BROWSER_ENGINE_REQUEST" && IFS= read -r line || exit 1
 for field in "$@"; do printf '%s' "$line" | grep -Fq "$field" || exit 2; done
 echo '{"schema":"elastos.browser.engine.launch-error/v1","code":"resources_in_use","message":"fixture"}' >&2
 exit 3"#;
     let fields = keys.map(|key| format!(r#""{key}":{}"#, launch[key]));
-    let config = json!({"adapters":[{"id":"browser-vm-product","kind":"chromium_microvm",
+    adapter.init(
+        json!({"adapters":[{"id":"browser-vm-product","kind":"chromium_microvm",
         "display_modes":["webrtc_remote_display"],"supervisor":{"program":"/bin/sh",
-        "args":["-c",check,"check",fields[0],fields[1],fields[2]]}}]});
-    adapter.init(config);
-    let response = adapter.handle(decode_request(&launch.to_string()).unwrap());
-    assert_eq!(error_code(response), "resources_in_use");
-    for field in keys {
-        for value in [Value::Null, json!("B".repeat(64))] {
+        "args":["-c",check,"check",fields[0],fields[1],fields[2]]}}]}),
+    );
+    let mut send = |body: &Value| adapter.handle(decode_request(&body.to_string()).unwrap());
+    assert_eq!(error_code(send(&launch)), "resources_in_use");
+    for mask in 1..8 {
+        let fields: Vec<_> = (0..3)
+            .filter(|i| mask & (1 << i) != 0)
+            .map(|i| keys[i])
+            .collect();
+        for value in [None, Some(Value::Null), Some(json!("B".repeat(64)))] {
             let mut bad = launch.clone();
-            bad[field] = value;
-            let response = adapter.handle(decode_request(&bad.to_string()).unwrap());
-            assert_eq!(error_code(response), "invalid_request", "{field}");
+            for &key in &fields {
+                bad.as_object_mut().unwrap().remove(key);
+                if let Some(v) = &value {
+                    bad[key] = v.clone();
+                }
+            }
+            let error = serde_json::to_value(send(&bad)).unwrap();
+            assert_eq!(error["code"], "invalid_request", "{fields:?}");
+            if value.as_ref().is_none_or(Value::is_null) {
+                assert_eq!(error["message"], format!("Missing {}", fields.join(", ")));
+            }
         }
     }
 }

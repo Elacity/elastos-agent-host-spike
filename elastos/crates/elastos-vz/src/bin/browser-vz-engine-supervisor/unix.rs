@@ -196,7 +196,7 @@ async fn main() {
         return;
     }
     init_tracing();
-    if let Err(error) = run().await {
+    if let Err(error) = run(read_open_request, host_supported, preflight_vz_launch).await {
         emit_stderr_line(&error);
         process::exit(1);
     }
@@ -782,7 +782,11 @@ fn emit_stderr_line(line: &str) {
     let _ = writeln!(std::io::stderr().lock(), "{line}");
 }
 
-async fn run() -> Result<(), String> {
+async fn run(
+    read_open_request: impl FnOnce() -> Result<(Value, bool), String>,
+    host_supported: fn() -> bool,
+    preflight_vz_launch: impl FnOnce(&LaunchPaths, &VzTransportLaunch, bool) -> Result<(), String>,
+) -> Result<(), String> {
     trace_stage("read_request", "");
     let (request, request_from_stdin) = read_open_request().map_err(unbound_launch_error)?;
     let launch = request
@@ -812,7 +816,7 @@ async fn run() -> Result<(), String> {
     let cancel = signals.clone();
     let image = launch.clone();
     let paths = tokio::task::spawn_blocking(move || {
-        LaunchPaths::from_env(&image, || cancel.cancellation_requested())
+        LaunchPaths::from_env_with_cancel(&image, || cancel.cancellation_requested())
     }).await.map_err(|e| refuse(e.to_string()))?.map_err(refuse)?;
     trace_stage(
         "resolved_paths",
@@ -883,10 +887,10 @@ async fn run() -> Result<(), String> {
         &owner.transport,
         &mut owner.acquired_paths,
     ));
-    let mut staged = owner.paths.clone();
+    let staged = owner.paths.clone();
     let cancel = signals.clone();
     owner.paths = post_effect_try!(tokio::task::spawn_blocking(move || {
-        staged.stage_boot_files(|| cancel.cancellation_requested()).map(|()| staged)
+        staged.stage_boot_files(|| cancel.cancellation_requested())
     }).await.unwrap_or_else(|e| Err(e.to_string())));
     post_effect_try!(fs::create_dir_all(&owner.paths.state_dir));
     keep_launch_trace(&owner.paths.state_dir);
@@ -963,6 +967,8 @@ async fn run() -> Result<(), String> {
     );
     trace_stage("provider_init_done", "");
 
+    #[cfg(test)]
+    trace_stage("build_vm_config", "");
     let mut vm_config = VmConfig {
         vm_id: post_effect_try!(browser_vm_id(&owner.transport)),
         kernel_path: owner.paths.kernel_path.clone(),
@@ -2378,7 +2384,7 @@ fn check_boot_file(
     if !meta.is_file() || meta.len() == 0 {
         return Err(Error::other("expected a nonempty regular file"));
     }
-    let mut output = if let Some(path) = destination {
+    let mut output = destination.map(|path| {
         let file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
         let mut stats = std::mem::MaybeUninit::uninit();
         // SAFETY: fstatvfs initializes stats on success for the open session file.
@@ -2388,22 +2394,16 @@ fn check_boot_file(
         let stats = unsafe { stats.assume_init() };
         let available = u128::from(stats.f_bavail) * u128::from(stats.f_frsize);
         elastos_common::require_free_space(available, meta.len().into()).map_err(Error::other)?;
-        Some(file)
-    } else {
-        None
-    };
+        Ok(file)
+    }).transpose()?;
     let mut hash = Sha256::new();
     let mut buffer = [0; 65536];
     let mut reader = input.take(meta.len());
     while reader.limit() > 0 {
-        if cancelled() {
-            return Err(Error::other("Browser VZ startup cancelled"));
-        }
+        if cancelled() { return Err(Error::other("Browser VZ startup cancelled")); }
         let n = reader.limit().min(buffer.len() as u64) as usize;
         reader.read_exact(&mut buffer[..n])?;
-        if let Some(file) = &mut output {
-            file.write_all(&buffer[..n])?;
-        }
+        if let Some(file) = &mut output { file.write_all(&buffer[..n])?; }
         hash.update(&buffer[..n]);
     }
     if hex_encode(&hash.finalize()) != expected {
@@ -2413,37 +2413,25 @@ fn check_boot_file(
 }
 
 impl LaunchPaths {
-    fn boot_hashes(launch: &Value, kernel: &Path, ram: Option<&Path>, cancelled: impl Fn() -> bool)
-        -> Result<[String; 2], String>
-    {
-        let verify = |field: &str, path: &Path| {
-            let hash = launch[field]
-                .as_str()
-                .filter(|v| v.len() == 64)
-                .filter(|v| v.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
-                .ok_or_else(|| format!("missing or invalid {field}"))?;
-            check_boot_file(path, hash, None, &cancelled).map_err(|e| format!("{field}: {e}"))?;
-            Ok::<_, String>(hash.to_owned())
-        };
-        let ram = ram.ok_or("missing initrd_sha256 input")?;
-        Ok([verify("kernel_sha256", kernel)?, verify("initrd_sha256", ram)?])
+    #[cfg(test)]
+    fn from_env(launch: &Value) -> Result<Self, String> {
+        Self::from_env_with_cancel(launch, || false)
     }
 
-    fn stage_boot_files(&mut self, cancelled: impl Fn() -> bool) -> Result<(), String> {
+    fn stage_boot_files(mut self, cancelled: impl Fn() -> bool) -> Result<Self, String> {
         let kernel = self.session_dir.join("vmlinux");
         let initrd = self.session_dir.join("initrd");
         let ram = self.initramfs_path.as_ref().ok_or("missing initrd_sha256 input")?;
-        let [kernel_hash, initrd_hash] = &self.boot_hashes;
-        check_boot_file(&self.kernel_path, kernel_hash, Some(&kernel), &cancelled)
+        check_boot_file(&self.kernel_path, &self.boot_hashes[0], Some(&kernel), &cancelled)
             .map_err(|e| format!("kernel_sha256: {e}"))?;
-        check_boot_file(ram, initrd_hash, Some(&initrd), &cancelled)
+        check_boot_file(ram, &self.boot_hashes[1], Some(&initrd), &cancelled)
             .map_err(|e| format!("initrd_sha256: {e}"))?;
         self.kernel_path = kernel;
         self.initramfs_path = Some(initrd);
-        Ok(())
+        Ok(self)
     }
 
-    fn from_env(launch: &Value, cancelled: impl Fn() -> bool) -> Result<Self, String> {
+    fn from_env_with_cancel(launch: &Value, cancelled: impl Fn() -> bool) -> Result<Self, String> {
         let data_dir = browser_data_dir();
         let boot = |file| elastos_common::browser_vm_seed::boot_path(&data_dir, std::env::consts::OS, file);
         let kernel_path = env_path("ELASTOS_BROWSER_VM_KERNEL").unwrap_or_else(|| boot("vmlinux"));
@@ -2491,8 +2479,15 @@ impl LaunchPaths {
                 ));
             }
         }
+        let verify = |field: &str, path: &Path| {
+            let hash = launch[field].as_str().filter(|s| s.len() == 64 && s.bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))).ok_or_else(|| format!("missing or invalid {field}"))?;
+            check_boot_file(path, hash, None, &cancelled).map_err(|e| format!("{field}: {e}"))?;
+            Ok::<_, String>(hash.to_owned())
+        };
+        let ram = initramfs_path.as_deref().ok_or("missing initrd_sha256 input")?;
         Ok(Self {
-            boot_hashes: Self::boot_hashes(launch, &kernel_path, initramfs_path.as_deref(), cancelled)?,
+            boot_hashes: [verify("kernel_sha256", &kernel_path)?, verify("initrd_sha256", ram)?],
             verified_rootfs: Some(
                 serde_json::from_value(
                     launch
@@ -6240,51 +6235,102 @@ mod tests {
         VzLaunchOwner::new(VzLaunchIdentity::from_launch(&launch), paths, transport)
     }
 
-    #[test]
-    fn boot_files_are_checked_before_and_during_staging() {
+    fn with_boot_files(test: impl FnOnce(&Path, Value)) {
+        if std::env::var_os("G4_BOOT_CHILD").is_none() {
+            let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let out = Command::new(std::env::current_exe().unwrap()).env_clear().env("G4_BOOT_CHILD", "1")
+                .args(["--exact", thread::current().name().unwrap()]).output().unwrap();
+            let log = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && log.contains("1 passed"), "{log}");
+            return;
+        }
         let temp = tempfile::tempdir_in("/tmp").unwrap();
         let root = temp.path();
-        let mut paths = cleanup_owner_fixture(root).paths;
-        paths.initramfs_path = Some(root.join("ram"));
-        let inputs = [("kernel", "kernel_sha256"), ("ram", "initrd_sha256")];
-        let mut launch = json!({});
-        for (file, field) in inputs {
+        for (key, file) in [("DATA_DIR", ""), ("ROOT", "s"), ("SOCKET_ROOT", "c"),
+            ("KERNEL", "kernel"), ("INITRAMFS", "ram"), ("ROOTFS", "seed")] {
+            std::env::set_var(format!("ELASTOS_BROWSER_VM_{key}"), root.join(file));
+        }
+        let mut socket = root.join("ipc");
+        let listener = UnixListener::bind(&socket);
+        let pair;
+        if let Err(e) = &listener {
+            assert!(cfg!(target_os = "macos") && e.kind() == ErrorKind::PermissionDenied, "{e}");
+            pair = UnixStream::pair().unwrap();
+            socket = PathBuf::from(format!("/dev/fd/{}", pair.0.as_raw_fd()));
+        }
+        let mut transport = transport_fixture('a');
+        let authority = &mut transport.authority;
+        authority["egress"]["runtime_socket_path"] = json!(socket);
+        authority.as_object_mut().unwrap().remove("binding_hash");
+        authority["binding_hash"] = json!(sha256_label(&canonical_json_bytes(authority).unwrap()));
+        transport.secret["binding_hash"] = authority["binding_hash"].clone();
+        let mut launch = launch_for_transport(&transport);
+        for (file, field) in [("kernel", "kernel_sha256"), ("ram", "initrd_sha256")] {
             fs::write(root.join(file), file).unwrap();
             launch[field] = json!(format!("{:x}", Sha256::digest(file)));
         }
-        let check = |request: &Value, cancel| LaunchPaths::boot_hashes(
-            request, &paths.kernel_path, paths.initramfs_path.as_deref(), || cancel);
-        assert!(check(&launch, true).unwrap_err().contains("cancelled"));
-        assert!(check(&json!({}), false).unwrap_err().contains("kernel_sha256"));
-        for (_, field) in inputs {
-            for value in [Value::Null, json!("0".repeat(64)), json!("A".repeat(64)), json!("0".repeat(63))] {
+        let seed = root.join("seed");
+        fs::write(&seed, "seed").unwrap();
+        launch["verified_rootfs"] = json!(elastos_common::browser_vm_seed::BrowserVmSeedIdentity::read(&seed).unwrap());
+        test(root, launch);
+    }
+
+    #[test]
+    fn boot_files_require_matching_launch_digests() {
+        with_boot_files(|_, launch| {
+            LaunchPaths::from_env(&launch).expect("valid boot fixture");
+            let reject = |bad: &Value, field: &str| {
+                assert!(LaunchPaths::from_env(bad).err().is_some_and(|e| e.contains(field)), "{field}");
+            };
+            let mut neither = launch.clone();
+            for field in ["kernel_sha256", "initrd_sha256"] {
                 let mut bad = launch.clone();
-                bad[field] = value;
-                assert!(check(&bad, false).unwrap_err().contains(field));
+                for value in [json!("0".repeat(64)), Value::Null, json!("A".repeat(64)), json!("0".repeat(63))] {
+                    bad[field] = value;
+                    reject(&bad, field);
+                }
+                bad.as_object_mut().unwrap().remove(field);
+                reject(&bad, field);
+                neither.as_object_mut().unwrap().remove(field);
             }
-        }
-        paths.boot_hashes = check(&launch, false).unwrap();
-        assert!(LaunchPaths::boot_hashes(&launch, &paths.kernel_path, None, || false)
-            .unwrap_err().contains("initrd_sha256"));
-        for swap in inputs.map(Some).into_iter().chain([None]) {
+            reject(&neither, "kernel_sha256");
+            std::env::remove_var("ELASTOS_BROWSER_VM_INITRAMFS");
+            reject(&launch, "initrd_sha256");
+        });
+    }
+
+    #[test]
+    fn boot_files_are_checked_before_and_during_staging() {
+        with_boot_files(|root, launch| {
+            let error = LaunchPaths::from_env_with_cancel(&launch, || true).unwrap_err();
+            assert!(error.contains("cancelled"), "{error}");
+            let paths = LaunchPaths::from_env(&launch).unwrap();
+            for (file, field) in [("kernel", "kernel_sha256"), ("ram", "initrd_sha256")] {
+                fs::write(root.join("replacement"), "changed").unwrap();
+                let swap = |_: &LaunchPaths, _: &VzTransportLaunch, _|
+                    fs::rename(root.join("replacement"), root.join(file)).map_err(|e| e.to_string());
+                let request = || Ok((json!({"launch_request":launch}), true));
+                let result = tokio::runtime::Runtime::new().unwrap().block_on(run(request, || true, swap));
+                let report: Value = serde_json::from_str(&result.unwrap_err()).unwrap();
+                assert_eq!(report["message"], format!("{field}: digest mismatch"));
+                assert_eq!(report["state"], "terminal_post_effect_cleanup");
+                assert_eq!(report["effects"]["vm"], false);
+                assert!(!paths.session_dir.exists() && !paths.state_dir.exists());
+                let trace = LAUNCH_TRACE.lock().unwrap().pending.join("\n");
+                assert!(!trace.contains("build_vm_config") && !trace.contains("load_vm_start"));
+                fs::write(root.join(file), file).unwrap();
+            }
             let mut owned = AcquiredLaunchPaths::default();
             create_owned_launch_paths(&paths, &transport_fixture('a'), &mut owned).unwrap();
-            if let Some((file, field)) = swap {
-                fs::write(root.join("replacement"), "changed").unwrap();
-                fs::rename(root.join("replacement"), root.join(file)).unwrap();
-                assert!(paths.stage_boot_files(|| false).unwrap_err().contains(field));
-                fs::write(root.join(file), file).unwrap();
-            } else {
-                paths.stage_boot_files(|| false).unwrap();
-                let ram = paths.initramfs_path.as_ref().unwrap();
-                for (file, copy) in [("kernel", &paths.kernel_path), ("ram", ram)] {
-                    fs::write(root.join(file), "changed").unwrap();
-                    assert_eq!(fs::read_to_string(copy).unwrap(), file);
-                    assert_eq!(fs::metadata(copy).unwrap().mode() & 0o777, 0o600);
-                }
+            let paths = paths.stage_boot_files(|| false).unwrap();
+            let ram = paths.initramfs_path.as_ref().unwrap();
+            for (file, copy) in [("kernel", &paths.kernel_path), ("ram", ram)] {
+                fs::write(root.join(file), "changed").unwrap();
+                assert_eq!(fs::read_to_string(copy).unwrap(), file);
+                assert_eq!(fs::metadata(copy).unwrap().mode() & 0o777, 0o600);
             }
             assert!(remove_owned_launch_paths(&paths, &owned).session_directory);
-        }
+        });
     }
 
     #[tokio::test]
