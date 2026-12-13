@@ -2469,6 +2469,7 @@ mod tests {
             ("localhost-provider", "localhost://*"),
             ("did-provider", "elastos://did/*"),
             ("object-provider", "elastos://object/*"),
+            ("model-provider", "elastos://model/*"),
         ] {
             let path = bin_dir.join(name);
             std::fs::write(&path, script).unwrap();
@@ -2484,6 +2485,9 @@ mod tests {
                 "did-provider" => include_str!("../../../../capsules/did-provider/capsule.json"),
                 "object-provider" => {
                     include_str!("../../../../capsules/object-provider/capsule.json")
+                }
+                "model-provider" => {
+                    include_str!("../../../../capsules/model-provider/capsule.json")
                 }
                 _ => unreachable!(),
             })
@@ -2649,6 +2653,55 @@ mod tests {
                 "{name} copied into the child keeps its execute bit"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signed_home_child_leaves_model_repair_to_the_gateway() {
+        use crate::binaries::{resolve_verified_native_provider_binary, AdmittedProvider};
+
+        const NAME: &str = "model-provider";
+        const PROBE: &str = "ELASTOS_TEST_MODEL_REPAIR_CHILD";
+        if let Some(child) = std::env::var_os(PROBE) {
+            let data = crate::sources::default_data_dir();
+            assert_eq!(data, PathBuf::from(child));
+            // The signed capsule is visible through the shared bin directory.
+            // Starting it here would give the repair journey a second provider.
+            assert!(AdmittedProvider::admit(&data, NAME).unwrap().is_some());
+            assert!(
+                resolve_verified_native_provider_binary(NAME)
+                    .unwrap()
+                    .is_none(),
+                "the managed child selected a second model provider"
+            );
+            assert!(
+                resolve_verified_native_provider_binary("localhost-provider")
+                    .unwrap()
+                    .is_some()
+            );
+            start_signed_provider(&data, "localhost-provider");
+            return;
+        }
+
+        let parent = sign_managed_provider_home();
+        let child = sync_managed_child(&parent.data);
+        let home = managed_runtime_child_home_dir(&parent.data, RUNTIME_KIND_MANAGED_HOME);
+        start_signed_provider(&parent.data, NAME);
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(PROBE, &child)
+            .env("HOME", &home)
+            .env("XDG_DATA_HOME", managed_runtime_child_xdg_data_home(&home))
+            .env("ELASTOS_ALLOW_SUBORDINATE_RUNTIME_HOST", "1")
+            .env("ELASTOS_CAPSULE_BIN_DIR", parent.data.join("bin"))
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success() && child.join(".localhost-provider.started").is_file(),
+            "{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
     }
 
     /// `object-provider` is a native provider the primary Runtime starts. The

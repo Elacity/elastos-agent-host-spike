@@ -13171,6 +13171,35 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn installed_source_engine_is_reused_during_model_repair_without_a_release_path() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut manifest, data, bundle) = unix_engine_identity_fixture(root.path());
+        let platform = detect_platform();
+        let info = manifest
+            .external
+            .get_mut("llama-server")
+            .unwrap()
+            .platforms
+            .get_mut(&platform)
+            .unwrap();
+        info.strategy = Some("source-build".into());
+        info.url = None;
+        assert!(info.release_path.is_none());
+        let info = &manifest.external["llama-server"].platforms[&platform];
+        write_cache_metadata(&manifest, Some(info), &platform, "llama-server", &bundle).unwrap();
+        let bytes = serde_json::to_vec(&manifest).unwrap();
+        let expected = bundle.canonicalize().unwrap().join("llama-server");
+        let first = ensure_local_model_engine(&data, &bytes).await.unwrap();
+        let next = ensure_local_model_engine(&data, &bytes).await.unwrap();
+        restore_engine_tree_for_cleanup(&data);
+        assert_eq!(first.path, expected);
+        assert!(
+            first == next,
+            "switching models must reuse the verified engine"
+        );
+    }
+
+    #[tokio::test]
     async fn missing_source_engine_refuses_immediately_without_a_release_path() {
         let root = tempfile::tempdir().unwrap();
         let platform = detect_platform();
