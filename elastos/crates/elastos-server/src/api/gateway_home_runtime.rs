@@ -1518,21 +1518,20 @@ pub(super) fn wallet_connector_label(name: &str) -> &'static str {
     }
 }
 
-pub(super) fn wallet_connector_evm_chains() -> serde_json::Value {
-    serde_json::json!([
-        {
+// Capsule configuration exposes only the fields needed to display each chain.
+pub(super) fn wallet_connector_evm_chains() -> [serde_json::Value; 2] {
+    [
+        serde_json::json!({
             "chainId": "0x14",
             "chainName": "Elastos Smart Chain",
             "nativeCurrency": {"name": "ELA", "symbol": "ELA", "decimals": 18},
-            "rpcUrls": ["https://api.elastos.io/esc"],
-        },
-        {
+        }),
+        serde_json::json!({
             "chainId": "0x2105",
             "chainName": "Base",
             "nativeCurrency": {"name": "Ether", "symbol": "ETH", "decimals": 18},
-            "rpcUrls": ["https://mainnet.base.org"],
-        },
-    ])
+        }),
+    ]
 }
 
 pub(super) fn app_shell_title(name: &str) -> String {
