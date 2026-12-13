@@ -123,6 +123,8 @@ use managed_tests::derive_protected_content_runtime_issuer;
 fn chain_provider_bridge_config_without_protected_network(
     runtime_operation_issuer: &elastos_protected_content_contracts::RuntimeOperationIssuerKeyV1,
 ) -> provider::BridgeProviderConfig {
+    #[cfg(all(test, unix))]
+    managed_tests::observe_chain_issuer(runtime_operation_issuer);
     provider::BridgeProviderConfig {
         extra: serde_json::json!({
             "protected_content_runtime_issuer": format!(
