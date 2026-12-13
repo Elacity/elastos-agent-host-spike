@@ -5628,7 +5628,8 @@ fn cancel_before_start_starts_no_engine() {
 /// Task 045: `run` with a pinned stand-in `wasmtime` whose module run `exec`s
 /// `/bin/sleep 600` (under the module path as its `argv[0]`, so `pgrep -f
 /// <work root>` finds it) and a [`counting`] `wasmer`. The test cancels once
-/// the `wasmtime` process is live ([`cancel_once_live`]): the answer is
+/// `wasmtime` marks the module started and its process is live (within
+/// [`LIVE_WAIT`], via [`cancel_once_live`]): the answer is
 /// `TwoEngineRefusal::Engine` with `Cancelled` for `wasmtime`, within 5 s;
 /// `wasmer` was asked `--version` once but never started for a module run;
 /// the census finds nothing under the work root.
@@ -5636,16 +5637,14 @@ fn cancel_before_start_starts_no_engine() {
 fn run_cancelled_during_wasmtime_never_starts_wasmer() {
     let tmp = TempDir::new("run45-two");
     let root = canonical(&tmp);
-    // Each attempt owns its counters, markers, scratch root and control.
-    // Check only the fixture returned with the live-cancel answer.
-    let (result, after_cancel, (engines, wasmtime, wasmer, work)) = cancel_once_live(
+    let engines = work_root(&root, "engines");
+    let (result, after_cancel, (wasmtime, wasmer, work)) = cancel_once_live(
         |attempt| {
-            let attempt_root = work_root(&root, &format!("attempt-{attempt}"));
+            assert_eq!(attempt, 0, "wasmtime finished before cancellation");
             let signed = signed_fixture();
-            let engines = work_root(&attempt_root, "engines");
             let wasmtime = marked(&engines, "wasmtime", SLEEP_AS_MODULE);
             let wasmer = counting(&engines, "wasmer");
-            let work = work_root(&attempt_root, "work");
+            let work = work_root(&root, "work");
             let control = RunControl::new(CANCEL_TEST_BUDGET);
             let handle = control.cancel_handle();
             let (run_wasmtime, run_wasmer, run_work) =
@@ -5656,14 +5655,16 @@ fn run_cancelled_during_wasmtime_never_starts_wasmer() {
                     ..input(&signed, &run_wasmtime, &run_wasmer, &run_work)
                 })
             };
-            (
-                work.clone(),
-                handle,
-                call,
-                (engines, wasmtime, wasmer, work),
-            )
+            (work.clone(), handle, call, (wasmtime, wasmer, work))
         },
-        live_processes,
+        |work| {
+            // The shell is visible to pgrep before it enters the module body.
+            if started(&engines, "wasmtime") {
+                live_processes(work)
+            } else {
+                Ok(Vec::new())
+            }
+        },
     );
     let refusal = match two_refused(result) {
         TwoEngineRefusal::Engine(refusal) => refusal,
