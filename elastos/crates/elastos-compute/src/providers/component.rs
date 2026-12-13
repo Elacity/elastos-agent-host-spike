@@ -923,29 +923,35 @@ impl ComponentProvider {
         ) {
             return Err(why);
         }
+        use crate::providers::bus2_ui::ControlKind;
         use v2::elastos::bus::types::Event;
-        let event = match input {
-            FrameInput::Press => Event::Pressed(action.to_owned()),
-            FrameInput::Submit(text) => Event::TextSubmitted((action.to_owned(), text.to_owned())),
-            FrameInput::Change(value) => match control.and_then(|(_, _, choice)| choice) {
-                Some(Choice::Toggle(_)) => Event::ToggleChanged((
-                    action.to_owned(),
+        let action = action.to_owned();
+        let event = match (input, control.map(|(_, _, kind)| kind)) {
+            (FrameInput::Press, Some(ControlKind::Tab)) => Event::TabSelected(action.clone()),
+            (FrameInput::Press, Some(ControlKind::Confirm)) => Event::Confirmed(action.clone()),
+            (FrameInput::Press, Some(ControlKind::Press)) => Event::Pressed(action.clone()),
+            (FrameInput::Submit(text), Some(ControlKind::Submit)) => {
+                Event::TextSubmitted((action.clone(), text.to_owned()))
+            }
+            (FrameInput::Change(value), Some(ControlKind::Change(state))) => match state {
+                Choice::Toggle(_) => Event::ToggleChanged((
+                    action.clone(),
                     value.as_bool().ok_or("a toggle value must be a boolean")?,
                 )),
-                Some(Choice::Select { options, .. }) => {
+                Choice::Select { options, .. } => {
                     let option = value
                         .as_str()
                         .filter(|id| options.iter().any(|declared| declared == id))
                         .ok_or("the select does not declare this option")?;
-                    Event::SelectChanged((action.to_owned(), option.to_owned()))
+                    Event::SelectChanged((action.clone(), option.to_owned()))
                 }
-                None => return Err("the frame does not declare this action"),
             },
+            _ => return Err("the control is not declared"),
         };
         sender
             .send(event)
             .map_err(|_| "the guest event pipe is closed")?;
-        stored.pressed.insert(action.to_string());
+        stored.pressed.insert(action);
         Ok(())
     }
 
@@ -2136,7 +2142,9 @@ impl<D> StreamProducer<D> for V2EventFeed {
                     observed
                 } {
                     let input = match &event {
-                        Self::Item::Pressed(action) => Some((action.clone(), None)),
+                        Self::Item::Pressed(action)
+                        | Self::Item::TabSelected(action)
+                        | Self::Item::Confirmed(action) => Some((action.clone(), None)),
                         Self::Item::TextSubmitted((action, text)) => {
                             Some((action.clone(), Some(serde_json::json!(text))))
                         }
@@ -4273,7 +4281,7 @@ fn blank_named(frames: &Mutex<HashMap<String, StoredFrame>>, capsule_id: &str, g
 }
 
 fn host_block(block: v2::elastos::bus::ui::Block) -> crate::providers::bus2_ui::Block {
-    use crate::providers::bus2_ui::Block;
+    use crate::providers::bus2_ui::{Block, FrameControl, Tab};
     use v2::elastos::bus::ui::Block as Guest;
     match block {
         Guest::Heading((level, spans)) => Block::Heading {
@@ -4295,6 +4303,29 @@ fn host_block(block: v2::elastos::bus::ui::Block) -> crate::providers::bus2_ui::
             items: items.into_iter().map(host_item).collect(),
         },
         Guest::Choice(choice) => host_choice(choice),
+        Guest::Tabs(tabs) => Block::Tabs {
+            tabs: tabs
+                .into_iter()
+                .map(|tab| Tab {
+                    spans: tab.label.into_iter().map(host_span).collect(),
+                    content: tab.content.into_iter().map(host_span).collect(),
+                    selection: tab.selection.map(|control| FrameControl {
+                        action: control.action,
+                        grant: control.grant,
+                        disabled: false,
+                    }),
+                })
+                .collect(),
+        },
+        Guest::ModalConfirm(confirm) => Block::ModalConfirm {
+            spans: confirm.opener.label.into_iter().map(host_span).collect(),
+            prompt: confirm.prompt.into_iter().map(host_span).collect(),
+            control: FrameControl {
+                action: confirm.opener.action,
+                grant: confirm.opener.grant,
+                disabled: false,
+            },
+        },
         Guest::Composer(composer) => Block::Composer {
             action: composer.action,
             spans: composer.label.into_iter().map(host_span).collect(),
@@ -7178,6 +7209,76 @@ mod tests {
         assert!(
             matches!(rx.try_recv(), Ok(v2::elastos::bus::types::Event::Pressed(action)) if action == "save")
         );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn v2_widget_presses_use_declared_types_and_refuse_stale_or_repeated_input() {
+        use crate::providers::bus2_ui::{
+            accept_frame, encode_frame, FrameControl, Span, Tab, MAX_ANSWER_BYTES,
+        };
+        use v2::elastos::bus::types::Event;
+        let (provider, mut state, mut rx) = press_fixture().await;
+        let control = |action: &str| FrameControl {
+            action: action.into(),
+            grant: None,
+            disabled: false,
+        };
+        let label = |text: &str| vec![Span::Plain(text.into())];
+        let nodes = vec![
+            Block::Tabs {
+                tabs: vec![
+                    Tab {
+                        spans: label("Local"),
+                        content: label("First"),
+                        selection: None,
+                    },
+                    Tab {
+                        spans: label("Remote"),
+                        content: label("Second"),
+                        selection: Some(control("remote")),
+                    },
+                ],
+            },
+            Block::ModalConfirm {
+                spans: label("Remove"),
+                prompt: label("Remove note?"),
+                control: control("remove"),
+            },
+        ];
+        state.present_document(nodes.clone()).unwrap();
+        let app = state.capsule_id.clone();
+        let read = || provider.read_v2_frame(Some("person:a"), &app);
+        let previous = read().await.unwrap();
+        state.present_document(nodes).unwrap();
+        let frame = read().await.unwrap();
+        let wire = accept_frame(&encode_frame(&frame), MAX_ANSWER_BYTES).unwrap();
+        assert_eq!(wire.nodes[0]["tabs"][1]["action"], "remote");
+        assert_eq!(wire.nodes[1]["kind"], "modal-confirm");
+        let press = |revision, action: &'static str| {
+            provider.press_v2_frame(Some("person:a"), &state.capsule_id, revision, action)
+        };
+        assert_eq!(
+            press(previous.revision, "remove").await,
+            Err("the frame revision is stale")
+        );
+        assert!(press(frame.revision, "local").await.is_err());
+        assert!(provider
+            .submit_v2_frame(
+                Some("person:a"),
+                &state.capsule_id,
+                frame.revision,
+                "remove",
+                "yes"
+            )
+            .await
+            .is_err());
+        assert!(rx.try_recv().is_err());
+        press(frame.revision, "remote").await.unwrap();
+        press(frame.revision, "remove").await.unwrap();
+        assert!(press(frame.revision, "remove").await.is_err());
+        assert!(matches!(rx.try_recv(), Ok(Event::TabSelected(action)) if action == "remote"));
+        assert!(matches!(rx.try_recv(), Ok(Event::Confirmed(action)) if action == "remove"));
         assert!(rx.try_recv().is_err());
     }
 

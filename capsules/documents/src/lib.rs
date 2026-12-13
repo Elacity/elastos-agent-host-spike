@@ -342,7 +342,11 @@ impl Room {
                 UiBlock::List((*ordered, out))
             }
             UiBlock::CodeBlock(text) => UiBlock::CodeBlock(self.text(text)),
-            UiBlock::Button(_) | UiBlock::Composer(_) | UiBlock::Choice(_) => {
+            UiBlock::Button(_)
+            | UiBlock::Composer(_)
+            | UiBlock::Choice(_)
+            | UiBlock::Tabs(_)
+            | UiBlock::ModalConfirm(_) => {
                 self.cut = true;
                 return None;
             }
@@ -408,6 +412,9 @@ fn as_nested(block: UiBlock) -> Nested {
         UiBlock::Button(v) => Nested::Button(v),
         UiBlock::Composer(v) => Nested::Composer(v),
         UiBlock::Choice(v) => Nested::Choice(v),
+        UiBlock::Tabs(_) | UiBlock::ModalConfirm(_) => {
+            unreachable!("Documents uses static nested blocks")
+        }
         UiBlock::Rule => Nested::Rule,
         UiBlock::Image(v) => Nested::Image(v),
     }
@@ -656,6 +663,9 @@ mod tests {
             }
             UiBlock::Choice(choice) => {
                 choice.control.action.len() + span_len(&choice.control.label)
+            }
+            UiBlock::Tabs(_) | UiBlock::ModalConfirm(_) => {
+                unreachable!("Documents only adds Outline and Document buttons")
             }
         }
     }
