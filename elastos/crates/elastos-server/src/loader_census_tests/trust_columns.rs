@@ -1292,10 +1292,7 @@ fn columns() -> Vec<TrustColumn> {
             "elastos-server/src/setup.rs",
             "verify_installed_component_start",
         ),
-        (
-            "elastos-server/src/setup.rs",
-            "checked_installed_component_start",
-        ),
+        ("elastos-server/src/setup.rs", "checked_native_snapshot"),
         ("elastos-server/src/binaries.rs", "admit_with_bin_dir"),
     ] {
         listed.push(TrustColumn {

@@ -95,7 +95,7 @@ fn rows() -> Vec<Row> {
             "elastos-runtime/src/provider/chain_resolver.rs",
             "restart_once",
             "ProviderBridge::spawn",
-            "native provider",
+            "native provider replacement after current release closure and authority check",
             "admitted rights+checked directory+bound executable",
             "P2-8",
             1,
@@ -1181,10 +1181,7 @@ fn rows() -> Vec<Row> {
             "elastos-server/src/setup.rs",
             "verify_installed_component_start",
         ),
-        (
-            "elastos-server/src/setup.rs",
-            "checked_installed_component_start",
-        ),
+        ("elastos-server/src/setup.rs", "checked_native_snapshot"),
         ("elastos-server/src/binaries.rs", "admit_with_bin_dir"),
     ] {
         listed.push(row(
@@ -1896,6 +1893,11 @@ fn binds() -> Vec<Bind> {
     });
     for (function, needle) in [
         (
+            "checked_installed_component_start",
+            "checked_native_snapshot(",
+        ),
+        ("check_chain_restart", "checked_native_snapshot("),
+        (
             "admit_installed_release_capsule",
             "judge_installed_closure(",
         ),
@@ -2169,7 +2171,7 @@ fn each_bound_needle_stripped_from_a_copy_makes_the_binder_refuse() {
     let binds = binds();
     assert_eq!(
         binds.len(),
-        72,
+        74,
         "a bound row or needle was added or dropped"
     );
     for bind in &binds {

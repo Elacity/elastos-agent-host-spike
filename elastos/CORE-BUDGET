@@ -315,4 +315,7 @@
 # #2103: Native admission and missing-engine handling live in elastos-server and the CI fixture. scripts/core-size.py measured 18197 (+0).
 # CORE-1 G3a checks native provider plans in elastos-server and reuses Runtime's
 # existing spawn check. scripts/core-size.py measured 18197 (+0).
-18197
+# CORE-1 G3b adds 56 lines to recheck the chain release outside the restart
+# lock, compare the original pin and return the first admission refusal.
+# Measured with scripts/core-size.py (18197 -> 18253).
+18253
