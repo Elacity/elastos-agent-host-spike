@@ -320,4 +320,5 @@
 # +0: CORE-3 control writes and v2 Message delivery live in the worker and compute crates.
 # +0: CORE-3 synchronous Bus v1 imports use the compute and worker crates.
 # +0: CORE-3 v2 approval waits and metadata use the compute and worker crates.
+# +0: CORE-3 Home polls Bus calls and pipe writes in the server. The common codec reserves reply sequences.
 18228

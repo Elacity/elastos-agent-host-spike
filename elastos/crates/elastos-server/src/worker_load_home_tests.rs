@@ -366,6 +366,7 @@ impl crate::runtime::tests::ResidentFixture<'_> {
                     .map_err(|e| ElastosError::Compute(e.to_string()))?;
                 child.set(pid).expect("only one child per handle");
                 let run = Resident {
+                    bus: None,
                     manifest,
                     ready,
                     stop,
@@ -728,5 +729,146 @@ async fn cancelled_worker_writes_one_stop_and_freezes_limit_before_reap() -> Res
     b.await?;
     assert_eq!(peer.read(&mut [0]).await?, 0, "second Stop frame");
     assert!(order.ended_by_runtime_limit());
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn bus_stop_overtakes_held_reply() -> Result<()> {
+    use elastos_common::worker_load::Event::{Ended, GuestReady};
+    let cases = "answer held before unwritten partial timeout exit stream";
+    for case in cases.split_whitespace() {
+        let before = matches!(case, "before" | "unwritten");
+        let small = before || matches!(case, "partial" | "timeout");
+        let (io, mut peer) = duplex(if small { 1 } else { 4096 });
+        let (sender, exit) = watch::channel(None);
+        let (done, result) = oneshot::channel();
+        let json = crate::runtime::tests::component_manifest_json("app");
+        let (mut run, start, control) = request(json.as_bytes(), TestStop::Cooperate)?;
+        use elastos_common::worker_load::bus::Reply;
+        if case == "stream" {
+            run.manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
+        }
+        let (tx, mut calls) = tokio::sync::mpsc::channel(4);
+        run.bus = Some(std::sync::Arc::new(move |call| {
+            tx.try_send(call).unwrap();
+            Box::pin(async move {
+                if case == "held" {
+                    std::future::pending().await
+                } else {
+                    Ok(Reply::Grant {
+                        handle: "answer".into(),
+                        expires_at_ms: None,
+                    })
+                }
+            })
+        }));
+        let driver = super::exchange_load(io, exit, vec![42], Some(run), done, |_| unreachable!());
+        let task = tokio::spawn(driver);
+        let mut ask = ack(receive(&mut peer).await);
+        let receipt = Loaded::decode(&serde_json::to_vec(&ask)?)?;
+        peer.write_all(&frame(ask.clone())).await?;
+        // Leave one committed Run byte in the pipe to block the first reply byte.
+        let mut body = vec![0; peer.read_u32().await? as usize];
+        let prefix = body.len() - usize::from(before);
+        peer.read_exact(&mut body[..prefix]).await?;
+        let mut bytes = Vec::new();
+        receipt.write_event(&mut bytes, 2, GuestReady)?;
+        peer.write_all(&bytes).await?;
+        start.await?;
+        let payload = br#"{"kind":"request","resource":"local","action":"read","reason":"test"}"#;
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        ask["op"] = json!("call");
+        ask["index"] = json!(0);
+        ask["size"] = json!(payload.len());
+        ask["chunk"] = json!(STANDARD.encode(payload));
+        let count = if case == "stream" { 32 } else { 1 };
+        let stopping = before || case == "held";
+        let outcome = if stopping {
+            Outcome::Stopped
+        } else {
+            Outcome::Returned
+        };
+        bytes.clear();
+        receipt.write_event(&mut bytes, count + 3, Ended(outcome))?;
+        let at = Instant::now();
+        for id in 1..=count {
+            ask["seq"] = json!(id + 2);
+            ask["id"] = json!(id);
+            peer.write_all(&frame(ask.clone())).await?;
+            if case == "stream" && id >= 4 {
+                let reply: Value = serde_json::from_slice(&control_frame(&mut peer).await)?;
+                assert_eq!(reply["id"], id - 3);
+                calls.recv().await.unwrap();
+            }
+        }
+        if case == "exit" {
+            peer.write_all(&bytes).await?;
+            sender.send_replace(Some(0));
+            assert!(calls.recv().await.is_none(), "dispatch after exit");
+        } else {
+            if stopping || small {
+                calls.recv().await.unwrap();
+                tokio::time::sleep(Duration::from_secs(4)).await;
+            }
+            if matches!(case, "partial" | "timeout") {
+                if case == "partial" {
+                    control.send(Instant::now()).unwrap();
+                } else {
+                    assert_eq!(peer.read_u8().await?, 0);
+                }
+                assert!(result.await?.is_err());
+                let seconds = if case == "partial" { 4 } else { 5 };
+                assert_eq!(at.elapsed().as_secs(), seconds);
+                let mut tail = Vec::new();
+                peer.read_to_end(&mut tail).await?;
+                assert_eq!(tail, [0], "spliced Stop");
+                assert!(!task.is_finished(), "released before reap");
+                sender.send_replace(Some(0));
+                task.await?;
+                continue;
+            }
+            if stopping {
+                peer.write_all(&bytes[..2]).await?;
+                tokio::task::yield_now().await;
+                control.send(Instant::now()).unwrap();
+                if case == "unwritten" {
+                    peer.write_all(&bytes[2..]).await?;
+                    sender.send_replace(Some(0));
+                    peer.shutdown().await?;
+                    let error = result.await?.unwrap_err();
+                    assert_eq!(error.to_string(), "worker acknowledged an unwritten Stop");
+                    task.await?;
+                    continue;
+                }
+                peer.read_exact(&mut body[prefix..]).await?;
+                receipt.check_stop(&control_frame(&mut peer).await, 1)?;
+                bytes.drain(..2);
+            } else {
+                for id in count.saturating_sub(2).max(1)..=count {
+                    let length = peer.read_u32().await;
+                    assert!(
+                        length.is_ok(),
+                        "Home closed the pipe instead of answering the call"
+                    );
+                    let mut data = vec![0; length? as usize];
+                    peer.read_exact(&mut data).await?;
+                    let reply: Value = serde_json::from_slice(&data)?;
+                    assert_eq!(reply["op"], "reply");
+                    assert_eq!(reply["id"], id);
+                    assert_eq!(reply["seq"], id + 2);
+                    let value: Value = serde_json::from_slice(
+                        &STANDARD.decode(reply["chunk"].as_str().unwrap())?,
+                    )?;
+                    assert_eq!(value["handle"], "answer");
+                }
+            }
+            assert_eq!(serde_json::from_slice::<Value>(&body)?["calls"], true);
+            peer.write_all(&bytes).await?;
+        }
+        peer.shutdown().await?;
+        sender.send_replace(Some(0));
+        assert!(matches!(result.await??, Either::Right(end) if end == outcome));
+        task.await?;
+    }
     Ok(())
 }
