@@ -12779,6 +12779,79 @@ pub(crate) mod tests {
         assert_eq!(info.cause.as_deref(), Some(CAUSE_COMPLETED));
     }
 
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[tokio::test]
+    async fn provider_owns_the_resident_child() -> anyhow::Result<()> {
+        use super::worker_load_home::tests::register_fixture;
+        use elastos_compute::providers::ActivationOutcome;
+        let name = "runtime::tests::provider_owns_the_resident_child";
+        if !crate::binaries::run_isolated(name) {
+            return Ok(());
+        }
+
+        // WNOWAIT leaves the sole wait word for the worker's own reaper.
+        fn live_child(pid: Option<u32>) -> bool {
+            let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+            let kind = if pid.is_some() {
+                libc::P_PID
+            } else {
+                libc::P_ALL
+            };
+            let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+            // SAFETY: waitid writes to one aligned siginfo_t. No pointers escape.
+            if unsafe { libc::waitid(kind, pid.unwrap_or_default(), info.as_mut_ptr(), flags) } == 0
+            {
+                return unsafe { info.assume_init().si_pid() } == 0;
+            }
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ECHILD)
+            );
+            false
+        }
+
+        let provider = ComponentProvider::new();
+        let mut counts = Vec::new();
+        for v2 in [false, true] {
+            let mut manifest: CapsuleManifest =
+                serde_json::from_str(&component_manifest_json("app"))?;
+            let bytes = if v2 {
+                manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
+                manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+                wat::parse_str(include_str!(
+                    "../../../tests/fixtures/components/v2-resident.wat"
+                ))?
+            } else {
+                spin_component()
+            };
+            let (child, mut pid) = tokio::sync::oneshot::channel::<u32>();
+            let handle = register_fixture(&provider, bytes, manifest, child).await?;
+            assert!(!live_child(None));
+            let mut activation = provider.start_resident(&handle).await?;
+            let owned = pid.try_recv().ok();
+            counts.push(usize::from(live_child(owned)));
+            let stop = provider.stop_resident(&handle).await;
+            let end = activation.ended().await;
+            assert_eq!(activation.outcome(), Some(end.clone()));
+            assert!(!live_child(None));
+            if let Some(pid) = owned {
+                assert!(stop.is_err() && matches!(end, ActivationOutcome::Trapped(_)));
+                let (words, targets) = worker_load_home::take_evidence();
+                assert_eq!(words, [libc::SIGKILL]);
+                assert!(targets.contains(&(pid as i32)));
+                eprintln!("v2={v2} worker {pid} reaped with one retained failure");
+            } else {
+                stop?;
+            }
+        }
+        assert_eq!(counts, [1, 1], "one live child per v1 and v2 handle");
+        Ok(())
+    }
+
     /// A component whose `run` loops until a stop interrupts it.
     #[cfg(unix)]
     fn spin_component() -> Vec<u8> {

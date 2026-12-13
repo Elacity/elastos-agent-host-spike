@@ -289,9 +289,11 @@ fn children() -> std::collections::HashSet<u32> {
         .collect()
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn resident_owns_the_loaded_child() -> anyhow::Result<()> {
-    use elastos_runtime::provider::bridge::WORKER_TRANSFERS;
+    use crate::worker_resident::TestStop::{Cooperate, LoseWorker, Stall};
+    use elastos_common::worker_load::Outcome::{StopDeadline, Stopped};
+    use elastos_runtime::provider::bridge::take_worker_transfers;
     use futures_util::future::Either::Right;
     let name = "runtime::worker_load_installed_tests::resident_owns_the_loaded_child";
     if !crate::binaries::run_isolated(name) {
@@ -301,27 +303,32 @@ async fn resident_owns_the_loaded_child() -> anyhow::Result<()> {
     let home_path = home.path().canonicalize()?;
     let before = children();
     runtime.load_checked_component_only(&folder).await?;
-    assert_eq!(WORKER_TRANSFERS.take().len(), 1);
-    assert_eq!(worker_load_home::REAPED.take(), [0]);
+    assert_eq!(take_worker_transfers().len(), 1);
+    assert_eq!(worker_load_home::take_evidence(), (vec![0], vec![]));
     assert_eq!(children(), before);
-    for kill in [false, true] {
+    for mode in [Cooperate, LoseWorker, Stall] {
         let json = fs::read(folder.join("capsule.json"))?;
-        let (request, started, control) = worker_load_home::request(&json, kill)?;
+        let (request, started, control) = worker_load_home::request(&json, mode)?;
         let run = worker_load_home::spawn(home_path.clone(), bytes.clone(), Some(request));
         let done = tokio::spawn(run);
         started.await?;
         let live: Vec<_> = children().difference(&before).copied().collect();
         assert_eq!(live.len(), 1);
-        assert_eq!(WORKER_TRANSFERS.take(), live);
+        assert_eq!(take_worker_transfers(), live);
         control.send(tokio::time::Instant::now()).unwrap();
         let result = done.await?;
-        let expected = if kill { libc::SIGKILL } else { 0 };
-        assert_eq!(worker_load_home::REAPED.take(), [expected]);
-        if kill {
-            assert!(result.is_err());
+        let expected = if mode == Cooperate { 0 } else { libc::SIGKILL };
+        let (reaped, targets) = worker_load_home::take_evidence();
+        assert_eq!(reaped, [expected]);
+        if mode == Cooperate {
+            assert!(targets.is_empty());
         } else {
-            use elastos_common::worker_load::Outcome::Stopped;
-            assert!(matches!(result?, Right(Stopped)));
+            assert!(targets.contains(&(live[0] as i32)));
+        }
+        match mode {
+            Cooperate => assert!(matches!(result?, Right(Stopped))),
+            LoseWorker => assert!(result.is_err()),
+            Stall => assert!(matches!(result?, Right(StopDeadline))),
         }
         assert_eq!(children(), before);
     }
@@ -329,9 +336,10 @@ async fn resident_owns_the_loaded_child() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn provider_owns_the_resident_child() -> anyhow::Result<()> {
-    use elastos_runtime::provider::bridge::WORKER_TRANSFERS;
-    let name = "runtime::worker_load_installed_tests::provider_owns_the_resident_child";
+async fn installed_provider_owns_the_resident_child() -> anyhow::Result<()> {
+    use crate::worker_resident::TestStop::{Cooperate, LoseWorker};
+    use elastos_runtime::provider::bridge::take_worker_transfers;
+    let name = "runtime::worker_load_installed_tests::installed_provider_owns_the_resident_child";
     if !crate::binaries::run_isolated(name) {
         return Ok(());
     }
@@ -358,7 +366,7 @@ async fn provider_owns_the_resident_child() -> anyhow::Result<()> {
                     ready,
                     stop,
                     order,
-                    kill,
+                    mode: if kill { LoseWorker } else { Cooperate },
                     run_sent: Some(sent),
                 };
                 match worker_load_home::spawn(path, bytes, Some(request)).await {
@@ -368,7 +376,7 @@ async fn provider_owns_the_resident_child() -> anyhow::Result<()> {
             })
             .await?;
         assert_eq!(provider.status(&handle).await?, CapsuleStatus::Loading);
-        assert!(WORKER_TRANSFERS.take().is_empty());
+        assert!(take_worker_transfers().is_empty());
         let start = provider.start_resident(&handle);
         if starting {
             let (result, stopped) = tokio::join!(start, async {
@@ -380,12 +388,12 @@ async fn provider_owns_the_resident_child() -> anyhow::Result<()> {
             stopped?;
             let error = result.err().unwrap().to_string();
             assert!(error.contains(STOPPED_BEFORE_RUN));
-            assert_eq!(WORKER_TRANSFERS.take().len(), 1);
+            assert_eq!(take_worker_transfers().len(), 1);
         } else {
             let mut activation = start.await?;
             let live: Vec<_> = children().difference(&before).copied().collect();
             assert_eq!(live.len(), 1);
-            assert_eq!(WORKER_TRANSFERS.take(), live);
+            assert_eq!(take_worker_transfers(), live);
             assert_eq!(provider.status(&handle).await?, CapsuleStatus::Running);
             let result = provider.stop_resident(&handle).await;
             let end = activation.ended().await;
@@ -398,7 +406,7 @@ async fn provider_owns_the_resident_child() -> anyhow::Result<()> {
             }
         }
         let word = if kill { libc::SIGKILL } else { 0 };
-        assert_eq!(worker_load_home::REAPED.take(), [word]);
+        assert_eq!(worker_load_home::take_evidence().0, [word]);
         assert_eq!(children(), before);
         assert!(provider.status(&handle).await.is_err());
     }

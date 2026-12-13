@@ -1,6 +1,8 @@
 //! Home owns a single admitted worker from Ready through reaped exit.
 use std::{path::PathBuf, time::Duration};
 
+#[cfg(test)]
+use crate::worker_resident::TestStop;
 use crate::worker_resident::{drive, Resident};
 use anyhow::{ensure, Context, Result};
 use elastos_common::worker_load::Outcome;
@@ -33,7 +35,7 @@ type Exit = watch::Receiver<Option<i32>>;
 
 pub(super) async fn spawn(home: PathBuf, bytes: Vec<u8>, resident: Option<Resident>) -> Completion {
     use crate::{binaries::AdmittedProvider, setup};
-    use elastos_runtime::provider::ProviderBridge;
+    use elastos_runtime::provider::{bridge::WorkerChannel, ProviderBridge};
 
     const WORKER: &str = "elastos-component-worker";
     ensure!(
@@ -79,17 +81,30 @@ pub(super) async fn spawn(home: PathBuf, bytes: Vec<u8>, resident: Option<Reside
         Default::default(),
     )
     .await?;
-    let Some(exit) = confined.bridge().clone_exit_watch().await else {
-        if let Some(request) = resident {
+    let exit = confined.bridge().clone_exit_watch().await;
+    let supervised = resident.is_some();
+    if exit.is_none() {
+        if let Some(request) = &resident {
             request.order.observe_exit();
         }
-        tokio::task::spawn_blocking(move || drop(confined)).await?;
-        anyhow::bail!("missing worker reaper");
-    };
-    let channel = confined.into_worker_channel()?;
+    }
     let (done, result) = oneshot::channel();
-    let supervised = resident.is_some();
-    let cleanup = tokio::spawn(exchange_load(channel, exit, bytes, resident, done));
+    // A refused transfer can wait for reap in Drop. Complete it on the blocking
+    // pool and hand a successful transfer directly to its independent owner.
+    let cleanup = tokio::task::spawn_blocking(move || {
+        let exit = exit.context("missing worker reaper")?;
+        let channel = confined.into_worker_channel()?;
+        let owner = tokio::spawn(exchange_load(
+            channel,
+            exit,
+            bytes,
+            resident,
+            done,
+            WorkerChannel::signal_kill,
+        ));
+        Ok::<_, anyhow::Error>(owner)
+    })
+    .await??;
     if supervised {
         cleanup.await?;
     }
@@ -109,30 +124,36 @@ async fn bounded<T>(end: Instant, op: impl std::future::Future<Output = Result<T
 
 // The task owns the slot until reap even when the caller leaves or the
 // result deadline expires. Only the blocking pool drops a live child.
-async fn exchange_load(
-    channel: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+async fn exchange_load<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    mut channel: T,
     mut exit: Exit,
     bytes: Vec<u8>,
     resident: Option<Resident>,
     mut done: oneshot::Sender<Completion>,
+    signal_kill: impl Fn(&mut T) + Send,
 ) {
+    #[cfg(test)]
+    let signal_kill = move |channel: &mut T| {
+        use elastos_provider_fence::test_hooks::take_sigkills;
+        // Drain the fence's thread-local log on the thread that sends the signal.
+        take_sigkills();
+        signal_kill(channel);
+        SIGKILLS.lock().unwrap().extend(take_sigkills());
+    };
     let order = resident.as_ref().map(|r| r.order.clone());
-    let mut owner = Some(channel);
     let exchange = async {
         let end = Instant::now() + EXCHANGE;
-        let io = owner.as_mut().unwrap();
-        let transfer = transfer(io, bytes, end);
         if let Some(mut request) = resident {
             let receipt = tokio::select! {
                 biased;
                 _ = &mut request.stop => return Ok(Either::Right(Outcome::Stopped)),
-                receipt = transfer => receipt?,
+                receipt = transfer(&mut channel, bytes, end) => receipt?,
             };
-            let outcome = drive(&mut owner, &mut exit, receipt, request).await?;
+            let outcome = drive(&mut channel, signal_kill, &mut exit, receipt, request).await?;
             Ok(Either::Right(outcome))
         } else {
-            let receipt = transfer.await?;
-            close_worker(io, &mut exit, end).await?;
+            let receipt = transfer(&mut channel, bytes, end).await?;
+            close_worker(&mut channel, &mut exit, end).await?;
             Ok(Either::Left(receipt))
         }
     };
@@ -142,16 +163,19 @@ async fn exchange_load(
         result = exchange => result,
     };
     if let Some(order) = order {
-        order.observe_exit();
+        match &result {
+            Ok(Either::Right(outcome)) => order.observe_worker_end(*outcome),
+            _ => order.observe_exit(),
+        }
     }
-    let cleanup = tokio::task::spawn_blocking(move || drop(owner));
+    let cleanup = tokio::task::spawn_blocking(move || drop(channel));
+    #[cfg(test)]
+    if let Some(word) = *exit.borrow() {
+        REAPED.lock().unwrap().push(word);
+    }
     let _ = done.send(result);
     if exit.borrow().is_none() {
         let _ = exit.wait_for(Option::is_some).await;
-    }
-    #[cfg(test)]
-    if let Some(word) = *exit.borrow() {
-        REAPED.with_borrow_mut(|words| words.push(word));
     }
     let _ = cleanup.await;
 }
@@ -223,17 +247,26 @@ async fn close_worker(
 
 #[cfg(test)]
 #[path = "worker_load_home_tests.rs"]
-mod tests;
+pub(super) mod tests;
+
+// The isolated test collects both logs after completion, on another thread.
+#[cfg(test)]
+static REAPED: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+#[cfg(test)]
+static SIGKILLS: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
-thread_local! {
-    pub(super) static REAPED: std::cell::RefCell<Vec<i32>> = const { std::cell::RefCell::new(Vec::new()) };
+pub(super) fn take_evidence() -> (Vec<i32>, Vec<i32>) {
+    (
+        std::mem::take(&mut *REAPED.lock().unwrap()),
+        std::mem::take(&mut *SIGKILLS.lock().unwrap()),
+    )
 }
 
 #[cfg(test)]
 pub(super) fn request(
     json: &[u8],
-    kill: bool,
+    mode: TestStop,
 ) -> Result<(Resident, oneshot::Receiver<()>, oneshot::Sender<Instant>)> {
     let (ready, start) = oneshot::channel();
     let (control, stop) = oneshot::channel();
@@ -242,7 +275,7 @@ pub(super) fn request(
         manifest,
         ready,
         stop,
-        kill,
+        mode,
         order: Default::default(),
         run_sent: None,
     };
