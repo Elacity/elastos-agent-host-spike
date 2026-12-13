@@ -68,6 +68,9 @@ pub(super) async fn spawn(home: PathBuf, bytes: Vec<u8>, resident: Option<Reside
         Ok::<_, anyhow::Error>((home, worker, executable))
     })
     .await??;
+    if resident.as_ref().is_some_and(|r| !r.stop.is_empty()) {
+        return Ok(Either::Right(Outcome::Stopped));
+    }
     let confined = ProviderBridge::spawn_path_allow(
         WORKER,
         worker.authority(),
@@ -77,12 +80,19 @@ pub(super) async fn spawn(home: PathBuf, bytes: Vec<u8>, resident: Option<Reside
     )
     .await?;
     let Some(exit) = confined.bridge().clone_exit_watch().await else {
-        tokio::task::spawn_blocking(move || drop(confined));
+        if let Some(request) = resident {
+            request.order.observe_exit();
+        }
+        tokio::task::spawn_blocking(move || drop(confined)).await?;
         anyhow::bail!("missing worker reaper");
     };
     let channel = confined.into_worker_channel()?;
     let (done, result) = oneshot::channel();
-    tokio::spawn(exchange_load(channel, exit, bytes, resident, done));
+    let supervised = resident.is_some();
+    let cleanup = tokio::spawn(exchange_load(channel, exit, bytes, resident, done));
+    if supervised {
+        cleanup.await?;
+    }
     result.await?
 }
 
@@ -106,15 +116,22 @@ async fn exchange_load(
     resident: Option<Resident>,
     mut done: oneshot::Sender<Completion>,
 ) {
+    let order = resident.as_ref().map(|r| r.order.clone());
     let mut owner = Some(channel);
     let exchange = async {
         let end = Instant::now() + EXCHANGE;
         let io = owner.as_mut().unwrap();
-        let receipt = transfer(io, bytes, end).await?;
-        if let Some(request) = resident {
+        let transfer = transfer(io, bytes, end);
+        if let Some(mut request) = resident {
+            let receipt = tokio::select! {
+                biased;
+                _ = &mut request.stop => return Ok(Either::Right(Outcome::Stopped)),
+                receipt = transfer => receipt?,
+            };
             let outcome = drive(&mut owner, &mut exit, receipt, request).await?;
             Ok(Either::Right(outcome))
         } else {
+            let receipt = transfer.await?;
             close_worker(io, &mut exit, end).await?;
             Ok(Either::Left(receipt))
         }
@@ -124,6 +141,9 @@ async fn exchange_load(
         _ = done.closed() => Err(anyhow::anyhow!("worker caller left")),
         result = exchange => result,
     };
+    if let Some(order) = order {
+        order.observe_exit();
+    }
     let cleanup = tokio::task::spawn_blocking(move || drop(owner));
     let _ = done.send(result);
     if exit.borrow().is_none() {
@@ -223,6 +243,8 @@ pub(super) fn request(
         ready,
         stop,
         kill,
+        order: Default::default(),
+        run_sent: None,
     };
     Ok((run, start, control))
 }

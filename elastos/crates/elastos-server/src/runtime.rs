@@ -12782,7 +12782,13 @@ pub(crate) mod tests {
     /// A component whose `run` loops until a stop interrupts it.
     #[cfg(unix)]
     fn spin_component() -> Vec<u8> {
-        wat::parse_str(
+        spinning_guest(false)
+    }
+
+    #[cfg(unix)]
+    pub(super) fn spinning_guest(start: bool) -> Vec<u8> {
+        let init = if start { "(start $spin)" } else { "" };
+        wat::parse_str(format!(
             r#"(component
               (import "elastos:bus/types@1.0.0" (instance $types
                 (type $error (variant
@@ -12793,13 +12799,13 @@ pub(crate) mod tests {
               (core module $m
                 (memory (export "memory") 1)
                 (func $spin (loop $again (br $again)))
-                (func (export "run") (result i32) (call $spin) (i32.const 0)))
+                (func (export "run") (result i32) (call $spin) (i32.const 0)) {init})
               (core instance $i (instantiate $m))
               (func $run (result (result (error $bus-error)))
                 (canon lift (core func $i "run") (memory $i "memory")))
               (instance $lifecycle (export "run" (func $run)))
               (export "elastos:bus/lifecycle@1.0.0" (instance $lifecycle)))"#,
-        )
+        ))
         .expect("component text")
     }
 

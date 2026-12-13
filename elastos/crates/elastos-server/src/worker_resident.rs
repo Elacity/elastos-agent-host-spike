@@ -2,7 +2,7 @@
 use anyhow::{bail, ensure, Context, Result};
 use elastos_common::worker_load::{body_length, Event, Loaded, Outcome, MAX_CHUNK_BYTES};
 use elastos_common::{CapsuleManifest, ELASTOS_BUS_V2_CONTRACT};
-use elastos_compute::providers::{STOPPED_BEFORE_RUN, STOPPED_DURING_START};
+use elastos_compute::providers::ActivationOrder;
 use std::time::Duration;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -16,6 +16,9 @@ pub(crate) struct Resident {
     pub stop: oneshot::Receiver<Instant>,
     #[cfg(test)]
     pub kill: bool,
+    pub order: std::sync::Arc<ActivationOrder>,
+    #[cfg(test)]
+    pub run_sent: Option<oneshot::Sender<()>>,
 }
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -37,11 +40,6 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     mut request: Resident,
 ) -> Result<Outcome> {
     let v2 = request.manifest.bus_contract.as_deref() == Some(ELASTOS_BUS_V2_CONTRACT);
-    let cancelled = if v2 {
-        STOPPED_DURING_START
-    } else {
-        STOPPED_BEFORE_RUN
-    };
     let io = owner.as_mut().unwrap();
     let start = Instant::now() + 30 * SECOND;
     let mut frame = Vec::new();
@@ -49,8 +47,12 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     let mut run = loaded.write_run(&mut frame, chunks, &request.manifest)?;
     tokio::select! {
         biased;
-        _ = &mut request.stop => bail!(cancelled),
+        _ = &mut request.stop => return Ok(Outcome::Stopped),
         result = send(io, &frame, start) => result?,
+    }
+    #[cfg(test)]
+    if let Some(sent) = request.run_sent {
+        let _ = sent.send(());
     }
     let mut ready = Some(request.ready);
     let (mut deadline, mut force) = (Some(start), None);
@@ -75,6 +77,7 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             n = io.read(&mut buf[pos..]), if !eof => {
                 let n = n?;
                 if n == 0 {
+                    request.order.observe_exit();
                     eof = true;
                     let drain = Instant::now() + 2 * SECOND;
                     deadline = Some(limit.unwrap_or(drain).min(drain));
@@ -123,21 +126,21 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             }
             _ = sleep_until(force.unwrap_or(start)), if !terminal && force.is_some() => {
                 ensure!(partial.is_none(), "incomplete worker event");
+                request.order.observe_exit();
                 let child = owner.take();
                 tokio::task::spawn_blocking(move || drop(child));
                 let end = deadline.unwrap();
                 let word = *timeout_at(end, exit.wait_for(Option::is_some)).await??;
                 ensure!(Instant::now() < end && word == Some(libc::SIGKILL), "unconfirmed worker stop");
-                ensure!(ready.is_none(), cancelled);
                 return Ok(if v2 { Outcome::StopDeadline } else { Outcome::Stopped });
             }
         }
         if !terminal && (status.is_some() || ended.is_some()) {
+            request.order.observe_exit();
             let drain = Instant::now() + 2 * SECOND;
             deadline = Some(deadline.unwrap_or(drain).min(drain));
         }
     }
     ensure!(status == Some(0), "abnormal worker exit");
-    ensure!(ready.is_none() || force.is_none(), cancelled);
     ended.context("unexpected worker EOF")
 }

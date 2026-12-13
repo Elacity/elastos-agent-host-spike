@@ -1,6 +1,7 @@
 //! WASM Component Model provider for the ElastOS component ABI.
 
 use async_trait::async_trait;
+use elastos_common::worker_load::Outcome;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::pin::Pin;
@@ -13,7 +14,7 @@ use std::sync::{
 };
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, RwLock, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch, RwLock, Semaphore};
 use wasmtime::component::{
     bindgen, Component, Destination, HasSelf, Linker, StreamProducer, StreamReader, StreamResult,
 };
@@ -176,12 +177,57 @@ struct LaunchContext {
     spent_document: Option<String>,
 }
 
+enum Execution {
+    Local(Engine, Component),
+    Worker(Endpoint),
+}
+
+impl Execution {
+    fn local(&self) -> (Engine, Component) {
+        let Self::Local(engine, component) = self else {
+            unreachable!("worker already dispatched")
+        };
+        (engine.clone(), component.clone())
+    }
+}
+
+type StopTime = oneshot::Receiver<tokio::time::Instant>;
+type WorkerClaim = (Arc<ActivationOrder>, oneshot::Sender<()>);
+struct Endpoint {
+    start: Option<oneshot::Sender<WorkerClaim>>,
+    stop: Arc<ProcessStop>,
+    outcome: watch::Receiver<Option<ActivationOutcome>>,
+}
+
+struct ProcessStop {
+    send: Mutex<Option<oneshot::Sender<tokio::time::Instant>>>,
+    host: Arc<HostState>,
+    id: CapsuleId,
+}
+
+impl ProcessStop {
+    fn request(&self) {
+        if let Some(send) = self.send.lock().unwrap().take() {
+            let _ = send.send(tokio::time::Instant::now());
+            self.host.close_guest(&self.id);
+        }
+    }
+}
+
+struct CancelStart(Option<Arc<ProcessStop>>);
+impl Drop for CancelStart {
+    fn drop(&mut self) {
+        if let Some(stop) = self.0.take() {
+            stop.request();
+        }
+    }
+}
+
 struct ComponentActivation {
     launch: LaunchContext,
     #[cfg(test)]
     observed_context: Option<(Option<String>, String, Option<String>)>,
-    engine: Engine,
-    component: Component,
+    execution: Execution,
     status: CapsuleStatus,
     manifest: CapsuleManifest,
     /// Loaded with no bridge: see [`ComponentProvider::load_admitted_sealed`].
@@ -1099,6 +1145,15 @@ impl ComponentProvider {
             raise_flag(&instance.stop_requested, &instance.wake);
             self.host_state.close_guest(capsule_id);
             drop(instance.events.take());
+            if let Execution::Worker(worker) = &instance.execution {
+                worker.stop.request();
+                if !instance.starting {
+                    instances.remove(capsule_id);
+                }
+                drop(instances);
+                self.clear_bridge_principal(capsule_id).await;
+                return;
+            }
             let join = begin_v2_join(instance);
             if join.is_none() {
                 instances.remove(capsule_id);
@@ -1317,13 +1372,7 @@ impl ComponentProvider {
         // Compiling can take a long time, so it runs off the async workers and
         // one at a time. The wait for the slot is bounded. The compile job owns
         // its slot until it ends, also when its caller was cancelled.
-        let compile_permit = tokio::time::timeout(
-            COMPONENT_COMPILE_WAIT_TIMEOUT,
-            self.compile_slot.clone().acquire_owned(),
-        )
-        .await
-        .map_err(|_| ElastosError::Compute("Timed out waiting for the component compiler".into()))?
-        .map_err(|_| ElastosError::Compute("Component compiler is unavailable".into()))?;
+        let compile_permit = Self::compile_permit(self.compile_slot.clone()).await?;
         #[cfg(test)]
         let worker_gate = self.worker_gate.lock().unwrap().take();
         let is_v2 = manifest.bus_contract.as_deref() == Some(ELASTOS_BUS_V2_CONTRACT);
@@ -1340,8 +1389,115 @@ impl ComponentProvider {
             .map_err(|err| {
                 ElastosError::Compute(format!("Component load task join error: {err}"))
             })??;
-        let id = CapsuleId::new(format!("component-{}", uuid::Uuid::new_v4()));
+        let local = Execution::Local(engine, component);
+        self.register(Self::activation_id(), manifest, sealed, local)
+            .await
+    }
 
+    fn activation_id() -> CapsuleId {
+        CapsuleId::new(format!("component-{}", uuid::Uuid::new_v4()))
+    }
+
+    async fn compile_permit(slot: Arc<Semaphore>) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        tokio::time::timeout(COMPONENT_COMPILE_WAIT_TIMEOUT, slot.acquire_owned())
+            .await
+            .map_err(|_| {
+                ElastosError::Compute("Timed out waiting for the component compiler".into())
+            })?
+            .map_err(|_| ElastosError::Compute("Component compiler is unavailable".into()))
+    }
+
+    /// Keep the admitted load in Home's driver until this entry is claimed.
+    /// The driver returns only after reap, including on a failed start.
+    pub async fn register_worker<D, F>(
+        &self,
+        manifest: CapsuleManifest,
+        launch: D,
+    ) -> Result<CapsuleHandle>
+    where
+        D: FnOnce(oneshot::Sender<()>, StopTime, Arc<ActivationOrder>) -> F + Send + 'static,
+        F: std::future::Future<Output = Result<Outcome>> + Send + 'static,
+    {
+        Self::require_component_manifest(&manifest)?;
+        let id = Self::activation_id();
+        let (start, claim) = oneshot::channel::<WorkerClaim>();
+        let (send, mut control) = oneshot::channel();
+        let (done, outcome) = watch::channel(None);
+        let stop = Arc::new(ProcessStop {
+            send: Mutex::new(Some(send)),
+            host: self.host_state.clone(),
+            id: id.clone(),
+        });
+        let endpoint = Endpoint {
+            start: Some(start),
+            stop: stop.clone(),
+            outcome,
+        };
+        let handle = self
+            .register(id.clone(), manifest, false, Execution::Worker(endpoint))
+            .await?;
+        let instances = self.instances.clone();
+        let slot = self.compile_slot.clone();
+        tokio::spawn(async move {
+            let Ok((order, reply)) = claim.await else {
+                return;
+            };
+            let run = async {
+                let permit = tokio::select! {
+                    biased;
+                    _ = &mut control => return Ok(Outcome::Stopped),
+                    permit = Self::compile_permit(slot) => permit?,
+                };
+                let (ready, started) = oneshot::channel();
+                let driver = tokio::spawn(launch(ready, control, order.clone()));
+                if started.await.is_ok() {
+                    let mut entries = instances.write().await;
+                    let live = stop.send.lock().unwrap();
+                    if live.is_some() {
+                        let sequence = order.0.lock().unwrap();
+                        if sequence.exit.is_none() {
+                            entries.get_mut(&id).unwrap().status = CapsuleStatus::Running;
+                        }
+                        drop(permit);
+                        let _ = reply.send(());
+                    }
+                }
+                driver
+                    .await
+                    .map_err(|e| ElastosError::Compute(e.to_string()))?
+            };
+            let result = run.await;
+            order.observe_exit();
+            let end = match result {
+                Ok(Outcome::Returned) => ActivationOutcome::Returned,
+                Ok(Outcome::Trapped) => ActivationOutcome::Trapped("worker guest trapped".into()),
+                Ok(Outcome::Limited) => ActivationOutcome::Limited("worker execution limit".into()),
+                Ok(Outcome::Stopped) => ActivationOutcome::Stopped,
+                Ok(Outcome::StopDeadline) => ActivationOutcome::InterruptedAtStopDeadline,
+                Err(e) => ActivationOutcome::Trapped(e.to_string()),
+            };
+            // An exit watch can win before the buffered Ended record. Only
+            // the validated result supplies provenance, never a second exit.
+            order.0.lock().unwrap().runtime_limit = end.is_runtime_limit();
+            let mut entries = instances.write().await;
+            if entries.get(&id).is_some_and(
+                |e| matches!(&e.execution, Execution::Worker(w) if Arc::ptr_eq(&w.stop, &stop)),
+            ) {
+                stop.host.close_guest(&id);
+                entries.remove(&id);
+            }
+            done.send_replace(Some(end));
+        });
+        Ok(handle)
+    }
+
+    async fn register(
+        &self,
+        id: CapsuleId,
+        manifest: CapsuleManifest,
+        sealed: bool,
+        execution: Execution,
+    ) -> Result<CapsuleHandle> {
         let mut instances = self.instances.write().await;
         let grants = Arc::new(Mutex::new(crate::providers::bus2_ui::GrantBook::default()));
         if manifest.bus_contract.as_deref() == Some(ELASTOS_BUS_V2_CONTRACT) {
@@ -1356,8 +1512,7 @@ impl ComponentProvider {
                 },
                 #[cfg(test)]
                 observed_context: None,
-                engine,
-                component,
+                execution,
                 status: CapsuleStatus::Loading,
                 manifest: manifest.clone(),
                 sealed,
@@ -1494,7 +1649,7 @@ impl ComponentProvider {
             instance.observed_context = Some((info.capsule_cid, identity.session, identity.device));
             state
         };
-        let (engine, component) = (instance.engine.clone(), instance.component.clone());
+        let (engine, component) = instance.execution.local();
         let control = V2RunControl {
             exit_order: instance.exit_order.clone(),
             runtime_limit: Arc::new(AtomicBool::new(false)),
@@ -2731,6 +2886,11 @@ impl Drop for ComponentProvider {
         };
         let mut joins = Vec::new();
         for (id, instance) in instances.iter_mut() {
+            if let Execution::Worker(worker) = &mut instance.execution {
+                worker.stop.request();
+                worker.start.take();
+                continue;
+            }
             drop(instance.events.take());
             raise_flag(&instance.cancel_requested, &instance.wake);
             raise_flag(&instance.stop_requested, &instance.wake);
@@ -2772,16 +2932,46 @@ impl ResidentLifecycle for ComponentProvider {
     /// the activation entry when the run ends.
     async fn start_resident(&self, handle: &CapsuleHandle) -> Result<ResidentActivation> {
         self.reap_joined_residents().await;
-        let is_v2 = self
-            .instances
-            .read()
-            .await
+        let mut entries = self.instances.write().await;
+        let entry = entries
             .get(&handle.id)
-            .ok_or_else(|| ElastosError::CapsuleNotFound(handle.id.0.clone()))?
-            .manifest
-            .bus_contract
-            .as_deref()
-            == Some(ELASTOS_BUS_V2_CONTRACT);
+            .ok_or_else(|| ElastosError::CapsuleNotFound(handle.id.0.clone()))?;
+        let is_v2 = entry.manifest.bus_contract.as_deref() == Some(ELASTOS_BUS_V2_CONTRACT);
+        if is_v2
+            && matches!(entry.execution, Execution::Worker(_))
+            && entries.values().filter(|item| v2_slot(item)).count() >= V2_RESIDENT_CAP
+        {
+            return Err(ElastosError::Compute(format!(
+                "v2 resident cap {V2_RESIDENT_CAP}"
+            )));
+        }
+        let entry = entries.get_mut(&handle.id).unwrap();
+        if let Execution::Worker(worker) = &mut entry.execution {
+            let send = worker
+                .start
+                .take()
+                .ok_or_else(|| ElastosError::Compute("worker already claimed".into()))?;
+            let (reply, started) = oneshot::channel();
+            entry.starting = true;
+            let order = entry.exit_order.clone().unwrap_or_default();
+            let mut cancel = CancelStart(Some(worker.stop.clone()));
+            let mut activation = ResidentActivation::new(handle.clone(), worker.outcome.clone());
+            drop(entries);
+            let _ = send.send((order, reply));
+            let ready = started.await.is_ok();
+            cancel.0 = None;
+            if ready {
+                return Ok(activation);
+            }
+            return Err(ElastosError::Compute(match activation.ended().await {
+                ActivationOutcome::Trapped(message) | ActivationOutcome::Limited(message) => {
+                    message
+                }
+                _ if is_v2 => STOPPED_DURING_START.into(),
+                _ => STOPPED_BEFORE_RUN.into(),
+            }));
+        }
+        drop(entries);
         if is_v2 {
             return self.start_v2_resident(handle).await;
         }
@@ -2795,7 +2985,7 @@ impl ResidentLifecycle for ComponentProvider {
             .flatten();
         #[cfg(any(test, feature = "test-hooks"))]
         let v1_cleanup_hold;
-        let (engine, component, sealed, stop_requested, fuel, run_deadline, exit_order) = {
+        let ((engine, component), sealed, stop_requested, fuel, run_deadline, exit_order) = {
             let mut instances = self.instances.write().await;
             let instance = instances
                 .get_mut(&handle.id)
@@ -2812,8 +3002,7 @@ impl ResidentLifecycle for ComponentProvider {
                 v1_cleanup_hold = instance.v1_cleanup_hold.take();
             }
             (
-                instance.engine.clone(),
-                instance.component.clone(),
+                instance.execution.local(),
                 instance.sealed,
                 instance.stop_requested.clone(),
                 instance.fuel,
@@ -2938,6 +3127,20 @@ impl ComputeProvider for ComponentProvider {
             return Ok(());
         };
         let id = handle.id.clone();
+        if let Execution::Worker(worker) = &instance.execution {
+            worker.stop.request();
+            if !instance.starting {
+                instances.remove(&id);
+                return Ok(());
+            }
+            instance.status = CapsuleStatus::Stopping;
+            let mut activation = ResidentActivation::new(handle.clone(), worker.outcome.clone());
+            drop(instances);
+            return match activation.ended().await {
+                ActivationOutcome::Trapped(message) => Err(ElastosError::Compute(message)),
+                _ => Ok(()),
+            };
+        }
         let v2 = instance.manifest.bus_contract.as_deref() == Some(ELASTOS_BUS_V2_CONTRACT);
         if !v2 && instance.status == CapsuleStatus::Running {
             // A resident v1 activation is ended by its own epoch callback; the
@@ -4742,7 +4945,7 @@ mod tests {
         let handle = provider.load_admitted(bytes, manifest).await.unwrap();
         let instances = provider.instances.read().await;
         assert!(Engine::same(
-            &instances[&handle.id].engine,
+            &instances[&handle.id].execution.local().0,
             &ComponentProvider::v2_engine().unwrap()
         ));
         drop(instances);
@@ -9422,6 +9625,52 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("stop ends the start function");
         assert_eq!(outcome, Err(ActivationOutcome::Stopped));
+    }
+
+    #[tokio::test]
+    async fn cancelled_worker_keeps_both_slots_and_exit_order_through_reap() {
+        let provider = ComponentProvider::new();
+        let local = load_v2_fixture(&provider, v2_variant(&[])).await;
+        let (entered, running) = oneshot::channel();
+        let (reap, held) = oneshot::channel();
+        let handle = provider
+            .register_worker(local.manifest, move |ready, stop, order| async move {
+                entered.send(()).unwrap();
+                stop.await.unwrap();
+                ready.send(()).unwrap(); // late, while Stop owns the entry
+                order.observe_exit();
+                held.await.unwrap();
+                Ok(Outcome::Limited)
+            })
+            .await
+            .unwrap();
+        let order = Arc::new(ActivationOrder::default());
+        let id = &handle.id;
+        provider.set_activation_order(id, order.clone()).await;
+        let before = order.stop_intent();
+        let mut start = provider.start_resident(&handle);
+        tokio::select! { _ = &mut start => panic!("early Ready"), _ = running => () }
+        drop(start);
+        let mut a = provider.stop(&handle);
+        let mut b = provider.stop_resident(&handle);
+        tokio::select! { biased;
+            _ = &mut a => panic!("early stop"),
+            _ = &mut b => panic!("early stop"),
+            _ = tokio::task::yield_now() => (),
+        }
+        let late = order.stop_intent();
+        assert!(!order.precedes_exit(late));
+        assert_eq!(provider.compile_slot.available_permits(), 0);
+        let status = provider.status(&handle).await.unwrap();
+        assert_eq!(status, CapsuleStatus::Stopping);
+        assert!(v2_slot(&provider.instances.read().await[id]));
+        reap.send(()).unwrap();
+        a.await.unwrap();
+        b.await.unwrap();
+        assert_eq!(provider.compile_slot.available_permits(), 1);
+        assert!(provider.status(&handle).await.is_err());
+        assert!(order.ended_by_runtime_limit());
+        assert!(order.precedes_exit(before) && !order.precedes_exit(late));
     }
 
     #[tokio::test]

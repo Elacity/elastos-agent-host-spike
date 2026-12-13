@@ -327,3 +327,80 @@ async fn resident_owns_the_loaded_child() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn provider_owns_the_resident_child() -> anyhow::Result<()> {
+    use elastos_runtime::provider::bridge::WORKER_TRANSFERS;
+    let name = "runtime::worker_load_installed_tests::provider_owns_the_resident_child";
+    if !crate::binaries::run_isolated(name) {
+        return Ok(());
+    }
+    use elastos_common::CapsuleStatus;
+    use elastos_compute::providers::ActivationOutcome;
+    let (_, home, folder, parked) = fixture(true).await;
+    let provider = ComponentProvider::new();
+    let before = children();
+    let v1: CapsuleManifest = serde_json::from_str(&tests::component_manifest_json("spin"))?;
+    let v2: CapsuleManifest = serde_json::from_slice(&fs::read(folder.join("capsule.json"))?)?;
+    for case in ["v1", "v2", "v1-loss", "v2-loss", "start"] {
+        let (kill, starting) = (case.ends_with("loss"), case == "start");
+        let (manifest, bytes) = if case.starts_with("v2") {
+            (v2.clone(), parked.clone())
+        } else {
+            (v1.clone(), tests::spinning_guest(starting))
+        };
+        let path = home.path().canonicalize()?;
+        let (sent, run) = tokio::sync::oneshot::channel();
+        let handle = provider
+            .register_worker(manifest.clone(), move |ready, stop, order| async move {
+                let request = crate::worker_resident::Resident {
+                    manifest,
+                    ready,
+                    stop,
+                    order,
+                    kill,
+                    run_sent: Some(sent),
+                };
+                match worker_load_home::spawn(path, bytes, Some(request)).await {
+                    Ok(futures_util::future::Either::Right(end)) => Ok(end),
+                    other => Err(ElastosError::Compute(format!("{other:?}"))),
+                }
+            })
+            .await?;
+        assert_eq!(provider.status(&handle).await?, CapsuleStatus::Loading);
+        assert!(WORKER_TRANSFERS.take().is_empty());
+        let start = provider.start_resident(&handle);
+        if starting {
+            let (result, stopped) = tokio::join!(start, async {
+                run.await.unwrap();
+                let status = provider.status(&handle).await.unwrap();
+                assert_eq!(status, CapsuleStatus::Loading);
+                provider.stop(&handle).await
+            });
+            stopped?;
+            let error = result.err().unwrap().to_string();
+            assert!(error.contains(STOPPED_BEFORE_RUN));
+            assert_eq!(WORKER_TRANSFERS.take().len(), 1);
+        } else {
+            let mut activation = start.await?;
+            let live: Vec<_> = children().difference(&before).copied().collect();
+            assert_eq!(live.len(), 1);
+            assert_eq!(WORKER_TRANSFERS.take(), live);
+            assert_eq!(provider.status(&handle).await?, CapsuleStatus::Running);
+            let result = provider.stop_resident(&handle).await;
+            let end = activation.ended().await;
+            assert_eq!(activation.outcome(), Some(end.clone()));
+            if kill {
+                assert!(result.is_err() && matches!(end, ActivationOutcome::Trapped(_)));
+            } else {
+                result?;
+                assert_eq!(end, ActivationOutcome::Stopped);
+            }
+        }
+        let word = if kill { libc::SIGKILL } else { 0 };
+        assert_eq!(worker_load_home::REAPED.take(), [word]);
+        assert_eq!(children(), before);
+        assert!(provider.status(&handle).await.is_err());
+    }
+    Ok(())
+}

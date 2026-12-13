@@ -310,11 +310,17 @@ async fn resident_keeps_stdin_open_for_run() -> Result<()> {
         let (done, result) = oneshot::channel();
         let json = crate::runtime::tests::component_manifest_json("app");
         let (run, start, control) = request(json.as_bytes(), false)?;
+        let order = run.order.clone();
         let task = tokio::spawn(super::exchange_load(io, exit, vec![42], Some(run), done));
         let ack = ack(receive(&mut peer).await);
         let receipt = Loaded::decode(&serde_json::to_vec(&ack)?)?;
         peer.write_all(&frame(ack)).await?;
         assert_eq!(receipt.run_bus(&control_frame(&mut peer).await, 1)?, 1);
+        if case == "fast" {
+            sender.send_replace(Some(0));
+            tokio::task::yield_now().await;
+            assert!(!order.precedes_exit(order.stop_intent()));
+        }
         let at = Instant::now();
         let stopping = matches!(case, "stop" | "force");
         use Outcome::{Returned, Stopped};
