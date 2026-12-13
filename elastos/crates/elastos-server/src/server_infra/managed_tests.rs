@@ -2988,6 +2988,39 @@ pub(super) mod carrier {
     const PROBE: &str = "server_infra::managed_tests::carrier::home_carrier_probe";
     pub(in crate::server_infra) const RESTORE: &str = "ELASTOS_TEST_RESTORE_HOME_CARRIER";
 
+    // Run both peers in direct mode without changing other tests' environment.
+    pub(in crate::server_infra) fn in_direct_runtime(module: &str, test: &str) -> bool {
+        if std::env::var("ELASTOS_CARRIER_NETWORK").as_deref() == Ok("direct")
+            && std::env::var("ELASTOS_CARRIER_MDNS").as_deref() == Ok("0")
+            && std::env::var_os("ELASTOS_RELAY_URL").is_none()
+            && std::env::var_os("ELASTOS_RELAY_SPKI_SHA256").is_none()
+        {
+            return true;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.env_clear();
+        if std::env::var_os(RESTORE).is_some() {
+            command.env(RESTORE, "1");
+        }
+        let (_, module) = module.split_once("::").unwrap();
+        let output = command
+            .args(["--exact", &format!("{module}::{test}"), "--nocapture"])
+            .env("HOME", dir.path())
+            .env("XDG_DATA_HOME", dir.path())
+            .env("ELASTOS_CARRIER_NETWORK", "direct")
+            .env("ELASTOS_CARRIER_MDNS", "0")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        eprint!("{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}"
+        );
+        false
+    }
+
     #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
     struct Owner {
         pid: u32,
@@ -3105,11 +3138,16 @@ pub(super) mod carrier {
 
     #[tokio::test]
     async fn carrier_listener_owner() {
-        ownership("127.0.0.1:0".parse().unwrap(), false).await;
+        if in_direct_runtime(module_path!(), "carrier_listener_owner") {
+            ownership("127.0.0.1:0".parse().unwrap(), false).await;
+        }
     }
 
     #[tokio::test]
     async fn carrier_listener_owner_on_bind_failure() {
+        if !in_direct_runtime(module_path!(), "carrier_listener_owner_on_bind_failure") {
+            return;
+        }
         // Exercise a refused loopback bind even in a network-denied test runner.
         // The separate positive control always requires a real listener.
         let held = UdpSocket::bind("127.0.0.1:0");
@@ -3150,7 +3188,11 @@ pub(super) mod carrier {
             if !control && std::env::var_os(RESTORE).is_some() {
                 command.env(RESTORE, "1");
             }
-            let child = command.env("ELASTOS_CARRIER_MDNS", "0").spawn().unwrap();
+            let child = command
+                .env("ELASTOS_CARRIER_NETWORK", "direct")
+                .env("ELASTOS_CARRIER_MDNS", "0")
+                .spawn()
+                .unwrap();
             // Command retains the child's stdin. Release that copy so Runtime
             // sees EOF as soon as the Home process exits.
             drop(command);

@@ -11,7 +11,7 @@ use elastos_server::collaboration_startup::load_and_accept_collaboration_startup
 use elastos_server::content::ContentProvider;
 use elastos_server::managed::{CarrierEvent, CarrierStatus};
 use std::{future::Future, sync::Arc};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, BufReader};
 
 // Leave both restores dormant when the verified external helper owns
 // availability. Local objects need the built-in route to be ready first.
@@ -82,7 +82,7 @@ impl ManagedStartup {
         let mut service = CarrierRuntimeService::new(node);
         let mut peer = false;
         let mut availability = false;
-        let result = async {
+        let ready = async {
             registry.register_sub_provider("peer", gossip).await?;
             peer = true;
             let holders = async {
@@ -106,24 +106,52 @@ impl ManagedStartup {
             #[cfg(test)]
             super::super::managed_tests::carrier::observe(&service, &registry).await;
             proxy::send(channel.get_mut(), event(CarrierStatus::Online { did })).await?;
-            ensure!(channel.read(&mut [0]).await? == 0, "unexpected Carrier request");
-            Ok(())
+            Ok(channel)
         }.await;
-        // Close the endpoint shared with the invoker before retiring the
-        // generation. An external availability claim belongs to its own helper.
-        let stopped = service.shutdown().await;
-        let withdrawn = if availability {
-            registry.unregister_sub_provider("availability").await
-        } else {
-            Ok(())
-        };
-        if peer {
-            registry.unregister_sub_provider("peer").await?;
-        }
-        withdrawn?;
-        stopped?;
-        result
+        finish_carrier(&registry, service.shutdown(), peer, availability, ready).await
     }
+}
+
+async fn finish_carrier(
+    registry: &ProviderRegistry,
+    shutdown: impl Future<Output = Result<()>>,
+    peer: bool,
+    availability: bool,
+    ready: Result<BufReader<tokio::net::UnixStream>>,
+) -> Result<()> {
+    let mut result = async {
+        let mut channel = ready?;
+        ensure!(
+            channel.read(&mut [0]).await? == 0,
+            "unexpected Carrier request"
+        );
+        Ok(())
+    }
+    .await;
+    // start_carrier_plane installs the invoker as its last successful step.
+    // Refuse new calls even if startup failed before claiming either route.
+    registry.clear_carrier_invoker().await;
+    let mut record = |cleanup: Result<()>| {
+        if let Err(error) = cleanup {
+            if result.is_ok() {
+                result = Err(error);
+            } else {
+                tracing::warn!("Additional Carrier cleanup failure: {error:#}");
+            }
+        }
+    };
+    record(shutdown.await.context("Carrier shutdown failed"));
+    for (route, owned) in [("availability", availability), ("peer", peer)] {
+        if owned {
+            record(
+                registry
+                    .unregister_sub_provider(route)
+                    .await
+                    .with_context(|| format!("Failed to remove Carrier route {route}")),
+            );
+        }
+    }
+    result
 }
 
 #[cfg(test)]
@@ -131,10 +159,15 @@ mod tests {
     use super::*;
     use crate::server_infra::{
         managed::Endpoint,
-        managed_tests::{admit, HOME, LIMIT, RUNTIME},
+        managed_tests::{admit, carrier::in_direct_runtime, HOME, LIMIT, RUNTIME},
         register_content_plane,
     };
-    use elastos_server::{documents::DocumentsProvider, managed::CarrierOpen};
+    use elastos_runtime::provider::{
+        ProviderCarrierRoute, ProviderInvocation, ProviderInvocationTransport, ProviderTransfer,
+    };
+    use elastos_server::{
+        carrier::CarrierProviderInvoker, documents::DocumentsProvider, managed::CarrierOpen,
+    };
     use std::{cell::Cell, fs, num::NonZeroU64, os::unix::net::UnixStream, path::Path};
     use tokio::time::timeout;
 
@@ -185,6 +218,12 @@ mod tests {
 
     #[tokio::test]
     async fn optional_failure_warns_and_disables_carrier() {
+        if !in_direct_runtime(
+            module_path!(),
+            "optional_failure_warns_and_disables_carrier",
+        ) {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let (startup, client) = pair(root);
@@ -266,8 +305,124 @@ mod tests {
         }
     }
 
+    async fn assert_carrier_call_refused(registry: &ProviderRegistry, did: &str) {
+        let error = registry
+            .invoke_provider(ProviderInvocation {
+                source: "content-provider".into(),
+                target: "content".into(),
+                op: "fetch".into(),
+                request: serde_json::json!({"op":"fetch"}),
+                transfer: ProviderTransfer::Bytes,
+                range: None,
+                progress: None,
+                transport: ProviderInvocationTransport::Carrier(ProviderCarrierRoute::PeerDid {
+                    peer_did: did.into(),
+                    timeout_ms: Some(500),
+                    reply_wait_ms: Some(500),
+                }),
+            })
+            .await
+            .expect_err("a retired Carrier must refuse dispatch");
+        assert!(
+            error
+                .to_string()
+                .contains("requires registered Carrier invoker"),
+            "{error}"
+        );
+        assert!(!registry.carrier_invoker_registered().await);
+    }
+
+    #[tokio::test]
+    async fn carrier_channel_disconnect_refuses_the_next_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let (startup, client) = pair(dir.path());
+        let registry = ProviderRegistry::new();
+        registry
+            .set_carrier_invoker(Arc::new(CarrierProviderInvoker::new()))
+            .await;
+        let ready = startup.endpoint.chain_stream();
+        assert!(registry.carrier_invoker_registered().await);
+        drop(client);
+        timeout(
+            LIMIT,
+            finish_carrier(&registry, async { Ok(()) }, false, false, ready),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_carrier_call_refused(&registry, &startup.did).await;
+    }
+
+    #[tokio::test]
+    async fn failed_carrier_start_retires_invoker_before_shutdown() {
+        let registry = ProviderRegistry::new();
+        registry
+            .set_carrier_invoker(Arc::new(CarrierProviderInvoker::new()))
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let (_, did) = elastos_identity::load_or_create_did(dir.path()).unwrap();
+        let shutdown = async {
+            assert_carrier_call_refused(&registry, &did).await;
+            anyhow::bail!("shutdown failed")
+        };
+        let result = Err(anyhow::anyhow!("startup failed"));
+        let error = finish_carrier(&registry, shutdown, false, false, result)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "startup failed");
+    }
+
+    #[tokio::test]
+    async fn carrier_peer_conflict_retires_invoker_and_preserves_peer() {
+        if !in_direct_runtime(
+            module_path!(),
+            "carrier_peer_conflict_retires_invoker_and_preserves_peer",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (startup, client) = pair(root);
+        let did = startup.did.clone();
+        fs::write(
+            root.join("config.toml"),
+            "carrier_bind_addr = '127.0.0.1:0'",
+        )
+        .unwrap();
+        let registry = Arc::new(ProviderRegistry::new());
+        let content = register_content_plane(&registry, root).await.unwrap();
+        registry
+            .register_sub_provider("peer", content.clone())
+            .await
+            .unwrap();
+        let mut channel = client.chain_stream().unwrap();
+        proxy::send(channel.get_mut(), CarrierOpen::Carrier { home: HOME })
+            .await
+            .unwrap();
+        let error = timeout(LIMIT, startup.serve_carrier(registry.clone(), None))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("'peer' is already registered"),
+            "{error:#}"
+        );
+        assert_carrier_call_refused(&registry, &did).await;
+        let peer = registry
+            .registration_for_uri("elastos://peer/status")
+            .await
+            .unwrap();
+        assert_eq!(peer.provider, content.name());
+    }
+
     #[tokio::test]
     async fn carrier_disconnect_retires_only_the_local_routes() {
+        if !in_direct_runtime(
+            module_path!(),
+            "carrier_disconnect_retires_only_the_local_routes",
+        ) {
+            return;
+        }
         for external in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path();
@@ -295,6 +450,7 @@ mod tests {
                     client.follow_carrier(HOME).await.unwrap().as_ref(),
                     Some(&did)
                 );
+                assert!(registry.carrier_invoker_registered().await);
                 let provider = registry
                     .registration_for_uri("elastos://availability/status")
                     .await
@@ -320,6 +476,7 @@ mod tests {
             .await
             .unwrap();
             served.unwrap();
+            assert_carrier_call_refused(&registry, &did).await;
             let claims = registry.sub_provider_schemes().await;
             assert!(!claims.iter().any(|s| s == "peer"));
             assert_eq!(claims.iter().any(|s| s == "availability"), external);
