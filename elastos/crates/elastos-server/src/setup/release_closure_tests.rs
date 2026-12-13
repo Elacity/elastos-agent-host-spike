@@ -5562,6 +5562,72 @@ async fn stored_stage_refuses_a_different_explicit_cid() {
     assert_eq!(fs::read(slot.join("payload.bin")).unwrap(), before);
 }
 
+/// A passive content root refuses an explicit dependency CID that is not the
+/// signed record, before that dependency is opened.
+#[tokio::test]
+async fn stored_stage_refuses_a_passive_explicit_cid() {
+    let decoy = tempfile::tempdir().unwrap();
+    fs::write(
+        decoy.path().join("capsule.json"),
+        serde_json::to_vec(&closure_manifest("dep", &[])).unwrap(),
+    )
+    .unwrap();
+    fs::write(decoy.path().join("payload.bin"), b"decoy-slot").unwrap();
+    let decoy_cid = crate::stage_cmd::bundle_cid(decoy.path()).unwrap();
+    let dep = pack_manifest(&closure_manifest("dep", &[]), &[("payload.bin", b"dep")]);
+    let edge = pack_manifest(
+        &explicit_requirement("edge", "dep", &decoy_cid),
+        &[("payload.bin", b"page")],
+    );
+    let (home, admission, _) = signed_closure_with_seed(
+        &[("dep".into(), dep.clone()), ("edge".into(), edge.clone())],
+        &[],
+        &[],
+        Some([71; 32]),
+    );
+    install_row(&home, &admission, "dep", &dep, true).await;
+    let pins = admission.pins.as_ref().unwrap();
+    let resolved = pins.resolve("edge", false).unwrap();
+    let row = admission.row("edge", resolved.info()).unwrap();
+    let record = pins.record(&row).unwrap();
+    let signed_dep = pins
+        .record(&pins.resolve("dep", false).unwrap())
+        .unwrap()
+        .bundle_cid
+        .clone();
+    assert_ne!(signed_dep, decoy_cid);
+    let (_archive, extracted) = crate::release_closure::unpack(&edge, &row).unwrap();
+    super::write_recorded_receipts(&row, &extracted, Some(pins)).unwrap();
+    let source = tempfile::tempdir().unwrap();
+    copy_dir_recursive(&extracted, source.path()).unwrap();
+    let cid = crate::stage_cmd::bundle_cid(source.path()).unwrap();
+    assert_eq!(cid, record.bundle_cid);
+    let parsed: elastos_bundle_identity::LabCid = decoy_cid.parse().unwrap();
+    let slot = crate::bundle_admission::bundle_slot(&home.data, &parsed);
+    copy_dir_recursive(decoy.path(), &slot).unwrap();
+    let before = fs::read(slot.join("payload.bin")).unwrap();
+    fs::write(
+        crate::bundle_admission::bundle_signature_path(&home.data, &parsed),
+        crate::bundle_admission::tests::signed(&decoy_cid, &fixture_key(&home.data)),
+    )
+    .unwrap();
+    let signature = sign_outside(&home.data, "edge.sig.json", &cid, &fixture_key(&home.data));
+    let (runtime, _hold) = runtime_on(&home.data, &[]).await;
+    let error =
+        crate::stage_cmd::stage_bundle(&runtime, &home.data, source.path(), &signature).await;
+    assert!(error.is_err(), "passive explicit cid staged");
+    let error = error.unwrap_err();
+    assert_eq!(error.code(), "bundle_requirement_mismatch", "{error}");
+    let text = error.to_string();
+    assert!(text.contains("explicit CID"), "{text}");
+    assert!(text.contains("differs"), "{text}");
+    assert!(text.contains(&decoy_cid), "{text}");
+    assert!(text.contains(&signed_dep), "{text}");
+    assert!(!text.contains("holds files"), "{text}");
+    assert!(!text.contains("called"), "{text}");
+    assert_eq!(fs::read(slot.join("payload.bin")).unwrap(), before);
+}
+
 #[tokio::test]
 async fn stored_stage_registers_a_named_provider() {
     let dep = pack_manifest(&closure_manifest("dep", &[]), &[("payload.bin", b"dep")]);

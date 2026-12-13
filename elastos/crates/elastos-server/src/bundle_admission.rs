@@ -1089,6 +1089,11 @@ async fn admit_stored_bundle(
         .entry(MANIFEST_FILE)
         .ok_or_else(|| walk_refusal(Refusal::NoManifest))?
         .to_vec();
+    // A provider root already compared explicit CIDs in `release_member_edges`.
+    // A passive root returns before that parser, so compare here, before open.
+    if provider.is_none() {
+        explicit_dependency_matches_record(&manifest, pins)?;
+    }
     let dependency_trust = pins
         .trust()
         .map_err(|error| release_refusal(name, &error))?;
@@ -1103,6 +1108,49 @@ async fn admit_stored_bundle(
     )
     .await?;
     Ok(AdmittedFolder { provider })
+}
+
+/// An explicit dependency CID on a passive stored root has to be the signed
+/// record's bundle CID. This runs before [`close_release`] opens the row.
+#[cfg(unix)]
+fn explicit_dependency_matches_record(
+    manifest: &[u8],
+    pins: &crate::capsule_record::ReleasePins,
+) -> Result<(), BundleRefusal> {
+    let value: serde_json::Value = serde_json::from_slice(manifest)
+        .map_err(|error| walk_refusal(Refusal::ManifestUnparsed(error.to_string())))?;
+    let Some(requires) = value.get("requires").and_then(|list| list.as_array()) else {
+        return Ok(());
+    };
+    for requirement in requires {
+        let name = requirement
+            .get("name")
+            .and_then(|name| name.as_str())
+            .unwrap_or("");
+        // Leave a bad name to `close_release`, which refuses it before opening.
+        if !plain_requirement(name) {
+            return Ok(());
+        }
+        if requirement.get("kind").and_then(|kind| kind.as_str()) == Some("external") {
+            continue;
+        }
+        let Some(pin) = requirement.get("cid").and_then(|cid| cid.as_str()) else {
+            continue;
+        };
+        let row = pins
+            .resolve(name, false)
+            .map_err(|error| release_refusal(name, &error))?;
+        let record = pins
+            .record(&row)
+            .map_err(|error| release_refusal(name, &error))?;
+        if pin != record.bundle_cid {
+            return Err(BundleRefusal::ExplicitCidDiffers {
+                explicit: pin.to_owned(),
+                signed: record.bundle_cid.clone(),
+            });
+        }
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
