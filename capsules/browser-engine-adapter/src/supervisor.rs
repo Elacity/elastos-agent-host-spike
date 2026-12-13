@@ -111,6 +111,10 @@ pub(super) fn run_supervisor_launch(
         "display_mode": context.display_mode,
         "guarantee_level": context.guarantee_level,
     });
+    if let Some([kernel, initrd]) = &context.boot_hashes {
+        request["kernel_sha256"] = json!(kernel);
+        request["initrd_sha256"] = json!(initrd);
+    }
     if let Some(viewport) = context.viewport {
         request["viewport"] = json!(viewport);
     }

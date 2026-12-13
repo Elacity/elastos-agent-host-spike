@@ -277,35 +277,56 @@ fn verified_sets() -> &'static Mutex<VecDeque<VerifiedSet>> {
 
 /// Capture only identities whose bytes this process admitted. Alias links may
 /// select the verified target; changed target bytes require another admission.
-pub(crate) fn verified_seed_identity(
+pub(crate) fn verified_launch_image(
     rootfs: &Path,
     platform: &str,
-) -> anyhow::Result<BrowserVmSeedIdentity> {
+) -> anyhow::Result<super::VerifiedBrowserImage> {
+    verified_launch_image_in(verified_sets(), rootfs, platform)
+}
+
+#[cfg(test)]
+fn verified_seed_identity(rootfs: &Path, platform: &str) -> anyhow::Result<BrowserVmSeedIdentity> {
     verified_seed_identity_in(verified_sets(), rootfs, platform)
 }
 
+#[cfg(test)]
 fn verified_seed_identity_in(
     cache: &Mutex<VecDeque<VerifiedSet>>,
     rootfs: &Path,
     platform: &str,
 ) -> anyhow::Result<BrowserVmSeedIdentity> {
+    Ok(verified_launch_image_in(cache, rootfs, platform)?.0)
+}
+
+fn verified_launch_image_in(
+    cache: &Mutex<VecDeque<VerifiedSet>>,
+    rootfs: &Path,
+    platform: &str,
+) -> anyhow::Result<super::VerifiedBrowserImage> {
     let identity = BrowserVmSeedIdentity::read(rootfs)?;
     let keys = cache
         .lock()
         .unwrap_or_else(|err| err.into_inner())
         .iter()
-        .filter(|entry| entry.verification.result.get().is_some_and(Result::is_ok))
-        .map(|entry| entry.key.clone())
+        .filter(|e| e.key.platform == platform && e.key.identities[1].1 == identity.target)
+        .map(|e| (e.key.clone(), e.verification.result.get().cloned()))
         .collect::<Vec<_>>();
-    ensure!(
-        keys.iter().any(|key| {
-            key.platform == platform
-                && key.identities[1].1 == identity.target
-                && image_identities(&key.paths).is_ok_and(|current| current == key.identities)
-        }),
-        "Browser rootfs seed has no current Runtime admission; retry Browser open"
-    );
-    Ok(identity)
+    let mut admitted = None;
+    for (key, result) in keys {
+        if image_identities(&key.paths).is_ok_and(|current| current == key.identities) {
+            let hashes = result
+                .and_then(Result::ok)
+                .context("Browser image unverified")?;
+            ensure!(
+                admitted.as_ref().is_none_or(|prior| prior == &hashes),
+                "conflicting Browser image admissions"
+            );
+            admitted = Some(hashes);
+        }
+    }
+    let [_, kernel, initrd] = admitted
+        .context("Browser rootfs seed has no current Runtime admission; retry Browser open")?;
+    Ok((identity, [kernel, initrd]))
 }
 
 fn image_identities(paths: &[PathBuf; 4]) -> anyhow::Result<Vec<(FileIdentity, FileIdentity)>> {
@@ -2168,6 +2189,13 @@ JSON
             let seed = verified_seed_identity(&rootfs, platform)
                 .expect("cold acquisition must admit the seed for the first Browser open");
             seed.check(&rootfs).unwrap();
+            let image = verified_launch_image(&rootfs, platform).unwrap();
+            for request in crate::api::gateway::image_launch_requests(json!({}), image) {
+                assert_eq!(request["op"], "launch");
+                assert_eq!(request["verified_rootfs"], json!(seed));
+                assert_eq!(request["kernel_sha256"], sha(b"kernel"));
+                assert_eq!(request["initrd_sha256"], sha(b"initrd"));
+            }
             let paths = FILES.map(|name| data.join(INSTALL_PATH).join(name));
             verify_cached_payload(
                 &paths,

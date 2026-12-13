@@ -16,6 +16,7 @@ use elastos_common::browser_protocol::{
     BROWSER_ENGINE_PROVIDER_ID, BROWSER_ENGINE_READINESS_SCHEMA,
     BROWSER_INSPECTION_MAX_RESPONSE_BYTES,
 };
+use elastos_common::browser_vm_seed::BrowserVmSeedIdentity;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -69,7 +70,9 @@ enum Request {
     },
     Launch {
         #[serde(default)]
-        verified_rootfs: Option<Value>,
+        verified_rootfs: Option<Box<BrowserVmSeedIdentity>>,
+        kernel_sha256: Option<String>,
+        initrd_sha256: Option<String>,
         url: String,
         stream_session: Box<StreamSessionReceipt>,
         lifecycle_generation: String,
@@ -696,6 +699,7 @@ fn engine_terminal_cleanup_result(
 }
 
 struct LaunchContext<'a> {
+    boot_hashes: Option<[String; 2]>,
     verified_rootfs: Option<Value>,
     url: &'a str,
     stream_session: &'a StreamSessionReceipt,
@@ -770,6 +774,8 @@ impl BrowserEngineAdapter {
             ),
             Request::Launch {
                 verified_rootfs,
+                kernel_sha256,
+                initrd_sha256,
                 url,
                 stream_session,
                 lifecycle_generation,
@@ -786,6 +792,14 @@ impl BrowserEngineAdapter {
                 transport_authority,
                 transport_secret,
             } => {
+                let valid = |s: &str| {
+                    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                };
+                let boot_hashes = match (&verified_rootfs, kernel_sha256, initrd_sha256) {
+                    (None, None, None) => None,
+                    (Some(_), Some(k), Some(i)) if valid(&k) && valid(&i) => Some([k, i]),
+                    _ => return Response::error("invalid_request", "Invalid VM boot hashes"),
+                };
                 let transport = match vz_transport_launch_context(
                     page_id,
                     vm_id,
@@ -797,7 +811,8 @@ impl BrowserEngineAdapter {
                 };
                 self.launch_with_generation(
                     LaunchContext {
-                        verified_rootfs,
+                        verified_rootfs: verified_rootfs.map(|seed| json!(seed)),
+                        boot_hashes,
                         url: &url,
                         stream_session: &stream_session,
                         profile,
@@ -1477,6 +1492,7 @@ impl BrowserEngineAdapter {
     ) -> Response {
         self.launch_with_viewport(LaunchContext {
             verified_rootfs: None,
+            boot_hashes: None,
             url,
             stream_session,
             profile: BrowserProfileDescriptor {

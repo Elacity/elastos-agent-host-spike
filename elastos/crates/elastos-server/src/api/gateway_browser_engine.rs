@@ -13,13 +13,7 @@ pub(in crate::api::gateway) async fn resolve_browser_engine_adapter(
     requested_adapter: Option<&str>,
     display_mode: BrowserDisplayMode,
     guarantee_level: BrowserGuaranteeLevel,
-) -> Result<
-    (
-        String,
-        Option<elastos_common::browser_vm_seed::BrowserVmSeedIdentity>,
-    ),
-    BrowserCompatibilityError,
-> {
+) -> Result<(String, Option<crate::setup::VerifiedBrowserImage>), BrowserCompatibilityError> {
     let platform = crate::setup::detect_platform();
     let adapter_id = resolve_browser_engine_adapter_with_preparation(
         registry,
@@ -34,7 +28,7 @@ pub(in crate::api::gateway) async fn resolve_browser_engine_adapter(
         match browser_engine_runtime_image_path(registry, data_dir, &adapter_id, &platform).await {
             Some(path) => Some(
                 tokio::task::spawn_blocking(move || {
-                    crate::setup::verified_browser_vm_seed_identity(&path, &platform)
+                    crate::setup::verified_launch_image(&path, &platform)
                 })
                 .await
                 .map_err(|_| BrowserCompatibilityError::EngineUnavailable)?

@@ -599,6 +599,7 @@ fn full_width_generation_omits_absent_viewport_from_private_vz_dispatch() {
     .unwrap();
     let context = LaunchContext {
         verified_rootfs: None,
+        boot_hashes: None,
         url: "https://glidefinance.io/",
         stream_session: &stream_receipt("adapter_ipc"),
         profile: test_browser_profile(),
@@ -765,6 +766,7 @@ fn exact_vz_did_not_act_settlement_survives_supervisor_failure() {
     .unwrap();
     let context = LaunchContext {
         verified_rootfs: None,
+        boot_hashes: None,
         url: "https://glidefinance.io/",
         stream_session: &stream_receipt("adapter_ipc"),
         profile: test_browser_profile(),
@@ -820,6 +822,7 @@ fn mismatched_vz_settlement_is_not_preserved() {
     .unwrap();
     let context = LaunchContext {
         verified_rootfs: None,
+        boot_hashes: None,
         url: "https://glidefinance.io/",
         stream_session: &stream_receipt("adapter_ipc"),
         profile: test_browser_profile(),
@@ -957,6 +960,7 @@ fn launch_rejects_invalid_browser_profile_descriptor() {
     assert_eq!(
         error_code(provider.launch_with_viewport(LaunchContext {
             verified_rootfs: None,
+            boot_hashes: None,
             url: "https://glidefinance.io/",
             stream_session: &stream_receipt("adapter_ipc"),
             profile,
@@ -977,6 +981,7 @@ fn launch_rejects_invalid_browser_profile_descriptor() {
     assert_eq!(
         error_code(provider.launch_with_viewport(LaunchContext {
             verified_rootfs: None,
+            boot_hashes: None,
             url: "https://glidefinance.io/",
             stream_session: &stream_receipt("adapter_ipc"),
             profile,
@@ -1001,6 +1006,7 @@ fn launch_rejects_unimplemented_product_display_modes() {
     assert_eq!(
         error_code(provider.launch_with_viewport(LaunchContext {
             verified_rootfs: None,
+            boot_hashes: None,
             url: "https://glidefinance.io/",
             stream_session: &stream_receipt("adapter_ipc"),
             profile: test_browser_profile(),
@@ -1025,6 +1031,7 @@ fn launch_rejects_mismatched_guarantee_level() {
     assert_eq!(
         error_code(provider.launch_with_viewport(LaunchContext {
             verified_rootfs: None,
+            boot_hashes: None,
             url: "https://glidefinance.io/",
             stream_session: &stream_receipt("adapter_ipc"),
             profile: test_browser_profile(),
@@ -1151,6 +1158,7 @@ fn launch_can_select_configured_adapter_id() {
 
     let response = serde_json::to_value(provider.launch_with_viewport(LaunchContext {
         verified_rootfs: None,
+        boot_hashes: None,
         url: "https://ela.city/",
         stream_session: &stream_receipt("adapter_ipc"),
         profile: test_browser_profile(),
@@ -1203,6 +1211,7 @@ fn launch_rejects_unknown_or_unsafe_adapter_id() {
     assert_eq!(
         error_code(provider.launch_with_viewport(LaunchContext {
             verified_rootfs: None,
+            boot_hashes: None,
             url: "https://ela.city/",
             stream_session: &stream_receipt("adapter_ipc"),
             profile: test_browser_profile(),
@@ -1219,6 +1228,7 @@ fn launch_rejects_unknown_or_unsafe_adapter_id() {
     assert_eq!(
         error_code(provider.launch_with_viewport(LaunchContext {
             verified_rootfs: None,
+            boot_hashes: None,
             url: "https://ela.city/",
             stream_session: &stream_receipt("adapter_ipc"),
             profile: test_browser_profile(),
@@ -1381,6 +1391,7 @@ fn supervisor_launch_preserves_typed_resources_in_use_failure() {
 
     let stream = stream_receipt("adapter_ipc");
     let response = serde_json::to_value(provider.launch_with_viewport(LaunchContext {
+        boot_hashes: Some(["a".repeat(64), "b".repeat(64)]),
         verified_rootfs: Some(json!({"fixture": "process-admitted-seed"})),
         url: "https://glidefinance.io/",
         stream_session: &stream,
@@ -1428,6 +1439,7 @@ fn native_adapter_can_declare_webrtc_display_mode() {
 
     let response = serde_json::to_value(provider.launch_with_viewport(LaunchContext {
         verified_rootfs: None,
+        boot_hashes: None,
         url: "https://glidefinance.io/",
         stream_session: &stream_receipt("adapter_ipc"),
         profile: test_browser_profile(),
@@ -1474,6 +1486,7 @@ fn webrtc_proof_surface_cannot_advertise_audio() {
     assert_eq!(
         error_code(provider.launch_with_viewport(LaunchContext {
             verified_rootfs: None,
+            boot_hashes: None,
             url: "https://youtube.com/",
             stream_session: &stream_receipt("adapter_ipc"),
             profile: test_browser_profile(),
@@ -1509,6 +1522,7 @@ fn webrtc_product_compositor_can_advertise_audio() {
 
     let response = serde_json::to_value(provider.launch_with_viewport(LaunchContext {
         verified_rootfs: None,
+        boot_hashes: None,
         url: "https://youtube.com/",
         stream_session: &stream_receipt("adapter_ipc"),
         profile: test_browser_profile(),
@@ -1555,6 +1569,7 @@ fn supervisor_launch_registers_page_scoped_control_session() {
 
     let response = serde_json::to_value(provider.launch_with_viewport(LaunchContext {
         verified_rootfs: None,
+        boot_hashes: None,
         url: "https://ela.city/",
         stream_session: &stream_receipt("adapter_ipc"),
         profile: test_browser_profile(),
@@ -1653,6 +1668,7 @@ fn launch_fails_closed_when_session_capacity_is_full() {
 
     let first = serde_json::to_value(provider.launch_with_viewport(LaunchContext {
         verified_rootfs: None,
+        boot_hashes: None,
         url: "https://ela.city/",
         stream_session: &stream_receipt("adapter_ipc"),
         profile: test_browser_profile(),
@@ -1675,6 +1691,7 @@ fn launch_fails_closed_when_session_capacity_is_full() {
     assert_eq!(
         error_code(provider.launch_with_viewport(LaunchContext {
             verified_rootfs: None,
+            boot_hashes: None,
             url: "https://glidefinance.io/",
             stream_session: &stream_receipt("adapter_ipc"),
             profile: test_browser_profile(),
@@ -1853,6 +1870,7 @@ fn launch_reaps_stale_isolated_vm_session_before_capacity_check() {
 
     let response = serde_json::to_value(provider.launch_with_viewport(LaunchContext {
         verified_rootfs: None,
+        boot_hashes: None,
         url: "https://ela.city/",
         stream_session: &stream_receipt("adapter_ipc"),
         profile: test_browser_profile(),
@@ -3684,6 +3702,7 @@ fn hosted_remote_browser_can_declare_product_compositor() {
 
     let response = serde_json::to_value(provider.launch_with_viewport(LaunchContext {
         verified_rootfs: None,
+        boot_hashes: None,
         url: "https://example.com/",
         stream_session: &stream_receipt("adapter_ipc"),
         profile: test_browser_profile(),
@@ -3727,6 +3746,7 @@ fn native_adapter_can_declare_native_surface_display_mode() {
 
     let response = serde_json::to_value(provider.launch_with_viewport(LaunchContext {
         verified_rootfs: None,
+        boot_hashes: None,
         url: "https://glidefinance.io/",
         stream_session: &stream_receipt("adapter_ipc"),
         profile: test_browser_profile(),
@@ -3883,6 +3903,51 @@ fn native_adapter_rejects_supervisor_claiming_direct_network() {
         )),
         "invalid_supervisor_result"
     );
+}
+
+#[test]
+fn admitted_boot_image_decodes() {
+    let stream = stream_receipt("adapter_ipc");
+    let generation = format!("sha256:{}", "7".repeat(64));
+    let transport = test_vz_transport_launch(&generation);
+    let mut launch = json!({
+        "op":"launch", "url":"https://glidefinance.io/", "profile":test_browser_profile(),
+        "lifecycle_generation":generation, "principal_id":"person:local:test",
+        "page_id":transport.page_id, "vm_id":transport.vm_id,
+        "transport_authority":transport.authority, "transport_secret":transport.secret,
+        "display_mode":"webrtc_remote_display", "guarantee_level":"mechanism_microvm",
+        "stream_session":{"schema":stream.schema, "stream_id":stream.stream_id,
+            "target":stream.target, "byte_transport":stream.byte_transport,
+            "adapter_ipc":stream.adapter_ipc}
+    });
+    decode_request(&launch.to_string()).unwrap();
+    let seed = std::env::current_exe().unwrap();
+    launch["verified_rootfs"] =
+        json!(elastos_common::browser_vm_seed::BrowserVmSeedIdentity::read(&seed).unwrap());
+    launch["kernel_sha256"] = json!("a".repeat(64));
+    launch["initrd_sha256"] = json!("b".repeat(64));
+    assert!(decode_request(&launch.to_string()).is_ok());
+    let mut adapter = BrowserEngineAdapter::new();
+    let check = r#"test -z "$ELASTOS_BROWSER_ENGINE_REQUEST" && IFS= read -r line || exit 1
+for field in "$@"; do printf '%s' "$line" | grep -Fq "$field" || exit 2; done
+echo '{"schema":"elastos.browser.engine.launch-error/v1","code":"resources_in_use","message":"fixture"}' >&2
+exit 3"#;
+    let fields = ["verified_rootfs", "kernel_sha256", "initrd_sha256"]
+        .map(|key| format!(r#""{key}":{}"#, launch[key]));
+    let config = json!({"adapters":[{"id":"browser-vm-product","kind":"chromium_microvm",
+        "display_modes":["webrtc_remote_display"],"supervisor":{"program":"/bin/sh",
+        "args":["-c",check,"check",fields[0],fields[1],fields[2]]}}]});
+    adapter.init(config);
+    let response = adapter.handle(decode_request(&launch.to_string()).unwrap());
+    assert_eq!(error_code(response), "resources_in_use");
+    for field in ["kernel_sha256", "initrd_sha256"] {
+        for value in [Value::Null, json!("B".repeat(64))] {
+            let mut bad = launch.clone();
+            bad[field] = value;
+            let response = adapter.handle(decode_request(&bad.to_string()).unwrap());
+            assert_eq!(error_code(response), "invalid_request", "{field}");
+        }
+    }
 }
 
 #[test]

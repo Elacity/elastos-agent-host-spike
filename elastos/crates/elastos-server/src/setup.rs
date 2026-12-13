@@ -56,7 +56,11 @@ pub mod verified_executable;
 #[path = "setup/verified_executable_windows.rs"]
 pub mod verified_executable;
 pub(crate) use browser_vm_image::start_background_verification as start_browser_image_verification;
-pub(crate) use browser_vm_image::verified_seed_identity as verified_browser_vm_seed_identity;
+pub(crate) use browser_vm_image::verified_launch_image;
+pub(crate) type VerifiedBrowserImage = (
+    elastos_common::browser_vm_seed::BrowserVmSeedIdentity,
+    [String; 2],
+);
 #[cfg(unix)]
 mod local_model_engine_receipt;
 mod progress;
