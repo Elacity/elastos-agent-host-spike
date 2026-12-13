@@ -13189,8 +13189,17 @@ pub(crate) mod tests {
         write_cache_metadata(&manifest, Some(info), &platform, "llama-server", &bundle).unwrap();
         let bytes = serde_json::to_vec(&manifest).unwrap();
         let expected = bundle.canonicalize().unwrap().join("llama-server");
-        let first = ensure_local_model_engine(&data, &bytes).await.unwrap();
-        let next = ensure_local_model_engine(&data, &bytes).await.unwrap();
+        let start = std::time::Instant::now();
+        let reuse = || futures_lite::future::poll_once(ensure_local_model_engine(&data, &bytes));
+        let first = reuse()
+            .await
+            .expect("installed engine lookup waited")
+            .unwrap();
+        let next = reuse()
+            .await
+            .expect("model switch waited for acquisition")
+            .unwrap();
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
         restore_engine_tree_for_cleanup(&data);
         assert_eq!(first.path, expected);
         assert!(

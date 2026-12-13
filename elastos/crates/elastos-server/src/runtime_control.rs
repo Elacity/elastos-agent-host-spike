@@ -2458,6 +2458,13 @@ mod tests {
 
     #[cfg(unix)]
     fn sign_managed_provider_home() -> crate::installed_release::tests::Fixture {
+        sign_managed_provider_home_with(&[])
+    }
+
+    #[cfg(unix)]
+    fn sign_managed_provider_home_with(
+        extra: &[(&str, &str)],
+    ) -> crate::installed_release::tests::Fixture {
         use std::os::unix::fs::PermissionsExt;
         let mut fixture = crate::installed_release::tests::Fixture::new();
         let script = b"#!/bin/sh\nprintf started > \"$1\"\n";
@@ -2469,8 +2476,10 @@ mod tests {
             ("localhost-provider", "localhost://*"),
             ("did-provider", "elastos://did/*"),
             ("object-provider", "elastos://object/*"),
-            ("model-provider", "elastos://model/*"),
-        ] {
+        ]
+        .into_iter()
+        .chain(extra.iter().copied())
+        {
             let path = bin_dir.join(name);
             std::fs::write(&path, script).unwrap();
             // Same mode as installed_release::tests::start_fixture. Linux
@@ -2569,6 +2578,23 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn run_signed_home_command(command: &mut std::process::Command) -> ExitStatus {
+        let mut child = command.spawn().unwrap();
+        let start = std::time::Instant::now();
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                return status;
+            }
+            if start.elapsed() >= Duration::from_secs(10) {
+                let _ = child.kill();
+                child.wait().unwrap();
+                panic!("signed Home command timed out: {command:?}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(unix)]
     fn start_signed_provider(data: &Path, name: &str) -> String {
         let path = data.join("bin").join(name);
         let prepared = crate::setup::verify_installed_component_start(data, name, &path)
@@ -2578,7 +2604,10 @@ mod tests {
         let mut command = std::process::Command::new(prepared.exec_path());
         command.arg(&marker);
         prepared.attach_std(&mut command, false).unwrap();
-        assert!(command.status().unwrap().success(), "{name} did not start");
+        assert!(
+            run_signed_home_command(&mut command).success(),
+            "{name} did not start"
+        );
         assert_eq!(std::fs::read(&marker).unwrap(), b"started");
         crate::binaries::checked_native_provider_with_data_dir(data, &path)
             .verify_at_spawn()
@@ -2683,24 +2712,22 @@ mod tests {
             return;
         }
 
-        let parent = sign_managed_provider_home();
+        let parent = sign_managed_provider_home_with(&[(NAME, "elastos://model/*")]);
         let child = sync_managed_child(&parent.data);
         let home = managed_runtime_child_home_dir(&parent.data, RUNTIME_KIND_MANAGED_HOME);
         start_signed_provider(&parent.data, NAME);
-        let result = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", std::thread::current().name().unwrap()])
-            .env(PROBE, &child)
-            .env("HOME", &home)
-            .env("XDG_DATA_HOME", managed_runtime_child_xdg_data_home(&home))
-            .env("ELASTOS_ALLOW_SUBORDINATE_RUNTIME_HOST", "1")
-            .env("ELASTOS_CAPSULE_BIN_DIR", parent.data.join("bin"))
-            .output()
-            .unwrap();
+        let status = run_signed_home_command(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(PROBE, &child)
+                .env("HOME", &home)
+                .env("XDG_DATA_HOME", managed_runtime_child_xdg_data_home(&home))
+                .env("ELASTOS_ALLOW_SUBORDINATE_RUNTIME_HOST", "1")
+                .env("ELASTOS_CAPSULE_BIN_DIR", parent.data.join("bin")),
+        );
         assert!(
-            result.status.success() && child.join(".localhost-provider.started").is_file(),
-            "{}{}",
-            String::from_utf8_lossy(&result.stdout),
-            String::from_utf8_lossy(&result.stderr)
+            status.success() && child.join(".localhost-provider.started").is_file(),
+            "managed child failed: {status}"
         );
     }
 
