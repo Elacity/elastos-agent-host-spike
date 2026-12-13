@@ -87,12 +87,13 @@ pub use checked_executable::recover_verified_copies;
 pub use checked_executable::{CheckedExecutable, PreparedExecutable};
 pub use registry::STAGED_CONTENT_PUBLISH_OP;
 pub use registry::{
-    decode_provider_stream_payload, scheme_is_reserved, EntryType, LocalIpfsCapacityObservation,
-    ModelRefreshError, Provider, ProviderByteRange, ProviderCarrierInvoker, ProviderCarrierRoute,
-    ProviderError, ProviderInvocation, ProviderInvocationTransport, ProviderProgress,
-    ProviderRegistration, ProviderRegistry, ProviderStreamOptions, ProviderStreamRead,
-    ProviderStreamSession, ProviderTransfer, PublicIpfsOp, ResourceAction, ResourceResponse,
-    PUBLIC_IPFS_TARGET, RESERVED_RUNTIME_PROVIDER_TARGETS, RESERVED_SCHEMES, RESERVED_SUB_NAMES,
+    decode_provider_stream_payload, scheme_is_reserved, ClaimReplace, EntryType,
+    LocalIpfsCapacityObservation, ModelRefreshError, Provider, ProviderByteRange,
+    ProviderCarrierInvoker, ProviderCarrierRoute, ProviderError, ProviderInvocation,
+    ProviderInvocationTransport, ProviderProgress, ProviderRegistration, ProviderRegistry,
+    ProviderStreamOptions, ProviderStreamRead, ProviderStreamSession, ProviderTransfer,
+    PublicIpfsOp, ResourceAction, ResourceResponse, PUBLIC_IPFS_TARGET,
+    RESERVED_RUNTIME_PROVIDER_TARGETS, RESERVED_SCHEMES, RESERVED_SUB_NAMES,
 };
 
 // Re-export for use by external provider implementations

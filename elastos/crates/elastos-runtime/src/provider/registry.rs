@@ -867,6 +867,23 @@ fn bundle_namespace(name: &str) -> bool {
 
 type SchemeClaim = (String, Arc<dyn Provider>);
 
+#[derive(Clone, Copy, Debug)]
+pub enum ClaimReplace<'a> {
+    Never,
+    Own,
+    Holder(&'a str),
+}
+
+impl From<bool> for ClaimReplace<'_> {
+    fn from(replace_own: bool) -> Self {
+        if replace_own {
+            Self::Own
+        } else {
+            Self::Never
+        }
+    }
+}
+
 /// Registry of providers
 pub struct ProviderRegistry {
     /// Map of normalized scheme -> owner and provider
@@ -1076,13 +1093,18 @@ impl ProviderRegistry {
         }
     }
 
-    /// Claim every scheme atomically; replacement requires the same owner.
+    /// Claim every scheme atomically; replacement requires the named holder.
     pub async fn register(
         &self,
         owner: &str,
         provider: Arc<dyn Provider>,
-        replace_own: bool,
+        replace: impl Into<ClaimReplace<'_>>,
     ) -> Result<(), ProviderError> {
+        let replace_own = match replace.into() {
+            ClaimReplace::Never => false,
+            ClaimReplace::Own => true,
+            ClaimReplace::Holder(from) => return self.transfer(from, owner, provider).await,
+        };
         self.install_claim(owner, None, provider, replace_own).await
     }
 

@@ -324,4 +324,7 @@
 # macOS virtual machines (GitHub's macos-15). Measured with scripts/core-size.py (16940 -> 16942).
 # #1961: P2-13 S1 confined key-free worker launch, supervision, and the worker flag in the Linux filter. Measured 17340 -> 17764 (+424) with python3 scripts/core-size.py.
 # Merge of origin/spike/agent-host (fed5b7cd6) into P2-10 S6. scripts/core-size.py measured 17766 + 38 = 17804 code lines.
-17804
+# +21: P2-10 S7 r2: ClaimReplace::Holder in ProviderRegistry::register transfers
+# a scheme slot atomically from the verified predecessor owner to the successor
+# bundle owner so post-settlement dispatch matches the successor grant.
+17825
