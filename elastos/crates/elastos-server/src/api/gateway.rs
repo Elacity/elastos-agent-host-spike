@@ -51,8 +51,6 @@ mod gateway_assistant;
 mod gateway_assistant_workspace_v2;
 #[path = "gateway_browser.rs"]
 mod gateway_browser;
-#[cfg(all(test, unix))]
-pub(crate) use gateway_browser::image_launch_requests;
 #[path = "gateway_browser_internet.rs"]
 mod gateway_browser_internet;
 #[cfg(test)]

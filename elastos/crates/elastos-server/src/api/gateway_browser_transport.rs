@@ -1189,7 +1189,7 @@ fn current_unix_secs() -> Result<u64, String> {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+mod tests {
     use super::*;
     #[cfg(unix)]
     use std::io::Write as _;
@@ -1198,7 +1198,7 @@ pub(super) mod tests {
     #[cfg(unix)]
     use std::process::{Command, Stdio};
 
-    pub(in crate::api::gateway::gateway_browser) fn write_config(root: &Path) {
+    fn write_config(root: &Path) {
         let config_dir = root.join("config");
         std::fs::create_dir_all(&config_dir).unwrap();
         let path = config_dir.join("browser-vz-vsock-transport.json");

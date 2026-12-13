@@ -804,15 +804,6 @@ pub(in crate::api::gateway) fn forward_remote_wallet_consumer_request(
     Ok(request)
 }
 
-pub(super) fn remote_launch_request(
-    mut request: Value,
-    image: Option<VerifiedBrowserImage>,
-) -> Value {
-    request["op"] = json!("launch");
-    attach_vm_image(&mut request, image);
-    request
-}
-
 async fn prepare(page: &ServedPage) -> Result<Prepared> {
     let gateway = &page.gateway;
     let registry = gateway
@@ -832,7 +823,7 @@ async fn prepare(page: &ServedPage) -> Result<Prepared> {
         serde_json::from_value(intent["guarantee_level"].clone())?;
     validate_browser_launch_contract(mode, guarantee)?;
     let principal = owner.storage_principal();
-    let (adapter, image) = resolve_browser_engine_adapter(
+    let (adapter, verified_rootfs) = resolve_browser_engine_adapter(
         registry,
         &gateway.data_dir,
         &principal,
@@ -902,13 +893,13 @@ async fn prepare(page: &ServedPage) -> Result<Prepared> {
                 == owner.page_id,
             "Engine Wallet launch request escaped its page"
         );
-        let launch_request = json!({"url":url,"stream_session":browser_engine_stream_session(&stream),
+        let mut request = json!({"op":"launch","url":url,"stream_session":browser_engine_stream_session(&stream),
             "lifecycle_generation":owner.generation,"principal_id":principal,"profile":profile,
             "wallet":wallet,
             "viewport":intent["viewport"],"display_mode":mode,"guarantee_level":guarantee,
             "adapter_id":owner.adapter_id,"page_id":owner.page_id,"vm_id":owner.vm_id,
             "transport_authority":transport.authority,"transport_secret":transport.secret});
-        let request = remote_launch_request(launch_request, image);
+        attach_vm_image(&mut request, verified_rootfs);
         Ok::<_, anyhow::Error>(Prepared {reservation:reservation.clone(),owner_launch_id,
             principal_id:principal,request,stream,authority:transport.authority,viewer})
     }.await;

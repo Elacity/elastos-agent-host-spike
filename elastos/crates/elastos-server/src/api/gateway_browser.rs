@@ -89,61 +89,6 @@ fn attach_vm_image(request: &mut serde_json::Value, image: Option<VerifiedBrowse
     }
 }
 
-fn engine_launch_call(
-    mut request: serde_json::Value,
-    image: Option<VerifiedBrowserImage>,
-) -> Result<BrowserProviderResourceCall, (StatusCode, String)> {
-    attach_vm_image(&mut request, image);
-    browser_provider_resource_call(
-        "browser-engine",
-        "launch",
-        "elastos://browser-engine/launch".into(),
-        request,
-    )
-}
-
-#[cfg(all(test, unix))]
-pub(crate) fn image_launch_requests(
-    data: &FsPath,
-    image: VerifiedBrowserImage,
-) -> [serde_json::Value; 2] {
-    use crate::auth::{r4_fixture, PrincipalKind, ResolvedPrincipalRoot};
-    let principal = r4_fixture::ID;
-    r4_fixture::store(data, PrincipalKind::Human);
-    let root = ResolvedPrincipalRoot::resolve(data, data, principal).unwrap();
-    let (_, profile) = browser_profile_launch_descriptor(data, principal, &root).unwrap();
-    gateway_browser_transport::tests::write_config(data);
-    let binding = BrowserVzTransportLaunchBinding {
-        generation: &format!("sha256:{}", "7".repeat(64)),
-        page_id: "page:image",
-        vm_id: "vm:image",
-        principal_id: principal,
-        egress_stream_id: "stream:image",
-        egress_target: "tls://example.com:443",
-        egress_runtime_socket_path: "/dev/fd/3",
-    };
-    let transport = prepare_browser_vz_transport_launch(data, binding)
-        .unwrap()
-        .unwrap();
-    let authority = transport.authority;
-    let egress = &authority["egress"];
-    let request = serde_json::json!({
-        "url":"https://example.com/", "profile":profile, "principal_id":principal,
-        "page_id":authority["page_id"], "vm_id":authority["vm_id"],
-        "lifecycle_generation":authority["generation"],
-        "transport_authority":authority, "transport_secret":transport.secret,
-        "display_mode":"webrtc_remote_display", "guarantee_level":"mechanism_microvm",
-        "stream_session":{"schema":"elastos.exit.stream-session/v1",
-            "stream_id":egress["stream_id"], "target":egress["target"], "byte_transport":"adapter_ipc",
-            "adapter_ipc":{"schema":"elastos.adapter-ipc/v1", "kind":"unix_socket",
-                "path":data.join("adapter.sock"), "stream_id":egress["stream_id"],
-                "runtime_stream_path":egress["runtime_socket_path"]}}
-    });
-    let local = engine_launch_call(request.clone(), Some(image.clone())).unwrap();
-    let remote = gateway_browser_remote::remote_launch_request(request, Some(image));
-    [local.request, remote]
-}
-
 pub(super) struct BrowserProviderResourceCall {
     pub(super) scheme: &'static str,
     pub(super) resource: String,
@@ -1026,7 +971,7 @@ pub(in crate::api::gateway) async fn execute_browser_open(
         )
         .await
     };
-    let (adapter_id, image) = match resolved_adapter {
+    let (adapter_id, verified_rootfs) = match resolved_adapter {
         Ok(adapter_id) => adapter_id,
         Err(error) => {
             return Err(BrowserOpenFailure::new(
@@ -1262,6 +1207,7 @@ pub(in crate::api::gateway) async fn execute_browser_open(
         "guarantee_level": guarantee_level,
         "adapter_id": adapter_id,
     });
+    attach_vm_image(&mut engine_launch_request, verified_rootfs);
     if let Some(transport) = vz_transport_launch.as_ref() {
         engine_launch_request["page_id"] = serde_json::json!(launch_reservation.page_id());
         engine_launch_request["vm_id"] = serde_json::json!(launch_reservation.vm_id());
@@ -1269,7 +1215,12 @@ pub(in crate::api::gateway) async fn execute_browser_open(
         engine_launch_request["transport_secret"] = transport.secret.clone();
     }
     mark_browser_launch_starting_vm(&launch_reservation).await;
-    let engine_call = match engine_launch_call(engine_launch_request, image) {
+    let engine_call = match browser_provider_resource_call(
+        "browser-engine",
+        "launch",
+        "elastos://browser-engine/launch".to_string(),
+        engine_launch_request,
+    ) {
         Ok(call) => call,
         Err((status, message)) => {
             mark_browser_launch_failed(&launch_reservation, message.clone()).await;

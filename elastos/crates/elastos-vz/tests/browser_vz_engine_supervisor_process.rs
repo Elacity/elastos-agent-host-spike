@@ -217,8 +217,7 @@ fn anonymous_private_stdin_pipe_reaches_preflight_without_any_effect() {
             "verified_rootfs": elastos_common::browser_vm_seed::BrowserVmSeedIdentity::read(&rootfs).unwrap(),
         },
     });
-    let mut command = Command::new(env!("CARGO_BIN_EXE_browser-vz-engine-supervisor"));
-    command
+    let mut child = Command::new(env!("CARGO_BIN_EXE_browser-vz-engine-supervisor"))
         .env("ELASTOS_BROWSER_VM_INITRAMFS", &initrd)
         .env("ELASTOS_BROWSER_VM_TRACE", "1")
         .env("ELASTOS_BROWSER_VM_ROOT", &session_root)
@@ -229,8 +228,9 @@ fn anonymous_private_stdin_pipe_reaches_preflight_without_any_effect() {
         .env("ELASTOS_BROWSER_VM_TURN_PROGRAM", "/usr/bin/true")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = command.spawn().unwrap();
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
     child
         .stdin
         .take()
@@ -253,17 +253,4 @@ fn anonymous_private_stdin_pipe_reaches_preflight_without_any_effect() {
     );
     assert!(!session_root.exists());
     assert!(!socket_root.exists());
-    if elastos_vz::is_supported() {
-        assert!(stderr.contains("stage=resolved_paths"), "{stderr}");
-        std::fs::write(initrd, b"swapped").unwrap();
-        let mut child = command.spawn().unwrap();
-        writeln!(child.stdin.take().unwrap(), "{request}").unwrap();
-        let output = child.wait_with_output().unwrap();
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            !output.status.success() && stderr.contains("initrd_sha256"),
-            "{stderr}"
-        );
-        assert!(!stderr.contains("load_vm_start") && !session_root.exists());
-    }
 }

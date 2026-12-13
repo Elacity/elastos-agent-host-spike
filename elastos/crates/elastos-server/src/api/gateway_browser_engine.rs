@@ -253,8 +253,8 @@ fn browser_engine_config_uses_runtime_image(
             env[*key].is_null()
                 || path_matches(&env[*key], path)
                 || (platform == "linux-arm64"
-                    && *key == "ELASTOS_BROWSER_VM_INITRAMFS"
-                    && path_matches(&env[*key], "browser-vm/initrd"))
+                    && path.starts_with("bin/")
+                    && path_matches(&env[*key], &path.replace("bin/", "browser-vm/")))
         }) || [
             ("ELASTOS_BROWSER_VM_ROOTFS", "rootfs.ext4"),
             (
@@ -780,6 +780,12 @@ mod tests {
                 platform == "linux-arm64",
                 "{platform}: Linux projected initrd"
             );
+            projected["adapters"][0]["supervisor"]["env"]["ELASTOS_BROWSER_VM_KERNEL"] =
+                json!(data.join("browser-vm/vmlinux"));
+            assert_eq!(
+                browser_engine_config_uses_runtime_image(&projected, data, "local", platform),
+                platform == "linux-arm64"
+            );
             assert!(!browser_engine_config_uses_runtime_image(
                 &config, data, "absent", platform
             ));
@@ -901,8 +907,10 @@ mod tests {
             ("linux-amd64", vec![], false),
         ] {
             let dir = tempfile::tempdir().unwrap();
+            let debugfs = std::env::var_os("ELASTOS_DEBUGFS_BIN").unwrap_or_default();
             let mut child = Command::new(node.trim())
                 .env_clear()
+                .env("ELASTOS_DEBUGFS_BIN", debugfs)
                 .env(
                     "ELASTOS_BROWSER_VM_TURN_PROGRAM",
                     dir.path().join("bin/turnserver"),

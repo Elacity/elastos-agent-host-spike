@@ -3905,27 +3905,32 @@ fn native_adapter_rejects_supervisor_claiming_direct_network() {
     );
 }
 
-fn vm_launch_request() -> Value {
+fn vm_launch_request(vz: bool) -> Value {
     let stream = stream_receipt("adapter_ipc");
     let generation = format!("sha256:{}", "7".repeat(64));
-    let transport = test_vz_transport_launch(&generation);
-    json!({
+    let mut launch = json!({
         "op":"launch", "url":"https://glidefinance.io/", "profile":test_browser_profile(),
         "lifecycle_generation":generation, "principal_id":"person:local:test",
-        "page_id":transport.page_id, "vm_id":transport.vm_id,
-        "transport_authority":transport.authority, "transport_secret":transport.secret,
         "display_mode":"webrtc_remote_display", "guarantee_level":"mechanism_microvm",
         "stream_session":{"schema":stream.schema, "stream_id":stream.stream_id,
             "target":stream.target, "byte_transport":stream.byte_transport,
             "adapter_ipc":stream.adapter_ipc}
-    })
+    });
+    if vz {
+        let transport = test_vz_transport_launch(&generation);
+        launch["page_id"] = json!(transport.page_id);
+        launch["vm_id"] = json!(transport.vm_id);
+        launch["transport_authority"] = transport.authority;
+        launch["transport_secret"] = transport.secret;
+    }
+    launch
 }
 
 #[test]
 fn omitted_boot_hashes_decode_as_absent() {
-    let launch = vm_launch_request();
+    let request = decode_request(&vm_launch_request(true).to_string()).unwrap();
     assert!(matches!(
-        decode_request(&launch.to_string()).unwrap(),
+        request,
         Request::Launch {
             kernel_sha256: None,
             initrd_sha256: None,
@@ -3935,75 +3940,52 @@ fn omitted_boot_hashes_decode_as_absent() {
 }
 
 #[test]
-fn omitted_boot_hashes_refuse_vm_launch_before_dispatch() {
-    let mut adapter = BrowserEngineAdapter::new();
-    let mut launch = vm_launch_request();
-    let seed = std::env::current_exe().unwrap();
-    let mut check = |request: &Value, missing: &[&str]| {
-        let decoded = decode_request(&request.to_string()).unwrap();
-        let response = serde_json::to_value(adapter.handle(decoded)).unwrap();
-        assert_eq!(response["code"], "invalid_request");
-        let message = response["message"].as_str().unwrap();
-        for field in missing {
-            assert!(message.contains(field), "{message}");
-        }
-    };
-    let fields = ["kernel_sha256", "initrd_sha256"];
-    check(&launch, &fields);
-    launch["verified_rootfs"] =
-        json!(elastos_common::browser_vm_seed::BrowserVmSeedIdentity::read(&seed).unwrap());
-    check(&launch, &fields);
-    for (present, missing) in [
-        ("kernel_sha256", "initrd_sha256"),
-        ("initrd_sha256", "kernel_sha256"),
-    ] {
-        let mut partial = launch.clone();
-        partial[present] = json!("a".repeat(64));
-        check(&partial, &[missing]);
-    }
-}
-
-#[test]
 fn non_vm_launch_still_reaches_adapter_selection_without_boot_hashes() {
-    let mut launch = vm_launch_request();
-    launch["guarantee_level"] = json!("operator_rbi");
-    for field in [
-        "page_id",
-        "vm_id",
-        "transport_authority",
-        "transport_secret",
-    ] {
-        launch.as_object_mut().unwrap().remove(field);
-    }
+    let mut launch = vm_launch_request(false);
     let mut adapter = BrowserEngineAdapter::new();
-    let response = adapter.handle(decode_request(&launch.to_string()).unwrap());
-    assert_eq!(error_code(response), "engine_unavailable");
+    for level in ["mechanism_microvm", "operator_rbi"] {
+        launch["guarantee_level"] = json!(level);
+        let decoded = decode_request(&launch.to_string()).unwrap();
+        assert_eq!(error_code(adapter.handle(decoded)), "engine_unavailable");
+    }
 }
 
 #[test]
 fn admitted_boot_image_decodes() {
-    let mut launch = vm_launch_request();
-    decode_request(&launch.to_string()).unwrap();
-    let seed = std::env::current_exe().unwrap();
-    launch["verified_rootfs"] =
-        json!(elastos_common::browser_vm_seed::BrowserVmSeedIdentity::read(&seed).unwrap());
-    launch["kernel_sha256"] = json!(hex::encode(Sha256::digest(b"kernel")));
-    launch["initrd_sha256"] = json!(hex::encode(Sha256::digest(b"initrd")));
-    assert!(decode_request(&launch.to_string()).is_ok());
+    use elastos_common::browser_vm_seed::BrowserVmSeedIdentity;
+    let mut launch = vm_launch_request(true);
     let mut adapter = BrowserEngineAdapter::new();
+    let keys = ["verified_rootfs", "kernel_sha256", "initrd_sha256"];
+    let seed = BrowserVmSeedIdentity::read(&std::env::current_exe().unwrap()).unwrap();
+    decode_request(&launch.to_string()).unwrap();
+    launch[keys[0]] = json!(seed);
+    launch[keys[1]] = json!(hex::encode(Sha256::digest(b"kernel")));
+    launch[keys[2]] = json!(hex::encode(Sha256::digest(b"initrd")));
+    assert!(decode_request(&launch.to_string()).is_ok());
+    for missing in [&keys[..], &keys[1..], &keys[1..2], &keys[2..], &keys[..1]] {
+        let mut bad = launch.clone();
+        for key in missing {
+            bad.as_object_mut().unwrap().remove(*key);
+        }
+        let result = adapter.handle(decode_request(&bad.to_string()).unwrap());
+        let error = serde_json::to_value(result).unwrap();
+        assert_eq!(error["code"], "invalid_request");
+        for key in missing {
+            assert!(error["message"].as_str().unwrap().contains(*key));
+        }
+    }
     let check = r#"test -z "$ELASTOS_BROWSER_ENGINE_REQUEST" && IFS= read -r line || exit 1
 for field in "$@"; do printf '%s' "$line" | grep -Fq "$field" || exit 2; done
 echo '{"schema":"elastos.browser.engine.launch-error/v1","code":"resources_in_use","message":"fixture"}' >&2
 exit 3"#;
-    let fields = ["verified_rootfs", "kernel_sha256", "initrd_sha256"]
-        .map(|key| format!(r#""{key}":{}"#, launch[key]));
+    let fields = keys.map(|key| format!(r#""{key}":{}"#, launch[key]));
     let config = json!({"adapters":[{"id":"browser-vm-product","kind":"chromium_microvm",
         "display_modes":["webrtc_remote_display"],"supervisor":{"program":"/bin/sh",
         "args":["-c",check,"check",fields[0],fields[1],fields[2]]}}]});
     adapter.init(config);
     let response = adapter.handle(decode_request(&launch.to_string()).unwrap());
     assert_eq!(error_code(response), "resources_in_use");
-    for field in ["kernel_sha256", "initrd_sha256"] {
+    for field in keys {
         for value in [Value::Null, json!("B".repeat(64))] {
             let mut bad = launch.clone();
             bad[field] = value;

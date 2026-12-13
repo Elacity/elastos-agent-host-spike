@@ -16,7 +16,6 @@ use elastos_common::browser_protocol::{
     BROWSER_ENGINE_PROVIDER_ID, BROWSER_ENGINE_READINESS_SCHEMA,
     BROWSER_INSPECTION_MAX_RESPONSE_BYTES,
 };
-use elastos_common::browser_vm_seed::BrowserVmSeedIdentity;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -70,7 +69,7 @@ enum Request {
     },
     Launch {
         #[serde(default)]
-        verified_rootfs: Option<Box<BrowserVmSeedIdentity>>,
+        verified_rootfs: Option<Value>,
         #[serde(default)]
         kernel_sha256: Option<String>,
         #[serde(default)]
@@ -794,23 +793,6 @@ impl BrowserEngineAdapter {
                 transport_authority,
                 transport_secret,
             } => {
-                let valid = |s: &str| {
-                    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-                };
-                let vm = guarantee_level == BrowserGuaranteeLevel::MechanismMicrovm;
-                let invalid = |reason| Response::error("invalid_request", reason);
-                let boot_hashes = match (&verified_rootfs, kernel_sha256, initrd_sha256) {
-                    (None, None, None) if !vm => None,
-                    (_, None, None) => {
-                        return invalid("VM launch requires kernel_sha256 and initrd_sha256")
-                    }
-                    (_, None, _) => return invalid("VM launch requires kernel_sha256"),
-                    (_, _, None) => return invalid("VM launch requires initrd_sha256"),
-                    (None, _, _) => return invalid("VM launch requires verified_rootfs"),
-                    (_, Some(k), _) if !valid(&k) => return invalid("Invalid kernel_sha256"),
-                    (_, _, Some(i)) if !valid(&i) => return invalid("Invalid initrd_sha256"),
-                    (Some(_), Some(k), Some(i)) => Some([k, i]),
-                };
                 let transport = match vz_transport_launch_context(
                     page_id,
                     vm_id,
@@ -820,9 +802,28 @@ impl BrowserEngineAdapter {
                     Ok(transport) => transport,
                     Err(message) => return Response::error("invalid_request", message),
                 };
+                let valid = |s: &str| {
+                    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                };
+                let boot_hashes = match (&verified_rootfs, kernel_sha256, initrd_sha256) {
+                    (None, None, None) if transport.is_none() => None,
+                    (Some(seed), Some(k), Some(i)) if valid(&k) && valid(&i) => {
+                        use elastos_common::browser_vm_seed::BrowserVmSeedIdentity;
+                        if serde_json::from_value::<BrowserVmSeedIdentity>(seed.clone()).is_err() {
+                            return Response::error("invalid_request", "Invalid verified_rootfs");
+                        }
+                        Some([k, i])
+                    }
+                    _ => {
+                        return Response::error(
+                            "invalid_request",
+                            "VM launch requires verified_rootfs, kernel_sha256 and initrd_sha256",
+                        )
+                    }
+                };
                 self.launch_with_generation(
                     LaunchContext {
-                        verified_rootfs: verified_rootfs.map(|seed| json!(seed)),
+                        verified_rootfs,
                         boot_hashes,
                         url: &url,
                         stream_session: &stream_session,

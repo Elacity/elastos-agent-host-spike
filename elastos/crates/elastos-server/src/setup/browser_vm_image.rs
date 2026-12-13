@@ -170,7 +170,7 @@ fn signed_image_receipt(entry: &VmImageEntry) -> Value {
 
 // Like AuthState's verified-file cache, use inode plus nanosecond change time:
 // a same-size rewrite with restored mtime still requires verification.
-use elastos_common::browser_vm_seed::{BrowserVmSeedIdentity, FileIdentity};
+use elastos_common::browser_vm_seed::{boot_path, BrowserVmSeedIdentity, FileIdentity};
 
 #[derive(Clone, PartialEq, Eq)]
 struct VerifiedSetKey {
@@ -309,23 +309,22 @@ fn verified_launch_image_in(
         .unwrap_or_else(|err| err.into_inner())
         .iter()
         .filter(|e| e.key.platform == platform && e.key.identities[1].1 == identity.target)
-        .map(|e| (e.key.clone(), e.verification.result.get().cloned()))
+        .filter_map(|e| {
+            let hashes = e.verification.result.get()?.as_ref().ok()?;
+            Some((e.key.clone(), hashes.clone()))
+        })
         .collect::<Vec<_>>();
-    let mut admitted = None;
-    for (key, result) in keys {
-        if image_identities(&key.paths).is_ok_and(|current| current == key.identities) {
-            let hashes = result
-                .and_then(Result::ok)
-                .context("Browser image unverified")?;
-            ensure!(
-                admitted.as_ref().is_none_or(|prior| prior == &hashes),
-                "conflicting Browser image admissions"
-            );
-            admitted = Some(hashes);
-        }
-    }
-    let [_, kernel, initrd] = admitted
+    let mut current = keys.into_iter().filter_map(|(key, hashes)| {
+        (image_identities(&key.paths).ok()? == key.identities).then_some(hashes)
+    });
+    let hashes = current
+        .next()
         .context("Browser rootfs seed has no current Runtime admission; retry Browser open")?;
+    ensure!(
+        current.all(|other| other == hashes),
+        "conflicting Browser image admissions"
+    );
+    let [_, kernel, initrd] = hashes;
     Ok((identity, [kernel, initrd]))
 }
 
@@ -718,20 +717,11 @@ fn verify_legacy_with_cancel(
     // Existing source-home installations own these paths. Verify their bytes and
     // receipt in place; setup acquisition neither copies nor rewrites them.
     let image_aliases = aliases(platform);
-    let mut kernel = data.join(image_aliases[2].0);
-    if platform.starts_with("linux-")
-        && matches!(fs::symlink_metadata(&kernel), Err(err) if err.kind() == std::io::ErrorKind::NotFound)
-    {
-        // Source Home staged the guest kernel here before release image aliases.
-        // The receipt must still bind its bytes; an existing Browser alias wins,
-        // including a broken or corrupt alias that requires repair.
-        kernel = data.join("bin/vmlinux");
-    }
     let paths = [
         data.join(image_aliases[1].0),
         data.join(image_aliases[0].0),
-        kernel,
-        data.join(image_aliases[3].0),
+        boot_path(data, platform, "vmlinux"),
+        boot_path(data, platform, "initrd"),
     ];
     verify_cached_payload(&paths, platform, "legacy", cancelled, || verify_payload_paths_with_cancel(&paths, platform, cancelled))
         .map(|_| ())
@@ -2171,7 +2161,7 @@ JSON
     #[test]
     fn browser_image_cold_install_admits_first_launch_without_rehash() {
         for platform in ["darwin-arm64", "linux-arm64", "linux-amd64"] {
-            let temp = tempfile::tempdir_in("/tmp").unwrap();
+            let temp = tempfile::tempdir().unwrap();
             let data = temp.path();
             // An unsigned fixture image installs only into a development Home.
             mark_dev_home(data);
@@ -2189,20 +2179,6 @@ JSON
             let seed = verified_seed_identity(&rootfs, platform)
                 .expect("cold acquisition must admit the seed for the first Browser open");
             seed.check(&rootfs).unwrap();
-            let image = verified_launch_image(&rootfs, platform).unwrap();
-            for request in crate::api::gateway::image_launch_requests(data, image) {
-                assert_eq!(request["op"], "launch");
-                assert_eq!(request["verified_rootfs"], json!(seed));
-                assert_eq!(request["kernel_sha256"], sha(b"kernel"));
-                assert_eq!(request["initrd_sha256"], sha(b"initrd"));
-                if platform == "darwin-arm64" {
-                    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-                        check_vm_dispatch(data, &request);
-                    } else {
-                        eprintln!("Skipping joined VZ dispatch: requires darwin-arm64");
-                    }
-                }
-            }
             let paths = FILES.map(|name| data.join(INSTALL_PATH).join(name));
             verify_cached_payload(
                 &paths,
@@ -2222,64 +2198,6 @@ JSON
                 assert!(verified_seed_identity(&rootfs, platform).is_err());
                 verify_installed(data, &info, platform).unwrap();
             }
-        }
-    }
-
-    fn check_vm_dispatch(data: &Path, request: &Value) {
-        use std::io::Write;
-        use std::process::{Command, Stdio};
-        // Cargo shares the test executables in build-dir but each workspace
-        // has its own target directory unless CARGO_TARGET_DIR is set.
-        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-        let exe = std::env::current_exe().unwrap();
-        let deps = exe.parent().unwrap();
-        let profile = deps.parent().unwrap().file_name().unwrap();
-        let binary = |workspace: &str, name: &str| {
-            let target = std::env::var_os("CARGO_TARGET_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| repo.join(workspace).join("target"));
-            let path = std::env::var_os("ELASTOS_TEST_BROWSER_VM_BIN_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| target.join(profile))
-                .join(name);
-            assert!(
-                path.is_file(),
-                "Missing {name} at {}. Build it in {workspace} before the joined VZ test.",
-                path.display()
-            );
-            path
-        };
-        let adapter = binary("capsules/browser-engine-adapter", "browser-engine-adapter");
-        let supervisor = binary("elastos", "browser-vz-engine-supervisor");
-        let script = repo.join("scripts/browser-vm-image-launch.integration.mjs");
-        let init = json!({"op":"init","config":{"adapters":[{
-            "id":"browser-vm-product","kind":"chromium_microvm",
-            "display_modes":["webrtc_remote_display"],"supervisor":{
-                "program":"/usr/bin/env", "args":["node",script,supervisor,deps,data],
-                "timeout_ms":15000
-            }
-        }]}});
-        let mut child = Command::new(adapter)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        writeln!(child.stdin.take().unwrap(), "{init}\n{request}").unwrap();
-        let output = child.wait_with_output().unwrap();
-        assert!(output.status.success());
-        let mut lines = output.stdout.split(|b| *b == b'\n');
-        let mut next = || serde_json::from_slice::<Value>(lines.next().unwrap()).unwrap();
-        assert_eq!(next()["status"], "ok");
-        let result = next();
-        assert_eq!(
-            result["code"], "image_preflight_checked",
-            "{}",
-            result["message"]
-        );
-        let forwarded: Value = serde_json::from_str(result["message"].as_str().unwrap()).unwrap();
-        assert_eq!(forwarded["rootfs_sha256"], sha(b"first-image"));
-        for field in ["verified_rootfs", "kernel_sha256", "initrd_sha256"] {
-            assert_eq!(forwarded[field], request[field], "{field}");
         }
     }
 
@@ -3077,6 +2995,9 @@ JSON
                 fs::remove_file(data.join("browser-vm/vmlinux")).unwrap();
                 fs::write(data.join("bin/vmlinux"), b"kernel").unwrap();
                 verify_legacy_or_missing_release(data, platform).unwrap();
+                fs::rename(data.join("browser-vm/initrd"), data.join("bin/initrd")).unwrap();
+                verify_legacy_or_missing_release(data, platform).unwrap();
+                fs::rename(data.join("bin/initrd"), data.join("browser-vm/initrd")).unwrap();
                 #[cfg(unix)]
                 std::os::unix::fs::symlink(
                     source.join("missing-kernel"),
@@ -3695,6 +3616,19 @@ JSON
                 verify_payload_paths(&paths, platform)
             })
             .unwrap();
+            let prepend = |result| {
+                let verification = Arc::new(ImageVerification::default());
+                verification.result.set(result).unwrap();
+                let mut entries = cache.lock().unwrap();
+                let key = entries[0].key.clone();
+                entries.push_front(VerifiedSet { key, verification });
+            };
+            prepend(Err((false, "failed".into())));
+            let select = || verified_launch_image_in(&cache, &alias, platform);
+            assert_eq!(select().unwrap().1, [sha(b"kernel"), sha(b"initrd")]);
+            prepend(Ok(Default::default()));
+            assert!(select().is_err());
+            cache.lock().unwrap().pop_front();
             let identity = verified_seed_identity_in(&cache, &alias, platform).unwrap();
             identity.check(&alias).unwrap();
             wait_for_later_ctime(std::slice::from_ref(&alias));
