@@ -3002,7 +3002,6 @@ impl Runtime {
         let signed = bundle_admission::signed_bundle(signature, bundle, &trust)?;
         let admitted =
             bundle_admission::close_staged_bundle(&signed, report, &trust, budget, store).await?;
-        bundle_admission::confirm_held_folder(&signed, &admitted)?;
         Ok((signed.accepted().clone(), admitted.provider))
     }
 
