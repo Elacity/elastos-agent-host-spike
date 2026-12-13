@@ -458,9 +458,10 @@ class CheckTest(unittest.TestCase):
         self.commit("main moves on")
         self.git("checkout", "-q", "grow")
         status, output = self.run_check("--base", "main")
-        self.assertEqual(status, 0)
+        self.assertEqual(status, 1)
         self.assertIn("core code +3 lines (10 -> 13).", output)
         self.assertIn("elastos/CORE-BUDGET: changed 10 -> 13 (+3).", output)
+        self.assertIn("elastos/CORE-BUDGET rose from 10 to 13.", output)
         self.write(13, budget=10)
         status, output = self.run_check("--base", "main")
         self.assertEqual(status, 1)
@@ -517,6 +518,47 @@ class CheckTest(unittest.TestCase):
         self.assertIn("core code +3 lines (10 -> 13).", output)
         self.assertIn("elastos/CORE-BUDGET: changed 10 -> 13 (+3).", output)
         self.assertIn("elastos/core-budget.d: +3 from delta files (0 -> 3).", output)
+
+    def test_base_already_holding_a_delta_is_included(self):
+        self.write(11, budget=10)
+        self.write_delta("base.toml", 'delta = +1\nreason = "already on the base"\n')
+        self.commit("base delta")
+        self.git("checkout", "-q", "-b", "side")
+        self.write(12, budget=10)
+        self.write_delta("side.toml", 'delta = +1\nreason = "side growth"\n')
+        self.commit("side delta")
+        status, output = self.run_check("--base", "main")
+        self.assertEqual(status, 0, output)
+        self.assertIn("core code +1 lines (11 -> 12).", output)
+        self.assertIn("elastos/core-budget.d: +1 from delta files (1 -> 2).", output)
+
+    def test_a_broken_delta_directory_symlink_is_refused(self):
+        parent = self.root / "elastos"
+        parent.mkdir(parents=True, exist_ok=True)
+        link = parent / "core-budget.d"
+        link.symlink_to("missing-delta-dir")
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            self.assertEqual(self.run_check()[0], 2)
+        self.assertIn("must be a directory of delta files", errors.getvalue())
+        link.unlink()
+        real = parent / "real-deltas"
+        real.mkdir()
+        link.symlink_to(real, target_is_directory=True)
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            self.assertEqual(self.run_check()[0], 2)
+        self.assertIn("must be a directory of delta files", errors.getvalue())
+
+    def test_read_delta_when_tomllib_is_absent(self):
+        with mock.patch.object(core_size, "tomllib", None):
+            self.assertEqual(
+                core_size.read_delta('delta = +4\nreason = "because"\n', "elastos/core-budget.d/a.toml"),
+                4,
+            )
+            with self.assertRaises(core_size.Refusal) as raised:
+                core_size.read_delta('delta = 4\nreason = "   "\n', "elastos/core-budget.d/a.toml")
+            self.assertIn("needs a reason", str(raised.exception))
 
     def test_fmt_skip_planted_extra_fails_and_excludes_target(self):
         other = self.root / "elastos/crates/other/src/lib.rs"

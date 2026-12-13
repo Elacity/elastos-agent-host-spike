@@ -3463,10 +3463,10 @@ class ReleasePolicyTests(unittest.TestCase):
                       "      CORE_BUDGET_MODE: enforce\n", JOBS["core-size"])
         self.assertNotRegex(JOBS["core-size"], r"(?m)^\s+(?:if|continue-on-error):")
         self.assertNotRegex("".join(steps("core-size")), r"CORE_BUDGET_MODE\s*[:=]")  # no step overrides it
-        # The filter names the verdict step, which only runs --check; measuring, with --base, comes first.
+        # The filter names the verdict step. On a pull request that step passes --base into --check.
         names = [step.splitlines()[0] for step in steps("core-size")]
         self.assertEqual(names[-2:], ["name: measure the core", f"name: {verdict}"])
-        self.assertEqual(field(steps("core-size")[-1], "run"), "python3 -I scripts/core-size.py --check")
+        self.assertIn('[[ "$GITHUB_EVENT_NAME" != pull_request ]] || base=(--base "origin/$BASE_REF")\n          python3 -I scripts/core-size.py --check ${base[@]+"${base[@]}"}', steps("core-size")[-1])
         self.assertIn(f'.name] != ["{verdict}"]', steps("cancel-on-failure")[0])
 
     def test_disposable_refusals_run_on_mac_build_without_operator_inputs(self):

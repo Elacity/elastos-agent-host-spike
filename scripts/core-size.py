@@ -545,7 +545,7 @@ def read_delta(text, path):
 
 def worktree_deltas(root):
     directory = root / DELTA_DIR
-    if not directory.exists():
+    if not directory.exists() and not directory.is_symlink():  # exists() is false for a broken symlink
         return []
     if directory.is_symlink() or not directory.is_dir():
         raise Refusal(f"{DELTA_DIR} must be a directory of delta files")
@@ -681,6 +681,7 @@ def check(root, totals, base):
     status and the failing verdict, or None when every budget passes."""
     code, delta_total, budget = totals["code"], *budget_parts(root)[1:]
     notes, point, old_deltas = [], None, 0
+    base_rose = None
     if base:
         try:
             point = git(root, "merge-base", base, "HEAD").strip()
@@ -700,8 +701,16 @@ def check(root, totals, base):
         if delta_total or old_deltas:
             notes.append(f"{DELTA_DIR}: {delta_total - old_deltas:+d} from delta files"
                          f" ({old_deltas} -> {delta_total}).")
+        file_budget = budget - delta_total
+        if old_file is not None and file_budget > old_file:
+            base_rose = (f"FAIL: {BUDGET} rose from {old_file} to {file_budget}. "
+                         f"Record growth as {DELTA_DIR}/<slug>.toml with a delta and a reason,"
+                         " not a higher base.")
+            notes.append(base_rose)
     where = BUDGET if delta_total == 0 else f"{BUDGET} + {DELTA_DIR}"
     failures = []
+    if base_rose:
+        failures.append(base_rose)
     if code > budget:
         notes.append(f"FAIL: core code is {code} lines, above the budget of {budget} in {where}. Move code out"
                      f" of the core, or add {DELTA_DIR}/<slug>.toml with the line delta and a reason in this"

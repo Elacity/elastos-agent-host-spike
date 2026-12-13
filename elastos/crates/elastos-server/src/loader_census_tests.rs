@@ -2012,6 +2012,60 @@ fn panic_text(payload: Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
+fn census_refuses(check: impl FnOnce()) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(check)).is_err()
+}
+
+fn census_checksum(lines: &mut [String]) -> u64 {
+    lines.sort();
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for line in lines.iter() {
+        for byte in line.bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        hash ^= u64::from(b'\n');
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+fn assert_fixed_binds(binds: &[Bind]) {
+    let mut lines: Vec<_> = binds
+        .iter()
+        .filter(|bind| bind.call.is_empty())
+        .map(|bind| format!("{}|{}|{}", bind.file, bind.function, bind.needle))
+        .collect();
+    assert_eq!(
+        census_checksum(&mut lines),
+        0xf487_f0d8_5a9f_0e5d,
+        "a fixed bind was added or removed: {lines:?}"
+    );
+}
+
+fn assert_closure_floor(binds: &[Bind], listed: &[Row]) {
+    let mut lines = Vec::new();
+    for row in listed {
+        if row.checks != "CID+DID+closure" || row.function == "run_signer" {
+            continue;
+        }
+        assert!(
+            binds.iter().any(|bind| {
+                bind.file == row.file && bind.function == row.function && bind.call == row.call
+            }),
+            "closure bind removed: {}::{}",
+            row.file,
+            row.function
+        );
+        lines.push(format!("{}|{}|{}", row.file, row.function, row.call));
+    }
+    assert_eq!(
+        census_checksum(&mut lines),
+        0xad94_f8fd_9f14_e672,
+        "a closure row was added, removed, or retargeted: {lines:?}"
+    );
+}
+
 /// One check of every bound row against its needles. A miss panics.
 fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
     let start_pin = ".admit_closure_member(data_dir, &pinned";
@@ -2032,6 +2086,8 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
             || bind.needle == "close_staged_bundle("
     };
     let binds = binds();
+    assert_fixed_binds(&binds);
+    assert_closure_floor(&binds, &rows());
     let closure_binds: Vec<_> = binds.iter().filter(|bind| is_closure(bind)).collect();
     let closure_calls: BTreeSet<_> = closure_binds
         .iter()
@@ -2162,6 +2218,39 @@ fn each_bound_needle_stripped_from_a_copy_makes_the_binder_refuse() {
             msg
         );
     }
+}
+
+#[test]
+fn adding_or_removing_a_fixed_bind_is_refused() {
+    let mut removed = binds();
+    removed.retain(|bind| bind.file != WINDOWS_WALK);
+    assert!(census_refuses(|| assert_fixed_binds(&removed)));
+    let mut removed = binds();
+    removed.retain(|bind| !(bind.function == "run_signer" && bind.needle == "requirement.name"));
+    assert!(census_refuses(|| assert_fixed_binds(&removed)));
+    let mut added = binds();
+    added.push(Bind {
+        file: "elastos-server/src/plant.rs",
+        function: "planted",
+        call: String::new(),
+        needle: "planted(".into(),
+    });
+    assert!(census_refuses(|| assert_fixed_binds(&added)));
+}
+
+#[test]
+fn downgrading_or_unbinding_a_closure_row_is_refused() {
+    let bound = binds();
+    let mut listed = rows();
+    let row = listed
+        .iter_mut()
+        .find(|row| row.function == "verify_agent_host")
+        .expect("closure row");
+    row.checks = "CID+DID";
+    assert!(census_refuses(|| assert_closure_floor(&bound, &listed)));
+    let mut unbound = binds();
+    unbound.retain(|bind| bind.function != "handle_request");
+    assert!(census_refuses(|| assert_closure_floor(&unbound, &rows())));
 }
 
 #[test]

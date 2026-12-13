@@ -95,10 +95,9 @@ delta and a reason, so reviewers see the growth. Two pull requests that add
 different files do not edit this base number. The budget ratchets down: when
 the core falls more than 50 lines below the sum, the check fails until the
 same pull request records a negative delta (or lowers the base) to the new
-count, so freed room cannot be spent again. Until the M1 hardening pass the
-CI job runs with
-`CORE_BUDGET_MODE=advisory`, which turns a failed verdict into a warning; it
-then flips to `enforce`, which fails the job (refusals fail it in both modes).
+count, so freed room cannot be spent again. The core-size CI job sets
+`CORE_BUDGET_MODE=enforce`, so a failed verdict fails the job. `advisory`
+turns that verdict into a warning. A refusal exits 2 and fails the job in both modes.
 
 ## Related documentation
 

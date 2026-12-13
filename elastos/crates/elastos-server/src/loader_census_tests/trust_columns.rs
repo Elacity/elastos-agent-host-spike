@@ -2073,67 +2073,155 @@ fn root_covers(columns: &[TrustColumn], root: &str, functions: &[&str]) {
     );
 }
 
+const CHOKEPOINT_SUM: u64 = 0xa104_9772_d4a5_7d2a;
+const OWN_SUM: u64 = 0x0be0_ed79_2e20_41c2;
+const UPDATE_SUM: u64 = 0x9ac0_9c89_ba70_ea85;
+
+fn kind_of(column: &TrustColumn) -> &'static str {
+    rows()
+        .into_iter()
+        .find(|row| {
+            row.file == column.file && row.function == column.function && row.call == column.call
+        })
+        .map(|row| row.kind)
+        .unwrap_or_else(|| panic!("{}::{} has no census row", column.file, column.function))
+}
+
+fn derived_triple(column: &TrustColumn, kind: &str) -> (&'static str, &'static str, &'static str) {
+    if let Some(command) = source::vm_host_tools::COMMANDS.iter().find(|command| {
+        (column.file, column.function, column.call)
+            == (command.file, command.function, command.label)
+    }) {
+        let backend = command.function == "backend_command";
+        let fixed = !command.os_path.is_empty() && !backend;
+        if backend {
+            return ("other", "none", "never");
+        }
+        if fixed {
+            return ("os-tool", "fixed-os-tool", "fixed-absolute-path");
+        }
+        return (
+            "release-component",
+            "publisher-did-signature",
+            "at-every-start",
+        );
+    }
+    if column.file.contains("/update") {
+        return (
+            "other",
+            own_command_trust_root(),
+            update_runtime_verified_when(),
+        );
+    }
+    if column.function == "ensure_managed_runtime" {
+        return (
+            "own-binary",
+            managed_runtime_trust_root(),
+            managed_runtime_verified_when(),
+        );
+    }
+    if matches!(
+        column.function,
+        "return_to_home_if_requested" | "run_action" | "run_capsule_action"
+    ) {
+        return (
+            "own-binary",
+            own_command_trust_root(),
+            own_command_verified_when(),
+        );
+    }
+    if kind == "host process" {
+        ("other", "release-signature", "at-every-start")
+    } else {
+        ("n/a", "release-signature", "at-every-start")
+    }
+}
+
+fn allowed_trust(class: &str, root: &str, when: &str) -> bool {
+    const CLASSES: &[&str] = &["n/a", "os-tool", "other", "own-binary", "release-component"];
+    let roots = [
+        "none",
+        "release-signature",
+        "fixed-os-tool",
+        "caller-pinned-checksum",
+        "components-json-in-data-dir",
+        "content-cid",
+        "publisher-did-signature",
+        "publisher-did-signature+home-device-approval",
+        "release-signature or source Home dev-pinned image",
+        "staged-cid",
+        "OS-owned /etc/shells class",
+        "release-signature or OS-owned /etc/shells class",
+        "platform-vm-entry",
+        "per-command-release-or-fixed-os-tool",
+        own_command_trust_root(),
+        managed_runtime_trust_root(),
+    ];
+    let whens = [
+        "never",
+        "at-every-start",
+        "at-install-only",
+        "at-stage-and-start",
+        "fixed-absolute-path",
+        "before-command-spawn",
+        "platform-vm-entry",
+        own_command_verified_when(),
+        managed_runtime_verified_when(),
+        update_runtime_verified_when(),
+    ];
+    CLASSES.contains(&class) && roots.contains(&root) && whens.contains(&when)
+}
+
+fn assert_trust_census(columns: &[TrustColumn]) {
+    let mut exceptions = Vec::new();
+    for column in columns {
+        let (class, root, when) = derived_triple(column, kind_of(column));
+        assert!(
+            allowed_trust(column.class, column.trust_root, column.verified_when),
+            "trust vocabulary {} / {} / {}",
+            column.class,
+            column.trust_root,
+            column.verified_when
+        );
+        if (column.class, column.trust_root, column.verified_when) != (class, root, when) {
+            exceptions.push(format!(
+                "{}|{}|{}|{}|{}|{}",
+                column.file,
+                column.function,
+                column.call,
+                column.class,
+                column.trust_root,
+                column.verified_when
+            ));
+        }
+    }
+    assert_eq!(
+        super::census_checksum(&mut exceptions),
+        CHOKEPOINT_SUM,
+        "chokepoint queue or trust triple changed: {exceptions:?}"
+    );
+    let mut own = Vec::new();
+    let mut update = Vec::new();
+    for column in columns {
+        if column.class == "own-binary" {
+            own.push(format!("{}|{}", column.function, column.call));
+        }
+        if column.file.contains("/update") {
+            update.push(format!("{}|{}", column.function, column.call));
+        }
+    }
+    assert_eq!(super::census_checksum(&mut own), OWN_SUM, "{own:?}");
+    assert_eq!(
+        super::census_checksum(&mut update),
+        UPDATE_SUM,
+        "{update:?}"
+    );
+}
+
 #[test]
 fn trust_column_counts_and_chokepoint_queue() {
     let columns = columns();
-    // Slice 4: nine helper constructors plus crosvm spawn and its caller
-    // name signed executable pins; setup Python joins fixed OS tools.
-    // The shared fork gate and two platform VM entries keep distinct roots.
-    // S6's six helper command/spawn rows pin the signed executable digest,
-    // re-check at spawn, and retain the held executable through process creation.
-    // ARM64's actual engine execution remains host-limited to Linux ARM64.
-    // Counts are the columns() list on this merged tree (main merged into
-    // P2-13 S1 on 5 Dec: Unix measured; Windows keeps the Unix offsets of
-    // +5 none, -5 release-signature, -5 at-every-start).
-    // The fence rows stay: spawn_allow_listed_provider and restart_once are
-    // class n/a, trust root release-signature, verified at-every-start, and
-    // register_chain_provider_plane stays on that same pair.
-    // Localhost's direct spawn left apply. The child starts through
-    // spawn_allow_listed_provider, so that column is gone and the
-    // components-json root count is one lower.
-    // S8 drops launch_internal's compute.load and compute.start. Both calls
-    // sit on cfg(test) items, and each column was class n/a, trust root none,
-    // verified never. Those two columns are not in this list.
-    // Ten signed-start rows (three own-command, two managed-runtime, five
-    // update-runtime) are release-signature and at-every-start on Unix. On
-    // Windows those ten keep trust root none and their own verified-when text,
-    // so they leave never and do not join at-every-start.
-    // release-signature is only that exact root. The separate root
-    // "release-signature or source Home dev-pinned image" stays one row
-    // and is not added into this number.
-    // The three carrier-service rows are a signed installed component,
-    // checked at every start, so they leave none, never, other, and to_gate.
-    // Archive extraction now uses the Rust tar reader; its host-process row is gone.
-    // Scaffold hints add one unchecked PATH-probe row covering rustc and rustup.
-    // The sync has 110 rows, including launch_public_provider, the Rust tar
-    // reader replacement, the scaffold PATH probe, and three unchecked watchers.
-    // The VM census adds 21 rows (110 -> 131): five fixed OS tools and sixteen
-    // unchecked helpers (three n/a and thirteen other). These add sixteen to
-    // none/never and thirteen to the gate queue.
-    // The PR moves five update-runtime rows out of never on both OSes. On Unix
-    // they also leave none and to_gate, joining release-signature/at-every-start.
-    // Windows keeps those roots at none and records unsupported custody.
-    // `elastos build-capsule` adds one unchecked PATH row invoking cargo and
-    // one invoking rustc for the sysroot used in path remapping.
-    // Total: 131 + 2 = 133; none, never, other, and to_gate each gain two on both OSes.
-    // The worker adds one caller-pinned launch row and reclassifies one signed row.
-    // Terminal adds two exec rows and checks the existing command/spawn rows.
-    // All four are checked at each start; the existing two leave the gate queue.
-    // Resident bundle starts add one staged-cid component.load_admitted row.
-    // Slice 4 pins the VM helper executables.
-    // Windows moves the ten signed-start rows
-    // (three own-command, two managed-runtime, five update-runtime) from
-    // release-signature and at-every-start to trust root none. Only the five
-    // class "other" update rows join to_gate.
-    // This merge keeps the caller-pinned worker rows and the retired model row
-    // beside slice 4's signed helper rows. The retired model row and slice 4's
-    // fixed Python path are both os-tool, so that class is 9. The path-allow
-    // row and the retired model row are at-every-start on both operating
-    // systems, so that count is main's plus two.
-    // The bridge replacement keeps its classification. The supervisor adds
-    // one release-component row for carrier spawn and moves its two VM rows
-    // from none/never to release-signature/at-every-start on both platforms.
-    // The two VM rows stay class n/a, so the gate queue is unchanged.
+    assert_trust_census(&columns);
     assert_eq!(
         columns.len(),
         rows().len(),
@@ -2225,15 +2313,26 @@ fn trust_column_counts_and_chokepoint_queue() {
     }
 }
 
+fn assert_vm_identity(listed: &[super::Row]) {
+    let mut lines: Vec<_> = listed
+        .iter()
+        .filter(|row| row.kind.starts_with("VM capsule;"))
+        .map(|row| format!("{}|{}|{}", row.file, row.function, row.call))
+        .collect();
+    assert_eq!(
+        super::census_checksum(&mut lines),
+        0xf04c_65e7_957a_c707,
+        "a VM row was added, removed, or reclassified: {lines:?}"
+    );
+}
+
 #[test]
 fn vm_image_rows_distinguish_admitted_supervisor_launches() {
     let vm_rows: Vec<_> = rows()
         .into_iter()
         .filter(|row| row.kind.starts_with("VM capsule;"))
         .collect();
-    let supervisor = "elastos-server/src/supervisor.rs";
-    assert!(vm_rows.iter().any(|row| row.file == supervisor));
-    assert!(vm_rows.iter().any(|row| row.file != supervisor));
+    assert_vm_identity(&rows());
     let columns = columns();
     for row in vm_rows {
         let column = columns
@@ -2252,6 +2351,71 @@ fn vm_image_rows_distinguish_admitted_supervisor_launches() {
             assert_eq!(column.verified_when, "never");
         }
     }
+}
+
+fn column_edit_is_refused(function: &str, edit: impl FnOnce(&mut TrustColumn)) {
+    let mut columns = columns();
+    let column = columns
+        .iter_mut()
+        .find(|column| column.function == function)
+        .unwrap_or_else(|| panic!("{function}"));
+    edit(column);
+    assert!(super::census_refuses(|| assert_trust_census(&columns)));
+}
+
+#[test]
+fn moving_a_signed_loader_onto_another_chokepoint_is_refused() {
+    column_edit_is_refused("spawn_command", |column| {
+        column.trust_root = "none";
+        column.verified_when = "never";
+    });
+    column_edit_is_refused("serve_web_capsule", |column| {
+        column.class = "other";
+    });
+    column_edit_is_refused("ensure_capsule_component_for_home_launch", |column| {
+        column.verified_when = "never";
+    });
+    column_edit_is_refused("spawn_command", |column| {
+        column.trust_root = "relase-signature";
+    });
+}
+
+#[test]
+fn adding_or_removing_a_queued_loader_is_refused() {
+    let mut removed = columns();
+    removed.retain(|column| !(column.function == "open_browser" && column.call == "command"));
+    assert!(super::census_refuses(|| assert_trust_census(&removed)));
+    let mut added = columns();
+    added.push(TrustColumn {
+        file: "plant.rs",
+        function: "planted_loader",
+        call: "command",
+        class: "other",
+        trust_root: "none",
+        verified_when: "never",
+        evidence: String::new(),
+        os_path: "",
+    });
+    assert!(super::census_refuses(|| assert_trust_census(&added)));
+}
+
+#[test]
+fn reclassifying_a_vm_row_or_adding_one_is_refused() {
+    let mut listed = rows();
+    for row in listed
+        .iter_mut()
+        .filter(|row| row.kind.starts_with("VM capsule;"))
+    {
+        row.kind = "host process";
+    }
+    assert!(super::census_refuses(|| assert_vm_identity(&listed)));
+    let mut listed = rows();
+    listed
+        .iter_mut()
+        .find(|row| row.function == "spawn_command")
+        .unwrap()
+        .kind = "VM capsule; planted";
+    assert!(super::census_refuses(|| assert_vm_identity(&listed)));
 }
 
 #[test]
