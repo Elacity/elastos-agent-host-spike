@@ -1886,7 +1886,7 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
             .count(),
         2
     );
-    assert_eq!(production.matches("BUNDLE_WALK_BUDGET").count(), 6);
+    assert_eq!(production.matches("BUNDLE_WALK_BUDGET").count(), 8);
     let handed_over = "let budget = bundle_admission::BUNDLE_WALK_BUDGET;\n        \
                        self.run_by_bundle_observed(data_dir, cid, args, principal_id, budget, |_| {})";
     assert_eq!(production.matches(handed_over).count(), 1);
