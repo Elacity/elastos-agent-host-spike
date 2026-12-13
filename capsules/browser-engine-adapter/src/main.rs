@@ -71,7 +71,9 @@ enum Request {
     Launch {
         #[serde(default)]
         verified_rootfs: Option<Box<BrowserVmSeedIdentity>>,
+        #[serde(default)]
         kernel_sha256: Option<String>,
+        #[serde(default)]
         initrd_sha256: Option<String>,
         url: String,
         stream_session: Box<StreamSessionReceipt>,
@@ -795,10 +797,19 @@ impl BrowserEngineAdapter {
                 let valid = |s: &str| {
                     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
                 };
+                let vm = guarantee_level == BrowserGuaranteeLevel::MechanismMicrovm;
+                let invalid = |reason| Response::error("invalid_request", reason);
                 let boot_hashes = match (&verified_rootfs, kernel_sha256, initrd_sha256) {
-                    (None, None, None) => None,
-                    (Some(_), Some(k), Some(i)) if valid(&k) && valid(&i) => Some([k, i]),
-                    _ => return Response::error("invalid_request", "Invalid VM boot hashes"),
+                    (None, None, None) if !vm => None,
+                    (_, None, None) => {
+                        return invalid("VM launch requires kernel_sha256 and initrd_sha256")
+                    }
+                    (_, None, _) => return invalid("VM launch requires kernel_sha256"),
+                    (_, _, None) => return invalid("VM launch requires initrd_sha256"),
+                    (None, _, _) => return invalid("VM launch requires verified_rootfs"),
+                    (_, Some(k), _) if !valid(&k) => return invalid("Invalid kernel_sha256"),
+                    (_, _, Some(i)) if !valid(&i) => return invalid("Invalid initrd_sha256"),
+                    (Some(_), Some(k), Some(i)) => Some([k, i]),
                 };
                 let transport = match vz_transport_launch_context(
                     page_id,

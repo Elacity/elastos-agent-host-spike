@@ -2171,7 +2171,7 @@ JSON
     #[test]
     fn browser_image_cold_install_admits_first_launch_without_rehash() {
         for platform in ["darwin-arm64", "linux-arm64", "linux-amd64"] {
-            let temp = tempfile::tempdir().unwrap();
+            let temp = tempfile::tempdir_in("/tmp").unwrap();
             let data = temp.path();
             // An unsigned fixture image installs only into a development Home.
             mark_dev_home(data);
@@ -2190,11 +2190,17 @@ JSON
                 .expect("cold acquisition must admit the seed for the first Browser open");
             seed.check(&rootfs).unwrap();
             let image = verified_launch_image(&rootfs, platform).unwrap();
-            for request in crate::api::gateway::image_launch_requests(json!({}), image) {
+            for request in crate::api::gateway::image_launch_requests(data, image) {
                 assert_eq!(request["op"], "launch");
                 assert_eq!(request["verified_rootfs"], json!(seed));
                 assert_eq!(request["kernel_sha256"], sha(b"kernel"));
                 assert_eq!(request["initrd_sha256"], sha(b"initrd"));
+                // The process check uses both binaries built into the same target directory.
+                if platform == "darwin-arm64" {
+                    if let Some(bin) = std::env::var_os("ELASTOS_TEST_BROWSER_VM_BIN_DIR") {
+                        check_vm_dispatch(data, Path::new(&bin), &request);
+                    }
+                }
             }
             let paths = FILES.map(|name| data.join(INSTALL_PATH).join(name));
             verify_cached_payload(
@@ -2215,6 +2221,41 @@ JSON
                 assert!(verified_seed_identity(&rootfs, platform).is_err());
                 verify_installed(data, &info, platform).unwrap();
             }
+        }
+    }
+
+    fn check_vm_dispatch(data: &Path, bin: &Path, request: &Value) {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../scripts/browser-vm-image-launch.integration.mjs");
+        let init = json!({"op":"init","config":{"adapters":[{
+            "id":"browser-vm-product","kind":"chromium_microvm",
+            "display_modes":["webrtc_remote_display"],"supervisor":{
+                "program":"/usr/bin/env", "args":["node",script,bin,data],
+                "timeout_ms":15000
+            }
+        }]}});
+        let mut child = Command::new(bin.join("browser-engine-adapter"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.take().unwrap(), "{init}\n{request}").unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let mut lines = output.stdout.split(|b| *b == b'\n');
+        let mut next = || serde_json::from_slice::<Value>(lines.next().unwrap()).unwrap();
+        assert_eq!(next()["status"], "ok");
+        let result = next();
+        assert_eq!(
+            result["code"], "image_preflight_checked",
+            "{}",
+            result["message"]
+        );
+        let forwarded: Value = serde_json::from_str(result["message"].as_str().unwrap()).unwrap();
+        for field in ["verified_rootfs", "kernel_sha256", "initrd_sha256"] {
+            assert_eq!(forwarded[field], request[field], "{field}");
         }
     }
 

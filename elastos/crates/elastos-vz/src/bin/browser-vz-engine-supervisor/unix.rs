@@ -5683,6 +5683,21 @@ mod tests {
 
     #[test]
     fn admitted_boot_image_preflight() {
+        // The joined cold-install fixture sends an actual control-service request.
+        // Exercise file admission even on hosts without a virtualization backend.
+        if let Ok(case) = std::env::var("ELASTOS_TEST_VM_LAUNCH_STDIN") {
+            let (request, private) = read_open_request().unwrap();
+            assert!(private);
+            let launch = &request["launch_request"];
+            validate_launch_request(launch, private).unwrap();
+            let paths = LaunchPaths::from_env(launch);
+            match case.as_str() {
+                "admitted" => recheck_verified_rootfs(&paths.unwrap()).unwrap(),
+                "swapped" => assert!(paths.err().is_some_and(|e| e.contains("initrd_sha256"))),
+                _ => panic!("unknown VM launch fixture"),
+            }
+            println!("checked forwarded image: {case}");
+        }
         boot_image_fixture(|_, launch| {
             let rejected = |request: &Value, field: &str| {
                 let error = LaunchPaths::from_env(request).err();

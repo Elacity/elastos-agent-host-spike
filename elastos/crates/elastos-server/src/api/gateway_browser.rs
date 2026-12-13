@@ -104,9 +104,41 @@ fn engine_launch_call(
 
 #[cfg(all(test, unix))]
 pub(crate) fn image_launch_requests(
-    request: serde_json::Value,
+    data: &FsPath,
     image: VerifiedBrowserImage,
 ) -> [serde_json::Value; 2] {
+    use crate::auth::{r4_fixture, PrincipalKind, ResolvedPrincipalRoot};
+    let principal = r4_fixture::ID;
+    r4_fixture::store(data, PrincipalKind::Human);
+    let root = ResolvedPrincipalRoot::resolve(data, data, principal).unwrap();
+    let (_, profile) = browser_profile_launch_descriptor(data, principal, &root).unwrap();
+    gateway_browser_transport::tests::write_config(data);
+    let binding = BrowserVzTransportLaunchBinding {
+        generation: &format!("sha256:{}", "7".repeat(64)),
+        page_id: "page:image",
+        vm_id: "vm:image",
+        principal_id: principal,
+        egress_stream_id: "stream:image",
+        egress_target: "tls://example.com:443",
+        egress_runtime_socket_path: "/dev/fd/3",
+    };
+    let transport = prepare_browser_vz_transport_launch(data, binding)
+        .unwrap()
+        .unwrap();
+    let authority = transport.authority;
+    let egress = &authority["egress"];
+    let request = serde_json::json!({
+        "url":"https://example.com/", "profile":profile, "principal_id":principal,
+        "page_id":authority["page_id"], "vm_id":authority["vm_id"],
+        "lifecycle_generation":authority["generation"],
+        "transport_authority":authority, "transport_secret":transport.secret,
+        "display_mode":"webrtc_remote_display", "guarantee_level":"mechanism_microvm",
+        "stream_session":{"schema":"elastos.exit.stream-session/v1",
+            "stream_id":egress["stream_id"], "target":egress["target"], "byte_transport":"adapter_ipc",
+            "adapter_ipc":{"schema":"elastos.adapter-ipc/v1", "kind":"unix_socket",
+                "path":data.join("adapter.sock"), "stream_id":egress["stream_id"],
+                "runtime_stream_path":egress["runtime_socket_path"]}}
+    });
     let local = engine_launch_call(request.clone(), Some(image.clone())).unwrap();
     let remote = gateway_browser_remote::remote_launch_request(request, Some(image));
     [local.request, remote]

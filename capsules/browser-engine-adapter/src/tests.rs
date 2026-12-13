@@ -3905,12 +3905,11 @@ fn native_adapter_rejects_supervisor_claiming_direct_network() {
     );
 }
 
-#[test]
-fn admitted_boot_image_decodes() {
+fn vm_launch_request() -> Value {
     let stream = stream_receipt("adapter_ipc");
     let generation = format!("sha256:{}", "7".repeat(64));
     let transport = test_vz_transport_launch(&generation);
-    let mut launch = json!({
+    json!({
         "op":"launch", "url":"https://glidefinance.io/", "profile":test_browser_profile(),
         "lifecycle_generation":generation, "principal_id":"person:local:test",
         "page_id":transport.page_id, "vm_id":transport.vm_id,
@@ -3919,13 +3918,77 @@ fn admitted_boot_image_decodes() {
         "stream_session":{"schema":stream.schema, "stream_id":stream.stream_id,
             "target":stream.target, "byte_transport":stream.byte_transport,
             "adapter_ipc":stream.adapter_ipc}
-    });
+    })
+}
+
+#[test]
+fn omitted_boot_hashes_decode_as_absent() {
+    let launch = vm_launch_request();
+    assert!(matches!(
+        decode_request(&launch.to_string()).unwrap(),
+        Request::Launch {
+            kernel_sha256: None,
+            initrd_sha256: None,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn omitted_boot_hashes_refuse_vm_launch_before_dispatch() {
+    let mut adapter = BrowserEngineAdapter::new();
+    let mut launch = vm_launch_request();
+    let seed = std::env::current_exe().unwrap();
+    let mut check = |request: &Value, missing: &[&str]| {
+        let decoded = decode_request(&request.to_string()).unwrap();
+        let response = serde_json::to_value(adapter.handle(decoded)).unwrap();
+        assert_eq!(response["code"], "invalid_request");
+        let message = response["message"].as_str().unwrap();
+        for field in missing {
+            assert!(message.contains(field), "{message}");
+        }
+    };
+    let fields = ["kernel_sha256", "initrd_sha256"];
+    check(&launch, &fields);
+    launch["verified_rootfs"] =
+        json!(elastos_common::browser_vm_seed::BrowserVmSeedIdentity::read(&seed).unwrap());
+    check(&launch, &fields);
+    for (present, missing) in [
+        ("kernel_sha256", "initrd_sha256"),
+        ("initrd_sha256", "kernel_sha256"),
+    ] {
+        let mut partial = launch.clone();
+        partial[present] = json!("a".repeat(64));
+        check(&partial, &[missing]);
+    }
+}
+
+#[test]
+fn non_vm_launch_still_reaches_adapter_selection_without_boot_hashes() {
+    let mut launch = vm_launch_request();
+    launch["guarantee_level"] = json!("operator_rbi");
+    for field in [
+        "page_id",
+        "vm_id",
+        "transport_authority",
+        "transport_secret",
+    ] {
+        launch.as_object_mut().unwrap().remove(field);
+    }
+    let mut adapter = BrowserEngineAdapter::new();
+    let response = adapter.handle(decode_request(&launch.to_string()).unwrap());
+    assert_eq!(error_code(response), "engine_unavailable");
+}
+
+#[test]
+fn admitted_boot_image_decodes() {
+    let mut launch = vm_launch_request();
     decode_request(&launch.to_string()).unwrap();
     let seed = std::env::current_exe().unwrap();
     launch["verified_rootfs"] =
         json!(elastos_common::browser_vm_seed::BrowserVmSeedIdentity::read(&seed).unwrap());
-    launch["kernel_sha256"] = json!("a".repeat(64));
-    launch["initrd_sha256"] = json!("b".repeat(64));
+    launch["kernel_sha256"] = json!(hex::encode(Sha256::digest(b"kernel")));
+    launch["initrd_sha256"] = json!(hex::encode(Sha256::digest(b"initrd")));
     assert!(decode_request(&launch.to_string()).is_ok());
     let mut adapter = BrowserEngineAdapter::new();
     let check = r#"test -z "$ELASTOS_BROWSER_ENGINE_REQUEST" && IFS= read -r line || exit 1
