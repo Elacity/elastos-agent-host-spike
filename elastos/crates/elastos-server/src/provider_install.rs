@@ -186,21 +186,7 @@ fn install_request_from_surface(cid: &str, publisher: &str, surface: &BundleAuth
     Ok(request)
 }
 fn stored_provider(data: &Path, cid: &str) -> Option<crate::bundle_admission::AdmittedBundle> {
-    #[cfg(unix)]
-    {
-        crate::bundle_admission::stored_provider_surface(data, cid)
-    }
-    #[cfg(not(unix))]
-    {
-        use crate::bundle_admission::{bundle_slot, BUNDLE_WALK_BUDGET};
-        use elastos_bundle_identity::checked_bundle_within;
-        let cid = cid.parse().ok()?;
-        let bundle = checked_bundle_within(&bundle_slot(data, &cid), BUNDLE_WALK_BUDGET).ok()?;
-        if bundle.cid() != cid {
-            return None;
-        }
-        crate::bundle_admission::admit_bundle_manifest(&bundle).ok()
-    }
+    crate::bundle_admission::stored_provider_surface(data, cid)
 }
 fn bound_text(text: &str, max_chars: usize) -> String {
     let mut chars = text.chars();

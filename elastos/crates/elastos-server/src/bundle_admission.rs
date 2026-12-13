@@ -1261,7 +1261,6 @@ pub(crate) fn admit_staged_release_provider(
     admit_staged_provider_in(bundle, ManifestRelease::Member(pins))
 }
 
-#[cfg(unix)]
 pub(crate) fn stored_provider_surface(data: &Path, cid: &str) -> Option<AdmittedBundle> {
     use elastos_bundle_identity::checked_bundle_within;
     let cid = cid.parse().ok()?;
@@ -1269,6 +1268,8 @@ pub(crate) fn stored_provider_surface(data: &Path, cid: &str) -> Option<Admitted
     if bundle.cid() != cid {
         return None;
     }
+    // One walk site for every platform. A current release row is Unix-only.
+    #[cfg(unix)]
     if let Some(pins) = current_release_pins(data, &bundle) {
         return admit_staged_release_provider(&bundle, &pins).ok().flatten();
     }
