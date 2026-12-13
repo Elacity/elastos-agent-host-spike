@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 mod chain;
+mod did;
 mod issuer;
 mod localhost;
 mod proxy;

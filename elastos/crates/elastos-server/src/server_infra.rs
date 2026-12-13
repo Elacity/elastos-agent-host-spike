@@ -1509,6 +1509,8 @@ pub(crate) fn did_provider_bridge_config(
 ) -> provider::BridgeProviderConfig {
     let signing_seed = elastos_identity::derive_did_seed(device_key);
     let storage_key = elastos_identity::derive_storage_key(device_key);
+    #[cfg(all(test, unix))]
+    managed_tests::did::derived(&signing_seed, &storage_key);
     let device_key_hex = hex::encode(storage_key);
     provider::BridgeProviderConfig {
         base_path: data_dir.to_string_lossy().to_string(),
@@ -1566,6 +1568,8 @@ async fn start_did_provider(
     let bridge = Arc::clone(confined.bridge());
     let provider: Arc<dyn provider::Provider> =
         Arc::new(provider::CapsuleProvider::from_confined(confined, "did"));
+    #[cfg(all(test, unix))]
+    managed_tests::did::launched();
     if let Err(registration_error) = provider_registry
         .register_sub_provider("did", provider)
         .await
@@ -4445,7 +4449,9 @@ fn main() {
         );
     }
 
-    fn did_fixture(_heavy: &crate::test_support::HeavyTestPermit) -> (TempDir, PathBuf, PathBuf) {
+    pub(super) fn did_fixture(
+        _heavy: &crate::test_support::HeavyTestPermit,
+    ) -> (TempDir, PathBuf, PathBuf) {
         let temp = TempDir::new().unwrap();
         let data_dir = temp.path().join("data");
         fs::create_dir_all(&data_dir).unwrap();
@@ -4487,10 +4493,15 @@ fn main() {
             .unwrap();
             fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
         }
+        sign_did_fixture(&data_dir, &binary);
+        (temp, data_dir, binary)
+    }
+
+    pub(super) fn sign_did_fixture(data_dir: &Path, binary: &Path) {
         use sha2::Digest as _;
         let checksum = format!(
             "sha256:{}",
-            hex::encode(sha2::Sha256::digest(fs::read(&binary).unwrap()))
+            hex::encode(sha2::Sha256::digest(fs::read(binary).unwrap()))
         );
         let row = serde_json::json!({"external": {"did-provider": {
             "install_path": "bin/did-provider",
@@ -4514,8 +4525,7 @@ fn main() {
         )
         .unwrap();
         #[cfg(unix)]
-        sign_test_home(&data_dir);
-        (temp, data_dir, binary)
+        sign_test_home(data_dir);
     }
 
     #[cfg(any(

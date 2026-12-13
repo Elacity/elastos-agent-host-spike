@@ -1,0 +1,301 @@
+use super::{proxy, ManagedStartup};
+use anyhow::{ensure, Result};
+use elastos_runtime::provider::ProviderRegistry;
+use elastos_server::managed::{DidCall, DidOpen};
+use std::time::Duration;
+
+impl ManagedStartup {
+    pub(in crate::server_infra) async fn serve_did(
+        self,
+        registry: &ProviderRegistry,
+    ) -> Result<()> {
+        let mut stream = self.endpoint.chain_stream()?;
+        let hello =
+            tokio::time::timeout(Duration::from_secs(10), proxy::line(&mut stream)).await??;
+        let DidOpen::Did { home } = serde_json::from_slice(&hello)?;
+        ensure!(home == self.endpoint.peer, "wrong DID peer");
+        let key = elastos_identity::load_existing_device_key(&self.root)?;
+        ensure!(
+            elastos_identity::derive_did(&key).1 == self.did,
+            "installed identity changed"
+        );
+        let started = super::super::start_did_provider(&self.root, registry, &key).await;
+        drop(key);
+        let Some(bridge) = started? else {
+            return proxy::send(stream.get_mut(), (self.runtime, false)).await;
+        };
+        // Check the helper's effective identity before advertising its route.
+        let publish = async {
+            let request = serde_json::to_value(DidCall::GetDid {})?;
+            let reply =
+                tokio::time::timeout(Duration::from_secs(10), bridge.send_raw(&request)).await??;
+            ensure!(
+                reply["status"] == "ok" && reply["data"]["did"] == self.did,
+                "DID helper identity mismatch"
+            );
+            proxy::relay::<DidCall>(&mut stream, home, self.runtime, registry).await
+        };
+        let result = tokio::select! {
+            result = publish => result,
+            Some(_) = bridge.exited() => Err(anyhow::anyhow!("DID helper exited")),
+        };
+        let stopped = bridge.shutdown().await;
+        registry.unregister_sub_provider("did").await?;
+        stopped?;
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server_infra::{
+        managed::Endpoint,
+        managed_tests::{admit, HOME, LIMIT, RUNTIME},
+        tests::did_fixture,
+    };
+    use elastos_runtime::provider::{CapsuleProvider, ProviderBridge};
+    use elastos_server::{documents::DocumentsProvider, managed::Peer};
+    use serde_json::{json, Value};
+    use std::{fs, num::NonZeroU64, os::unix::net::UnixStream, path::Path, sync::Arc};
+    use tokio::{
+        io::{self, BufReader},
+        time::timeout,
+    };
+
+    fn pair(root: &Path) -> (ManagedStartup, Endpoint) {
+        let (_, did) = elastos_identity::load_or_create_did(root).unwrap();
+        let (stream, peer) = UnixStream::pair().unwrap();
+        (
+            admit(root, &did, stream).unwrap(),
+            Endpoint {
+                peer: RUNTIME,
+                stream: peer,
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn did_rejects_wrong_peer_and_changed_or_missing_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let registry = ProviderRegistry::new();
+        for home in [
+            RUNTIME,
+            Peer {
+                generation: NonZeroU64::new(2).unwrap(),
+                ..HOME
+            },
+            Peer {
+                install: NonZeroU64::new(2).unwrap(),
+                ..HOME
+            },
+        ] {
+            let (startup, client) = pair(root);
+            let mut channel = client.chain_stream().unwrap();
+            proxy::send(channel.get_mut(), DidOpen::Did { home })
+                .await
+                .unwrap();
+            assert_eq!(
+                startup.serve_did(&registry).await.unwrap_err().to_string(),
+                "wrong DID peer"
+            );
+        }
+        for replace in [false, true] {
+            let (startup, client) = pair(root);
+            let key = root.join("identity/device.key");
+            fs::remove_file(&key).unwrap();
+            if replace {
+                elastos_identity::load_or_create_did(root).unwrap();
+            }
+            let mut channel = client.chain_stream().unwrap();
+            proxy::send(channel.get_mut(), DidOpen::Did { home: HOME })
+                .await
+                .unwrap();
+            let error = startup.serve_did(&registry).await.unwrap_err();
+            if replace {
+                assert_eq!(error.to_string(), "installed identity changed");
+            }
+            assert_eq!(key.exists(), replace);
+        }
+        assert!(!root.join("did").exists());
+        assert!(registry.sub_provider_schemes().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn did_missing_and_bad_executable_leave_both_registries_empty() {
+        let heavy = crate::test_support::enter_heavy_test().await;
+        let (_dir, root, binary) = did_fixture(&heavy);
+        fs::rename(&binary, root.join("original")).unwrap();
+        for bad in [false, true] {
+            if bad {
+                fs::copy(root.join("original"), &binary).unwrap();
+                fs::write(&binary, b"changed executable").unwrap();
+            }
+            let (startup, client) = pair(&root);
+            let runtime = ProviderRegistry::new();
+            let home = ProviderRegistry::new();
+            let (served, published) = timeout(LIMIT, async {
+                tokio::join!(startup.serve_did(&runtime), client.follow_did(HOME, &home))
+            })
+            .await
+            .unwrap();
+            assert_eq!(served.is_err(), bad, "{served:?}");
+            assert_eq!(published.is_err(), bad);
+            assert!(runtime.sub_provider_schemes().await.is_empty());
+            assert!(home.sub_provider_schemes().await.is_empty());
+            assert!(!root.join("did").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn did_refuses_a_different_helper_identity() {
+        let heavy = crate::test_support::enter_heavy_test().await;
+        // The signed probe answers get_did with a fixed, unrelated DID.
+        let (_dir, root, _) = did_fixture(&heavy);
+        let (startup, client) = pair(&root);
+        let runtime = ProviderRegistry::new();
+        let home = ProviderRegistry::new();
+        fs::create_dir(root.join("did")).unwrap();
+        let (served, published) = timeout(LIMIT, async {
+            tokio::join!(startup.serve_did(&runtime), client.follow_did(HOME, &home))
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            served.unwrap_err().to_string(),
+            "DID helper identity mismatch"
+        );
+        assert!(published.is_err());
+        assert!(runtime.sub_provider_schemes().await.is_empty());
+        assert!(home.sub_provider_schemes().await.is_empty());
+        assert_reaped(&root);
+    }
+
+    #[tokio::test]
+    async fn did_registration_failure_reaps_only_the_new_child() {
+        let heavy = crate::test_support::enter_heavy_test().await;
+        let (_dir, root, _) = did_fixture(&heavy);
+        let (startup, client) = pair(&root);
+        let runtime = ProviderRegistry::new();
+        let home = ProviderRegistry::new();
+        let incumbent = Arc::new(DocumentsProvider::new(root.clone(), std::sync::Weak::new()));
+        runtime
+            .register_sub_provider("did", incumbent)
+            .await
+            .unwrap();
+        fs::create_dir(root.join("did")).unwrap();
+        let (served, published) = timeout(LIMIT, async {
+            tokio::join!(startup.serve_did(&runtime), client.follow_did(HOME, &home))
+        })
+        .await
+        .unwrap();
+        let error = served.unwrap_err();
+        assert!(error.to_string().contains("already registered"), "{error}");
+        assert!(published.is_err());
+        assert!(home.sub_provider_schemes().await.is_empty());
+        assert_eq!(runtime.sub_provider_schemes().await, ["did"]);
+        runtime.unregister_sub_provider("did").await.unwrap();
+        assert_reaped(&root);
+    }
+
+    fn assert_reaped(root: &Path) {
+        assert_eq!(fs::read(root.join("did/shutdown")).unwrap(), b"yes");
+        let pid = fs::read_to_string(root.join("did/child.pid"))
+            .unwrap()
+            .parse::<libc::pid_t>()
+            .unwrap();
+        assert!(pid > 0);
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+    }
+
+    #[tokio::test]
+    async fn did_proxy_only_relays_typed_operations() {
+        let dir = tempfile::tempdir().unwrap();
+        let (startup, client) = pair(dir.path());
+        let home = ProviderRegistry::new();
+        let runtime = ProviderRegistry::new();
+        let (provider, probe) = io::duplex(8192);
+        let (input, output) = io::split(provider);
+        let bridge = ProviderBridge::from_io(BufReader::new(input), output);
+        let claim = CapsuleProvider::with_scheme(Arc::new(bridge), "did");
+        runtime
+            .register_sub_provider("did", Arc::new(claim))
+            .await
+            .unwrap();
+        let mut stream = startup.endpoint.chain_stream().unwrap();
+        let serve = async {
+            let DidOpen::Did { home } =
+                serde_json::from_slice(&proxy::line(&mut stream).await.unwrap()).unwrap();
+            assert_eq!(home, HOME);
+            proxy::relay::<DidCall>(&mut stream, HOME, RUNTIME, &runtime).await
+        };
+        let valid = [
+            json!({"op":"get_did"}),
+            json!({"op":"resolve","did":"fixture"}),
+            json!({"op":"get_nickname"}),
+            json!({"op":"set_nickname","nickname":"Ada"}),
+            json!({"op":"get_persona_did","name":"work"}),
+            json!({"op":"sign_chat_message","sender_id":"ada","ts":1,"content":"hello"}),
+            json!({"op":"verify","did":"a","data":"01","signature":"02"}),
+            json!({"op":"verify_did_recovery","did":"a","principal_id":"p","localhost_root":"r",
+                "protector_id":"v","data_key_id":"d","nonce":"n","issued_at":1,"expires_at":2,"signature":"s"}),
+        ];
+        let helper = async {
+            let mut reader = BufReader::new(probe);
+            for expected in &valid {
+                let request: Value =
+                    serde_json::from_slice(&proxy::line(&mut reader).await.unwrap()).unwrap();
+                assert_eq!(&request, expected);
+                proxy::send(
+                    reader.get_mut(),
+                    json!({"status":"ok","data":expected["op"]}),
+                )
+                .await
+                .unwrap();
+            }
+            proxy::line(&mut reader).await.unwrap();
+            proxy::send(
+                reader.get_mut(),
+                json!({"status":"error","code":"storage","message":"private path"}),
+            )
+            .await
+            .unwrap();
+        };
+        let close = client.stream.try_clone().unwrap();
+        let caller = async {
+            while home.sub_provider_schemes().await.is_empty() {
+                tokio::task::yield_now().await;
+            }
+            for rejected in [
+                json!({"op":"init","config":{}}),
+                json!({"op":"shutdown"}),
+                json!({"op":"get_did","path":"private"}),
+                json!({"op":"sign","data":"01"}),
+                json!({"op":"set_nickname","nickname":"Ada","config":{}}),
+                json!({"op":"resolve"}),
+            ] {
+                assert!(home.send_raw("did", &rejected).await.is_err());
+            }
+            for call in &valid {
+                let reply = home.send_raw("did", call).await.unwrap();
+                assert_eq!(reply["data"], call["op"]);
+            }
+            let error = home.send_raw("did", &valid[0]).await.unwrap();
+            assert_eq!(error["code"], "storage");
+            assert!(!error.to_string().contains("private path"));
+            close.shutdown(std::net::Shutdown::Both).unwrap();
+        };
+        let (served, followed, (), ()) = timeout(LIMIT, async {
+            tokio::join!(serve, client.follow_did(HOME, &home), helper, caller)
+        })
+        .await
+        .unwrap();
+        assert!(served.is_err() && followed.is_err());
+        assert!(home.sub_provider_schemes().await.is_empty());
+    }
+}

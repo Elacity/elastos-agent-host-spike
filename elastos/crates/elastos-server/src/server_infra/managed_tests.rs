@@ -2748,3 +2748,229 @@ fn main() {
         owner_case(false).await;
     }
 }
+
+pub(super) mod did {
+    use super::*;
+    use crate::server_infra::{start_did_provider, tests::sign_did_fixture};
+    use elastos_runtime::provider::ProviderRegistry;
+    use serde_json::json;
+    use std::{cell::Cell, os::fd::AsFd, path::PathBuf};
+    use tokio::time::timeout;
+
+    const PROBE: &str = "server_infra::managed_tests::did::home_did_probe";
+    const RESTORE: &str = "ELASTOS_TEST_RESTORE_HOME_DID_CONFIG";
+
+    thread_local! {
+        static INPUTS: Cell<usize> = const { Cell::new(0) };
+        static STARTS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(in crate::server_infra) fn derived(_: &[u8; 32], _: &[u8; 32]) {
+        INPUTS.set(INPUTS.get() + 2);
+    }
+
+    pub(in crate::server_infra) fn launched() {
+        STARTS.set(STARTS.get() + 1);
+    }
+
+    fn observation() -> (u32, usize, usize) {
+        (std::process::id(), INPUTS.take(), STARTS.take())
+    }
+
+    fn helper() -> PathBuf {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let target = repo.join("target/provider-fence-tests");
+        assert!(Command::new(env!("CARGO"))
+            .current_dir(repo)
+            .env("CARGO_BUILD_BUILD_DIR", target.join("build"))
+            .env("CARGO_PROFILE_DEV_DEBUG", "line-tables-only")
+            .args([
+                "build",
+                "--locked",
+                "--offline",
+                "--manifest-path",
+                "capsules/did-provider/Cargo.toml",
+                "--target-dir"
+            ])
+            .arg(&target)
+            .status()
+            .unwrap()
+            .success());
+        target.join("debug/did-provider")
+    }
+
+    fn install(root: &Path, helper: &Path) -> String {
+        let binary = root.join("bin/did-provider");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::copy(helper, &binary).unwrap();
+        sign_did_fixture(root, &binary);
+        let (_, did) = elastos_identity::load_or_create_did(root).unwrap();
+        let key = elastos_identity::load_existing_device_key(root).unwrap();
+        elastos_identity::save_nickname_with_device_key(root, &key, "Ada").unwrap();
+        did
+    }
+
+    async fn query(registry: &ProviderRegistry) -> String {
+        let get = |op| async move {
+            let answer = registry.send_raw("did", &json!({"op":op})).await.unwrap();
+            assert_eq!(answer["status"], "ok");
+            answer["data"].clone()
+        };
+        assert_eq!(get("get_nickname").await["nickname"], "Ada");
+        get("get_did").await["did"].as_str().unwrap().to_owned()
+    }
+
+    // S11 holds the device key before it reaches server_infra.rs:1551.
+    // Only the legacy operation loads the disposable Home's own identity.
+    trait LegacyHome {
+        async fn follow_did(self, home: Peer, registry: &ProviderRegistry) -> anyhow::Result<()>;
+    }
+
+    impl LegacyHome for Endpoint {
+        async fn follow_did(self, _: Peer, _: &ProviderRegistry) -> anyhow::Result<()> {
+            let registry = &ProviderRegistry::new();
+            let root = std::env::current_dir()?;
+            let key = elastos_identity::load_existing_device_key(&root)?;
+            if !root.join("control").exists() {
+                deny_key();
+            }
+            let bridge = start_did_provider(&root, registry, &key).await?.unwrap();
+            fs::write("answer", query(registry).await)?;
+            bridge.shutdown().await?;
+            registry.unregister_sub_provider("did").await?;
+            Ok(())
+        }
+    }
+
+    trait LegacyRuntime {
+        async fn serve_did(self, registry: &ProviderRegistry) -> anyhow::Result<()>;
+    }
+
+    impl LegacyRuntime for ManagedStartup {
+        async fn serve_did(self, _: &ProviderRegistry) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    pub(in crate::server_infra) fn prepare_probe() -> anyhow::Result<()> {
+        if std::env::var_os("ELASTOS_TEST_MANAGED_HOME").is_some() {
+            let root = std::env::current_dir()?;
+            if std::env::var_os(RESTORE).is_some() {
+                let key = elastos_identity::load_existing_device_key(&root)?;
+                deny_key();
+                drop(crate::server_infra::did_provider_bridge_config(&root, &key));
+            } else {
+                deny_key();
+            }
+        }
+        Ok(())
+    }
+
+    fn deny_key() {
+        fs::rename("identity", "withheld").unwrap();
+        std::os::unix::fs::symlink("missing", "identity").unwrap();
+        assert!(elastos_identity::load_existing_device_key(Path::new(".")).is_err());
+    }
+
+    #[tokio::test]
+    async fn home_did_probe() {
+        if std::env::var_os("ELASTOS_TEST_MANAGED_HOME").is_none() {
+            return;
+        }
+        let stream = UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned().unwrap());
+        let close = stream.try_clone().unwrap();
+        let channel = Endpoint {
+            peer: RUNTIME,
+            stream,
+        };
+        let registry = ProviderRegistry::new();
+        if Path::new("control").exists() {
+            LegacyHome::follow_did(channel, HOME, &registry)
+                .await
+                .unwrap();
+        } else {
+            let exercise = async {
+                while registry.sub_provider_schemes().await.is_empty() {
+                    tokio::task::yield_now().await;
+                }
+                let answer = query(&registry).await;
+                fs::write("answer", answer).unwrap();
+                close.shutdown(std::net::Shutdown::Both).unwrap();
+            };
+            timeout(LIMIT, async {
+                let follow = channel.follow_did(HOME, &registry);
+                tokio::pin!(follow);
+                tokio::select! {
+                    result = &mut follow => result.unwrap(),
+                    () = exercise => assert!(follow.await.is_err()),
+                }
+            })
+            .await
+            .unwrap();
+            assert!(Path::new("identity").is_symlink());
+        }
+        assert!(registry.sub_provider_schemes().await.is_empty());
+        fs::write("owner", serde_json::to_vec(&observation()).unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn did_init_owner() {
+        let _heavy = crate::test_support::enter_heavy_test().await;
+        let binary = helper();
+        for control in [true, false] {
+            let runtime = tempfile::tempdir().unwrap();
+            let home = tempfile::tempdir().unwrap();
+            let root = runtime.path().canonicalize().unwrap();
+            let base = home.path().canonicalize().unwrap();
+            let did = install(&root, &binary);
+            let local = install(&base, &binary);
+            assert_ne!(did, local);
+            if control {
+                fs::write(base.join("control"), []).unwrap();
+            }
+            let (stream, peer) = UnixStream::pair().unwrap();
+            let startup = admit(&root, &did, stream).unwrap();
+            let registry = ProviderRegistry::new();
+            let mut command = home_command(&base, peer, PROBE);
+            if std::env::var_os(RESTORE).is_some() {
+                command.env(RESTORE, "1");
+            }
+            let child = command.spawn().unwrap();
+            let pid = child.id();
+            let served = if control {
+                LegacyRuntime::serve_did(startup, &registry).await
+            } else {
+                timeout(LIMIT, startup.serve_did(&registry)).await.unwrap()
+            };
+            if let Err(error) = &served {
+                eprintln!("DID service ended: {error}");
+            }
+            wait_child(child);
+            let home: (u32, usize, usize) =
+                serde_json::from_slice(&fs::read(base.join("owner")).unwrap()).unwrap();
+            let owner = observation();
+            eprintln!("(pid, private inputs, launches) Home {home:?}, Runtime {owner:?}");
+            assert_eq!(
+                home,
+                if control { (pid, 2, 1) } else { (pid, 0, 0) },
+                "Home DID ownership"
+            );
+            let runtime_pid = std::process::id();
+            assert_eq!(
+                owner,
+                if control {
+                    (runtime_pid, 0, 0)
+                } else {
+                    (runtime_pid, 2, 1)
+                }
+            );
+            assert_eq!(
+                fs::read_to_string(base.join("answer")).unwrap(),
+                if control { local } else { did.clone() }
+            );
+            assert_eq!(elastos_identity::load_existing_did(&root).unwrap().1, did);
+            assert!(registry.sub_provider_schemes().await.is_empty());
+            assert_eq!(served.is_ok(), control);
+        }
+    }
+}
