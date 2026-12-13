@@ -1,6 +1,7 @@
 //! Runtime owns a disposable installation. Only the Home end of the
 //! socket pair crosses exec. The child has its own empty Home directory.
 use super::managed::{Endpoint, LocalRoots, ManagedStartup, VerifiedInstall};
+use elastos_server::host_lock::FileLock;
 use elastos_server::managed::{AdmittedIdentity, Peer, Role};
 use std::fs;
 use std::num::NonZeroU64;
@@ -13,19 +14,23 @@ use std::time::{Duration, Instant};
 
 const PROBE: &str = "server_infra::managed_tests::home_identity_probe";
 const OWNER_PROBE: &str = "server_infra::managed_tests::home_owner_probe";
-const LIMIT: Duration = Duration::from_secs(10);
+pub(super) const LIMIT: Duration = Duration::from_secs(10);
 
-const RUNTIME: Peer = Peer {
+pub(super) const RUNTIME: Peer = Peer {
     install: NonZeroU64::MIN,
     generation: NonZeroU64::MIN,
     role: Role::Runtime,
 };
-const HOME: Peer = Peer {
+pub(super) const HOME: Peer = Peer {
     role: Role::Home,
     ..RUNTIME
 };
 
-fn admit(root: &Path, expected: &str, stream: UnixStream) -> anyhow::Result<ManagedStartup> {
+pub(super) fn admit(
+    root: &Path,
+    expected: &str,
+    stream: UnixStream,
+) -> anyhow::Result<ManagedStartup> {
     let install = VerifiedInstall {
         id: RUNTIME.install,
         root,
@@ -902,7 +907,7 @@ pub(super) async fn observe_check_copy(
     }
 }
 
-fn provider_digest(bytes: &[u8]) -> String {
+pub(super) fn provider_digest(bytes: &[u8]) -> String {
     use sha2::Digest;
     format!("sha256:{:x}", sha2::Sha256::digest(bytes))
 }
@@ -987,7 +992,7 @@ pub(super) async fn restore_check() -> Option<Arc<ProviderRegistry>> {
     None
 }
 
-fn profile(full: bool) -> LocalhostProfile {
+pub(super) fn profile(full: bool) -> LocalhostProfile {
     if full {
         LocalhostProfile::CheckedHelper
     } else {
@@ -1182,7 +1187,7 @@ async fn checking_binds_the_profile_and_validates_only_the_selected_helper() {
 const TICK_PROBE: &str = "server_infra::managed_tests::home_tick_probe";
 const OLD_MARKER: &[u8] = b"elastos-localhost-file-v1\n";
 
-async fn observe_tick(root: &Path, registry: &ProviderRegistry, pending: bool) -> bool {
+pub(super) async fn observe_tick(root: &Path, registry: &ProviderRegistry, pending: bool) -> bool {
     use crate::localhost_file_migration::LOCALHOST_FILES_PENDING_UPDATE as PENDING;
     use elastos_server::local_apps::{local_apps_refusal, marked_local_apps_refusal};
     let claim = registry.get("localhost").await;
@@ -1510,11 +1515,14 @@ async fn stale_or_lost_tick_channel_cannot_withdraw_the_claim() {
     }
 }
 
+const CLEAN_STOP: &str = "The local file service stopped normally.";
+const VERIFY_FAILED: &str = "Runtime could not verify local app files. Restore the installed identity and folders, then restart Home.";
+
 const START_PROBE: &str = "server_infra::managed_tests::home_start_probe";
 
 // Like the full-server fence fixture, sign a native stdio helper. The child
 // itself records its parent and reads the original file after Init.
-fn start_install(root: &Path) -> String {
+pub(super) fn start_install(root: &Path) -> String {
     let did = readable_install(root);
     let binary = root.join("bin/localhost-provider");
     let source = root.join("probe.rs");
@@ -1554,20 +1562,81 @@ fn main() {
     did
 }
 
-fn sign_probe(root: &Path, binary: &Path) {
+pub(super) fn sign_probe(root: &Path, binary: &Path) {
+    use elastos_common::localhost::{publisher_release_head_path, publisher_release_manifest_path};
+    use elastos_server::crypto::{domain_separated_sign, encode_signing_key_did};
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+
     let manifest = root.join("components.json");
     let mut rows: serde_json::Value =
         serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
     rows["external"]["localhost-provider"]["platforms"][elastos_server::setup::detect_platform()]
         ["checksum"] = provider_digest(&fs::read(binary).unwrap()).into();
-    fs::write(manifest, rows.to_string()).unwrap();
-    super::tests::sign_test_home(root);
+    let components = serde_json::to_vec(&rows).unwrap();
+    fs::write(manifest, &components).unwrap();
+    let runtime = root.join("runtime");
+    let runtime_bytes = b"fixture runtime";
+    fs::write(&runtime, runtime_bytes).unwrap();
+    let key = ed25519_dalek::SigningKey::from_bytes(&rand::random());
+    let sign = |payload: serde_json::Value, domain: &str| {
+        let (signature, signer_did) =
+            domain_separated_sign(&key, domain, &serde_json::to_vec(&payload).unwrap());
+        serde_json::to_vec(
+            &json!({ "payload": payload, "signature": signature, "signer_did": signer_did }),
+        )
+        .unwrap()
+    };
+    let cid = |bytes: &[u8]| {
+        cid::Cid::new_v1(
+            0x55,
+            cid::multihash::Multihash::<64>::wrap(0x12, &Sha256::digest(bytes)).unwrap(),
+        )
+        .to_string()
+    };
+    let descriptor = |bytes: &[u8]| {
+        json!({
+            "cid": cid(bytes), "sha256": hex::encode(Sha256::digest(bytes)), "size": bytes.len()
+        })
+    };
+    let release = sign(
+        json!({
+            "schema": "elastos.release/v1", "version": "0.7.0", "channel": "stable",
+            "capsule_records": [], "capsule_records_v2": [],
+            "platforms": {(elastos_server::update::detect_release_platform()): {
+                "binary": descriptor(runtime_bytes), "components": descriptor(&components)
+            }}
+        }),
+        "elastos.release.v1",
+    );
+    let head = sign(
+        json!({
+            "schema": "elastos.release.head/v1", "version": "0.7.0", "channel": "stable",
+            "latest_release_cid": cid(&release), "release_sha256": hex::encode(Sha256::digest(&release))
+        }),
+        "elastos.release.head.v1",
+    );
+    let head_path = publisher_release_head_path(root);
+    fs::create_dir_all(head_path.parent().unwrap()).unwrap();
+    fs::write(head_path, &head).unwrap();
+    fs::write(publisher_release_manifest_path(root), release).unwrap();
+    fs::write(
+        root.join("sources.json"),
+        json!({
+            "schema": "elastos.trusted-sources/v1", "default_source": "fixture", "sources": [{
+                "name": "fixture", "publisher_dids": [encode_signing_key_did(&key)],
+                "channel": "stable", "installed_version": "0.7.0",
+                "install_path": runtime, "head_cid": cid(&head)
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
 }
 
 // 89aad3d54: lc_check -> refuse_localhost::apply, server_infra.rs:917.
 // Wait for the real admission, spawn and replacement, not just the initial claim.
 async fn home_spawn(root: &Path) -> Arc<ProviderRegistry> {
-    select_public_probe(root);
     let helper =
         elastos_server::binaries::resolve_verified_native_provider_binary("localhost-provider")
             .unwrap()
@@ -1580,6 +1649,33 @@ async fn home_spawn(root: &Path) -> Arc<ProviderRegistry> {
     check.task.await.unwrap();
     assert_eq!(elastos_server::local_apps::local_apps_refusal(root), None);
     registry
+}
+
+// S06 has only the Home start. The control calls it explicitly. Applying
+// this fixture alone to S06 selects it for the ownership assertion too.
+// S07's inherent Endpoint methods take precedence for the managed case.
+trait LegacyStart {
+    async fn start_full(self, startup: ManagedStartup) -> anyhow::Result<FileLock>;
+    async fn follow_full(self, root: &Path, registry: Arc<ProviderRegistry>);
+}
+
+impl LegacyStart for Endpoint {
+    async fn start_full(self, startup: ManagedStartup) -> anyhow::Result<FileLock> {
+        let check = startup.start_check("fixture", profile(true)).await?;
+        let (host, input) = check.run_ticks(self).await?;
+        let (mut config, mut events) = input.unwrap();
+        zeroize::Zeroize::zeroize(&mut config.encryption_key);
+        tokio::io::AsyncWriteExt::write_u8(&mut events, 0).await?;
+        Ok(host)
+    }
+
+    async fn follow_full(mut self, root: &Path, registry: Arc<ProviderRegistry>) {
+        let mut signal = [1];
+        std::io::Read::read_exact(&mut self.stream, &mut signal).unwrap();
+        assert_eq!(signal, [0]);
+        drop(registry);
+        read_original(home_spawn(root).await.as_ref()).await;
+    }
 }
 
 #[tokio::test]
@@ -1596,25 +1692,28 @@ async fn home_start_probe() {
     assert_checking(&root, &registry).await;
     use std::os::fd::FromRawFd;
     let fd = std::env::var("TICK_FD").unwrap().parse().unwrap();
-    let mut stream = unsafe { UnixStream::from_raw_fd(fd) };
+    let stream = unsafe { UnixStream::from_raw_fd(fd) };
     stream.set_read_timeout(Some(LIMIT)).unwrap();
-    if std::env::var_os("HOME_SPAWN").is_some() {
-        let mut signal = [1];
-        std::io::Read::read_exact(&mut stream, &mut signal).unwrap();
-        assert_eq!(signal, [0]);
-        drop(registry);
-        read_original(home_spawn(&root).await.as_ref()).await;
-        return;
-    }
     let channel = Endpoint {
         peer: RUNTIME,
         stream,
     };
+    if std::env::var_os("HOME_SPAWN").is_some() {
+        LegacyStart::follow_full(channel, &root, registry).await;
+    } else {
+        channel.follow_full(&root, registry).await;
+    }
+}
+
+pub(super) async fn observe_full(
+    root: &Path,
+    registry: &ProviderRegistry,
+    follow: impl std::future::Future<Output = anyhow::Result<()>>,
+) {
     use elastos_server::{local_apps, provider_claims as claims};
-    let follow = channel.follow_profile(HOME, &root, &registry, profile(true));
     if Path::new("conflict").exists() {
         claims::unregister(
-            &registry,
+            registry,
             &claims::ClaimOwner::Builtin("localhost"),
             "localhost",
         )
@@ -1623,7 +1722,7 @@ async fn home_start_probe() {
         let other = Arc::new(local_apps::RefusingLocalhostProvider::new(
             "other owner".into(),
         ));
-        claims::register_builtin(&registry, "other", other)
+        claims::register_builtin(registry, "other", other)
             .await
             .unwrap();
         let held = registry.get("localhost").await.unwrap();
@@ -1636,7 +1735,10 @@ async fn home_start_probe() {
             &held,
             &registry.get("localhost").await.unwrap()
         ));
-        assert!(local_apps::local_apps_refusal(&root).is_some());
+        assert_eq!(
+            local_apps::local_apps_refusal(root).as_deref(),
+            Some(VERIFY_FAILED)
+        );
         return;
     }
     let pending = Path::new("wait").exists();
@@ -1645,22 +1747,22 @@ async fn home_start_probe() {
             fs::create_dir_all(root.join("identity")).unwrap();
             std::os::unix::fs::symlink("device.key", root.join("identity/device.key")).unwrap();
             assert!(fs::File::open(root.join("identity/device.key")).is_err());
-            local_apps::await_local_apps_decision(&root).await;
-            observe_tick(&root, &registry, true).await;
+            local_apps::await_local_apps_decision(root).await;
+            observe_tick(root, registry, true).await;
             fs::write("pending", std::process::id().to_string()).unwrap();
         }
-        while local_apps::local_apps_refusal(&root).is_some() {
+        while local_apps::local_apps_refusal(root).is_some() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         if pending {
-            typed_localhost_calls(&registry).await;
+            typed_localhost_calls(registry).await;
             assert!(!root.join("identity/identity.lock").exists());
         }
         if Path::new("disconnect").exists() {
             fs::write("read", std::process::id().to_string()).unwrap();
             return;
         }
-        read_original(&registry).await;
+        read_original(registry).await;
     };
     tokio::time::timeout(LIMIT, async {
         if Path::new("disconnect").exists() {
@@ -1672,6 +1774,10 @@ async fn home_start_probe() {
             let (result, ()) = tokio::join!(follow, observe);
             result.unwrap();
             assert!(registry.schemes().await.is_empty());
+            assert_eq!(
+                local_apps::local_apps_refusal(root).as_deref(),
+                Some(CLEAN_STOP)
+            );
         }
     })
     .await
@@ -1745,14 +1851,10 @@ async fn start_case(case: StartCase) {
         "elastos"
     });
     let did = start_install(&root);
-    select_public_probe(&root);
     let (stream, peer) = UnixStream::pair().unwrap();
     stream.set_read_timeout(Some(LIMIT)).unwrap();
     let startup = admit(&root, &did, stream).unwrap();
     let mut command = home_command(home.path(), peer, START_PROBE);
-    if std::env::var_os(PUBLIC_ONLY).is_some() {
-        command.env(PUBLIC_ONLY, "1");
-    }
     if control || std::env::var_os("ELASTOS_TEST_RESTORE_HOME_SPAWN").is_some() {
         command.env("HOME_SPAWN", "1");
     }
@@ -1771,7 +1873,6 @@ async fn start_case(case: StartCase) {
     };
     let (child, stream) = tick_child(command);
     let home_pid = child.id();
-    let check = startup.start_check("fixture", profile(true)).await.unwrap();
     let channel = Endpoint { peer: HOME, stream };
     let release = async {
         if let Some(lease) = lease {
@@ -1783,21 +1884,15 @@ async fn start_case(case: StartCase) {
             drop(lease);
         }
     };
-    let result = if control {
-        let (host, input) = check.run_ticks(channel).await.unwrap();
-        let (mut config, mut events) = input.unwrap();
-        zeroize::Zeroize::zeroize(&mut config.encryption_key);
-        tokio::io::AsyncWriteExt::write_u8(&mut events, 0)
-            .await
-            .unwrap();
-        Ok(host)
-    } else {
-        tokio::time::timeout(LIMIT, async {
-            tokio::join!(check.serve_localhost(channel), release).0
-        })
-        .await
-        .unwrap()
-    };
+    let result = tokio::time::timeout(LIMIT, async {
+        if control {
+            LegacyStart::start_full(channel, startup).await
+        } else {
+            tokio::join!(channel.start_full(startup), release).0
+        }
+    })
+    .await
+    .unwrap();
     wait_child(child);
     assert_eq!(
         result.is_err(),
@@ -1841,6 +1936,17 @@ async fn start_case(case: StartCase) {
         },
         "localhost helper parent"
     );
+    if !control {
+        let stop = if result.is_ok() {
+            CLEAN_STOP
+        } else {
+            VERIFY_FAILED
+        };
+        assert_eq!(
+            elastos_server::local_apps::local_apps_refusal(&root).as_deref(),
+            Some(stop)
+        );
+    }
 }
 
 #[tokio::test]
@@ -1879,77 +1985,4 @@ fn tick_child(mut command: Command) -> (std::process::Child, UnixStream) {
     drop(command);
     drop(events);
     (child, stream)
-}
-
-// An explicit key-free process fixture for unit runs on hosts that cannot
-// nest Seatbelt. Normal runs exercise the actual OS entry. Never retry it.
-const PUBLIC_ONLY: &str = "ELASTOS_TEST_PUBLIC_PROBE_ONLY";
-thread_local! {
-    static PROBE_PATH: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
-}
-fn select_public_probe(root: &Path) {
-    if std::env::var_os(PUBLIC_ONLY).is_some() {
-        PROBE_PATH.replace(Some(root.join("bin/localhost-provider")));
-    }
-}
-pub(super) fn public_probe_only(binary: &CheckedExecutable) -> bool {
-    PROBE_PATH.with_borrow(|path| path.as_deref() == Some(binary.path()))
-}
-pub(super) async fn start_public_probe(
-    binary: &CheckedExecutable,
-    mut config: super::provider::BridgeProviderConfig,
-) -> Result<Arc<super::provider::ProviderBridge>, super::provider::bridge::BridgeError> {
-    use zeroize::Zeroize;
-    assert_eq!(config.encryption_key.len(), 64);
-    config.encryption_key.zeroize();
-    super::provider::ProviderBridge::spawn(binary, config)
-        .await
-        .map(Arc::new)
-}
-
-#[tokio::test]
-async fn localhost_rechecks_the_selected_release_before_spawn() {
-    let runtime = tempfile::tempdir().unwrap();
-    let home = tempfile::tempdir().unwrap();
-    let root = runtime.path();
-    let did = start_install(root);
-    let (stream, peer) = UnixStream::pair().unwrap();
-    let startup = admit(root, &did, stream).unwrap();
-    let client = Endpoint {
-        peer: RUNTIME,
-        stream: peer,
-    };
-    let (check, response) = tokio::join!(
-        startup.start_check("fixture", profile(true)),
-        client.request_check(HOME, profile(true), home.path())
-    );
-    let (_, registry, cid) = response.unwrap();
-    let binary = root.join("bin/localhost-provider");
-    assert_eq!(cid, Some(provider_digest(&fs::read(&binary).unwrap())));
-    // Both manifests now admit a different executable. The selection
-    // reported to Home still binds this check.
-    let mut bytes = fs::read(&binary).unwrap();
-    bytes.push(0);
-    fs::write(&binary, &bytes).unwrap();
-    sign_probe(root, &binary);
-    let (stream, peer) = UnixStream::pair().unwrap();
-    let channel = Endpoint {
-        peer: RUNTIME,
-        stream: peer,
-    };
-    let (result, followed) = tokio::time::timeout(LIMIT, async {
-        tokio::join!(
-            check
-                .unwrap()
-                .serve_localhost(Endpoint { peer: HOME, stream }),
-            channel.follow_profile(HOME, home.path(), &registry, profile(true))
-        )
-    })
-    .await
-    .unwrap();
-    followed.unwrap();
-    let err = result.expect_err("a changed selection must stop");
-    assert!(err.to_string().contains("selection changed"), "{err:#}");
-    assert!(!root.join("Public/spawn").exists());
-    assert!(observe_tick(home.path(), &registry, false).await);
 }

@@ -4,7 +4,9 @@ use crate::localhost_file_migration::{
     LOCALHOST_ENCRYPTED_ROOTS, LOCALHOST_FILES_PENDING_UPDATE,
 };
 use anyhow::{ensure, Context, Result};
-use elastos_runtime::provider::{BridgeProviderConfig, CheckedExecutable, ProviderRegistry};
+use elastos_runtime::provider::{
+    BridgeProviderConfig, CheckedExecutable, ProviderBridge, ProviderRegistry,
+};
 use elastos_server::managed::{
     AdmittedIdentity, CheckLocalhost, LocalhostChecking, LocalhostEvent, LocalhostProfile, Peer,
 };
@@ -244,7 +246,18 @@ impl ManagedStartup {
     }
 }
 
-const STOPPED: &str = "Runtime could not verify local app files. Restore the installed identity and folders, then restart Home.";
+const VERIFY_FAILED: &str = "Runtime could not verify local app files. Restore the installed identity and folders, then restart Home.";
+
+// None means local apps are on. After shutdown the claim is gone.
+fn record_stop(root: &Path, result: Result<()>) -> Result<()> {
+    let status = if result.is_ok() {
+        "The local file service stopped normally."
+    } else {
+        VERIFY_FAILED
+    };
+    local_apps::set_local_apps_refusal(root, Some(status.into()));
+    result
+}
 
 impl Endpoint {
     fn events(self) -> Result<UnixStream> {
@@ -288,8 +301,7 @@ impl Endpoint {
                 Ok(LocalhostEvent::Ready) if profile == LocalhostProfile::CheckedHelper => {
                     let result =
                         super::proxy::publish(events, home, expected, root, registry).await;
-                    local_apps::set_local_apps_refusal(root, Some(STOPPED.into()));
-                    return result;
+                    return record_stop(root, result);
                 }
                 Ok(LocalhostEvent::Withdraw) if profile == LocalhostProfile::NoHelper => {
                     let owner = provider_claims::ClaimOwner::Builtin("localhost");
@@ -297,7 +309,7 @@ impl Endpoint {
                     local_apps::set_local_apps_refusal(root, None);
                     return Ok(());
                 }
-                _ => STOPPED,
+                _ => VERIFY_FAILED,
             };
             local_apps::set_local_apps_refusal(root, Some(sentence.into()));
             provider_claims::replace_builtin(
@@ -347,7 +359,7 @@ impl InitialCheck {
                     return Ok((self.host, None));
                 }
                 Err(err) => {
-                    local_apps::set_local_apps_refusal(&startup.root, Some(STOPPED.into()));
+                    local_apps::set_local_apps_refusal(&startup.root, Some(VERIFY_FAILED.into()));
                     send_event(&mut events, startup.runtime, LocalhostEvent::Refused).await?;
                     return Err(err);
                 }
@@ -419,29 +431,122 @@ impl InitialCheck {
             Ok(bridge) => bridge,
             Err(err) => {
                 config.encryption_key.zeroize();
-                local_apps::set_local_apps_refusal(root, Some(STOPPED.into()));
+                local_apps::set_local_apps_refusal(root, Some(VERIFY_FAILED.into()));
                 send_event(&mut events, startup.runtime, LocalhostEvent::Refused).await?;
                 return Err(err);
             }
         };
-        let serving = async {
-            send_event(&mut events, startup.runtime, LocalhostEvent::Ready).await?;
-            super::proxy::serve(
-                events,
-                startup.endpoint.peer,
-                startup.runtime,
-                root,
-                &bridge,
-            )
-            .await
-        };
-        let result = tokio::select! {
-            result = serving => result,
-            Some(_) = bridge.exited() => Err(anyhow::anyhow!("localhost helper exited")),
-        };
-        local_apps::set_local_apps_refusal(root, Some(STOPPED.into()));
-        bridge.shutdown().await?;
-        result?;
+        serve_helper(
+            events,
+            startup.endpoint.peer,
+            startup.runtime,
+            root,
+            &bridge,
+        )
+        .await?;
         Ok(host)
+    }
+}
+
+async fn serve_helper(
+    mut events: UnixStream,
+    home: Peer,
+    runtime: Peer,
+    root: &Path,
+    bridge: &ProviderBridge,
+) -> Result<()> {
+    let serving = async {
+        send_event(&mut events, runtime, LocalhostEvent::Ready).await?;
+        super::proxy::serve(events, home, runtime, root, bridge).await
+    };
+    let result = tokio::select! {
+        result = serving => result,
+        Some(_) = bridge.exited() => Err(anyhow::anyhow!("localhost helper exited")),
+    };
+    let shutdown = bridge.shutdown().await.map_err(anyhow::Error::from);
+    record_stop(root, result.and(shutdown))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server_infra::managed_tests::{HOME, LIMIT, RUNTIME};
+    use tokio::io::{self, BufReader};
+
+    async fn session(conflict: bool) -> (String, String) {
+        let home = tempfile::tempdir().unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        let registry = checking_registry(home.path()).await.unwrap();
+        if conflict {
+            let held = registry.get("localhost").await.unwrap();
+            let owner = provider_claims::ClaimOwner::Builtin("localhost");
+            provider_claims::unregister(&registry, &owner, "localhost")
+                .await
+                .unwrap();
+            provider_claims::register_builtin(&registry, "other", held)
+                .await
+                .unwrap();
+        }
+        let (stream, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let channel = Endpoint {
+            peer: RUNTIME,
+            stream,
+        };
+        let events = Endpoint {
+            peer: HOME,
+            stream: peer,
+        }
+        .events()
+        .unwrap();
+        // Only the helper's final shutdown reply is needed for this session.
+        let bridge =
+            ProviderBridge::from_io(BufReader::new(&b"{\"status\":\"ok\"}\n"[..]), io::sink());
+        let follow = channel.follow_profile(
+            HOME,
+            home.path(),
+            &registry,
+            LocalhostProfile::CheckedHelper,
+        );
+        let serve = serve_helper(events, HOME, RUNTIME, runtime.path(), &bridge);
+        let close = async {
+            if !conflict {
+                assert_eq!(
+                    local_apps::await_local_apps_decision(home.path()).await,
+                    None
+                );
+                registry
+                    .get("localhost")
+                    .await
+                    .unwrap()
+                    .shutdown()
+                    .await
+                    .unwrap();
+            }
+        };
+        let (published, served, ()) =
+            tokio::time::timeout(LIMIT, async { tokio::join!(follow, serve, close) })
+                .await
+                .unwrap();
+        assert_eq!(published.is_err(), conflict, "{published:?}");
+        assert_eq!(served.is_err(), conflict, "{served:?}");
+        assert_eq!(registry.get("localhost").await.is_some(), conflict);
+        (
+            local_apps::local_apps_refusal(home.path()).unwrap(),
+            local_apps::local_apps_refusal(runtime.path()).unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn localhost_shutdown_records_a_clean_stop() {
+        let (home, runtime) = session(false).await;
+        assert_eq!(home, "The local file service stopped normally.");
+        assert_eq!(runtime, home);
+    }
+
+    #[tokio::test]
+    async fn localhost_failed_publication_keeps_the_verification_failure() {
+        let (home, runtime) = session(true).await;
+        assert_eq!(home, VERIFY_FAILED);
+        assert_eq!(runtime, home);
     }
 }
