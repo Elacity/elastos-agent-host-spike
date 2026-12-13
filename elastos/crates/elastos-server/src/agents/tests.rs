@@ -2562,8 +2562,11 @@ fn a_later_started_run_clears_a_failed_stop() {
         )
         .unwrap();
     };
-    let owed =
-        |home: &Home| crate::agent_record_audit::latest_failed_agent_stops(home.path()).len();
+    let owed = |home: &Home| {
+        crate::agent_record_audit::latest_failed_agent_stops(home.path())
+            .unwrap()
+            .len()
+    };
     row("1", "agent.stopped", "failed");
     assert_eq!(owed(&home), 1);
     row("2", "agent.start.completed", "failed");
@@ -2659,7 +2662,9 @@ fn a_crash_before_the_signed_settle_owes_the_stop_again() {
     assert_eq!(owed.len(), 1, "{owed:?}");
     assert_eq!(owed[0].result, "failed");
     assert_eq!(
-        crate::agent_record_audit::latest_failed_agent_stops(home.path()).len(),
+        crate::agent_record_audit::latest_failed_agent_stops(home.path())
+            .unwrap()
+            .len(),
         1
     );
 }

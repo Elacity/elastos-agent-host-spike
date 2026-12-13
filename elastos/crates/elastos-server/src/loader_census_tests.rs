@@ -148,6 +148,7 @@ fn rows() -> Vec<Row> {
             "B3 S10",
             0,
         ),
+        // Keep the former direct launch at zero after the wrapper was removed.
         row(
             "elastos-runtime/src/provider/bridge.rs",
             "spawn_confined_model_with_engine_bundle",
@@ -692,6 +693,15 @@ fn rows() -> Vec<Row> {
             "elastos-server/src/runtime.rs",
             "start_by_bundle",
             "component.load_admitted_sealed",
+            "WASM component",
+            "CID+DID+closure",
+            "P2-8",
+            1,
+        ),
+        row(
+            "elastos-server/src/runtime.rs",
+            "start_resident_by_bundle_observed",
+            "component.load_admitted",
             "WASM component",
             "CID+DID+closure",
             "P2-8",
@@ -2087,7 +2097,8 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
     };
     let binds = binds();
     let closure = binds.iter().filter(|bind| is_closure(bind)).count();
-    assert_eq!(closure, 28, "a closure row was added or dropped");
+    // Main's 28 closure binds, plus this slice's admit_folder_on_unix bind.
+    assert_eq!(closure, 29, "a closure row was added or dropped");
     let closure_calls: BTreeSet<_> = binds
         .iter()
         .filter(|bind| is_closure(bind))
@@ -2095,7 +2106,7 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
         .collect();
     assert_eq!(
         closure_calls.len(),
-        28,
+        29,
         "a closure bind dropped its call key: {closure_calls:?}"
     );
     assert_eq!(
@@ -2153,9 +2164,10 @@ fn closure_and_stage_rows_bind_to_their_checks() {
 fn each_bound_needle_stripped_from_a_copy_makes_the_binder_refuse() {
     let sources = binding_sources();
     let binds = binds();
+    // Main's 43 binds, plus the 13 binds this slice adds.
     assert_eq!(
         binds.len(),
-        55,
+        56,
         "a bound row or needle was added or dropped"
     );
     for bind in &binds {
