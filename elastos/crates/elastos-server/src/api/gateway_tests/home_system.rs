@@ -2070,7 +2070,14 @@ async fn a_frame_poll_that_gets_401_attaches_once_more() {
 async fn a_thousand_frame_polls_keep_one_shell_and_a_restart_mints_once() {
     let _frame_shells = FRAME_SHELL_TEST_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
-    let owner = passkey_authority(dir.path());
+    // Parallel sign-out tests evict the default principal from the process-wide
+    // frame cache even when their Home data lives in a different directory.
+    let owner = passkey_authority_with_name_role_credential(
+        dir.path(),
+        None,
+        crate::auth::RuntimePrincipalRole::Admin,
+        "thousand-frame-polls",
+    );
     let storage = elastos_storage::providers::LocalFSProvider::new(dir.path().join("storage"));
     let runtime = Arc::new(crate::runtime::Runtime::with_providers_and_component(
         Arc::new(storage.await.unwrap()),
