@@ -8272,12 +8272,15 @@ int main(void) {
         match install::grant_for_scheme(&home.data(), "example").unwrap() {
             install::SchemeGrantLookup::Unique(grant) => {
                 assert_eq!(grant.request.bundle_cid, new);
+                assert_eq!(grant.replaced_bundle_cid.as_ref(), Some(&old));
             }
             other => panic!("updated provider must have one grant, got {other:?}"),
         }
+        // The approved predecessor serves the scheme until the registry hands it over.
         let (status, body) = post_example_provider(&app, "get", &owner_token).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-        assert_eq!(body["code"], "provider_bundle_mismatch");
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], "ok");
+        assert_eq!(provider_child_pid(&body), old_pid);
         assert_eq!(probe(&registry).await, old_pid);
 
         crate::test_support::on_provider_runtime(install::start_all_approved_providers(
