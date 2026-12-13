@@ -631,6 +631,18 @@ async fn test_walletconnect_connector_accepts_pinned_config() {
 }
 
 #[cfg(unix)]
+pub(super) fn expected_walletconnect_sdk() -> Value {
+    json!({
+        "project_id": "test_walletconnect_project",
+        "storage_revision": "\"0\"",
+        "sdk_package": WALLETCONNECT_SDK_PACKAGE,
+        "sdk_version": "1.0.0",
+        "sdk_asset_path": "/apps/wallet-walletconnect/vendor/reown-appkit.js",
+        "sdk_sha256": hex::encode(Sha256::digest(b"// pinned test WalletConnect SDK asset\n"))
+    })
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn test_walletconnect_connector_config_returns_pinned_sdk_contract() {
     let dir = tempfile::tempdir().unwrap();
@@ -677,6 +689,16 @@ async fn test_walletconnect_connector_config_returns_pinned_sdk_contract() {
     assert_eq!(json["evm_chains"][0]["chainName"], "Elastos Smart Chain");
     assert_eq!(json["evm_chains"][1]["chainId"], "0x2105");
     assert_eq!(json["evm_chains"][1]["chainName"], "Base");
+    assert_eq!(
+        json,
+        json!({
+            "schema": "elastos.wallet.connector.config/v1",
+            "connector_id": WALLET_WALLETCONNECT_CAPSULE_ID,
+            "label": "WalletConnect",
+            "evm_chains": expected_chain_metadata(),
+            "walletconnect": expected_walletconnect_sdk()
+        })
+    );
     // A valid launch with a removed SDK retains the configuration error response.
     std::fs::remove_file(dir.path().join(WALLETCONNECT_SDK_PATH)).unwrap();
     let missing = app
@@ -752,6 +774,22 @@ async fn test_wallet_summary_reports_walletconnect_available_only_when_pinned() 
 }
 
 #[cfg(unix)]
+pub(super) fn expected_chain_metadata() -> Value {
+    json!([
+        {
+            "chainId": "0x14",
+            "chainName": "Elastos Smart Chain",
+            "nativeCurrency": {"name": "ELA", "symbol": "ELA", "decimals": 18}
+        },
+        {
+            "chainId": "0x2105",
+            "chainName": "Base",
+            "nativeCurrency": {"name": "Ether", "symbol": "ETH", "decimals": 18}
+        }
+    ])
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn test_metamask_connector_config_returns_runtime_evm_chain_metadata() {
     let dir = tempfile::tempdir().unwrap();
@@ -778,9 +816,13 @@ async fn test_metamask_connector_config_returns_runtime_evm_chain_metadata() {
         .unwrap();
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json["connector_id"], WALLET_METAMASK_CAPSULE_ID);
+    assert_eq!(json["evm_chains"], expected_chain_metadata());
     assert_eq!(json["evm_chains"][0]["chainId"], "0x14");
     assert_eq!(json["evm_chains"][1]["chainId"], "0x2105");
     assert!(json.get("walletconnect").is_none());
+    assert_eq!(json["schema"], "elastos.wallet.connector.config/v1");
+    assert_eq!(json["label"], "MetaMask");
+    assert_eq!(json.as_object().unwrap().len(), 4);
 }
 
 #[cfg(unix)]
@@ -1174,6 +1216,23 @@ async fn test_metamask_connector_approves_external_wallet_request_with_handoff()
     assert_eq!(json["action"], "approval_handoff");
     assert_eq!(json["connector_id"], WALLET_METAMASK_CAPSULE_ID);
     assert_eq!(json["request_id"], "wallet-approval:external");
+    assert_eq!(
+        json["evm_chains"],
+        json!([
+            {
+                "chainId": "0x14",
+                "chainName": "Elastos Smart Chain",
+                "nativeCurrency": {"name": "ELA", "symbol": "ELA", "decimals": 18},
+                "rpcUrls": ["https://api.elastos.io/esc"]
+            },
+            {
+                "chainId": "0x2105",
+                "chainName": "Base",
+                "nativeCurrency": {"name": "Ether", "symbol": "ETH", "decimals": 18},
+                "rpcUrls": ["https://mainnet.base.org"]
+            }
+        ])
+    );
     assert_eq!(json["handoff"]["status"], "awaiting_wallet_signature");
     assert_eq!(
         json["handoff"]["payload_hash"],
