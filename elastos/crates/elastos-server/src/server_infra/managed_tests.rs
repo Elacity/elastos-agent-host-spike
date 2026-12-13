@@ -2975,6 +2975,18 @@ pub(super) mod did {
     }
 }
 
+pub(super) fn fixture_capabilities() -> Arc<elastos_runtime::capability::CapabilityManager> {
+    use elastos_runtime::{
+        capability::{CapabilityManager, CapabilityStore},
+        primitives::{audit::AuditLog, metrics::MetricsManager},
+    };
+    Arc::new(CapabilityManager::new(
+        Arc::new(CapabilityStore::new()),
+        Arc::new(AuditLog::new()),
+        Arc::new(MetricsManager::new()),
+    ))
+}
+
 pub(super) mod carrier {
     use super::*;
     use elastos_server::carrier::{did_to_public_key, CarrierRuntimeService};
@@ -3070,6 +3082,7 @@ pub(super) mod carrier {
             self,
             registry: Arc<ProviderRegistry>,
             content: Option<&elastos_server::content::ContentProvider>,
+            manager: Arc<elastos_runtime::capability::CapabilityManager>,
         ) -> anyhow::Result<()>;
     }
 
@@ -3078,6 +3091,7 @@ pub(super) mod carrier {
             self,
             _: Arc<ProviderRegistry>,
             _: Option<&elastos_server::content::ContentProvider>,
+            _: Arc<elastos_runtime::capability::CapabilityManager>,
         ) -> anyhow::Result<()> {
             Ok(())
         }
@@ -3157,11 +3171,14 @@ pub(super) mod carrier {
             let pid = child.id();
             let registry = Arc::new(ProviderRegistry::new());
             let served = if control {
-                LegacyRuntime::serve_carrier(startup, registry, None).await
+                LegacyRuntime::serve_carrier(startup, registry, None, fixture_capabilities()).await
             } else {
-                timeout(LIMIT, startup.serve_carrier(registry, None))
-                    .await
-                    .unwrap()
+                timeout(
+                    LIMIT,
+                    startup.serve_carrier(registry, None, fixture_capabilities()),
+                )
+                .await
+                .unwrap()
             };
             wait_child(child);
             let (observed, reply): (Option<Owner>, Result<Option<String>, String>) =
@@ -3213,6 +3230,441 @@ pub(super) mod carrier {
                 assert_eq!(reply, Some(did));
             }
             wait_for_release(bound).await;
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+pub(super) mod collaboration {
+    use super::*;
+    use elastos_runtime::provider::Provider;
+    use elastos_server::{
+        collaboration_config::{
+            run_collaboration_config_command, CollaborationConfigCommand as Config,
+        },
+        collaboration_startup::{
+            load_and_accept_collaboration_startup_configuration,
+            start_collaboration_runtime_service, CollaborationRuntimeService,
+            COLLABORATION_STARTUP_CONFIG_FILE,
+        },
+        managed::change_fixture_membership,
+    };
+    use std::{net::SocketAddr, os::fd::AsFd, os::unix::fs::PermissionsExt};
+    use tokio::time::timeout;
+
+    const PROBE: &str = "server_infra::managed_tests::collaboration::home_subscription_probe";
+    pub(in crate::server_infra) const RESTORE: &str = "ELASTOS_TEST_RESTORE_HOME_COLLABORATION";
+
+    async fn configure(root: &Path) -> String {
+        fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+        let (_, did) = elastos_identity::load_or_create_did(root).unwrap();
+        fs::write(
+            root.join("config.toml"),
+            "carrier_bind_addr = '127.0.0.1:0'",
+        )
+        .unwrap();
+        // Disposable authority and a loopback-only bootstrap ticket. The
+        // configured conversation cannot contact a deployed Community.
+        let key = root.join("authority");
+        let bootstrap_peer = root.join("peer.json");
+        let id = elastos_server::carrier::did_to_public_key(&did).unwrap();
+        let peer = iroh::EndpointAddr::from(id).with_ip_addr("127.0.0.1:9".parse().unwrap());
+        let ticket = serde_json::to_vec(&serde_json::json!({
+            "topic": null, "endpoints": [peer]
+        }))
+        .unwrap();
+        let ticket = data_encoding::BASE32_NOPAD
+            .encode(&ticket)
+            .to_ascii_lowercase();
+        fs::write(
+            &bootstrap_peer,
+            serde_json::to_vec(&serde_json::json!({
+                "node_id":id.to_string(), "connect_ticket":ticket
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::set_permissions(&bootstrap_peer, fs::Permissions::from_mode(0o600)).unwrap();
+        for command in [
+            Config::CreateAuthorityKey { key: key.clone() },
+            Config::GenerateInitial {
+                authority_key: key,
+                network_id: "fixture-network".into(),
+                conversation_id: "fixture-conversation".into(),
+                bootstrap_peer,
+                output: root.join(COLLABORATION_STARTUP_CONFIG_FILE),
+            },
+        ] {
+            run_collaboration_config_command(command).await.unwrap();
+        }
+        did
+    }
+
+    struct Fixture {
+        registry: Arc<ProviderRegistry>,
+        pending: bool,
+        fail_shutdown: bool,
+    }
+
+    tokio::task_local! { static FIXTURE: Fixture; }
+
+    pub(in crate::server_infra) fn pending_peer() -> Option<Arc<dyn Provider>> {
+        FIXTURE
+            .try_with(|f| f.pending)
+            .unwrap_or(false)
+            .then(refusing_peer)
+    }
+
+    pub(in crate::server_infra) fn shutdown_result(
+        result: anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        result?;
+        anyhow::ensure!(
+            !FIXTURE.try_with(|f| f.fail_shutdown).unwrap_or(false),
+            "fixture collaboration shutdown failed"
+        );
+        Ok(())
+    }
+
+    fn refusing_peer() -> Arc<dyn Provider> {
+        Arc::new(elastos_server::local_apps::RefusingLocalhostProvider::new(
+            "fixture gossip unavailable".into(),
+        ))
+    }
+
+    #[derive(Debug, serde::Serialize, serde::Deserialize)]
+    struct Observation {
+        owner: u32,
+        endpoint: Option<SocketAddr>,
+        changes: Vec<bool>,
+    }
+
+    async fn exercise(
+        service: &CollaborationRuntimeService,
+        endpoint: Option<SocketAddr>,
+    ) -> Observation {
+        let mut rx = service.membership_updates();
+        let before = *rx.borrow_and_update();
+        change_fixture_membership(service, !before).unwrap();
+        rx.changed().await.unwrap();
+        let after = *rx.borrow_and_update();
+        assert_eq!(after, !before);
+        assert!(!rx.has_changed().unwrap());
+        Observation {
+            owner: std::process::id(),
+            endpoint,
+            changes: vec![after],
+        }
+    }
+
+    type Observed = (Observation, tokio::sync::watch::Receiver<bool>);
+    thread_local! {
+        static OBSERVED: std::cell::RefCell<Option<Observed>> = const { std::cell::RefCell::new(None) };
+    }
+
+    async fn check_gossip(registry: &ProviderRegistry) {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(b"elastos.collaboration.carrier.topic.v1\0fixture-network");
+        let topic = format!(
+            "__elastos_internal/collaboration-v1/{}",
+            hex::encode(digest)
+        );
+        let health = registry
+            .send_raw(
+                "peer",
+                &serde_json::json!({
+                    "op":"gossip_topic_health", "topic":topic
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(health["data"]["topic"], topic, "{health}");
+        assert_eq!(health["data"]["receiver_alive"], true);
+    }
+
+    pub(in crate::server_infra) async fn observe(
+        service: &CollaborationRuntimeService,
+        carrier: Option<&elastos_server::carrier::CarrierRuntimeService>,
+    ) {
+        let Ok(registry) = FIXTURE.try_with(|f| f.registry.clone()) else {
+            return;
+        };
+        let endpoint = carrier.map(|c| c.endpoint().unwrap().bound_sockets()[0]);
+        if endpoint.is_some() {
+            check_gossip(&registry).await;
+        }
+        let report = exercise(service, endpoint).await;
+        assert!(OBSERVED
+            .replace(Some((report, service.membership_updates())))
+            .is_none());
+    }
+
+    // S13 server_infra.rs:2599-2607 passes Home's signer to this service.
+    // Exercise the same helper directly with an unavailable first join, and
+    // the complete setup including the endpoint handoff at :2618-2620.
+    pub(in crate::server_infra) async fn legacy(root: &Path) {
+        let report = if root.join("pending").exists() {
+            let (signer, _) = elastos_identity::load_existing_did(root).unwrap();
+            let config = load_and_accept_collaboration_startup_configuration(root).unwrap();
+            let mut service = start_collaboration_runtime_service(
+                root,
+                signer,
+                config,
+                Some(refusing_peer()),
+                Arc::new(ProviderRegistry::new()),
+                Some(fixture_capabilities()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let report = exercise(&service, None).await;
+            service.shutdown().await.unwrap();
+            report
+        } else {
+            super::super::set_startup_data_dir(Some(root.to_owned()));
+            let infra = super::super::setup_control_plane_infrastructure()
+                .await
+                .unwrap();
+            check_gossip(&infra.provider_registry).await;
+            let endpoint = infra.collaboration_context.carrier_endpoint.unwrap();
+            let mut service = infra.collaboration_service.unwrap();
+            let report = exercise(&service, Some(endpoint.bound_sockets()[0])).await;
+            service.shutdown().await.unwrap();
+            drop(endpoint);
+            infra.carrier_service.unwrap().shutdown().await.unwrap();
+            report
+        };
+        fs::write("home-service", serde_json::to_vec(&report).unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn home_subscription_probe() {
+        if std::env::var_os("ELASTOS_TEST_MANAGED_HOME").is_none() {
+            return;
+        }
+        let root = std::env::current_dir().unwrap();
+        let channel = Endpoint {
+            peer: RUNTIME,
+            stream: UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned().unwrap()),
+        };
+        if root.join("legacy").exists() {
+            timeout(LIMIT, legacy(&root)).await.unwrap();
+            return;
+        }
+        let mut subscription = timeout(LIMIT, channel.follow_collaboration(HOME))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(subscription.joined);
+        assert_eq!(subscription.browser_exit, !root.join("pending").exists());
+        let change = timeout(LIMIT, subscription.next()).await.unwrap().unwrap();
+        assert!(timeout(Duration::from_millis(100), subscription.next())
+            .await
+            .is_err());
+        fs::write(
+            "received",
+            serde_json::to_vec(&(subscription.did, vec![change])).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn collaboration_owns_subscriptions() {
+        ownership(true).await;
+    }
+
+    #[tokio::test]
+    async fn collaboration_owns_subscriptions_on_user_only_gossip() {
+        ownership(false).await;
+    }
+
+    async fn ownership(pending: bool) {
+        for control in [true, false] {
+            let runtime = tempfile::tempdir().unwrap();
+            let home = tempfile::tempdir().unwrap();
+            let root = runtime.path().canonicalize().unwrap();
+            let base = home.path().canonicalize().unwrap();
+            let did = configure(&root).await;
+            let local = configure(&base).await;
+            assert_ne!(did, local);
+            if pending {
+                for path in [&root, &base] {
+                    fs::write(path.join("pending"), []).unwrap();
+                }
+            }
+            if control {
+                fs::write(base.join("legacy"), []).unwrap();
+            }
+            let (stream, peer) = UnixStream::pair().unwrap();
+            let startup = admit(&root, &did, stream).unwrap();
+            let mut command = home_command(&base, peer, PROBE);
+            if !control && std::env::var_os(RESTORE).is_some() {
+                command.env(RESTORE, "1");
+            }
+            let child = command.env("ELASTOS_CARRIER_MDNS", "0").spawn().unwrap();
+            drop(command);
+            let pid = child.id();
+            if !control {
+                let registry = Arc::new(ProviderRegistry::new());
+                let fixture = Fixture {
+                    registry: registry.clone(),
+                    pending,
+                    fail_shutdown: false,
+                };
+                timeout(
+                    LIMIT,
+                    FIXTURE.scope(
+                        fixture,
+                        startup.serve_carrier(registry.clone(), None, fixture_capabilities()),
+                    ),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                check_retired(registry).await;
+            }
+            wait_child(child);
+            let home_service = base.join("home-service");
+            if home_service.exists() {
+                let report: Observation =
+                    serde_json::from_slice(&fs::read(home_service).unwrap()).unwrap();
+                assert_eq!(report.owner, pid);
+                assert_eq!(report.changes, [false]);
+                assert_eq!(report.endpoint.is_none(), pending);
+                if let Some(addr) = report.endpoint {
+                    carrier::wait_for_release(addr).await;
+                }
+                assert!(
+                    control,
+                    "Home owned the configured subscription: {report:?}"
+                );
+            } else {
+                assert!(!control);
+                let (report, receiver) = OBSERVED.take().unwrap();
+                assert!(receiver.has_changed().is_err());
+                assert_eq!(report.owner, std::process::id());
+                assert_eq!(report.changes, [false]);
+                assert_eq!(report.endpoint.is_none(), pending);
+                let received: (String, Vec<bool>) =
+                    serde_json::from_slice(&fs::read(base.join("received")).unwrap()).unwrap();
+                assert_eq!(received, (did, report.changes));
+                if let Some(addr) = report.endpoint {
+                    carrier::wait_for_release(addr).await;
+                }
+            }
+        }
+    }
+
+    async fn check_retired(registry: Arc<ProviderRegistry>) {
+        assert!(registry.schemes().await.is_empty());
+        assert!(registry.sub_provider_schemes().await.is_empty());
+        for route in [
+            "collaboration.history",
+            "collaboration.shared",
+            "collaboration.link.status",
+        ] {
+            assert!(
+                !registry
+                    .has_runtime_provider_target_registration(route)
+                    .await
+            );
+        }
+        let retired = Arc::downgrade(&registry);
+        drop(registry);
+        assert!(retired.upgrade().is_none());
+    }
+
+    #[tokio::test]
+    async fn disconnect_and_restart_deliver_one_change_per_generation() {
+        restart(true).await;
+    }
+
+    #[tokio::test]
+    async fn collaboration_shutdown_error_releases_the_listener_for_restart() {
+        restart(false).await;
+    }
+
+    async fn restart(pending: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap();
+        let root = path.as_path();
+        let did = configure(root).await;
+        for number in [1, 2] {
+            let generation = NonZeroU64::new(number).unwrap();
+            let home = Peer { generation, ..HOME };
+            let runtime = Peer {
+                generation,
+                ..RUNTIME
+            };
+            let (stream, other) = UnixStream::pair().unwrap();
+            let startup = ManagedStartup::admit(
+                VerifiedInstall {
+                    id: runtime.install,
+                    root,
+                    did: &did,
+                },
+                generation,
+                Role::Runtime,
+                Endpoint { peer: home, stream },
+            )
+            .unwrap();
+            let client = Endpoint {
+                peer: runtime,
+                stream: other,
+            };
+            let registry = Arc::new(ProviderRegistry::new());
+            let fail_shutdown = number == 1;
+            let fixture = Fixture {
+                registry: registry.clone(),
+                pending,
+                fail_shutdown,
+            };
+            let receive = async {
+                let mut events = client.follow_collaboration(home).await?;
+                assert_eq!(events.did, did);
+                assert_eq!(events.joined, number == 1);
+                assert_eq!(events.next().await.unwrap(), number == 2);
+                assert!(timeout(Duration::from_millis(100), events.next())
+                    .await
+                    .is_err());
+                drop(events);
+                Ok::<(), anyhow::Error>(())
+            };
+            let (served, received) = timeout(LIMIT, async {
+                tokio::join!(
+                    FIXTURE.scope(
+                        fixture,
+                        startup.serve_carrier(registry.clone(), None, fixture_capabilities())
+                    ),
+                    receive
+                )
+            })
+            .await
+            .unwrap();
+            if fail_shutdown {
+                let error = served.unwrap_err();
+                assert_eq!(
+                    error.to_string(),
+                    "fixture collaboration shutdown failed",
+                    "{error:#}"
+                );
+            } else {
+                served.unwrap();
+            }
+            received.unwrap();
+            check_retired(registry).await;
+            let (report, receiver) = OBSERVED.take().unwrap();
+            assert_eq!(report.changes, [number == 2]);
+            assert!(receiver.has_changed().is_err());
+            assert_eq!(report.endpoint.is_none(), pending);
+            if let Some(addr) = report.endpoint {
+                carrier::wait_for_release(addr).await;
+                fs::write(
+                    root.join("config.toml"),
+                    format!("carrier_bind_addr = '{addr}'"),
+                )
+                .unwrap();
+            }
         }
     }
 }

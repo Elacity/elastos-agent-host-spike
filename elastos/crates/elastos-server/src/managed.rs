@@ -302,7 +302,38 @@ pub struct CarrierEvent {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum CarrierStatus {
-    Online { did: String },
+    Online {
+        did: String,
+    },
+    Community {
+        did: String,
+        joined: bool,
+        browser_exit: bool,
+    },
     Unavailable,
     Failed,
+}
+
+/// Only changes to the configured Community follow the startup snapshot.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MembershipEvent {
+    pub runtime: Peer,
+    pub joined: bool,
+}
+
+impl crate::collaboration_startup::CollaborationRuntimeService {
+    pub fn membership_updates(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.chat_product_port().community_membership().subscribe()
+    }
+}
+
+// The binary test links the library without cfg(test). Keep this stimulus
+// out of release builds and use the same durable operation as System.
+#[cfg(all(unix, debug_assertions))]
+pub fn change_fixture_membership(
+    service: &crate::collaboration_startup::CollaborationRuntimeService,
+    joined: bool,
+) -> Result<()> {
+    service.chat_product_port().set_community_joined(joined)
 }
