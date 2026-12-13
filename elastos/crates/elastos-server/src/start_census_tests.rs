@@ -413,6 +413,13 @@ fn places() -> Vec<Place> {
             P2_2,
         ),
         place(
+            "elastos-runtime/src/provider/bridge.rs",
+            "start",
+            [spawn.as_str(), "_confined"].concat(),
+            1,
+            "Carrier: caller-pinned executable, admitted rights, confined storage",
+        ),
+        place(
             "elastos-server/src/provider_install.rs",
             "start_approved_provider_bundle_within",
             [spawn.as_str(), "_confined"].concat(),

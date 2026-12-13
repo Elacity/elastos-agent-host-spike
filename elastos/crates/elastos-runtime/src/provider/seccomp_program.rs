@@ -32,7 +32,7 @@ const NUMBERS: &str = concat!(
     // `open`, `stat`, and `lstat` are the x86_64 musl 1.2.5 forms of `openat`,
     // `statx`, and `newfstatat`. aarch64 musl has none of those three.
     // `recvmsg` is musl 1.2.5 `res_msend` (UDP and its TCP fallback, flags 0).
-    "sendmmsg:307:269 setsockopt:54:208 open:2:- stat:4:- lstat:6:- recvmsg:47:212",
+    "sendmmsg:307:269 setsockopt:54:208 open:2:- stat:4:- lstat:6:- recvmsg:47:212 sendmsg:46:211",
 );
 
 // An absent cell excludes that call by policy on this architecture. An absent
@@ -103,6 +103,24 @@ pub(super) fn program(
     } else if matches!(provider, RuntimeProviderId::Chain) {
         code.extend(chain_argument_rules(arch));
     } else {
+        if matches!(provider, RuntimeProviderId::Carrier)
+            && admitted.rows().iter().any(|row| row.id == "carrier-network")
+        {
+            // Linux on both architectures: AF_INET/AF_INET6, then STREAM/DGRAM.
+            // Ignore only SOCK_CLOEXEC and SOCK_NONBLOCK in the type.
+            code.extend([
+                jump(0x15, number("socket", arch).unwrap(), 0, 9),
+                stmt(0x20, 16), jump(0x15, 2, 1, 0), jump(0x15, 10, 0, 5),
+                stmt(0x20, 24), stmt(0x54, !(0x80000 | 0x800)),
+                jump(0x15, 1, 1, 0), jump(0x15, 2, 0, 1),
+                stmt(6, ALLOW), stmt(6, DENY),
+                // IPv6 bind: setsockopt(IPPROTO_IPV6, IPV6_V6ONLY) only.
+                jump(0x15, number("setsockopt", arch).unwrap(), 0, 6),
+                stmt(0x20, 24), jump(0x15, 41, 0, 3),
+                stmt(0x20, 32), jump(0x15, 26, 0, 1),
+                stmt(6, ALLOW), stmt(6, DENY),
+            ]);
+        }
         // Localhost and object `remove_dir_all` pass the directory fd to
         // `fdopendir`. Chain keeps its own fcntl commands.
         if matches!(
@@ -528,6 +546,42 @@ fn musl_open_rule(arch: AuditArch) -> Vec<Instruction> {
 mod tests {
     use super::*;
     use super::super::rights::admit_committed;
+
+    #[test]
+    fn carrier_filter_requires_its_network_right_on_both_architectures() {
+        let provider = RuntimeProviderId::Carrier;
+        let full = super::super::rights::admit_runtime_grant(provider);
+        let files = super::super::rights_table::carrier_file_grant();
+        for (arch, audit) in [(AuditArch::X86_64, 0xc000_003e), (AuditArch::Aarch64, 0xc000_00b7)] {
+            let code = program(provider, &full, arch);
+            let restricted = program(provider, &files, arch);
+            let socket = number("socket", arch).unwrap();
+            for domain in [2, 10, 1, 16, 17] {
+                for flags in [0, 0x800, 0x80000, 0x80800] {
+                    for kind in [1, 2, 3 /* SOCK_RAW */, 5, 0x101] {
+                        let args = [domain, kind | flags, 0, 0, 0, 0];
+                        let want = if matches!(domain, 2 | 10) && matches!(kind, 1 | 2) { ALLOW } else { DENY };
+                        assert_eq!(interpret(&code, socket, args, audit), want, "{arch:?} socket {args:?}");
+                        assert_eq!(interpret(&restricted, socket, args, audit), DENY);
+                    }
+                }
+            }
+            let set = number("setsockopt", arch).unwrap();
+            for (level, option, want) in [(41, 26, ALLOW), (41, 25, DENY), (0, 11, DENY), (1, 26, DENY), (1, 2, DENY)] {
+                let args = [7, level, option, 0, 4, 0];
+                assert_eq!(interpret(&code, set, args, audit), want, "{arch:?} setsockopt {args:?}");
+                assert_eq!(interpret(&restricted, set, args, audit), DENY);
+            }
+            for name in ["bind", "connect", "listen", "accept4", "sendto", "recvfrom", "sendmsg", "recvmsg"] {
+                let nr = number(name, arch).unwrap();
+                assert_eq!(interpret(&code, nr, [0; 6], audit), ALLOW, "{arch:?} {name}");
+                assert_eq!(interpret(&restricted, nr, [0; 6], audit), DENY);
+            }
+            for name in ["socketpair", "accept", "sendmmsg", "setsockopt", "getsockopt", "clone"] {
+                assert_eq!(interpret(&code, number(name, arch).unwrap(), [0; 6], audit), DENY, "{arch:?} {name}");
+            }
+        }
+    }
 
     #[test]
     fn s3_f_engine_filter_owns_bind_but_both_programs_deny_network_domains_and_kill() {

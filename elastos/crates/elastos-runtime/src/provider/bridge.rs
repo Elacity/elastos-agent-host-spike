@@ -110,6 +110,34 @@ struct ProviderIo {
     reader: Box<dyn AsyncBufRead + Unpin + Send>,
 }
 
+// The existing Carrier service limit includes the newline. Bound the read
+// itself so a peer cannot grow a buffer while withholding the delimiter.
+const CARRIER_LINE_LIMIT: u64 = 1_048_576;
+
+impl ProviderIo {
+    async fn carrier_line(&mut self) -> Result<String, BridgeError> {
+        use tokio::io::AsyncReadExt;
+        let mut bytes = Vec::new();
+        let mut bounded = self.reader.as_mut().take(CARRIER_LINE_LIMIT);
+        let n = tokio::time::timeout(REQUEST_TIMEOUT, bounded.read_until(b'\n', &mut bytes))
+            .await
+            .map_err(|_| BridgeError::Timeout)?
+            .map_err(BridgeError::Io)?;
+        if n == 0 {
+            return Err(BridgeError::ProcessExited);
+        }
+        if bytes.last() != Some(&b'\n') {
+            let reason = if bounded.limit() == 0 {
+                "Carrier response too large"
+            } else {
+                "incomplete Carrier response"
+            };
+            return Err(BridgeError::Io(std::io::Error::other(reason)));
+        }
+        String::from_utf8(bytes).map_err(|e| BridgeError::Io(std::io::Error::other(e)))
+    }
+}
+
 /// Bridge to a provider capsule process.
 ///
 /// Manages serial request/response communication over stdin/stdout.
@@ -150,6 +178,7 @@ pub struct BridgeTail {
     shutdown_timeout: std::time::Duration,
     /// The S1 worker settles on pipe EOF and accepts no provider requests.
     worker: bool,
+    carrier: bool,
     worker_stderr: std::sync::Mutex<Option<super::os_entry::WorkerStderr>>,
     /// Optional libraries the plan left out. Named when init sees the helper
     /// exit before it answers.
@@ -630,6 +659,34 @@ impl Confined {
 impl std::fmt::Debug for Confined {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Confined")
+    }
+}
+
+/// One module child. The caller supplies the admitted executable and its
+/// authority. Only the Runtime selects the Carrier grant.
+#[derive(Debug)]
+pub struct ModuleCarrierBridge(Confined);
+
+impl ModuleCarrierBridge {
+    pub async fn start(
+        authority: &ProviderAuthority,
+        executable: &CheckedExecutable,
+        storage_root: &Path,
+        config: ProviderConfig,
+    ) -> Result<Self, BridgeError> {
+        ProviderBridge::spawn_confined(
+            "carrier-provider",
+            authority,
+            executable,
+            storage_root,
+            config,
+        )
+        .await
+        .map(Self)
+    }
+
+    pub async fn shutdown(&self) -> Result<(), BridgeError> {
+        self.0.bridge().shutdown().await
     }
 }
 
@@ -1512,7 +1569,8 @@ impl ProviderBridge {
                 .await
                 .map_err(BridgeError::Refused)?;
 
-        let bridge = Self::bridge_from_launch(launched)?;
+        let mut bridge = Self::bridge_from_launch(launched)?;
+        bridge.tail.carrier = matches!(provider, super::rights_table::RuntimeProviderId::Carrier);
         let mut start = ConfinedStart {
             bridge: Some(bridge),
             root: created_root,
@@ -2558,8 +2616,17 @@ impl ProviderBridge {
         detail
     }
 
-    /// The one Init implementation: send `Init`, bound by `init_timeout`, and
-    /// settle a failed start through `shutdown`.
+    // A failed Carrier handshake can leave an unfinished frame on the pipe.
+    // Return immediately to ConfinedStart, which kills and reaps the fork
+    // before root cleanup. A second protocol exchange would extend the deadline.
+    async fn settle_failed_init(&self) -> Option<String> {
+        if self.carrier {
+            return None;
+        }
+        self.shutdown().await.err().map(|err| err.to_string())
+    }
+
+    /// Send Init with a single deadline for both the write and the reply.
     async fn init_provider(
         &self,
         config: ProviderConfig,
@@ -2569,7 +2636,7 @@ impl ProviderBridge {
         let response = match tokio::time::timeout(init_timeout, self.request_raw(init_req)).await {
             Ok(Ok(response)) => response,
             Ok(Err(error)) => {
-                let shutdown_error = self.shutdown().await.err().map(|err| err.to_string());
+                let shutdown_error = self.settle_failed_init().await;
                 let named = Self::early_exit_detail(
                     &error,
                     &self
@@ -2586,7 +2653,7 @@ impl ProviderBridge {
                 return Err(BridgeError::InitFailed(detail));
             }
             Err(_) => {
-                let shutdown_error = self.shutdown().await.err().map(|err| err.to_string());
+                let shutdown_error = self.settle_failed_init().await;
                 let detail = match shutdown_error {
                     Some(shutdown_error) => {
                         format!("provider init timed out; failed to settle provider child: {shutdown_error}")
@@ -2601,10 +2668,10 @@ impl ProviderBridge {
             ProviderResponse::Ok { .. } => Ok(()),
             ProviderResponse::Error { code, message } => {
                 if code == "no_public_runtime_did" {
-                    let _ = self.shutdown().await;
+                    self.settle_failed_init().await;
                     return Err(BridgeError::NoPublicRuntimeDid);
                 }
-                let shutdown_error = self.shutdown().await.err().map(|err| err.to_string());
+                let shutdown_error = self.settle_failed_init().await;
                 let detail = match shutdown_error {
                     Some(shutdown_error) => {
                         format!(
@@ -2893,6 +2960,7 @@ impl ProviderBridge {
         T: Serialize + Send + 'static,
     {
         let io = Arc::clone(&self.io);
+        let carrier = self.carrier;
         // Cancellation still detaches the whole write/drain transaction. Carry
         // only its diagnostic context across that task boundary.
         let request_span = tracing::Span::current();
@@ -3003,6 +3071,15 @@ impl ProviderBridge {
                 }
                 #[cfg(not(target_os = "macos"))]
                 let _ = dispatch_run;
+                if carrier {
+                    let result = io.carrier_line().await;
+                    if result.is_err() {
+                        // A partial or oversized frame cannot serve a later request.
+                        io.reader = Box::new(tokio::io::empty());
+                        io.writer = Box::new(tokio::io::sink());
+                    }
+                    return result;
+                }
                 // Read response line
                 let mut line = String::new();
                 let n = io
@@ -6667,7 +6744,10 @@ int main(void) {
         stderr_report: &str,
     ) -> PathBuf {
         assert!(
-            matches!(mode, "ok" | "reject_init" | "hang"),
+            matches!(
+                mode,
+                "ok" | "reject_init" | "hang" | "partial" | "oversize" | "network"
+            ),
             "unsupported confined probe mode: {mode}"
         );
         let source = root.join("confined-provider-probe.rs");
@@ -6691,6 +6771,148 @@ int main(void) {
             String::from_utf8_lossy(&built.stderr)
         );
         binary
+    }
+
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    mod carrier {
+        use super::*;
+
+        fn authority() -> ProviderAuthority {
+            ProviderAuthority {
+                reason: "Carrier probe".into(),
+                capabilities: vec![],
+                audit_events: vec![],
+                rights: vec![],
+                engine_rights: vec![],
+            }
+        }
+
+        #[tokio::test]
+        async fn carrier_child_opens_inet_and_cannot_open_af_unix() {
+            use std::os::unix::net::{UnixListener, UnixStream};
+
+            let temp = tempfile::tempdir_in("/tmp").unwrap();
+            let base = temp.path().canonicalize().unwrap();
+            // Use the S2 launch API so the same probe can run against the file-only grant.
+            let binary = build_confined_probe(&base, Path::new(""), "network");
+            let root = base.join("root");
+            fs::create_dir(&root).unwrap();
+            fs::write(base.join("outside"), "private").unwrap();
+            let socket = root.join("peer.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            UnixStream::connect(&socket).unwrap();
+            listener.accept().unwrap();
+            let child = ProviderBridge::spawn_confined(
+                "carrier-provider",
+                &authority(),
+                &CheckedExecutable::for_test(&binary),
+                &root,
+                ProviderConfig::default(),
+            )
+            .await
+            .unwrap();
+            child.bridge().shutdown().await.unwrap();
+            let result = fs::read_to_string(root.join("result")).unwrap();
+            let flags: Vec<_> = result.split_whitespace().collect();
+            assert_eq!(flags[0], "true", "Carrier could not bind AF_INET");
+            assert_eq!(flags[1], "true", "Carrier could not bind AF_INET6");
+            assert_eq!(flags[2], "true", "Carrier must be refused AF_UNIX");
+            assert_eq!(
+                flags[3], "true",
+                "Carrier must be refused a read outside STORAGE_ROOT"
+            );
+        }
+
+        async fn init(
+            reader: impl AsyncBufRead + Send + Unpin + 'static,
+        ) -> Result<(), BridgeError> {
+            let mut bridge = ProviderBridge::from_io(reader, tokio::io::sink());
+            bridge.tail.carrier = true;
+            bridge
+                .init_provider(ProviderConfig::default(), INIT_TIMEOUT)
+                .await
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn carrier_init_bounds_a_partial_or_oversize_pipe_reply() {
+            let (mut peer, reader) = tokio::io::duplex(64);
+            peer.write_all(b"{\"status\":\"ok\"}").await.unwrap();
+            let now = tokio::time::Instant::now();
+            let error = init(tokio::io::BufReader::new(reader)).await.unwrap_err();
+            assert!(
+                matches!(error, BridgeError::InitFailed(ref why) if why == "provider init timed out"),
+                "{error}"
+            );
+            assert_eq!(now.elapsed(), INIT_TIMEOUT);
+            drop(peer);
+
+            let mut frame = vec![b' '; 1_048_576];
+            let end = b"{\"status\":\"ok\"}\n";
+            frame[1_048_576 - end.len()..].copy_from_slice(end);
+            init(std::io::Cursor::new(frame.clone())).await.unwrap();
+            frame.insert(0, b' ');
+            let error = init(std::io::Cursor::new(frame)).await.unwrap_err();
+            assert!(
+                matches!(error, BridgeError::InitFailed(ref why) if why.contains("too large")),
+                "{error}"
+            );
+        }
+
+        async fn launch(base: &Path, mode: &str) -> Result<ModuleCarrierBridge, BridgeError> {
+            let binary = build_confined_probe(base, Path::new(""), mode);
+            ModuleCarrierBridge::start(
+                &authority(),
+                &CheckedExecutable::for_test(&binary),
+                &base.join("root"),
+                ProviderConfig::default(),
+            )
+            .await
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn carrier_partial_init_hits_the_deadline() {
+            let temp = tempfile::tempdir().unwrap();
+            let base = temp.path().canonicalize().unwrap();
+            let start = launch(&base, "partial");
+            tokio::pin!(start);
+            let marker = base.join("root/partial");
+            let guard = std::time::Instant::now();
+            while !marker.exists() {
+                assert!(
+                    guard.elapsed().as_secs() < 20,
+                    "child never sent its partial reply"
+                );
+                tokio::select! {
+                    result = &mut start => panic!("early init result: {result:?}"),
+                    _ = tokio::task::yield_now() => {}
+                }
+            }
+            tokio::time::advance(INIT_TIMEOUT + std::time::Duration::from_millis(1)).await;
+            tokio::time::resume();
+            let error = tokio::time::timeout(std::time::Duration::from_secs(3), start)
+                .await
+                .expect("Carrier init exceeded its deadline")
+                .unwrap_err();
+            assert!(
+                matches!(error, BridgeError::InitFailed(ref why) if why.starts_with("provider init timed out")),
+                "{error}"
+            );
+        }
+
+        #[tokio::test]
+        async fn carrier_rejects_oversized_init_even_when_json_is_valid() {
+            let temp = tempfile::tempdir().unwrap();
+            let error = launch(&temp.path().canonicalize().unwrap(), "oversize")
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, BridgeError::InitFailed(ref why) if why.contains("too large")),
+                "{error}"
+            );
+        }
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
