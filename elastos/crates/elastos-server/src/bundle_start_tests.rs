@@ -9051,16 +9051,6 @@ async fn carrier_use_preserves_config_until_readmission() -> anyhow::Result<()> 
     assert_eq!(crate::carrier_module::configured(&data)?, Some(cid.clone()));
     let signature = bundle_signature_path(&data, &cid.parse()?);
     fs::write(&signature, b"invalid")?;
-    let registry = Arc::new(ProviderRegistry::new());
-    let builtin = async { panic!("module failure started the built-in Carrier") };
-    let error = crate::carrier_module::start(&data, &registry, &[7; 32], None, builtin)
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        error.downcast_ref(),
-        Some(ProviderError::Unavailable(_))
-    ));
-    assert!(!registry.carrier_invoker_registered().await);
     fs::write(&config, &trusted)?;
     assert!(matches!(
         select(&data, Use { cid: cid.clone() }).await,

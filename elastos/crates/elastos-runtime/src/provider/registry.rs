@@ -1056,29 +1056,6 @@ impl ProviderRegistry {
         *self.carrier_invoker.write().await = Some(invoker);
     }
 
-    /// The child has exited. A late watch may only withdraw its own routes.
-    /// Normal shutdown retains ownership of a settling peer.
-    pub async fn withdraw_exited_carrier<T: Provider + ProviderCarrierInvoker + 'static>(
-        &self,
-        carrier: Arc<T>,
-    ) {
-        let peer: Arc<dyn Provider> = carrier.clone();
-        let invoker: Arc<dyn ProviderCarrierInvoker> = carrier;
-        let mut providers = self.sub_providers.write().await;
-        if matches!(providers.get("peer"), Some(SubProviderRegistration::Ready { provider, .. }) if Arc::ptr_eq(provider, &peer))
-        {
-            providers.remove("peer");
-        }
-        drop(providers);
-        let mut current = self.carrier_invoker.write().await;
-        if current
-            .as_ref()
-            .is_some_and(|value| Arc::ptr_eq(value, &invoker))
-        {
-            *current = None;
-        }
-    }
-
     pub async fn remember_carrier_peer_ticket(
         &self,
         peer_did: &str,

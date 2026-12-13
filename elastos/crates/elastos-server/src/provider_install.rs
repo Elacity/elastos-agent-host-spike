@@ -335,7 +335,9 @@ pub(crate) fn pending_cards(data: &Path) -> anyhow::Result<Vec<PendingCard>> {
 #[rustfmt::skip]
 pub(crate) fn stage_provider<T>(data: &Path, cid: &str, publisher: &str, surface: &BundleAuthoritySurface, name: Option<&str>, persist: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
     // Carrier selection belongs to the owner command, outside the generic Inbox.
-    if surface.provider_scheme()? == "carrier" { return persist(); }
+    if surface.provider_scheme()? == "carrier" {
+        return persist();
+    }
     let request = install_request_from_surface(cid, publisher, surface)?;
     let scheme = request.scheme.clone();
     with_store(data, true, |store| {
@@ -1220,7 +1222,9 @@ pub(crate) async fn start_approved_provider_bundle_within(
         )
         .await?;
     let cid: LabCid = cid.parse()?;
-    let (slot, walked) = bundle_admission::walk_provider_slot(data_dir, &cid, budget)?;
+    let slot = bundle_admission::bundle_slot(data_dir, &cid);
+    let walked = bundle_admission::walk_folder(&slot, budget)?;
+    anyhow::ensure!(walked.bundle.cid() == cid, "provider_bundle_cid_mismatch");
     let trust = runtime.signature_verifier().await;
     let accepted = bundle_admission::check_bundle_signature(
         &bundle_admission::bundle_signature_path(data_dir, &cid),
@@ -1248,10 +1252,6 @@ pub(crate) async fn start_approved_provider_bundle_within(
     let cid = cid.to_string();
     let expected = install_request_from_surface(&cid, &accepted.signer_did, &admitted.surface)?;
     let scheme = expected.scheme.clone();
-    anyhow::ensure!(
-        scheme != "carrier",
-        "runtime_owned: select a Carrier with carrier use"
-    );
     let authority = admitted
         .surface
         .authority

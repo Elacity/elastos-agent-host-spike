@@ -386,12 +386,6 @@ impl ProviderHost {
 /// the readiness receipt is published only once every registration succeeded.
 #[cfg(unix)]
 pub(crate) async fn compose(plan: &ProviderHostPlan) -> anyhow::Result<ProviderHost> {
-    if elastos_server::carrier_module::configured(&plan.data_dir)?.is_some() {
-        return Err(elastos_runtime::provider::ProviderError::Unavailable(
-            "Standalone providers require the built-in Carrier.".into(),
-        )
-        .into());
-    }
     for hosted in &plan.providers {
         hosted.plane.check_prerequisites(&plan.data_dir)?;
     }
@@ -791,22 +785,6 @@ fn write_ready_receipt(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn standalone_host_refuses_selected_carrier_module() -> anyhow::Result<()> {
-        let home = tempfile::tempdir()?;
-        let data = home.path();
-        fs::write(data.join("config.toml"), r#"carrier_module = "chosen""#)?;
-        let bin = data.join("custody-provider");
-        fs::write(&bin, b"unused")?;
-        let plan = ProviderHostPlan::resolve(data.into(), bin.to_str().unwrap(), &[], None)?;
-        let err = compose(&plan).await.err().unwrap();
-        use elastos_runtime::provider::ProviderError::Unavailable;
-        assert!(matches!(err.downcast_ref(), Some(Unavailable(_))), "{err}");
-        assert_eq!(fs::read_dir(data)?.count(), 2);
-        Ok(())
-    }
 
     #[cfg(windows)]
     #[tokio::test]

@@ -1336,7 +1336,7 @@ pub(crate) async fn run_community_core_fixture(
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
 
     #[cfg(unix)]
@@ -1713,11 +1713,6 @@ pub(crate) mod tests {
             file.set_permissions(fs::Permissions::from_mode(0o600))
                 .unwrap();
         }
-    }
-
-    #[cfg(unix)]
-    pub(crate) fn home_with_conversation_grant() -> tempfile::TempDir {
-        configured_root(true).0
     }
 
     #[cfg(unix)]

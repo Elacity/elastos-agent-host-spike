@@ -32,7 +32,6 @@ pub struct CollaborationChatProductPort {
 pub(crate) enum CommunityStatusProvider {
     Active(CollaborationChatProductPort),
     WaitingForGrant,
-    CarrierModule,
 }
 
 #[async_trait::async_trait]
@@ -58,13 +57,6 @@ impl elastos_runtime::provider::Provider for CommunityStatusProvider {
     ) -> Result<serde_json::Value, elastos_runtime::provider::ProviderError> {
         Ok(match self {
             Self::Active(port) => port.community_status(),
-            Self::CarrierModule => serde_json::json!({
-                "state":"isolated", "connected":false, "carrier_plane":"module",
-                "browser_exit_carrier":false, "carrier_endpoint":false, "collaboration_gossip":false,
-                "collaboration_service":false,
-                "detail":"Community is off. Chat needs the built-in Carrier. Browser exit, the Carrier endpoint and collaboration gossip are off.",
-                "next_retry_seconds":null,
-            }),
             Self::WaitingForGrant => serde_json::json!({
                 "state":"waiting_for_grant", "connected":false,
                 "detail":"This Home needs permission from the Community network to join.",

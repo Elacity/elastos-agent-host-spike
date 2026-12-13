@@ -685,10 +685,6 @@ impl ModuleCarrierBridge {
         .map(Self)
     }
 
-    pub fn into_bridge(self) -> Arc<ProviderBridge> {
-        self.0.bridge
-    }
-
     pub async fn shutdown(&self) -> Result<(), BridgeError> {
         self.0.bridge().shutdown().await
     }

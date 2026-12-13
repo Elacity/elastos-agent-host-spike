@@ -1442,13 +1442,6 @@ pub(crate) async fn start_carrier_plane(
     bind_addr: Option<std::net::SocketAddr>,
     community_bootstrap_node_ids: &[String],
 ) -> anyhow::Result<elastos_server::carrier::CarrierNode> {
-    #[cfg(all(test, unix))]
-    if tests::BUILTIN_CALLED
-        .try_with(|called| called.set(true))
-        .is_ok()
-    {
-        anyhow::bail!("built-in Carrier starter double");
-    }
     let carrier_node = elastos_server::carrier::start_carrier_node_with_registry_bound(
         signing_key,
         did,
@@ -2507,10 +2500,12 @@ async fn setup_server_infrastructure_impl(
         }
     }
 
-    let mut collaboration_service = None;
-    let builtin = async {
-        let (carrier_signing_key, carrier_did) = elastos_identity::derive_did(&device_key);
-        let mut collaboration_carrier_provider: Option<Arc<dyn provider::Provider>> = None;
+    // Built-in Carrier node — ALWAYS starts, not conditional on spawn_host_providers.
+    // Carrier is fundamental infrastructure: gossip, content, identity.
+    // Identity is DID (derived from device_key), not raw device_key.
+    let (carrier_signing_key, carrier_did) = elastos_identity::derive_did(&device_key);
+    let mut collaboration_carrier_provider: Option<Arc<dyn provider::Provider>> = None;
+    {
         tracing::info!("collaboration startup: starting Carrier");
         match start_carrier_plane(
             &provider_registry,
@@ -2569,26 +2564,19 @@ async fn setup_server_infrastructure_impl(
                 tracing::warn!("Carrier node failed: {:#}", e);
             }
         }
-        collaboration_service =
-            elastos_server::collaboration_startup::start_collaboration_runtime_service(
-                &data_dir,
-                carrier_signing_key,
-                collaboration_configuration,
-                collaboration_carrier_provider,
-                provider_registry.clone(),
-                Some(capability_manager.clone()),
-            )
-            .await?;
-        Ok(())
-    };
-    elastos_server::carrier_module::start(
-        &data_dir,
-        &provider_registry,
-        &device_key,
-        runtime,
-        builtin,
-    )
-    .await?;
+    }
+
+    tracing::info!("collaboration startup: entering configured collaboration setup");
+    let collaboration_service =
+        elastos_server::collaboration_startup::start_collaboration_runtime_service(
+            &data_dir,
+            carrier_signing_key,
+            collaboration_configuration,
+            collaboration_carrier_provider,
+            provider_registry.clone(),
+            Some(capability_manager.clone()),
+        )
+        .await?;
     if let (Some(collaboration), Some(carrier)) =
         (collaboration_service.as_ref(), carrier_service.as_ref())
     {
@@ -3156,42 +3144,6 @@ fn provider_config_from_env_or_file(
 #[cfg(unix)]
 #[cfg(test)]
 mod tests {
-    tokio::task_local! {
-        pub(super) static BUILTIN_CALLED: std::cell::Cell<bool>;
-    }
-
-    #[tokio::test]
-    async fn carrier_module_stands_the_builtin_carrier_down() -> anyhow::Result<()> {
-        // A missing selection must stop startup before the built-in can bind.
-        // A configured listener makes a call to the double fatal even on older hosts.
-        let home = tempfile::tempdir()?;
-        std::fs::write(
-            home.path().join("config.toml"),
-            r#"carrier_module = "missing"
-carrier_bind_addr = "127.0.0.1:61967""#,
-        )?;
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                super::set_startup_data_dir(None);
-            }
-        }
-        let _reset = Reset;
-        super::set_startup_data_dir(Some(home.path().to_owned()));
-        BUILTIN_CALLED
-            .scope(std::cell::Cell::new(false), async {
-                let result = super::setup_control_plane_infrastructure().await;
-                assert!(
-                    !BUILTIN_CALLED.with(std::cell::Cell::get),
-                    "startup called the built-in Carrier"
-                );
-                let err = result.err().expect("startup accepted a missing Carrier");
-                assert!(err.to_string().contains("Carrier module"), "{err:#}");
-            })
-            .await;
-        Ok(())
-    }
-
     #[test]
     fn configured_carrier_listener_is_optional_and_strict() {
         let dir = tempfile::tempdir().unwrap();

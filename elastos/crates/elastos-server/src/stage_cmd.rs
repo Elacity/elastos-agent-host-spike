@@ -73,9 +73,7 @@ pub async fn stage_bundle(
     folder: &Path,
     signature: &Path,
 ) -> Result<Staged, BundleRefusal> {
-    Stage::Any
-        .stage_bundle(runtime, data_dir, folder, signature)
-        .await
+    stage_bundle_observed(runtime, data_dir, folder, signature, Stage::Any, || {}).await
 }
 
 pub(crate) enum Stage {
@@ -84,7 +82,7 @@ pub(crate) enum Stage {
 }
 
 impl Stage {
-    pub(crate) async fn stage_bundle(
+    pub(crate) async fn stage_selected(
         self,
         runtime: &Runtime,
         data: &Path,
@@ -999,16 +997,17 @@ mod tests {
         // and new authority surfaces.
         assert_eq!(walks, 9, "the walks the server makes");
         assert_eq!(of_a_start, 1, "the one walk under what is left");
-        // The same budget binds all nineteen calls: the bundle verifiers,
+        // The same budget binds all twenty calls: the bundle verifiers,
         // folder walks, artifact closure, legacy archive root and acquired
-        // capsule checks. Release payload parity streams file digests; an
-        // explicit bundle CID still enters the bounded identity walk.
-        // folder_or_archive_cid uses the release budget for admission.
+        // capsule checks. Carrier admission walks the staged provider slot
+        // under the caller's budget. Release payload parity streams file
+        // digests; an explicit bundle CID still enters the bounded identity
+        // walk. folder_or_archive_cid uses the release budget for admission.
         let mut closure_walks = 0;
         for file in &files {
             closure_walks += closure_calls_under_budget(file, &fs::read_to_string(file).unwrap());
         }
-        assert_eq!(closure_walks, 19, "the closure walks the server makes");
+        assert_eq!(closure_walks, 20, "the closure walks the server makes");
     }
 
     /// One folder walk or closure check. Its span names `BUNDLE_WALK_BUDGET`,

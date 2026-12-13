@@ -316,6 +316,4 @@
 # storage and bound execution only. scripts/core-size.py measured 17340 -> 17348.
 # Merged with main (#2023): carrier rows on top of 18197; measured 18197 -> 18205 with python3 scripts/core-size.py.
 # +92 for confined Carrier startup, bounded replies and Carrier-only IP socket rules. python3 scripts/core-size.py measured 18205 -> 18297.
-# +3 for the confined Carrier bridge used by the peer invoker. scripts/core-size.py measured 18297 -> 18300.
-# +20 to withdraw only peer and invoker routes owned by the exited Carrier. scripts/core-size.py measured 18300 -> 18320.
-18320
+18297

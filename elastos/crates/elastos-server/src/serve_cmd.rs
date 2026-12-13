@@ -117,7 +117,6 @@ pub async fn run_serve(
                     .map_err(|e| anyhow::anyhow!("Failed to init crosvm provider: {}", e))?;
 
                 let infra = crate::setup_server_infrastructure(&runtime).await?;
-                let has_builtin = infra.carrier_service.is_some();
                 let shutdown_registry = infra.provider_registry.clone();
                 let runtime = Arc::new(runtime);
                 let provider_updates = (!subordinate_host).then(|| {
@@ -318,12 +317,6 @@ pub async fn run_serve(
                     &shutdown_registry,
                 )
                 .await;
-                let result = if has_builtin {
-                    result
-                } else {
-                    let stopped = shutdown_registry.unregister_sub_provider("peer").await;
-                    result.and(stopped.map_err(Into::into))
-                };
                 if result.is_ok() {
                     println!("MicroVM stopped.");
                 }
@@ -355,24 +348,14 @@ pub async fn run_serve(
                     &infra.provider_registry,
                 )
                 .await;
-                let stopped = async {
-                    if let Some(service) = collaboration_service.as_mut() {
-                        service.shutdown().await?;
-                    }
-                    if let Some(service) = carrier_service.as_mut() {
-                        service.shutdown().await?;
-                    } else {
-                        infra
-                            .provider_registry
-                            .unregister_sub_provider("peer")
-                            .await?;
-                    }
-                    Ok::<(), anyhow::Error>(())
+                if let Some(service) = collaboration_service.as_mut() {
+                    service.shutdown().await?;
                 }
-                .await;
+                if let Some(service) = carrier_service.as_mut() {
+                    service.shutdown().await?;
+                }
                 let handle =
                     run_result.map_err(|e| anyhow::anyhow!("WASM capsule failed: {}", e))?;
-                stopped?;
 
                 eprintln!("[serve] WASM capsule '{}' exited", handle.manifest.name);
                 return Ok(());
@@ -599,11 +582,6 @@ pub async fn run_serve(
         &shutdown_registry,
     )
     .await;
-    let module_shutdown = if carrier_service.is_none() {
-        shutdown_registry.unregister_sub_provider("peer").await
-    } else {
-        Ok(())
-    };
     drop(shutdown_registry);
     drop(provider_runtime);
     let collaboration_shutdown = async {
@@ -617,7 +595,6 @@ pub async fn run_serve(
     }
     .await;
     server_result?;
-    module_shutdown?;
     collaboration_shutdown?;
 
     Ok(())

@@ -142,12 +142,6 @@ where
     if let Some(runtime) = &approved_provider_runtime {
         crate::provider_install::shutdown_approved_providers(runtime, &shutdown_registry).await;
     }
-    let server_result = if carrier_service.is_none() {
-        let stopped = shutdown_registry.unregister_sub_provider("peer").await;
-        server_result.and(stopped.map_err(Into::into))
-    } else {
-        server_result
-    };
     drop(shutdown_registry);
     drop(approved_provider_runtime);
     finish_gateway_result(
@@ -417,12 +411,6 @@ where
     if let Some(runtime) = &approved_provider_runtime {
         crate::provider_install::shutdown_approved_providers(runtime, &provider_registry).await;
     }
-    let run_result = if carrier_service.is_none() {
-        let stopped = provider_registry.unregister_sub_provider("peer").await;
-        run_result.and(stopped.map_err(Into::into))
-    } else {
-        run_result
-    };
     drop(provider_registry);
     drop(approved_provider_runtime);
     finish_gateway_result(

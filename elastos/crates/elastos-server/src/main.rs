@@ -2058,7 +2058,6 @@ async fn serve_web_capsule(
     };
 
     let infra = setup_server_infrastructure(&runtime).await?;
-    let has_builtin = infra.carrier_service.is_some();
     let shutdown_registry = infra.provider_registry.clone();
     let runtime = Arc::new(runtime);
     let session_runtime = Arc::clone(&runtime);
@@ -2241,11 +2240,7 @@ async fn serve_web_capsule(
     .await;
     elastos_server::provider_install::shutdown_approved_providers(&runtime, &shutdown_registry)
         .await;
-    if has_builtin {
-        return result;
-    }
-    let stopped = shutdown_registry.unregister_sub_provider("peer").await;
-    result.and(stopped.map_err(Into::into))
+    result
 }
 
 fn parse_tunnel_status_response(resp: serde_json::Value, op: &str) -> anyhow::Result<TunnelStatus> {
