@@ -69,6 +69,7 @@ async fn ready_worker() -> (
 ) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_elastos-component-worker"))
+        .env_clear()
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -346,6 +347,7 @@ fn v1_bytes(case: &str) -> Vec<u8> {
     }
     let (start, run) = match case {
         "run_trap" => ("", "unreachable"),
+        "start_stop" => ("(func $hold (loop br 0)) (start $hold)", "unreachable"),
         "start_trap" => ("(func $fail unreachable) (start $fail)", ""),
         "replay" | "stop" | "limited" => ("", "(loop $again (br $again))"),
         _ => ("", ""),
@@ -386,11 +388,29 @@ fn v2_bytes(case: &str) -> Vec<u8> {
             1,
         ),
         "limited" => source.replacen(run, "(loop $spin br $spin) i32.const 0", 1),
-        "start_trap" | "start_limit" => {
-            let body = if case == "start_trap" {
-                "unreachable"
+        "ignore" | "wait" | "double" | "stop_eof" => {
+            let body = if case == "wait" {
+                "call $new-stream global.set $other global.get $other i32.wrap_i64 global.set $events
+                 global.get $events i32.const 128 i32.const 1 call $read
+                 i32.const -1 i32.ne if unreachable end
+                 global.get $events global.get $set call $join
+                 global.get $set i32.const 4 i32.shl i32.const 2 i32.or return"
             } else {
-                "(loop $spin br $spin)"
+                "(loop br 0)"
+            };
+            // Require Closed (tag 5) on either an immediate read or a callback.
+            let closed =
+                format!("i32.const 128 i32.load8_u i32.const 5 i32.ne if unreachable end {body}");
+            source
+                .replace("br_if $again", &format!("if {closed} end"))
+                .replace("call $next return", &closed)
+        }
+        "start_trap" | "start_limit" | "home_start" | "start_stop" => {
+            let body = match case {
+                "start_trap" => "unreachable",
+                // Keep the start busy beyond the observer's two-second bound.
+                "home_start" => "(loop $spin i32.const 0 memory.grow drop br $spin)",
+                _ => "(loop $spin br $spin)",
             };
             source.replacen(
                 "(global $heap",
@@ -405,7 +425,9 @@ fn v2_bytes(case: &str) -> Vec<u8> {
             .replace("local.get $stream", "i32.const 0"),
         // The same callable clock import runs in v2_sleep_past_the_run_deadline_returns.
         "import" => include_str!("../../../tests/fixtures/components/v2-sleep.wat").to_owned(),
-        "parked" | "broken_pipe" => return wat::parse_str(source).unwrap(),
+        "parked" | "broken_pipe" | "home_park" | "eof" | "partial" | "wrong" => {
+            return wat::parse_str(source).unwrap()
+        }
         _ => panic!("unknown v2 case {case}"),
     };
     assert_ne!(source, guest);
@@ -420,7 +442,9 @@ async fn exchange(
 ) {
     use elastos_common::worker_load::{Admitted, Load};
     use serde_json::json;
+    use std::time::{Duration, Instant};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::time::timeout;
     let chunk = if bus == 2 {
         v2_bytes(case)
     } else {
@@ -463,23 +487,55 @@ async fn exchange(
     let ready = !matches!(
         case,
         "start_trap" | "start_limit" | "missing_events" | "import" | "digest" | "v2"
-    );
+    ) && !matches!(case, "start_stop" | "home_start");
     if ready {
         assert_eq!(read_loaded(&mut output).await, record("guest_ready", 2));
     }
+    let quiet_ms = match case {
+        "home_start" => 2100,
+        "home_park" => 5100,
+        "parked" => 500,
+        _ => 0,
+    };
+    if quiet_ms > 0 {
+        let quiet = timeout(Duration::from_millis(quiet_ms), output.read_u8());
+        assert!(quiet.await.is_err());
+    }
+    let stop = record("stop", 3);
     match case {
         "digest" | "v2" => (),
         "replay" => write_load(&mut input, run).await,
-        "parked" => {
-            assert!(
-                tokio::time::timeout(std::time::Duration::from_millis(500), output.read_u8())
-                    .await
-                    .is_err()
-            );
-            // Stop is still a protocol refusal in this slice.
-            write_load(&mut input, record("stop", 3)).await;
+        "home_start" | "home_park" | "eof" => return,
+        "stop_eof" => {
+            write_load(&mut input, stop).await;
+            return;
         }
-        "stop" => write_load(&mut input, record("stop", 3)).await,
+        "partial" => {
+            let first = Instant::now();
+            input.write_u8(0).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            input.write_u8(0).await.unwrap();
+            assert_eq!(output.read(&mut [0]).await.unwrap(), 0);
+            assert!((4..7).contains(&first.elapsed().as_secs()));
+            return;
+        }
+        "wrong" => write_load(&mut input, record("stop", 4)).await,
+        "double" => {
+            write_load(&mut input, stop.clone()).await;
+            write_load(&mut input, stop).await;
+        }
+        "parked" | "stop" | "start_stop" | "ignore" | "wait" => {
+            let before = Instant::now();
+            write_load(&mut input, stop).await;
+            let deadline = matches!(case, "ignore" | "wait");
+            let mut end = record("ended", if ready { 3 } else { 2 });
+            end["outcome"] = json!(if deadline { "stop_deadline" } else { "stopped" });
+            assert_eq!(read_loaded(&mut output).await, end, "{case}");
+            if deadline {
+                assert!(before.elapsed() >= Duration::from_millis(200));
+            }
+            assert!(before.elapsed() < Duration::from_secs(2));
+        }
         _ => {
             let mut end = record("ended", if ready { 3 } else { 2 });
             end["outcome"] = json!(match case {
@@ -510,13 +566,14 @@ async fn confined_v1() {
 #[tokio::test]
 async fn worker_v1_lifecycle() {
     let success = ["returned", "run_trap", "start_trap", "import", "limited"];
-    let refusals = ["digest", "replay", "stop", "v2"];
-    for case in success.into_iter().chain(refusals) {
+    let stops = ["stop", "start_stop"];
+    let refusals = ["digest", "replay", "v2"];
+    for case in success.into_iter().chain(stops).chain(refusals) {
         let (mut child, mut input, output) = ready_worker().await;
         tokio::time::timeout(std::time::Duration::from_secs(7), async {
             exchange(&mut input, output, 1, case).await;
             let status = child.wait().await.unwrap();
-            assert_eq!(status.success(), success.contains(&case), "{case}");
+            assert_eq!(status.success(), !refusals.contains(&case), "{case}");
         })
         .await
         .unwrap();
@@ -525,7 +582,7 @@ async fn worker_v1_lifecycle() {
 
 #[tokio::test]
 async fn confined_v2_lifecycle() {
-    for case in ["returned", "run_trap"] {
+    for case in ["parked", "returned", "run_trap"] {
         let (_data, worker) = confined_worker().await;
         let mut exit = worker.bridge().clone_exit_watch().await.unwrap();
         let mut channel = worker.into_worker_channel().unwrap();
@@ -545,6 +602,12 @@ async fn worker_v2_lifecycle() {
         "returned",
         "run_trap",
         "parked",
+        "start_stop",
+        "ignore",
+        "wait",
+        "double",
+        "wrong",
+        "partial",
         "broken_pipe",
         "limited",
         "start_trap",
@@ -557,11 +620,109 @@ async fn worker_v2_lifecycle() {
             exchange(&mut input, output, 2, case).await;
             assert_eq!(
                 child.wait().await.unwrap().success(),
-                !matches!(case, "parked" | "broken_pipe"),
+                !matches!(case, "broken_pipe" | "double" | "wrong" | "partial"),
                 "{case}"
             );
         })
         .await
         .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn worker_loses_pipe_while_home_lives() {
+    use tokio::io::AsyncReadExt;
+    for case in ["eof", "stop_eof"] {
+        let (mut child, input, mut output) = ready_worker().await;
+        exchange(input, &mut output, 2, case).await;
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            assert!(!child.wait().await.unwrap().success());
+            assert_eq!(output.read(&mut [0]).await.unwrap(), 0);
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn worker_loses_home() {
+    kill_home("worker_loses_home").await;
+}
+
+#[tokio::test]
+async fn confined_worker_loses_home() {
+    kill_home("confined_worker_loses_home").await;
+}
+
+async fn kill_home(test: &str) {
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::time::timeout;
+    const CASE: &str = "CORE3_DISPOSABLE_HOME";
+    if let Ok(case) = std::env::var(CASE) {
+        if test == "confined_worker_loses_home" {
+            let (_data, worker) = confined_worker().await;
+            let mut channel = worker.into_worker_channel().unwrap();
+            let (output, input) = tokio::io::split(&mut channel);
+            exchange(input, output, 2, &case).await;
+            // This isolated Home has just one child besides the ps probe.
+            let ps = std::process::Command::new("ps")
+                .args(["-axo", "pid=,ppid="])
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let probe = ps.id();
+            let rows = ps.wait_with_output().unwrap();
+            assert!(rows.status.success());
+            let children: Vec<_> = std::str::from_utf8(&rows.stdout)
+                .unwrap()
+                .lines()
+                .filter_map(|line| {
+                    let mut ids = line.split_whitespace().map(|id| id.parse::<u32>().unwrap());
+                    let pid = ids.next()?;
+                    (ids.next()? == std::process::id() && pid != probe).then_some(pid)
+                })
+                .collect();
+            assert_eq!(children.len(), 1);
+            println!("worker={}", children[0]);
+            std::future::pending::<()>().await;
+        }
+        let (mut worker, mut input, mut output) = ready_worker().await;
+        exchange(&mut input, &mut output, 2, &case).await;
+        println!("worker={}", worker.id().unwrap());
+        panic!("worker exited before Home: {:?}", worker.wait().await);
+    }
+    for case in ["home_start", "home_park"] {
+        let data = tempfile::tempdir().unwrap();
+        let mut home = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env("TMPDIR", data.path())
+            .env(CASE, case)
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(home.stdout.take().unwrap()).lines();
+        let pid: libc::pid_t = timeout(Duration::from_secs(10), async {
+            loop {
+                let line = lines.next_line().await.unwrap().expect("Home ready");
+                if let Some((_, id)) = line.rsplit_once("worker=") {
+                    break id.parse().unwrap();
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
+        timeout(Duration::from_secs(2), async {
+            home.kill().await.unwrap();
+            while unsafe { libc::kill(pid, 0) } == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let error = std::io::Error::last_os_error();
+            assert_eq!(error.raw_os_error(), Some(libc::ESRCH));
+        })
+        .await
+        .expect(case);
     }
 }

@@ -8,34 +8,100 @@ use elastos_common::ElastosError;
 use std::io;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, Mutex,
 };
 use tokio::sync::{mpsc, oneshot};
 
-fn sealed_state() -> ComponentState {
+struct V2Task {
+    abort: tokio::task::AbortHandle,
+    // Installed at the Ready decision, before the guest can enter run.
+    events: Option<mpsc::UnboundedSender<super::v2::elastos::bus::types::Event>>,
+}
+
+#[derive(Default)]
+pub struct WorkerStop {
+    requested: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
+    deadline: Arc<AtomicBool>,
+    wake: Arc<tokio::sync::Notify>,
+    task: Mutex<Option<V2Task>>,
+}
+
+impl WorkerStop {
+    pub fn request_stop(self: &Arc<Self>) -> io::Result<()> {
+        let mut slot = self.task.lock().expect("worker task");
+        super::raise_flag(&self.requested, &self.wake);
+        let Some(task) = slot.take() else {
+            return Ok(()); // compiling or synchronous v1
+        };
+        if task.abort.is_finished() {
+            return Ok(());
+        }
+        let Some(events) = task.events else {
+            super::raise_flag(&self.cancel, &self.wake);
+            task.abort.abort();
+            return Ok(());
+        };
+        let grace = std::time::Instant::now() + super::V2_STOP_GRACE;
+        let _ = events.send(super::v2::elastos::bus::types::Event::Closed);
+        drop(events);
+        // Neither guest execution nor the pipe reader owns the grace wait.
+        let stop = self.clone();
+        std::thread::Builder::new().spawn(move || {
+            std::thread::sleep(grace.saturating_duration_since(std::time::Instant::now()));
+            if !task.abort.is_finished() {
+                stop.deadline.store(true, Ordering::Release);
+                super::raise_flag(&stop.cancel, &stop.wake);
+                task.abort.abort();
+            }
+        })?;
+        Ok(())
+    }
+}
+
+fn sealed_state(stop: &WorkerStop) -> ComponentState {
     let mut state = ComponentState::new(None, String::new(), None);
     state.sealed = true;
+    state.stop_requested = stop.requested.clone();
+    state.cancel_requested = stop.cancel.clone();
+    state.wake = stop.wake.clone();
     state
 }
 
-pub fn run_v1(bytes: Vec<u8>, ready: impl FnOnce()) -> Outcome {
+pub fn run_v1(bytes: Vec<u8>, stop: &WorkerStop, ready: impl FnOnce()) -> Outcome {
     let Ok((engine, component)) = ComponentProvider::compile_component(&bytes, false) else {
         return Outcome::Trapped;
     };
     drop(bytes);
-    let state = sealed_state();
+    let state = sealed_state(stop);
     let mut linker = Linker::new(&engine);
     if linker.instance("elastos:bus/types@1.0.0").is_err() {
         return Outcome::Trapped;
     }
-    match ComponentProvider::run_linked(&engine, &component, state, linker, ready) {
+    if stop.requested.load(Ordering::Acquire) {
+        return Outcome::Stopped;
+    }
+    let publish = || {
+        // This atomic read orders Ready against the reader's Stop store.
+        if stop.requested.load(Ordering::Acquire) {
+            return Err(ActivationOutcome::Stopped);
+        }
+        ready();
+        Ok(())
+    };
+    match ComponentProvider::run_linked(&engine, &component, state, linker, publish) {
+        Err(ActivationOutcome::Stopped) => Outcome::Stopped,
         Ok(()) => Outcome::Returned,
         Err(ActivationOutcome::Limited(_)) => Outcome::Limited,
         Err(_) => Outcome::Trapped,
     }
 }
 
-pub fn run_v2_guest(bytes: Vec<u8>, ready: impl FnOnce() -> io::Result<()>) -> io::Result<Outcome> {
+pub fn run_v2_guest(
+    bytes: Vec<u8>,
+    stop: &WorkerStop,
+    ready: impl FnOnce() -> io::Result<()>,
+) -> io::Result<Outcome> {
     let Ok((engine, component)) = ComponentProvider::compile_component(&bytes, true) else {
         return Ok(Outcome::Trapped);
     };
@@ -51,14 +117,14 @@ pub fn run_v2_guest(bytes: Vec<u8>, ready: impl FnOnce() -> io::Result<()>) -> i
     if linker.instance("elastos:bus/types@2.0.0").is_err() {
         return Ok(Outcome::Trapped);
     }
-    let state = sealed_state();
+    let state = sealed_state(stop);
     let limited = Arc::new(AtomicBool::new(false));
     let control = V2RunControl {
         exit_order: None,
         runtime_limit: limited.clone(),
         stop_requested: state.stop_requested.clone(),
         cancel_requested: state.cancel_requested.clone(),
-        stop_deadline_elapsed: Arc::new(AtomicBool::new(false)),
+        stop_deadline_elapsed: stop.deadline.clone(),
         #[cfg(not(test))]
         max_ticks: super::V2_EPOCH_TICKS,
         #[cfg(test)]
@@ -74,11 +140,10 @@ pub fn run_v2_guest(bytes: Vec<u8>, ready: impl FnOnce() -> io::Result<()>) -> i
         #[cfg(feature = "test-fixtures")]
         observed_presses: None,
     };
-    let stop = control.stop_requested.clone();
     let cancel = control.cancel_requested.clone();
     let deadline = control.stop_deadline_elapsed.clone();
     // Dropping the sender would close the stream under a parked guest.
-    let (_events, receiver) = mpsc::unbounded_channel();
+    let (events, receiver) = mpsc::unbounded_channel();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()?;
@@ -98,14 +163,35 @@ pub fn run_v2_guest(bytes: Vec<u8>, ready: impl FnOnce() -> io::Result<()>) -> i
             wait.await.map_err(|_| closed())
         },
     ));
+    // A current-thread runtime first polls the guest inside block_on.
+    {
+        let mut slot = stop.task.lock().expect("worker task");
+        if stop.requested.load(Ordering::Acquire) {
+            return Ok(Outcome::Stopped);
+        }
+        *slot = Some(V2Task {
+            abort: task.abort_handle(),
+            events: None,
+        });
+    }
     rt.block_on(async {
         // The caller owns the locked stdout. Keep run suspended until the flush succeeds.
         if let Ok(flushed) = start.await {
+            {
+                let mut slot = stop.task.lock().expect("worker task");
+                let Some(task) = slot.as_mut() else {
+                    return Ok(Outcome::Stopped);
+                };
+                task.events = Some(events);
+            }
             ready()?;
-            flushed.send(()).map_err(|_| io::ErrorKind::BrokenPipe)?;
+            if flushed.send(()).is_err() && !deadline.load(Ordering::Acquire) {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
         }
         let result = task.await;
-        let cancelled_by_stop = cancel.load(Ordering::Acquire) && stop.load(Ordering::Acquire);
+        let cancelled_by_stop =
+            cancel.load(Ordering::Acquire) && stop.requested.load(Ordering::Acquire);
         let cancellation = || {
             if deadline.load(Ordering::Acquire) {
                 Outcome::StopDeadline
