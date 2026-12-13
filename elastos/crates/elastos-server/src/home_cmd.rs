@@ -29,7 +29,10 @@ const COMMAND_GROUPS: &[(&str, &[&str])] = &[
         "Spaces",
         &["share", "open", "shares", "attest", "site", "webspace"],
     ),
-    ("Operators", &["serve", "gateway", "capsule", "run"]),
+    (
+        "Operators",
+        &["serve", "gateway", "carrier", "capsule", "run"],
+    ),
     (
         "Trust",
         &[

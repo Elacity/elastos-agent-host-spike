@@ -501,7 +501,7 @@ enum Commands {
         out: Option<PathBuf>,
     },
 
-    /// Select a signed Carrier module for the next Runtime start
+    /// Select a signed Carrier module for the next Runtime start on Unix
     Carrier {
         #[command(subcommand)]
         command: elastos_server::carrier_module::CarrierCommand,
@@ -1657,7 +1657,7 @@ async fn run() -> anyhow::Result<()> {
 
         Commands::Carrier { command } => {
             let cid = elastos_server::carrier_module::select(&default_data_dir(), command).await?;
-            println!("Carrier {cid} selected. Restart Home to use it. Community and Chat will be off while this module is active.");
+            println!("Carrier {cid} selected. Restart Home to use it. The module chooses its own listener and ignores carrier_bind_addr. Community and Chat will be off. Standalone provider hosts require the built-in Carrier.");
         }
 
         Commands::StageBundle {
@@ -2241,10 +2241,11 @@ async fn serve_web_capsule(
     .await;
     elastos_server::provider_install::shutdown_approved_providers(&runtime, &shutdown_registry)
         .await;
-    if !has_builtin {
-        shutdown_registry.unregister_sub_provider("peer").await?;
+    if has_builtin {
+        return result;
     }
-    result
+    let stopped = shutdown_registry.unregister_sub_provider("peer").await;
+    result.and(stopped.map_err(Into::into))
 }
 
 fn parse_tunnel_status_response(resp: serde_json::Value, op: &str) -> anyhow::Result<TunnelStatus> {

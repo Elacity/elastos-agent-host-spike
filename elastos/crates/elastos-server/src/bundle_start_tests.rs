@@ -9036,6 +9036,7 @@ async fn carrier_use_preserves_config_until_readmission() -> anyhow::Result<()> 
     assert!(crate::provider_install::pending(&data)?.is_empty());
     assert!(!bundle_slot(&data, &other.parse()?).exists());
     assert!(!bundle_signature_path(&data, &other.parse()?).exists());
+    assert!(!data.join("storage").exists());
     assert_eq!(fs::read(&config)?, trusted.as_bytes());
     let record = module_record(
         "carrier",
@@ -9050,9 +9051,9 @@ async fn carrier_use_preserves_config_until_readmission() -> anyhow::Result<()> 
     assert_eq!(crate::carrier_module::configured(&data)?, Some(cid.clone()));
     let signature = bundle_signature_path(&data, &cid.parse()?);
     fs::write(&signature, b"invalid")?;
-    let registry = ProviderRegistry::new();
+    let registry = Arc::new(ProviderRegistry::new());
     let builtin = async { panic!("module failure started the built-in Carrier") };
-    let error = crate::carrier_module::start(&data, &registry, None, builtin)
+    let error = crate::carrier_module::start(&data, &registry, &[7; 32], None, builtin)
         .await
         .unwrap_err();
     assert!(matches!(

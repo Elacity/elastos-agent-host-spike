@@ -3843,7 +3843,28 @@ mod claim_lifecycle_tests {
         assert_eq!(launch().await.unwrap(), (String::new(), 0));
         let config = home.path().join("config.toml");
         std::fs::write(config, r#"carrier_module = "selected""#).unwrap();
-        let err = launch().await.unwrap_err();
+        let result = launch().await;
+        assert!(result.is_err(), "selected peer launch returned {result:?}");
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .starts_with("runtime_owned:"));
+    }
+
+    #[tokio::test]
+    async fn selected_peer_refusal_has_runtime_owner() {
+        let home = tempfile::tempdir().unwrap();
+        let supervisor = fixture_supervisor(home.path(), Arc::new(ProviderRegistry::new()));
+        std::fs::write(
+            home.path().join("config.toml"),
+            r#"carrier_module = "selected""#,
+        )
+        .unwrap();
+        let name = "peer-provider";
+        let err = supervisor
+            .launch_capsule(name, serde_json::Value::Null, false, vec![], None)
+            .await
+            .unwrap_err();
         assert_eq!(
             err.downcast_ref::<RuntimeOwnedRefusal>().unwrap().name,
             name

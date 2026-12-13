@@ -318,9 +318,12 @@ pub async fn run_serve(
                     &shutdown_registry,
                 )
                 .await;
-                if !has_builtin {
-                    shutdown_registry.unregister_sub_provider("peer").await?;
-                }
+                let result = if has_builtin {
+                    result
+                } else {
+                    let stopped = shutdown_registry.unregister_sub_provider("peer").await;
+                    result.and(stopped.map_err(Into::into))
+                };
                 if result.is_ok() {
                     println!("MicroVM stopped.");
                 }
@@ -352,19 +355,24 @@ pub async fn run_serve(
                     &infra.provider_registry,
                 )
                 .await;
-                if let Some(service) = collaboration_service.as_mut() {
-                    service.shutdown().await?;
+                let stopped = async {
+                    if let Some(service) = collaboration_service.as_mut() {
+                        service.shutdown().await?;
+                    }
+                    if let Some(service) = carrier_service.as_mut() {
+                        service.shutdown().await?;
+                    } else {
+                        infra
+                            .provider_registry
+                            .unregister_sub_provider("peer")
+                            .await?;
+                    }
+                    Ok::<(), anyhow::Error>(())
                 }
-                if let Some(service) = carrier_service.as_mut() {
-                    service.shutdown().await?;
-                } else {
-                    infra
-                        .provider_registry
-                        .unregister_sub_provider("peer")
-                        .await?;
-                }
+                .await;
                 let handle =
                     run_result.map_err(|e| anyhow::anyhow!("WASM capsule failed: {}", e))?;
+                stopped?;
 
                 eprintln!("[serve] WASM capsule '{}' exited", handle.manifest.name);
                 return Ok(());
@@ -591,9 +599,11 @@ pub async fn run_serve(
         &shutdown_registry,
     )
     .await;
-    if carrier_service.is_none() {
-        shutdown_registry.unregister_sub_provider("peer").await?;
-    }
+    let module_shutdown = if carrier_service.is_none() {
+        shutdown_registry.unregister_sub_provider("peer").await
+    } else {
+        Ok(())
+    };
     drop(shutdown_registry);
     drop(provider_runtime);
     let collaboration_shutdown = async {
@@ -607,6 +617,7 @@ pub async fn run_serve(
     }
     .await;
     server_result?;
+    module_shutdown?;
     collaboration_shutdown?;
 
     Ok(())

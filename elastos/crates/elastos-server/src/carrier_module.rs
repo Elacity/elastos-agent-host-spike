@@ -11,7 +11,7 @@ use std::{
     future::Future,
     ops::AsyncFnOnce,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Weak},
 };
 
 fn unavailable(error: impl std::fmt::Display) -> ProviderError {
@@ -27,15 +27,17 @@ pub fn configured(data: &Path) -> anyhow::Result<Option<String>> {
 
 // Use Home's trust set even when the gateway has no Runtime. Read the config
 // without creating a default file on a refused owner command.
-async fn admission_runtime(data: &Path) -> anyhow::Result<Runtime> {
+async fn admission_runtime(data: &Path) -> anyhow::Result<(Runtime, tempfile::TempDir)> {
     let config: elastos_runtime::bootstrap::ConfigFile =
         toml::Value::Table(config_file::read(data)?).try_into()?;
-    let storage = elastos_storage::providers::LocalFSProvider::new(data.join("storage")).await?;
+    // Admission needs a Runtime, but uses only the signed bundle store.
+    let scratch = tempfile::tempdir()?;
+    let storage = elastos_storage::providers::LocalFSProvider::new(scratch.path()).await?;
     let runtime = Runtime::with_providers_and_component(Arc::new(storage), vec![], None);
     runtime
         .configure_home_capsule_admission(data, &config.trusted_keys.unwrap_or_default(), false)
         .await?;
-    Ok(runtime)
+    Ok((runtime, scratch))
 }
 
 async fn admit(
@@ -81,7 +83,11 @@ pub enum CarrierCommand {
 
 pub async fn select(data: &Path, command: CarrierCommand) -> Result<String, ProviderError> {
     async {
-        let runtime = admission_runtime(data).await?;
+        anyhow::ensure!(
+            cfg!(unix),
+            "Carrier modules require Unix. Keep the built-in Carrier on this system."
+        );
+        let (runtime, _scratch) = admission_runtime(data).await?;
         let cid = match command {
             CarrierCommand::Install { dir } => {
                 let sig = crate::publisher_key::default_signature_path(&dir)?;
@@ -115,7 +121,7 @@ async fn launch(
         runtime
     } else {
         owned = admission_runtime(data).await?;
-        &owned
+        &owned.0
     };
     let _lock = crate::provider_install::lock_lifecycle(data).await?;
     let (executable, authority) = admit(runtime, data, cid).await?;
@@ -141,31 +147,40 @@ async fn launch(_: Option<&Runtime>, _: &Path, _: &str) -> anyhow::Result<Arc<Pr
 
 pub async fn start(
     data: &Path,
-    registry: &ProviderRegistry,
+    registry: &Arc<ProviderRegistry>,
+    device_key: &[u8; 32],
     runtime: Option<&Runtime>,
     builtin: impl Future<Output = anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
     let module = async |cid: String| launch(runtime, data, &cid).await;
-    start_with(data, registry, module, builtin).await
+    start_with(data, registry, device_key, module, builtin).await
 }
 
 async fn start_with(
     data: &Path,
-    registry: &ProviderRegistry,
+    registry: &Arc<ProviderRegistry>,
+    device_key: &[u8; 32],
     module: impl AsyncFnOnce(String) -> anyhow::Result<Arc<ProviderBridge>>,
     builtin: impl Future<Output = anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
     let Some(cid) = configured(data).map_err(unavailable)? else {
         return builtin.await;
     };
+    // Each signed bundle gets its own stable peer identity. Only the derived
+    // seed crosses the bridge. Home keeps the device and DID keys.
+    let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+    hkdf::Hkdf::<Sha256>::new(Some(b"elastos/carrier-module/peer/v1"), device_key)
+        .expand(cid.as_bytes(), seed.as_mut())
+        .map_err(|_| unavailable("cannot derive Carrier identity"))?;
     let bridge = module(cid).await.map_err(unavailable)?;
     let reply = bridge
-        .send_raw(&json!({"op":"init_node", "secret_key":""}))
+        .send_raw(&json!({"op":"init_node", "secret_key":hex::encode(&seed[..])}))
         .await
         .map_err(unavailable)?;
     if reply["status"] != "ok" || reply["data"]["node_id"].as_str().is_none_or(str::is_empty) {
         return Err(unavailable("init_node failed").into());
     }
+    let exit = bridge.clone_exit_watch().await;
     let invoker = Arc::new(ModuleCarrierInvoker(bridge));
     registry
         .register_sub_provider("peer", invoker.clone())
@@ -178,9 +193,29 @@ async fn start_with(
         )
         .await
         .map_err(unavailable)?;
-    registry.set_carrier_invoker(invoker).await;
-    tracing::warn!("Community and Chat are off while the Carrier module is active.");
+    registry.set_carrier_invoker(invoker.clone()).await;
+    if let Some(exit) = exit {
+        tokio::spawn(watch_exit(
+            exit,
+            Arc::downgrade(registry),
+            Arc::downgrade(&invoker),
+        ));
+    }
+    tracing::warn!("Community and Chat are off. The Carrier module chooses its own listener and ignores carrier_bind_addr.");
     Ok(())
+}
+
+async fn watch_exit(
+    mut exit: tokio::sync::watch::Receiver<Option<i32>>,
+    registry: Weak<ProviderRegistry>,
+    invoker: Weak<ModuleCarrierInvoker>,
+) {
+    if exit.wait_for(Option::is_some).await.is_err() {
+        return;
+    }
+    if let (Some(registry), Some(invoker)) = (registry.upgrade(), invoker.upgrade()) {
+        registry.withdraw_exited_carrier(invoker).await;
+    }
 }
 
 struct ModuleCarrierInvoker(Arc<ProviderBridge>);
@@ -234,11 +269,20 @@ mod tests {
     use elastos_runtime::provider::CapsuleProvider;
 
     #[tokio::test]
-    async fn carrier_module_stands_the_builtin_carrier_down() -> anyhow::Result<()> {
-        let home = tempfile::tempdir()?;
-        let data = home.path();
+    async fn carrier_module_registers_only_one_peer_and_keeps_community_off() -> anyhow::Result<()>
+    {
+        let isolated = tempfile::tempdir()?;
+        check_module_start(isolated.path()).await?;
+        let granted = crate::collaboration_startup::tests::home_with_conversation_grant();
+        check_module_start(granted.path()).await
+    }
+
+    async fn check_module_start(data: &Path) -> anyhow::Result<()> {
+        use crate::collaboration_startup as community;
+        let configuration = community::load_and_accept_collaboration_startup_configuration(data)?;
+        let device = elastos_identity::load_or_create_device_key(data)?;
         std::fs::write(data.join("config.toml"), r#"carrier_module = "selected""#)?;
-        let registry = ProviderRegistry::new();
+        let registry = Arc::new(ProviderRegistry::new());
         let replies = br#"{"status":"ok","data":{"node_id":"stub"}}
 {"status":"ok","data":{"ticket":"stub"}}
 "#;
@@ -251,13 +295,22 @@ mod tests {
             registry
                 .register_sub_provider("availability", peer.clone())
                 .await?;
+            community::start_collaboration_runtime_service(
+                data,
+                elastos_identity::derive_did(&device).0,
+                configuration,
+                None,
+                registry.clone(),
+                None,
+            )
+            .await?;
             Ok(())
         };
         let module = async |cid: String| {
             assert_eq!(cid, "selected");
             Ok(bridge)
         };
-        start_with(data, &registry, module, builtin).await?;
+        start_with(data, &registry, &device, module, builtin).await?;
         assert!(!called);
         assert_eq!(registry.sub_provider_schemes().await, ["peer"]);
         assert!(registry.carrier_invoker_registered().await);
@@ -277,12 +330,91 @@ mod tests {
         let detail = status["detail"].as_str().unwrap();
         assert!(detail.contains("Community is off"));
         std::fs::write(data.join("config.toml"), "")?;
-        start(data, &ProviderRegistry::new(), None, async {
-            called = true;
-            Ok(())
-        })
+        start(
+            data,
+            &Arc::new(ProviderRegistry::new()),
+            &device,
+            None,
+            async {
+                called = true;
+                Ok(())
+            },
+        )
         .await?;
         assert!(called);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn carrier_module_identity_is_stable_per_home_and_bundle() -> anyhow::Result<()> {
+        async fn init_key(data: &Path, cid: &str) -> anyhow::Result<Vec<u8>> {
+            use tokio::io::AsyncBufReadExt;
+            std::fs::write(
+                data.join("config.toml"),
+                format!("carrier_module = {cid:?}"),
+            )?;
+            let (child, writer) = tokio::io::duplex(512);
+            let reply = &br#"{"status":"ok","data":{"node_id":"stub"}}
+"#[..];
+            let registry = Arc::new(ProviderRegistry::new());
+            let module =
+                async move |_: String| Ok(Arc::new(ProviderBridge::from_io(reply, writer)));
+            let device = elastos_identity::load_or_create_device_key(data)?;
+            start_with(data, &registry, &device, module, async {
+                panic!("unexpected built-in")
+            })
+            .await?;
+            let mut line = String::new();
+            tokio::io::BufReader::new(child)
+                .read_line(&mut line)
+                .await?;
+            let request: Value = serde_json::from_str(&line)?;
+            assert_eq!(request["op"], "init_node");
+            let key = hex::decode(request["secret_key"].as_str().unwrap())?;
+            assert_eq!(key.len(), 32);
+            Ok(key)
+        }
+
+        let home = tempfile::tempdir()?;
+        let other = tempfile::tempdir()?;
+        let key = init_key(home.path(), "first").await?;
+        assert!(key == init_key(home.path(), "first").await?);
+        assert!(key != init_key(home.path(), "second").await?);
+        assert!(key != init_key(other.path(), "first").await?);
+        let device = elastos_identity::load_or_create_device_key(home.path())?;
+        assert!(key != *device);
+        assert!(key != elastos_identity::derive_did(&device).0.to_bytes());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn carrier_module_exit_withdraws_only_its_own_routes() -> anyhow::Result<()> {
+        let registry = Arc::new(ProviderRegistry::new());
+        let module = || {
+            Arc::new(ModuleCarrierInvoker(Arc::new(ProviderBridge::from_io(
+                tokio::io::empty(),
+                tokio::io::sink(),
+            ))))
+        };
+        let current = module();
+        registry
+            .register_sub_provider("peer", current.clone())
+            .await?;
+        registry.set_carrier_invoker(current.clone()).await;
+        let (sender, exit) = tokio::sync::watch::channel(None);
+        sender.send(Some(1))?;
+        let old = module();
+        watch_exit(
+            exit.clone(),
+            Arc::downgrade(&registry),
+            Arc::downgrade(&old),
+        )
+        .await;
+        assert_eq!(registry.sub_provider_schemes().await, ["peer"]);
+        assert!(registry.carrier_invoker_registered().await);
+        watch_exit(exit, Arc::downgrade(&registry), Arc::downgrade(&current)).await;
+        assert!(registry.sub_provider_schemes().await.is_empty());
+        assert!(!registry.carrier_invoker_registered().await);
         Ok(())
     }
 
