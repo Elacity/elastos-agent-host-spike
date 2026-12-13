@@ -178,6 +178,12 @@ pub(crate) fn resident_frame_routes(
         .route("/api/residents/frame", get(routes::resident_frame))
         .route("/api/residents/press", post(routes::resident_press))
         .route(
+            "/api/residents/frame/submit",
+            post(routes::resident_frame_submit).layer(axum::extract::DefaultBodyLimit::max(
+                routes::FRAME_SUBMIT_BODY_LIMIT,
+            )),
+        )
+        .route(
             "/api/residents/frame/press",
             post(routes::resident_frame_press).layer(axum::extract::DefaultBodyLimit::max(4096)),
         )

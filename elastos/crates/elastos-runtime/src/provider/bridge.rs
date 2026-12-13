@@ -6,11 +6,13 @@
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::pin::Pin;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 #[cfg(target_os = "macos")]
 use std::sync::Mutex as StdMutex;
+use std::task::{ready, Context, Poll};
 
 use elastos_common::ProviderAuthority;
 
@@ -167,6 +169,8 @@ pub struct BridgeTail {
     /// protocol shutdown was delivered on a childless bridge). Later
     /// shutdown() calls are idempotent no-ops.
     shutdown_completed: std::sync::atomic::AtomicBool,
+    /// A shutdown attempt makes worker pipe transfer terminal, even if cancelled.
+    shutdown_started: std::sync::atomic::AtomicBool,
     /// Provider transport has ended; retries only owe engine settlement.
     fork_reaped: std::sync::atomic::AtomicBool,
     /// Timeout applied to each shutdown settle stage (protocol request,
@@ -601,6 +605,55 @@ impl Confined {
     pub fn bridge(&self) -> &Arc<ProviderBridge> {
         &self.bridge
     }
+
+    /// Move a verified worker's pipes once into its duplex owner.
+    ///
+    /// Ready is verified by `spawn_path_allow` before it returns `Confined`.
+    /// The transfer has no suspension point. A shared bridge is refused so
+    /// the channel alone controls the lifetime of the existing child owner.
+    ///
+    /// ```compile_fail
+    /// use elastos_runtime::provider::bridge::Confined;
+    /// fn take_twice(worker: Confined) {
+    ///     let first = worker.into_worker_channel();
+    ///     let second = worker.into_worker_channel(); // worker was moved
+    /// }
+    /// ```
+    pub fn into_worker_channel(self) -> Result<WorkerChannel, BridgeError> {
+        let mut bridge = Arc::try_unwrap(self.bridge)
+            .map_err(|_| BridgeError::Refused("worker bridge is shared".into()))?;
+        if !bridge.worker
+            || *bridge.tail.shutdown_started.get_mut()
+            || *bridge.tail.shutdown_completed.get_mut()
+        {
+            return Err(BridgeError::Refused(
+                "channel requires a ready worker".into(),
+            ));
+        }
+        let io = Arc::get_mut(&mut bridge.io)
+            .ok_or_else(|| BridgeError::Refused("worker pipes are shared".into()))?
+            .get_mut();
+        let io = std::mem::replace(
+            io,
+            ProviderIo {
+                writer: Box::new(tokio::io::sink()),
+                reader: Box::new(tokio::io::empty()),
+            },
+        );
+        Ok(WorkerChannel {
+            io,
+            input_closed: false,
+            _owner: bridge,
+        })
+    }
+
+    /// Test launches build the bridge; production uses the confined entries.
+    #[cfg(test)]
+    fn from_ready_worker(bridge: ProviderBridge) -> Self {
+        Self {
+            bridge: Arc::new(bridge),
+        }
+    }
 }
 
 impl std::fmt::Debug for Confined {
@@ -634,6 +687,56 @@ impl ModuleCarrierBridge {
 
     pub async fn shutdown(&self) -> Result<(), BridgeError> {
         self.0.bridge().shutdown().await
+    }
+}
+
+/// One admitted worker's duplex channel. Tokio may split this value for a
+/// future pump; both halves then keep this owner alive. Dropping the channel
+/// closes both pipe ends and drops the bridge's existing child/reaper owner.
+/// Shutdown flushes and closes worker stdin while stdout remains readable.
+/// The channel has no cloning or second-take operation.
+pub struct WorkerChannel {
+    io: ProviderIo,
+    input_closed: bool,
+    _owner: ProviderBridge,
+}
+
+impl tokio::io::AsyncRead for WorkerChannel {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io.reader).poll_read(cx, buffer)
+    }
+}
+
+impl AsyncWrite for WorkerChannel {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        if self.input_closed {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "worker stdin is closed",
+            )));
+        }
+        Pin::new(&mut self.io.writer).poll_write(cx, bytes)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io.writer).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        // File::poll_shutdown only flushes a pipe. Settle buffered writes,
+        // then drop the write end so the worker sees EOF with the reader alive.
+        let result = ready!(Pin::new(&mut self.io.writer).poll_flush(cx));
+        self.io.writer = Box::new(tokio::io::sink());
+        self.input_closed = true;
+        Poll::Ready(result)
     }
 }
 
@@ -3030,6 +3133,8 @@ impl ProviderBridge {
 
     /// Deliver the protocol shutdown on the transport alone.
     async fn protocol_shutdown(&self) -> Result<(), BridgeError> {
+        self.shutdown_started
+            .store(true, std::sync::atomic::Ordering::Release);
         if self.worker {
             // Dropping the pipe writer sends EOF; File::shutdown alone keeps
             // its descriptor open and cannot deliver EOF to a native pipe.
@@ -3064,6 +3169,8 @@ impl ProviderBridge {
 
     /// Gracefully shut down the provider.
     pub async fn shutdown(&self) -> Result<(), BridgeError> {
+        self.shutdown_started
+            .store(true, std::sync::atomic::Ordering::Release);
         let _shutdown = self.shutdown_lock.lock().await;
         if self
             .shutdown_completed
@@ -6637,7 +6744,10 @@ int main(void) {
         stderr_report: &str,
     ) -> PathBuf {
         assert!(
-            matches!(mode, "ok" | "reject_init" | "hang" | "partial" | "oversize"),
+            matches!(
+                mode,
+                "ok" | "reject_init" | "hang" | "partial" | "oversize" | "network"
+            ),
             "unsupported confined probe mode: {mode}"
         );
         let source = root.join("confined-provider-probe.rs");
@@ -6667,98 +6777,54 @@ int main(void) {
         not(elastos_unsupported_os_check),
         any(target_os = "linux", target_os = "macos")
     ))]
-    #[tokio::test]
-    async fn carrier_child_opens_inet_and_cannot_open_af_unix() {
-        use std::os::unix::net::{UnixListener, UnixStream};
-
-        let temp = tempfile::tempdir_in("/tmp").unwrap();
-        let base = temp.path().canonicalize().unwrap();
-        // Keep the probe and launch independent of S3 so this test runs on S2.
-        let source = base.join("carrier_probe.rs");
-        let binary = base.join("carrier_probe");
-        fs::write(
-            &source,
-            r#"
-use std::net::UdpSocket;
-use std::os::unix::net::UnixStream;
-
-fn main() {
-    let mut lines = std::io::stdin().lines();
-    assert!(lines.next().unwrap().unwrap().contains("\"op\":\"init\""));
-    let base = std::path::Path::new(file!()).parent().unwrap();
-    let root = base.join("root");
-    let denied = std::io::ErrorKind::PermissionDenied;
-    let inet = UdpSocket::bind("127.0.0.1:0").is_ok();
-    let inet6 = UdpSocket::bind("[::1]:0").is_ok();
-    let unix =
-        UnixStream::connect(root.join("peer.sock")).is_err_and(|e| e.kind() == denied);
-    let outside =
-        std::fs::File::open(base.join("outside")).is_err_and(|e| e.kind() == denied);
-    std::fs::write(
-        root.join("result"),
-        format!("{inet} {inet6} {unix} {outside}"),
-    )
-    .unwrap();
-    println!("{{\"status\":\"ok\"}}");
-    assert!(lines.next().unwrap().unwrap().contains("\"op\":\"shutdown\""));
-    println!("{{\"status\":\"ok\"}}");
-}
-"#,
-        )
-        .unwrap();
-        let built = std::process::Command::new("rustc")
-            .args(["--edition", "2021", "-O"])
-            .arg(&source)
-            .arg("-o")
-            .arg(&binary)
-            .output()
-            .unwrap();
-        assert!(
-            built.status.success(),
-            "probe build failed: {}",
-            String::from_utf8_lossy(&built.stderr)
-        );
-        let root = base.join("root");
-        fs::create_dir(&root).unwrap();
-        fs::write(base.join("outside"), "private").unwrap();
-        let socket = root.join("peer.sock");
-        let listener = UnixListener::bind(&socket).unwrap();
-        UnixStream::connect(&socket).unwrap();
-        listener.accept().unwrap();
-        let authority = ProviderAuthority {
-            reason: "Carrier probe".into(),
-            capabilities: vec![],
-            audit_events: vec![],
-            rights: vec![],
-            engine_rights: vec![],
-        };
-        let child = ProviderBridge::spawn_confined(
-            "carrier-provider",
-            &authority,
-            &CheckedExecutable::for_test(&binary),
-            &root,
-            ProviderConfig::default(),
-        )
-        .await
-        .unwrap();
-        child.bridge().shutdown().await.unwrap();
-        let result = fs::read_to_string(root.join("result")).unwrap();
-        let flags: Vec<_> = result.split_whitespace().collect();
-        assert_eq!(flags[0], "true", "Carrier could not bind AF_INET");
-        assert_eq!(flags[1], "true", "Carrier could not bind AF_INET6");
-        assert_eq!(flags[2], "true", "Carrier must be refused AF_UNIX");
-        assert_eq!(
-            flags[3], "true",
-            "Carrier must be refused a read outside STORAGE_ROOT"
-        );
-    }
-
-    #[cfg(all(
-        not(elastos_unsupported_os_check),
-        any(target_os = "linux", target_os = "macos")
-    ))]
     mod carrier {
         use super::*;
+
+        fn authority() -> ProviderAuthority {
+            ProviderAuthority {
+                reason: "Carrier probe".into(),
+                capabilities: vec![],
+                audit_events: vec![],
+                rights: vec![],
+                engine_rights: vec![],
+            }
+        }
+
+        #[tokio::test]
+        async fn carrier_child_opens_inet_and_cannot_open_af_unix() {
+            use std::os::unix::net::{UnixListener, UnixStream};
+
+            let temp = tempfile::tempdir_in("/tmp").unwrap();
+            let base = temp.path().canonicalize().unwrap();
+            // Use the S2 launch API so the same probe can run against the file-only grant.
+            let binary = build_confined_probe(&base, Path::new(""), "network");
+            let root = base.join("root");
+            fs::create_dir(&root).unwrap();
+            fs::write(base.join("outside"), "private").unwrap();
+            let socket = root.join("peer.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            UnixStream::connect(&socket).unwrap();
+            listener.accept().unwrap();
+            let child = ProviderBridge::spawn_confined(
+                "carrier-provider",
+                &authority(),
+                &CheckedExecutable::for_test(&binary),
+                &root,
+                ProviderConfig::default(),
+            )
+            .await
+            .unwrap();
+            child.bridge().shutdown().await.unwrap();
+            let result = fs::read_to_string(root.join("result")).unwrap();
+            let flags: Vec<_> = result.split_whitespace().collect();
+            assert_eq!(flags[0], "true", "Carrier could not bind AF_INET");
+            assert_eq!(flags[1], "true", "Carrier could not bind AF_INET6");
+            assert_eq!(flags[2], "true", "Carrier must be refused AF_UNIX");
+            assert_eq!(
+                flags[3], "true",
+                "Carrier must be refused a read outside STORAGE_ROOT"
+            );
+        }
 
         async fn init(
             reader: impl AsyncBufRead + Send + Unpin + 'static,
@@ -6797,15 +6863,8 @@ fn main() {
 
         async fn launch(base: &Path, mode: &str) -> Result<ModuleCarrierBridge, BridgeError> {
             let binary = build_confined_probe(base, Path::new(""), mode);
-            let authority = ProviderAuthority {
-                reason: "Carrier probe".into(),
-                capabilities: vec![],
-                audit_events: vec![],
-                rights: vec![],
-                engine_rights: vec![],
-            };
             ModuleCarrierBridge::start(
-                &authority,
+                &authority(),
                 &CheckedExecutable::for_test(&binary),
                 &base.join("root"),
                 ProviderConfig::default(),

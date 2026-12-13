@@ -106,7 +106,20 @@ pub(super) fn program(
         if matches!(provider, RuntimeProviderId::Carrier)
             && admitted.rows().iter().any(|row| row.id == "carrier-network")
         {
-            code.extend(inet_socket_rule(arch));
+            // Linux on both architectures: AF_INET/AF_INET6, then STREAM/DGRAM.
+            // Ignore only SOCK_CLOEXEC and SOCK_NONBLOCK in the type.
+            code.extend([
+                jump(0x15, number("socket", arch).unwrap(), 0, 9),
+                stmt(0x20, 16), jump(0x15, 2, 1, 0), jump(0x15, 10, 0, 5),
+                stmt(0x20, 24), stmt(0x54, !(0x80000 | 0x800)),
+                jump(0x15, 1, 1, 0), jump(0x15, 2, 0, 1),
+                stmt(6, ALLOW), stmt(6, DENY),
+                // IPv6 bind: setsockopt(IPPROTO_IPV6, IPV6_V6ONLY) only.
+                jump(0x15, number("setsockopt", arch).unwrap(), 0, 6),
+                stmt(0x20, 24), jump(0x15, 41, 0, 3),
+                stmt(0x20, 32), jump(0x15, 26, 0, 1),
+                stmt(6, ALLOW), stmt(6, DENY),
+            ]);
         }
         // Localhost and object `remove_dir_all` pass the directory fd to
         // `fdopendir`. Chain keeps its own fcntl commands.
@@ -407,19 +420,6 @@ fn measured_argument_rules(arch: AuditArch) -> Vec<Instruction> {
     rules
 }
 
-/// Only AF_INET and AF_INET6. All other domains, including AF_UNIX and
-/// AF_NETLINK, return EACCES. Non-socket calls continue to the next rule.
-fn inet_socket_rule(arch: AuditArch) -> [Instruction; 6] {
-    [
-        jump(0x15, number("socket", arch).unwrap(), 0, 5),
-        stmt(0x20, 16),
-        jump(0x15, 2, 1, 0),
-        jump(0x15, 10, 0, 1),
-        stmt(6, ALLOW),
-        stmt(6, DENY),
-    ]
-}
-
 /// Chain argument tail. Allow-list entries win on the first match, so these
 /// names stay out of `measured_syscalls`. Pinned to reqwest 0.12.28, tokio
 /// 1.52.1, mio 1.2.0, hyper-util 0.1.20, and socket2 0.6.3
@@ -434,7 +434,15 @@ fn chain_argument_rules(arch: AuditArch) -> Vec<Instruction> {
     code.extend_from_slice(&measured[14..22]);
     code.extend_from_slice(&measured[33..42]);
     code.extend_from_slice(&measured[22..33]);
-    code.extend(inet_socket_rule(arch));
+    // socket: AF_INET and AF_INET6. AF_UNIX and AF_NETLINK stay denied.
+    code.extend([
+        jump(0x15, nr("socket"), 0, 5),
+        stmt(0x20, 16),
+        jump(0x15, 2, 1, 0),
+        jump(0x15, 10, 0, 1),
+        stmt(6, ALLOW),
+        stmt(6, DENY),
+    ]);
     // setsockopt: IP_RECVERR, IPV6_RECVERR, and IPV6_V6ONLY. Musl 1.2.5
     // `res_msend` sets IPV6_V6ONLY to 0 on an AF_INET6 UDP socket before bind.
     // TCP_NODELAY and SO_KEEPALIVE stay denied.
@@ -464,7 +472,7 @@ fn chain_argument_rules(arch: AuditArch) -> Vec<Instruction> {
     ]);
     // Musl 1.2.5 `res_msend` binds an ephemeral UDP socket (addrlen 16 or 28),
     // sends with MSG_NOSIGNAL to that same length, and receives with flags 0.
-    // listen, accept, and AF_UNIX stay denied. Chain uses its DNS argument checks.
+    // listen, accept, and AF_UNIX stay denied. These three are chain only.
     code.extend(chain_dns_rules(&nr));
     code.push(stmt(6, DENY));
     code
@@ -548,10 +556,21 @@ mod tests {
             let code = program(provider, &full, arch);
             let restricted = program(provider, &files, arch);
             let socket = number("socket", arch).unwrap();
-            for (domain, verdict) in [(2, ALLOW), (10, ALLOW), (1, DENY), (16, DENY), (17, DENY)] {
-                let args = [domain, 2, 0, 0, 0, 0];
-                assert_eq!(interpret(&code, socket, args, audit), verdict, "{arch:?} socket domain {domain}");
-                assert_eq!(interpret(&restricted, socket, args, audit), DENY);
+            for domain in [2, 10, 1, 16, 17] {
+                for flags in [0, 0x800, 0x80000, 0x80800] {
+                    for kind in [1, 2, 3 /* SOCK_RAW */, 5, 0x101] {
+                        let args = [domain, kind | flags, 0, 0, 0, 0];
+                        let want = if matches!(domain, 2 | 10) && matches!(kind, 1 | 2) { ALLOW } else { DENY };
+                        assert_eq!(interpret(&code, socket, args, audit), want, "{arch:?} socket {args:?}");
+                        assert_eq!(interpret(&restricted, socket, args, audit), DENY);
+                    }
+                }
+            }
+            let set = number("setsockopt", arch).unwrap();
+            for (level, option, want) in [(41, 26, ALLOW), (41, 25, DENY), (0, 11, DENY), (1, 26, DENY), (1, 2, DENY)] {
+                let args = [7, level, option, 0, 4, 0];
+                assert_eq!(interpret(&code, set, args, audit), want, "{arch:?} setsockopt {args:?}");
+                assert_eq!(interpret(&restricted, set, args, audit), DENY);
             }
             for name in ["bind", "connect", "listen", "accept4", "sendto", "recvfrom", "sendmsg", "recvmsg"] {
                 let nr = number(name, arch).unwrap();

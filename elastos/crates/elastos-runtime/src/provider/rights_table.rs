@@ -50,7 +50,7 @@ pub(super) static RIGHTS: &[RightRow] = &[
             "(allow network-bind (local ip))",
             "(allow network-inbound (local ip))",
         ],
-        // socket itself requires a domain check in seccomp_program.
+        // seccomp_program checks the arguments of socket and setsockopt.
         linux_syscalls: "bind connect listen accept4 sendto recvfrom sendmsg recvmsg",
     },
 ];
@@ -208,17 +208,10 @@ pub(super) fn for_provider(provider: RuntimeProviderId) -> Vec<&'static RightRow
 /// DID declares the two file rights that Carrier can request without networking.
 #[cfg(test)]
 pub(super) fn carrier_file_grant() -> super::rights::AdmittedRights {
-    let did: elastos_common::CapsuleManifest = serde_json::from_str(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../../capsules/did-provider/capsule.json"
-    )))
-    .unwrap();
-    super::rights::check_rights_against_runtime_templates(
-        RuntimeProviderId::Carrier,
-        &did.authority.unwrap(),
-        RIGHTS,
-    )
-    .unwrap()
+    use super::rights::check_rights_against_runtime_templates as admit;
+    let json = include_str!("../../../../../capsules/did-provider/capsule.json");
+    let did: elastos_common::CapsuleManifest = serde_json::from_str(json).unwrap();
+    admit(RuntimeProviderId::Carrier, &did.authority.unwrap(), RIGHTS).unwrap()
 }
 
 #[cfg(test)]
@@ -242,25 +235,16 @@ mod tests {
         assert!(!names.contains(&"socket"));
         #[cfg(not(elastos_unsupported_os_check))]
         {
-            let profile = super::super::macos_profile::render_macos_profile(provider, &admitted);
-            assert!(profile.lines().any(|line| line == "(deny network*)"));
-            let files = carrier_file_grant();
-            let file_profile = super::super::macos_profile::render_macos_profile(provider, &files);
-            assert!(file_profile.lines().any(|line| line == "(deny network*)"));
-            assert!(!file_profile.contains("(allow network"));
-            assert!(!file_profile.contains("(allow mach-"));
-            assert_eq!(
-                profile
-                    .strip_prefix(&file_profile)
-                    .expect("Carrier networking must preserve the file-only profile")
-                    .lines()
-                    .collect::<Vec<_>>(),
-                [
-                    "(allow network-outbound (remote ip))",
-                    "(allow network-bind (local ip))",
-                    "(allow network-inbound (local ip))",
-                ]
-            );
+            use super::super::macos_profile::render_macos_profile as render;
+            let files = render(provider, &carrier_file_grant());
+            assert!(files.lines().any(|line| line == "(deny network*)"));
+            assert!(!files.contains("(allow network"));
+            assert!(!files.contains("(allow mach-"));
+            assert_eq!(render(RuntimeProviderId::Did, &admitted), files);
+            let network = "(allow network-outbound (remote ip))\n\
+                           (allow network-bind (local ip))\n\
+                           (allow network-inbound (local ip))\n";
+            assert_eq!(render(provider, &admitted), files + network);
         }
     }
 
@@ -352,10 +336,8 @@ mod tests {
             RuntimeProviderId::Chain,
             RuntimeProviderId::Worker,
         ] {
-            assert!(
-                !provider.rights().contains(&"carrier-network"),
-                "{provider:?}"
-            );
+            let rights = provider.rights();
+            assert!(!rights.contains(&"carrier-network"), "{provider:?}");
             assert_eq!(
                 resolve(provider, &expanded)
                     .iter()
