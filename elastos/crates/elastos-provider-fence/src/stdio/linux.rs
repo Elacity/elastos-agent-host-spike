@@ -306,12 +306,26 @@ fn filter(writes: bool, role: &Role, supervisor: Option<i32>) -> Vec<libc::sock_
         // lifetime pipe. libuv uses a private socket pair for cancellation.
         for call in [
             libc::SYS_uname, // Node loads node:os through libuv's uv_os_uname.
+            // Node's mutex code calls pthread_getschedparam.
+            libc::SYS_sched_getparam,
+            libc::SYS_sched_getscheduler,
             libc::SYS_setsid,
             libc::SYS_getsockname,
             libc::SYS_getsockopt,
         ] {
             program.extend([bpf(0x15, 0, 1, call as u32), allow]);
         }
+        // Node checks both launch files with fs.existsSync before spawning
+        // the service. glibc uses access on x86_64 and faccessat on aarch64.
+        #[cfg(target_arch = "x86_64")]
+        push_when_arg_is(
+            &mut program,
+            libc::SYS_access,
+            24,
+            &[libc::F_OK as u32],
+            deny,
+            allow,
+        );
         push_socket_domain(
             &mut program,
             libc::SYS_socketpair,
@@ -1495,6 +1509,7 @@ mod tests {
             assert!(allows(libc::SYS_fcntl, [3, libc::F_SETFD as u32, 0]));
             assert!(!allows(libc::SYS_fcntl, [3, libc::F_SETOWN as u32, 0]));
             for call in [libc::SYS_faccessat, libc::SYS_faccessat2] {
+                assert!(allows(call, [0, 1, libc::F_OK as u32]));
                 assert!(allows(call, [0, 0, libc::X_OK as u32]));
                 assert_eq!(allows(call, [0, 0, libc::R_OK as u32]), !shell);
             }
@@ -1515,6 +1530,25 @@ mod tests {
             assert!(!allows(libc::SYS_socket, pair));
             assert_eq!(allows(libc::SYS_setsid, [0; 3]), browser);
             assert_eq!(allows(libc::SYS_uname, [0; 3]), browser);
+            #[cfg(target_arch = "x86_64")]
+            {
+                assert_eq!(allows(libc::SYS_access, [1, libc::F_OK as u32, 0]), browser);
+                for mode in [libc::R_OK, libc::W_OK, libc::X_OK] {
+                    assert!(!allows(libc::SYS_access, [1, mode as u32, 0]));
+                }
+            }
+            for call in [libc::SYS_sched_getparam, libc::SYS_sched_getscheduler] {
+                assert_eq!(allows(call, [0; 3]), browser, "syscall {call}");
+            }
+            for call in [
+                libc::SYS_sched_setparam,
+                libc::SYS_sched_setscheduler,
+                libc::SYS_sched_setattr,
+                libc::SYS_sched_setaffinity,
+                libc::SYS_setpriority,
+            ] {
+                assert!(!allows(call, [0; 3]), "syscall {call}");
+            }
             assert_eq!(
                 allows(libc::SYS_ioctl, [3, libc::FIONBIO as u32, 0]),
                 browser
