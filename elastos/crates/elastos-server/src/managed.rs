@@ -79,3 +79,49 @@ impl StartupResult {
         Ok(did)
     }
 }
+
+/// The launcher fixes the profile. Home can confirm it but cannot name a binary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LocalhostProfile {
+    NoHelper,
+    CheckedHelper,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckLocalhost {
+    pub home: Peer,
+    pub profile: LocalhostProfile,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalhostChecking {
+    pub runtime: Peer,
+    pub did: String,
+    pub helper_cid: Option<String>,
+}
+
+impl LocalhostChecking {
+    pub fn verify(
+        self,
+        expected: Peer,
+        profile: LocalhostProfile,
+    ) -> Result<(AdmittedIdentity, Option<String>)> {
+        let identity = StartupResult::Identity {
+            runtime: self.runtime,
+            did: self.did,
+        }
+        .admitted_identity(expected)?;
+        match (profile, self.helper_cid.as_deref()) {
+            (LocalhostProfile::NoHelper, None) => {}
+            (LocalhostProfile::CheckedHelper, Some(cid))
+                if cid
+                    .strip_prefix("sha256:")
+                    .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())) => {
+            }
+            _ => anyhow::bail!("wrong localhost selection"),
+        }
+        Ok((identity, self.helper_cid))
+    }
+}
