@@ -10,7 +10,10 @@ use tokio::{
     time::{sleep_until, timeout_at, Instant},
 };
 
+mod bus;
+
 pub(crate) struct Resident {
+    pub bus: Option<bus::Endpoint>,
     pub manifest: CapsuleManifest,
     pub ready: oneshot::Sender<()>,
     pub stop: oneshot::Receiver<Instant>,
@@ -30,17 +33,6 @@ pub(crate) enum TestStop {
 }
 
 const SECOND: Duration = Duration::from_secs(1);
-async fn send(io: &mut (impl AsyncWrite + Unpin), frame: &[u8], end: Instant) -> Result<()> {
-    let until = end.min(Instant::now() + 5 * SECOND);
-    timeout_at(until, async {
-        io.write_all(frame).await?;
-        io.flush().await
-    })
-    .await??;
-    ensure!(Instant::now() < until, "late worker write");
-    Ok(())
-}
-
 pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
     io: &mut T,
     signal_kill: impl Fn(&mut T),
@@ -50,22 +42,14 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
 ) -> Result<Outcome> {
     let v2 = request.manifest.bus_contract.as_deref() == Some(ELASTOS_BUS_V2_CONTRACT);
     let start = Instant::now() + 30 * SECOND;
-    let mut frame = Vec::new();
-    let chunks = loaded.total.div_ceil(MAX_CHUNK_BYTES as u64);
-    let mut run = loaded.write_run(&mut frame, chunks, &request.manifest)?;
-    tokio::select! {
-        biased;
-        _ = &mut request.stop => return Ok(Outcome::Stopped),
-        result = send(io, &frame, start) => result?,
-    }
-    #[cfg(test)]
-    if let Some(sent) = request.run_sent {
-        let _ = sent.send(());
-    }
+    let mut pump = bus::Pump::new(loaded, &mut request)?;
+    let (mut input, mut output) = tokio::io::split(&mut *io);
+    let mut starting = true;
     let mut ready = Some(request.ready);
     let (mut deadline, mut force) = (Some(start), None);
     let (mut status, mut eof, mut ended) = (None, false, None);
     let mut controlled = false;
+    let mut stop_sent = false;
     let mut escalated = false;
 
     // read() is cancellation safe. Keep the cursor and the first-byte timer
@@ -79,12 +63,14 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
         // A frame deadline can coincide with grace. Signal first on a tie,
         // without extending the deadline for confirmation.
         let grace = force.filter(|_| !terminal);
-        let wake = limit.into_iter().chain(grace).min();
+        let wake = limit.into_iter().chain(pump.until).chain(grace).min();
         if wake.is_some_and(|t| Instant::now() >= t) {
             ensure!(wake == grace, "worker timeout");
             // Closing stdin here would race SIGKILL with the worker's EOF exit.
             request.order.observe_process_exit();
-            signal_kill(io);
+            pump.close();
+            signal_kill(input.unsplit(output));
+            (input, output) = tokio::io::split(&mut *io);
             let end = deadline.unwrap();
             status = *timeout_at(end, exit.wait_for(Option::is_some)).await??;
             ensure!(Instant::now() < end, "unconfirmed worker stop");
@@ -100,10 +86,44 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
                 status = word?;
                 request.order.observe_process_exit();
             }
-            n = io.read(&mut buf[pos..]), if !eof => {
+            stop = &mut request.stop, if !terminal && !controlled => {
+                let at = stop.context("worker owner left")?;
+                if starting { return Ok(Outcome::Stopped); }
+                controlled = true;
+                #[cfg(test)]
+                if request.mode == TestStop::LoseWorker {
+                    pump.close();
+                    signal_kill(input.unsplit(output));
+                    (input, output) = tokio::io::split(&mut *io);
+                    deadline = Some(Instant::now() + 2 * SECOND);
+                    continue;
+                }
+                let end = (at + 2 * SECOND).min(limit.unwrap_or(at + 2 * SECOND));
+                deadline = Some(end);
+                let grace = at + SECOND;
+                force = Some(grace);
+                pump.stop()?;
+                #[cfg(test)]
+                if request.mode == TestStop::Stall {
+                    // The installed worker waits for the last byte past the grace period.
+                    pump.frame.pop();
+                }
+            }
+            progress = pump.poll_output(&mut output), if !terminal => {
+                progress?;
+                stop_sent |= force.is_some() && pump.until.is_none();
+                if starting && pump.until.is_none() {
+                    starting = false;
+                    #[cfg(test)]
+                    if let Some(sent) = request.run_sent.take() { let _ = sent.send(()); }
+                }
+                pump.complete()?;
+            }
+            n = input.read(&mut buf[pos..]), if !eof => {
                 let n = n?;
                 if n == 0 {
                     request.order.observe_exit();
+                    pump.close();
                     eof = true;
                     let drain = Instant::now() + 2 * SECOND;
                     deadline = Some(limit.unwrap_or(drain).min(drain));
@@ -120,9 +140,10 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
                     buf = vec![0; body_length(buf.try_into().unwrap())?];
                     continue;
                 }
-                partial = None;
-                let event = run.receive(&buf)?;
+                ensure!(!starting, "worker output before Run");
+                let event = pump.admit(&buf, &mut partial)?;
                 buf.resize(4, 0);
+                let Some(event) = event else { continue };
                 match event {
                     Event::GuestReady if force.is_none() => {
                         if !terminal { deadline = None; }
@@ -130,35 +151,17 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
                     }
                     Event::GuestReady => {}
                     Event::Ended(result) => {
+                        if matches!(result, Outcome::Stopped | Outcome::StopDeadline) {
+                            ensure!(stop_sent, "worker acknowledged an unwritten Stop");
+                        }
                         request.order.observe_worker_end(result);
                         ended = Some(result);
                     }
                 }
             }
-            stop = &mut request.stop, if !terminal && !controlled => {
-                controlled = true;
-                #[cfg(test)]
-                if request.mode == TestStop::LoseWorker {
-                    signal_kill(io);
-                    deadline = Some(Instant::now() + 2 * SECOND);
-                    continue;
-                }
-                let at = stop.unwrap_or_else(|_| Instant::now());
-                let end = (at + 2 * SECOND).min(limit.unwrap_or(at + 2 * SECOND));
-                deadline = Some(end);
-                let grace = at + SECOND;
-                force = Some(grace);
-                frame.clear();
-                run.write_stop(&mut frame)?;
-                #[cfg(test)]
-                if request.mode == TestStop::Stall {
-                    // The installed worker waits for the last byte past the grace period.
-                    frame.pop();
-                }
-                send(io, &frame, grace.min(end)).await?;
-            }
         }
         if !terminal && (status.is_some() || ended.is_some()) {
+            pump.close();
             let drain = Instant::now() + 2 * SECOND;
             deadline = Some(deadline.unwrap_or(drain).min(drain));
         }

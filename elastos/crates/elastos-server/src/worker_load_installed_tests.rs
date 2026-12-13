@@ -362,6 +362,7 @@ async fn installed_provider_owns_the_resident_child() -> anyhow::Result<()> {
         let handle = provider
             .register_worker(manifest.clone(), move |ready, stop, order| async move {
                 let request = crate::worker_resident::Resident {
+                    bus: None,
                     manifest,
                     ready,
                     stop,

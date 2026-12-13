@@ -54,6 +54,7 @@ struct State {
     events: u64,
     open: BTreeMap<u64, Method>,
     pending: Option<Part>,
+    staged: Option<u64>,
 }
 
 fn next(last: u64) -> Result<u64, WireError> {
@@ -75,6 +76,7 @@ impl BusSession {
             events: 0,
             open: BTreeMap::new(),
             pending: None,
+            staged: None,
         }))
     }
 
@@ -82,10 +84,40 @@ impl BusSession {
         Ok(self.0.as_ref().ok_or(WireError::Field("closed"))?.bus)
     }
 
+    pub fn assembling(&self) -> bool {
+        self.0.as_ref().is_some_and(|s| s.pending.is_some())
+    }
+
+    /// Reserve the call slot and sequence until Home commits the reply.
+    /// Only an entirely unwritten reply may be replaced by Stop.
+    pub fn stage_reply(
+        &mut self,
+        out: &mut Vec<u8>,
+        id: u64,
+        reply: Reply,
+    ) -> Result<(), WireError> {
+        let seq = self.0.as_ref().ok_or(WireError::Field("closed"))?.sent;
+        self.send(out, Outbound::Reply(id, reply))?;
+        self.0.as_mut().unwrap().staged = Some(seq);
+        Ok(())
+    }
+
+    pub fn reply_sent(&mut self) {
+        if let Some(s) = self.0.as_mut().filter(|s| !s.stopped) {
+            s.staged = None;
+        }
+    }
+
     /// Write the complete message and return its data ID, if any. Every error,
     /// including a partial write, consumes the endpoint.
     pub fn send(&mut self, out: &mut impl Write, msg: Outbound) -> Result<Option<u64>, WireError> {
         let mut s = self.0.take().ok_or(WireError::Field("closed"))?;
+        if let Some(previous) = s.staged {
+            if !matches!(msg, Outbound::Stop) {
+                return Err(WireError::Field("pending reply"));
+            }
+            s.sent = previous;
+        }
         let message = match msg {
             Outbound::Control(e) => Message::Control(e),
             Outbound::Stop => Message::Stop,
@@ -155,12 +187,13 @@ impl BusSession {
 impl State {
     fn check_data(&self, home: bool, op: &str, id: u64) -> Result<(), WireError> {
         let limit = if self.bus == 1 { 1 } else { 4 };
+        let occupied = self.open.len() + usize::from(self.staged.is_some());
         let crossing = self.home && !home;
         if !self.ready || (self.stopped && !crossing) {
             return Err(WireError::Field("bus phase"));
         }
         match (home, op) {
-            (false, "call") if id == next(self.calls)? && self.open.len() < limit => Ok(()),
+            (false, "call") if id == next(self.calls)? && occupied < limit => Ok(()),
             (true, "reply") if self.open.contains_key(&id) => Ok(()),
             (true, "event") if self.bus == 2 && id == next(self.events)? => Ok(()),
             _ => Err(WireError::Field("bus data")),

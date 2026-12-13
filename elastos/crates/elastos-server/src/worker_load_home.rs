@@ -272,6 +272,7 @@ pub(super) fn request(
     let (control, stop) = oneshot::channel();
     let manifest = serde_json::from_slice(json)?;
     let run = Resident {
+        bus: None,
         manifest,
         ready,
         stop,
