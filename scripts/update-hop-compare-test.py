@@ -2391,9 +2391,11 @@ class CliFixtureTests(unittest.TestCase):
         self.assertEqual(manifest["target_version"], "3.0.0")
         self.assertEqual(manifest["next"]["version"], "3.0.1")
         config = observer.cli_json(generated / "fixture.json")
-        for fault in ("missing", "manifest", "build"):
+        for fault in ("signed head", "missing", "manifest", "build"):
             changed = copy.deepcopy(manifest)
-            if fault == "build":
+            if fault == "signed head":
+                changed["publications"]["unsigned-rollback"]["head"] = manifest["publications"]["old"]["head"]
+            elif fault == "build":
                 path = generated / manifest["build"]
                 observer.write(path, {**observer.cli_json(path), "target_version": "2.0.3"})
                 changed["files"][manifest["build"]].update(sha256=observer.digest(path), bytes=path.stat().st_size)
@@ -2405,7 +2407,7 @@ class CliFixtureTests(unittest.TestCase):
             sha = config["immutable"]["sha256"] = observer.digest(generated / "manifest.json")
             with self.subTest(fault=fault), patch.dict(observer.os.environ, {
                     "ELASTOS_CI_FIXTURE_MANIFEST_SHA256": sha, "ELASTOS_CI_FIXTURE_REFERENCE": ""}), \
-                    self.assertRaisesRegex(ValueError, "target version"):
+                    self.assertRaisesRegex(ValueError, "unsigned rollback" if fault == "signed head" else "target version"):
                 observer.cli_admit(config)
 
     def assert_generated_signed_fixture(self, local_rehearsal=None, foreign_build=False, metadata=False, target_version=None):
@@ -2505,7 +2507,7 @@ class CliFixtureTests(unittest.TestCase):
         self.assertFalse((generated / "generator").exists())
         generated_manifest = observer.cli_json(generated / "manifest.json")
         for phase, publication in generated_manifest["publications"].items():
-            if phase == "old":
+            if phase in ("old", "unsigned-rollback"):
                 continue
             release = observer.cli_json(generated / publication["release"])
             components = observer.cli_json(generated / publication["components"])
@@ -2547,7 +2549,20 @@ class CliFixtureTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     observer.cli_admit_model_fixture(generated, changed)
         catalogue_path.write_bytes(original_catalogue)
-        self.assertEqual(set(generated_manifest["publications"]), {*observer.CLI_PHASES, observer.CLI_SYSTEM_PHASE})
+        self.assertEqual(set(generated_manifest["publications"]), {*observer.CLI_PHASES, observer.CLI_SYSTEM_PHASE, "unsigned-rollback"})
+        unsigned = generated_manifest["publications"]["unsigned-rollback"]
+        pinned = generated_manifest["publications"]["old"]
+        for key in ("head", "release"):
+            envelope = observer.cli_json(generated / unsigned[key])
+            self.assertEqual(set(envelope), {"payload"})
+            self.assertEqual(envelope["payload"]["version"], old)
+            cid = generated_manifest["files"][unsigned[key]]["cid"]
+            self.assertEqual(generated_manifest["holder"]["content"][cid], unsigned[key])
+            observer.cli_metadata_cid(cid, (generated / unsigned[key]).read_bytes())
+        self.assertEqual(observer.cli_json(generated / unsigned["release"])["payload"],
+                         observer.cli_json(generated / pinned["release"])["payload"])
+        self.assertFalse(observer.cli_release_binds_holder(generated, generated_manifest, "unsigned-rollback",
+                         observer.digest(generated / pinned["binary"]), observer.digest(generated / pinned["components"])))
         components = observer.cli_json(generated / generated_manifest["publications"]["new"]["components"])
         qualified = observer.cli_json(support / "components.json")
         if metadata:
@@ -3070,12 +3085,30 @@ class CliFixtureTests(unittest.TestCase):
                                           "next-updated": {"current_version": following}}},
                     "undo": {"status": "passed", "version": new, "from": following,
                              "refused_plain_update": {"exit": 1}, "rollback": {"exit": 0},
+                             "refused_unsigned_rollback": {"exit": 1, "timed_out": False, "version": pinned,
+                                 "boundary": "Missing signer_did in envelope",
+                                 "release_files_unchanged": True, "home_kept": True},
                              "refused_pre_records": {"exit": 1, "timed_out": False, "version": pinned,
                                  "boundary": "update required: this Home's release predates signed capsule records",
                                  "release_files_unchanged": True, "home_kept": True}}}}},
                           "m2-discovery": {"checks": {**json.loads(json.dumps(refusals)), observer.CLI_INSTALLER_CASE: {"status": "passed"},
                                                       observer.CLI_UBUNTU_CASE: {"status": "passed", "home": {"authenticated_health": True},
                                                                                  "update": {"from": new, "to": following}}}}}}
+
+    def test_check_result_requires_unsigned_rollback_refusal_after_cutover(self):
+        result = self.hop_result("2.0.2", "3.0.0", "3.0.1")
+        result["target_version"] = "3.0.0"
+        self.assertEqual(observer.cli_check_result(result, "x86_64-linux")["status"], "passed")
+        for change in (None, {"exit": 0}, {"exit": True}, {"timed_out": True}, {"version": "3.0.0"},
+                       {"boundary": "busy"}, {"release_files_unchanged": False}, {"home_kept": False}):
+            changed = copy.deepcopy(result)
+            undo = changed["paths"]["m1-install"]["checks"]["initial-home"]["undo"]
+            if change is None:
+                del undo["refused_unsigned_rollback"]
+            else:
+                undo["refused_unsigned_rollback"].update(change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                observer.cli_check_result(changed, "x86_64-linux")
 
     def test_v3_target_selects_the_first_hop_and_checks_both_versions(self):
         with patch.dict(observer.os.environ, {"ELASTOS_UPDATE_HOP_TARGET_VERSION": "3.0.0"}):
@@ -3112,7 +3145,7 @@ class CliFixtureTests(unittest.TestCase):
         self.assertEqual((verdict["from"], verdict["to"], verdict["next"]), ("0.8.0-alpha.8", "0.8.0-alpha.9", "0.8.0-alpha.10"))
         self.assertEqual((verdict["cli_installer_required"], verdict["system_installer_required"]), (observer.CLI_INSTALLER_CASE,) * 2)
         self.assertEqual(verdict["undo"], {"version": "0.8.0-alpha.9", "plain_update_refused": True,
-                                          "pre_records_rollback_refused": "0.8.0-alpha.8"})
+                                          "pre_records_rollback_refused": "0.8.0-alpha.8", "unsigned_rollback_refused": "0.8.0-alpha.8"})
         # From 0.8.0-alpha.7 on, a published System installs changed support (#246), by version
         # precedence rather than text; an older pin cannot pass the journey at all.
         for pinned, new, following, installs in (("0.8.0-alpha.7", "0.8.0-alpha.8", "0.8.0-alpha.9", True),
