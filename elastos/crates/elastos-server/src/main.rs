@@ -426,11 +426,16 @@ enum Commands {
         port: Option<u16>,
     },
 
-    /// Launch a packaged capsule by name
+    /// Launch a packaged capsule by name or build a Bus v2 capsule
+    #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
     Capsule {
+        #[command(subcommand)]
+        command: Option<CapsuleSubcommand>,
+
         /// Name of an installed elastos.component/v1 WASM or microVM capsule. Home apps
         /// open through Home and native providers start on demand; neither runs here.
-        name: String,
+        #[arg(required = true)]
+        name: Option<String>,
 
         /// JSON object passed to the capsule as its config (for example: '{"key":"value"}')
         #[arg(long)]
@@ -662,6 +667,24 @@ enum Commands {
         /// Repair an invalid installed version with a verified same or newer release
         #[arg(long)]
         force: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum CapsuleSubcommand {
+    /// Build a Bus v2 capsule in place and print its component checksum
+    Build {
+        /// Capsule directory
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+
+        /// Reserved for bundle output. The component is written in place.
+        #[arg(long)]
+        out: Option<PathBuf>,
+
+        /// Reserved for JSON output. The builder prints a checksum and path.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -1745,13 +1768,20 @@ async fn run() -> anyhow::Result<()> {
         }
 
         Commands::Capsule {
+            command,
             name,
             config,
             lifecycle,
             interactive,
-        } => {
-            return capsule_cmd::run_capsule(name, config, lifecycle, interactive).await;
-        }
+        } => match command {
+            Some(CapsuleSubcommand::Build { dir, out, json }) => {
+                build_cmd::run_with_options(build_cmd::BuildOptions { dir, out, json })?;
+            }
+            None => {
+                let name = name.ok_or_else(|| anyhow::anyhow!("a capsule name is required"))?;
+                return capsule_cmd::run_capsule(name, config, lifecycle, interactive).await;
+            }
+        },
 
         Commands::Setup {
             browser,
@@ -2620,6 +2650,63 @@ mod tests {
             assert!(parsed(alone).is_ok(), "{alone:?}");
         }
         assert!(parsed(&["elastos", "run"]).is_err());
+    }
+
+    #[test]
+    fn capsule_build_cli_parses_and_preserves_legacy_capsule_launch() {
+        use clap::{error::ErrorKind, CommandFactory, Parser};
+        use std::path::{Path, PathBuf};
+
+        let parsed = |args: &[&str]| super::Cli::try_parse_from(args);
+        let build = [
+            "elastos",
+            "capsule",
+            "build",
+            "capsules/hello",
+            "--out",
+            "out-bundle",
+            "--json",
+        ];
+        assert!(parsed(&build).is_ok());
+
+        // Check both settings before Clap infers subcommand_negates_reqs from
+        // args_conflicts_with_subcommands when it builds the parser.
+        let cli = super::Cli::command();
+        let capsule = cli.find_subcommand("capsule").unwrap();
+        assert!(capsule.is_args_conflicts_with_subcommands_set());
+        assert!(capsule.is_subcommand_negates_reqs_set());
+
+        for (args, dir, out, json) in [
+            (&build[..], "capsules/hello", Some("out-bundle"), true),
+            (&build[..3], ".", None, false),
+        ] {
+            let matches = cli.clone().try_get_matches_from(args).unwrap();
+            let capsule = matches.subcommand_matches("capsule").unwrap();
+            let build = capsule.subcommand_matches("build").unwrap();
+            assert_eq!(build.get_one::<PathBuf>("dir").unwrap(), Path::new(dir));
+            assert_eq!(
+                build.get_one::<PathBuf>("out").map(PathBuf::as_path),
+                out.map(Path::new)
+            );
+            assert_eq!(build.get_flag("json"), json);
+        }
+
+        let launch = ["elastos", "capsule", "chat", "--lifecycle", "interactive"];
+        assert!(matches!(
+            parsed(&launch).unwrap().command,
+            Some(super::Commands::Capsule { lifecycle, .. }) if lifecycle == "interactive"
+        ));
+        let matches = cli.try_get_matches_from(launch).unwrap();
+        let capsule = matches.subcommand_matches("capsule").unwrap();
+        assert!(capsule.subcommand().is_none());
+        assert_eq!(capsule.get_one::<String>("name").unwrap(), "chat");
+        let error = parsed(&["elastos", "capsule", "chat", "--agent-id", "person:local:x"])
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), ErrorKind::UnknownArgument);
+        assert!(parsed(&["elastos", "capsule"]).is_err());
+        assert!(parsed(&["elastos", "capsule", "chat", "build"]).is_err());
+        assert!(parsed(&["elastos", "capsule", "build", "--hermetic"]).is_err());
     }
 
     /// G2 (r2/r3): the `run` and `capsule` parsers take no principal

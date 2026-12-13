@@ -1,4 +1,4 @@
-//! `elastos build-capsule`: build a Bus v2 capsule without a Runtime checkout.
+//! `elastos capsule build` and `elastos build-capsule` build a Bus v2 capsule in place.
 
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -14,7 +14,27 @@ const WIT_FILE: &str = "wit/elastos-bus-v2.wit";
 const BUS_V2_WIT: &[u8] = include_bytes!("../../../wit-bus-v2/elastos-bus-v2.wit");
 const TARGET: &str = "wasm32-unknown-unknown";
 
+pub struct BuildOptions {
+    pub dir: PathBuf,
+    pub out: Option<PathBuf>,
+    pub json: bool,
+}
+
 pub fn run(dir: PathBuf) -> anyhow::Result<()> {
+    run_with_options(BuildOptions {
+        dir,
+        out: None,
+        json: false,
+    })
+}
+
+pub fn run_with_options(options: BuildOptions) -> anyhow::Result<()> {
+    // Both commands use the in-place builder until bundle output is available.
+    let BuildOptions {
+        dir,
+        out: _out,
+        json: _json,
+    } = options;
     let dir = dir.canonicalize()?;
     let entry = checked_entry(&dir)?;
     contained_output(&dir, &entry)?;
