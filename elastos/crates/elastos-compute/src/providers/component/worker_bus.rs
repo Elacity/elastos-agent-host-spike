@@ -66,6 +66,9 @@ impl WorkerPort {
 
 impl ComponentState {
     pub(super) fn worker_call(&mut self, call: Call) -> Result<Reply, BusError> {
+        // A send error consumes the session. Reject invalid guest input before taking the slot.
+        call.validate()
+            .map_err(|_| bus_error("invalid", "call exceeds Bus payload limits"))?;
         let asked = Instant::now();
         let reply = self.port.as_ref().expect("worker port").call(call);
         self.in_bus += asked.elapsed();
@@ -148,4 +151,84 @@ fn worker_identity_opens_at_ready_and_reads_once() {
     port.open();
     assert_eq!(state.context().unwrap().session, "live");
     assert_eq!(state.context().unwrap().capsule, "guest");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::elastos::bus::{
+        capabilities::Host as _,
+        providers::Host as _,
+        types::{CapabilityRequest, InvokeRequest},
+    };
+    use super::*;
+    use elastos_common::worker_load::bus::MAX_PAYLOAD;
+    use std::sync::{Arc, Weak};
+
+    fn worker_with_error(code: Code) -> ComponentState {
+        let reply = Mutex::new(Some(Reply::Error {
+            code,
+            message: "from Home".into(),
+        }));
+        let port = Arc::new_cyclic(|weak: &Weak<WorkerPort>| {
+            let weak = weak.clone();
+            WorkerPort::new(move |_| {
+                let reply = reply.lock().unwrap().take().expect("only one dispatch");
+                weak.upgrade().unwrap().complete(reply).is_ok()
+            })
+        });
+        port.open();
+        let mut state = ComponentState::new(None, String::new(), None);
+        state.port = Some(port);
+        state
+    }
+
+    fn request(reason: String) -> CapabilityRequest {
+        CapabilityRequest {
+            resource: "offers".into(),
+            actions: vec!["read".into()],
+            reason,
+        }
+    }
+
+    #[test]
+    fn oversized_request_returns_invalid_before_dispatch() {
+        let mut state = worker_with_error(Code::Denied);
+        let result = state.request(request("x".repeat(MAX_PAYLOAD + 1))).unwrap();
+        assert!(matches!(result, Err(BusError::Invalid(_))));
+        let next = state.request(request("read offers".into())).unwrap();
+        assert!(matches!(next, Err(BusError::Denied(_))));
+    }
+
+    #[test]
+    fn deep_invoke_returns_invalid_before_dispatch() {
+        let mut state = worker_with_error(Code::Denied);
+        // The call, body object and scalar occupy three levels.
+        let invoke = |arrays| InvokeRequest {
+            resource: "offers".into(),
+            operation: "read".into(),
+            grant: Some("grant".into()),
+            body: format!(r#"{{"x":{}0{}}}"#, "[".repeat(arrays), "]".repeat(arrays)).into_bytes(),
+        };
+        let result = state.invoke(invoke(30)).unwrap();
+        assert!(matches!(result, Err(BusError::Invalid(_))));
+        let next = state.invoke(invoke(29)).unwrap();
+        assert!(matches!(next, Err(BusError::Denied(_))));
+    }
+
+    #[test]
+    fn worker_call_translates_error_replies() {
+        let error = |code| {
+            worker_with_error(code)
+                .request(request("read offers".into()))
+                .unwrap()
+                .unwrap_err()
+        };
+        assert!(matches!(error(Code::Denied), BusError::Denied(m) if m == "from Home"));
+        assert!(matches!(error(Code::Invalid), BusError::Invalid(m) if m == "from Home"));
+        assert!(matches!(error(Code::Conflict), BusError::Invalid(m) if m == "from Home"));
+        assert!(matches!(error(Code::NotFound), BusError::NotFound(m) if m == "from Home"));
+        assert!(matches!(error(Code::Unavailable), BusError::Unavailable(m) if m == "from Home"));
+        assert!(matches!(error(Code::Timeout), BusError::Timeout(m) if m == "from Home"));
+        assert!(matches!(error(Code::Internal), BusError::Internal(m) if m == "from Home"));
+    }
 }
