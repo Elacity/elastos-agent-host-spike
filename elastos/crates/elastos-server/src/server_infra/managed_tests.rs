@@ -793,6 +793,12 @@ fn matching_marker_cannot_repair_missing_roots_or_bypass_auth() {
     }
     let (next, _home) = request_startup(root, &did);
     let prepared = next.prepare("fixture").unwrap();
+    // With prototype agents, the spend audit can create Auth during prepare.
+    // Start the second check with both Local and Auth absent.
+    let auth_dir = root.join("ElastOS/System/Auth");
+    if cfg!(feature = "prototype-agents") && auth_dir.try_exists().unwrap() {
+        fs::rename(&auth_dir, runtime.path().join("prepared-auth")).unwrap();
+    }
     fs::remove_dir(root.join("Local")).unwrap();
     assert!(prepared.serve_identity().is_err());
     assert!(!root.join("Local").try_exists().unwrap());
@@ -1520,15 +1526,38 @@ const VERIFY_FAILED: &str = "Runtime could not verify local app files. Restore t
 
 const START_PROBE: &str = "server_infra::managed_tests::home_start_probe";
 
-// Like the full-server fence fixture, sign a native stdio helper. The child
-// itself records its parent and reads the original file after Init.
+// Like the full-server fence fixture, sign a native stdio helper. Record
+// ownership during Init and read the original file after Init.
 pub(super) fn start_install(root: &Path) -> String {
     let did = readable_install(root);
     let binary = root.join("bin/localhost-provider");
     let source = root.join("probe.rs");
-    fs::write(&source, r#"
+    fs::write(
+        &source,
+        r#"
 use std::{fs, io::{self, BufRead, Write}};
-extern "C" { fn getppid() -> i32; }
+#[cfg(not(target_os = "linux"))]
+fn record_spawn(mut log: fs::File) {
+    extern "C" { fn getppid() -> i32; }
+    writeln!(log, "{} {}", std::process::id(), unsafe { getppid() }).unwrap();
+}
+#[cfg(target_os = "linux")]
+fn record_spawn(mut log: fs::File) {
+    // Localhost has readlink but neither getpid nor getppid. Keep the helper
+    // alive until the test appends the kernel's PPid to the same file.
+    extern "C" { fn poll(fds: *mut std::ffi::c_void, count: usize, timeout: i32) -> i32; }
+    let pid = fs::read_link("/proc/self").unwrap();
+    let pid = pid.to_str().unwrap().parse::<u32>().unwrap();
+    let line = format!("{pid}\n");
+    log.write_all(line.as_bytes()).unwrap();
+    for _ in 0..2000 {
+        if log.metadata().unwrap().len() > line.len() as u64 {
+            return;
+        }
+        unsafe { poll(std::ptr::null_mut(), 0, 5); }
+    }
+    panic!("missing parent observation");
+}
 fn main() {
     let mut lines = io::stdin().lock().lines().map(Result::unwrap);
     let init = lines.next().unwrap();
@@ -1537,8 +1566,8 @@ fn main() {
     assert_eq!(key.len(), 64);
     let root = init.split("\"base_path\":\"").nth(1).unwrap().split('"').next().unwrap();
     let public = std::path::Path::new(root).join("Public");
-    let mut log = fs::OpenOptions::new().create(true).append(true).open(public.join("spawn")).unwrap();
-    writeln!(log, "{} {}", std::process::id(), unsafe { getppid() }).unwrap();
+    let log = fs::OpenOptions::new().create(true).append(true).open(public.join("spawn")).unwrap();
+    record_spawn(log);
     println!("{{\"status\":\"ok\"}}");
     for line in lines {
         if line.contains("\"op\":\"shutdown\"") {
@@ -1550,7 +1579,9 @@ fn main() {
         println!("{{\"status\":\"ok\",\"data\":{{\"content\":{:?}}}}}", bytes);
     }
 }
-"#).unwrap();
+"#,
+    )
+    .unwrap();
     assert!(Command::new("rustc")
         .arg(source)
         .arg("-o")
@@ -1842,6 +1873,32 @@ enum StartCase {
     Disconnect,
 }
 
+#[cfg(target_os = "linux")]
+async fn record_parent(root: &Path) {
+    use std::io::Write;
+
+    let path = root.join("Public/spawn");
+    let pid = loop {
+        match fs::read_to_string(&path) {
+            Ok(line) if line.ends_with('\n') => break line.trim().parse::<u32>().unwrap(),
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => panic!("read helper PID: {err}"),
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    let parent = status
+        .lines()
+        .find_map(|line| line.strip_prefix("PPid:"))
+        .unwrap()
+        .trim()
+        .parse::<u32>()
+        .unwrap();
+    let mut log = fs::OpenOptions::new().append(true).open(path).unwrap();
+    writeln!(log, "{parent}").unwrap();
+}
+
 async fn start_case(case: StartCase) {
     let control = case == StartCase::Control;
     let runtime = tempfile::tempdir().unwrap();
@@ -1885,16 +1942,19 @@ async fn start_case(case: StartCase) {
             assert!(!root.join("Public/spawn").exists());
             drop(lease);
         }
+        #[cfg(target_os = "linux")]
+        record_parent(&root).await;
     };
-    let result = tokio::time::timeout(LIMIT, async {
+    let start = async {
         if control {
             LegacyStart::start_full(channel, startup).await
         } else {
-            tokio::join!(channel.start_full(startup), release).0
+            channel.start_full(startup).await
         }
-    })
-    .await
-    .unwrap();
+    };
+    let (result, ()) = tokio::time::timeout(LIMIT, async { tokio::join!(start, release) })
+        .await
+        .unwrap();
     wait_child(child);
     assert_eq!(
         result.is_err(),
