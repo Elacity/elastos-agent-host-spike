@@ -3973,6 +3973,8 @@ exit 3"#;
             assert_eq!(error["code"], "invalid_request", "{fields:?}");
             if value.as_ref().is_none_or(Value::is_null) {
                 assert_eq!(error["message"], format!("Missing {}", fields.join(", ")));
+            } else {
+                assert_eq!(error["message"], format!("Invalid {}", fields[0]));
             }
         }
     }

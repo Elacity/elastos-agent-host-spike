@@ -70,7 +70,9 @@ enum Request {
     Launch {
         #[serde(default)]
         verified_rootfs: Option<Value>,
+        #[serde(default)]
         kernel_sha256: Option<String>,
+        #[serde(default)]
         initrd_sha256: Option<String>,
         url: String,
         stream_session: Box<StreamSessionReceipt>,
@@ -806,8 +808,11 @@ impl BrowserEngineAdapter {
                         if serde_json::from_value::<BrowserVmSeedIdentity>(seed.clone()).is_err() {
                             return Response::error("invalid_request", "Invalid verified_rootfs");
                         }
-                        if !is_lower_hex_64(&k) || !is_lower_hex_64(&i) {
-                            return Response::error("invalid_request", "Invalid VM boot digest");
+                        if !is_lower_hex_64(&k) {
+                            return Response::error("invalid_request", "Invalid kernel_sha256");
+                        }
+                        if !is_lower_hex_64(&i) {
+                            return Response::error("invalid_request", "Invalid initrd_sha256");
                         }
                         Some((seed, [k, i]))
                     }
