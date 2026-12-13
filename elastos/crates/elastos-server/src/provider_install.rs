@@ -1226,6 +1226,11 @@ pub(crate) async fn start_approved_provider_bundle_within(
             &walked.bundle,
             &trust,
         )?;
+        // A signed program is the wrong kind for this start. That refusal
+        // stands before dependency closure, including a pin the store lacks.
+        if walked.bundle.manifest_role() != "provider" {
+            return Err(ProviderBundleKindMismatch.into());
+        }
         let folder = bundle_admission::admit_capsule(
             bundle_admission::CapsuleSource::Supplied(&signed),
             bundle_admission::AdmissionPolicy::Store {
@@ -2167,6 +2172,7 @@ mod startup_wiring_tests {
             include_str!("provider_install.rs"),
             "pub(crate) async fn start_approved_provider_bundle_within(",
         );
+        let kind = body.find("manifest_role()").expect("kind");
         let closure = body.find("admit_capsule(").expect("closure");
         let unlock_trust = body.find("drop(trust)").expect("release trust guard");
         let digest = body.find("Sha256::digest(").expect("executable digest");
@@ -2177,7 +2183,8 @@ mod startup_wiring_tests {
         let claim = body.find("claim_scheme_before_spawn(").expect("claim");
         let spawn = body.find("spawn_confined(").expect("spawn");
         assert!(
-            closure < unlock_trust
+            kind < closure
+                && closure < unlock_trust
                 && unlock_trust < digest
                 && digest < lock_running
                 && lock_running < approval

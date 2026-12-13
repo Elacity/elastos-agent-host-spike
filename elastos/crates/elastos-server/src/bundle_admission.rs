@@ -547,40 +547,6 @@ pub(crate) fn signed_bundle<'a>(
     Ok(SignedBundle { bundle, accepted })
 }
 
-pub(crate) fn confirm_held_folder(
-    signed: &SignedBundle<'_>,
-    admitted: &AdmittedFolder,
-) -> Result<(), BundleRefusal> {
-    let bundle = signed.bundle();
-    let cid = bundle.cid().to_string();
-    if admitted.cid != cid {
-        return Err(BundleRefusal::Walk {
-            code: "bundle_cid_mismatch",
-            detail: format!(
-                "admitted folder {} is not signed bundle {cid}",
-                admitted.cid
-            ),
-        });
-    }
-    let manifest = bundle
-        .entry(MANIFEST_FILE)
-        .ok_or_else(|| walk_refusal(Refusal::NoManifest))?;
-    if admitted.manifest.as_slice() != manifest {
-        return Err(BundleRefusal::Walk {
-            code: "bundle_cid_mismatch",
-            detail: "admitted manifest is not the signed bundle manifest".into(),
-        });
-    }
-    if admitted
-        .publisher
-        .as_deref()
-        .is_some_and(|did| did != signed.accepted().signer_did)
-    {
-        return Err(not_accepted(&cid));
-    }
-    Ok(())
-}
-
 /// The key a signer whose own key does not decode is checked against: real
 /// key material, so that step is one Ed25519 check like the two a decoded
 /// key's signature gets.
@@ -896,9 +862,6 @@ pub(crate) async fn verify_release_artifact_closure_async(
 
 #[derive(Debug)]
 pub(crate) struct AdmittedFolder {
-    pub(crate) cid: String,
-    pub(crate) manifest: Vec<u8>,
-    pub(crate) publisher: Option<String>,
     pub(crate) provider: Option<AdmittedBundle>,
 }
 
@@ -1090,12 +1053,7 @@ pub(crate) async fn admit_capsule(
         store,
     )
     .await?;
-    Ok(AdmittedFolder {
-        cid: record.bundle_cid.clone(),
-        manifest,
-        publisher: None,
-        provider: None,
-    })
+    Ok(AdmittedFolder { provider: None })
 }
 
 #[cfg(unix)]
@@ -1144,12 +1102,7 @@ async fn admit_stored_bundle(
         store,
     )
     .await?;
-    Ok(AdmittedFolder {
-        cid: record.bundle_cid.clone(),
-        manifest,
-        publisher: Some(accepted.signer_did.clone()),
-        provider,
-    })
+    Ok(AdmittedFolder { provider })
 }
 
 #[cfg(unix)]
@@ -1273,7 +1226,23 @@ pub(crate) fn stored_provider_surface(data: &Path, cid: &str) -> Option<Admitted
     if let Some(pins) = current_release_pins(data, &bundle) {
         return admit_staged_release_provider(&bundle, &pins).ok().flatten();
     }
-    admit_bundle_manifest(&bundle).ok()
+    match admit_bundle_manifest(&bundle) {
+        Ok(admitted) => Some(admitted),
+        // A superseded name-only provider is no longer this release's row.
+        // Comparison still reads its surface. Launch keeps the strict close.
+        #[cfg(unix)]
+        Err(BundleRefusal::RequirementUnpinned(_)) if bundle.manifest_role() == "provider" => {
+            compared_provider_surface(&bundle)
+        }
+        Err(_) => None,
+    }
+}
+
+#[cfg(unix)]
+fn compared_provider_surface(bundle: &CheckedBundle) -> Option<AdmittedBundle> {
+    admit_bundle_manifest_in(bundle, ManifestRelease::PriorProvider)
+        .ok()
+        .filter(|admitted| admitted.kind == BundleKind::Provider)
 }
 
 #[cfg(unix)]
@@ -1450,12 +1419,7 @@ async fn staged_without_release(
         store,
     )
     .await?;
-    Ok(AdmittedFolder {
-        cid: bundle.cid().to_string(),
-        manifest,
-        publisher: Some(signed.accepted().signer_did.clone()),
-        provider,
-    })
+    Ok(AdmittedFolder { provider })
 }
 
 async fn close_release(
@@ -2061,6 +2025,9 @@ enum ManifestRelease<'a> {
     Standalone(std::marker::PhantomData<&'a ()>),
     #[cfg(unix)]
     Member(&'a crate::capsule_record::ReleasePins),
+    /// Surface comparison for a provider the current release no longer names.
+    #[cfg(unix)]
+    PriorProvider,
 }
 
 fn admit_bundle_manifest_in(
@@ -2197,11 +2164,14 @@ fn admit_bundle_manifest_in(
         return Err(BundleRefusal::RequirementNameInvalid(odd.name.clone()));
     }
     let external_outside = release_keeps_external_outside_edges(&release);
+    let compared = name_only_provider_comparison(&release);
     let pins = manifest_edges(&manifest, kind, &pins, &release)?;
     let pinned = |name: &str| pins.iter().any(|(pin, _)| pin == name);
     if let Some(loose) = manifest.requires.iter().find(|requirement| {
-        !(pinned(&requirement.name)
-            || external_outside && requirement.kind == RequirementKind::External)
+        let named = pinned(&requirement.name);
+        let external = external_outside && requirement.kind == RequirementKind::External;
+        let superseded = compared && requirement.kind == RequirementKind::Capsule;
+        !(named || external || superseded)
     }) {
         return Err(BundleRefusal::RequirementUnpinned(loose.name.clone()));
     }
@@ -2240,6 +2210,18 @@ fn release_keeps_external_outside_edges(release: &ManifestRelease<'_>) -> bool {
         ManifestRelease::Standalone(_) => false,
         #[cfg(unix)]
         ManifestRelease::Member(_) => true,
+        #[cfg(unix)]
+        ManifestRelease::PriorProvider => false,
+    }
+}
+
+fn name_only_provider_comparison(release: &ManifestRelease<'_>) -> bool {
+    match release {
+        ManifestRelease::Standalone(_) => false,
+        #[cfg(unix)]
+        ManifestRelease::Member(_) => false,
+        #[cfg(unix)]
+        ManifestRelease::PriorProvider => true,
     }
 }
 
@@ -2249,10 +2231,14 @@ fn manifest_edges(
     parsed: &[(String, String)],
     release: &ManifestRelease<'_>,
 ) -> Result<Vec<(String, String)>, BundleRefusal> {
+    #[cfg(not(unix))]
+    let _ = (manifest, kind);
     match release {
         ManifestRelease::Standalone(_) => Ok(parsed.to_vec()),
         #[cfg(unix)]
         ManifestRelease::Member(pins) => release_member_edges(manifest, kind, parsed, pins),
+        #[cfg(unix)]
+        ManifestRelease::PriorProvider => Ok(parsed.to_vec()),
     }
 }
 

@@ -8085,6 +8085,187 @@ int main(void) {
         .await;
     }
 
+    /// A signed program whose pinned dependency is absent. Closure would
+    /// report that absence. The start reports the kind first.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn a_signed_program_is_refused_before_its_missing_dependency() {
+        let heavy = crate::test_support::enter_heavy_test().await;
+        let publisher = key(144);
+        let home = Home::trusting(&[&publisher]).await;
+        trust(&home, &[&publisher]).await;
+        let cid = home.plant_slot(
+            "program",
+            &manifest_pinning("program", &[("missing", ASKS_NOTHING_CID)]),
+            &quiet_component(),
+            &publisher,
+        );
+        let registry = Arc::new(ProviderRegistry::new());
+        register_bundle_cleanup(&heavy, &home, &registry);
+        let error = crate::test_support::on_provider_runtime(start(
+            &home.runtime,
+            &registry,
+            &home.data(),
+            &cid,
+        ))
+        .await
+        .unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("provider_bundle_kind_mismatch"), "{text}");
+        assert!(
+            !text.contains("bundle_missing") && !text.contains("bundle_requirement"),
+            "{text}"
+        );
+    }
+
+    /// R1 approved a name-only provider. R2 names a new folder for that same
+    /// provider. The old folder still supplies the update comparison, and
+    /// the old folder still cannot start.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn a_release_upgrade_keeps_the_name_only_provider_surface() {
+        let heavy = crate::test_support::enter_heavy_test().await;
+        let ReleasedProvider {
+            runtime,
+            hold,
+            fixture,
+            cid: old_cid,
+            scheme,
+        } = released_provider(true, "released-upgrade", false).await;
+        let data = fixture.data.clone();
+        let registry = Arc::new(ProviderRegistry::new());
+        let shutdown_runtime = Arc::clone(&runtime);
+        let shutdown_registry = Arc::clone(&registry);
+        heavy.on_release(async move {
+            install::shutdown_approved_providers(&shutdown_runtime, &shutdown_registry).await;
+        });
+        let old_slot = bundle_slot(&data, &old_cid.parse().unwrap());
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(old_slot.join("capsule.json")).unwrap()).unwrap();
+        let mut binary = fs::read(old_slot.join(ENTRYPOINT)).unwrap();
+        binary.push(1);
+        let provider_archive =
+            crate::setup::tests::pack_manifest(&manifest, &[(ENTRYPOINT, binary.as_slice())]);
+        let dep = content_archive("provider-dep", b"provider dependency");
+        let archives = vec![dep, ("example-provider".into(), provider_archive)];
+        let (successor, admission, _) =
+            crate::setup::release_closure_tests::signed_closure_with_seed(
+                &archives,
+                &[],
+                &[],
+                Some([144; 32]),
+            );
+        crate::setup::release_closure_tests::install_row(
+            &successor,
+            &admission,
+            "provider-dep",
+            &archives[0].1,
+            true,
+        )
+        .await;
+        let row = crate::setup::release_closure_tests::install_row(
+            &successor,
+            &admission,
+            "example-provider",
+            &archives[1].1,
+            true,
+        )
+        .await;
+        let installed = successor
+            .data
+            .join(row.info().install_path.as_ref().unwrap());
+        let new_cid = bundle_cid(&installed).unwrap();
+        assert_ne!(new_cid, old_cid);
+        adopt_successor_release(&successor.data, &data);
+        let parsed = new_cid.parse().unwrap();
+        let slot = bundle_slot(&data, &parsed);
+        crate::setup::copy_dir_recursive(&installed, &slot).unwrap();
+        fs::write(
+            bundle_signature_path(&data, &parsed),
+            signed(&new_cid, &key(144)),
+        )
+        .unwrap();
+        make_executable(&slot.join(ENTRYPOINT));
+        let compared = crate::bundle_admission::stored_provider_surface(&data, &old_cid)
+            .expect("a superseded name-only provider still compares");
+        let successor_surface = crate::bundle_admission::stored_provider_surface(&data, &new_cid)
+            .expect("the next release row has a surface");
+        assert_eq!(compared.manifest.name, successor_surface.manifest.name);
+        assert_provider_stays_down(
+            runtime.as_ref(),
+            &data,
+            &old_cid,
+            &scheme,
+            &registry,
+            "bundle_not_release_row",
+        )
+        .await;
+        let publisher_did = did(&key(144).verifying_key());
+        install::stage_provider(
+            &data,
+            &new_cid,
+            &publisher_did,
+            &successor_surface.surface,
+            Some(&successor_surface.manifest.name),
+            || Ok(()),
+        )
+        .unwrap();
+        install::with_store(&data, false, |store| {
+            assert_eq!(
+                store.replacements.get(&new_cid).map(String::as_str),
+                Some(old_cid.as_str())
+            );
+            Ok(((), false))
+        })
+        .unwrap();
+        heavy.keep_until_released(hold);
+        heavy.keep_until_released(fixture);
+        heavy.keep_until_released(successor);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn adopt_successor_release(from: &Path, to: &Path) {
+        fs::copy(from.join("components.json"), to.join("components.json")).unwrap();
+        for name in [
+            "installation/release-head.json",
+            "installation/release.json",
+        ] {
+            fs::copy(from.join(name), to.join(name)).unwrap();
+        }
+        fs::copy(
+            elastos_common::localhost::publisher_release_head_path(from),
+            elastos_common::localhost::publisher_release_head_path(to),
+        )
+        .unwrap();
+        fs::copy(
+            elastos_common::localhost::publisher_release_manifest_path(from),
+            elastos_common::localhost::publisher_release_manifest_path(to),
+        )
+        .unwrap();
+        let head = fs::read(elastos_common::localhost::installation_release_head_path(
+            to,
+        ))
+        .unwrap();
+        let mut sources: serde_json::Value =
+            serde_json::from_slice(&fs::read(to.join("sources.json")).unwrap()).unwrap();
+        sources["sources"][0]["head_cid"] = serde_json::Value::String(release_head_cid(&head));
+        fs::write(
+            to.join("sources.json"),
+            serde_json::to_vec(&sources).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn release_head_cid(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        cid::Cid::new_v1(
+            0x55,
+            cid::multihash::Multihash::<64>::wrap(0x12, &Sha256::digest(bytes)).unwrap(),
+        )
+        .to_string()
+    }
+
     async fn probe(registry: &ProviderRegistry) -> libc::pid_t {
         probe_on(registry, "example").await
     }
