@@ -2,15 +2,13 @@
 """Run CORE-1 installed admission checks for the pinned booking candidate.
 
 Use a stopped, disposable installed Home with dev_mode = false on the first
-line of config.toml and an empty bundle store. The runner leaves the member
-slot in that Home for inspection. Supply an unused receipt directory.
+line of config.toml and an empty bundle store. The runner leaves the clean
+accepted slot in that Home for inspection. Supply an unused receipt directory.
 
-Fixture directory: clean/ and unpinned/ are foreign roots. clean/ is the inert
-web-app fixture with no requirements, and unpinned/ is an otherwise identical
-copy with one name-only requirement. member/ is the exact installed passive
-web member, including its signed name-only dependency. Supply clean.sig.json,
-unpinned.sig.json and member.sig.json from the trusted test publisher, and
-wrong-publisher.sig.json for clean/ from a different test publisher.
+Fixture directory: clean/ is the inert web-app fixture with no requirements,
+and unpinned/ is an otherwise identical copy with one unpinned requirement.
+Supply clean.sig.json and unpinned.sig.json from the trusted test publisher,
+and wrong-publisher.sig.json for clean/ from a different test publisher.
 Keep publisher keys outside the fixture directory. Only test keys are needed.
 
 Rows 6 and VM run pinned Rust tests with isolated fixtures. These tests do not
@@ -30,8 +28,8 @@ import subprocess
 import sys
 import tempfile
 
-CANDIDATE = "21fe7c160307f48c84521cfdd9887d0e4c3150f7"
-TREE = "ba8b3c4348e965a49302d7f596cd80f9ffe74bca"
+CANDIDATE = "53c1d8354fb555463998748b10bdc022a200d0c3"
+TREE = "fee1a31a9aa534a76de8de2c8b479bc25a851c7d"
 ROWS = (
     ("1", "CLI run, data and MicroVM", "#2089"),
     ("2", "CLI serve", "#2089"),
@@ -51,8 +49,7 @@ ROWS = (
 REFUSALS = {
     "changed-byte": "bundle_signature_names_another_cid:",
     "wrong-publisher": "bundle_signature_not_accepted:",
-    "unpinned": "bundle_not_release_row:",
-    "clean": "bundle_not_release_row:",
+    "unpinned": "bundle_requirement_unpinned:",
 }
 
 REGRESSIONS = {
@@ -160,12 +157,11 @@ def outcome(case, observation, before, after, cid, signature_hash, source=None):
 def stage(runtime, home, data, fixtures, work, env, row):
     clean = fixtures / "clean"
     unpinned = fixtures / "unpinned"
-    member = fixtures / "member"
     clean_file = clean / "browser/index.html"
-    for folder in (clean, unpinned, member):
+    for folder in (clean, unpinned):
         snapshot(folder)
         if not folder.is_dir():
-            raise ValueError("clean, unpinned and member fixture directories are required")
+            raise ValueError("both fixture directories are required")
     clean_manifest = json.loads((clean / "capsule.json").read_text())
     unpinned_manifest = json.loads((unpinned / "capsule.json").read_text())
     if not isinstance(clean_manifest, dict) or not isinstance(unpinned_manifest, dict):
@@ -179,22 +175,6 @@ def stage(runtime, home, data, fixtures, work, env, row):
             or unpinned_manifest != {k: v for k, v in clean_manifest.items() if k != "requires"}
             or clean_manifest.get("type") != "web-projection"):
         raise ValueError("expected identical passive manifests except for one unpinned requirement")
-    member_manifest = json.loads((member / "capsule.json").read_text())
-    member_requires = None
-    if isinstance(member_manifest, dict):
-        member_requires = member_manifest.get("requires")
-    member_dep = None
-    if isinstance(member_requires, list) and len(member_requires) == 1:
-        member_dep = member_requires[0]
-    if (not isinstance(member_manifest, dict)
-            or member_manifest.get("type") != "web-projection"
-            or not isinstance(member_dep, dict)
-            or set(member_dep) != {"kind", "name"}
-            or member_dep.get("kind") != "capsule"
-            or not isinstance(member_dep.get("name"), str)
-            or not member_dep["name"]):
-        raise ValueError(
-            "member fixture must be a passive web manifest with one name-only dependency")
     other_files = lambda folder: {k: v[1] for k, v in snapshot(folder).items()
                                   if k != "capsule.json"}
     if other_files(clean) != other_files(unpinned):
@@ -216,8 +196,7 @@ def stage(runtime, home, data, fixtures, work, env, row):
     cases = (("changed-byte", changed, "clean"),
              ("wrong-publisher", clean, "wrong-publisher"),
              ("unpinned", unpinned, "unpinned"),
-             ("clean", clean, "clean"),
-             ("member", member, "member"))
+             ("clean", clean, "clean"))
     row.update(cases=[], fixture_cids={}, cid_commands=[])
     signatures = {}
     signer_dids = {}
@@ -236,12 +215,11 @@ def stage(runtime, home, data, fixtures, work, env, row):
             raise ValueError("fixture signature must name its test publisher")
         signer_dids[case] = did
         signatures[case] = path
-    if (len({signer_dids["clean"], signer_dids["unpinned"], signer_dids["member"]}) != 1
+    if (signer_dids["clean"] != signer_dids["unpinned"]
             or signer_dids["clean"] == signer_dids["wrong-publisher"]):
         raise ValueError("expected one trusted fixture publisher and one distinct publisher")
     if (signed_cids["clean"] != signed_cids["wrong-publisher"]
-            or signed_cids["clean"] == signed_cids["unpinned"]
-            or signed_cids["member"] in {signed_cids["clean"], signed_cids["unpinned"]}):
+            or signed_cids["clean"] == signed_cids["unpinned"]):
         raise ValueError("fixture signature CIDs do not match the booking cases")
 
     cids = row["fixture_cids"]
@@ -256,7 +234,7 @@ def stage(runtime, home, data, fixtures, work, env, row):
         if not isinstance(cid, str) or not re.fullmatch(r"b[a-z2-7]+", cid):
             raise ValueError("installed Runtime did not report a fixture CID")
         cids[case] = cid
-    if cids["clean"] != cids["wrong-publisher"] or len(set(cids.values())) != 4:
+    if cids["clean"] != cids["wrong-publisher"] or len(set(cids.values())) != 3:
         raise ValueError("fixture CID relationships differ from the booking cases")
     if any(cids[case] != signed_cids[case] for case in cids if case != "changed-byte"):
         raise ValueError("Runtime fixture CID differs from its signature")
@@ -465,7 +443,7 @@ def main():
     parser.add_argument("--runtime-sha256",
                         help="Runtime SHA-256 from the install receipt for " + CANDIDATE)
     parser.add_argument("--disposable-home", action="store_true",
-                        help="Confirm that this stopped test Home can retain the member slot")
+                        help="Confirm that this stopped test Home can retain the clean slot")
     args = parser.parse_args()
     if args.output.exists() or args.output.is_symlink():
         parser.error("output directory already exists")

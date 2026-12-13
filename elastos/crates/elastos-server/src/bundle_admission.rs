@@ -132,6 +132,10 @@ pub enum BundleRefusal {
     /// The bundle staged under a pin is called something else than the
     /// requirement that pins it. The text is the name the bundle carries.
     RequirementMismatch(String),
+    /// An explicit requirement CID is not the signed release row's bundle
+    /// CID. The dependency has not been walked. The code stays
+    /// `bundle_requirement_mismatch`.
+    ExplicitCidDiffers { explicit: String, signed: String },
     /// An ask covers a whole scheme. The text is the ask's resource.
     AskTooWide(String),
     /// A content manifest holds a field that passive content does not. The
@@ -191,7 +195,9 @@ impl BundleRefusal {
             BundleRefusal::StartFailed(_) => "bundle_start_failed",
             BundleRefusal::RequirementNameInvalid(_) => "bundle_requirement_name_invalid",
             BundleRefusal::RequirementUnpinned(_) => "bundle_requirement_unpinned",
-            BundleRefusal::RequirementMismatch(_) => "bundle_requirement_mismatch",
+            BundleRefusal::RequirementMismatch(_) | BundleRefusal::ExplicitCidDiffers { .. } => {
+                "bundle_requirement_mismatch"
+            }
             BundleRefusal::AskTooWide(_) => "bundle_ask_too_wide",
             BundleRefusal::ContentNotPassive(_) => "bundle_content_not_passive",
             BundleRefusal::ContentRequiresInvalid(_) => "bundle_content_requires_invalid",
@@ -256,6 +262,10 @@ impl fmt::Display for BundleRefusal {
                     "{code}: the bundle staged under the pin is called {found:?}"
                 )
             }
+            BundleRefusal::ExplicitCidDiffers { explicit, signed } => write!(
+                f,
+                "{code}: the explicit CID {explicit} differs from the signed release CID {signed}"
+            ),
             BundleRefusal::AskTooWide(resource) => {
                 write!(f, "{code}: the ask for {resource:?} covers a whole scheme")
             }
@@ -1110,7 +1120,11 @@ async fn admit_stored_bundle(
     let bundle = signed.bundle();
     let accepted = signed.accepted();
     let name = bundle.manifest_name();
-    let record = bind_release_member(pins, name, &bundle.cid().to_string(), &accepted.signer_did)?;
+    let record =
+        match bind_release_member(pins, name, &bundle.cid().to_string(), &accepted.signer_did)? {
+            Some(record) => record,
+            None => return Err(not_a_release_row(name)),
+        };
     admit_module_record(bundle, &accepted.signer_did)?;
     let provider = admit_staged_release_provider(bundle, pins)?;
     let manifest = bundle
@@ -1144,9 +1158,9 @@ fn bind_release_member<'a>(
     name: &str,
     bundle_cid: &str,
     signer_did: &str,
-) -> Result<&'a crate::capsule_record::CapsuleRecord, BundleRefusal> {
+) -> Result<Option<&'a crate::capsule_record::CapsuleRecord>, BundleRefusal> {
     if pins.component(name).is_none() {
-        return Err(not_a_release_row(name));
+        return Ok(None);
     }
     let row = pins
         .resolve(name, false)
@@ -1155,12 +1169,12 @@ fn bind_release_member<'a>(
         .record(&row)
         .map_err(|error| release_refusal(name, &error))?;
     if name != record.name || record.bundle_cid != bundle_cid {
-        return Err(not_a_release_row(name));
+        return Ok(None);
     }
     if signer_did != record.signer_did {
         return Err(not_accepted(bundle_cid));
     }
-    Ok(record)
+    Ok(Some(record))
 }
 
 #[cfg(unix)]
@@ -2249,8 +2263,11 @@ fn release_member_edges(
         let record = pins
             .record(&row)
             .map_err(|error| release_refusal(&requirement.name, &error))?;
-        if explicit.is_some_and(|cid| cid != record.bundle_cid) {
-            return Err(BundleRefusal::RequirementMismatch(requirement.name.clone()));
+        if let Some(explicit_cid) = explicit.filter(|cid| *cid != record.bundle_cid) {
+            return Err(BundleRefusal::ExplicitCidDiffers {
+                explicit: explicit_cid.to_owned(),
+                signed: record.bundle_cid.clone(),
+            });
         }
         edges.push((requirement.name.clone(), record.bundle_cid.clone()));
     }

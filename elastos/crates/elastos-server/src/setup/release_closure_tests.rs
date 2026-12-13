@@ -5391,6 +5391,20 @@ fn store_absent(data: &Path) -> bool {
     !data.join("capsules/by-cid").exists()
 }
 
+fn drop_installed_release(data: &Path) {
+    fs::remove_dir_all(data.join("installation")).unwrap();
+    let mut sources: crate::sources::TrustedSourcesConfig =
+        serde_json::from_slice(&fs::read(data.join("sources.json")).unwrap()).unwrap();
+    for source in &mut sources.sources {
+        source.install_path.clear();
+    }
+    fs::write(
+        data.join("sources.json"),
+        serde_json::to_vec(&sources).unwrap(),
+    )
+    .unwrap();
+}
+
 #[tokio::test]
 async fn stored_stage_admits_a_named_member() {
     let member = stored_member().await;
@@ -5401,6 +5415,12 @@ async fn stored_stage_admits_a_named_member() {
         &fixture_key(&member.home.data),
     );
     let (runtime, _hold) = runtime_on(&member.home.data, &[]).await;
+    let parsed: elastos_bundle_identity::LabCid = member.cid.parse().unwrap();
+    let slot_signature = crate::bundle_admission::bundle_signature_path(&member.home.data, &parsed);
+    assert_eq!(
+        fs::symlink_metadata(&slot_signature).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
     let staged = crate::stage_cmd::stage_bundle(
         &runtime,
         &member.home.data,
@@ -5413,15 +5433,10 @@ async fn stored_stage_admits_a_named_member() {
     assert!(staged.files_written);
     assert_eq!(staged.cid, member.cid);
     assert_eq!(staged.signer_did, member.signer);
-    let parsed: elastos_bundle_identity::LabCid = member.cid.parse().unwrap();
     let slot = crate::bundle_admission::bundle_slot(&member.home.data, &parsed);
     assert_eq!(tree_snapshot(&slot), tree_snapshot(member.source.path()));
     assert_eq!(
-        fs::read(crate::bundle_admission::bundle_signature_path(
-            &member.home.data,
-            &parsed
-        ))
-        .unwrap(),
+        fs::read(&slot_signature).unwrap(),
         fs::read(&signature).unwrap()
     );
     assert!(crate::provider_install::pending(&member.home.data)
@@ -5478,6 +5493,80 @@ async fn stored_stage_refuses_a_foreign_root_and_other_signer() {
     );
 }
 
+#[tokio::test]
+async fn stored_stage_without_release_pins_refuses_the_named_member() {
+    let member = stored_member().await;
+    let key = fixture_key(&member.home.data);
+    drop_installed_release(&member.home.data);
+    let signature = sign_outside(&member.home.data, "member.sig.json", &member.cid, &key);
+    let (runtime, _hold) = runtime_on(&member.home.data, &[&key]).await;
+    let refusal = crate::stage_cmd::stage_bundle(
+        &runtime,
+        &member.home.data,
+        member.source.path(),
+        &signature,
+    )
+    .await;
+    assert!(refusal.is_err(), "absent release staged the member");
+    let refusal = refusal.unwrap_err();
+    assert_eq!(refusal.code(), "bundle_requirement_unpinned", "{refusal}");
+    assert!(store_absent(&member.home.data));
+}
+
+#[tokio::test]
+async fn stored_stage_refuses_a_signature_that_names_another_cid() {
+    let member = stored_member().await;
+    let signature = sign_outside(
+        &member.home.data,
+        "changed.sig.json",
+        "not-the-member-cid",
+        &fixture_key(&member.home.data),
+    );
+    let (runtime, _hold) = runtime_on(&member.home.data, &[]).await;
+    let refusal = crate::stage_cmd::stage_bundle(
+        &runtime,
+        &member.home.data,
+        member.source.path(),
+        &signature,
+    )
+    .await;
+    assert!(refusal.is_err(), "signature for another cid staged");
+    let refusal = refusal.unwrap_err();
+    assert_eq!(
+        refusal.code(),
+        "bundle_signature_names_another_cid",
+        "{refusal}"
+    );
+    assert!(store_absent(&member.home.data));
+}
+
+#[tokio::test]
+async fn stored_stage_refuses_an_unpinned_foreign_root() {
+    let member = stored_member().await;
+    let (runtime, _hold) = runtime_on(&member.home.data, &[]).await;
+    let foreign = tempfile::tempdir().unwrap();
+    fs::write(
+        foreign.path().join("capsule.json"),
+        serde_json::to_vec(&closure_manifest("foreign", &["dep"])).unwrap(),
+    )
+    .unwrap();
+    fs::write(foreign.path().join("payload.bin"), b"foreign").unwrap();
+    let foreign_cid = crate::stage_cmd::bundle_cid(foreign.path()).unwrap();
+    let foreign_sig = sign_outside(
+        &member.home.data,
+        "unpinned.sig.json",
+        &foreign_cid,
+        &fixture_key(&member.home.data),
+    );
+    let refusal =
+        crate::stage_cmd::stage_bundle(&runtime, &member.home.data, foreign.path(), &foreign_sig)
+            .await;
+    assert!(refusal.is_err(), "unpinned foreign staged");
+    let refusal = refusal.unwrap_err();
+    assert_eq!(refusal.code(), "bundle_not_release_row", "{refusal}");
+    assert!(store_absent(&member.home.data));
+}
+
 #[test]
 fn stored_stage_source_uses_one_signed_input() {
     let admission = include_str!("../bundle_admission.rs");
@@ -5494,6 +5583,20 @@ fn stored_stage_source_uses_one_signed_input() {
     assert!(!stage.contains("check_bundle_signature("));
     assert!(close.contains("admit_capsule("));
     assert!(close.contains("CapsuleSource::Supplied"));
+    let stored = &admission[admission.find("async fn admit_stored_bundle(").unwrap()..];
+    let stored = &stored[..stored.find("fn bind_release_member").unwrap()];
+    assert!(stored.contains("None => return Err(not_a_release_row(name))"));
+    assert!(!stored.contains("bundle_signature_path("));
+    let after_pins = &stored[stored.find("let Some(pins) = pins else").unwrap()..];
+    let after_absent = &after_pins[after_pins.find("};").unwrap() + 2..];
+    assert!(!after_absent.contains("staged_without_release("));
+    let stage_src = include_str!("../stage_cmd.rs");
+    let observed = &stage_src[stage_src.find("async fn stage_bundle_observed(").unwrap()..];
+    let observed = &observed[..observed.find("fn write_slot(").unwrap()];
+    let admit_at = observed.find("admit_staged_bundle(").unwrap();
+    let slot_at = observed.find("bundle_signature_path(").unwrap();
+    assert!(admit_at < slot_at);
+    assert!(!observed[..slot_at].contains("check_bundle_signature("));
 }
 
 #[tokio::test]
@@ -5545,6 +5648,9 @@ async fn stored_stage_refuses_a_different_explicit_cid() {
     let resolved = pins.resolve("edge", false).unwrap();
     let row = admission.row("edge", resolved.info()).unwrap();
     let record = pins.record(&row).unwrap();
+    let dep_row = pins.resolve("dep", false).unwrap();
+    let signed_dep_cid = pins.record(&dep_row).unwrap().bundle_cid.clone();
+    assert_ne!(signed_dep_cid, decoy_cid);
     let (_archive, extracted) = crate::release_closure::unpack(&edge, &row).unwrap();
     super::write_recorded_receipts(&row, &extracted, Some(pins)).unwrap();
     let source = tempfile::tempdir().unwrap();
@@ -5567,5 +5673,11 @@ async fn stored_stage_refuses_a_different_explicit_cid() {
     assert!(error.is_err(), "explicit cid staged");
     let error = error.unwrap_err();
     assert_eq!(error.code(), "bundle_requirement_mismatch", "{error}");
+    let text = error.to_string();
+    assert!(text.contains("explicit CID"), "{text}");
+    assert!(text.contains("differs"), "{text}");
+    assert!(text.contains(&decoy_cid), "{text}");
+    assert!(text.contains(&signed_dep_cid), "{text}");
+    assert!(!text.contains("called"), "{text}");
     assert_eq!(fs::read(slot.join("payload.bin")).unwrap(), before);
 }
