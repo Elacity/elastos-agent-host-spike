@@ -1,0 +1,44 @@
+{
+  "schema": "elastos.capsule/v1",
+  "name": "elastos-component-worker",
+  "version": "0.1.0",
+  "description": "Holds checked component bytes for one Home load.",
+  "author": "elastos",
+  "role": "provider",
+  "type": "native-provider",
+  "execution": "native-provider",
+  "runtime_abi": "elastos.provider-stdio/v1",
+  "entrypoint": "elastos-component-worker",
+  "icon": "icons",
+  "provides": "localhost://worker/*",
+  "authority": {
+    "reason": "Home controls access and sends admitted bytes to a single worker for digest verification.",
+    "capabilities": [
+      {
+        "resource": "localhost://worker/*",
+        "actions": ["write"],
+        "operations": ["load"]
+      }
+    ],
+    "audit_events": ["worker.load"],
+    "rights": []
+  },
+  "interfaces": [
+    {
+      "id": "worker.load",
+      "version": "0.1.0",
+      "description": "Home loads one admitted component into a key-free worker.",
+      "methods": [
+        {
+          "id": "load",
+          "description": "Verify the byte count and digest and acknowledge the load to Home.",
+          "risk": "write",
+          "approval": "runtime_policy",
+          "audit": "event",
+          "resource": "localhost://worker/*",
+          "operation": "load"
+        }
+      ]
+    }
+  ]
+}

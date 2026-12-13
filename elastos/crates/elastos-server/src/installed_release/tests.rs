@@ -77,7 +77,18 @@ pub(crate) fn sign_recorded_test_install(
     data_dir: &Path,
     capsule_records: Option<serde_json::Value>,
 ) {
-    use ed25519_dalek::SigningKey;
+    sign_fixture_release(
+        data_dir,
+        capsule_records,
+        ed25519_dalek::SigningKey::from_bytes(&[0x71; 32]),
+    );
+}
+
+pub(crate) fn sign_fixture_release(
+    data_dir: &Path,
+    capsule_records: Option<serde_json::Value>,
+    key: ed25519_dalek::SigningKey,
+) {
     use elastos_common::localhost::{publisher_release_head_path, publisher_release_manifest_path};
     let cid = |bytes: &[u8]| {
         cid::Cid::new_v1(
@@ -91,7 +102,6 @@ pub(crate) fn sign_recorded_test_install(
             "cid":cid(bytes), "sha256":hex::encode(Sha256::digest(bytes)), "size":bytes.len()
         })
     };
-    let key = SigningKey::from_bytes(&[0x71; 32]);
     let publisher = crate::crypto::encode_signing_key_did(&key);
     let signed = |payload: serde_json::Value, domain: &str| {
         let (signature, signer_did) = crate::crypto::domain_separated_sign(
