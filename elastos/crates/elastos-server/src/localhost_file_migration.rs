@@ -140,6 +140,7 @@ thread_local! {
     static PROGRESS_CLOCK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     static BYTES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static OPENS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static LEGACY_PREPARE_KEY_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static RESERVE_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -229,6 +230,11 @@ pub(crate) fn take_localhost_migration_bytes_read() -> u64 {
 #[cfg(all(unix, test))]
 pub(crate) fn take_localhost_migration_opens() -> u64 {
     OPENS.with(|slot| slot.replace(0))
+}
+
+#[cfg(all(unix, test))]
+pub(crate) fn take_legacy_prepare_key_reads() -> u64 {
+    LEGACY_PREPARE_KEY_READS.with(|slot| slot.replace(0))
 }
 
 #[cfg(all(unix, test))]
@@ -2054,6 +2060,8 @@ pub(crate) fn prepare_localhost_files(data_dir: &Path) -> anyhow::Result<()> {
             if !encrypted_roots_absent(data_dir)? {
                 return Ok(());
             }
+            #[cfg(test)]
+            LEGACY_PREPARE_KEY_READS.with(|slot| slot.set(slot.get() + 1));
             let device_key = elastos_identity::load_or_create_device_key(data_dir).map_err(|_| anyhow::anyhow!("identity/device.key cannot be read. Make it readable, or restore it with the identity/credentials.json it belongs to, then restart."))?;
             if let LocalhostBringup::Refuse(sentence) = localhost_bringup(data_dir, &device_key) {
                 return Err(anyhow::anyhow!(sentence));
