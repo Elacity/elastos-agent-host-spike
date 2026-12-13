@@ -13,7 +13,6 @@ use std::time::{Duration, Instant};
 
 const PROBE: &str = "server_infra::managed_tests::home_identity_probe";
 const OWNER_PROBE: &str = "server_infra::managed_tests::home_owner_probe";
-const PREPARE_PROBE: &str = "server_infra::managed_tests::home_prepare_probe";
 const LIMIT: Duration = Duration::from_secs(10);
 
 const RUNTIME: Peer = Peer {
@@ -78,9 +77,14 @@ fn start(
     runtime.set_read_timeout(Some(LIMIT)).unwrap();
     home.set_write_timeout(Some(LIMIT)).unwrap();
     let startup = admit(root, expected, runtime)?;
-    let mut child = Command::new(std::env::current_exe().unwrap())
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.env_clear();
+    // The falsifier keeps both Runtime passes and restores Home's old read.
+    if probe == PREPARE_PROBE && std::env::var_os("ELASTOS_TEST_RESTORE_HOME_PREPARE").is_none() {
+        command.env("ELASTOS_TEST_RUNTIME_PREPARE", "1");
+    }
+    let mut child = command
         .args(["--exact", probe, "--nocapture"])
-        .env_clear()
         .env("HOME", home_dir)
         .env("XDG_DATA_HOME", home_dir)
         .env("ELASTOS_TEST_MANAGED_HOME", "1")
@@ -90,22 +94,31 @@ fn start(
         .unwrap();
     children.push(child.id());
     let served = if probe == PREPARE_PROBE {
-        startup.prepare("fixture").and_then(|prepared| {
-            let (host, plan) = check_second_prepare(root, || prepared.serve_identity())?;
-            assert!(matches!(
-                plan,
-                Some(crate::localhost_file_migration::MarkerPlan::Write)
-            ));
-            Ok(Some(host))
-        })
+        // A legacy read on the readable install would produce the same marker.
+        crate::localhost_file_migration::take_legacy_prepare_key_reads();
+        startup
+            .prepare("fixture")
+            .and_then(|prepared| check_second_prepare(root, || prepared.serve_identity()))
+            .map(Some)
     } else {
         startup.serve_identity().map(|()| None)
     };
     let deadline = Instant::now() + LIMIT;
     loop {
         if let Some(status) = child.try_wait().unwrap() {
-            served.unwrap();
+            let prepared = served.unwrap();
             assert!(status.success());
+            if let Some((_host, plan)) = prepared {
+                assert_eq!(
+                    crate::localhost_file_migration::take_legacy_prepare_key_reads(),
+                    0,
+                    "managed prepare read identity/device.key through the Home loader"
+                );
+                assert!(matches!(
+                    plan,
+                    Some(crate::localhost_file_migration::MarkerPlan::Write)
+                ));
+            }
             break;
         }
         if Instant::now() >= deadline {
@@ -210,17 +223,6 @@ fn owner_uses_admitted_did() {
     assert_eq!(elastos_identity::load_existing_did(root).unwrap().1, did);
 }
 
-const MARKER: &str = "identity/localhost-file-key-v1";
-
-fn assert_unmade(root: &Path) {
-    for name in ["AppCapsules", "ElastOS", "Local", "Users", "UsersAI"] {
-        assert!(!root.join(name).try_exists().unwrap(), "{name}");
-    }
-    assert!(!elastos_server::update_controller::update_can_roll_back(
-        root
-    ));
-}
-
 fn check_second_prepare<T>(root: &Path, second: impl FnOnce() -> T) -> T {
     let marker = root.join(MARKER);
     assert_eq!(elastos_server::local_apps::local_apps_refusal(root), None);
@@ -233,6 +235,20 @@ fn check_second_prepare<T>(root: &Path, second: impl FnOnce() -> T) -> T {
     result
 }
 
+// The block from PREPARE_PROBE through prepare_uses_runtime_identity also
+// runs unchanged with the identity-only start helper on the parent.
+const PREPARE_PROBE: &str = "server_infra::managed_tests::home_prepare_probe";
+const MARKER: &str = "identity/localhost-file-key-v1";
+
+fn assert_unmade(root: &Path) {
+    for name in ["AppCapsules", "ElastOS", "Local", "Users", "UsersAI"] {
+        assert!(!root.join(name).try_exists().unwrap(), "{name}");
+    }
+    assert!(!elastos_server::update_controller::update_can_roll_back(
+        root
+    ));
+}
+
 #[test]
 fn home_prepare_probe() {
     let Some(identity) = home_identity() else {
@@ -240,21 +256,27 @@ fn home_prepare_probe() {
     };
     let root = Path::new(".");
     assert_unmade(root);
-    assert_eq!(elastos_server::local_apps::local_apps_refusal(root), None);
-    assert!(!root.join("identity/identity.lock").try_exists().unwrap());
+    let lock = root.join("identity/identity.lock");
+    assert!(!lock.try_exists().unwrap());
+    // S02's identity-only start leaves preparation to Home. S03 delegates it
+    // to Runtime. Reconnect the Home call with the same denial and assertions.
+    if std::env::var_os("ELASTOS_TEST_RUNTIME_PREPARE").is_none() {
+        crate::localhost_file_migration::prepare_localhost_files(root).unwrap();
+    }
+    // The Home loader creates the lock before opening the denied device.key.
+    // The helper returns Ok even when it records a refusal.
+    let refusal = elastos_server::local_apps::local_apps_refusal(root);
+    assert!(
+        !lock.try_exists().unwrap(),
+        "Home attempted to read identity/device.key during prepare: {refusal:?}"
+    );
+    assert_eq!(refusal, None);
     assert!(!root.join(MARKER).try_exists().unwrap());
     fs::write(
         "prepared",
         format!("{} {}", std::process::id(), identity.did()),
     )
     .unwrap();
-
-    // Falsifier: the old Home read returns Ok but records the key refusal.
-    crate::localhost_file_migration::prepare_localhost_files(root).unwrap();
-    let refusal = elastos_server::local_apps::local_apps_refusal(root).unwrap();
-    assert!(refusal.starts_with("identity/device.key cannot be read"));
-    assert!(root.join("identity/identity.lock").is_file());
-    assert!(!root.join(MARKER).try_exists().unwrap());
 }
 
 #[test]
@@ -289,6 +311,13 @@ fn prepare_uses_runtime_identity() {
     let install = root.to_owned();
     let writers = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let observed = writers.clone();
+    struct ClearMarkerHook;
+    impl Drop for ClearMarkerHook {
+        fn drop(&mut self) {
+            migration::set_localhost_migration_before_marker(None);
+        }
+    }
+    let _clear = ClearMarkerHook;
     migration::set_localhost_migration_before_marker(Some(Box::new(move || {
         assert_unmade(&install);
         let host = active_host_process(&install).unwrap().unwrap();
@@ -296,9 +325,7 @@ fn prepare_uses_runtime_identity() {
         observed.borrow_mut().push(host.pid);
     })));
     let mut children = vec![];
-    let result = start(root, &did, home.path(), &mut children, PREPARE_PROBE);
-    migration::set_localhost_migration_before_marker(None);
-    result.unwrap();
+    start(root, &did, home.path(), &mut children, PREPARE_PROBE).unwrap();
     assert_eq!(children.len(), 1);
     assert_ne!(children[0], std::process::id());
     assert_eq!(
@@ -352,6 +379,27 @@ fn prepare_preserves_a_deferred_move_and_clears_it_only_after_success() {
     let (next, _home) = request_startup(root, &did);
     let (_host, marker) = next.prepare("fixture").unwrap().serve_identity().unwrap();
     assert!(matches!(marker, Some(MarkerPlan::Keep)));
+}
+
+#[test]
+fn second_prepare_replies_with_the_admitted_identity() {
+    use crate::localhost_file_migration::MarkerPlan;
+    use elastos_server::managed::StartupResult;
+
+    let runtime = tempfile::tempdir().unwrap();
+    let root = runtime.path();
+    let (_, did) = elastos_identity::load_or_create_did(root).unwrap();
+    let (startup, home) = request_startup(root, &did);
+    let prepared = startup.prepare("fixture").unwrap();
+    let (host, plan) = check_second_prepare(root, || prepared.serve_identity()).unwrap();
+    assert!(matches!(plan, Some(MarkerPlan::Write)));
+    let reply: StartupResult = serde_json::from_reader(home).unwrap();
+    assert_eq!(reply.public_did(RUNTIME).unwrap(), did);
+    assert_eq!(elastos_identity::load_existing_did(root).unwrap().1, did);
+    drop(host);
+    assert!(elastos_server::host_lock::active_host_process(root)
+        .unwrap()
+        .is_none());
 }
 
 #[test]
