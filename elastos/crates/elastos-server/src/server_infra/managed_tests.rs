@@ -1276,24 +1276,7 @@ async fn pending_case(legacy: bool, remove: bool) {
     if legacy {
         std::os::unix::fs::symlink(root, home.path().join("legacy")).unwrap();
     }
-    use std::os::fd::AsRawFd;
-    use std::os::unix::process::CommandExt;
-    let (stream, events) = UnixStream::pair().unwrap();
-    let mut command = home_command(home.path(), peer, TICK_PROBE);
-    let fd = events.as_raw_fd();
-    command.env("TICK_FD", fd.to_string());
-    // Only change the child's descriptor flags. fcntl is async-signal-safe.
-    unsafe {
-        command.pre_exec(move || {
-            if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    let child = command.spawn().unwrap();
-    drop(command);
-    drop(events);
+    let (child, stream) = tick_child(home_command(home.path(), peer, TICK_PROBE));
     let pid = child.id();
     let check = startup
         .start_check("fixture", profile(false))
@@ -1525,4 +1508,448 @@ async fn stale_or_lost_tick_channel_cannot_withdraw_the_claim() {
         assert!(channel.follow_check(HOME, root, &registry).await.is_err());
         assert!(observe_tick(root, &registry, false).await);
     }
+}
+
+const START_PROBE: &str = "server_infra::managed_tests::home_start_probe";
+
+// Like the full-server fence fixture, sign a native stdio helper. The child
+// itself records its parent and reads the original file after Init.
+fn start_install(root: &Path) -> String {
+    let did = readable_install(root);
+    let binary = root.join("bin/localhost-provider");
+    let source = root.join("probe.rs");
+    fs::write(&source, r#"
+use std::{fs, io::{self, BufRead, Write}};
+extern "C" { fn getppid() -> i32; }
+fn main() {
+    let mut lines = io::stdin().lock().lines().map(Result::unwrap);
+    let init = lines.next().unwrap();
+    assert!(init.contains("\"op\":\"init\"") && init.contains("\"file_key\":true"));
+    let root = init.split("\"base_path\":\"").nth(1).unwrap().split('"').next().unwrap();
+    let public = std::path::Path::new(root).join("Public");
+    let mut log = fs::OpenOptions::new().create(true).append(true).open(public.join("spawn")).unwrap();
+    writeln!(log, "{} {}", std::process::id(), unsafe { getppid() }).unwrap();
+    println!("{{\"status\":\"ok\"}}");
+    for line in lines {
+        if line.contains("\"op\":\"shutdown\"") {
+            println!("{{\"status\":\"ok\"}}");
+            break;
+        }
+        assert!(line.contains("\"op\":\"read\"") && line.contains("Public/original"));
+        let bytes = fs::read(public.join("original")).unwrap();
+        println!("{{\"status\":\"ok\",\"data\":{{\"content\":{:?}}}}}", bytes);
+    }
+}
+"#).unwrap();
+    assert!(Command::new("rustc")
+        .arg(source)
+        .arg("-o")
+        .arg(&binary)
+        .status()
+        .unwrap()
+        .success());
+    sign_probe(root, &binary);
+    fs::create_dir_all(root.join("Public")).unwrap();
+    fs::write(root.join("Public/original"), b"original bytes").unwrap();
+    did
+}
+
+fn sign_probe(root: &Path, binary: &Path) {
+    let manifest = root.join("components.json");
+    let mut rows: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    rows["external"]["localhost-provider"]["platforms"][elastos_server::setup::detect_platform()]
+        ["checksum"] = provider_digest(&fs::read(binary).unwrap()).into();
+    fs::write(manifest, rows.to_string()).unwrap();
+    super::tests::sign_test_home(root);
+}
+
+// 89aad3d54: lc_check -> refuse_localhost::apply, server_infra.rs:917.
+// Wait for the real admission, spawn and replacement, not just the initial claim.
+async fn home_spawn(root: &Path) -> Arc<ProviderRegistry> {
+    select_public_probe(root);
+    let helper =
+        elastos_server::binaries::resolve_verified_native_provider_binary("localhost-provider")
+            .unwrap()
+            .unwrap();
+    let registry = Arc::new(ProviderRegistry::new());
+    let key = elastos_identity::load_existing_device_key(root).unwrap();
+    super::lc_check(&registry, root, &key, Some(helper)).await;
+    drop(key);
+    let check = super::LOCALHOST_CHECK_TASK.with(|slot| slot.borrow_mut().take().unwrap());
+    check.task.await.unwrap();
+    assert_eq!(elastos_server::local_apps::local_apps_refusal(root), None);
+    registry
+}
+
+#[tokio::test]
+async fn home_start_probe() {
+    use std::os::fd::AsFd;
+    if std::env::var_os("ELASTOS_TEST_MANAGED_HOME").is_none() {
+        return;
+    }
+    let stream = UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned().unwrap());
+    let root = super::default_data_dir();
+    fs::create_dir_all(&root).unwrap();
+    let (registry, cid) = initial_check(stream, true).await;
+    assert!(cid.is_some());
+    assert_checking(&root, &registry).await;
+    use std::os::fd::FromRawFd;
+    let fd = std::env::var("TICK_FD").unwrap().parse().unwrap();
+    let mut stream = unsafe { UnixStream::from_raw_fd(fd) };
+    stream.set_read_timeout(Some(LIMIT)).unwrap();
+    if std::env::var_os("HOME_SPAWN").is_some() {
+        let mut signal = [1];
+        std::io::Read::read_exact(&mut stream, &mut signal).unwrap();
+        assert_eq!(signal, [0]);
+        drop(registry);
+        read_original(home_spawn(&root).await.as_ref()).await;
+        return;
+    }
+    let channel = Endpoint {
+        peer: RUNTIME,
+        stream,
+    };
+    use elastos_server::{local_apps, provider_claims as claims};
+    let follow = channel.follow_profile(HOME, &root, &registry, profile(true));
+    if Path::new("conflict").exists() {
+        claims::unregister(
+            &registry,
+            &claims::ClaimOwner::Builtin("localhost"),
+            "localhost",
+        )
+        .await
+        .unwrap();
+        let other = Arc::new(local_apps::RefusingLocalhostProvider::new(
+            "other owner".into(),
+        ));
+        claims::register_builtin(&registry, "other", other)
+            .await
+            .unwrap();
+        let held = registry.get("localhost").await.unwrap();
+        let err = tokio::time::timeout(LIMIT, follow)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(err.to_string().contains("builtin:other"), "{err}");
+        assert!(Arc::ptr_eq(
+            &held,
+            &registry.get("localhost").await.unwrap()
+        ));
+        assert!(local_apps::local_apps_refusal(&root).is_some());
+        return;
+    }
+    let pending = Path::new("wait").exists();
+    let observe = async {
+        if pending {
+            fs::create_dir_all(root.join("identity")).unwrap();
+            std::os::unix::fs::symlink("device.key", root.join("identity/device.key")).unwrap();
+            assert!(fs::File::open(root.join("identity/device.key")).is_err());
+            local_apps::await_local_apps_decision(&root).await;
+            observe_tick(&root, &registry, true).await;
+            fs::write("pending", std::process::id().to_string()).unwrap();
+        }
+        while local_apps::local_apps_refusal(&root).is_some() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        if pending {
+            typed_localhost_calls(&registry).await;
+            assert!(!root.join("identity/identity.lock").exists());
+        }
+        if Path::new("disconnect").exists() {
+            fs::write("read", std::process::id().to_string()).unwrap();
+            return;
+        }
+        read_original(&registry).await;
+    };
+    tokio::time::timeout(LIMIT, async {
+        if Path::new("disconnect").exists() {
+            tokio::select! {
+                result = follow => panic!("early exit: {result:?}"),
+                () = observe => (),
+            }
+        } else {
+            let (result, ()) = tokio::join!(follow, observe);
+            result.unwrap();
+            assert!(registry.schemes().await.is_empty());
+        }
+    })
+    .await
+    .unwrap();
+}
+
+async fn typed_localhost_calls(registry: &ProviderRegistry) {
+    use super::provider::{ResourceAction, ResourceRequest, ResourceResponse};
+    use serde_json::json;
+    let claim = registry.get("localhost").await.unwrap();
+    assert_eq!(claim.schemes(), ["localhost"]);
+    for denied in [
+        json!({"op":"init","config":{}}),
+        json!({"op":"read","path":"Public/original","root":"/"}),
+        json!({"op":"read","path":"chain://Public/original"}),
+        json!({"op":"read","path":"Public/../identity/device.key"}),
+        json!({"op":"read","path":"identity/device.key"}),
+    ] {
+        assert_eq!(
+            claim.send_raw(&denied).await.unwrap()["code"],
+            "localhost_refused"
+        );
+    }
+    let request = ResourceRequest {
+        uri: "localhost://Public/original".into(),
+        _scheme: "localhost".into(),
+        path: "Public/original".into(),
+        _capsule_id: "fixture".into(),
+        action: ResourceAction::Read,
+        content: None,
+        recursive: false,
+    };
+    let ResourceResponse::Data(bytes) = claim.handle(request).await.unwrap() else {
+        panic!("missing typed file response")
+    };
+    assert_eq!(bytes, b"original bytes");
+}
+
+async fn read_original(registry: &ProviderRegistry) {
+    assert_eq!(registry.schemes().await, ["localhost"]);
+    let claim = registry.get("localhost").await.unwrap();
+    let answer = claim
+        .send_raw(&serde_json::json!({"op":"read", "path":"localhost://Public/original"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        answer["data"]["content"],
+        serde_json::json!(b"original bytes")
+    );
+    claim.shutdown().await.unwrap();
+    fs::write("read", std::process::id().to_string()).unwrap();
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum StartCase {
+    Control,
+    Managed,
+    Conflict,
+    Pending,
+    Disconnect,
+}
+
+async fn start_case(case: StartCase) {
+    let control = case == StartCase::Control;
+    let runtime = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let base = runtime.path();
+    let root = base.join(if cfg!(target_os = "macos") {
+        "Library/Application Support/elastos"
+    } else {
+        "elastos"
+    });
+    let did = start_install(&root);
+    select_public_probe(&root);
+    let (stream, peer) = UnixStream::pair().unwrap();
+    stream.set_read_timeout(Some(LIMIT)).unwrap();
+    let startup = admit(&root, &did, stream).unwrap();
+    let mut command = home_command(home.path(), peer, START_PROBE);
+    if std::env::var_os(PUBLIC_ONLY).is_some() {
+        command.env(PUBLIC_ONLY, "1");
+    }
+    if control || std::env::var_os("ELASTOS_TEST_RESTORE_HOME_SPAWN").is_some() {
+        command.env("HOME_SPAWN", "1");
+    }
+    if case == StartCase::Conflict {
+        fs::write(home.path().join("conflict"), []).unwrap();
+    }
+    if case == StartCase::Disconnect {
+        fs::write(home.path().join("disconnect"), []).unwrap();
+    }
+    let lease = if case == StartCase::Pending {
+        fs::write(home.path().join("wait"), []).unwrap();
+        Some(rollback(&root))
+    } else {
+        command.env("HOME", base).env("XDG_DATA_HOME", base);
+        None
+    };
+    let (child, stream) = tick_child(command);
+    let home_pid = child.id();
+    let check = startup.start_check("fixture", profile(true)).await.unwrap();
+    let channel = Endpoint { peer: HOME, stream };
+    let release = async {
+        if let Some(lease) = lease {
+            while fs::read_to_string(home.path().join("pending")).ok() != Some(home_pid.to_string())
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(!root.join("Public/spawn").exists());
+            drop(lease);
+        }
+    };
+    let result = if control {
+        let (host, input) = check.run_ticks(channel).await.unwrap();
+        let (mut config, mut events) = input.unwrap();
+        zeroize::Zeroize::zeroize(&mut config.encryption_key);
+        tokio::io::AsyncWriteExt::write_u8(&mut events, 0)
+            .await
+            .unwrap();
+        Ok(host)
+    } else {
+        tokio::time::timeout(LIMIT, async {
+            tokio::join!(check.serve_localhost(channel), release).0
+        })
+        .await
+        .unwrap()
+    };
+    wait_child(child);
+    assert_eq!(
+        result.is_err(),
+        matches!(case, StartCase::Conflict | StartCase::Disconnect),
+        "{:?}",
+        result.as_ref().err()
+    );
+    if case != StartCase::Conflict {
+        assert_eq!(
+            fs::read_to_string(home.path().join("read")).unwrap(),
+            home_pid.to_string()
+        );
+    }
+    assert_eq!(elastos_identity::load_existing_did(&root).unwrap().1, did);
+    let log = fs::read_to_string(root.join("Public/spawn")).unwrap();
+    let pids: Vec<_> = log
+        .split_whitespace()
+        .map(|p| p.parse::<u32>().unwrap())
+        .collect();
+    assert_eq!(pids.len(), 2, "expected exactly one helper");
+    assert_eq!(
+        unsafe { libc::kill(pids[0] as i32, 0) },
+        -1,
+        "unreaped helper"
+    );
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
+    eprintln!(
+        "localhost parent {} Home {home_pid} Runtime {}",
+        pids[1],
+        std::process::id()
+    );
+    assert_eq!(
+        pids[1],
+        if control {
+            home_pid
+        } else {
+            std::process::id()
+        },
+        "localhost helper parent"
+    );
+}
+
+#[tokio::test]
+async fn localhost_start_owner() {
+    start_case(StartCase::Control).await;
+    start_case(StartCase::Managed).await;
+    start_case(StartCase::Conflict).await;
+}
+
+#[tokio::test]
+async fn localhost_proxy_reaps_the_helper_on_channel_loss() {
+    start_case(StartCase::Disconnect).await;
+}
+
+#[tokio::test]
+async fn localhost_pending_to_ready_without_home_key_or_restart() {
+    start_case(StartCase::Pending).await;
+}
+
+fn tick_child(mut command: Command) -> (std::process::Child, UnixStream) {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    let (stream, events) = UnixStream::pair().unwrap();
+    let fd = events.as_raw_fd();
+    command.env("TICK_FD", fd.to_string());
+    // Only change the child's descriptor flags. fcntl is async-signal-safe.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = command.spawn().unwrap();
+    drop(command);
+    drop(events);
+    (child, stream)
+}
+
+// An explicit key-free process fixture for unit runs on hosts that cannot
+// nest Seatbelt. Normal runs exercise the actual OS entry. Never retry it.
+const PUBLIC_ONLY: &str = "ELASTOS_TEST_PUBLIC_PROBE_ONLY";
+thread_local! {
+    static PROBE_PATH: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+fn select_public_probe(root: &Path) {
+    if std::env::var_os(PUBLIC_ONLY).is_some() {
+        PROBE_PATH.replace(Some(root.join("bin/localhost-provider")));
+    }
+}
+pub(super) fn public_probe_only(binary: &CheckedExecutable) -> bool {
+    PROBE_PATH.with_borrow(|path| path.as_deref() == Some(binary.path()))
+}
+pub(super) async fn start_public_probe(
+    binary: &CheckedExecutable,
+    mut config: super::provider::BridgeProviderConfig,
+) -> Result<Arc<super::provider::ProviderBridge>, super::provider::bridge::BridgeError> {
+    use zeroize::Zeroize;
+    assert_eq!(config.encryption_key.len(), 64);
+    config.encryption_key.zeroize();
+    super::provider::ProviderBridge::spawn(binary, config)
+        .await
+        .map(Arc::new)
+}
+
+#[tokio::test]
+async fn localhost_rechecks_the_selected_release_before_spawn() {
+    let runtime = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let root = runtime.path();
+    let did = start_install(root);
+    let (stream, peer) = UnixStream::pair().unwrap();
+    let startup = admit(root, &did, stream).unwrap();
+    let client = Endpoint {
+        peer: RUNTIME,
+        stream: peer,
+    };
+    let (check, response) = tokio::join!(
+        startup.start_check("fixture", profile(true)),
+        client.request_check(HOME, profile(true), home.path())
+    );
+    let (_, registry, cid) = response.unwrap();
+    let binary = root.join("bin/localhost-provider");
+    assert_eq!(cid, Some(provider_digest(&fs::read(&binary).unwrap())));
+    // Both manifests now admit a different executable. The selection
+    // reported to Home still binds this check.
+    let mut bytes = fs::read(&binary).unwrap();
+    bytes.push(0);
+    fs::write(&binary, &bytes).unwrap();
+    sign_probe(root, &binary);
+    let (stream, peer) = UnixStream::pair().unwrap();
+    let channel = Endpoint {
+        peer: RUNTIME,
+        stream: peer,
+    };
+    let (result, followed) = tokio::time::timeout(LIMIT, async {
+        tokio::join!(
+            check
+                .unwrap()
+                .serve_localhost(Endpoint { peer: HOME, stream }),
+            channel.follow_profile(HOME, home.path(), &registry, profile(true))
+        )
+    })
+    .await
+    .unwrap();
+    followed.unwrap();
+    let err = result.expect_err("a changed selection must stop");
+    assert!(err.to_string().contains("selection changed"), "{err:#}");
+    assert!(!root.join("Public/spawn").exists());
+    assert!(observe_tick(home.path(), &registry, false).await);
 }

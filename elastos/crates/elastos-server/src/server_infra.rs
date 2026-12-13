@@ -578,6 +578,10 @@ async fn spawn_allow_listed_provider(
                 "provider start is refused: {component_key} has no admitted authority"
             ))
         })?;
+    #[cfg(test)]
+    if managed_tests::public_probe_only(binary) {
+        return managed_tests::start_public_probe(binary, config).await;
+    }
     let confined = provider::ProviderBridge::spawn_path_allow(
         component_key,
         authority.authority(),
@@ -14909,7 +14913,7 @@ fn main() {
     /// release with a trusted source, as an installed Home has. Native
     /// provider starts admit their executable against this release.
     #[cfg(unix)]
-    fn sign_test_home(data_dir: &Path) {
+    pub(super) fn sign_test_home(data_dir: &Path) {
         use elastos_common::localhost::{
             publisher_release_head_path, publisher_release_manifest_path,
         };

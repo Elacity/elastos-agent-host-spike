@@ -141,6 +141,7 @@ pub(in crate::server_infra) struct InitialCheck {
     pub roots: LocalRoots,
     key: Zeroizing<[u8; 32]>,
     pub helper: Option<CheckedExecutable>,
+    cid: Option<String>,
 }
 
 #[cfg(test)]
@@ -204,6 +205,7 @@ impl ManagedStartup {
             roots,
             key,
             helper,
+            cid: helper_cid.clone(),
         };
         startup.endpoint.send(LocalhostChecking {
             runtime: startup.runtime,
@@ -256,6 +258,17 @@ impl Endpoint {
         root: &Path,
         registry: &ProviderRegistry,
     ) -> Result<()> {
+        self.follow_profile(home, root, registry, LocalhostProfile::NoHelper)
+            .await
+    }
+
+    pub(in crate::server_infra) async fn follow_profile(
+        self,
+        home: Peer,
+        root: &Path,
+        registry: &ProviderRegistry,
+        profile: LocalhostProfile,
+    ) -> Result<()> {
         Peer::check_pair(self.peer, home)?;
         let expected = self.peer;
         let mut events = self.events()?;
@@ -272,7 +285,13 @@ impl Endpoint {
             .await;
             let sentence = match &next {
                 Ok(LocalhostEvent::Pending) if !pending => LOCALHOST_FILES_PENDING_UPDATE,
-                Ok(LocalhostEvent::Withdraw) => {
+                Ok(LocalhostEvent::Ready) if profile == LocalhostProfile::CheckedHelper => {
+                    let result =
+                        super::proxy::publish(events, home, expected, root, registry).await;
+                    local_apps::set_local_apps_refusal(root, Some(STOPPED.into()));
+                    return result;
+                }
+                Ok(LocalhostEvent::Withdraw) if profile == LocalhostProfile::NoHelper => {
                     let owner = provider_claims::ClaimOwner::Builtin("localhost");
                     provider_claims::unregister(registry, &owner, "localhost").await?;
                     local_apps::set_local_apps_refusal(root, None);
@@ -349,4 +368,80 @@ async fn send_event(events: &mut UnixStream, runtime: Peer, event: LocalhostEven
     let data = serde_json::to_vec(&(runtime, event))?;
     events.write_u8(data.len().try_into()?).await?;
     Ok(events.write_all(&data).await?)
+}
+
+impl InitialCheck {
+    pub(in crate::server_infra) async fn serve_localhost(
+        self,
+        channel: Endpoint,
+    ) -> Result<FileLock> {
+        let startup = self.startup.clone();
+        let cid = self
+            .cid
+            .clone()
+            .context("localhost helper was not selected")?;
+        let (host, input) = self.run_ticks(channel).await?;
+        let (mut config, mut events) = input.context("missing localhost configuration")?;
+        #[cfg(test)]
+        if std::env::var_os("ELASTOS_TEST_RESTORE_HOME_SPAWN").is_some() {
+            config.encryption_key.zeroize();
+            events.write_u8(0).await?;
+            return Ok(host);
+        }
+        let root = &startup.root;
+        local_apps::set_local_apps_refusal(root, Some(local_apps::LOCAL_APPS_CHECKING.into()));
+        let start = async {
+            // Re-admit after rollback clears, pinning the bytes Home was
+            // told to expect. Keep the signed release read off the executor.
+            let dir = root.clone();
+            let helper = tokio::task::spawn_blocking(move || {
+                let path = dir.join("bin/localhost-provider");
+                let fresh = elastos_server::setup::verify_installed_component_start(
+                    &dir,
+                    "localhost-provider",
+                    &path,
+                )?;
+                ensure!(
+                    fresh.signed_checksum()? == cid,
+                    "localhost selection changed"
+                );
+                let pin = CheckedExecutable::pinned(&path, &cid).map_err(anyhow::Error::msg)?;
+                Ok::<_, anyhow::Error>(pin.with_home_data_dir(&dir))
+            })
+            .await??;
+            let config = std::mem::take(&mut config);
+            super::super::spawn_allow_listed_provider("localhost-provider", &helper, root, config)
+                .await
+                .map_err(anyhow::Error::from)
+        }
+        .await;
+        let bridge = match start {
+            Ok(bridge) => bridge,
+            Err(err) => {
+                config.encryption_key.zeroize();
+                local_apps::set_local_apps_refusal(root, Some(STOPPED.into()));
+                send_event(&mut events, startup.runtime, LocalhostEvent::Refused).await?;
+                return Err(err);
+            }
+        };
+        let serving = async {
+            send_event(&mut events, startup.runtime, LocalhostEvent::Ready).await?;
+            super::proxy::serve(
+                events,
+                startup.endpoint.peer,
+                startup.runtime,
+                root,
+                &bridge,
+            )
+            .await
+        };
+        let result = tokio::select! {
+            result = serving => result,
+            Some(_) = bridge.exited() => Err(anyhow::anyhow!("localhost helper exited")),
+        };
+        local_apps::set_local_apps_refusal(root, Some(STOPPED.into()));
+        bridge.shutdown().await?;
+        result?;
+        Ok(host)
+    }
 }

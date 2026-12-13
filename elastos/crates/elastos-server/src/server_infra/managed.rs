@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 mod localhost;
+mod proxy;
 
 pub(super) struct VerifiedInstall<'a> {
     pub id: NonZeroU64,
