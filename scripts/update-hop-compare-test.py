@@ -580,6 +580,7 @@ class CliFixtureTests(unittest.TestCase):
                                                     "ELASTOS_CI_FIXTURE_REFERENCE": self.manifest["reference"], "ELASTOS_CI_REQUIRE_REAL_RUNTIME": "0", "ELASTOS_CI_FIXTURE_SCOPE": "ci-rehearsal"})
         self.env.start()
         self.addCleanup(self.env.stop)
+        observer.os.environ.pop("ELASTOS_UPDATE_HOP_TARGET_VERSION", None)
 
     def freeze(self):
         observer.write(self.root / "manifest.json", self.manifest)
@@ -2385,7 +2386,29 @@ class CliFixtureTests(unittest.TestCase):
     def test_local_build_receipt_is_refused_by_ci_generation_and_keys_are_removed(self):
         self.assert_generated_signed_fixture(foreign_build=True)
 
-    def assert_generated_signed_fixture(self, local_rehearsal=None, foreign_build=False, metadata=False):
+    def test_v3_generation_and_admission_bind_the_target_to_the_build(self):
+        generated, manifest = self.assert_generated_signed_fixture(target_version="3.0.0")
+        self.assertEqual(manifest["target_version"], "3.0.0")
+        self.assertEqual(manifest["next"]["version"], "3.0.1")
+        config = observer.cli_json(generated / "fixture.json")
+        for fault in ("missing", "manifest", "build"):
+            changed = copy.deepcopy(manifest)
+            if fault == "build":
+                path = generated / manifest["build"]
+                observer.write(path, {**observer.cli_json(path), "target_version": "2.0.3"})
+                changed["files"][manifest["build"]].update(sha256=observer.digest(path), bytes=path.stat().st_size)
+            elif fault == "missing":
+                del changed["target_version"]
+            else:
+                changed["target_version"] = "3.0.1"
+            observer.write(generated / "manifest.json", changed)
+            sha = config["immutable"]["sha256"] = observer.digest(generated / "manifest.json")
+            with self.subTest(fault=fault), patch.dict(observer.os.environ, {
+                    "ELASTOS_CI_FIXTURE_MANIFEST_SHA256": sha, "ELASTOS_CI_FIXTURE_REFERENCE": ""}), \
+                    self.assertRaisesRegex(ValueError, "target version"):
+                observer.cli_admit(config)
+
+    def assert_generated_signed_fixture(self, local_rehearsal=None, foreign_build=False, metadata=False, target_version=None):
         spec = importlib.util.spec_from_file_location("fixture_records_test", Path(__file__).with_name("release-fixture-records.py"))
         records_module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(records_module)
@@ -2408,13 +2431,14 @@ class CliFixtureTests(unittest.TestCase):
         system_runtime.write_bytes(native.read_bytes() + b"System-applied version")
         build_receipt = self.root / "build-receipt.json"
         source = {"commit": "a" * 40, "tree": "a" * 40}
-        previous, published_source = self.previous_release(native)
-        observer.write(build_receipt, {"schema": "elastos.update-hop.build/v1", "source": source,
+        old, new, following = ("2.0.2", "3.0.0", "3.0.1") if target_version else ("0.7.1", "0.7.2", "0.7.3")
+        previous, published_source = self.previous_release(native, old)
+        observer.write(build_receipt, {"schema": "elastos.update-hop.build/v1", "source": source, "target_version": new,
             "command": ["cargo", "build", "--locked", "--release", "-p", "elastos-server", "--bin", "elastos"],
             "status": "passed", "cleanup": {"passed": True}, **{name: {"source": binary_source, "version": version,
             "sha256": observer.digest(path), "version_environment": environment} for name, path, version, binary_source, environment in (
-                ("old", native, "0.7.1", published_source, None), ("new", next_runtime, "0.7.2", source, "0.7.2"),
-                ("next", system_runtime, "0.7.3", source, "0.7.3"))}})
+                ("old", native, old, published_source, None), ("new", next_runtime, new, source, new),
+                ("next", system_runtime, following, source, following))}})
         if local_rehearsal is not None or foreign_build:
             build = observer.cli_json(build_receipt)
             build.update(proof_scope="local-rehearsal", reference=local_rehearsal or "local-rehearsal:" + "a" * 40 + ":UP-03-test")
@@ -2424,7 +2448,8 @@ class CliFixtureTests(unittest.TestCase):
         generated = self.root / "generated"
         real_run, key_paths = observer.subprocess.run, []
         def command(argv, **kwargs):
-            versions = {"elastos": b"elastos 0.7.1\n", "elastos-next": b"elastos 0.7.2\n", "elastos-system": b"elastos 0.7.3\n"}
+            versions = {name: f"elastos {version}\n".encode() for name, version in
+                        (("elastos", old), ("elastos-next", new), ("elastos-system", following))}
             if Path(argv[0]).name in versions:
                 if argv[1] == "--version":
                     return subprocess.CompletedProcess(argv, 0, versions[Path(argv[0]).name], b"")
@@ -2470,7 +2495,7 @@ class CliFixtureTests(unittest.TestCase):
                 self.assertFalse((generated / "generator").exists())
                 return
             receipt = observer.cli_generate_hop(generated, native, next_runtime, system_runtime, build_receipt, support, previous,
-                                                local_rehearsal, metadata_path)
+                                                local_rehearsal, metadata_path, target_version=target_version)
         self.assertEqual(receipt["proof_scope"], "local-rehearsal" if local_rehearsal is not None else "ci-rehearsal")
         if local_rehearsal is not None:
             self.assertEqual(receipt["reference"], local_rehearsal)
@@ -2596,7 +2621,7 @@ class CliFixtureTests(unittest.TestCase):
                          [generated_manifest["signer_did"], ""])
         # Refusals claim the release after new, so an installed new release must refuse them.
         self.assertEqual({observer.cli_json(generated / publications[case]["release"])["payload"]["version"]
-                          for case in observer.CLI_REFUSALS}, {"0.7.3"})
+                          for case in observer.CLI_REFUSALS}, {following})
         self.assertNotEqual(generated_manifest["signer_did"], observer.cli_json(generated / generated_manifest["publications"]["wrong-signer-head"]["head"])["signer_did"])
         generated_manifest["proof_kind"] = "harness-self-test"
         observer.write(generated / "manifest.json", generated_manifest)
@@ -2656,6 +2681,33 @@ class CliFixtureTests(unittest.TestCase):
         self.assertEqual(json.loads(stderr.getvalue()), {"status": "unavailable", "reason": "previous release pin lacks head_cid"})
         self.assertFalse(output.exists())
         self.assertEqual(observer.read(pin_path), {key: value for key, value in pin.items() if key != "head_cid"})
+
+    def test_hop_target_requires_a_newer_semantic_version(self):
+        for target in ("", "v3.0.0", "3.0", "03.0.0", "3.0.0-rc.01", "2.0.1", "2.0.2-rc.1", "2.0.2", "2.0.2+build"):
+            with self.subTest(target=target), patch.dict(observer.os.environ, {"ELASTOS_UPDATE_HOP_TARGET_VERSION": target}), \
+                    self.assertRaises(ValueError):
+                observer.cli_next_version("2.0.2")
+        self.assertEqual(observer.cli_next_version("2.0.2"), "2.0.3")
+        self.assertEqual(observer.cli_next_version("2.0.3"), "2.0.4")
+        self.assertEqual(observer.cli_next_version("2.0.2", "2.0.10"), "2.0.10")
+        with patch.dict(observer.os.environ, {"ELASTOS_UPDATE_HOP_TARGET_VERSION": "3.0.0"}):
+            with self.assertRaisesRegex(ValueError, "configured hop target version differs"):
+                observer.cli_next_version("2.0.2", "2.0.3")
+
+    def test_target_version_flag_applies_only_to_build_and_generation(self):
+        common = ["--target-version", "3.0.0", "--runtime", "old", "--previous", "previous"]
+        extra = ["--next-runtime", "new", "--system-runtime", "next", "--build-receipt", "build", "--support-home", "home"]
+        for operation, function, options in (("build-ci-hop", "cli_build_hop", common),
+                                             ("generate-ci-hop", "cli_generate_hop", common + extra)):
+            with self.subTest(operation=operation), patch.object(observer.sys, "argv", ["observer", operation, "root", *options]), \
+                    patch.object(observer, function, return_value={}) as call, patch.object(observer.os, "umask"), \
+                    patch.object(observer.signal, "signal"), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(observer.main(), 0)
+                self.assertEqual(call.call_args.args[-1], "3.0.0")
+        with patch.object(observer.sys, "argv", ["observer", "check-result", "file", "--target-version", "3.0.0"]), \
+                patch.object(observer.os, "umask"), patch.object(observer.signal, "signal"), contextlib.redirect_stderr(io.StringIO()) as error:
+            self.assertEqual(observer.main(), 2)
+            self.assertIn("target version applies only", error.getvalue())
 
     def test_next_release_advances_the_last_prerelease_field_or_the_patch(self):
         for version, expected in (("0.8.0-alpha.6", "0.8.0-alpha.7"), ("0.7.1", "0.7.2"), ("1.2.3-rc.9", "1.2.3-rc.10")):
@@ -3001,31 +3053,60 @@ class CliFixtureTests(unittest.TestCase):
             journal.unlink()
             self.assertEqual(observer.cli_rollback_release_snapshot(home), before)
 
-    def test_check_result_requires_the_system_updates_refusals_no_new_provider_warnings_and_undo(self):
-        installer_status = ("ElastOS 0.8.0-alpha.10 needs the install command once; this Home cannot apply it itself. "
+    def hop_result(self, pinned="0.8.0-alpha.8", new="0.8.0-alpha.9", following="0.8.0-alpha.10"):
+        installer_status = (f"ElastOS {following} needs the install command once; this Home cannot apply it itself. "
                             "Your current version is unchanged. Run this once: curl -fsSL 'https://publisher.invalid/install.sh' | bash")
+        refusals = {case: {"status": "passed"} for case in observer.CLI_REFUSALS}
+        return {"schema": "elastos.update-hop.result/v1", "status": "passed", "platform": "x86_64-linux",
+                "old": {"version": pinned}, "new": {"version": new},
+                "previous_release": {"version": pinned},
+                "paths": {"m1-install": {"checks": {**refusals, "initial-home": {
+                    "system": {"did_provider_started": True, "provider_warnings": {"new": []},
+                               "published_system": {"phase": "updated", "from": pinned, "to": new},
+                               "installer_required": {"phase": "failed", "home_kept": True, "support_unchanged": True},
+                               "stages": {"refused": {"current_version": new},
+                                          "installer-offer": {"current_version": new, "changes": "Fixture unknown-kind"},
+                                          "installer-required": {"current_version": new, "status": installer_status},
+                                          "next-updated": {"current_version": following}}},
+                    "undo": {"status": "passed", "version": new, "from": following,
+                             "refused_plain_update": {"exit": 1}, "rollback": {"exit": 0},
+                             "refused_pre_records": {"exit": 1, "timed_out": False, "version": pinned,
+                                 "boundary": "update required: this Home's release predates signed capsule records",
+                                 "release_files_unchanged": True, "home_kept": True}}}}},
+                          "m2-discovery": {"checks": {**json.loads(json.dumps(refusals)), observer.CLI_INSTALLER_CASE: {"status": "passed"},
+                                                      observer.CLI_UBUNTU_CASE: {"status": "passed", "home": {"authenticated_health": True},
+                                                                                 "update": {"from": new, "to": following}}}}}}
 
-        def result(pinned="0.8.0-alpha.8"):
-            refusals = {case: {"status": "passed"} for case in observer.CLI_REFUSALS}
-            return {"schema": "elastos.update-hop.result/v1", "status": "passed", "platform": "x86_64-linux",
-                    "old": {"version": pinned}, "new": {"version": "0.8.0-alpha.9"},
-                    "previous_release": {"version": pinned},
-                    "paths": {"m1-install": {"checks": {**refusals, "initial-home": {
-                        "system": {"did_provider_started": True, "provider_warnings": {"new": []},
-                                   "published_system": {"phase": "updated", "from": pinned, "to": "0.8.0-alpha.9"},
-                                   "installer_required": {"phase": "failed", "home_kept": True, "support_unchanged": True},
-                                   "stages": {"refused": {"current_version": "0.8.0-alpha.9"},
-                                              "installer-offer": {"current_version": "0.8.0-alpha.9", "changes": "Fixture unknown-kind"},
-                                              "installer-required": {"current_version": "0.8.0-alpha.9", "status": installer_status},
-                                              "next-updated": {"current_version": "0.8.0-alpha.10"}}},
-                        "undo": {"status": "passed", "version": "0.8.0-alpha.9", "from": "0.8.0-alpha.10",
-                                 "refused_plain_update": {"exit": 1}, "rollback": {"exit": 0},
-                                 "refused_pre_records": {"exit": 1, "timed_out": False, "version": pinned,
-                                     "boundary": "update required: this Home's release predates signed capsule records",
-                                     "release_files_unchanged": True, "home_kept": True}}}}},
-                              "m2-discovery": {"checks": {**json.loads(json.dumps(refusals)), observer.CLI_INSTALLER_CASE: {"status": "passed"},
-                                                          observer.CLI_UBUNTU_CASE: {"status": "passed", "home": {"authenticated_health": True},
-                                                                                     "update": {"from": "0.8.0-alpha.9", "to": "0.8.0-alpha.10"}}}}}}
+    def test_v3_target_selects_the_first_hop_and_checks_both_versions(self):
+        with patch.dict(observer.os.environ, {"ELASTOS_UPDATE_HOP_TARGET_VERSION": "3.0.0"}):
+            self.assertEqual(observer.cli_next_version("2.0.2"), "3.0.0")
+            result = self.hop_result("2.0.2", "3.0.0", "3.0.1")
+            verdict = observer.cli_check_result(result, "x86_64-linux")
+            self.assertEqual(verdict["to"], "3.0.0")
+            self.assertEqual(verdict["next"], "3.0.1")
+            with self.assertRaisesRegex(ValueError, "pinned starting version"):
+                observer.cli_check_result(self.hop_result("2.0.1", "3.0.0", "3.0.1"), "x86_64-linux")
+            for new, following in (("2.0.3", "2.0.4"), ("3.0.0", "3.0.2")):
+                with self.subTest(new=new, following=following), self.assertRaises(ValueError):
+                    observer.cli_check_result(self.hop_result("2.0.2", new, following), "x86_64-linux")
+
+    def test_result_checks_the_recorded_target_without_the_build_environment(self):
+        result = self.hop_result("2.0.2", "3.0.0", "3.0.1")
+        result["target_version"] = "3.0.0"
+        result["build"] = {"target_version": "3.0.0", "new": {"version": "3.0.0", "version_environment": "3.0.0"},
+                           "next": {"version": "3.0.1", "version_environment": "3.0.1"}}
+        self.assertEqual(observer.cli_check_result(result, "x86_64-linux")["next"], "3.0.1")
+        for field in ("target_version", "new", "next"):
+            changed = copy.deepcopy(result)
+            if field == "target_version":
+                changed["build"][field] = "2.0.3"
+            else:
+                changed["build"][field]["version_environment"] = "3.0.2"
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                observer.cli_check_result(changed, "x86_64-linux")
+
+    def test_check_result_requires_the_system_updates_refusals_no_new_provider_warnings_and_undo(self):
+        result = self.hop_result
         linux = "x86_64-linux"
         verdict = observer.cli_check_result(result(), linux)
         self.assertEqual((verdict["from"], verdict["to"], verdict["next"]), ("0.8.0-alpha.8", "0.8.0-alpha.9", "0.8.0-alpha.10"))
@@ -3034,16 +3115,21 @@ class CliFixtureTests(unittest.TestCase):
                                           "pre_records_rollback_refused": "0.8.0-alpha.8"})
         # From 0.8.0-alpha.7 on, a published System installs changed support (#246), by version
         # precedence rather than text; an older pin cannot pass the journey at all.
-        for pinned, installs in (("0.8.0-alpha.7", True), ("0.8.0-alpha.10", True), ("0.8.0", True),
-                                 ("0.8.0-alpha.6", False), ("0.7.9", False)):
+        for pinned, new, following, installs in (("0.8.0-alpha.7", "0.8.0-alpha.8", "0.8.0-alpha.9", True),
+                                                 ("0.8.0-alpha.10", "0.8.0-alpha.11", "0.8.0-alpha.12", True),
+                                                 ("0.8.0", "0.8.1", "0.8.2", True),
+                                                 ("0.8.0-alpha.6", "0.8.0-alpha.7", "0.8.0-alpha.8", False),
+                                                 ("0.7.9", "0.7.10", "0.7.11", False)):
             with self.subTest(pinned=pinned):
+                value = result(pinned, new, following)
                 if installs:
-                    self.assertEqual(observer.cli_check_result(result(pinned), linux)["from"], pinned)
+                    self.assertEqual(observer.cli_check_result(value, linux)["from"], pinned)
                 else:
                     with self.assertRaisesRegex(ValueError, "cannot install changed support from System"):
-                        observer.cli_check_result(result(pinned), linux)
+                        observer.cli_check_result(value, linux)
         # Only a Linux hop installs the default Ubuntu account layout.
         home = lambda value: value["paths"]["m1-install"]["checks"]["initial-home"]  # noqa: E731
+        installer_status = home(result())["system"]["stages"]["installer-required"]["status"]
         mac = result()
         mac.update(platform="aarch64-darwin")
         mac["paths"]["m2-discovery"]["checks"].pop(observer.CLI_UBUNTU_CASE)
@@ -3206,11 +3292,16 @@ class CliFixtureTests(unittest.TestCase):
     def test_local_hop_builder_binds_clean_source_reference_and_native_versions(self):
         self.assert_hop_builder("local-rehearsal:" + "a" * 40 + ":UP-03-test")
 
-    def assert_hop_builder(self, local_rehearsal=None):
+    def test_hop_builder_compiles_the_target_then_its_patch(self):
+        with patch.dict(observer.os.environ, {"ELASTOS_UPDATE_HOP_TARGET_VERSION": "3.0.0"}):
+            self.assert_hop_builder(versions=("2.0.2", "3.0.0", "3.0.1"))
+
+    def assert_hop_builder(self, local_rehearsal=None, versions=("0.8.0-alpha.6", "0.8.0-alpha.7", "0.8.0-alpha.8")):
+        old, new, following = versions
         header = b"\xcf\xfa\xed\xfe" + (0x0100000c).to_bytes(4, "little") + b"\0" * 4 + (2).to_bytes(4, "little") + b"\0" * 16
         published = self.root / "published-runtime"
         published.write_bytes(header + b"published")
-        previous, published_source = self.previous_release(published, "0.8.0-alpha.6")
+        previous, published_source = self.previous_release(published, old)
         runtime = self.root / "built-runtime"
         runtime.write_bytes(header + b"N")
         destination = self.root / "build-inputs"
@@ -3220,15 +3311,15 @@ class CliFixtureTests(unittest.TestCase):
             stdout = b""
             if label == "old-version":
                 self.assertEqual(argv[0], str(destination / "elastos-old"))
-                stdout = b"elastos 0.8.0-alpha.6\n"
+                stdout = f"elastos {old}\n".encode()
             elif label in ("build-next", "build-system"):
-                version = "0.8.0-alpha.7" if label == "build-next" else "0.8.0-alpha.8"
+                version = new if label == "build-next" else following
                 self.assertEqual(env["ELASTOS_RELEASE_VERSION"], version)
                 self.assertEqual(env, {**os.environ, "ELASTOS_RELEASE_VERSION": version})
                 self.assertEqual(timeout, 1800)
                 runtime.write_bytes(header + (b"N+1" if label == "build-next" else b"N+2"))
             else:
-                stdout = b"elastos 0.8.0-alpha.7\n" if label == "new-version" else b"elastos 0.8.0-alpha.8\n"
+                stdout = f"elastos {new if label == 'new-version' else following}\n".encode()
             (destination / (label + ".stdout")).write_bytes(stdout)
             (destination / (label + ".stderr")).write_bytes(b"")
             return {"exit": 0}
@@ -3247,15 +3338,16 @@ class CliFixtureTests(unittest.TestCase):
              patch.object(observer.CliProcesses, "command", command), patch.object(observer.CliProcesses, "cleanup", return_value={"errors": []}):
             receipt = observer.cli_build_hop(destination, runtime, previous, local_rehearsal)
         self.assertEqual(receipt["status"], "passed")
+        self.assertEqual(observer.cli_json(destination / "build.json")["target_version"], new)
         # Old is the published release, not this source's build.
         self.assertEqual((destination / "elastos-old").read_bytes(), header + b"published")
-        self.assertEqual((receipt["old"]["version"], receipt["old"]["source"]), ("0.8.0-alpha.6", published_source))
+        self.assertEqual((receipt["old"]["version"], receipt["old"]["source"]), (old, published_source))
         self.assertEqual((destination / "elastos-new").read_bytes(), header + b"N+1")
-        self.assertEqual(receipt["new"]["version_environment"], "0.8.0-alpha.7")
+        self.assertEqual(receipt["new"]["version_environment"], new)
         self.assertEqual(receipt["new"]["sha256"], observer.digest(destination / "elastos-new"))
         # The release new's System applies is this source compiled again as the one after it.
         self.assertEqual((destination / "elastos-system").read_bytes(), header + b"N+2")
-        self.assertEqual((receipt["next"]["version"], receipt["next"]["source"]), ("0.8.0-alpha.8", receipt["new"]["source"]))
+        self.assertEqual((receipt["next"]["version"], receipt["next"]["source"]), (following, receipt["new"]["source"]))
         self.assertEqual(receipt["next"]["sha256"], observer.digest(destination / "elastos-system"))
         self.assertEqual([argv for argv, _, _ in calls if argv == receipt["command"]], [receipt["command"]] * 2)
         if local_rehearsal is not None:
