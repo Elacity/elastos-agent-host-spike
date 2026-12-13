@@ -37,7 +37,7 @@ for name in dict.fromkeys(sys.argv[2:]):
 PY
 )
 while IFS= read -r name; do
-    directory=$(resolve_capsule_dir "$name")
+    directory=$(resolve_support_binary_dir "$name")
     (cd "$directory" && cargo "$mode" --locked --release --target "$target")
 done <<< "$selected"
 
