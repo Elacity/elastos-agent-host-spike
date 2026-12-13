@@ -2480,3 +2480,271 @@ pub(super) mod chain {
         run("absent", ManagedStartup::CHAIN_PROBE);
     }
 }
+
+#[cfg(feature = "product-bundle")]
+pub(super) mod registration {
+    use super::*;
+    use serde_json::{json, Value};
+    use std::os::fd::AsFd;
+    use tokio::time::{sleep, timeout};
+
+    const PROBE: &str = "server_infra::managed_tests::registration::home_registration_probe";
+
+    // This signed stdio probe runs under the actual Chain path allow-list.
+    // Report the OS parent, and answer only after the expected Init sequence.
+    fn compile_probe(binary: &Path) {
+        let source = binary.with_extension("rs");
+        fs::write(&source, r#"
+use std::io::{self, BufRead};
+extern "C" { fn getppid() -> i32; }
+fn main() {
+    let mut lines = io::stdin().lock().lines().map(Result::unwrap);
+    let generic = lines.next().unwrap();
+    assert!(generic.contains("\"op\":\"init\"") && generic.contains("protected_content_runtime_issuer"));
+    assert!(!generic.contains("protected_content_network"));
+    let root = generic.split("\"base_path\":\"").nth(1).unwrap().split('"').next().unwrap();
+    let dir = std::path::Path::new(root).join("chain-provider");
+    let pid = std::process::id();
+    let parent = unsafe { getppid() };
+    use std::io::Write;
+    let mut log = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("child")).unwrap();
+    writeln!(log, "{pid}").unwrap();
+    let ok = || println!("{{\"status\":\"ok\"}}");
+    ok();
+    let second = lines.next().unwrap();
+    assert!(second.contains("\"op\":\"init\"") && second.contains("protected_content_network"));
+    ok();
+    for line in lines {
+        if line.contains("\"op\":\"shutdown\"") {
+            std::fs::write(dir.join("stopped"), []).unwrap();
+            ok();
+            return;
+        }
+        assert!(line.contains("\"op\":\"networks\""));
+        println!("{{\"status\":\"ok\",\"data\":{{\"pid\":{pid},\"parent\":{parent},\"mode\":\"accepted\"}}}}");
+    }
+}
+"#).unwrap();
+        assert!(Command::new("rustc")
+            .arg(source)
+            .arg("-o")
+            .arg(binary)
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    fn install_probe(root: &Path, probe: &Path) -> String {
+        let did = chain::install(root, "absent");
+        let binary = root.join("bin/chain-provider");
+        fs::copy(probe, &binary).unwrap();
+        sign_probe(root, &binary);
+        did
+    }
+
+    async fn count(registry: &ProviderRegistry) -> usize {
+        registry
+            .sub_provider_schemes()
+            .await
+            .iter()
+            .filter(|s| *s == "chain")
+            .count()
+    }
+
+    async fn query(registry: &ProviderRegistry) -> Value {
+        assert_eq!(count(registry).await, 1);
+        let reply = registry
+            .send_raw("chain", &json!({"op":"networks"}))
+            .await
+            .unwrap();
+        assert_eq!(reply["status"], "ok");
+        reply["data"].clone()
+    }
+
+    async fn observe(registry: &ProviderRegistry) {
+        let report = query(registry).await;
+        fs::write("reply", serde_json::to_vec(&report).unwrap()).unwrap();
+        fs::rename("reply", "observed").unwrap();
+        while !Path::new("disconnect").exists() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    pub(in crate::server_infra) async fn legacy_home() -> anyhow::Result<()> {
+        // S10 server_infra.rs:2176,2182,2206. Exercise the inline startup.
+        let infra = super::super::setup_control_plane_infrastructure().await?;
+        observe(&infra.provider_registry).await;
+        infra
+            .provider_registry
+            .unregister_sub_provider("chain")
+            .await?;
+        if let Some(mut service) = infra.collaboration_service {
+            service.shutdown().await?;
+        }
+        if let Some(mut carrier) = infra.carrier_service {
+            carrier.shutdown().await?;
+        }
+        Ok(())
+    }
+
+    // The fixture alone on S10 selects these implementations for both runs.
+    // The candidate's inherent methods bind the second run to managed startup.
+    trait LegacyHome {
+        async fn follow_chain(self, home: Peer, registry: &ProviderRegistry) -> anyhow::Result<()>;
+    }
+    impl LegacyHome for Endpoint {
+        async fn follow_chain(self, _: Peer, _: &ProviderRegistry) -> anyhow::Result<()> {
+            legacy_home().await
+        }
+    }
+
+    trait LegacyRuntime {
+        async fn serve_chain(self, registry: &ProviderRegistry) -> anyhow::Result<()>;
+    }
+    impl LegacyRuntime for ManagedStartup {
+        async fn serve_chain(self, _: &ProviderRegistry) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn home_registration_probe() {
+        if std::env::var_os("ELASTOS_TEST_MANAGED_HOME").is_none() {
+            return;
+        }
+        let root = super::super::default_data_dir();
+        assert!(root.starts_with(std::env::var_os("HOME").unwrap()));
+        let did = install_probe(&root, Path::new("probe"));
+        let stream = UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned().unwrap());
+        let close = stream.try_clone().unwrap();
+        let channel = Endpoint {
+            peer: RUNTIME,
+            stream,
+        };
+        let registry = ProviderRegistry::new();
+        timeout(LIMIT, async {
+            if Path::new("control").exists() {
+                LegacyHome::follow_chain(channel, HOME, &registry)
+                    .await
+                    .unwrap();
+            } else {
+                let use_proxy = async {
+                    while count(&registry).await == 0 {
+                        sleep(Duration::from_millis(5)).await;
+                    }
+                    observe(&registry).await;
+                    close.shutdown(std::net::Shutdown::Both).unwrap();
+                };
+                let follow = channel.follow_chain(HOME, &registry);
+                tokio::pin!(follow);
+                tokio::select! {
+                    result = &mut follow => {
+                        if !Path::new("disconnect").exists() {
+                            panic!("early end of publication: {result:?}");
+                        }
+                    }
+                    () = use_proxy => {
+                        assert!(follow.await.is_err());
+                        assert_eq!(count(&registry).await, 0);
+                    },
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(elastos_identity::load_existing_did(&root).unwrap().1, did);
+        if let Ok(log) = fs::read_to_string(root.join("chain-provider/child")) {
+            fs::write("home-spawns", log).unwrap();
+        }
+    }
+
+    async fn owner_case(control: bool) {
+        let runtime = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let root = runtime.path().canonicalize().unwrap();
+        let base = home.path().canonicalize().unwrap();
+        let probe = base.join("probe");
+        compile_probe(&probe);
+        let did = install_probe(&root, &probe);
+        if control {
+            fs::write(base.join("control"), []).unwrap();
+        }
+        let (stream, peer) = UnixStream::pair().unwrap();
+        stream.set_read_timeout(Some(LIMIT)).unwrap();
+        let startup = admit(&root, &did, stream).unwrap();
+        let mut command = home_command(&base, peer, PROBE);
+        if std::env::var_os("ELASTOS_TEST_RESTORE_HOME_CHAIN").is_some() {
+            command.env("ELASTOS_TEST_RESTORE_HOME_CHAIN", "1");
+        }
+        let mut child = command.spawn().unwrap();
+        let home_pid = child.id();
+        let registry = ProviderRegistry::new();
+        let serve = async {
+            if control {
+                LegacyRuntime::serve_chain(startup, &registry).await
+            } else {
+                startup.serve_chain(&registry).await
+            }
+        };
+        let inspect = async {
+            while !base.join("observed").exists() {
+                assert!(
+                    child.try_wait().unwrap().is_none(),
+                    "Home stopped before Chain replied"
+                );
+                sleep(Duration::from_millis(5)).await;
+            }
+            let report: Value =
+                serde_json::from_slice(&fs::read(base.join("observed")).unwrap()).unwrap();
+            let registered = count(&registry).await;
+            if registered != 0 {
+                assert_eq!(query(&registry).await, report);
+            }
+            fs::write(base.join("disconnect"), []).unwrap();
+            (report, registered)
+        };
+        let (result, (reply, registered)) = timeout(LIMIT, async { tokio::join!(serve, inspect) })
+            .await
+            .unwrap();
+        wait_child(child);
+        assert_eq!(reply["mode"], "accepted");
+        let pid = reply["pid"].as_i64().unwrap() as i32;
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "unreaped Chain helper");
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+        let parent = reply["parent"].as_u64().unwrap() as u32;
+        let runtime_pid = std::process::id();
+        eprintln!("Chain parent {parent}, Home {home_pid}, Runtime {runtime_pid}, Runtime registrations {registered}");
+        assert_eq!(
+            (parent, registered),
+            if control {
+                (home_pid, 0)
+            } else {
+                (runtime_pid, 1)
+            },
+            "Chain parent and Runtime registrations after following Init"
+        );
+        assert_eq!(count(&registry).await, 0);
+        assert_eq!(elastos_identity::load_existing_did(&root).unwrap().1, did);
+        let spawns = |file| fs::read_to_string(file).unwrap_or_default();
+        let runtime_children = spawns(root.join("chain-provider/child"));
+        let home_children = spawns(base.join("home-spawns"));
+        if control {
+            assert_eq!(home_children, format!("{pid}\n"));
+            assert!(runtime_children.is_empty());
+        } else {
+            assert_eq!(runtime_children, format!("{pid}\n"));
+            assert!(home_children.is_empty());
+            assert!(result.is_err());
+            assert!(root.join("chain-provider/stopped").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn chain_registration_owner() {
+        owner_case(true).await;
+        owner_case(false).await;
+    }
+}

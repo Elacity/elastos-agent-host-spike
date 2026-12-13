@@ -199,3 +199,45 @@ pub struct DecryptTrust {
     pub issuer: [u8; 32],
     pub helper_cid: String,
 }
+
+/// Home can attach to the selected Chain, but only Runtime can configure it.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum ChainOpen {
+    Chain { home: Peer },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ChainCall {
+    Networks {},
+    Status(ChainNetwork),
+    BlockNumber(ChainNetwork),
+    SyncHealth(ChainNetwork),
+    GasPrice(ChainNetwork),
+    Balance {
+        network: String,
+        address: String,
+        block: Option<String>,
+    },
+    Transaction(ChainTransaction),
+    Receipt(ChainTransaction),
+    ProtectedContentRightsEvidence {
+        signed_runtime_release_operation: String,
+    },
+    DescribeProtectedContentCreatorMintSource {},
+    DescribeProtectedContentMarketSource(ChainNetwork),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChainNetwork {
+    network: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChainTransaction {
+    network: String,
+    hash: String,
+}
