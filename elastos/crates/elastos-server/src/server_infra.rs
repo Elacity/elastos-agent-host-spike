@@ -468,8 +468,17 @@ fn object_provider_bridge_config(
     data_dir: &Path,
     device_key: &[u8; 32],
 ) -> anyhow::Result<provider::BridgeProviderConfig> {
+    #[cfg(all(test, unix))]
+    managed_tests::observe_object_key(device_key);
     let (_, did) = elastos_identity::derive_did(device_key);
-    if elastos_identity::decode_did_key(&did).is_err() {
+    object_config_for_did(data_dir, &did)
+}
+
+fn object_config_for_did(
+    data_dir: &Path,
+    did: &str,
+) -> anyhow::Result<provider::BridgeProviderConfig> {
+    if elastos_identity::decode_did_key(did).is_err() {
         anyhow::bail!("no public runtime DID");
     }
     Ok(provider::BridgeProviderConfig {
@@ -477,7 +486,7 @@ fn object_provider_bridge_config(
         allowed_paths: file_backed_prefixes(),
         read_only: false,
         encryption_key: Default::default(),
-        extra: elastos_server::library::object_helper_init_extra(&did),
+        extra: elastos_server::library::object_helper_init_extra(did),
     })
 }
 

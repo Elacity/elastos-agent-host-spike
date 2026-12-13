@@ -61,6 +61,13 @@ pub(super) async fn session_registry(
     registry
 }
 
+pub(super) fn object_config(
+    root: &Path,
+    identity: &AdmittedIdentity,
+) -> Result<super::provider::BridgeProviderConfig> {
+    super::object_config_for_did(root, identity.did())
+}
+
 pub(super) struct ManagedStartup {
     endpoint: Endpoint,
     runtime: Peer,
