@@ -81,6 +81,7 @@ impl WorkerStop {
 fn sealed_state(stop: &WorkerStop) -> ComponentState {
     let mut state = ComponentState::new(None, String::new(), None);
     state.sealed = true;
+    state.port = stop.port.clone();
     state.stop_requested = stop.requested.clone();
     state.cancel_requested = stop.cancel.clone();
     state.wake = stop.wake.clone();
@@ -92,8 +93,7 @@ pub fn run_v1(bytes: Vec<u8>, stop: &WorkerStop, ready: impl FnOnce() -> bool) -
         return Outcome::Trapped;
     };
     drop(bytes);
-    let mut state = sealed_state(stop);
-    state.port = stop.port.clone();
+    let state = sealed_state(stop);
     let mut linker = Linker::new(&engine);
     if state.port.is_some() {
         if super::ProductCapsuleV1::add_to_linker::<_, super::HasSelf<_>>(&mut linker, |s| s)
@@ -143,7 +143,13 @@ pub fn run_v2_guest(
         return Err(io::ErrorKind::InvalidData.into());
     }
     let mut linker = Linker::new(&engine);
-    if linker.instance("elastos:bus/types@2.0.0").is_err() {
+    if stop.port.is_some() {
+        if super::v2::ProductCapsuleV2::add_to_linker::<_, super::HasSelf<_>>(&mut linker, |s| s)
+            .is_err()
+        {
+            return Ok(Outcome::Trapped);
+        }
+    } else if linker.instance("elastos:bus/types@2.0.0").is_err() {
         return Ok(Outcome::Trapped);
     }
     let state = sealed_state(stop);
@@ -216,6 +222,9 @@ pub fn run_v2_guest(
             }
             if !ready() {
                 return Ok(Outcome::Stopped);
+            }
+            if let Some(port) = &stop.port {
+                port.open();
             }
             if flushed.send(()).is_err() && !deadline.load(Ordering::Acquire) {
                 return Err(io::ErrorKind::BrokenPipe.into());

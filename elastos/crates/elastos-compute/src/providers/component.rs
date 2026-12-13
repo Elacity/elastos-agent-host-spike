@@ -57,7 +57,11 @@ mod v2 {
     wasmtime::component::bindgen!({
         path: "../../wit-bus-v2",
         world: "product-capsule-v2",
-        imports: { "elastos:bus/random.fill": store | trappable },
+        imports: {
+            "elastos:bus/random.fill": store | trappable,
+            "elastos:bus/runtime.info": trappable,
+            "elastos:bus/identity.context": trappable,
+        },
     });
 }
 
@@ -1687,8 +1691,8 @@ impl ComponentProvider {
         #[cfg(test)]
         let state = {
             let mut state = state;
-            let info = v2::elastos::bus::runtime::Host::info(&mut state);
-            let identity = v2::elastos::bus::identity::Host::context(&mut state);
+            let info = v2::elastos::bus::runtime::Host::info(&mut state).unwrap();
+            let identity = v2::elastos::bus::identity::Host::context(&mut state).unwrap();
             instance.observed_context = Some((info.capsule_cid, identity.session, identity.device));
             state
         };
@@ -2228,6 +2232,9 @@ impl ComponentProvider {
             })
             .await;
         if store.data().ended_by_stop {
+            if !control.stop_deadline_elapsed.load(Ordering::Acquire) {
+                return Ok(V2End::Stopped);
+            }
             return Ok(V2End::StopDeadline);
         }
         let fault = store
@@ -4161,23 +4168,36 @@ impl ComponentState {
 impl v2::elastos::bus::types::Host for ComponentState {}
 
 impl v2::elastos::bus::runtime::Host for ComponentState {
-    fn info(&mut self) -> v2::elastos::bus::runtime::RuntimeInfo {
-        v2::elastos::bus::runtime::RuntimeInfo {
+    fn info(&mut self) -> wasmtime::Result<v2::elastos::bus::runtime::RuntimeInfo> {
+        if self.port.is_some() {
+            self.worker_identity()?;
+        }
+        Ok(v2::elastos::bus::runtime::RuntimeInfo {
             abi: ELASTOS_BUS_V2_CONTRACT.into(),
             runtime_version: env!("CARGO_PKG_VERSION").into(),
             capsule_cid: self.launch.cid.clone(),
-        }
+        })
     }
 }
 
 impl v2::elastos::bus::identity::Host for ComponentState {
-    fn context(&mut self) -> v2::elastos::bus::identity::IdentityContext {
-        v2::elastos::bus::identity::IdentityContext {
+    fn context(&mut self) -> wasmtime::Result<v2::elastos::bus::identity::IdentityContext> {
+        use v2::elastos::bus::identity::IdentityContext;
+        if self.port.is_some() {
+            let view = self.worker_identity()?;
+            return Ok(IdentityContext {
+                principal: view.principal,
+                capsule: view.capsule,
+                session: view.session,
+                device: view.device,
+            });
+        }
+        Ok(IdentityContext {
             principal: self.principal_id.clone(),
             capsule: self.capsule_id.clone(),
             session: self.launch.session.clone(),
             device: self.launch.device.clone(),
-        }
+        })
     }
 }
 
@@ -4359,6 +4379,21 @@ impl v2::elastos::bus::capabilities::HostWithStore<ComponentState> for HasSelf<C
         reason: String,
     ) -> std::result::Result<v2::elastos::bus::types::Grant, v2::elastos::bus::types::BusError>
     {
+        if let Some(port) = accessor.with(|mut access| access.get().port.clone()) {
+            let (_guard, request) = accessor.with(|mut access| {
+                let opened = charge_access(&mut access);
+                let guard = arm_host_wait(opened, &access.get().fuel_bucket);
+                let request = elastos::bus::types::CapabilityRequest {
+                    resource,
+                    actions,
+                    reason,
+                };
+                (guard, request)
+            });
+            let result = port.request_async(request).await;
+            accessor.with(|mut access| release_access(&mut access));
+            return result;
+        }
         let (opened, bucket, pending) = accessor.with(|mut access| {
             let opened = charge_access(&mut access);
             let bucket = access.get().fuel_bucket.clone();
@@ -8209,6 +8244,24 @@ mod tests {
         assert!(state
             .present_document(vec![Block::image("grant-token", "")])
             .is_err());
+    }
+
+    #[test]
+    fn worker_port_keeps_read_and_ui_sealed() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut state = state_for(vec![9; 5], calls.clone());
+        state.sealed = true;
+        state.port = Some(Arc::new(worker_bus::WorkerPort::new(|_| panic!("sealed"))));
+        state.port.as_ref().unwrap().open();
+        let read = state.windowed_read(&read_request(4), false).unwrap_err();
+        let ui = state
+            .present_document(vec![Block::text("test")])
+            .unwrap_err();
+        for err in [read, ui] {
+            assert!(matches!(err, V2BusError::Denied(message) if message == SEALED_BRIDGE));
+        }
+        assert!(calls.lock().unwrap().is_empty());
+        assert!(state.frames.lock().unwrap().is_empty());
     }
 
     #[test]

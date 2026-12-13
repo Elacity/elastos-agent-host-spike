@@ -319,4 +319,5 @@
 # +0: CORE-3 Bus sequencing and reply matching live in elastos-common. scripts/core-size.py measures 18228.
 # +0: CORE-3 control writes and v2 Message delivery live in the worker and compute crates.
 # +0: CORE-3 synchronous Bus v1 imports use the compute and worker crates.
+# +0: CORE-3 v2 approval waits and metadata use the compute and worker crates.
 18228

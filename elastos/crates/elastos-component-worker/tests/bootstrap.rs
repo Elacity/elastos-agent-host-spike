@@ -557,6 +557,9 @@ async fn exchange(
     use std::time::{Duration, Instant};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::time::timeout;
+    if matches!(case, "approval" | "wrong_handle" | "stop_approval") {
+        return approval(input, output, case).await;
+    }
     if case == "offers" {
         return offers(input, output, case).await;
     }
@@ -1000,4 +1003,127 @@ async fn offers(
         }
     }
     assert_eq!(output.read(&mut [0]).await.unwrap(), 0, "{case}");
+}
+
+#[tokio::test]
+async fn confined_v2_approval_with_event_pending() {
+    confined_exchange(2, "approval").await;
+}
+
+#[tokio::test]
+async fn worker_v2_approval_with_event_pending() {
+    for case in [
+        "approval",
+        "wrong_handle",
+        "stop_approval",
+        "bus_ignore",
+        "bus_wait",
+    ] {
+        let (mut child, mut input, output) = ready_worker().await;
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            exchange(&mut input, output, 2, case).await;
+            assert!(child.wait().await.unwrap().success(), "{case}");
+        })
+        .await
+        .unwrap();
+    }
+}
+
+async fn approval(
+    mut input: impl tokio::io::AsyncWrite + Unpin,
+    mut output: impl tokio::io::AsyncRead + Unpin,
+    case: &str,
+) {
+    use elastos_common::worker_load::{
+        bus::{Assembly, Payload, Reply},
+        Loaded,
+    };
+    use serde_json::json;
+    use tokio::io::AsyncWriteExt;
+    let source = include_str!("../../../tests/fixtures/components/v2-grant-event.wat");
+    let stop = case == "stop_approval";
+    // Only the Message callback can issue the second ask. Both immediate
+    // and deferred completions enter $stay. Inspect both result records.
+    let guest = source
+        .replace(
+            "1536 call $request",
+            "1536 global.get $saw-stream i32.const 64 i32.mul i32.add call $request",
+        )
+        .replace(
+            "i32.const 1 global.set $saw-stream",
+            "i32.const 8 i32.load8_u i32.const 2 i32.ne if unreachable end
+             i32.const 1 global.set $saw-stream call $ask return",
+        )
+        .replace(
+            "(func $stay (result i32)",
+            r#"
+          (global $count (mut i32) (i32.const 0))
+          (func $check (param $base i32) (param $id i32)
+            local.get $base i32.load8_u if unreachable end
+            local.get $base i32.load offset=12 i32.const 1 i32.ne if unreachable end
+            local.get $base i32.load offset=8 i32.load8_u local.get $id i32.ne if unreachable end
+            local.get $base i32.load8_u offset=32 i32.const 1 i32.ne if unreachable end
+            local.get $base i64.load offset=40 i64.const 123 i64.ne if unreachable end)
+          (func $stay (result i32)
+            global.get $count i32.const 1 i32.add global.set $count
+            global.get $count i32.const 2 i32.eq if
+              i32.const 1536 i32.const 65 call $check
+              i32.const 1600 i32.const 66 call $check
+              call $finish return
+            end
+            global.get $set i32.const 4 i32.shl i32.const 2 i32.or)
+          (func $unused (result i32)"#,
+        );
+    let bytes = wat::parse_str(if stop { source } else { &guest }).unwrap();
+    let record = load_guest(&mut input, &mut output, bytes).await;
+    let loaded = Loaded::decode(record("loaded", 1).to_string().as_bytes()).unwrap();
+    let mut run = record("run", 2);
+    run["bus"] = json!(2);
+    run["calls"] = json!(true);
+    write_load(&mut input, run).await;
+    assert_eq!(read_loaded(&mut output).await, record("guest_ready", 2));
+    let mut end = record("ended", if stop { 4 } else { 5 });
+    for id in 1..=2 {
+        let raw = serde_json::to_vec(&read_loaded(&mut output).await).unwrap();
+        let (got, Payload::Call(call)) =
+            Assembly::new(&loaded).push(id + 2, &raw).unwrap().unwrap()
+        else {
+            panic!("expected ask")
+        };
+        assert_eq!(got, id);
+        assert_eq!(
+            serde_json::to_value(call).unwrap(),
+            json!({"kind":"request",
+            "resource":"localhost://Local/note.txt","action":"read","reason":"because"})
+        );
+        if stop {
+            let before = std::time::Instant::now();
+            write_load(&mut input, record("stop", 3)).await;
+            end["outcome"] = json!("stop_deadline");
+            assert_eq!(read_loaded(&mut output).await, end);
+            assert!(before.elapsed() >= std::time::Duration::from_millis(200));
+            return;
+        }
+        if id == 1 {
+            let mut wire = vec![];
+            for part in Payload::Event(vec![7]).parts(1).unwrap() {
+                part.write(&loaded, 3, &mut wire).unwrap();
+            }
+            input.write_all(&wire).await.unwrap();
+        }
+    }
+    let wrong = case == "wrong_handle";
+    let mut wire = vec![];
+    for (id, handle) in [(2, "B"), (1, if wrong { "X" } else { "A" })] {
+        let reply = Payload::Reply(Reply::Grant {
+            handle: handle.into(),
+            expires_at_ms: Some(123),
+        });
+        for part in reply.parts(id).unwrap() {
+            part.write(&loaded, 6 - id, &mut wire).unwrap();
+        }
+    }
+    input.write_all(&wire).await.unwrap();
+    end["outcome"] = json!(if wrong { "trapped" } else { "returned" });
+    assert_eq!(read_loaded(&mut output).await, end);
 }
