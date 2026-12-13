@@ -125,3 +125,13 @@ impl LocalhostChecking {
         Ok((identity, self.helper_cid))
     }
 }
+
+/// Only the decision crosses to Home. The migration error and configuration
+/// can contain private paths and stay with Runtime.
+#[derive(Serialize, Deserialize, PartialEq, Eq, Debug)]
+#[serde(deny_unknown_fields)]
+pub enum LocalhostEvent {
+    Pending,
+    Withdraw,
+    Refused,
+}

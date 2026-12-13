@@ -1935,23 +1935,44 @@ pub(crate) fn localhost_provider_bridge_config(
     device_key: &[u8; 32],
 ) -> anyhow::Result<provider::BridgeProviderConfig> {
     #[cfg(unix)]
-    let (device_key_hex, given_file_key) = {
-        use zeroize::Zeroize;
-        migrate_localhost_files_to_file_key(data_dir, device_key)?;
-        let mut file_key = localhost_file_key(device_key)?;
-        let file_key_hex = hex::encode(file_key);
-        file_key.zeroize();
-        (file_key_hex, true)
-    };
+    let (_, config) = migrated_localhost_config(data_dir, device_key)?;
     #[cfg(not(unix))]
-    let (device_key_hex, given_file_key) = (hex::encode(device_key), false);
-    Ok(provider::BridgeProviderConfig {
-        base_path: data_dir.to_string_lossy().to_string(),
-        allowed_paths: file_backed_prefixes(),
-        read_only: false,
-        encryption_key: device_key_hex,
-        extra: serde_json::json!({ "file_key": given_file_key }),
-    })
+    let config = LocalhostBringup::localhost_provider_bridge_config(
+        data_dir,
+        hex::encode(device_key),
+        false,
+    );
+    Ok(config)
+}
+
+/// Keep the decision from the locked walk. Reading the new marker again
+/// would turn a successful Write into Keep and lose permission to make roots.
+#[cfg(unix)]
+pub(crate) fn migrated_localhost_config(
+    data_dir: &Path,
+    device_key: &[u8; 32],
+) -> anyhow::Result<(MarkerPlan, provider::BridgeProviderConfig)> {
+    let plan = migrate_localhost_files_to_file_key(data_dir, device_key)?;
+    let key = zeroize::Zeroizing::new(localhost_file_key(device_key)?);
+    let file_key = hex::encode(&key[..]);
+    let config = LocalhostBringup::localhost_provider_bridge_config(data_dir, file_key, true);
+    Ok((plan, config))
+}
+
+impl LocalhostBringup {
+    fn localhost_provider_bridge_config(
+        data_dir: &Path,
+        device_key_hex: String,
+        given_file_key: bool,
+    ) -> provider::BridgeProviderConfig {
+        provider::BridgeProviderConfig {
+            base_path: data_dir.to_string_lossy().to_string(),
+            allowed_paths: file_backed_prefixes(),
+            read_only: false,
+            encryption_key: device_key_hex,
+            extra: serde_json::json!({ "file_key": given_file_key }),
+        }
+    }
 }
 
 pub(crate) enum LocalhostBringup {
