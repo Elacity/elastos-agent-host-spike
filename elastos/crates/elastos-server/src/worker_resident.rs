@@ -3,6 +3,9 @@ use anyhow::{bail, ensure, Context, Result};
 use elastos_common::worker_load::{body_length, Event, Loaded, Outcome, MAX_CHUNK_BYTES};
 use elastos_common::{CapsuleManifest, ELASTOS_BUS_V2_CONTRACT};
 use elastos_compute::providers::ActivationOrder;
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -16,7 +19,13 @@ pub(crate) struct Resident {
     pub stop: oneshot::Receiver<Instant>,
     #[cfg(test)]
     pub kill: bool,
-    pub order: std::sync::Arc<ActivationOrder>,
+    /// Set by the test before a stop. The owner then signals with the pipes open.
+    #[cfg(test)]
+    pub loss: Arc<AtomicBool>,
+    /// The test notifies this to signal loss before any stop request.
+    #[cfg(test)]
+    pub interrupt: Arc<tokio::sync::Notify>,
+    pub order: Arc<ActivationOrder>,
     #[cfg(test)]
     pub run_sent: Option<oneshot::Sender<()>>,
 }
@@ -58,6 +67,15 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     let (mut deadline, mut force) = (Some(start), None);
     let (mut status, mut eof, mut ended) = (None, false, None);
     let mut controlled = false;
+    #[cfg(test)]
+    let interrupt = Arc::clone(&request.interrupt);
+    #[cfg(test)]
+    let mut interrupt_wait = std::pin::pin!(interrupt.notified());
+    #[cfg(not(test))]
+    let mut interrupt_wait = std::pin::pin!(std::future::pending::<()>());
+    // Production has no test interrupt. The arm stays in the select so the
+    // macro does not depend on a cfg attribute.
+    let mut saw_interrupt = !cfg!(test);
 
     // read() is cancellation safe. Keep the cursor and the first-byte timer
     // outside select so neither a Stop nor a wait word restarts a record.
@@ -106,12 +124,28 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                     Event::Ended(result) => ended = Some(result),
                 }
             }
+            _ = &mut interrupt_wait, if !terminal && !saw_interrupt => {
+                saw_interrupt = true;
+                #[cfg(test)]
+                {
+                    use elastos_runtime::provider::bridge::WorkerChannel;
+                    (io as &mut dyn std::any::Any)
+                        .downcast_mut::<WorkerChannel>()
+                        .unwrap()
+                        .signal_worker_loss();
+                    deadline = Some(Instant::now() + 2 * SECOND);
+                    continue;
+                }
+            }
             stop = &mut request.stop, if !terminal && !controlled => {
                 controlled = true;
                 #[cfg(test)]
-                if request.kill {
+                if request.kill || request.loss.load(Ordering::Acquire) {
                     use elastos_runtime::provider::bridge::WorkerChannel;
-                    (io as &mut dyn std::any::Any).downcast_mut::<WorkerChannel>().unwrap().signal_worker_loss();
+                    (io as &mut dyn std::any::Any)
+                        .downcast_mut::<WorkerChannel>()
+                        .unwrap()
+                        .signal_worker_loss();
                     deadline = Some(Instant::now() + 2 * SECOND);
                     continue;
                 }

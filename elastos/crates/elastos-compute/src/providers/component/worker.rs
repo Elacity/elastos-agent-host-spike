@@ -73,6 +73,18 @@ pub fn run_v1(bytes: Vec<u8>, stop: &WorkerStop, ready: impl FnOnce()) -> Outcom
         return Outcome::Trapped;
     };
     drop(bytes);
+    // The Run frame has no fuel field. `prepare_stop_target_for_test` writes
+    // the parent entry only. On this v1 engine `Store::set_fuel(u64::MAX)`
+    // round-trips through `get_fuel`, and Wasmtime refills at most `i64::MAX`
+    // at a time. A spin of the shipped 100_000_000 ended by fuel in under 40 ms.
+    #[cfg(feature = "test-hooks")]
+    let state = {
+        let mut state = sealed_state(stop);
+        state.fuel = u64::MAX;
+        state.run_deadline = std::time::Duration::from_secs(30);
+        state
+    };
+    #[cfg(not(feature = "test-hooks"))]
     let state = sealed_state(stop);
     let mut linker = Linker::new(&engine);
     if linker.instance("elastos:bus/types@1.0.0").is_err() {

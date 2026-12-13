@@ -7,38 +7,52 @@ use std::{fs, process::Command, sync::OnceLock};
 const WORKER: &str = "elastos-component-worker";
 
 // A server-only test run also needs the worker from this checkout.
-pub(super) fn worker_binary() -> &'static [u8] {
-    static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
-    BYTES.get_or_init(|| {
-        let build = Command::new(env!("CARGO"))
-            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
-            .args([
-                "build",
-                "--locked",
-                "--offline",
-                "--message-format=json",
-                "-p",
-                WORKER,
-            ])
-            .output()
-            .unwrap();
-        assert!(
-            build.status.success(),
-            "{}",
-            String::from_utf8_lossy(&build.stderr)
-        );
-        let path = build
-            .stdout
-            .split(|b| *b == b'\n')
-            .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
-            .find_map(|row| row["executable"].as_str().map(PathBuf::from))
-            .unwrap();
-        assert_eq!(path.file_name().unwrap(), WORKER);
-        fs::read(path).unwrap()
-    })
+fn built_worker(features: Option<&str>) -> Vec<u8> {
+    let mut build = Command::new(env!("CARGO"));
+    build
+        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .args([
+            "build",
+            "--locked",
+            "--offline",
+            "--message-format=json",
+            "-p",
+            WORKER,
+        ]);
+    if let Some(features) = features {
+        build.args(["--features", features]);
+    }
+    let build = build.output().unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let path = build
+        .stdout
+        .split(|b| *b == b'\n')
+        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+        .find_map(|row| row["executable"].as_str().map(PathBuf::from))
+        .unwrap();
+    assert_eq!(path.file_name().unwrap(), WORKER);
+    fs::read(path).unwrap()
 }
 
-fn install_worker(data: &Path, bytes: &[u8], key: SigningKey) {
+pub(super) fn worker_binary() -> &'static [u8] {
+    static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+    BYTES.get_or_init(|| built_worker(None)).as_slice()
+}
+
+/// The installed journey binary. Its v1 fuel is the budget the v1 engine
+/// accepts, not the parent activation's fuel field.
+pub(super) fn worker_spin_binary() -> &'static [u8] {
+    static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+    BYTES
+        .get_or_init(|| built_worker(Some("test-hooks")))
+        .as_slice()
+}
+
+pub(super) fn install_worker(data: &Path, bytes: &[u8], key: SigningKey) {
     let path = format!("bin/{WORKER}");
     fs::create_dir_all(data.join("bin")).unwrap();
     crate::test_support::write_from_child(&data.join(&path), bytes, 0o700);
@@ -271,7 +285,7 @@ async fn worker_refuses_empty_or_oversized_components_before_launch() {
     }
 }
 
-fn children() -> std::collections::HashSet<u32> {
+pub(super) fn children() -> std::collections::HashSet<u32> {
     let mut ps = Command::new("ps");
     ps.args(["-axo", "pid=,ppid="])
         .stdout(std::process::Stdio::piped());
@@ -359,6 +373,8 @@ async fn provider_owns_the_resident_child() -> anyhow::Result<()> {
                     stop,
                     order,
                     kill,
+                    loss: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    interrupt: std::sync::Arc::new(tokio::sync::Notify::new()),
                     run_sent: Some(sent),
                 };
                 match worker_load_home::spawn(path, bytes, Some(request)).await {

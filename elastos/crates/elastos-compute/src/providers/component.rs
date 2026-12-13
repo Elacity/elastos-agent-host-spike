@@ -5,7 +5,7 @@ use elastos_common::worker_load::Outcome;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::pin::Pin;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc as thread_mpsc;
 use std::sync::{
@@ -182,6 +182,42 @@ enum Execution {
     Worker(Endpoint),
 }
 
+/// Whether the activation watcher may write `running` for this entry.
+pub enum RunningPublication {
+    Local,
+    Ended,
+    Worker {
+        publish: Arc<Mutex<bool>>,
+        order: Option<Arc<ActivationOrder>>,
+    },
+}
+
+/// Parent compiles, instantiations and runs. A worker child has its own count.
+#[cfg(any(test, feature = "test-hooks"))]
+pub static LOCAL_ENGINE_ENTRIES: AtomicUsize = AtomicUsize::new(0);
+
+fn note_local_engine() {
+    #[cfg(any(test, feature = "test-hooks"))]
+    LOCAL_ENGINE_ENTRIES.fetch_add(1, Ordering::Relaxed);
+}
+
+#[cfg(feature = "test-fixtures")]
+struct WorkerReadyHold {
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[cfg(feature = "test-fixtures")]
+static WORKER_READY_HOLD: Mutex<Option<WorkerReadyHold>> = Mutex::new(None);
+
+#[cfg(feature = "test-fixtures")]
+fn take_worker_ready_hold() -> Option<WorkerReadyHold> {
+    WORKER_READY_HOLD
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .take()
+}
+
 impl Execution {
     fn local(&self) -> (Engine, Component) {
         let Self::Local(engine, component) = self else {
@@ -201,16 +237,27 @@ struct Endpoint {
 
 struct ProcessStop {
     send: Mutex<Option<oneshot::Sender<tokio::time::Instant>>>,
+    /// Set when a stop takes the pipe, before that signal is sent. An open
+    /// ticket that has not called `request` leaves this false.
+    publish: Arc<Mutex<bool>>,
     host: Arc<HostState>,
     id: CapsuleId,
 }
 
 impl ProcessStop {
     fn request(&self) {
-        if let Some(send) = self.send.lock().unwrap().take() {
+        let mut suppress = self.publish.lock().unwrap_or_else(|err| err.into_inner());
+        *suppress = true;
+        if let Some(send) = self
+            .send
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take()
+        {
             let _ = send.send(tokio::time::Instant::now());
             self.host.close_guest(&self.id);
         }
+        drop(suppress);
     }
 }
 
@@ -353,6 +400,15 @@ impl ActivationOrder {
     /// Record the first observed exit, including a failed start.
     pub fn observe_exit(&self) {
         self.observe_outcome(None);
+    }
+
+    /// The first exit is already recorded. A later stop cannot be the cause.
+    pub fn exit_observed(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .exit
+            .is_some()
     }
 
     fn observe_outcome(&self, outcome: Option<&ActivationOutcome>) {
@@ -788,6 +844,37 @@ impl ComponentProvider {
         }
     }
 
+    /// Pause the next worker after guest Ready and before its start returns.
+    #[cfg(feature = "test-fixtures")]
+    pub fn testing_arm_worker_ready() -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        *WORKER_READY_HOLD
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = Some(WorkerReadyHold {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        });
+        (entered, release)
+    }
+
+    /// One frame on the host book. `close_guest` removes it with the book.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub fn testing_store_frame(&self, id: &str) {
+        self.host_state.frames.lock().expect("frames").insert(
+            id.to_string(),
+            StoredFrame {
+                revision: 1,
+                pressed: HashSet::new(),
+                principal: None,
+                frame: crate::providers::bus2_ui::Frame {
+                    revision: 1,
+                    nodes: Vec::new(),
+                },
+            },
+        );
+    }
+
     /// Observe presses at the guest stream, not at the route or queue.
     #[cfg(feature = "test-fixtures")]
     pub async fn testing_observe_presses(&self, id: &CapsuleId) -> mpsc::UnboundedReceiver<String> {
@@ -1188,6 +1275,23 @@ impl ComponentProvider {
         }
     }
 
+    /// How the watcher may publish `running`. A local activation always may.
+    /// A worker may only while its stop has not taken the pipe and it has
+    /// not already exited. A missing entry has already ended.
+    pub async fn running_publication(&self, id: &CapsuleId) -> RunningPublication {
+        let instances = self.instances.read().await;
+        let Some(entry) = instances.get(id) else {
+            return RunningPublication::Ended;
+        };
+        match &entry.execution {
+            Execution::Local(_, _) => RunningPublication::Local,
+            Execution::Worker(worker) => RunningPublication::Worker {
+                publish: Arc::clone(&worker.stop.publish),
+                order: entry.exit_order.clone(),
+            },
+        }
+    }
+
     /// A long fuel budget, and when `v2` the stop path that removes a running
     /// v2 entry. Server tests reach this through the `test-hooks` feature.
     #[cfg(any(test, feature = "test-hooks"))]
@@ -1425,6 +1529,7 @@ impl ComponentProvider {
         let (done, outcome) = watch::channel(None);
         let stop = Arc::new(ProcessStop {
             send: Mutex::new(Some(send)),
+            publish: Arc::new(Mutex::new(false)),
             host: self.host_state.clone(),
             id: id.clone(),
         });
@@ -1451,16 +1556,31 @@ impl ComponentProvider {
                 let (ready, started) = oneshot::channel();
                 let driver = tokio::spawn(launch(ready, control, order.clone()));
                 if started.await.is_ok() {
-                    let mut entries = instances.write().await;
-                    let live = stop.send.lock().unwrap();
-                    if live.is_some() {
-                        let sequence = order.0.lock().unwrap();
-                        if sequence.exit.is_none() {
-                            entries.get_mut(&id).unwrap().status = CapsuleStatus::Running;
-                        }
-                        drop(permit);
-                        let _ = reply.send(());
+                    #[cfg(feature = "test-fixtures")]
+                    if let Some(hold) = take_worker_ready_hold() {
+                        hold.entered.notify_one();
+                        hold.release.notified().await;
                     }
+                    let stop_owns_pipe = {
+                        let mut entries = instances.write().await;
+                        let live = stop.send.lock().unwrap_or_else(|err| err.into_inner());
+                        let sequence = order.0.lock().unwrap_or_else(|err| err.into_inner());
+                        let stop_owns_pipe = live.is_none();
+                        if !stop_owns_pipe && sequence.exit.is_none() {
+                            if let Some(entry) = entries.get_mut(&id) {
+                                entry.status = CapsuleStatus::Running;
+                            }
+                        }
+                        stop_owns_pipe
+                    };
+                    // Stop already took the pipe. Keep this compile slot until
+                    // the driver returns, which is after reap. Ready still
+                    // completes, so the watcher can wait for the outcome
+                    // without publishing Running.
+                    if !stop_owns_pipe {
+                        drop(permit);
+                    }
+                    let _ = reply.send(());
                 }
                 driver
                     .await
@@ -1966,6 +2086,7 @@ impl ComponentProvider {
     }
 
     fn compile_component(bytes: &[u8], is_v2: bool) -> Result<(Engine, Component)> {
+        note_local_engine();
         let engine = if is_v2 {
             Self::v2_engine()?
         } else {
@@ -1983,6 +2104,7 @@ impl ComponentProvider {
         state: ComponentState,
         started: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> std::result::Result<(), ActivationOutcome> {
+        note_local_engine();
         let mut linker = Linker::new(engine);
         ProductCapsuleV1::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state).map_err(
             |err| ActivationOutcome::Trapped(format!("Failed to link bus imports: {err}")),
@@ -2002,6 +2124,7 @@ impl ComponentProvider {
         linker: Linker<ComponentState>,
         ready: impl FnOnce() -> std::result::Result<(), ActivationOutcome>,
     ) -> std::result::Result<(), ActivationOutcome> {
+        note_local_engine();
         // The deadline is armed before instantiation: a start function is guest code.
         state.run_started = Instant::now();
         // One tick at a time: the callback is the only place a stop request is
@@ -9795,6 +9918,67 @@ mod tests {
         assert!(
             lasted < Duration::from_secs(2),
             "a 200 ms limit ended the run only after {lasted:?}"
+        );
+    }
+
+    /// What `prepare_stop_target_for_test` stores is reachable on this engine:
+    /// `set_fuel(u64::MAX)` round-trips, the shipped 100_000_000 ends a spin
+    /// by fuel before 10 s, and `u64::MAX` is still running at 400 ms.
+    #[test]
+    fn the_v1_store_reaches_the_stop_target_fuel() {
+        let engine = ComponentProvider::engine().expect("component engine");
+        let mut store = Store::new(&engine, ());
+        store.set_fuel(u64::MAX).expect("u64::MAX fuel");
+        assert_eq!(store.get_fuel().expect("fuel"), u64::MAX);
+        store.set_fuel(i64::MAX as u64).expect("i64::MAX fuel");
+        assert_eq!(store.get_fuel().expect("fuel"), i64::MAX as u64);
+        let above = (i64::MAX as u64).saturating_add(1);
+        store.set_fuel(above).expect("fuel above i64::MAX");
+        assert_eq!(store.get_fuel().expect("fuel"), above);
+
+        let (result, lasted) = run_to_its_end(
+            lifecycle_component(true, false),
+            ComponentState {
+                fuel: COMPONENT_FUEL,
+                ..ComponentState::new(None, "spin".into(), None)
+            },
+        );
+        let text = result
+            .expect_err("the shipped budget must exhaust")
+            .to_string();
+        assert!(text.contains("fuel-exhausted"), "{text}");
+        assert!(lasted < Duration::from_secs(10), "{lasted:?}");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let (done, ended) = std::sync::mpsc::channel();
+        let component = lifecycle_component(true, false);
+        std::thread::spawn(move || {
+            let _ = done.send(run_to_its_end(
+                component,
+                ComponentState {
+                    fuel: u64::MAX,
+                    run_deadline: Duration::from_secs(30),
+                    stop_requested: flag,
+                    ..ComponentState::new(None, "spin".into(), None)
+                },
+            ));
+        });
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(
+            ended.try_recv().is_err(),
+            "u64::MAX spin ended before 400 ms"
+        );
+        stop.store(true, Ordering::Release);
+        let (stopped, _) = ended
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the stop did not land");
+        assert!(
+            matches!(stopped, Err(ActivationOutcome::Stopped)),
+            "{stopped:?}"
+        );
+        eprintln!(
+            "CORE3-S2F-MEASURE set_fuel(u64::MAX) round-trips; shipped spin {lasted:?}; u64::MAX still running at 400ms"
         );
     }
 

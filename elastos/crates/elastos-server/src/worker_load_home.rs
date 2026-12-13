@@ -243,6 +243,8 @@ pub(super) fn request(
         ready,
         stop,
         kill,
+        loss: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        interrupt: std::sync::Arc::new(tokio::sync::Notify::new()),
         order: Default::default(),
         run_sent: None,
     };

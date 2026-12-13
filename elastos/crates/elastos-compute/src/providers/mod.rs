@@ -13,9 +13,11 @@ use std::sync::Arc;
 pub use component::worker::{run_v1, run_v2_guest, WorkerStop};
 #[cfg(test)]
 pub use component::TestGate;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use component::LOCAL_ENGINE_ENTRIES;
 pub use component::{
     ActivationOrder, ActivationOutcome, ComponentProvider, HostState, LaunchRead,
-    ResidentActivation, COMPONENT_MAX_BYTES, SEALED_BRIDGE, STOPPED_BEFORE_RUN,
+    ResidentActivation, RunningPublication, COMPONENT_MAX_BYTES, SEALED_BRIDGE, STOPPED_BEFORE_RUN,
     STOPPED_DURING_START, V2_FRAME_ROUTE_DEADLINE,
 };
 
