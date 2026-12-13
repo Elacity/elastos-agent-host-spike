@@ -41,6 +41,8 @@ pub fn run_with_options(options: BuildOptions) -> anyhow::Result<()> {
         anyhow::bail!("JSON output requires a UTF-8 bundle path");
     }
     let (manifest, bytes) = checked_entry(&dir)?;
+    // Check before Cargo and again at assembly in case the path changed.
+    checked_bundle_path(&dir, &out)?;
     let component = build_component(&dir, Path::new(&manifest.entrypoint))?;
     let cid = assemble_clean_bundle(&dir, &manifest, &bytes, &component, &out)?;
     if options.json {
@@ -152,7 +154,7 @@ fn bundle_file(root: &Path, path: &Path, create: bool) -> anyhow::Result<std::fs
 
 /// Check the original traversal before resolving aliases or creating parents.
 /// Only the dedicated distribution directory may be inside the source tree.
-fn bundle_destination(dir: &Path, out: &Path) -> anyhow::Result<PathBuf> {
+fn checked_bundle_path(dir: &Path, out: &Path) -> anyhow::Result<(PathBuf, PathBuf)> {
     anyhow::ensure!(
         out.file_name().is_some(),
         "expected a bundle directory name"
@@ -160,6 +162,14 @@ fn bundle_destination(dir: &Path, out: &Path) -> anyhow::Result<PathBuf> {
     let path: PathBuf = std::env::current_dir()?.join(out).components().collect();
     for ancestor in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
         if is_symlink(ancestor)? {
+            // macOS routes /tmp and /var (including $TMPDIR) through /private.
+            #[cfg(target_os = "macos")]
+            if matches!(ancestor.to_str(), Some("/tmp" | "/var"))
+                && ancestor.canonicalize()?
+                    == Path::new("/private").join(ancestor.file_name().unwrap())
+            {
+                continue;
+            }
             anyhow::bail!("bundle path {} contains a symlink", out.display());
         }
     }
@@ -170,6 +180,7 @@ fn bundle_destination(dir: &Path, out: &Path) -> anyhow::Result<PathBuf> {
             .ok_or_else(|| anyhow::anyhow!("missing bundle parent"))?;
     }
     let relative = path.strip_prefix(base)?;
+    entry_parts(relative).map_err(|_| anyhow::anyhow!("invalid bundle path {}", out.display()))?;
     let root = base.canonicalize()?;
     let dest = root.join(relative);
     if dest.starts_with(dir) && dest != dir.join("dist/bundle") {
@@ -178,8 +189,13 @@ fn bundle_destination(dir: &Path, out: &Path) -> anyhow::Result<PathBuf> {
     if dest.try_exists()? {
         anyhow::bail!("bundle directory {} already exists", out.display());
     }
-    create_missing_parents(&root, relative)?;
-    Ok(dest)
+    Ok((root, relative.to_owned()))
+}
+
+fn bundle_destination(dir: &Path, out: &Path) -> anyhow::Result<PathBuf> {
+    let (root, relative) = checked_bundle_path(dir, out)?;
+    create_missing_parents(&root, &relative)?;
+    Ok(root.join(relative))
 }
 
 fn assemble_clean_bundle(
@@ -989,7 +1005,27 @@ mod tests {
                 let file = copied.join(format!("icon-{size}.png"));
                 assert_eq!(fs::read_to_string(file).unwrap(), size.to_string());
             }
+            // A repeat build must refuse the existing bundle before Cargo metadata.
+            fs::remove_file(dir.join("Cargo.toml")).unwrap();
+            assert!(build().unwrap_err().to_string().contains("already exists"));
         });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bundle_destination_accepts_mac_temp_paths_outside_the_source() {
+        for base in [PathBuf::from("/tmp"), std::env::temp_dir()] {
+            let temp = tempfile::tempdir_in(&base).unwrap();
+            let root = base.join(temp.path().file_name().unwrap());
+            let source = root.join("source");
+            std::fs::create_dir(&source).unwrap();
+            let dir = source.canonicalize().unwrap();
+            assert_eq!(
+                super::bundle_destination(&dir, &root.join("out")).unwrap(),
+                root.canonicalize().unwrap().join("out")
+            );
+            assert!(super::bundle_destination(&dir, &source.join("out")).is_err());
+        }
     }
 
     #[cfg(unix)]
