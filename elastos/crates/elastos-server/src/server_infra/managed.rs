@@ -1,10 +1,11 @@
 //! Private managed startup. The installer owns the install record and the
 //! inherited socket pair. Home can ask only for the public identity.
-use crate::localhost_file_migration::MarkerPlan;
-use anyhow::{ensure, Result};
+use crate::localhost_file_migration::StartupMarker;
+use anyhow::{ensure, Context, Result};
 use elastos_runtime::{primitives::audit::AuditLog, session::SessionRegistry};
 use elastos_server::host_lock::{start_host_for_agents, FileLock};
 use elastos_server::managed::{AdmittedIdentity, Peer, Role, StartupRequest, StartupResult};
+pub(super) use localhost::LocalRoots;
 use serde::{de::DeserializeOwned, Serialize};
 use std::io::{Read, Write};
 use std::net::Shutdown;
@@ -69,7 +70,7 @@ pub(super) struct ManagedStartup {
 pub(super) struct PreparedStartup {
     startup: ManagedStartup,
     host: FileLock,
-    marker: Option<MarkerPlan>,
+    marker: StartupMarker,
 }
 
 impl ManagedStartup {
@@ -123,13 +124,13 @@ impl ManagedStartup {
         self.verify_request()?;
         let mut marker = None;
         let host = start_host_for_agents(&self.root, "gateway", addr, |_| {
-            marker = self.prepare_localhost()?;
+            marker = Some(self.checked_marker(None)?);
             Ok(())
         })?;
         Ok(PreparedStartup {
             startup: self,
             host,
-            marker,
+            marker: marker.context("missing startup marker decision")?,
         })
     }
 }
@@ -137,13 +138,10 @@ impl ManagedStartup {
 impl PreparedStartup {
     /// Repeat the infrastructure check under the original guard. Only the
     /// public DID crosses the channel. The host keeps the guard for its lifetime.
-    pub(super) fn serve_identity(self) -> Result<(FileLock, Option<MarkerPlan>)> {
-        // A matching second read confirms a write made by this startup.
-        let marker = match (self.marker, self.startup.prepare_localhost()?) {
-            (Some(MarkerPlan::Write), Some(MarkerPlan::Keep)) => Some(MarkerPlan::Write),
-            (_, checked) => checked,
-        };
+    pub(super) fn serve_identity(self) -> Result<(FileLock, LocalRoots)> {
+        let marker = self.startup.checked_marker(Some(&self.marker))?;
+        let roots = self.startup.verify_roots(marker)?;
         self.startup.reply()?;
-        Ok((self.host, marker))
+        Ok((self.host, roots))
     }
 }
