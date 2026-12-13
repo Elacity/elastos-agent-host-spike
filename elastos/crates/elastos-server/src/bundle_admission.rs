@@ -1261,6 +1261,33 @@ pub(crate) fn admit_staged_release_provider(
     admit_staged_provider_in(bundle, ManifestRelease::Member(pins))
 }
 
+#[cfg(unix)]
+pub(crate) fn stored_provider_surface(data: &Path, cid: &str) -> Option<AdmittedBundle> {
+    use elastos_bundle_identity::checked_bundle_within;
+    let cid = cid.parse().ok()?;
+    let bundle = checked_bundle_within(&bundle_slot(data, &cid), BUNDLE_WALK_BUDGET).ok()?;
+    if bundle.cid() != cid {
+        return None;
+    }
+    if let Some(pins) = current_release_pins(data, &bundle) {
+        return admit_staged_release_provider(&bundle, &pins).ok().flatten();
+    }
+    admit_bundle_manifest(&bundle).ok()
+}
+
+#[cfg(unix)]
+fn current_release_pins(
+    data: &Path,
+    bundle: &CheckedBundle,
+) -> Option<std::sync::Arc<crate::capsule_record::ReleasePins>> {
+    let pins = crate::setup::installed_launch_release_pins(data).ok()??;
+    let name = bundle.manifest_name();
+    pins.component(name)?;
+    let row = pins.resolve(name, false).ok()?;
+    let record = pins.record(&row).ok()?;
+    (record.name == name && record.bundle_cid == bundle.cid().to_string()).then_some(pins)
+}
+
 /// Bundle path of the module record.
 const MODULE_RECORD_FILE: &str = "record.json";
 /// `schema` of that record.
@@ -1384,7 +1411,7 @@ pub(crate) async fn close_staged_bundle(
 }
 
 #[cfg(unix)]
-fn stage_release_refusal(error: anyhow::Error) -> BundleRefusal {
+pub(crate) fn stage_release_refusal(error: anyhow::Error) -> BundleRefusal {
     let update_required = error.chain().any(|cause| {
         cause
             .downcast_ref::<crate::capsule_record::UpdateRequired>()

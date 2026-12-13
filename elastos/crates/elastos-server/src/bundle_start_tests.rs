@@ -7798,6 +7798,293 @@ int main(void) {
         assert!(!elastos_runtime::provider::provider_scheme_interned(scheme));
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    struct ReleasedProvider {
+        runtime: Arc<Runtime>,
+        hold: tempfile::TempDir,
+        fixture: crate::installed_release::tests::Fixture,
+        cid: String,
+        scheme: String,
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn content_archive(name: &str, bytes: &[u8]) -> (String, Vec<u8>) {
+        (
+            name.to_string(),
+            crate::setup::tests::pack_manifest(
+                &crate::setup::release_closure_tests::closure_manifest(name, &[]),
+                &[("payload.bin", bytes)],
+            ),
+        )
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn trust_publisher(data: &Path, publisher: &SigningKey) {
+        use sha2::{Digest, Sha256};
+        let did = crate::crypto::encode_did_key(&publisher.verifying_key()).unwrap();
+        let text = hex::encode(&Sha256::digest(publisher.verifying_key().as_bytes())[..8]);
+        let fingerprint = text
+            .as_bytes()
+            .chunks(4)
+            .map(|part| std::str::from_utf8(part).unwrap())
+            .collect::<Vec<_>>()
+            .join("-");
+        let value = toml::Value::try_from(serde_json::json!({
+            "trusted_publishers": [{
+                "did": did,
+                "fingerprint": fingerprint,
+                "approved_at": 1700000000
+            }]
+        }))
+        .unwrap();
+        fs::write(data.join("config.toml"), toml::to_string(&value).unwrap()).unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn make_executable(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = fs::metadata(path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(path, permissions).unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn replace_dependency(data: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let path = data.join("capsules/provider-dep/payload.bin");
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o644);
+        fs::set_permissions(&path, permissions).unwrap();
+        let mut bytes = fs::read(&path).unwrap();
+        bytes.push(b'x');
+        fs::write(&path, bytes).unwrap();
+    }
+
+    /// A second signed Home. The approval surface is the requirement-free
+    /// fixture. A member plants the release tree, including its receipts.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn released_provider(
+        member: bool,
+        scheme: &str,
+        alter_dependency: bool,
+    ) -> ReleasedProvider {
+        let publisher = key(144);
+        let (origin, origin_cid) = fixture_manifest(true, |manifest| {
+            manifest["provides"] = format!("elastos://{scheme}/*").into();
+            manifest["authority"]["capabilities"][0]["resource"] =
+                format!("elastos://{scheme}/*").into();
+        })
+        .await;
+        let manifest_bytes = fs::read(origin.slot_file(&origin_cid, "capsule.json")).unwrap();
+        let binary = fs::read(origin.slot_file(&origin_cid, ENTRYPOINT)).unwrap();
+        let origin_slot = bundle_slot(&origin.data(), &origin_cid.parse().unwrap());
+        let walked =
+            crate::bundle_admission::walk_folder(&origin_slot, BUNDLE_WALK_BUDGET).unwrap();
+        let admitted = crate::bundle_admission::admit_bundle_manifest(&walked.bundle).unwrap();
+        let surface = admitted.surface;
+        let name = admitted.manifest.name;
+        let publisher_did = did(&publisher.verifying_key());
+        let mut member_manifest: serde_json::Value =
+            serde_json::from_slice(&manifest_bytes).unwrap();
+        member_manifest["requires"] =
+            serde_json::json!([{"name": "provider-dep", "kind": "capsule"}]);
+        let provider_archive = crate::setup::tests::pack_manifest(
+            &member_manifest,
+            &[(ENTRYPOINT, binary.as_slice())],
+        );
+        let dep = content_archive("provider-dep", b"provider dependency");
+        let archives = if member {
+            vec![dep, ("example-provider".into(), provider_archive)]
+        } else {
+            vec![content_archive("anchor", b"signed home anchor")]
+        };
+        let (fixture, admission, _) = crate::setup::release_closure_tests::signed_closure_with_seed(
+            &archives,
+            &[],
+            &[],
+            Some([144; 32]),
+        );
+        let cid = if member {
+            crate::setup::release_closure_tests::install_row(
+                &fixture,
+                &admission,
+                "provider-dep",
+                &archives[0].1,
+                true,
+            )
+            .await;
+            let row = crate::setup::release_closure_tests::install_row(
+                &fixture,
+                &admission,
+                "example-provider",
+                &archives[1].1,
+                true,
+            )
+            .await;
+            let record = admission.pins.as_ref().unwrap().record(&row).unwrap();
+            let installed = fixture.data.join(row.info().install_path.as_ref().unwrap());
+            let cid = crate::stage_cmd::bundle_cid(&installed).unwrap();
+            assert_eq!(cid, record.bundle_cid, "the planted tree is the signed row");
+            let parsed = cid.parse().unwrap();
+            let slot = bundle_slot(&fixture.data, &parsed);
+            crate::setup::copy_dir_recursive(&installed, &slot).unwrap();
+            fs::write(
+                bundle_signature_path(&fixture.data, &parsed),
+                signed(&cid, &publisher),
+            )
+            .unwrap();
+            make_executable(&slot.join(ENTRYPOINT));
+            cid
+        } else {
+            let parsed = origin_cid.parse().unwrap();
+            let slot = bundle_slot(&fixture.data, &parsed);
+            crate::setup::copy_dir_recursive(&origin_slot, &slot).unwrap();
+            fs::write(
+                bundle_signature_path(&fixture.data, &parsed),
+                signed(&origin_cid, &publisher),
+            )
+            .unwrap();
+            make_executable(&slot.join(ENTRYPOINT));
+            origin_cid
+        };
+        if alter_dependency {
+            replace_dependency(&fixture.data);
+        }
+        trust_publisher(&fixture.data, &publisher);
+        install::stage_provider(
+            &fixture.data,
+            &cid,
+            &publisher_did,
+            &surface,
+            Some(&name),
+            || Ok(()),
+        )
+        .unwrap();
+        crate::api::gateway::approve_bundle_for_start_test(&fixture.data, &cid).await;
+        let (runtime, hold) = crate::runtime::tests::test_runtime().await;
+        runtime
+            .configure_capsule_admission(&fixture.data, &[], false)
+            .await
+            .unwrap();
+        ReleasedProvider {
+            runtime: Arc::new(runtime),
+            hold,
+            fixture,
+            cid,
+            scheme: scheme.to_string(),
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn retain_provider(
+        heavy: &crate::test_support::HeavyTestPermit,
+        home: ReleasedProvider,
+        registry: &Arc<ProviderRegistry>,
+    ) -> (Arc<Runtime>, PathBuf, String, String) {
+        let runtime = Arc::clone(&home.runtime);
+        let shutdown_runtime = Arc::clone(&home.runtime);
+        let shutdown_registry = Arc::clone(registry);
+        heavy.on_release(async move {
+            install::shutdown_approved_providers(&shutdown_runtime, &shutdown_registry).await;
+        });
+        let data = home.fixture.data.clone();
+        let cid = home.cid.clone();
+        let scheme = home.scheme.clone();
+        heavy.keep_until_released(home.hold);
+        heavy.keep_until_released(home.fixture);
+        (runtime, data, cid, scheme)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn assert_provider_stays_down(
+        runtime: &Runtime,
+        data: &Path,
+        cid: &str,
+        scheme: &str,
+        registry: &Arc<ProviderRegistry>,
+        code: &str,
+    ) {
+        let started =
+            crate::test_support::on_provider_runtime(start(runtime, registry, data, cid)).await;
+        assert!(started.is_err(), "provider started");
+        let error = started.unwrap_err();
+        assert!(format!("{error:#}").contains(code), "{error:#}");
+        assert!(registry.schemes().await.is_empty());
+        assert!(runtime.running_bundle_providers.lock().await.is_empty());
+        assert!(
+            !data.join(format!("provider-{cid}")).exists(),
+            "refusal precedes confined spawn"
+        );
+        assert!(!elastos_runtime::provider::provider_scheme_interned(scheme));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn released_name_only_provider_starts_and_reconciles() {
+        let heavy = crate::test_support::enter_heavy_test().await;
+        let home = released_provider(true, "example", false).await;
+        let registry = Arc::new(ProviderRegistry::new());
+        let (runtime, data, cid, _) = retain_provider(&heavy, home, &registry);
+        let _host = crate::host_lock::acquire_host_process_lock(&data, "serve", "fixture").unwrap();
+        crate::test_support::on_provider_runtime(install::start_approved_provider_bundle_within(
+            &runtime,
+            &registry,
+            &data,
+            &cid,
+            BUNDLE_WALK_BUDGET,
+        ))
+        .await
+        .expect("a name-only release member starts");
+        let pid = probe(&registry).await;
+        stop(&runtime, &registry, &cid).await.unwrap();
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
+        assert!(registry.schemes().await.is_empty());
+        crate::test_support::on_provider_runtime(install::start_all_approved_providers(
+            &runtime, &registry, &data,
+        ))
+        .await;
+        let pid = probe(&registry).await;
+        stop(&runtime, &registry, &cid).await.unwrap();
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
+        assert!(registry.schemes().await.is_empty());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn released_home_refuses_a_foreign_provider() {
+        let heavy = crate::test_support::enter_heavy_test().await;
+        let home = released_provider(false, "released-foreign", false).await;
+        let registry = Arc::new(ProviderRegistry::new());
+        let (runtime, data, cid, scheme) = retain_provider(&heavy, home, &registry);
+        assert_provider_stays_down(
+            &runtime,
+            &data,
+            &cid,
+            &scheme,
+            &registry,
+            "bundle_not_release_row",
+        )
+        .await;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn released_member_refuses_a_changed_dependency() {
+        let heavy = crate::test_support::enter_heavy_test().await;
+        let home = released_provider(true, "released-dep", true).await;
+        let registry = Arc::new(ProviderRegistry::new());
+        let (runtime, data, cid, scheme) = retain_provider(&heavy, home, &registry);
+        assert_provider_stays_down(
+            &runtime,
+            &data,
+            &cid,
+            &scheme,
+            &registry,
+            "installed bytes differ",
+        )
+        .await;
+    }
+
     async fn probe(registry: &ProviderRegistry) -> libc::pid_t {
         probe_on(registry, "example").await
     }

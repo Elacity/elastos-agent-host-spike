@@ -1796,7 +1796,7 @@ fn binds() -> Vec<Bind> {
         file: "elastos-server/src/provider_install.rs",
         function: "start_approved_provider_bundle_within",
         call: String::new(),
-        needle: "admit_pinned_closure(".to_owned(),
+        needle: "admit_capsule(".to_owned(),
     }];
     for row in rows() {
         if row.checks == "CID+DID+closure" && row.function != "run_signer" {

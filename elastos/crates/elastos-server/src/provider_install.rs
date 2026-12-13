@@ -186,14 +186,21 @@ fn install_request_from_surface(cid: &str, publisher: &str, surface: &BundleAuth
     Ok(request)
 }
 fn stored_provider(data: &Path, cid: &str) -> Option<crate::bundle_admission::AdmittedBundle> {
-    use crate::bundle_admission::{bundle_slot, BUNDLE_WALK_BUDGET};
-    use elastos_bundle_identity::checked_bundle_within;
-    let cid = cid.parse().ok()?;
-    let bundle = checked_bundle_within(&bundle_slot(data, &cid), BUNDLE_WALK_BUDGET).ok()?;
-    if bundle.cid() != cid {
-        return None;
+    #[cfg(unix)]
+    {
+        crate::bundle_admission::stored_provider_surface(data, cid)
     }
-    crate::bundle_admission::admit_bundle_manifest(&bundle).ok()
+    #[cfg(not(unix))]
+    {
+        use crate::bundle_admission::{bundle_slot, BUNDLE_WALK_BUDGET};
+        use elastos_bundle_identity::checked_bundle_within;
+        let cid = cid.parse().ok()?;
+        let bundle = checked_bundle_within(&bundle_slot(data, &cid), BUNDLE_WALK_BUDGET).ok()?;
+        if bundle.cid() != cid {
+            return None;
+        }
+        crate::bundle_admission::admit_bundle_manifest(&bundle).ok()
+    }
 }
 fn bound_text(text: &str, max_chars: usize) -> String {
     let mut chars = text.chars();
@@ -1203,7 +1210,9 @@ pub(crate) async fn start_approved_provider_bundle_within(
     budget: elastos_bundle_identity::Budget,
 ) -> anyhow::Result<ApprovedProviderStart> {
     use crate::bundle_admission::{self, BundleKind};
-    use elastos_bundle_identity::{LabCid, MANIFEST_FILE};
+    use elastos_bundle_identity::LabCid;
+    #[cfg(not(unix))]
+    use elastos_bundle_identity::MANIFEST_FILE;
     use sha2::{Digest, Sha256};
     static LAUNCH_ID: AtomicU64 = AtomicU64::new(1);
     let mut held = lock_lifecycle(data_dir).await?;
@@ -1222,31 +1231,60 @@ pub(crate) async fn start_approved_provider_bundle_within(
     let walked = bundle_admission::walk_folder(&slot, budget)?;
     anyhow::ensure!(walked.bundle.cid() == cid, "provider_bundle_cid_mismatch");
     let trust = runtime.signature_verifier().await;
-    let accepted = bundle_admission::check_bundle_signature(
-        &bundle_admission::bundle_signature_path(data_dir, &cid),
-        &cid,
-        &trust,
-    )?;
-    let admitted = bundle_admission::admit_bundle_manifest(&walked.bundle)?;
-    if admitted.kind != BundleKind::Provider {
-        return Err(ProviderBundleKindMismatch.into());
-    }
-    let manifest_bytes = walked
-        .bundle
-        .entry(MANIFEST_FILE)
-        .context("provider manifest missing")?;
-    bundle_admission::admit_pinned_closure(
-        &cid,
-        &admitted.manifest.name,
-        manifest_bytes,
-        &trust,
-        bundle_admission::budget_after(budget, &walked.report),
-        data_dir,
-    )
-    .await?;
+    #[cfg(unix)]
+    let (admitted, signer_did) = {
+        let pins = crate::setup::installed_launch_release_pins(data_dir)
+            .map_err(bundle_admission::stage_release_refusal)?;
+        let signed = bundle_admission::signed_bundle(
+            &bundle_admission::bundle_signature_path(data_dir, &cid),
+            &walked.bundle,
+            &trust,
+        )?;
+        let folder = bundle_admission::admit_capsule(
+            bundle_admission::CapsuleSource::Supplied(&signed),
+            bundle_admission::AdmissionPolicy::Store {
+                trust: &trust,
+                pins: pins.as_deref(),
+            },
+            bundle_admission::budget_after(budget, &walked.report),
+            data_dir,
+        )
+        .await?;
+        let admitted = folder
+            .provider
+            .filter(|provider| provider.kind == BundleKind::Provider)
+            .ok_or(ProviderBundleKindMismatch)?;
+        (admitted, signed.accepted().signer_did.clone())
+    };
+    #[cfg(not(unix))]
+    let (admitted, signer_did) = {
+        let accepted = bundle_admission::check_bundle_signature(
+            &bundle_admission::bundle_signature_path(data_dir, &cid),
+            &cid,
+            &trust,
+        )?;
+        let admitted = bundle_admission::admit_bundle_manifest(&walked.bundle)?;
+        if admitted.kind != BundleKind::Provider {
+            return Err(ProviderBundleKindMismatch.into());
+        }
+        let manifest_bytes = walked
+            .bundle
+            .entry(MANIFEST_FILE)
+            .context("provider manifest missing")?;
+        bundle_admission::admit_pinned_closure(
+            &cid,
+            &admitted.manifest.name,
+            manifest_bytes,
+            &trust,
+            bundle_admission::budget_after(budget, &walked.report),
+            data_dir,
+        )
+        .await?;
+        (admitted, accepted.signer_did)
+    };
     drop(trust);
     let cid = cid.to_string();
-    let expected = install_request_from_surface(&cid, &accepted.signer_did, &admitted.surface)?;
+    let expected = install_request_from_surface(&cid, &signer_did, &admitted.surface)?;
     let scheme = expected.scheme.clone();
     let authority = admitted
         .surface
@@ -1338,7 +1376,7 @@ pub(crate) async fn start_approved_provider_bundle_within(
         scheme,
         RunningBundleProvider {
             cid,
-            publisher_did: accepted.signer_did,
+            publisher_did: signer_did,
             launch_id,
             owner,
             bridge,
@@ -2143,19 +2181,38 @@ mod startup_wiring_tests {
             include_str!("provider_install.rs"),
             "pub(crate) async fn start_approved_provider_bundle_within(",
         );
-        let closure = body.find("admit_pinned_closure(").expect("closure");
+        let closure = body.find("admit_capsule(").expect("closure");
         let unlock_trust = body.find("drop(trust)").expect("release trust guard");
+        let digest = body.find("Sha256::digest(").expect("executable digest");
         let lock_running = body
             .find("running_bundle_providers.lock()")
             .expect("running lock");
+        let approval = body.find("verify_approval(").expect("approval");
         let claim = body.find("claim_scheme_before_spawn(").expect("claim");
         let spawn = body.find("spawn_confined(").expect("spawn");
         assert!(
             closure < unlock_trust
-                && unlock_trust < lock_running
-                && lock_running < claim
+                && unlock_trust < digest
+                && digest < lock_running
+                && lock_running < approval
+                && approval < claim
                 && claim < spawn
         );
+    }
+
+    #[test]
+    fn stored_surface_compares_and_does_not_launch() {
+        let text = include_str!("bundle_admission.rs");
+        let start = text.find("fn stored_provider_surface(").expect("surface");
+        let end = text[start..]
+            .find("const MODULE_RECORD_FILE")
+            .expect("record");
+        let body = &text[start..start + end];
+        assert!(body.contains("admit_staged_release_provider("));
+        assert!(body.contains("admit_bundle_manifest("));
+        assert!(body.contains(".record("));
+        assert!(!body.contains("admit_capsule("));
+        assert!(!body.contains("close_release("));
     }
 
     #[test]

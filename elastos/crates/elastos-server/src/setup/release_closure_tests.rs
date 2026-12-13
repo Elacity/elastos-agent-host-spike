@@ -378,7 +378,7 @@ fn fixture_write_metadata_executable(
     }
 }
 
-fn closure_manifest(name: &str, names: &[&str]) -> serde_json::Value {
+pub(crate) fn closure_manifest(name: &str, names: &[&str]) -> serde_json::Value {
     serde_json::json!({"schema":"elastos.capsule/v1","name":name,"version":"0.1.0",
         "role":"content","type":"data","projections":["content"],"entrypoint":"payload.bin",
         "requires":names.iter().map(|name| serde_json::json!({"name":name,"kind":"capsule"})).collect::<Vec<_>>()})
