@@ -3032,6 +3032,11 @@ pub(crate) async fn ensure_local_model_engine(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
+    // Source setup owns missing engines. Its recipe can have no release
+    // archive, and reporting that prerequisite needs no installation writer.
+    if let Some(refusal) = local_model_engine_acquisition_refusal(info) {
+        return Err(refusal.into());
+    }
     // URL-only engines are refused before record admission. A release that
     // lists a record for a path this row does not use is a different fault.
     info.release_path
@@ -3060,11 +3065,6 @@ pub(crate) async fn ensure_local_model_engine(
     } else {
         None
     };
-    // Source-checkout Homes build the engine during setup; only signed releases
-    // carry a prebuilt bundle that Assistant can fetch on demand.
-    if let Some(refusal) = local_model_engine_acquisition_refusal(info) {
-        return Err(refusal.into());
-    }
     anyhow::ensure!(
         matches!(info.strategy.as_deref(), None | Some("prebuilt")) && info.extract_path.is_some(),
         "on-demand llama-server requires a signed prebuilt bundle"
@@ -13168,6 +13168,44 @@ pub(crate) mod tests {
             assert!(!dest.exists());
         }
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn missing_source_engine_refuses_immediately_without_a_release_path() {
+        let root = tempfile::tempdir().unwrap();
+        let platform = detect_platform();
+        let relative = format!("libexec/llama.cpp/fixture/{platform}");
+        // The installed journey keeps the source recipe but has no engine archive.
+        let manifest = serde_json::to_vec(&serde_json::json!({
+            "profiles": {}, "external": {"llama-server": {
+                "version": "fixture", "platforms": {(platform): {
+                    "strategy": "source-build", "install_path": relative,
+                    "binary_path": "llama-server", "checksum": format!("sha256:{}", "a".repeat(64))
+                }}
+            }}
+        }))
+        .unwrap();
+        let start = std::time::Instant::now();
+        let refusal =
+            futures_lite::future::poll_once(ensure_local_model_engine(root.path(), &manifest))
+                .await
+                .expect("a missing source engine must not wait for acquisition")
+                .err()
+                .expect("the engine is absent");
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+        assert_eq!(
+            refusal.downcast_ref::<LocalModelExecutionUnavailable>(),
+            Some(&LocalModelExecutionUnavailable::SourceEngineRequired),
+            "{refusal:#}"
+        );
+        let bundle = root.path().join(relative);
+        fs::create_dir_all(&bundle).unwrap();
+        fs::write(bundle.join("llama-server"), b"unadmitted").unwrap();
+        let error = ensure_local_model_engine(root.path(), &manifest)
+            .await
+            .err()
+            .expect("an engine without a receipt must be refused");
+        assert!(!error.is::<LocalModelExecutionUnavailable>());
     }
 
     #[tokio::test]
