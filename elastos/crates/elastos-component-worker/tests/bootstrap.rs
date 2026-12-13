@@ -187,7 +187,9 @@ async fn write_load(input: &mut (impl tokio::io::AsyncWrite + Unpin), record: se
 async fn read_loaded(output: &mut (impl tokio::io::AsyncRead + Unpin)) -> serde_json::Value {
     use tokio::io::AsyncReadExt;
     tokio::time::timeout(std::time::Duration::from_secs(7), async {
-        let len = output.read_u32().await.unwrap();
+        let header = output.read_u32().await;
+        assert!(header.is_ok(), "expected a worker frame, got {header:?}");
+        let len = header.unwrap();
         assert!((1..=65_536).contains(&len));
         let mut body = vec![0; len as usize];
         output.read_exact(&mut body).await.unwrap();
@@ -349,7 +351,7 @@ fn v1_bytes(case: &str) -> Vec<u8> {
         "run_trap" => ("", "unreachable"),
         "start_stop" => ("(func $hold (loop br 0)) (start $hold)", "unreachable"),
         "start_trap" => ("(func $fail unreachable) (start $fail)", ""),
-        "replay" | "stop" | "limited" => ("", "(loop $again (br $again))"),
+        "replay" | "stop" | "limited" | "message_v1" => ("", "(loop $again (br $again))"),
         _ => ("", ""),
     };
     wat::parse_str(format!(
@@ -377,6 +379,29 @@ fn v2_bytes(case: &str) -> Vec<u8> {
     let run =
         "local.get $stream global.set $events\n      call $new global.set $set\n      call $next";
     let guest = match case {
+        "message" | "message_bad" | "message_duplicate" | "message_legacy" => {
+            // Require exactly Message("S3c!"), Closed, then end of stream.
+            let check = r#"(global $seen (mut i32) (i32.const 0))
+              (func $check
+                global.get $seen i32.eqz
+                if
+                  i32.const 128 i32.load8_u i32.const 2 i32.ne if unreachable end
+                  i32.const 136 i32.load i32.const 4 i32.ne if unreachable end
+                  i32.const 132 i32.load i32.load i32.const 0x21633353 i32.ne if unreachable end
+                else
+                  global.get $seen i32.const 1 i32.ne if unreachable end
+                  i32.const 128 i32.load8_u i32.const 5 i32.ne if unreachable end
+                end
+                global.get $seen i32.const 1 i32.add global.set $seen)"#;
+            source
+                .replace("(func $next", &format!("{check}\n    (func $next"))
+                .replace("br_if $again", "if call $check br $again end")
+                .replace("call $next return", "call $check call $next return")
+                .replace(
+                    "call $done",
+                    "global.get $seen i32.const 2 i32.ne if unreachable end call $done",
+                )
+        }
         "returned" => source.replacen(
             run,
             "i32.const 0 i32.const 0 i32.const 0 i32.const 0 call $done i32.const 0",
@@ -434,22 +459,14 @@ fn v2_bytes(case: &str) -> Vec<u8> {
     wat::parse_str(guest).unwrap()
 }
 
-async fn exchange(
-    mut input: impl tokio::io::AsyncWrite + Unpin,
-    mut output: impl tokio::io::AsyncRead + Unpin,
-    bus: u64,
-    case: &str,
-) {
+async fn load_guest(
+    input: &mut (impl tokio::io::AsyncWrite + Unpin),
+    output: &mut (impl tokio::io::AsyncRead + Unpin),
+    chunk: Vec<u8>,
+) -> impl Fn(&str, u64) -> serde_json::Value {
     use elastos_common::worker_load::{Admitted, Load};
     use serde_json::json;
-    use std::time::{Duration, Instant};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::time::timeout;
-    let chunk = if bus == 2 {
-        v2_bytes(case)
-    } else {
-        v1_bytes(case)
-    };
+    use tokio::io::AsyncWriteExt;
     let total = chunk.len() as u64;
     let digest = Sha256::digest(&chunk).into();
     let mut frame = Vec::new();
@@ -465,15 +482,95 @@ async fn exchange(
     .write(&mut frame)
     .unwrap();
     input.write_all(&frame).await.unwrap();
-    let record = |op: &str, seq: u64| {
+    let record = move |op: &str, seq: u64| {
         json!({
             "v": 1, "op": op, "activation": "bootstrap", "generation": 1,
             "seq": seq, "total": total, "digest": hex::encode(digest),
         })
     };
-    assert_eq!(read_loaded(&mut output).await, record("loaded", 1));
+    assert_eq!(read_loaded(output).await, record("loaded", 1));
+    record
+}
+
+#[tokio::test]
+async fn worker_bounds_blocked_ended_flush() {
+    use std::io::Write;
+    use std::os::fd::{AsRawFd, OwnedFd};
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (reader, mut fill) = std::io::pipe().unwrap();
+    let mut output = tokio::fs::File::from_std(std::fs::File::from(OwnedFd::from(reader)));
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_elastos-component-worker"))
+        .env_clear()
+        .stdin(std::process::Stdio::piped())
+        .stdout(fill.try_clone().unwrap())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    input
+        .write_all(b"{\"op\":\"launch_verified\"}\n")
+        .await
+        .unwrap();
+    let mut ready = [0; 15];
+    tokio::time::timeout(Duration::from_secs(2), output.read_exact(&mut ready))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&ready, b"{\"ready\":true}\n");
+    let record = load_guest(&mut input, &mut output, v2_bytes("parked")).await;
+    let mut run = record("run", 2);
+    run["bus"] = 2.into();
+    run["calls"] = true.into();
+    write_load(&mut input, run).await;
+    assert_eq!(read_loaded(&mut output).await, record("guest_ready", 2));
+    // Fill the idle stdout pipe, then restore blocking writes before Stop.
+    let fd = fill.as_raw_fd();
+    let flags = |mode: libc::c_int| unsafe { libc::fcntl(fd, libc::F_SETFL, mode) };
+    assert_eq!(flags(libc::O_NONBLOCK), 0);
+    for block in [&[0; 4096][..], &[0][..]] {
+        loop {
+            if let Err(err) = fill.write_all(block) {
+                assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+                break;
+            }
+        }
+    }
+    assert_eq!(flags(0), 0);
+    let before = Instant::now();
+    write_load(&mut input, record("stop", 3)).await;
+    let status = tokio::time::timeout(Duration::from_secs(7), child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.code(), Some(1));
+    assert!(before.elapsed() >= Duration::from_secs(4));
+}
+
+async fn exchange(
+    mut input: impl tokio::io::AsyncWrite + Unpin,
+    mut output: impl tokio::io::AsyncRead + Unpin,
+    bus: u64,
+    case: &str,
+) {
+    use serde_json::json;
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::time::timeout;
+    let calls =
+        case.starts_with("bus_") || (case.starts_with("message") && case != "message_legacy");
+    let case = case.strip_prefix("bus_").unwrap_or(case);
+    let chunk = if bus == 2 {
+        v2_bytes(case)
+    } else {
+        v1_bytes(case)
+    };
+    let record = load_guest(&mut input, &mut output, chunk).await;
     let mut run = record("run", 2);
     run["bus"] = json!(if case == "v2" { 2 } else { bus });
+    if calls {
+        run["calls"] = json!(true);
+    }
     if case == "digest" {
         run["digest"] = json!("00".repeat(32));
     }
@@ -501,8 +598,27 @@ async fn exchange(
         let quiet = timeout(Duration::from_millis(quiet_ms), output.read_u8());
         assert!(quiet.await.is_err());
     }
-    let stop = record("stop", 3);
+    if case.starts_with("message") {
+        let event = |id: u64| {
+            let mut frame = record("event", 2 + id);
+            frame["id"] = json!(id);
+            frame["index"] = json!(0);
+            frame["size"] = json!(4);
+            frame["chunk"] = json!(if case == "message_bad" {
+                "UzNjPw=="
+            } else {
+                "UzNjIQ=="
+            });
+            frame
+        };
+        write_load(&mut input, event(1)).await;
+        if case == "message_duplicate" {
+            write_load(&mut input, event(2)).await;
+        }
+    }
+    let stop = record("stop", if case == "message" { 4 } else { 3 });
     match case {
+        "message_duplicate" | "message_v1" | "message_legacy" => (),
         "digest" | "v2" => (),
         "replay" => write_load(&mut input, run).await,
         "home_start" | "home_park" | "eof" => return,
@@ -524,7 +640,7 @@ async fn exchange(
             write_load(&mut input, stop.clone()).await;
             write_load(&mut input, stop).await;
         }
-        "parked" | "stop" | "start_stop" | "ignore" | "wait" => {
+        "parked" | "stop" | "start_stop" | "ignore" | "wait" | "message" => {
             let before = Instant::now();
             write_load(&mut input, stop).await;
             let deadline = matches!(case, "ignore" | "wait");
@@ -550,13 +666,45 @@ async fn exchange(
 }
 
 #[tokio::test]
+async fn confined_message_then_stop() {
+    confined_exchange(2, "message").await;
+}
+
+#[tokio::test]
+async fn worker_message_then_stop() {
+    for case in [
+        "message_legacy",
+        "message",
+        "bus_double",
+        "bus_partial",
+        "message_bad",
+        "message_duplicate",
+        "message_v1",
+    ] {
+        let (mut child, mut input, output) = ready_worker().await;
+        tokio::time::timeout(std::time::Duration::from_secs(7), async {
+            let bus = if case == "message_v1" { 1 } else { 2 };
+            exchange(&mut input, output, bus, case).await;
+            let valid = matches!(case, "message" | "message_bad");
+            assert_eq!(child.wait().await.unwrap().success(), valid, "{case}");
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
 async fn confined_v1() {
+    confined_exchange(1, "returned").await;
+}
+
+async fn confined_exchange(bus: u64, case: &str) {
     let (_data, worker) = confined_worker().await;
     let mut exit = worker.bridge().clone_exit_watch().await.unwrap();
     let mut channel = worker.into_worker_channel().unwrap();
     let (output, input) = tokio::io::split(&mut channel);
     tokio::time::timeout(std::time::Duration::from_secs(7), async {
-        exchange(input, output, 1, "returned").await;
+        exchange(input, output, bus, case).await;
         assert_eq!(*exit.wait_for(Option::is_some).await.unwrap(), Some(0));
     })
     .await
@@ -632,7 +780,7 @@ async fn worker_v2_lifecycle() {
 #[tokio::test]
 async fn worker_loses_pipe_while_home_lives() {
     use tokio::io::AsyncReadExt;
-    for case in ["eof", "stop_eof"] {
+    for case in ["eof", "stop_eof", "bus_eof", "bus_stop_eof"] {
         let (mut child, input, mut output) = ready_worker().await;
         exchange(input, &mut output, 2, case).await;
         tokio::time::timeout(std::time::Duration::from_secs(2), async {

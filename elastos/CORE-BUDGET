@@ -317,4 +317,5 @@
 # +6: CORE-3 sends Stop escalation through the owned fork and records transfers across the blocking pool.
 # +0: CORE-3 Bus records and assembly live in elastos-common. scripts/core-size.py measures 18228.
 # +0: CORE-3 Bus sequencing and reply matching live in elastos-common. scripts/core-size.py measures 18228.
+# +0: CORE-3 control writes and v2 Message delivery live in the worker and compute crates.
 18228

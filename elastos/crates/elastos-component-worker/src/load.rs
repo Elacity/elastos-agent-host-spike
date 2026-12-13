@@ -1,5 +1,7 @@
 //! Single-use custody of admitted bytes. Only a matching Run can consume them.
 
+#[path = "bus.rs"]
+mod bus;
 #[path = "resident.rs"]
 mod resident;
 
@@ -20,7 +22,7 @@ pub fn set_stdin_nonblocking() -> io::Result<()> {
     Ok(())
 }
 
-pub fn serve(input: StdinLock<'_>, mut output: impl Write) -> io::Result<()> {
+pub fn serve(input: StdinLock<'_>, mut output: io::Stdout) -> io::Result<()> {
     let mut input = PipeReader {
         input,
         deadline: Some(Instant::now() + FRAME_TIME),
@@ -40,8 +42,16 @@ pub fn serve(input: StdinLock<'_>, mut output: impl Write) -> io::Result<()> {
     if custody.loaded.digest != actual {
         return Err(io::ErrorKind::InvalidData.into());
     }
+    // Loaded precedes the resident writer. Bound its flush independently too.
+    let (done, watch) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new().spawn(move || {
+        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = watch.recv_timeout(FRAME_TIME) {
+            bus::fatal();
+        }
+    })?;
     custody.loaded.write(&mut output).map_err(wire_error)?;
     output.flush()?;
+    let _ = done.send(());
 
     input.deadline = Some(Instant::now() + FRAME_TIME);
     let mut first = [0];
@@ -54,11 +64,19 @@ pub fn serve(input: StdinLock<'_>, mut output: impl Write) -> io::Result<()> {
     let body = worker_load::read_frame(&mut first.as_slice().chain(input))
         .map_err(wire_error)?
         .ok_or(io::ErrorKind::UnexpectedEof)?;
-    let bus = custody
-        .loaded
-        .run_bus(&body, custody.next_index)
-        .map_err(wire_error)?;
-    resident::run(custody, bus, output)
+    let chunks = custody.next_index;
+    let loaded = custody.loaded;
+    let (version, protocol) = match loaded.run_bus(&body, chunks) {
+        Ok(version) => (version, bus::Protocol::Lifecycle(loaded, chunks)),
+        Err(_) => {
+            let session = loaded.read_bus_run(&body, chunks).map_err(wire_error)?;
+            (
+                session.version().map_err(wire_error)?,
+                bus::Protocol::Bus(session),
+            )
+        }
+    };
+    resident::run(custody.bytes, version, protocol, output)
 }
 
 fn read_load(input: &mut impl Read) -> io::Result<Option<Load>> {
