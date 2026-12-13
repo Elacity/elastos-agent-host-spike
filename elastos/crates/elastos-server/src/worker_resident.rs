@@ -73,10 +73,34 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
         let exited = status.is_some();
         let terminal = ended.is_some() || exited || eof;
         let limit = deadline.into_iter().chain(partial).min();
-        ensure!(limit.is_none_or(|t| Instant::now() < t), "worker timeout");
+        // A frame deadline can coincide with grace. Signal first on a tie,
+        // without extending the deadline for confirmation.
+        let grace = force.filter(|_| !terminal);
+        let wake = limit.into_iter().chain(grace).min();
+        if wake.is_some_and(|t| Instant::now() >= t) {
+            ensure!(wake == grace, "worker timeout");
+            // Closing stdin here would race SIGKILL with the worker's EOF exit.
+            signal_kill(io);
+            let end = deadline.unwrap();
+            let word = (*timeout_at(end, exit.wait_for(Option::is_some)).await??)
+                .context("missing worker status")?;
+            ensure!(
+                Instant::now() < end
+                    && libc::WIFSIGNALED(word)
+                    && libc::WTERMSIG(word) == libc::SIGKILL,
+                "unconfirmed worker stop"
+            );
+            ensure!(partial.is_none(), "incomplete worker event");
+            ensure!(ready.is_none(), cancelled);
+            return Ok(if v2 {
+                Outcome::StopDeadline
+            } else {
+                Outcome::Stopped
+            });
+        }
         tokio::select! {
             biased;
-            _ = sleep_until(limit.unwrap_or(start)), if limit.is_some() => bail!("worker timeout"),
+            _ = sleep_until(wake.unwrap_or(start)), if wake.is_some() => continue,
             word = async { exit.wait_for(Option::is_some).await.map(|s| *s) }, if !exited => {
                 status = word?;
             }
@@ -132,18 +156,6 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
                     frame.pop();
                 }
                 send(io, &frame, grace.min(end)).await?;
-            }
-            _ = sleep_until(force.unwrap_or(start)), if !terminal && force.is_some() => {
-                ensure!(partial.is_none(), "incomplete worker event");
-                // Closing stdin here would race SIGKILL with the worker's EOF exit.
-                signal_kill(io);
-                let end = deadline.unwrap();
-                let word = (*timeout_at(end, exit.wait_for(Option::is_some)).await??)
-                    .context("missing worker status")?;
-                ensure!(Instant::now() < end && libc::WIFSIGNALED(word)
-                    && libc::WTERMSIG(word) == libc::SIGKILL, "unconfirmed worker stop");
-                ensure!(ready.is_none(), cancelled);
-                return Ok(if v2 { Outcome::StopDeadline } else { Outcome::Stopped });
             }
         }
         if !terminal && (status.is_some() || ended.is_some()) {

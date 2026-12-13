@@ -313,7 +313,7 @@ async fn maximum_load_round_trips_through_the_worker_protocol() {
     any(target_os = "macos", target_os = "linux"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn resident_escalation_waits_for_the_worker_signal() -> Result<()> {
     use crate::runtime::worker_load_installed_tests::worker_binary;
     use std::{
@@ -322,6 +322,10 @@ async fn resident_escalation_waits_for_the_worker_signal() -> Result<()> {
     };
     use tokio::process::{ChildStdin, ChildStdout};
 
+    let name = "runtime::worker_load_home::tests::resident_escalation_waits_for_the_worker_signal";
+    if !crate::binaries::run_isolated(name) {
+        return Ok(());
+    }
     let temp = tempfile::tempdir()?;
     let binary = temp.path().join("stop-fixture");
     crate::test_support::write_from_child(&binary, worker_binary(), 0o700);
@@ -333,7 +337,7 @@ async fn resident_escalation_waits_for_the_worker_signal() -> Result<()> {
         .stdout(Stdio::piped())
         .spawn()?;
     let fork = elastos_provider_fence::ForkChild::start(child.id().try_into()?)?;
-    let mut exit = fork.exit_watch();
+    let exit = fork.exit_watch();
     let mut io = tokio::io::join(
         ChildStdout::from_std(child.stdout.take().unwrap())?,
         ChildStdin::from_std(child.stdin.take().unwrap())?,
@@ -345,31 +349,43 @@ async fn resident_escalation_waits_for_the_worker_signal() -> Result<()> {
     let bytes = wat::parse_str(include_str!(
         "../../../tests/fixtures/components/v2-resident.wat"
     ))?;
-    let receipt = transfer(&mut io, bytes, Instant::now() + EXCHANGE).await?;
     let json = crate::runtime::tests::component_manifest_json("app");
     let (mut run, started, stop) = request(json.as_bytes(), TestStop::Stall)?;
     run.manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
     run.manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
-    let driver = drive(&mut io, |_| fork.signal_kill(), &mut exit, receipt, run);
-    let (result, ()) = tokio::join!(driver, async {
-        started.await.unwrap();
-        stop.send(Instant::now()).unwrap();
-    });
-    assert_eq!(result?, Outcome::StopDeadline);
+    let (done, result) = oneshot::channel();
+    let owner = tokio::spawn(super::exchange_load(
+        io,
+        exit.clone(),
+        bytes,
+        Some(run),
+        done,
+        move |_| fork.signal_kill(),
+    ));
+    started.await?;
+    stop.send(Instant::now()).unwrap();
+    assert!(matches!(
+        result.await??,
+        Either::Right(Outcome::StopDeadline)
+    ));
     assert_eq!(*exit.borrow(), Some(libc::SIGKILL));
+    let (reaped, targets) = take_evidence();
+    assert_eq!(reaped, [libc::SIGKILL]);
+    assert!(targets.contains(&(child.id() as i32)));
+    owner.await?;
     Ok(())
 }
 
 #[tokio::test(start_paused = true)]
 async fn resident_keeps_stdin_open_for_run() -> Result<()> {
     use elastos_common::worker_load::Event::{Ended, GuestReady};
-    for case in
-        "fast exit_first duplicate nonzero silent lost withheld drop stop force wrong_exit partial"
-            .split_whitespace()
+    for case in "fast exit_first duplicate nonzero silent lost withheld drop \
+                 stop force wrong_exit partial partial_force partial_tie"
+        .split_whitespace()
     {
         let (io, mut peer) = duplex(4096);
         let (sender, exit) = watch::channel(None);
-        let (done, result) = oneshot::channel();
+        let (done, mut result) = oneshot::channel();
         let json = crate::runtime::tests::component_manifest_json("app");
         let (run, start, control) = request(json.as_bytes(), TestStop::Cooperate)?;
         let (signal, mut killed) = tokio::sync::mpsc::unbounded_channel();
@@ -386,7 +402,10 @@ async fn resident_keeps_stdin_open_for_run() -> Result<()> {
         peer.write_all(&frame(ack)).await?;
         assert_eq!(receipt.run_bus(&control_frame(&mut peer).await, 1)?, 1);
         let at = Instant::now();
-        let stopping = matches!(case, "stop" | "force" | "wrong_exit");
+        let stopping = matches!(
+            case,
+            "stop" | "force" | "wrong_exit" | "partial_force" | "partial_tie"
+        );
         use Outcome::{Returned, Stopped};
         let outcome = if stopping { Stopped } else { Returned };
         let mut bytes = Vec::new();
@@ -407,10 +426,13 @@ async fn resident_keeps_stdin_open_for_run() -> Result<()> {
         }
         if stopping {
             tokio::time::sleep(Duration::from_secs(60)).await;
-            if case == "stop" {
+            if matches!(case, "stop" | "partial_force" | "partial_tie") {
                 peer.write_all(&bytes[..2]).await?;
                 bytes.drain(..2);
                 tokio::task::yield_now().await;
+                if case == "partial_tie" {
+                    tokio::time::sleep(Duration::from_secs(4)).await;
+                }
             }
             control.send(Instant::now()).unwrap();
             receipt.check_stop(&control_frame(&mut peer).await, 1)?;
@@ -418,11 +440,29 @@ async fn resident_keeps_stdin_open_for_run() -> Result<()> {
         match case {
             "silent" | "drop" => (),
             "partial" => peer.write_u8(0).await?,
-            "force" | "wrong_exit" => {
-                assert_eq!(killed.recv().await, Some(()));
+            "partial_tie" => {
+                assert_eq!(killed.recv().await, Some(()), "{case}");
+                assert_eq!(at.elapsed().as_secs(), 65);
+                sender.send_replace(Some(libc::SIGKILL));
+            }
+            "force" | "wrong_exit" | "partial_force" => {
+                assert_eq!(killed.recv().await, Some(()), "{case}");
                 assert_eq!(at.elapsed().as_secs(), 61);
                 assert!(!task.is_finished());
-                sender.send_replace(Some(if case == "force" { libc::SIGKILL } else { 256 }));
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(10), peer.read(&mut [0]))
+                        .await
+                        .is_err()
+                );
+                assert_eq!(
+                    result.try_recv().unwrap_err(),
+                    oneshot::error::TryRecvError::Empty
+                );
+                sender.send_replace(Some(if case == "wrong_exit" {
+                    256
+                } else {
+                    libc::SIGKILL
+                }));
             }
             _ => {
                 let repeats = if case == "duplicate" { 2 } else { 1 };
@@ -447,6 +487,11 @@ async fn resident_keeps_stdin_open_for_run() -> Result<()> {
             assert_eq!(peer.read(&mut [0]).await?, 0);
         } else if matches!(case, "fast" | "exit_first" | "stop" | "force") {
             assert!(matches!(result.await??, Either::Right(end) if end==outcome));
+        } else if case == "partial_force" {
+            assert_eq!(
+                result.await?.unwrap_err().to_string(),
+                "incomplete worker event"
+            );
         } else {
             assert!(result.await?.is_err(), "{case}");
         }

@@ -289,11 +289,10 @@ fn children() -> std::collections::HashSet<u32> {
         .collect()
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn resident_owns_the_loaded_child() -> anyhow::Result<()> {
     use crate::worker_resident::TestStop::{Cooperate, LoseWorker, Stall};
     use elastos_common::worker_load::Outcome::{StopDeadline, Stopped};
-    use elastos_provider_fence::process_group::test_hooks::take_sigkills;
     use elastos_runtime::provider::bridge::take_worker_transfers;
     use futures_util::future::Either::Right;
     let name = "runtime::worker_load_installed_tests::resident_owns_the_loaded_child";
@@ -305,7 +304,7 @@ async fn resident_owns_the_loaded_child() -> anyhow::Result<()> {
     let before = children();
     runtime.load_checked_component_only(&folder).await?;
     assert_eq!(take_worker_transfers().len(), 1);
-    assert_eq!(worker_load_home::REAPED.take(), [0]);
+    assert_eq!(worker_load_home::take_evidence(), (vec![0], vec![]));
     assert_eq!(children(), before);
     for mode in [Cooperate, LoseWorker, Stall] {
         let json = fs::read(folder.join("capsule.json"))?;
@@ -316,18 +315,20 @@ async fn resident_owns_the_loaded_child() -> anyhow::Result<()> {
         let live: Vec<_> = children().difference(&before).copied().collect();
         assert_eq!(live.len(), 1);
         assert_eq!(take_worker_transfers(), live);
-        take_sigkills();
         control.send(tokio::time::Instant::now()).unwrap();
         let result = done.await?;
         let expected = if mode == Cooperate { 0 } else { libc::SIGKILL };
-        assert_eq!(worker_load_home::REAPED.take(), [expected]);
+        let (reaped, targets) = worker_load_home::take_evidence();
+        assert_eq!(reaped, [expected]);
+        if mode == Cooperate {
+            assert!(targets.is_empty());
+        } else {
+            assert!(targets.contains(&(live[0] as i32)));
+        }
         match mode {
             Cooperate => assert!(matches!(result?, Right(Stopped))),
             LoseWorker => assert!(result.is_err()),
-            Stall => {
-                assert!(take_sigkills().contains(&(live[0] as i32)));
-                assert!(matches!(result?, Right(StopDeadline)));
-            }
+            Stall => assert!(matches!(result?, Right(StopDeadline))),
         }
         assert_eq!(children(), before);
     }

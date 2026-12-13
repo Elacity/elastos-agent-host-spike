@@ -120,6 +120,14 @@ async fn exchange_load<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     mut done: oneshot::Sender<Completion>,
     signal_kill: impl Fn(&mut T) + Send,
 ) {
+    #[cfg(test)]
+    let signal_kill = move |channel: &mut T| {
+        use elastos_provider_fence::test_hooks::take_sigkills;
+        // Drain the fence's thread-local log on the thread that sends the signal.
+        take_sigkills();
+        signal_kill(channel);
+        SIGKILLS.lock().unwrap().extend(take_sigkills());
+    };
     let exchange = async {
         let end = Instant::now() + EXCHANGE;
         let receipt = transfer(&mut channel, bytes, end).await?;
@@ -137,13 +145,13 @@ async fn exchange_load<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         result = exchange => result,
     };
     let cleanup = tokio::task::spawn_blocking(move || drop(channel));
+    #[cfg(test)]
+    if let Some(word) = *exit.borrow() {
+        REAPED.lock().unwrap().push(word);
+    }
     let _ = done.send(result);
     if exit.borrow().is_none() {
         let _ = exit.wait_for(Option::is_some).await;
-    }
-    #[cfg(test)]
-    if let Some(word) = *exit.borrow() {
-        REAPED.with_borrow_mut(|words| words.push(word));
     }
     let _ = cleanup.await;
 }
@@ -217,9 +225,18 @@ async fn close_worker(
 #[path = "worker_load_home_tests.rs"]
 mod tests;
 
+// The isolated test collects both logs after completion, on another thread.
 #[cfg(test)]
-thread_local! {
-    pub(super) static REAPED: std::cell::RefCell<Vec<i32>> = const { std::cell::RefCell::new(Vec::new()) };
+static REAPED: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+#[cfg(test)]
+static SIGKILLS: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(super) fn take_evidence() -> (Vec<i32>, Vec<i32>) {
+    (
+        std::mem::take(&mut *REAPED.lock().unwrap()),
+        std::mem::take(&mut *SIGKILLS.lock().unwrap()),
+    )
 }
 
 #[cfg(test)]
