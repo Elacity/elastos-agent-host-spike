@@ -678,11 +678,11 @@ enum CapsuleSubcommand {
         #[arg(default_value = ".")]
         dir: PathBuf,
 
-        /// Reserved for bundle output. The component is written in place.
+        /// Bundle output is unavailable. Omit this option to build in place.
         #[arg(long)]
         out: Option<PathBuf>,
 
-        /// Reserved for JSON output. The builder prints a checksum and path.
+        /// JSON output is unavailable. Omit this option to print the checksum and path.
         #[arg(long)]
         json: bool,
     },
@@ -1488,7 +1488,10 @@ async fn run() -> anyhow::Result<()> {
         }
     }
 
-    let cli = Cli::parse();
+    run_cli(Cli::parse()).await
+}
+
+async fn run_cli(cli: Cli) -> anyhow::Result<()> {
     let command = cli.command.unwrap_or(Commands::Home {
         browser: false,
         no_open: false,
@@ -2707,6 +2710,39 @@ mod tests {
         assert!(parsed(&["elastos", "capsule"]).is_err());
         assert!(parsed(&["elastos", "capsule", "chat", "build"]).is_err());
         assert!(parsed(&["elastos", "capsule", "build", "--hermetic"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn capsule_build_cli_routes_directory_and_options_to_builder() {
+        use clap::Parser;
+
+        // Only the supplied directory has this manifest. Without flags the
+        // builder should reach its ABI check, without ever starting Cargo.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("capsule.json"),
+            r#"{"schema":"elastos.capsule/v1","version":"0.1.0","name":"hello",
+                "role":"app","type":"wasm","entrypoint":"hello.component.wasm"}"#,
+        )
+        .unwrap();
+        for (flags, expected) in [
+            (&[][..], "manifest runtime_abi must be elastos.component/v1"),
+            (
+                &["--out", "bundle"],
+                "capsule build does not support --out yet",
+            ),
+            (&["--json"], "capsule build does not support --json yet"),
+            (
+                &["--out", "bundle", "--json"],
+                "capsule build does not support --out and --json yet",
+            ),
+        ] {
+            let args = ["elastos", "capsule", "build", dir.path().to_str().unwrap()];
+            let cli =
+                super::Cli::try_parse_from(args.into_iter().chain(flags.iter().copied())).unwrap();
+            let error = super::run_cli(cli).await.unwrap_err();
+            assert_eq!(error.to_string(), expected, "{flags:?}");
+        }
     }
 
     /// G2 (r2/r3): the `run` and `capsule` parsers take no principal

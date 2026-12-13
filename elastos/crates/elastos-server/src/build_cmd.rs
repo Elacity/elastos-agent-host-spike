@@ -29,13 +29,13 @@ pub fn run(dir: PathBuf) -> anyhow::Result<()> {
 }
 
 pub fn run_with_options(options: BuildOptions) -> anyhow::Result<()> {
-    // Both commands use the in-place builder until bundle output is available.
-    let BuildOptions {
-        dir,
-        out: _out,
-        json: _json,
-    } = options;
-    let dir = dir.canonicalize()?;
+    match (options.out.is_some(), options.json) {
+        (true, true) => anyhow::bail!("capsule build does not support --out and --json yet"),
+        (true, false) => anyhow::bail!("capsule build does not support --out yet"),
+        (false, true) => anyhow::bail!("capsule build does not support --json yet"),
+        (false, false) => {}
+    }
+    let dir = options.dir.canonicalize()?;
     let entry = checked_entry(&dir)?;
     contained_output(&dir, &entry)?;
     // One byte past the embedded contract is enough to tell a longer file
