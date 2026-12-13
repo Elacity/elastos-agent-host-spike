@@ -717,19 +717,10 @@ fn verify_legacy_with_cancel(
     // Existing source-home installations own these paths. Verify their bytes and
     // receipt in place; setup acquisition neither copies nor rewrites them.
     let image_aliases = aliases(platform);
-    let mut kernel = data.join(image_aliases[2].0);
-    if platform.starts_with("linux-")
-        && matches!(fs::symlink_metadata(&kernel), Err(err) if err.kind() == std::io::ErrorKind::NotFound)
-    {
-        // Source Home staged the guest kernel here before release image aliases.
-        // The receipt must still bind its bytes; an existing Browser alias wins,
-        // including a broken or corrupt alias that requires repair.
-        kernel = data.join("bin/vmlinux");
-    }
     let paths = [
         data.join(image_aliases[1].0),
         data.join(image_aliases[0].0),
-        kernel,
+        elastos_common::browser_vm_seed::boot_path(data, platform, "vmlinux"),
         elastos_common::browser_vm_seed::boot_path(data, platform, "initrd"),
     ];
     verify_cached_payload(&paths, platform, "legacy", cancelled, || verify_payload_paths_with_cancel(&paths, platform, cancelled))
