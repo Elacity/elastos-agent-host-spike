@@ -1,0 +1,96 @@
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use serde_json::{json, Value};
+
+#[test]
+fn joined_browser_vm_launch() {
+    let adapter = required_bin("ELASTOS_TEST_ADAPTER_BIN");
+    let parser = required_bin("ELASTOS_TEST_VZ_PARSER");
+    let supervisor = required_bin("ELASTOS_TEST_VZ_SUPERVISOR");
+    let server = required_bin("ELASTOS_TEST_SERVER_LIB_EXE");
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let data = root.path().join("data");
+    let out = root.path().join("joined.json");
+    std::fs::create_dir_all(&data).unwrap();
+    let child = Command::new(&server)
+        .args([
+            "--exact",
+            "api::gateway::gateway_tests::browser_vm_joined_launch::joined_gateway_launch_requests",
+            "--nocapture",
+        ])
+        .env("ELASTOS_TEST_JOINED_DATA", &data)
+        .env("ELASTOS_TEST_JOINED_OUT", &out)
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&child.stdout);
+    assert!(
+        child.status.success() && log.contains("test result: ok. 1 passed; 0 failed;"),
+        "{log}{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    let captured: Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../scripts/browser-vm-image-launch.integration.mjs");
+    for side in ["remote", "local"] {
+        let request = &captured[side];
+        let response = forward(&adapter, &script, &parser, &supervisor, &data, request);
+        assert_eq!(response["code"], "image_preflight_checked", "{response}");
+        let message: Value = serde_json::from_str(response["message"].as_str().unwrap()).unwrap();
+        assert_eq!(message["kernel_sha256"], request["kernel_sha256"]);
+        assert_eq!(message["initrd_sha256"], request["initrd_sha256"]);
+    }
+}
+
+fn required_bin(name: &str) -> PathBuf {
+    let value = std::env::var(name).unwrap_or_else(|_| panic!("{name} is required"));
+    let path = PathBuf::from(&value);
+    assert!(path.is_file(), "{name} is not a file: {value}");
+    path
+}
+
+fn forward(
+    adapter: &Path,
+    script: &Path,
+    parser: &Path,
+    supervisor: &Path,
+    data: &Path,
+    request: &Value,
+) -> Value {
+    let init = json!({
+        "op": "init",
+        "config": {"adapters": [{
+            "id": "browser-vm-joined", "kind": "chromium_microvm",
+            "network_mode": "runtime_net_only", "display_modes": ["webrtc_remote_display"],
+            "supervisor": {
+                "program": "/usr/bin/env", "timeout_ms": 120000,
+                "args": ["node", script, parser, supervisor, data]
+            }
+        }]}
+    });
+    let mut child = Command::new(adapter)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    use std::io::Write;
+    writeln!(stdin, "{init}").unwrap();
+    writeln!(stdin, "{request}").unwrap();
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<Value> = stdout
+        .lines()
+        .filter(|line| line.starts_with('{'))
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        lines.len(),
+        2,
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    lines[1].clone()
+}

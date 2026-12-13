@@ -120,7 +120,7 @@ function validateAbsolutePath(value, label) {
   }
 }
 
-function validateLaunchRequest(request) {
+export function validateLaunchRequest(request) {
   if (request.schema !== "elastos.browser.engine.launch-request/v1") {
     fail("unsupported browser engine launch request schema");
   }
@@ -996,24 +996,28 @@ function validateSupervisorResult(result, request) {
   );
 }
 
+export function vmControlOpenRequest(request, platform) {
+  return {
+    schema: "elastos.browser.vm-engine.open/v1",
+    launch_request: request,
+    requirements: {
+      substrate: "microvm",
+      platform,
+      display_mode: request.display_mode,
+      guarantee_level: request.guarantee_level,
+      backend_class: "product_compositor",
+      network_mode: "runtime_net_only",
+      direct_network: false,
+    },
+    profile: request.profile,
+  };
+}
+
 async function delegateToVmControl({ controlSocket, request, timeoutMs, platform }) {
   const result = await postJsonOverUnix(
     controlSocket,
     "/pages",
-    {
-      schema: "elastos.browser.vm-engine.open/v1",
-      launch_request: request,
-      requirements: {
-        substrate: "microvm",
-        platform,
-        display_mode: request.display_mode,
-        guarantee_level: request.guarantee_level,
-        backend_class: "product_compositor",
-        network_mode: "runtime_net_only",
-        direct_network: false,
-      },
-      profile: request.profile,
-    },
+    vmControlOpenRequest(request, platform),
     timeoutMs,
   );
   validateSupervisorResult(result, request);

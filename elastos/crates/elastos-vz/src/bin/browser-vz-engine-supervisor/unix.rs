@@ -861,7 +861,18 @@ async fn run(
         .map_err(|error| did_not_act_settlement(&identity, error))?;
     let step_timeouts = StartupStepTimeouts::from_env()
         .map_err(|error| did_not_act_settlement(&identity, error))?;
+    if signals.cancellation_requested() {
+        return Err(did_not_act_settlement(&identity, "Browser VZ startup cancelled"));
+    }
     let mut owner = VzLaunchOwner::new(identity, paths, transport);
+    owner.session_directory = true;
+    if let Err(error) = create_owned_launch_paths(
+        &owner.paths,
+        &owner.transport,
+        &mut owner.acquired_paths,
+    ) {
+        return Err(owner.finish_cleanup(error, None).await);
+    }
     macro_rules! checkpoint {
         () => {
             if signals.cancellation_requested() {
@@ -880,17 +891,16 @@ async fn run(
             }
         }};
     }
-    checkpoint!();
-    owner.session_directory = true;
-    post_effect_try!(create_owned_launch_paths(
-        &owner.paths,
-        &owner.transport,
-        &mut owner.acquired_paths,
-    ));
     let staged = owner.paths.clone();
     let cancel = signals.clone();
     owner.paths = post_effect_try!(tokio::task::spawn_blocking(move || {
-        staged.stage_boot_files(|| cancel.cancellation_requested())
+        let cancelled = || cancel.cancellation_requested();
+        #[cfg(target_os = "linux")]
+        {
+            staged.stage_linux_boot_files(linux::available_bytes, cancelled)
+        }
+        #[cfg(not(target_os = "linux"))]
+        staged.stage_boot_files(cancelled)
     }).await.unwrap_or_else(|e| Err(e.to_string())));
     post_effect_try!(fs::create_dir_all(&owner.paths.state_dir));
     keep_launch_trace(&owner.paths.state_dir);
@@ -2393,7 +2403,7 @@ fn check_boot_file(
         }
         let stats = unsafe { stats.assume_init() };
         let available = u128::from(stats.f_bavail) * u128::from(stats.f_frsize);
-        elastos_common::require_free_space(available, meta.len().into()).map_err(Error::other)?;
+        require_boot_space(available, meta.len())?;
         Ok(file)
     }).transpose()?;
     let mut hash = Sha256::new();
@@ -2412,10 +2422,49 @@ fn check_boot_file(
     Ok(())
 }
 
+fn require_boot_space(available: u128, bytes: u64) -> std::io::Result<()> {
+    elastos_common::require_free_space(available, bytes.into()).map_err(|_| {
+        let required = bytes.saturating_add(elastos_common::FREE_SPACE_RESERVE_BYTES);
+        std::io::Error::new(
+            ErrorKind::StorageFull,
+            insufficient_space(required, u64::try_from(available).unwrap_or(u64::MAX)),
+        )
+    })
+}
+
+// The control service parses the whole message as a launch refusal.
+fn boot_stage_error(field: &str, error: std::io::Error) -> String {
+    match error.kind() {
+        ErrorKind::StorageFull if error.raw_os_error().is_none() => error.to_string(),
+        _ => format!("{field}: {error}"),
+    }
+}
+
 impl LaunchPaths {
     #[cfg(test)]
     fn from_env(launch: &Value) -> Result<Self, String> {
         Self::from_env_with_cancel(launch, || false)
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn stage_linux_boot_files(
+        self,
+        available_bytes: impl FnOnce(&Path) -> Result<u64, String>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Self, String> {
+        if let Some(session_root) = self.session_dir.parent() {
+            remove_stale_rootfs_overlays(session_root);
+        }
+        // Budget both copies before writing either. Each open file still checks
+        // the current space, and overlay creation checks again after staging.
+        let ram = self.initramfs_path.as_ref().ok_or("missing initrd_sha256 input")?;
+        let size = |path: &Path, field: &str| {
+            fs::metadata(path).map(|m| m.len()).map_err(|e| format!("{field}: {e}"))
+        };
+        let bytes = size(&self.kernel_path, "kernel_sha256")?
+            .saturating_add(size(ram, "initrd_sha256")?);
+        check_overlay_space(&self, available_bytes(&self.session_dir)?, bytes)?;
+        self.stage_boot_files(cancelled)
     }
 
     fn stage_boot_files(mut self, cancelled: impl Fn() -> bool) -> Result<Self, String> {
@@ -2423,9 +2472,9 @@ impl LaunchPaths {
         let initrd = self.session_dir.join("initrd");
         let ram = self.initramfs_path.as_ref().ok_or("missing initrd_sha256 input")?;
         check_boot_file(&self.kernel_path, &self.boot_hashes[0], Some(&kernel), &cancelled)
-            .map_err(|e| format!("kernel_sha256: {e}"))?;
+            .map_err(|e| boot_stage_error("kernel_sha256", e))?;
         check_boot_file(ram, &self.boot_hashes[1], Some(&initrd), &cancelled)
-            .map_err(|e| format!("initrd_sha256: {e}"))?;
+            .map_err(|e| boot_stage_error("initrd_sha256", e))?;
         self.kernel_path = kernel;
         self.initramfs_path = Some(initrd);
         Ok(self)
@@ -3381,7 +3430,7 @@ fn prepare_launch_rootfs(paths: &LaunchPaths) -> Result<PreparedLaunchRootfs, St
 }
 
 /// The per-launch qcow2 overlay in the launch's session directory.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 const ROOTFS_OVERLAY_NAME: &str = "rootfs.qcow2";
 
 /// Free space a launch keeps beyond its overlay's worst case (every block of
@@ -3394,17 +3443,30 @@ const ROOTFS_OVERLAY_FREE_FLOOR: u64 = 4 * 1024 * 1024 * 1024;
 #[cfg(any(target_os = "linux", test))]
 fn rootfs_overlay_space_refusal(seed_bytes: u64, available: u64) -> Option<String> {
     let required = seed_bytes.saturating_add(ROOTFS_OVERLAY_FREE_FLOOR);
-    (available < required).then(|| {
-        json!({
-            "schema": "elastos.browser.engine.launch-error/v1",
-            "code": "launch_refused",
-            "message": "Browser cannot open.",
-            "refusal": elastos_common::browser_protocol::BrowserLaunchRefusal::InsufficientFreeSpace {
-                required_bytes: required,
-                available_bytes: available,
-            },
-        }).to_string()
-    })
+    (available < required).then(|| insufficient_space(required, available))
+}
+
+fn insufficient_space(required: u64, available: u64) -> String {
+    json!({
+        "schema": "elastos.browser.engine.launch-error/v1",
+        "code": "launch_refused",
+        "message": "Browser cannot open.",
+        "refusal": elastos_common::browser_protocol::BrowserLaunchRefusal::InsufficientFreeSpace {
+            required_bytes: required,
+            available_bytes: available,
+        },
+    }).to_string()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn check_overlay_space(paths: &LaunchPaths, available: u64, boot_bytes: u64) -> Result<(), String> {
+    let seed_bytes = fs::metadata(&paths.rootfs_path)
+        .map_err(|error| format!("Browser VM rootfs seed: {error}"))?
+        .len();
+    if let Some(refusal) = rootfs_overlay_space_refusal(seed_bytes.saturating_add(boot_bytes), available) {
+        return Err(refusal);
+    }
+    Ok(())
 }
 
 /// Linux boots a per-launch qcow2 overlay whose backing file is the
@@ -3421,17 +3483,7 @@ fn prepare_launch_rootfs_overlay(paths: &LaunchPaths) -> Result<PreparedLaunchRo
                 .to_string(),
         );
     }
-    if let Some(session_root) = paths.session_dir.parent() {
-        remove_stale_rootfs_overlays(session_root);
-    }
-    let seed_bytes = fs::metadata(&paths.rootfs_path)
-        .map_err(|error| format!("Browser VM rootfs seed: {error}"))?
-        .len();
-    if let Some(refusal) =
-        rootfs_overlay_space_refusal(seed_bytes, linux::available_bytes(&paths.session_dir)?)
-    {
-        return Err(refusal);
-    }
+    check_overlay_space(paths, linux::available_bytes(&paths.session_dir)?, 0)?;
     let overlay = paths.session_dir.join(ROOTFS_OVERLAY_NAME);
     let lock = LifetimeFileLock::acquire_disk_sidecar(&overlay, "Browser VM rootfs overlay")?;
     let prepared = PreparedLaunchRootfs {
@@ -3448,7 +3500,7 @@ fn prepare_launch_rootfs_overlay(paths: &LaunchPaths) -> Result<PreparedLaunchRo
 /// Removes the overlays that crashed launches left in other session
 /// directories. A live launch holds its overlay's lease; a launch that ended
 /// removed its overlay before releasing the lease.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn remove_stale_rootfs_overlays(session_root: &Path) {
     let Ok(entries) = fs::read_dir(session_root) else {
         return;
@@ -6277,6 +6329,25 @@ mod tests {
 
     #[test]
     fn boot_files_require_matching_launch_digests() {
+        if let Ok(mode) = std::env::var("ELASTOS_TEST_VM_LAUNCH_STDIN") {
+            let mut raw = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut raw).unwrap();
+            let request: Value = serde_json::from_str(raw.trim()).unwrap();
+            let launch = request.get("launch_request").unwrap_or(&request);
+            match mode.as_str() {
+                "admitted" => {
+                    let paths = LaunchPaths::from_env(launch).expect("admitted launch");
+                    recheck_verified_rootfs(&paths).expect("admitted rootfs");
+                }
+                "swapped" => {
+                    let error = LaunchPaths::from_env(launch).expect_err("swapped initrd");
+                    assert!(error.contains("initrd_sha256"), "{error}");
+                }
+                other => panic!("unknown stdin mode {other}"),
+            }
+            println!("checked forwarded image");
+            return;
+        }
         with_boot_files(|_, launch| {
             LaunchPaths::from_env(&launch).expect("valid boot fixture");
             let reject = |bad: &Value, field: &str| {
@@ -6297,6 +6368,63 @@ mod tests {
             std::env::remove_var("ELASTOS_BROWSER_VM_INITRAMFS");
             reject(&launch, "initrd_sha256");
         });
+    }
+
+    #[test]
+    fn boot_files_cancel_after_preflight_did_not_act() {
+        with_boot_files(|_, launch| {
+            let paths = LaunchPaths::from_env(&launch).unwrap();
+            let request = || Ok((json!({"launch_request": launch}), true));
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let result = runtime.block_on(run(request, || true, |_, _, _| {
+                // with_boot_files runs this launch in its own process.
+                assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+                Ok(())
+            }));
+            let report: Value = serde_json::from_str(&result.unwrap_err()).unwrap();
+            assert_eq!(report["state"], "did_not_act");
+            assert_eq!(report["message"], "Browser VZ startup cancelled");
+            assert_eq!(report["binding_hash"], launch["transport_authority"]["binding_hash"]);
+            assert!(report["effects"].as_object().unwrap().values().all(|v| v == false));
+            assert!(absence_is_complete(&report["absence"]));
+            assert!(!paths.session_dir.exists() && !paths.socket_dir.exists());
+        });
+    }
+
+    #[test]
+    fn boot_files_linux_reclaims_then_refuses_before_copying() {
+        with_boot_files(|_, launch| {
+            let paths = LaunchPaths::from_env(&launch).unwrap();
+            let session = paths.session_dir.clone();
+            fs::create_dir_all(&session).unwrap();
+            let stale = session.parent().unwrap().join("vz-crashed/rootfs.qcow2");
+            drop(LifetimeFileLock::acquire_disk_sidecar(&stale, "crashed overlay").unwrap());
+            fs::write(&stale, b"stale").unwrap();
+            let available = |dir: &Path| {
+                assert_eq!(dir, session);
+                assert!(!stale.exists());
+                Ok(0)
+            };
+            let result = paths.stage_linux_boot_files(available, || false);
+            assert_eq!(fs::read_dir(&session).unwrap().count(), 0);
+            let error: Value = serde_json::from_str(&result.unwrap_err()).unwrap();
+            assert_eq!(error["refusal"]["code"], "insufficient_free_space");
+            assert_eq!(error["refusal"]["available_bytes"], 0);
+            let bytes = (b"seed".len() + b"kernel".len() + b"ram".len()) as u64;
+            assert_eq!(error["refusal"]["required_bytes"], ROOTFS_OVERLAY_FREE_FLOOR + bytes);
+        });
+    }
+
+    #[test]
+    fn boot_files_space_loss_during_staging_keeps_typed_refusal() {
+        let reserve = elastos_common::FREE_SPACE_RESERVE_BYTES;
+        require_boot_space((reserve + 1).into(), 1).unwrap();
+        let error = require_boot_space(reserve.into(), 1).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::StorageFull);
+        let typed: Value = serde_json::from_str(&boot_stage_error("initrd_sha256", error)).unwrap();
+        assert_eq!(typed["refusal"]["code"], "insufficient_free_space");
+        assert_eq!(typed["refusal"]["required_bytes"], reserve + 1);
+        assert_eq!(typed["refusal"]["available_bytes"], reserve);
     }
 
     #[test]

@@ -1578,7 +1578,17 @@ function readJsonBody(req, maxBytes = 1024 * 1024) {
   });
 }
 
-function validateVmOpenRequest(body) {
+export function vmLauncherRequest(body) {
+  return {
+    ...body,
+    control_plane: {
+      schema: "elastos.browser.vm-control-service.launch/v1",
+      request_id: `browser-vm:${crypto.randomBytes(8).toString("hex")}`,
+    },
+  };
+}
+
+export function validateVmOpenRequest(body) {
   if (body.schema !== "elastos.browser.vm-engine.open/v1") {
     throw new Error("unsupported Browser VM open request schema");
   }
@@ -3925,13 +3935,7 @@ async function openPage(
       pendingLaunches.delete(requestId);
     }
   }
-  const request = {
-    ...body,
-    control_plane: {
-      schema: "elastos.browser.vm-control-service.launch/v1",
-      request_id: `browser-vm:${crypto.randomBytes(8).toString("hex")}`,
-    },
-  };
+  const request = vmLauncherRequest(body);
   const processOwnershipId = newHostProcessOwnershipId();
   const serialized = JSON.stringify(request);
   const launcherEnvironment = {

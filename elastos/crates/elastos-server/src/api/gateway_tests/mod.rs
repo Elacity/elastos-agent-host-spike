@@ -1428,6 +1428,12 @@ mod agent_same_id;
 mod assistant_workspace_v2;
 mod browser_profile;
 mod browser_reconciliation;
+#[cfg(all(
+    feature = "browser-vm-joined-launch",
+    target_os = "macos",
+    target_arch = "aarch64"
+))]
+mod browser_vm_joined_launch;
 mod buy_offer;
 mod cli_mint;
 mod collaboration_presence;
