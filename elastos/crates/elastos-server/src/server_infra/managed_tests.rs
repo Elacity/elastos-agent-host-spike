@@ -84,7 +84,14 @@ fn start(
     let startup = admit(root, expected, runtime)?;
     let child = spawn_home(home_dir, home, probe);
     children.push(child.id());
-    let served = if probe == PREPARE_PROBE {
+    let served = if probe == DECRYPT_PROBE {
+        if home_dir.join("control").exists() {
+            LegacyDecrypt::serve_decrypt(startup)
+        } else {
+            startup.serve_decrypt()
+        }
+        .map(|()| None)
+    } else if probe == PREPARE_PROBE {
         // A legacy read on the readable install would produce the same marker.
         crate::localhost_file_migration::take_legacy_prepare_key_reads();
         startup
@@ -1573,8 +1580,9 @@ pub(super) fn sign_probe(root: &Path, binary: &Path) {
     let manifest = root.join("components.json");
     let mut rows: serde_json::Value =
         serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
-    rows["external"]["localhost-provider"]["platforms"][elastos_server::setup::detect_platform()]
-        ["checksum"] = provider_digest(&fs::read(binary).unwrap()).into();
+    let name = binary.file_name().unwrap().to_str().unwrap();
+    rows["external"][name]["platforms"][elastos_server::setup::detect_platform()]["checksum"] =
+        provider_digest(&fs::read(binary).unwrap()).into();
     let components = serde_json::to_vec(&rows).unwrap();
     fs::write(manifest, &components).unwrap();
     let runtime = root.join("runtime");
@@ -2111,5 +2119,182 @@ fn object_init_needs_only_did() {
             .expect_err("invalid DID produced a launch configuration");
         assert_eq!(error.to_string(), "no public runtime DID");
     }
+    assert_eq!(elastos_identity::load_existing_did(root).unwrap().1, did);
+}
+
+const DECRYPT_PROBE: &str = "server_infra::managed_tests::home_decrypt_probe";
+const DECRYPT: &str = "protected-content-decrypt";
+static DERIVATIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+// Count the actual call in setup_server_infrastructure_impl (S08:1717)
+// without changing the setup body or retaining any key material.
+pub(super) fn derive_protected_content_runtime_issuer(
+    key: &[u8; 32],
+) -> anyhow::Result<elastos_protected_content_contracts::RuntimeOperationIssuerKeyV1> {
+    DERIVATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    elastos_server::protected_content_runtime::derive_protected_content_runtime_issuer(key)
+}
+
+pub(super) fn install_decrypt_probe(root: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let name = "protected-content-decrypt-provider";
+    let binary = root.join("bin").join(name);
+    fs::create_dir_all(binary.parent().unwrap()).unwrap();
+    let manifest = serde_json::json!({
+        "external": {(name): {
+            "version": "test", "install_path": format!("bin/{name}"),
+            "platforms": {elastos_server::setup::detect_platform(): {
+                "source": binary, "strategy": "local-copy"
+            }}
+        }},
+        "capsules": {}, "profiles": {"home": {"components": [name]}}
+    });
+    fs::write(root.join("components.json"), manifest.to_string()).unwrap();
+    fs::write(root.join("config.toml"), "protected_content = true\n").unwrap();
+    // Record only the public verifier received at Init. The real bridge
+    // validates the status and registers the Runtime-only target.
+    fs::write(&binary, r#"#!/bin/sh
+set -eu
+while IFS= read -r line; do
+    case "$line" in
+        *'"op":"init"'*)
+            field=${line#*'"trusted_runtime_issuer":"'}
+            printf '%s\n' "${field%%\"*}" >> verifier
+            echo '{"status":"ok"}' ;;
+        *'"op":"status"'*)
+            echo '{"status":"ok","data":{"provider":"protected-content-decrypt","version":"1.0.0","configured":true,"supported_operations":["status","prepare_recipient","open_viewer_session","read_viewer_media_part","cancel_prepared_recipient","close_viewer_session","read_viewer_object_chunk","prepare_recipient_v2","open_viewer_session_v2","read_viewer_media_part_sealed","read_viewer_object_chunk_sealed","shutdown"],"request_schema":"elastos.protected-content.decrypt-provider.request/v1","response_schema":"elastos.protected-content.decrypt-provider.response/v1"}}' ;;
+        *'"op":"shutdown"'*) echo '{"status":"ok"}'; exit 0 ;;
+        *) exit 1 ;;
+    esac
+done
+"#).unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+    sign_probe(root, &binary);
+}
+
+// On S08 the same probe resolves to these methods. Keep that path as
+// the readable control once the managed methods take precedence.
+trait LegacyDecrypt {
+    fn serve_decrypt(self) -> anyhow::Result<()>;
+}
+
+impl LegacyDecrypt for ManagedStartup {
+    fn serve_decrypt(self) -> anyhow::Result<()> {
+        self.serve_identity()
+    }
+}
+
+trait LegacyRegistration {
+    async fn register_decrypt(self, home: Peer) -> anyhow::Result<Arc<ProviderRegistry>>;
+}
+
+impl LegacyRegistration for Endpoint {
+    async fn register_decrypt(self, home: Peer) -> anyhow::Result<Arc<ProviderRegistry>> {
+        self.request_identity(home)?;
+        // Exercise both S08:1717 and the verified registration at :2410.
+        let infra = super::setup_control_plane_infrastructure().await?;
+        if let Some(mut service) = infra.collaboration_service {
+            service.shutdown().await?;
+        }
+        if let Some(mut carrier) = infra.carrier_service {
+            carrier.shutdown().await?;
+        }
+        Ok(infra.provider_registry)
+    }
+}
+
+#[tokio::test]
+async fn home_decrypt_probe() {
+    if std::env::var_os("ELASTOS_TEST_MANAGED_HOME").is_none() {
+        return;
+    }
+    let root = super::default_data_dir();
+    assert!(root.starts_with(std::env::var_os("HOME").unwrap()));
+    install_decrypt_probe(&root);
+    let (_, local) = elastos_identity::load_or_create_did(&root).unwrap();
+    let local = format!(
+        "0x{}",
+        hex::encode(elastos_identity::decode_did_key(&local).unwrap().as_bytes())
+    );
+    let denied = Path::new("deny").exists();
+    if denied {
+        fs::rename(root.join("identity"), root.join("saved")).unwrap();
+        std::os::unix::fs::symlink("absent", root.join("identity")).unwrap();
+        assert!(elastos_identity::load_existing_device_key(&root).is_err());
+    }
+    use std::os::fd::AsFd;
+    let channel = Endpoint {
+        peer: RUNTIME,
+        stream: UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned().unwrap()),
+    };
+    let result = if Path::new("control").exists() {
+        LegacyRegistration::register_decrypt(channel, HOME).await
+    } else {
+        channel.register_decrypt(HOME).await
+    };
+    let registered = match result {
+        Ok(registry) => {
+            assert!(registry.has_ready_runtime_provider_target(DECRYPT).await);
+            let verifier = fs::read_to_string("verifier").unwrap();
+            registry
+                .unregister_runtime_provider_target(DECRYPT)
+                .await
+                .unwrap();
+            Some(verifier.trim().to_owned())
+        }
+        Err(error) if denied => {
+            assert!(
+                error.to_string().contains("identity/device.key"),
+                "{error:#}"
+            );
+            None
+        }
+        Err(error) => panic!("{error:#}"),
+    };
+    if denied {
+        assert!(root.join("identity").is_symlink());
+        assert!(elastos_identity::load_existing_device_key(&root).is_err());
+    }
+    let count = DERIVATIONS.load(std::sync::atomic::Ordering::Relaxed);
+    let report = (std::process::id(), count, registered, local);
+    fs::write("decrypt", serde_json::to_vec(&report).unwrap()).unwrap();
+}
+
+#[test]
+fn decrypt_trust_uses_runtime_issuer() {
+    let runtime = tempfile::tempdir().unwrap();
+    let root = runtime.path();
+    install_decrypt_probe(root);
+    let (_, did) = elastos_identity::load_or_create_did(root).unwrap();
+    let key = elastos_identity::load_existing_device_key(root).unwrap();
+    let issuer =
+        elastos_server::protected_content_runtime::derive_protected_content_runtime_issuer(&key)
+            .unwrap();
+    let expected = format!("0x{}", hex::encode(issuer.as_bytes()));
+    let run = |control: bool, denied: bool| {
+        let home = tempfile::tempdir().unwrap();
+        for (marker, set) in [("control", control), ("deny", denied)] {
+            if set {
+                fs::File::create_new(home.path().join(marker)).unwrap();
+            }
+        }
+        let mut children = vec![];
+        start(root, &did, home.path(), &mut children, DECRYPT_PROBE).unwrap();
+        let (pid, count, verifier, local): (u32, usize, Option<String>, String) =
+            serde_json::from_slice(&fs::read(home.path().join("decrypt")).unwrap()).unwrap();
+        assert_eq!(children, [pid]);
+        assert_ne!(pid, std::process::id());
+        assert_ne!(expected, local);
+        if control {
+            assert_eq!(verifier.as_ref(), Some(&local));
+        }
+        (count, verifier)
+    };
+    assert_eq!(run(true, false).0, 1);
+    let readable = run(false, false);
+    let denied = run(false, true);
+    assert_eq!(readable.0, 0, "Home issuer derivations");
+    assert_eq!(readable.1.as_ref(), Some(&expected));
+    assert_eq!(denied, (0, Some(expected)));
     assert_eq!(elastos_identity::load_existing_did(root).unwrap().1, did);
 }

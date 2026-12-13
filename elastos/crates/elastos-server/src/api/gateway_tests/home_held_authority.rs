@@ -1516,6 +1516,13 @@ fn rows() -> Vec<HeldRow> {
         mark("runtime-own", "device key", "Home", "Runtime verifies the installed identity before Home starts and returns only its public DID."),
     ),
     row(
+        "elastos-server/src/server_infra/managed/issuer.rs",
+        "serve_decrypt",
+        "load_existing_device_key",
+        1,
+        mark("runtime-own", "device key", "Home", "Runtime checks the local decrypt issuer against the admitted DID and returns its public verifier."),
+    ),
+    row(
         "elastos-server/src/server_infra/managed/localhost.rs",
         "prepare_localhost",
         "load_existing_device_key",
