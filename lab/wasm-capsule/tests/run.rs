@@ -4617,14 +4617,15 @@ fn answer_within_watchdog<T: Send + 'static>(
 }
 
 /// Task 043: `refusal` is `BudgetExceeded` for `engine_kind` at `program` with
-/// exactly `budget`, with its exact text, and the run took at least the budget
-/// and under budget + 5 s.
+/// exactly `budget` and its exact text. The call must take at least the budget.
+/// Only the module run is subject to the tighter upper bound.
 fn assert_stopped_at_budget(
     refusal: &Refusal,
     engine_kind: Engine,
     program: &Path,
     budget: Duration,
     elapsed: Duration,
+    module_elapsed: Duration,
 ) {
     match &refusal.reason {
         Reason::BudgetExceeded {
@@ -4650,8 +4651,8 @@ fn assert_stopped_at_budget(
         "{engine_kind}: refused after {elapsed:?}, before its budget {budget:?}"
     );
     assert!(
-        elapsed < budget + Duration::from_secs(5),
-        "{engine_kind}: refused after {elapsed:?}, not within 5 s of its budget {budget:?}"
+        module_elapsed < budget + Duration::from_secs(5),
+        "{engine_kind}: refused after {module_elapsed:?} from module start, not within 5 s of its budget {budget:?}"
     );
 }
 
@@ -4680,7 +4681,14 @@ fn looping_capsule_is_stopped_at_its_run_budget_on_both_engines() {
             }
         });
         let refusal = refused(result);
-        assert_stopped_at_budget(&refusal, engine_kind, &program, LOOP_BUDGET, elapsed);
+        assert_stopped_at_budget(
+            &refusal,
+            engine_kind,
+            &program,
+            LOOP_BUDGET,
+            elapsed,
+            elapsed,
+        );
         eprintln!("PASS: {engine_kind} stopped after {elapsed:?}: {refusal}");
         assert_census_empty(&work, &format!("budget-stopped run on {engine_kind}"));
     }
@@ -4698,20 +4706,26 @@ fn run_stops_wasmtime_at_its_budget_and_never_starts_wasmer() {
     let tmp = TempDir::new("run43-two");
     let root = canonical(&tmp);
     let engines = work_root(&root, "engines");
-    let wasmtime = find_engine(Engine::Wasmtime.name()).unwrap_or_else(|| {
+    let wasmtime = if let Some(real) = find_engine(Engine::Wasmtime.name()) {
+        // Record the module start just as the stand-in does. exec keeps the
+        // real engine in the runner's child process for both invocations.
+        std::os::unix::fs::symlink(real, engines.join("wasmtime.real")).expect("link wasmtime");
+        let forward = "exec \"$0.real\" \"$@\"\n";
+        marked_with(&engines, "wasmtime", forward, forward)
+    } else {
         eprintln!("wasmtime not found on PATH: a looping stand-in takes its place");
         marked(&engines, "wasmtime", SLEEP_AS_MODULE)
-    });
+    };
     let wasmer = counting(&engines, "wasmer");
     let key = fresh_key();
     let (bundle, sig) = signed_bundle(&root, "bundle", &digest_module(LOOP_BODY), &key);
     let accepted = vec![did(&key)];
     let work = work_root(&root, "work");
 
-    let (result, elapsed) = answer_within_watchdog(&work, LOOP_BUDGET, {
+    let ((result, answered), elapsed) = answer_within_watchdog(&work, LOOP_BUDGET, {
         let (wasmtime, wasmer, work) = (wasmtime.clone(), wasmer.clone(), work.clone());
         move || {
-            run(&RunInput {
+            let result = run(&RunInput {
                 bundle: &bundle,
                 signature: Some(&sig),
                 accepted: &accepted,
@@ -4719,16 +4733,31 @@ fn run_stops_wasmtime_at_its_budget_and_never_starts_wasmer() {
                 wasmer: &wasmer,
                 work_root: &work,
                 control: &RunControl::new(LOOP_BUDGET),
-            })
+            });
+            (result, std::time::SystemTime::now())
         }
     });
     let refusal = match two_refused(result) {
         TwoEngineRefusal::Engine(refusal) => refusal,
         other => panic!("not an engine refusal: {other}"),
     };
-    // `elapsed` holds both `--version` queries too, so it is only an upper
-    // bound on the module run; it is still at least the budget.
-    assert_stopped_at_budget(&refusal, Engine::Wasmtime, &wasmtime, LOOP_BUDGET, elapsed);
+    // The runner starts its clock after spawn. The child may write its
+    // marker later, so use it only for the upper bound. Verification and
+    // both version queries still count toward the whole-call watchdog.
+    let started = fs::metadata(wasmtime.with_extension("started"))
+        .and_then(|marker| marker.modified())
+        .expect("read wasmtime module start");
+    let module_elapsed = answered
+        .duration_since(started)
+        .expect("module started before refusal");
+    assert_stopped_at_budget(
+        &refusal,
+        Engine::Wasmtime,
+        &wasmtime,
+        LOOP_BUDGET,
+        elapsed,
+        module_elapsed,
+    );
     assert_eq!(starts(&wasmer, "module"), 0, "wasmer ran a module");
     assert_eq!(starts(&wasmer, "version"), 1, "wasmer --version queries");
     assert_census_empty(&work, "run stopped at wasmtime's budget");
