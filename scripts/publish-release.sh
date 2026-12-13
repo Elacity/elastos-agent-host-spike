@@ -37,6 +37,7 @@ NC='\033[0m'
 DEFAULT_CAPSULES=(
     shell
     localhost-provider
+    elastos-component-worker
     did-provider
     chain-provider
     net-provider
@@ -69,6 +70,7 @@ CAPSULES=("${DEFAULT_CAPSULES[@]}")
 REQUIRED_SUPPORTED_CAPSULES=(
     shell
     localhost-provider
+    elastos-component-worker
     did-provider
     chain-provider
     net-provider
@@ -100,6 +102,7 @@ REQUIRED_SUPPORTED_CAPSULES=(
 SUPPORT_BINARY_ASSETS=(
     shell
     localhost-provider
+    elastos-component-worker
     did-provider
     net-provider
     exit-provider
@@ -260,6 +263,15 @@ resolve_capsule_dir() {
     return 1
 }
 
+resolve_support_binary_dir() {
+    # The worker's capsule owns the contract. Its executable is a workspace member.
+    if [[ "$1" == elastos-component-worker && -f "elastos/crates/$1/Cargo.toml" ]]; then
+        echo "elastos/crates/$1"
+    else
+        resolve_capsule_dir "$1"
+    fi
+}
+
 ipfs_add() {
     local file="$1"
     local absolute
@@ -404,7 +416,7 @@ support_binary_build_path() {
     local name="$1"
     local target="${2:-}"
     local capsule_dir candidate
-    capsule_dir=$(resolve_capsule_dir "$name" || true)
+    capsule_dir=$(resolve_support_binary_dir "$name" || true)
     [[ -n "$capsule_dir" ]] || return 1
 
     if [[ "${RELEASE_PREPARE_LOCKED:-false}" == true && -n "${CARGO_TARGET_DIR:-}" ]]; then
@@ -444,7 +456,7 @@ build_support_binary() {
     if [[ "${RELEASE_PREPARE_LOCKED:-false}" == true ]]; then
         build_args+=(--locked)
     fi
-    capsule_dir=$(resolve_capsule_dir "$name" || true)
+    capsule_dir=$(resolve_support_binary_dir "$name" || true)
     [[ -n "$capsule_dir" ]] || die "Source directory not found for support asset '${name}'"
     binary=$(support_binary_build_path "$name" "$target")
 

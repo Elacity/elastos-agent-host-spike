@@ -217,7 +217,7 @@ for name in "${LOCK_COMPONENTS[@]}"; do
     if [[ "$name" == elastos ]]; then
         capsule_dir=elastos
     else
-        capsule_dir=$(resolve_capsule_dir "$name") || die "Source directory missing: $name"
+        capsule_dir=$(resolve_support_binary_dir "$name") || die "Source directory missing: $name"
     fi
     workspace_manifest=$(cargo locate-project --workspace --message-format plain --manifest-path "$capsule_dir/Cargo.toml")
     lockfile=$(python3 - "$workspace_manifest" <<'PY'

@@ -170,6 +170,7 @@
     "debugfs",
     "shell",
     "localhost-provider",
+    "elastos-component-worker",
     "did-provider",
     "chain-provider",
     "net-provider",

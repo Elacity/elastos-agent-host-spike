@@ -143,6 +143,7 @@ const methodContracts = [
   ...["wallet-metamask", "wallet-unisat", "wallet-walletconnect"].map((name) => [name, "elastos.wallet.approval-method", "method.connect", "privileged", "user", "event"]),
   ["browser-engine-adapter", "elastos.provider.browser.engine", "launch", "launch", "runtime_policy", "event", "elastos://browser-engine/*", "launch"],
   ["exit-provider", "elastos.provider.exit", "open_stream", "write", "runtime_policy", "event", "elastos://exit/*", "open_stream"],
+  ["elastos-component-worker", "worker.load", "load", "write", "runtime_policy", "event", "localhost://worker/*", "load"],
   ["net-provider", "elastos.provider.net", "stream", "write", "runtime_policy", "event", "elastos://net/*", "stream"],
   ["chain-provider", "elastos.provider.chain", "broadcast_transaction", "payment", "user", "full", "elastos://chain/*", "broadcast_transaction"],
   ["wallet-provider", "elastos.provider.wallet", "status", "read", "runtime_policy", "summary", "elastos://wallet/meta/status", "status"],

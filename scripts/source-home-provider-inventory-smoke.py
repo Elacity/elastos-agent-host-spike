@@ -22,6 +22,7 @@ RUNTIME_ONLY_PROVIDERS = (
 )
 REQUIRED_PROVIDER_RUNTIMES = (
     "custody-provider",
+    "elastos-component-worker",
     "localhost-provider",
     "media-provider",
     "model-provider",
@@ -143,6 +144,8 @@ def assert_external_metadata(components: dict) -> None:
             ROOT / "elastos" / "capsules" / name / "Cargo.toml",
             ROOT / "elastos" / "tools" / name / "Cargo.toml",
         )
+        if name == "elastos-component-worker":
+            source_manifests = (ROOT / "elastos" / "crates" / name / "Cargo.toml",)
         if not any(path.is_file() for path in source_manifests):
             raise AssertionError(f"{name} source manifest is unavailable for clean builds")
         platforms = entry.get("platforms") or {}
@@ -157,6 +160,7 @@ def assert_external_metadata(components: dict) -> None:
 
     for name, provides in (
         ("custody-provider", "custody"),
+        ("elastos-component-worker", "localhost://worker/*"),
         ("media-provider", "media"),
         ("model-provider", "elastos://model/*"),
         ("protected-content-protect-provider", "protect"),
@@ -172,6 +176,8 @@ def assert_external_metadata(components: dict) -> None:
         }
         if name in RUNTIME_ONLY_PROVIDERS:
             expected_runtime["runtime_only"] = True
+        if name == "elastos-component-worker":
+            expected_runtime["runtime_only"] = False
         if runtime != expected_runtime:
             raise AssertionError(f"{name} runtime contract mismatch")
 
@@ -306,6 +312,31 @@ def run_retained_provider_stamp_smoke(setup_text: str, components: dict) -> None
         assert installed.read_bytes() == stripped_bytes
 
 
+def check_worker_install(setup_text: str) -> None:
+    # Exercise the two builders and the real contract stamp in an isolated Home.
+    functions = []
+    for name in ("provider_runtime_names", "source_home_binary_manifest_path",
+                 "stamp_source_home_capsule_artifacts_manifest"):
+        start = setup_text.index(f"{name}() {{")
+        functions.append(setup_text[start:setup_text.index("\n}\n", start) + 2])
+    with tempfile.TemporaryDirectory() as data:
+        subprocess.run(["bash", "-ec", "\n".join(functions) + r"""
+ROOT="$PWD"
+source scripts/publish-release.sh
+worker=elastos-component-worker
+test "$(printf '%s\n' "${SUPPORT_BINARY_ASSETS[@]}" | grep -xc "$worker")" = 1
+test "$(source_home_binary_manifest_path "$worker")" = "$ROOT/elastos/crates/$worker/Cargo.toml"
+test "$(resolve_support_binary_dir "$worker")" = "elastos/crates/$worker"
+test "$(resolve_capsule_dir "$worker")" = "capsules/$worker"
+cp components.json "$DATA_DIR/components.json"
+APP_CAPSULES=(home)
+RETIRED_SOURCE_HOME_CAPSULES=(home-agent)
+PLATFORM=darwin-arm64
+stamp_source_home_capsule_artifacts_manifest
+diff -r "capsules/$worker" "$DATA_DIR/capsules/$worker"
+"""], check=True, cwd=ROOT, env={**os.environ, "DATA_DIR": data})
+
+
 def main() -> None:
     setup_text = SETUP.read_text(encoding="utf-8")
     components = json.loads(COMPONENTS.read_text(encoding="utf-8"))
@@ -313,6 +344,7 @@ def main() -> None:
     assert_provider_names_and_loops(setup_text)
     assert_release_support_inventory()
     assert_external_metadata(components)
+    check_worker_install(setup_text)
     run_integrity_smoke(components)
     run_retained_provider_stamp_smoke(setup_text, components)
 

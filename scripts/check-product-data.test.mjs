@@ -63,6 +63,20 @@ const shellPublish = readFileSync(resolve(root, "scripts/publish-release.sh"), "
 const rustPublish = readFileSync(resolve(root, "elastos/crates/elastos-server/src/publish.rs"), "utf8");
 const publish = parsePublishData(shellPublish, rustPublish);
 
+test("Home ships the key-free worker for local load only", () => {
+  const name = "elastos-component-worker";
+  const resource = "localhost://worker/*";
+  const worker = manifests[name];
+  assert(components.profiles.home.components.includes(name));
+  assert.equal(components.external[name].provider_runtime.provides, resource);
+  assert.equal(worker.provides, resource);
+  assert.deepEqual(worker.authority.rights, []);
+  assert.deepEqual(worker.authority.engine_rights ?? [], []);
+  assert.deepEqual(worker.authority.audit_events, ["worker.load"]);
+  assert.deepEqual(worker.authority.capabilities, [{ resource, actions: ["write"], operations: ["load"] }]);
+  assert.deepEqual(worker.interfaces.map(({ id, methods }) => [id, methods.map(m => m.id)]), [["worker.load", ["load"]]]);
+});
+
 for (const [name, mutate, message] of [
   ["missing shell default capsule", (_components, lists) => lists.shellDefault = lists.shellDefault.filter((name) => name !== "home-gui"), /shellDefault: published capsules/],
   ["missing Rust Home capsule", (_components, lists) => lists.rustHome = lists.rustHome.filter((name) => name !== "people"), /rustHome: published capsules/],
@@ -173,6 +187,14 @@ test("old and new provider and web projection formats validate during expansion"
 
 test("shipped execution enums stay readable by released Runtimes", () => {
   for (const manifest of Object.values(manifests)) {
+    // The worker ships only the native provider format supported since v2.0.0.
+    if (manifest.name === "elastos-component-worker") {
+      assert.deepEqual(
+        [manifest.type, manifest.execution, manifest.runtime_abi, manifest.entrypoint],
+        ["native-provider", "native-provider", "elastos.provider-stdio/v1", manifest.name],
+      );
+      continue;
+    }
     assert.ok(["wasm", "microvm", "oci", "media", "data"].includes(manifest.type), manifest.name);
     if (manifest.execution) assert.ok(["wasi-receipt", "wasi-app", "web-projection", "component", "microvm", "data"].includes(manifest.execution), manifest.name);
     if (manifest.runtime_abi) assert.ok(["wasi-preview1", "elastos.runtime-projection/v1", "elastos.component/v1", "microvm-linux", "data"].includes(manifest.runtime_abi), manifest.name);
