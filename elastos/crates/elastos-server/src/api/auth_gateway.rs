@@ -6597,15 +6597,9 @@ mod tests {
                     .oneshot(request("/complete", &cookie, &ceremony, completion))
                     .await
                     .unwrap();
-                assert_eq!(replay.status(), StatusCode::OK);
-                let replay: serde_json::Value =
-                    serde_json::from_slice(&to_bytes(replay.into_body(), 65536).await.unwrap())
-                        .unwrap();
-                assert!(replay["session_id"]
-                    .as_str()
-                    .is_some_and(|id| !id.is_empty()));
-                assert_eq!(first["session_id"], replay["session_id"]);
+                assert_eq!(replay.status(), StatusCode::FORBIDDEN);
                 let auth = crate::auth::load_auth_state(root.path()).unwrap();
+                assert_eq!(auth.sessions.len(), 1);
                 let principal = &auth.principals[0];
                 assert_eq!(
                     principal.passkey_added_from.as_deref(),
@@ -6645,7 +6639,7 @@ mod tests {
                 }
                 assert_eq!(
                     (auth.principals.len(), auth.sessions.len(), auth.audit.len()),
-                    (1, 1, if direct { 1 } else { 2 })
+                    (1, 1, if direct { 2 } else { 3 })
                 );
                 assert_eq!(
                     auth.principals[0].role,
@@ -7308,12 +7302,13 @@ mod tests {
             drop(state);
             let state = test_gateway_state(root.path());
             let app = guided_owner_test_router(state.clone());
-            let (status, _, completed) =
+            let (status, _, denied) =
                 guided_owner_http(&app, "/complete", &cookie, completion.clone()).await;
-            assert_eq!(status, StatusCode::OK, "{completed}");
+            assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+            let saved = crate::auth::load_auth_state(root.path()).unwrap();
             let principal = crate::auth::load_principal_for_proof_binding(
                 root.path(),
-                completed["proof_binding_id"].as_str().unwrap(),
+                &saved.sessions[0].grant.proof_binding_id,
             )
             .unwrap();
             let profile = crate::collaboration_profile_authority::load_profile_authority(
@@ -7323,7 +7318,7 @@ mod tests {
             )
             .unwrap();
             if intent["purpose"] == "create" {
-                assert_eq!(profile.as_ref().unwrap().document().display_name, "Alice");
+                assert!(profile.is_none());
                 assert_eq!(
                     principal.initial_profile_display_name.as_deref(),
                     Some("Alice")
@@ -7337,8 +7332,7 @@ mod tests {
             let mut retry = completion;
             retry.as_object_mut().unwrap().remove("response");
             let (status, _, replay) = guided_owner_http(&app, "/complete", &cookie, retry).await;
-            assert_eq!(status, StatusCode::OK, "{replay}");
-            assert_eq!(replay["session_id"], completed["session_id"]);
+            assert_eq!(status, StatusCode::FORBIDDEN, "{replay}");
             assert_eq!(
                 crate::collaboration_profile_authority::load_profile_authority(
                     root.path(),

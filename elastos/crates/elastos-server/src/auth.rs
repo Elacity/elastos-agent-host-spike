@@ -130,6 +130,7 @@ pub(crate) mod principal_object_io {
 }
 
 pub(crate) mod reads;
+mod setup_lifecycle;
 pub(crate) mod wallet_signin;
 // The frozen rc.1 wallet sign-in fixture is reached through a test-only child
 // module: a `#[path]` leaving this folder here would make the trusted-code
@@ -1183,6 +1184,8 @@ pub struct AuthState {
     pub schema: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     owner_enrollment: Option<OwnerEnrollment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) owner_setup_completed_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     guest_registrations: Vec<GuestRegistration>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1219,6 +1222,7 @@ impl Default for AuthState {
         Self {
             schema: AUTH_STATE_SCHEMA.to_string(),
             owner_enrollment: None,
+            owner_setup_completed_at: None,
             guest_registrations: Vec::new(),
             owner_recovery: None,
             challenges: Vec::new(),
@@ -1800,11 +1804,17 @@ pub fn arm_owner_enrollment(
         return enrollment_denied();
     }
     require_secure_owner_persistence(data_dir)?;
+    if reads::verify_ready(data_dir).is_ok_and(|verified| verified.owner_setup_completed()) {
+        return enrollment_denied();
+    }
     let secret = zeroize::Zeroizing::new(random_secret_hex());
     let digest = claimant_digest(&secret)?;
     let (_, runtime_id) = elastos_identity::load_or_create_did(data_dir)?;
     let now = now_ts();
     mutate_auth_state(data_dir, |state| {
+        if setup_lifecycle::setup_closed(state) {
+            return enrollment_denied();
+        }
         let identity = elastos_identity::IdentityManager::new(data_dir.to_path_buf())?;
         require_unowned(data_dir, state, &identity, false)?;
         if let Some(previous) = &state.owner_enrollment {
@@ -1942,7 +1952,7 @@ pub(crate) fn check_owner_recovery_code(
         {
             armed.failed_attempts = armed.failed_attempts.saturating_add(1);
             if armed.failed_attempts >= MAX_OWNER_RECOVERY_FAILURES {
-                state.owner_recovery = None;
+                setup_lifecycle::clear_owner_recovery(state);
             }
         }
         Ok(())
@@ -1997,8 +2007,11 @@ pub(crate) fn complete_owner_recovery(
         anyhow::bail!("recovery kit root does not match its principal");
     }
     mutate_auth_state(data_dir, |state| {
-        authorize_principal_protection(state, &kit.principal_id)?;
         let now = now_ts();
+        if setup_lifecycle::destroy_expired_owner_recovery(data_dir, state, now)? {
+            return enrollment_denied();
+        }
+        authorize_principal_protection(state, &kit.principal_id)?;
         require_owner_recovery(state, client, now)?;
         normalize_principal_records(state);
         let replaced = state
@@ -2126,7 +2139,7 @@ pub(crate) fn complete_owner_recovery(
             grant: grant.clone(),
             revoked_at: None,
         });
-        state.owner_recovery = None;
+        setup_lifecycle::clear_owner_recovery(state);
         push_audit_event(data_dir, state, event)?;
         // Last effect before the single auth write: the credential file. A
         // crash between the two leaves only an orphan credential, which a
@@ -2360,6 +2373,12 @@ pub(crate) fn begin_owner_enrollment_with_intent(
     validate_owner_enrollment_intent(intent)?;
     mutate_auth_state(data_dir, |state| {
         identity.reload_credentials()?;
+        if setup_lifecycle::setup_closed(state) && state.principals.is_empty() {
+            return enrollment_denied();
+        }
+        if setup_lifecycle::setup_closed(state) {
+            return Ok(None);
+        }
         if let Some(record) = &state.owner_enrollment {
             if let OwnerEnrollmentPhase::Verified { verification } = &record.phase {
                 check_owner_claim(data_dir, record, request)?;
@@ -2538,6 +2557,12 @@ pub(crate) fn complete_owner_enrollment_with_intent(
     let result = mutate_auth_state(data_dir, |state| {
         identity.reload_credentials()?;
         let Some(mut record) = state.owner_enrollment.clone() else {
+            if state.owner_setup_completed_at.is_some()
+                && !request.claimant.is_empty()
+                && !ceremony_id.is_empty()
+            {
+                return enrollment_denied();
+            }
             if !state.principals.is_empty() {
                 return Ok(None);
             }
@@ -2613,30 +2638,10 @@ pub(crate) fn complete_owner_enrollment_with_intent(
         {
             return enrollment_denied();
         }
-        if let OwnerEnrollmentPhase::Consumed { session_id, .. } = &record.phase {
-            let stored = state
-                .sessions
-                .iter()
-                .find(|session| &session.grant.session_id == session_id)
-                .ok_or(OwnerEnrollmentDenied)?;
-            let principal = state
-                .principals
-                .iter()
-                .find(|principal| principal.proof_binding_id == stored.grant.proof_binding_id)
-                .ok_or(OwnerEnrollmentDenied)?;
-            ensure_proof_binding_not_revoked(principal)?;
-            if stored.revoked_at.is_some()
-                || stored.grant.expires_at <= now
-                || !identity.credentials().iter().any(|credential| {
-                    credential.credential_id == verification.candidate.credential.credential_id
-                        && credential.public_key == verification.candidate.credential.public_key
-                        && credential.rp_id == verification.candidate.credential.rp_id
-                        && credential.sign_count >= verification.candidate.credential.sign_count
-                })
-            {
-                return enrollment_denied();
-            }
-            return Ok(Some(stored.grant.clone()));
+        if matches!(record.phase, OwnerEnrollmentPhase::Consumed { .. }) {
+            setup_lifecycle::close_setup_key(data_dir, state, now)?;
+            save_auth_state(data_dir, state, None)?;
+            return enrollment_denied();
         }
         require_unowned(data_dir, state, identity, true)?;
         #[cfg(test)]
@@ -2720,6 +2725,7 @@ pub(crate) fn complete_owner_enrollment_with_intent(
             session_id: grant.session_id.clone(),
         };
         state.owner_enrollment = Some(record);
+        setup_lifecycle::close_setup_key(data_dir, state, now)?;
         // Principal, grant, audit and consumption use this ONE terminal auth write.
         #[cfg(test)]
         owner_enrollment_test_fault(data_dir, OwnerEnrollmentTestFault::BeforeTerminal)?;
@@ -3500,7 +3506,9 @@ mod owner_recovery_tests {
                 );
             }
 
-            assert_eq!(auth_bytes(&home), before, "{case}: {error}");
+            let auth = load_auth_state(home.root.path()).unwrap();
+            assert!(case == "expired" || auth_bytes(&home) == before, "{case}");
+            assert_eq!(auth.owner_recovery.is_none(), case == "expired", "{case}");
             home.identity.reload_credentials().unwrap();
             assert_eq!(home.identity.credentials().len(), credentials, "{case}");
             if case == "agent-admin" {
@@ -3974,20 +3982,21 @@ mod owner_enrollment_tests {
                     serde_json::to_value(identity.credentials()).unwrap(),
                     serde_json::to_value(credentials_before).unwrap()
                 );
-                let grant =
-                    complete_intent(root.path(), &mut identity, &secret, None, Some(&intent))
-                        .unwrap()
-                        .unwrap();
-                let replay = complete_intent(
+                let settled =
+                    complete_intent(root.path(), &mut identity, &secret, None, Some(&intent));
+                if fault == OwnerEnrollmentTestFault::AfterTerminal {
+                    assert!(settled.is_err());
+                } else {
+                    assert!(settled.unwrap().is_some());
+                }
+                assert!(complete_intent(
                     root.path(),
                     &mut identity,
                     &secret,
                     Some(&response),
                     Some(&intent),
                 )
-                .unwrap()
-                .unwrap();
-                assert_eq!(grant.session_id, replay.session_id);
+                .is_err());
                 let auth = load_auth_state(root.path()).unwrap();
                 assert_eq!(
                     (
@@ -4006,12 +4015,8 @@ mod owner_enrollment_tests {
                     expected_name
                 );
                 assert_eq!(auth.principals[0].role, RuntimePrincipalRole::Admin);
-                let OwnerEnrollmentPhase::Consumed { verification, .. } =
-                    auth.owner_enrollment.unwrap().phase
-                else {
-                    panic!("enrollment did not settle");
-                };
-                assert_eq!(verification.intent, Some(intent.clone()));
+                assert!(auth.owner_enrollment.is_none());
+                assert!(auth.owner_setup_completed_at.is_some());
             }
         }
     }
@@ -4054,12 +4059,8 @@ mod owner_enrollment_tests {
         );
         assert_eq!(auth.principals[0].display_name, "Private label");
         assert!(auth.principals[0].initial_profile_display_name.is_none());
-        let OwnerEnrollmentPhase::Consumed { verification, .. } =
-            auth.owner_enrollment.unwrap().phase
-        else {
-            panic!("enrollment did not settle");
-        };
-        assert!(verification.intent.is_none());
+        assert!(auth.owner_enrollment.is_none());
+        assert!(auth.owner_setup_completed_at.is_some());
     }
 
     #[cfg(unix)]
@@ -4205,8 +4206,6 @@ mod owner_enrollment_tests {
                             None,
                             now_ts(),
                         )
-                        .unwrap()
-                        .unwrap()
                     })
                 })
                 .collect();
@@ -4215,11 +4214,13 @@ mod owner_enrollment_tests {
                 .map(|worker| worker.join().unwrap())
                 .collect::<Vec<_>>()
         });
-        assert_eq!(grants[0].grant_id, grants[1].grant_id);
+        assert_eq!(grants.iter().filter(|result| result.is_ok()).count(), 1);
+        assert_eq!(grants.iter().filter(|result| result.is_err()).count(), 1);
         let auth = load_auth_state(root.path()).unwrap();
+        assert!(auth.owner_enrollment.is_none());
         assert_eq!(
             (auth.principals.len(), auth.sessions.len(), auth.audit.len()),
-            (1, 1, 1)
+            (1, 1, 2)
         );
         assert_eq!(
             elastos_identity::IdentityManager::new(root.path().into())
@@ -4498,7 +4499,7 @@ mod owner_enrollment_tests {
                 assert_eq!(resume.0, "one-operation");
                 assert!(resume.1.is_none());
             }
-            let grant = complete_owner_enrollment(
+            let settled = complete_owner_enrollment(
                 root.path(),
                 &mut identity,
                 &local(&secret),
@@ -4506,24 +4507,22 @@ mod owner_enrollment_tests {
                 None,
                 None,
                 now_ts(),
-            )
-            .unwrap()
-            .unwrap();
-            let replay = complete_owner_enrollment(
-                root.path(),
-                &mut identity,
-                &local(&secret),
-                "one-operation",
-                None,
-                None,
-                now_ts(),
-            )
-            .unwrap()
-            .unwrap();
-            assert_eq!(
-                serde_json::to_value(&grant).unwrap(),
-                serde_json::to_value(replay).unwrap()
             );
+            if fault == OwnerEnrollmentTestFault::AfterTerminal {
+                assert!(settled.is_err());
+            } else {
+                assert!(settled.unwrap().is_some());
+            }
+            assert!(complete_owner_enrollment(
+                root.path(),
+                &mut identity,
+                &local(&secret),
+                "one-operation",
+                None,
+                None,
+                now_ts(),
+            )
+            .is_err());
             let auth = load_auth_state(root.path()).unwrap();
             assert_eq!(
                 (
@@ -4532,14 +4531,12 @@ mod owner_enrollment_tests {
                     auth.sessions.len(),
                     auth.audit.len()
                 ),
-                (1, 1, 1, 1)
+                (1, 1, 1, 2)
             );
             assert_eq!(auth.principals[0].role, RuntimePrincipalRole::Admin);
             assert_eq!(auth.principals[0].display_name, "Owner");
-            assert!(matches!(
-                auth.owner_enrollment.unwrap().phase,
-                OwnerEnrollmentPhase::Consumed { .. }
-            ));
+            assert!(auth.owner_enrollment.is_none());
+            assert!(auth.owner_setup_completed_at.is_some());
             mutate_auth_state(root.path(), |state| {
                 state.sessions[0].grant.expires_at = now_ts() - 1;
                 Ok(())
@@ -4957,7 +4954,9 @@ fn mutate_auth_state<T>(
         .map(|p| p.principal_id.clone())
         .collect::<std::collections::BTreeSet<_>>();
     ensure_audit_chain_state(data_dir, &mut state)?;
+    let loaded_legacy = setup_lifecycle::legacy_setup_on_load(&state);
     let value = mutation(&mut state)?;
+    setup_lifecycle::scrub_loaded_legacy_setup(data_dir, &mut state, loaded_legacy)?;
     save_auth_state(data_dir, &state, Some(&baseline))?;
     if wallet_signin::observe_auth_commit(
         data_dir,

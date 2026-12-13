@@ -19,6 +19,10 @@ impl VerifiedAuth {
     pub(crate) fn protections(&self) -> &[PrincipalRootProtectionV1] {
         &self.state.principal_root_protections
     }
+
+    pub(crate) fn owner_setup_completed(&self) -> bool {
+        super::setup_lifecycle::setup_closed(&self.state)
+    }
 }
 
 /// Read and check Auth once. The device key is read only when a chain or an
