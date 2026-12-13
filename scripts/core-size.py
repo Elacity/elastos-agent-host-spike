@@ -9,9 +9,10 @@ lines hold only comments or lie inside a block comment. Blank lines are blank.
 
   core-size.py                   a short table
   core-size.py --json            {"total", "tests", "comments", "blank", "code"}
-  core-size.py --check           fail (exit 1) when code is above elastos/CORE-BUDGET, 50+ below it, or rustfmt::skip is above elastos/FMT-SKIP-BUDGET
+  core-size.py --check           fail (exit 1) when code is above the budget, 50+ below it, or rustfmt::skip is above elastos/FMT-SKIP-BUDGET
   core-size.py --report          print those verdicts without failing on them
   --base R                       with either, also show the change since the merge base of R and HEAD
+The budget is elastos/CORE-BUDGET plus every elastos/core-budget.d/<slug>.toml (`delta` and a reason).
 CORE_BUDGET_MODE=advisory turns a failed --check verdict into a ::warning:: annotation and a line in
 $GITHUB_STEP_SUMMARY, exiting 0; enforce (the default) exits 1. A construct the counter will not
 guess at, a missing base or an unknown CORE_BUDGET_MODE exits 2 in every mode.
@@ -33,7 +34,11 @@ except ImportError:  # before Python 3.11 the strict reader alone decides
 
 ROOT = Path(__file__).resolve().parent.parent
 CRATE, BUDGET = "elastos/crates/elastos-runtime", "elastos/CORE-BUDGET"
+DELTA_DIR = "elastos/core-budget.d"
 ELASTOS, FMT_SKIP_BUDGET = "elastos", "elastos/FMT-SKIP-BUDGET"
+DELTA_SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.toml\Z")
+DELTA_LINE = re.compile(r"^delta\s*=\s*([+-]?\d+)\s*(?:#.*)?$")
+REASON_LINE = re.compile(r'^reason\s*=\s*"([^"\\\n]*)"\s*(?:#.*)?$')
 SLACK = 50  # the budget may sit at most this far above the code; further, the check fails
 MODES = ("enforce", "advisory")  # CORE_BUDGET_MODE: whether a failed budget verdict fails --check
 READ_NAMES = {"include", "mod", "cfg", "cfg_attr", "path", "test", "all", "any", "not", "macro_rules"}
@@ -499,6 +504,80 @@ def read_budget(text, path=BUDGET):
     return int(values[0])
 
 
+def delta_name(path):
+    prefix = DELTA_DIR + "/"
+    if not str(path).startswith(prefix) or "/" in str(path)[len(prefix):]:
+        raise Refusal(f"{path}: a core budget delta is one file in {DELTA_DIR}")
+    name = str(path)[len(prefix):]
+    if not DELTA_SLUG.fullmatch(name):
+        raise Refusal(f"{path}: delta file names are <slug>.toml")
+    return name
+
+
+def read_delta(text, path):
+    delta = reason = None
+    for number, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        delta_match, reason_match = DELTA_LINE.fullmatch(line), REASON_LINE.fullmatch(line)
+        if delta_match and delta is None:
+            delta = int(delta_match.group(1))
+        elif reason_match and reason is None:
+            reason = reason_match.group(1)
+        elif line.startswith("reason"):
+            raise Refusal(f"{path}:{number}: reason must be a double-quoted string")
+        else:
+            raise Refusal(f"{path}:{number}: a core budget delta holds only delta and reason")
+    if delta is None or reason is None:
+        raise Refusal(f"{path}: a core budget delta needs delta and reason")
+    if tomllib is not None:
+        try:
+            data = tomllib.loads(text)
+        except tomllib.TOMLDecodeError as error:
+            raise Refusal(f"{path}: not TOML: {error}") from None
+        if set(data) != {"delta", "reason"} or data.get("delta") != delta or data.get("reason") != reason:
+            raise Refusal(f"{path}: a core budget delta needs integer delta and string reason, and nothing else")
+    if not reason.strip():
+        raise Refusal(f"{path}: a core budget delta needs a reason")
+    return delta
+
+
+def worktree_deltas(root):
+    directory = root / DELTA_DIR
+    if not directory.exists():
+        return []
+    if directory.is_symlink() or not directory.is_dir():
+        raise Refusal(f"{DELTA_DIR} must be a directory of delta files")
+    found = []
+    for path in sorted(directory.iterdir(), key=lambda item: item.name):
+        repo_path = f"{DELTA_DIR}/{path.name}"
+        if path.name.startswith(".") or path.is_symlink() or not path.is_file():
+            raise Refusal(f"{repo_path}: a core budget delta is one toml file")
+        delta_name(repo_path)
+        found.append((repo_path, path.read_text(encoding="utf-8", errors="replace")))
+    return found
+
+
+def ref_deltas(root, ref):
+    listed = git(root, "ls-tree", "-r", "-z", "--name-only", ref, "--", DELTA_DIR)
+    found = []
+    for path in filter(None, listed.split("\0")):
+        delta_name(path)
+        found.append((path, git(root, "show", f"{ref}:{path}")))
+    return found
+
+
+def delta_sum(entries):
+    return sum(read_delta(text, path) for path, text in entries)
+
+
+def budget_parts(root):
+    base = read_budget((root / BUDGET).read_text(encoding="utf-8", errors="replace"))
+    deltas = delta_sum(worktree_deltas(root))
+    return base, deltas, base + deltas
+
+
 def count_file_fmt_skips(text):
     """Count unmarked #[rustfmt::skip] and #![rustfmt::skip] attributes in one Rust file.
     A pure comment line containing 'fmt-skip: table' directly above excuses one skip."""
@@ -600,8 +679,8 @@ def table(totals):
 def check(root, totals, base):
     """Print the verdicts against the budgets and, with base, the change since base. Return the exit
     status and the failing verdict, or None when every budget passes."""
-    code, budget = totals["code"], read_budget((root / BUDGET).read_text())
-    notes, point = [], None
+    code, delta_total, budget = totals["code"], *budget_parts(root)[1:]
+    notes, point, old_deltas = [], None, 0
     if base:
         try:
             point = git(root, "merge-base", base, "HEAD").strip()
@@ -609,24 +688,32 @@ def check(root, totals, base):
             raise Refusal(f"no merge base of {base} and HEAD (fetch the base with history): {error.stderr.strip()}")
         before = count(ref_files(root, point))["code"]
         try:
-            old = read_budget(git(root, "show", f"{point}:{BUDGET}"))
+            old_file = read_budget(git(root, "show", f"{point}:{BUDGET}"))
         except subprocess.CalledProcessError:
-            old = None
+            old_file = None
+        old_deltas = delta_sum(ref_deltas(root, point)) if old_file is not None else 0
+        old = None if old_file is None else old_file + old_deltas
         notes.append(f"Change against {base} (merge base {point[:8]}): core code {code - before:+d} lines"
                      f" ({before} -> {code}).")
         notes.append(f"{BUDGET}: " + ("absent at the base" if old is None else "unchanged" if old == budget
                                       else f"changed {old} -> {budget} ({budget - old:+d})") + ".")
+        if delta_total or old_deltas:
+            notes.append(f"{DELTA_DIR}: {delta_total - old_deltas:+d} from delta files"
+                         f" ({old_deltas} -> {delta_total}).")
+    where = BUDGET if delta_total == 0 else f"{BUDGET} + {DELTA_DIR}"
     failures = []
     if code > budget:
-        notes.append(f"FAIL: core code is {code} lines, above the budget of {budget} in {BUDGET}. Move code out"
-                     f" of the core, or raise {BUDGET} in this change so reviewers see it.")
+        notes.append(f"FAIL: core code is {code} lines, above the budget of {budget} in {where}. Move code out"
+                     f" of the core, or add {DELTA_DIR}/<slug>.toml with the line delta and a reason in this"
+                     " change so reviewers see it.")
         failures.append(notes[-1])
     elif budget - code > SLACK:  # a ratchet: room freed in the core cannot be spent again
         notes.append(f"FAIL: core code is {code} lines, {budget - code} below the budget of {budget}:"
-                     f" lower {BUDGET} to {code} in this change.")
+                     f" lower the budget to {code} in this change ({DELTA_DIR}/<slug>.toml with a negative"
+                     f" delta and a reason, or a lower {BUDGET}).")
         failures.append(notes[-1])
     else:
-        notes.append(f"OK: core code is {code} lines, within the budget of {budget} in {BUDGET}.")
+        notes.append(f"OK: core code is {code} lines, within the budget of {budget} in {where}.")
     fmt_failed, fmt_note = check_fmt_skip(root, point)
     notes.append(fmt_note)
     if fmt_failed:

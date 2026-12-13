@@ -402,7 +402,7 @@ class CheckTest(unittest.TestCase):
         os.environ["CORE_BUDGET_MODE"] = "advisory"
         for lines, budget, verdict in ((12, 10, "FAIL: core code is 12 lines, above the budget of 10"),
                                        (10, 61, "FAIL: core code is 10 lines, 51 below the budget of 61:"
-                                                " lower elastos/CORE-BUDGET to 10")):
+                                                " lower the budget to 10 in this change")):
             self.write(lines, budget)
             status, output = self.run_check()
             self.assertEqual(status, 0)
@@ -441,8 +441,9 @@ class CheckTest(unittest.TestCase):
         self.write(10, budget=61)
         status, output = self.run_check()
         self.assertEqual(status, 1)
-        self.assertIn("FAIL: core code is 10 lines, 51 below the budget of 61: lower elastos/CORE-BUDGET to 10",
-                      output)
+        self.assertIn("FAIL: core code is 10 lines, 51 below the budget of 61: lower the budget to 10"
+                      " in this change (elastos/core-budget.d/<slug>.toml with a negative delta and a reason,"
+                      " or a lower elastos/CORE-BUDGET)", output)
         self.write(10, budget=60)
         status, output = self.run_check()
         self.assertEqual(status, 0)
@@ -464,6 +465,58 @@ class CheckTest(unittest.TestCase):
         status, output = self.run_check("--base", "main")
         self.assertEqual(status, 1)
         self.assertIn("elastos/CORE-BUDGET: unchanged.", output)
+
+    def write_delta(self, name, text):
+        directory = self.root / core_size.DELTA_DIR
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / name).write_text(text)
+
+    def test_delta_files_sum_and_a_reason_is_required(self):
+        self.write(16, budget=10)
+        self.write_delta("alpha.toml", 'delta = +3\nreason = "alpha growth"\n')
+        self.write_delta("beta.toml", 'delta = +3\nreason = "beta growth"\n')
+        status, output = self.run_check()
+        self.assertEqual(status, 0, output)
+        self.assertIn("within the budget of 16 in elastos/CORE-BUDGET + elastos/core-budget.d", output)
+        self.write(17, budget=10)
+        status, output = self.run_check()
+        self.assertEqual(status, 1)
+        self.assertIn("above the budget of 16", output)
+        refused = (
+            ("bad.toml", "delta = 1\n", "needs delta and reason"),
+            ("empty.toml", 'delta = 1\nreason = ""\n', "needs a reason"),
+            ("blank.toml", 'delta = 1\nreason = "   "\n', "needs a reason"),
+            ("extra.toml", 'delta = 1\nreason = "because"\nnote = "no"\n', "holds only delta and reason"),
+            ("notes.txt", 'delta = 1\nreason = "because"\n', "delta file names"),
+        )
+        for name, text, needle in refused:
+            path = self.root / core_size.DELTA_DIR / name
+            path.write_text(text)
+            errors = io.StringIO()
+            with contextlib.redirect_stderr(errors):
+                self.assertEqual(self.run_check()[0], 2, name)
+            self.assertIn(needle, errors.getvalue(), name)
+            path.unlink()
+        self.write(10, budget=20)
+        for name in ("alpha.toml", "beta.toml"):
+            (self.root / core_size.DELTA_DIR / name).unlink()
+        self.write_delta("shrink.toml", 'delta = -10\nreason = "return freed lines"\n')
+        status, output = self.run_check()
+        self.assertEqual(status, 0, output)
+        self.assertIn("within the budget of 10", output)
+
+    def test_base_reports_a_delta_file_as_budget_growth(self):
+        self.git("checkout", "-q", "-b", "grow")
+        self.write(13, budget=10)
+        self.write_delta("grow.toml", 'delta = +3\nreason = "grow the core"\n')
+        self.commit("grow by delta")
+        self.git("checkout", "-q", "main")
+        self.git("checkout", "-q", "grow")
+        status, output = self.run_check("--base", "main")
+        self.assertEqual(status, 0, output)
+        self.assertIn("core code +3 lines (10 -> 13).", output)
+        self.assertIn("elastos/CORE-BUDGET: changed 10 -> 13 (+3).", output)
+        self.assertIn("elastos/core-budget.d: +3 from delta files (0 -> 3).", output)
 
     def test_fmt_skip_planted_extra_fails_and_excludes_target(self):
         other = self.root / "elastos/crates/other/src/lib.rs"

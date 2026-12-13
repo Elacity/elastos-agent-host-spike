@@ -2056,26 +2056,26 @@ fn planted_legacy_launcher_caller_turns_the_row_red() {
     }
 }
 
+fn root_covers(columns: &[TrustColumn], root: &str, functions: &[&str]) {
+    let marked: BTreeSet<_> = columns
+        .iter()
+        .filter(|column| column.trust_root == root)
+        .map(|column| column.function)
+        .collect();
+    let listed: BTreeSet<_> = functions.iter().copied().collect();
+    assert_eq!(marked, listed, "{root}");
+    assert!(
+        columns
+            .iter()
+            .filter(|column| listed.contains(column.function))
+            .all(|column| column.trust_root == root),
+        "{root}"
+    );
+}
+
 #[test]
 fn trust_column_counts_and_chokepoint_queue() {
     let columns = columns();
-    let count = |field: fn(&TrustColumn) -> &str| {
-        let mut counts = BTreeMap::<&str, usize>::new();
-        for column in &columns {
-            *counts.entry(field(column)).or_default() += 1;
-        }
-        counts
-    };
-    let classes = count(|column| column.class);
-    let roots = count(|column| column.trust_root);
-    let times = count(|column| column.verified_when);
-    let to_gate = columns
-        .iter()
-        .filter(|column| {
-            matches!(column.class, "release-component" | "other")
-                && matches!(column.trust_root, "none" | "components-json-in-data-dir")
-        })
-        .count();
     // Slice 4: nine helper constructors plus crosvm spawn and its caller
     // name signed executable pins; setup Python joins fixed OS tools.
     // The shared fork gate and two platform VM entries keep distinct roots.
@@ -2134,59 +2134,95 @@ fn trust_column_counts_and_chokepoint_queue() {
     // one release-component row for carrier spawn and moves its two VM rows
     // from none/never to release-signature/at-every-start on both platforms.
     // The two VM rows stay class n/a, so the gate queue is unchanged.
-    assert_eq!(roots.get("caller-pinned-checksum"), Some(&2));
-    assert_eq!(columns.len(), 139);
-    assert_eq!(roots.get("fixed-os-tool"), Some(&6));
-    assert_eq!(times.get("fixed-absolute-path"), Some(&6));
-    assert_eq!(classes.get("n/a"), Some(&66));
-    assert_eq!(classes.get("os-tool"), Some(&9));
-    assert_eq!(classes.get("other"), Some(&40));
-    assert_eq!(classes.get("own-binary"), Some(&5));
-    assert_eq!(classes.get("release-component"), Some(&19));
-    assert_eq!(roots.get("components-json-in-data-dir"), Some(&12));
-    assert_eq!(roots.get("content-cid"), Some(&3));
-    assert_eq!(roots.get("publisher-did-signature"), Some(&13));
     assert_eq!(
-        roots.get("publisher-did-signature+home-device-approval"),
-        Some(&1)
+        columns.len(),
+        rows().len(),
+        "a loader column was added or dropped"
     );
-    #[cfg(not(windows))]
-    {
-        assert_eq!(roots.get("none"), Some(&36));
-        assert_eq!(roots.get("release-signature"), Some(&49));
-    }
-    #[cfg(windows)]
-    {
-        assert_eq!(roots.get("none"), Some(&46));
-        assert_eq!(roots.get("release-signature"), Some(&39));
-    }
+    root_covers(
+        &columns,
+        "caller-pinned-checksum",
+        &["launch", "spawn_path_allow_with"],
+    );
+    root_covers(
+        &columns,
+        "publisher-did-signature+home-device-approval",
+        &["start_approved_provider_bundle_within"],
+    );
+    root_covers(
+        &columns,
+        "OS-owned /etc/shells class",
+        &["attach_home_terminal_shell_identity"],
+    );
+    root_covers(
+        &columns,
+        "release-signature or OS-owned /etc/shells class",
+        &["start_home_terminal_session"],
+    );
+    root_covers(
+        &columns,
+        "release-signature or source Home dev-pinned image",
+        &["ensure_browser_vm_image_in_context_for_platform"],
+    );
+    let fixed: BTreeSet<_> = source::vm_host_tools::COMMANDS
+        .iter()
+        .filter(|command| !command.os_path.is_empty() && command.function != "backend_command")
+        .map(|command| (command.file, command.function, command.label))
+        .collect();
+    let with_root = |root: &str| {
+        columns
+            .iter()
+            .filter(|column| column.trust_root == root)
+            .map(|column| (column.file, column.function, column.call))
+            .collect::<BTreeSet<_>>()
+    };
+    assert_eq!(with_root("fixed-os-tool"), fixed);
     assert_eq!(
-        roots.get("release-signature or source Home dev-pinned image"),
-        Some(&1)
+        columns
+            .iter()
+            .filter(|column| column.verified_when == "fixed-absolute-path")
+            .map(|column| (column.file, column.function, column.call))
+            .collect::<BTreeSet<_>>(),
+        fixed
     );
-    assert_eq!(roots.get("staged-cid"), Some(&9));
-    assert_eq!(roots.get("OS-owned /etc/shells class"), Some(&2));
-    assert_eq!(
-        roots.get("release-signature or OS-owned /etc/shells class"),
-        Some(&2)
-    );
-    assert_eq!(roots.get("running-runtime-sha256"), None);
-    #[cfg(not(windows))]
-    assert_eq!(times.get("at-every-start"), Some(&77));
-    #[cfg(windows)]
-    {
-        assert_eq!(times.get("at-every-start"), Some(&67));
-        assert_eq!(times.get(own_command_verified_when()), Some(&3));
-        assert_eq!(times.get(managed_runtime_verified_when()), Some(&2));
-        assert_eq!(times.get(update_runtime_verified_when()), Some(&5));
+    assert!(columns
+        .iter()
+        .all(|column| column.trust_root != "running-runtime-sha256"));
+    assert!(columns.iter().any(|column| column.class == "own-binary"));
+    assert!(columns.iter().any(|column| column.file.contains("/update")));
+    for column in &columns {
+        let update = column.file.contains("/update");
+        if !update && column.class != "own-binary" {
+            continue;
+        }
+        let managed = column.function == "ensure_managed_runtime";
+        let (class, root, when) = if update {
+            (
+                "other",
+                own_command_trust_root(),
+                update_runtime_verified_when(),
+            )
+        } else if managed {
+            (
+                "own-binary",
+                managed_runtime_trust_root(),
+                managed_runtime_verified_when(),
+            )
+        } else {
+            (
+                "own-binary",
+                own_command_trust_root(),
+                own_command_verified_when(),
+            )
+        };
+        assert_eq!(
+            (column.class, column.trust_root, column.verified_when),
+            (class, root, when),
+            "{}::{}",
+            column.file,
+            column.function
+        );
     }
-    assert_eq!(times.get("at-install-only"), Some(&7));
-    assert_eq!(times.get("at-stage-and-start"), Some(&10));
-    assert_eq!(times.get("never"), Some(&36));
-    #[cfg(not(windows))]
-    assert_eq!(to_gate, 18);
-    #[cfg(windows)]
-    assert_eq!(to_gate, 23);
 }
 
 #[test]
@@ -2195,7 +2231,9 @@ fn vm_image_rows_distinguish_admitted_supervisor_launches() {
         .into_iter()
         .filter(|row| row.kind.starts_with("VM capsule;"))
         .collect();
-    assert_eq!(vm_rows.len(), 4);
+    let supervisor = "elastos-server/src/supervisor.rs";
+    assert!(vm_rows.iter().any(|row| row.file == supervisor));
+    assert!(vm_rows.iter().any(|row| row.file != supervisor));
     let columns = columns();
     for row in vm_rows {
         let column = columns

@@ -269,8 +269,8 @@ jobs:
           exit "$failed"
 
   # The Runtime core's code lines (elastos/crates/elastos-runtime without tests, comments or
-  # blank lines) against elastos/CORE-BUDGET. Growing the core means raising the budget in the
-  # same pull request, where reviewers see it.
+  # blank lines) against elastos/CORE-BUDGET plus elastos/core-budget.d/*.toml. Growing the
+  # core means adding a delta file with a reason in the same pull request, where reviewers see it.
   core-size:
     name: core-size
     runs-on: ubuntu-24.04

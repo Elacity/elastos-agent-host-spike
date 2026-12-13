@@ -1,17 +1,20 @@
-# Runtime core size budget: the most code lines elastos/crates/elastos-runtime may hold.
+# Runtime core size budget: the base code-line limit for elastos/crates/elastos-runtime.
 #
 # scripts/core-size.py counts the crate as code only: no tests (files only test code reaches,
 # unreached tests/ files, and items behind a test cfg), no comment-only lines, no blank
 # lines. The goal is a core of about 10,000 lines.
 #
-# The verdict fails when the count is above this number, or more than 50 below it. Since
-# 25 Nov 2026 a failed verdict fails the core-size CI job (CORE_BUDGET_MODE=enforce); before
-# that it was a warning. Refusals (exit 2) fail the job too.
+# The enforced budget is this number plus every elastos/core-budget.d/<slug>.toml file
+# (`delta = <lines>` and a non-empty `reason`). The verdict fails when the count is above
+# that sum, or more than 50 below it. Since 25 Nov 2026 a failed verdict fails the
+# core-size CI job (CORE_BUDGET_MODE=enforce); before that it was a warning. Refusals
+# (exit 2) fail the job too.
 #
-# To grow the core, raise this number in the same pull request as the code, so reviewers
-# see the growth and decide on it. When the core shrinks more than 50 lines below the
-# budget, lower this number to the new count in the same pull request, so freed room cannot
-# be spent again. Measure with: python3 scripts/core-size.py
+# To grow the core, add a new file under elastos/core-budget.d/ in the same pull request
+# as the code. Do not edit this number for that growth: another pull request can add its
+# own file. When the core shrinks more than 50 lines below the budget, add a negative
+# delta (or lower this number) to the new count in the same pull request, so freed room
+# cannot be spent again. Measure with: python3 scripts/core-size.py
 # +12 lines for the Agent-bound, one-use, short launch grant (A15-R slice 1);
 # main had already grown to 12,120 (+24 over 12,096) without a budget change
 # before this PR, recorded here so the budget matches reality.

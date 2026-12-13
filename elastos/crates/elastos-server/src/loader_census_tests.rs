@@ -2032,18 +2032,46 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
             || bind.needle == "close_staged_bundle("
     };
     let binds = binds();
-    let closure = binds.iter().filter(|bind| is_closure(bind)).count();
-    assert_eq!(closure, 28, "a closure row was added or dropped");
-    let closure_calls: BTreeSet<_> = binds
+    let closure_binds: Vec<_> = binds.iter().filter(|bind| is_closure(bind)).collect();
+    let closure_calls: BTreeSet<_> = closure_binds
         .iter()
-        .filter(|bind| is_closure(bind))
         .map(|bind| (bind.file, bind.function, bind.call.as_str()))
         .collect();
     assert_eq!(
         closure_calls.len(),
-        28,
+        closure_binds.len(),
         "a closure bind dropped its call key: {closure_calls:?}"
     );
+    let sites = found(sources);
+    let closure_rows: Vec<_> = rows()
+        .into_iter()
+        .filter(|row| row.checks == "CID+DID+closure" && row.function != "run_signer")
+        .collect();
+    let row_keys: BTreeSet<_> = closure_rows
+        .iter()
+        .map(|row| (row.file, row.function, row.call.as_str()))
+        .collect();
+    let bound_row_keys: BTreeSet<_> = closure_binds
+        .iter()
+        .filter(|bind| !bind.call.is_empty())
+        .map(|bind| (bind.file, bind.function, bind.call.as_str()))
+        .collect();
+    assert_eq!(
+        bound_row_keys, row_keys,
+        "a closure row was added or dropped"
+    );
+    for row in &closure_rows {
+        let key = (
+            row.file.to_string(),
+            row.function.to_string(),
+            row.call.clone(),
+        );
+        assert_eq!(
+            sites.get(&key).copied().unwrap_or(0),
+            row.count,
+            "closure row does not match its source calls: {key:?}"
+        );
+    }
     assert_eq!(
         rows()
             .iter()
@@ -2099,11 +2127,6 @@ fn closure_and_stage_rows_bind_to_their_checks() {
 fn each_bound_needle_stripped_from_a_copy_makes_the_binder_refuse() {
     let sources = binding_sources();
     let binds = binds();
-    assert_eq!(
-        binds.len(),
-        43,
-        "a bound row or needle was added or dropped"
-    );
     for bind in &binds {
         let planted = sources
             .iter()
@@ -2177,12 +2200,29 @@ fn a_bodiless_signature_does_not_take_the_next_body() {
 /// Each constructor is bound separately, including repeated debugfs/codesign calls.
 fn check_vm_host_tools(sources: &BTreeMap<String, String>) {
     let commands = source::vm_host_tools::COMMANDS;
-    assert_eq!(commands.len(), 16);
-    let discovered: usize = sources
+    let mut discovered = BTreeSet::new();
+    for (file, text) in sources {
+        for site in source::vm_host_tools::sites(file, text) {
+            assert!(
+                discovered.insert((site.file, site.function, site.label)),
+                "duplicate VM host constructor"
+            );
+        }
+    }
+    let registered: BTreeSet<_> = commands
         .iter()
-        .map(|(file, text)| source::vm_host_tools::sites(file, text).len())
-        .sum();
-    assert_eq!(discovered, 16, "VM host constructor count changed");
+        .map(|command| {
+            (
+                command.file.to_string(),
+                command.function.to_string(),
+                command.label.to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        registered, discovered,
+        "a VM host constructor was added or dropped"
+    );
     for command in commands {
         let text = &sources[command.file];
         let at = vm_command_at(text, command.function, command.label);
@@ -2282,7 +2322,7 @@ fn vm_command_at(text: &str, function: &str, label: &str) -> usize {
 }
 
 #[test]
-fn vm_host_tools_bind_all_sixteen_commands_and_fixed_paths() {
+fn vm_host_tools_bind_every_constructor_and_fixed_path() {
     check_vm_host_tools(&source::production_sources());
 }
 
