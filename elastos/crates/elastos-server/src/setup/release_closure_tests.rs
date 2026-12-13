@@ -5478,3 +5478,161 @@ async fn stored_stage_refuses_a_foreign_root_and_other_signer() {
         pending
     );
 }
+
+#[tokio::test]
+async fn stored_stage_refuses_a_different_explicit_cid() {
+    let decoy = tempfile::tempdir().unwrap();
+    fs::write(
+        decoy.path().join("capsule.json"),
+        serde_json::to_vec(&closure_manifest("dep", &[])).unwrap(),
+    )
+    .unwrap();
+    fs::write(decoy.path().join("payload.bin"), b"decoy-slot").unwrap();
+    let decoy_cid = crate::stage_cmd::bundle_cid(decoy.path()).unwrap();
+    let mut manifest = serde_json::json!({
+        "schema": "elastos.capsule/v1",
+        "name": "edge",
+        "version": "0.1.0",
+        "role": "provider",
+        "type": "native-provider",
+        "execution": "native-provider",
+        "runtime_abi": "elastos.provider-stdio/v1",
+        "entrypoint": "payload.bin",
+        "provides": "elastos://example/*",
+        "asks": [{"resource": "elastos://example/probe", "actions": ["read"]}],
+        "authority": {
+            "reason": "Serve the example fixture",
+            "capabilities": [{
+                "resource": "elastos://example/*",
+                "actions": ["read"],
+                "operations": ["get"]
+            }],
+            "audit_events": ["example.read"]
+        }
+    });
+    manifest["requires"] = serde_json::json!([{
+        "name": "dep",
+        "kind": "capsule",
+        "cid": decoy_cid
+    }]);
+    let dep = pack_manifest(&closure_manifest("dep", &[]), &[("payload.bin", b"dep")]);
+    let edge = pack_manifest(&manifest, &[("payload.bin", b"provider")]);
+    let (home, admission, _) = signed_closure_with_seed(
+        &[("dep".into(), dep.clone()), ("edge".into(), edge.clone())],
+        &[],
+        &[],
+        Some([71; 32]),
+    );
+    install_row(&home, &admission, "dep", &dep, true).await;
+    let pins = admission.pins.as_ref().unwrap();
+    let resolved = pins.resolve("edge", false).unwrap();
+    let row = admission.row("edge", resolved.info()).unwrap();
+    let record = pins.record(&row).unwrap();
+    let dep_row = pins.resolve("dep", false).unwrap();
+    let signed_dep_cid = pins.record(&dep_row).unwrap().bundle_cid.clone();
+    assert_ne!(signed_dep_cid, decoy_cid);
+    let (_archive, extracted) = crate::release_closure::unpack(&edge, &row).unwrap();
+    super::write_recorded_receipts(&row, &extracted, Some(pins)).unwrap();
+    let source = tempfile::tempdir().unwrap();
+    copy_dir_recursive(&extracted, source.path()).unwrap();
+    let cid = crate::stage_cmd::bundle_cid(source.path()).unwrap();
+    assert_eq!(cid, record.bundle_cid);
+    let parsed: elastos_bundle_identity::LabCid = decoy_cid.parse().unwrap();
+    let slot = crate::bundle_admission::bundle_slot(&home.data, &parsed);
+    copy_dir_recursive(decoy.path(), &slot).unwrap();
+    let before = fs::read(slot.join("payload.bin")).unwrap();
+    fs::write(
+        crate::bundle_admission::bundle_signature_path(&home.data, &parsed),
+        crate::bundle_admission::tests::signed(&decoy_cid, &fixture_key(&home.data)),
+    )
+    .unwrap();
+    let signature = sign_outside(&home.data, "edge.sig.json", &cid, &fixture_key(&home.data));
+    let (runtime, _hold) = runtime_on(&home.data, &[]).await;
+    let error =
+        crate::stage_cmd::stage_bundle(&runtime, &home.data, source.path(), &signature).await;
+    assert!(error.is_err(), "explicit cid staged");
+    let error = error.unwrap_err();
+    assert_eq!(error.code(), "bundle_requirement_mismatch", "{error}");
+    let text = error.to_string();
+    assert!(text.contains("explicit CID"), "{text}");
+    assert!(text.contains("differs"), "{text}");
+    assert!(text.contains(&decoy_cid), "{text}");
+    assert!(text.contains(&signed_dep_cid), "{text}");
+    assert!(!text.contains("called"), "{text}");
+    assert_eq!(fs::read(slot.join("payload.bin")).unwrap(), before);
+}
+
+#[tokio::test]
+async fn stored_stage_registers_a_named_provider() {
+    let dep = pack_manifest(&closure_manifest("dep", &[]), &[("payload.bin", b"dep")]);
+    let mut manifest = serde_json::json!({
+        "schema": "elastos.capsule/v1",
+        "name": "edge",
+        "version": "0.1.0",
+        "role": "provider",
+        "type": "native-provider",
+        "execution": "native-provider",
+        "runtime_abi": "elastos.provider-stdio/v1",
+        "entrypoint": "payload.bin",
+        "provides": "elastos://example/*",
+        "asks": [{"resource": "elastos://example/probe", "actions": ["read"]}],
+        "authority": {
+            "reason": "Serve the example fixture",
+            "capabilities": [{
+                "resource": "elastos://example/*",
+                "actions": ["read"],
+                "operations": ["get"]
+            }],
+            "audit_events": ["example.read"]
+        }
+    });
+    manifest["requires"] = serde_json::json!([{
+        "name": "dep",
+        "kind": "capsule"
+    }]);
+    let edge = pack_manifest(&manifest, &[("payload.bin", b"provider")]);
+    let (home, admission, _) = signed_closure_with_seed(
+        &[("dep".into(), dep.clone()), ("edge".into(), edge.clone())],
+        &[],
+        &[],
+        Some([71; 32]),
+    );
+    install_row(&home, &admission, "dep", &dep, true).await;
+    let pins = admission.pins.as_ref().unwrap();
+    let resolved = pins.resolve("edge", false).unwrap();
+    let row = admission.row("edge", resolved.info()).unwrap();
+    let record = pins.record(&row).unwrap();
+    let (_archive, extracted) = crate::release_closure::unpack(&edge, &row).unwrap();
+    super::write_recorded_receipts(&row, &extracted, Some(pins)).unwrap();
+    let source = tempfile::tempdir().unwrap();
+    copy_dir_recursive(&extracted, source.path()).unwrap();
+    let cid = crate::stage_cmd::bundle_cid(source.path()).unwrap();
+    assert_eq!(cid, record.bundle_cid);
+    let parsed: elastos_bundle_identity::LabCid = cid.parse().unwrap();
+    assert!(
+        fs::symlink_metadata(crate::bundle_admission::bundle_slot(&home.data, &parsed)).is_err()
+    );
+    let signature = sign_outside(&home.data, "edge.sig.json", &cid, &fixture_key(&home.data));
+    let (runtime, _hold) = runtime_on(&home.data, &[]).await;
+    let staged =
+        crate::stage_cmd::stage_bundle(&runtime, &home.data, source.path(), &signature).await;
+    assert!(staged.is_ok(), "{}", staged.as_ref().unwrap_err());
+    let staged = staged.unwrap();
+    assert!(staged.files_written);
+    assert_eq!(staged.cid, cid);
+    assert_eq!(staged.signer_did, record.signer_did);
+    let slot = crate::bundle_admission::bundle_slot(&home.data, &parsed);
+    assert_eq!(tree_snapshot(&slot), tree_snapshot(source.path()));
+    assert_eq!(
+        fs::read(crate::bundle_admission::bundle_signature_path(
+            &home.data, &parsed
+        ))
+        .unwrap(),
+        fs::read(&signature).unwrap()
+    );
+    let pending = crate::provider_install::pending(&home.data).unwrap();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending[0].bundle_cid, cid);
+    assert_eq!(pending[0].publisher_did, record.signer_did);
+    assert_eq!(pending[0].scheme, "example");
+}

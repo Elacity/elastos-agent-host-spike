@@ -24,8 +24,8 @@ use elastos_bundle_identity::{
 };
 use elastos_common::{
     CapsuleExecution, CapsuleManifest, CapsuleRole, CapsuleRuntimeAbi, CapsuleType, ManifestAsk,
-    PinnedManifest, PinnedManifestError, ProviderAuthority, ELASTOS_BUS_V1_CONTRACT,
-    ELASTOS_BUS_V2_CONTRACT,
+    PinnedManifest, PinnedManifestError, ProviderAuthority, RequirementKind,
+    ELASTOS_BUS_V1_CONTRACT, ELASTOS_BUS_V2_CONTRACT,
 };
 use elastos_runtime::capability::ResourceId;
 use elastos_runtime::signature::SignatureVerifier;
@@ -132,6 +132,10 @@ pub enum BundleRefusal {
     /// The bundle staged under a pin is called something else than the
     /// requirement that pins it. The text is the name the bundle carries.
     RequirementMismatch(String),
+    /// An explicit requirement CID is not the signed release row's bundle
+    /// CID. The dependency has not been walked. The code stays
+    /// `bundle_requirement_mismatch`.
+    ExplicitCidDiffers { explicit: String, signed: String },
     /// An ask covers a whole scheme. The text is the ask's resource.
     AskTooWide(String),
     /// A content manifest holds a field that passive content does not. The
@@ -191,7 +195,9 @@ impl BundleRefusal {
             BundleRefusal::StartFailed(_) => "bundle_start_failed",
             BundleRefusal::RequirementNameInvalid(_) => "bundle_requirement_name_invalid",
             BundleRefusal::RequirementUnpinned(_) => "bundle_requirement_unpinned",
-            BundleRefusal::RequirementMismatch(_) => "bundle_requirement_mismatch",
+            BundleRefusal::RequirementMismatch(_) | BundleRefusal::ExplicitCidDiffers { .. } => {
+                "bundle_requirement_mismatch"
+            }
             BundleRefusal::AskTooWide(_) => "bundle_ask_too_wide",
             BundleRefusal::ContentNotPassive(_) => "bundle_content_not_passive",
             BundleRefusal::ContentRequiresInvalid(_) => "bundle_content_requires_invalid",
@@ -256,6 +262,10 @@ impl fmt::Display for BundleRefusal {
                     "{code}: the bundle staged under the pin is called {found:?}"
                 )
             }
+            BundleRefusal::ExplicitCidDiffers { explicit, signed } => write!(
+                f,
+                "{code}: the explicit CID {explicit} differs from the signed release CID {signed}"
+            ),
             BundleRefusal::AskTooWide(resource) => {
                 write!(f, "{code}: the ask for {resource:?} covers a whole scheme")
             }
@@ -1074,7 +1084,7 @@ async fn admit_stored_bundle(
             None => return Err(not_a_release_row(name)),
         };
     admit_module_record(bundle, &accepted.signer_did)?;
-    let provider = admit_staged_provider(bundle)?;
+    let provider = admit_staged_release_provider(bundle, pins)?;
     let manifest = bundle
         .entry(MANIFEST_FILE)
         .ok_or_else(|| walk_refusal(Refusal::NoManifest))?
@@ -1176,14 +1186,32 @@ pub(crate) async fn admit_pinned_closure(
 pub(crate) fn admit_staged_provider(
     bundle: &CheckedBundle,
 ) -> Result<Option<AdmittedBundle>, BundleRefusal> {
+    admit_staged_provider_in(
+        bundle,
+        ManifestRelease::Standalone(std::marker::PhantomData),
+    )
+}
+
+fn admit_staged_provider_in(
+    bundle: &CheckedBundle,
+    release: ManifestRelease<'_>,
+) -> Result<Option<AdmittedBundle>, BundleRefusal> {
     if bundle.manifest_role() != "provider" {
         return Ok(None);
     }
-    let admitted = admit_bundle_manifest(bundle)?;
+    let admitted = admit_bundle_manifest_in(bundle, release)?;
     if admitted.kind != BundleKind::Provider {
         return Err(misplaced(admitted.kind, Some(BundleKind::Provider)));
     }
     Ok(Some(admitted))
+}
+
+#[cfg(unix)]
+pub(crate) fn admit_staged_release_provider(
+    bundle: &CheckedBundle,
+    pins: &crate::capsule_record::ReleasePins,
+) -> Result<Option<AdmittedBundle>, BundleRefusal> {
+    admit_staged_provider_in(bundle, ManifestRelease::Member(pins))
 }
 
 /// Bundle path of the module record.
@@ -1943,6 +1971,22 @@ pub(crate) fn ordinary_manifest(bytes: &[u8]) -> Result<CapsuleManifest, serde_j
 /// bytes once, with that same reader, for the bundle's name and the form of
 /// its pins: see `Runtime::run_by_bundle`'s per-bundle checks.)
 pub fn admit_bundle_manifest(bundle: &CheckedBundle) -> Result<AdmittedBundle, BundleRefusal> {
+    admit_bundle_manifest_in(
+        bundle,
+        ManifestRelease::Standalone(std::marker::PhantomData),
+    )
+}
+
+enum ManifestRelease<'a> {
+    Standalone(std::marker::PhantomData<&'a ()>),
+    #[cfg(unix)]
+    Member(&'a crate::capsule_record::ReleasePins),
+}
+
+fn admit_bundle_manifest_in(
+    bundle: &CheckedBundle,
+    release: ManifestRelease<'_>,
+) -> Result<AdmittedBundle, BundleRefusal> {
     let invalid = BundleRefusal::ManifestInvalid;
     let bytes = bundle
         .entry(MANIFEST_FILE)
@@ -2072,8 +2116,13 @@ pub fn admit_bundle_manifest(bundle: &CheckedBundle) -> Result<AdmittedBundle, B
     if let Some(odd) = manifest.requires.iter().find(|it| !plain(&it.name)) {
         return Err(BundleRefusal::RequirementNameInvalid(odd.name.clone()));
     }
+    let external_outside = release_keeps_external_outside_edges(&release);
+    let pins = manifest_edges(&manifest, kind, &pins, &release)?;
     let pinned = |name: &str| pins.iter().any(|(pin, _)| pin == name);
-    if let Some(loose) = manifest.requires.iter().find(|it| !pinned(&it.name)) {
+    if let Some(loose) = manifest.requires.iter().find(|requirement| {
+        !(pinned(&requirement.name)
+            || external_outside && requirement.kind == RequirementKind::External)
+    }) {
         return Err(BundleRefusal::RequirementUnpinned(loose.name.clone()));
     }
     let walked = bundle.entries().iter();
@@ -2104,6 +2153,73 @@ pub fn admit_bundle_manifest(bundle: &CheckedBundle) -> Result<AdmittedBundle, B
         files,
         pins,
     })
+}
+
+fn release_keeps_external_outside_edges(release: &ManifestRelease<'_>) -> bool {
+    match release {
+        ManifestRelease::Standalone(_) => false,
+        #[cfg(unix)]
+        ManifestRelease::Member(_) => true,
+    }
+}
+
+fn manifest_edges(
+    manifest: &CapsuleManifest,
+    kind: BundleKind,
+    parsed: &[(String, String)],
+    release: &ManifestRelease<'_>,
+) -> Result<Vec<(String, String)>, BundleRefusal> {
+    match release {
+        ManifestRelease::Standalone(_) => Ok(parsed.to_vec()),
+        #[cfg(unix)]
+        ManifestRelease::Member(pins) => release_member_edges(manifest, kind, parsed, pins),
+    }
+}
+
+#[cfg(unix)]
+fn release_member_edges(
+    manifest: &CapsuleManifest,
+    kind: BundleKind,
+    parsed: &[(String, String)],
+    pins: &crate::capsule_record::ReleasePins,
+) -> Result<Vec<(String, String)>, BundleRefusal> {
+    let external = manifest
+        .requires
+        .iter()
+        .any(|requirement| requirement.kind == RequirementKind::External);
+    if external && matches!(kind, BundleKind::Page | BundleKind::Program) {
+        return Err(BundleRefusal::MemberKindRefused(
+            "an external row cannot satisfy a page or core edge".into(),
+        ));
+    }
+    let mut edges = Vec::new();
+    for requirement in &manifest.requires {
+        let is_external = requirement.kind == RequirementKind::External;
+        let row = pins
+            .resolve(&requirement.name, is_external)
+            .map_err(|error| release_refusal(&requirement.name, &error))?;
+        let explicit = parsed
+            .iter()
+            .find_map(|(name, cid)| (name == &requirement.name).then_some(cid.as_str()));
+        if is_external {
+            let host = row.info().cid.as_deref().unwrap_or("");
+            if host.is_empty() || explicit.is_some_and(|cid| cid != host) {
+                return Err(BundleRefusal::RequirementMismatch(requirement.name.clone()));
+            }
+            continue;
+        }
+        let record = pins
+            .record(&row)
+            .map_err(|error| release_refusal(&requirement.name, &error))?;
+        if let Some(explicit_cid) = explicit.filter(|cid| *cid != record.bundle_cid) {
+            return Err(BundleRefusal::ExplicitCidDiffers {
+                explicit: explicit_cid.to_owned(),
+                signed: record.bundle_cid.clone(),
+            });
+        }
+        edges.push((requirement.name.clone(), record.bundle_cid.clone()));
+    }
+    Ok(edges)
 }
 
 /// The path rules of `ResourceId::normalize` (elastos-runtime
