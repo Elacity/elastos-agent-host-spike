@@ -61,9 +61,10 @@ pub(super) fn run(
     protocol: bus::Protocol,
     output: io::Stdout,
 ) -> io::Result<()> {
-    let calls = version == 1 && matches!(protocol, bus::Protocol::Bus(_));
+    let calls = matches!(protocol, bus::Protocol::Bus(_));
     let channel = Arc::new(Mutex::new(bus::Channel {
         protocol,
+        port: Default::default(),
         stopped: false,
         assembling: false,
     }));
@@ -71,9 +72,9 @@ pub(super) fn run(
     let mut stop = WorkerStop::default();
     if calls {
         let writer = send.clone();
-        stop.port = Some(Arc::new(WorkerPort::new(move |call| {
-            writer(Outbound::Call(call))
-        })));
+        let port = Arc::new(WorkerPort::new(move |call| writer(Outbound::Call(call))));
+        channel.lock().expect("worker protocol").port = Arc::downgrade(&port);
+        stop.port = Some(port);
     }
     let stop = Arc::new(stop);
     let reader = stop.clone();

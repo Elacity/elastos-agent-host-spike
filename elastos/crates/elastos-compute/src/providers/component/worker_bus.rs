@@ -1,14 +1,18 @@
-//! One synchronous v1 caller. BusSession owns IDs and checks the reply method.
+//! Synchronous v1 and bounded v2 calls. BusSession owns IDs and checks the reply method.
 use super::elastos::bus::types::{BusError, IdentityContext};
 use super::{bus_error, ComponentState, Instant, Mutex, OnceLock, Ordering, Trap};
 use elastos_common::worker_load::bus::{Call, Code, Reply};
 use std::io;
-use tokio::sync::oneshot;
+mod v2;
+
+type Waiter = Box<dyn FnOnce(Reply) + Send>;
 
 enum Slot {
     Starting,
-    Ready,
-    Waiting(oneshot::Sender<Reply>),
+    Ready {
+        sending: Option<Waiter>,
+        pending: super::HashMap<u64, Waiter>,
+    },
     Closed,
 }
 
@@ -30,7 +34,10 @@ impl WorkerPort {
     pub(super) fn open(&self) {
         let mut slot = self.slot.lock().expect("worker port");
         if matches!(*slot, Slot::Starting) {
-            *slot = Slot::Ready;
+            *slot = Slot::Ready {
+                sending: None,
+                pending: Default::default(),
+            };
         }
     }
 
@@ -38,29 +45,50 @@ impl WorkerPort {
         *self.slot.lock().expect("worker port") = Slot::Closed;
     }
 
-    pub fn complete(&self, reply: Reply) -> io::Result<()> {
+    // The writer binds the staged waiter under the protocol lock before
+    // writing any bytes. Only BusSession assigns IDs.
+    pub fn bind(&self, id: u64) -> io::Result<()> {
         let mut slot = self.slot.lock().expect("worker port");
-        let Slot::Waiting(tx) = std::mem::replace(&mut *slot, Slot::Ready) else {
-            *slot = Slot::Closed;
-            return Err(io::ErrorKind::InvalidData.into());
-        };
-        tx.send(reply).map_err(|_| io::ErrorKind::BrokenPipe.into())
+        if let Slot::Ready { sending, pending } = &mut *slot {
+            let waiter = sending.take().ok_or(io::ErrorKind::InvalidData)?;
+            if pending.insert(id, waiter).is_none() {
+                return Ok(());
+            }
+        }
+        Err(io::ErrorKind::InvalidData.into())
+    }
+
+    pub fn complete(&self, id: u64, reply: Reply) -> io::Result<()> {
+        let mut slot = self.slot.lock().expect("worker port");
+        if let Slot::Ready { pending, .. } = &mut *slot {
+            pending.remove(&id).ok_or(io::ErrorKind::InvalidData)?(reply);
+            return Ok(());
+        }
+        Err(io::ErrorKind::InvalidData.into())
+    }
+
+    fn submit(&self, call: Call, waiter: Waiter) -> bool {
+        {
+            let mut slot = self.slot.lock().expect("worker port");
+            let Slot::Ready { sending, pending } = &mut *slot else {
+                return false;
+            };
+            if sending.is_some() || pending.len() >= 4 {
+                return false;
+            }
+            *sending = Some(waiter);
+        }
+        (self.send)(call)
     }
 
     fn call(&self, call: Call) -> Option<Reply> {
-        let (tx, rx) = oneshot::channel();
-        {
-            let mut slot = self.slot.lock().expect("worker port");
-            if !matches!(*slot, Slot::Ready) {
-                return None;
-            }
-            *slot = Slot::Waiting(tx);
-        }
-        // The flush has a deadline. An owner decision can take arbitrarily long.
-        if !(self.send)(call) {
+        // Metadata can run inside Tokio. Only the independent reader wakes us.
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let deliver = Box::new(move |reply| drop(tx.send(reply)));
+        if !self.submit(call, deliver) {
             return None;
         }
-        rx.blocking_recv().ok()
+        rx.recv().ok()
     }
 }
 
@@ -109,21 +137,24 @@ impl ComponentState {
                 capsule,
                 session,
                 device,
-                ..
-            }) => IdentityContext {
-                principal,
-                capsule,
-                session,
-                device,
-            },
+                cid,
+            }) => {
+                self.launch.cid = cid;
+                IdentityContext {
+                    principal,
+                    capsule,
+                    session,
+                    device,
+                }
+            }
             _ => return Err(wasmtime::Error::msg("worker identity unavailable")),
         };
         Ok(port.identity.get_or_init(|| identity).clone())
     }
 }
 
-#[test]
-fn worker_identity_opens_at_ready_and_reads_once() {
+#[tokio::test]
+async fn worker_identity_opens_at_ready_and_reads_once() {
     use super::elastos::bus::identity::Host;
     use std::sync::{Arc, Weak};
     let port = Arc::new_cyclic(|weak: &Weak<WorkerPort>| {
@@ -132,20 +163,28 @@ fn worker_identity_opens_at_ready_and_reads_once() {
             let port = weak.upgrade().unwrap();
             assert_eq!(call, Call::Context {});
             assert!(port.identity.get().is_none());
-            port.complete(Reply::Context {
+            port.bind(1).unwrap();
+            let reply = Reply::Context {
                 principal: None,
                 capsule: "guest".into(),
                 session: "live".into(),
-                device: None,
-                cid: None,
-            })
-            .is_ok()
+                device: Some("phone".into()),
+                cid: Some("admitted".into()),
+            };
+            std::thread::spawn(move || port.complete(1, reply).unwrap());
+            true
         })
     });
     let mut state = ComponentState::new(None, String::new(), None);
     state.port = Some(port.clone());
     assert!(state.context().is_err());
     port.open();
+    use super::v2::elastos::bus::{identity, runtime};
+    let info = runtime::Host::info(&mut state).unwrap();
+    assert_eq!(info.capsule_cid.as_deref(), Some("admitted"));
+    let view = identity::Host::context(&mut state).unwrap();
+    assert_eq!(view.device.as_deref(), Some("phone"));
+    assert_eq!(view.session, "live");
     assert_eq!(state.context().unwrap().session, "live");
     assert_eq!(state.context().unwrap().capsule, "guest");
 }

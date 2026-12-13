@@ -16,6 +16,7 @@ pub(super) enum Protocol {
 
 pub(super) struct Channel {
     pub protocol: Protocol,
+    pub port: std::sync::Weak<elastos_compute::providers::WorkerPort>,
     pub stopped: bool,
     pub assembling: bool,
 }
@@ -31,13 +32,13 @@ impl Channel {
                     self.assembling = true;
                     return Ok(());
                 }
-                Some(Message::Data(_, Payload::Reply(reply))) => {
+                Some(Message::Data(id, Payload::Reply(reply))) => {
                     self.assembling = false;
                     return stop
                         .port
                         .as_ref()
                         .ok_or(io::ErrorKind::InvalidData)?
-                        .complete(reply);
+                        .complete(id, reply);
                 }
                 Some(Message::Stop) => (),
                 Some(Message::Data(_, Payload::Event(bytes))) => {
@@ -104,7 +105,13 @@ fn write_loop(
                 seq += 1;
             }
             Protocol::Bus(session) => {
-                session.send(&mut frame, event).map_err(wire_error)?;
+                if let Some(id) = session.send(&mut frame, event).map_err(wire_error)? {
+                    state
+                        .port
+                        .upgrade()
+                        .ok_or(io::ErrorKind::BrokenPipe)?
+                        .bind(id)?;
+                }
             }
         }
         drop(state);
