@@ -2974,3 +2974,245 @@ pub(super) mod did {
         }
     }
 }
+
+pub(super) mod carrier {
+    use super::*;
+    use elastos_server::carrier::{did_to_public_key, CarrierRuntimeService};
+    use std::{
+        cell::RefCell,
+        net::{SocketAddr, UdpSocket},
+        os::fd::AsFd,
+    };
+    use tokio::time::timeout;
+
+    const PROBE: &str = "server_infra::managed_tests::carrier::home_carrier_probe";
+    pub(in crate::server_infra) const RESTORE: &str = "ELASTOS_TEST_RESTORE_HOME_CARRIER";
+
+    #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    struct Owner {
+        pid: u32,
+        sockets: Vec<SocketAddr>,
+        endpoint: String,
+        peer_did: String,
+        invoker: bool,
+        gossip: usize,
+    }
+
+    thread_local! {
+        static LISTENER: RefCell<Option<Owner>> = const { RefCell::new(None) };
+    }
+
+    pub(in crate::server_infra) async fn observe(
+        service: &CarrierRuntimeService,
+        registry: &ProviderRegistry,
+    ) {
+        let endpoint = service.endpoint().unwrap();
+        let reply = registry
+            .send_raw("peer", &serde_json::json!({"op":"init"}))
+            .await
+            .unwrap();
+        let owner = Owner {
+            peer_did: reply["data"]["node_id"].as_str().unwrap().to_owned(),
+            pid: std::process::id(),
+            sockets: endpoint.bound_sockets(),
+            endpoint: endpoint.id().to_string(),
+            invoker: registry.carrier_invoker_registered().await,
+            gossip: registry
+                .sub_provider_schemes()
+                .await
+                .iter()
+                .filter(|s| *s == "peer")
+                .count(),
+        };
+        assert!(LISTENER.replace(Some(owner)).is_none());
+    }
+
+    pub(in crate::server_infra) async fn wait_for_release(bound: SocketAddr) {
+        if let Some(owner) = LISTENER.take() {
+            assert_eq!(owner.sockets, [bound]);
+        }
+        timeout(LIMIT, async {
+            loop {
+                match UdpSocket::bind(bound) {
+                    Ok(_) => return,
+                    Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    Err(e) => panic!("listener release: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("listener retired");
+    }
+
+    // On S12 both runs resolve to these methods. Keep the actual inline
+    // Home start (server_infra.rs:2534-2556) as the control and falsifier.
+    pub(in crate::server_infra) trait LegacyHome {
+        async fn follow_carrier(&self, home: Peer) -> anyhow::Result<Option<String>>;
+    }
+
+    impl LegacyHome for Endpoint {
+        async fn follow_carrier(&self, _: Peer) -> anyhow::Result<Option<String>> {
+            let infra = super::super::setup_control_plane_infrastructure().await?;
+            let mut service = infra.carrier_service.unwrap();
+            observe(&service, &infra.provider_registry).await;
+            if let Some(mut collaboration) = infra.collaboration_service {
+                collaboration.shutdown().await?;
+            }
+            service.shutdown().await?;
+            Ok(None)
+        }
+    }
+
+    trait LegacyRuntime {
+        async fn serve_carrier(
+            self,
+            registry: Arc<ProviderRegistry>,
+            content: Option<&elastos_server::content::ContentProvider>,
+        ) -> anyhow::Result<()>;
+    }
+
+    impl LegacyRuntime for ManagedStartup {
+        async fn serve_carrier(
+            self,
+            _: Arc<ProviderRegistry>,
+            _: Option<&elastos_server::content::ContentProvider>,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn home_carrier_probe() {
+        if std::env::var_os("ELASTOS_TEST_MANAGED_HOME").is_none() {
+            return;
+        }
+        let root = std::env::current_dir().unwrap();
+        super::super::set_startup_data_dir(Some(root.clone()));
+        let channel = Endpoint {
+            peer: RUNTIME,
+            stream: UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned().unwrap()),
+        };
+        let result = if root.join("legacy").exists() {
+            LegacyHome::follow_carrier(&channel, HOME).await
+        } else {
+            channel.follow_carrier(HOME).await
+        };
+        let report = (LISTENER.take(), result.map_err(|e| format!("{e:#}")));
+        fs::write("observed", serde_json::to_vec(&report).unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn carrier_listener_owner() {
+        ownership("127.0.0.1:0".parse().unwrap(), false).await;
+    }
+
+    #[tokio::test]
+    async fn carrier_listener_owner_on_bind_failure() {
+        // Exercise a refused loopback bind even in a network-denied test runner.
+        // The separate positive control always requires a real listener.
+        let held = UdpSocket::bind("127.0.0.1:0");
+        let addr = match &held {
+            Ok(socket) => socket.local_addr().unwrap(),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                "127.0.0.1:0".parse().unwrap()
+            }
+            Err(e) => panic!("{e}"),
+        };
+        ownership(addr, true).await;
+    }
+
+    async fn ownership(addr: SocketAddr, refused: bool) {
+        for control in [true, false] {
+            let runtime = tempfile::tempdir().unwrap();
+            let home = tempfile::tempdir().unwrap();
+            let root = runtime.path().canonicalize().unwrap();
+            let base = home.path().canonicalize().unwrap();
+            let (_, did) = elastos_identity::load_or_create_did(&root).unwrap();
+            // Home has only its unrelated, readable identity. Its old start
+            // can succeed, but cannot authenticate as the installed peer.
+            let (_, local) = elastos_identity::load_or_create_did(&base).unwrap();
+            assert_ne!(local, did);
+            for path in [&root, &base] {
+                fs::write(
+                    path.join("config.toml"),
+                    format!("carrier_bind_addr = \"{addr}\"\n"),
+                )
+                .unwrap();
+            }
+            if control {
+                fs::write(base.join("legacy"), []).unwrap();
+            }
+            let (stream, peer) = UnixStream::pair().unwrap();
+            let startup = admit(&root, &did, stream).unwrap();
+            let mut command = home_command(&base, peer, PROBE);
+            if !control && std::env::var_os(RESTORE).is_some() {
+                command.env(RESTORE, "1");
+            }
+            let child = command.env("ELASTOS_CARRIER_MDNS", "0").spawn().unwrap();
+            // Command retains the child's stdin. Release that copy so Runtime
+            // sees EOF as soon as the Home process exits.
+            drop(command);
+            let pid = child.id();
+            let registry = Arc::new(ProviderRegistry::new());
+            let served = if control {
+                LegacyRuntime::serve_carrier(startup, registry, None).await
+            } else {
+                timeout(LIMIT, startup.serve_carrier(registry, None))
+                    .await
+                    .unwrap()
+            };
+            wait_child(child);
+            let (observed, reply): (Option<Owner>, Result<Option<String>, String>) =
+                serde_json::from_slice(&fs::read(base.join("observed")).unwrap()).unwrap();
+            let actual = LISTENER.take();
+            if refused {
+                let bind = format!("Failed to bind requested Carrier address {addr}");
+                let home_error = reply.unwrap_err();
+                let runtime_error = served.err().map(|e| format!("{e:#}")).unwrap_or_default();
+                eprintln!(
+                    "Home {pid}: {home_error}, Runtime {}: {runtime_error}",
+                    std::process::id()
+                );
+                assert_eq!(
+                    home_error.contains(&bind),
+                    control,
+                    "Home attempted the configured bind"
+                );
+                assert_eq!(runtime_error.contains(&bind), !control);
+                assert!(actual.is_none() && observed.is_none());
+                continue;
+            }
+            if !control {
+                assert_eq!(observed, None, "Home started Carrier");
+            }
+            served.unwrap();
+            let reply = reply.unwrap();
+            eprintln!("Home {observed:?}, Runtime {actual:?}");
+            let sockets = &observed.as_ref().or(actual.as_ref()).unwrap().sockets;
+            assert_eq!(sockets.len(), 1);
+            let bound = sockets[0];
+            assert_eq!(bound.ip(), addr.ip());
+            assert_ne!(bound.port(), 0);
+            let expected = Owner {
+                peer_did: if control { local.clone() } else { did.clone() },
+                pid: if control { pid } else { std::process::id() },
+                sockets: vec![bound],
+                endpoint: did_to_public_key(if control { &local } else { &did })
+                    .unwrap()
+                    .to_string(),
+                invoker: true,
+                gossip: 1,
+            };
+            if control {
+                assert_eq!(observed, Some(expected));
+                assert_eq!(actual, None);
+            } else {
+                assert_eq!(actual, Some(expected));
+                assert_eq!(reply, Some(did));
+            }
+            wait_for_release(bound).await;
+        }
+    }
+}

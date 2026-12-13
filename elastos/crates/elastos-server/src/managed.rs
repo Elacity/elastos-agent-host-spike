@@ -285,3 +285,24 @@ pub enum DidCall {
         name: String,
     },
 }
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum CarrierOpen {
+    Carrier { home: Peer },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CarrierEvent {
+    pub runtime: Peer,
+    pub status: CarrierStatus,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum CarrierStatus {
+    Online { did: String },
+    Unavailable,
+    Failed,
+}

@@ -14,8 +14,10 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+mod carrier;
 mod chain;
 mod did;
+mod events;
 mod issuer;
 mod localhost;
 mod proxy;
