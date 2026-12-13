@@ -334,6 +334,8 @@ impl crate::collaboration_startup::CollaborationRuntimeService {
 pub fn change_fixture_membership(
     service: &crate::collaboration_startup::CollaborationRuntimeService,
     joined: bool,
-) -> Result<()> {
-    service.chat_product_port().set_community_joined(joined)
+) -> Result<String> {
+    let port = service.chat_product_port();
+    port.set_community_joined(joined)?;
+    Ok(port.local_device_did())
 }

@@ -70,14 +70,7 @@ impl Endpoint {
             anyhow::bail!("Community subscription unavailable");
         };
         #[cfg(all(test, debug_assertions))]
-        {
-            use super::super::managed_tests::collaboration::{legacy, RESTORE};
-            if std::env::var_os(RESTORE).is_some()
-                && std::env::var_os("ELASTOS_TEST_MANAGED_HOME").is_some()
-            {
-                legacy(&std::env::current_dir()?).await;
-            }
-        }
+        super::super::managed_tests::collaboration::restore_home_handoff().await;
         Ok(Subscription {
             channel: Some(channel),
             runtime: self.peer,

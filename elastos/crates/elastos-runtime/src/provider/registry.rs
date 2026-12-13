@@ -1056,6 +1056,11 @@ impl ProviderRegistry {
         *self.carrier_invoker.write().await = Some(invoker);
     }
 
+    /// Stop new Carrier calls before the owning Runtime closes its endpoint.
+    pub async fn clear_carrier_invoker(&self) {
+        *self.carrier_invoker.write().await = None;
+    }
+
     pub async fn remember_carrier_peer_ticket(
         &self,
         peer_did: &str,
