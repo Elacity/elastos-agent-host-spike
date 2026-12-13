@@ -315,4 +315,5 @@
 # +11: CORE-3 admitted Load lets the Linux worker set only O_NONBLOCK on stdin. Measured 18197 -> 18208 with python3 scripts/core-size.py on the merged tree.
 # +14: CORE-3 test hooks record worker transfers and signal loss through the owned fork.
 # +6: CORE-3 sends Stop escalation through the owned fork and records transfers across the blocking pool.
+# +0: CORE-3 Bus records and assembly live in elastos-common. scripts/core-size.py measures 18228.
 18228

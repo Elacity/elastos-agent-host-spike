@@ -10,6 +10,8 @@ use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 use thiserror::Error;
 
+pub mod bus;
+
 pub const MAX_FRAME_BODY: usize = 64 * 1024;
 pub const MAX_CHUNK_BYTES: usize = 32 * 1024;
 pub const MAX_TOTAL_BYTES: u64 = 8 * 1024 * 1024;
@@ -83,6 +85,8 @@ pub fn write_frame(output: &mut impl Write, body: &[u8]) -> Result<(), WireError
 /// Screen JSON before building the value. Duplicate keys are compared after
 /// JSON unescaping, within each object. The root value starts at depth one.
 fn screen_json(body: &[u8]) -> Result<(), WireError> {
+    // Require UTF-8 even where a JSON visitor could skip a string.
+    std::str::from_utf8(body).map_err(|_| WireError::Field("UTF-8"))?;
     let mut decoder = serde_json::Deserializer::from_slice(body);
     Scan(1).deserialize(&mut decoder)?;
     decoder.end()?;
@@ -153,19 +157,20 @@ impl<'de> Visitor<'de> for Scan {
 
 const COMMON_FIELDS: &[&str] = &["v", "op", "activation", "generation", "seq", "total"];
 
-/// Return a screened record. Base64 decoding, stream sequencing and custody
-/// belong to the caller, rather than to the framing layer.
+/// Return a screened record. Callers own stream sequencing and custody.
 pub fn screen_body(body: &[u8]) -> Result<Value, WireError> {
+    Ok(screen_record(body)?.0)
+}
+
+fn screen_record(body: &[u8]) -> Result<(Value, Option<bus::Part>), WireError> {
     check_length(body.len())?;
-    // serde_json can skip decoding certain strings during a scan. Make the
-    // UTF-8 requirement independent of that implementation detail.
-    std::str::from_utf8(body).map_err(|_| WireError::Field("UTF-8"))?;
     screen_json(body)?;
     let value: Value = serde_json::from_slice(body)?;
     let fields = value.as_object().ok_or(WireError::Field("record"))?;
     let op = string(fields, "op")?;
     let specific: &[&str] = match op {
         "load" => &["index", "chunk", "admitted"],
+        "call" | "reply" | "event" => &["digest", "id", "index", "size", "chunk"],
         "loaded" | "stop" | "guest_ready" => &["digest"],
         "run" => &["digest", "bus"],
         "ended" => &["digest", "outcome"],
@@ -198,6 +203,11 @@ pub fn screen_body(body: &[u8]) -> Result<Value, WireError> {
     }
 
     match op {
+        "call" | "reply" | "event" => {
+            check_digest(fields)?;
+            let part = bus::screen(fields, body.len())?;
+            return Ok((value, Some(part)));
+        }
         "load" => {
             let index = number(fields, "index")?;
             let chunk = string(fields, "chunk")?;
@@ -244,7 +254,7 @@ pub fn screen_body(body: &[u8]) -> Result<Value, WireError> {
             }
         }
     }
-    Ok(value)
+    Ok((value, None))
 }
 
 fn number(fields: &Map<String, Value>, key: &'static str) -> Result<u64, WireError> {
@@ -580,6 +590,28 @@ mod tests {
                 read_frame(&mut bytes),
                 Err(WireError::Io(err)) if err.kind() == io::ErrorKind::UnexpectedEof
             ));
+        }
+    }
+
+    #[test]
+    fn bus_frames_round_trip_at_the_chunk_limit() {
+        let request = br#"{"kind":"context"}"#;
+        for (op, bytes) in [
+            ("call", request.as_slice()),
+            ("event", &[0xff; MAX_CHUNK_BYTES]),
+        ] {
+            let mut frame = loaded();
+            frame["op"] = json!(op);
+            frame["seq"] = json!(3);
+            frame["id"] = json!(1);
+            frame["index"] = json!(0);
+            frame["size"] = json!(bytes.len());
+            frame["chunk"] = json!(STANDARD.encode(bytes));
+            let body = serde_json::to_vec(&frame).unwrap();
+            let mut output = Vec::new();
+            let result = write_frame(&mut output, &body);
+            assert!(result.is_ok(), "{op}: {result:?}");
+            assert_eq!(read_frame(&mut output.as_slice()).unwrap(), Some(body));
         }
     }
 
