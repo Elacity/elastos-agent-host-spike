@@ -3141,6 +3141,9 @@ fn provider_config_from_env_or_file(
     }
 }
 
+#[cfg(all(test, unix))]
+pub(crate) use tests::sign_test_home;
+
 #[cfg(unix)]
 #[cfg(test)]
 mod tests {
@@ -14841,7 +14844,6 @@ fn main() {
     /// Install `source` as this Home's `custody-provider` under a signed
     /// release, as `elastos setup` would.
     #[cfg(unix)]
-    #[cfg(feature = "product-bundle")]
     fn install_signed_custody_provider(data_dir: &Path, source: &Path) -> PathBuf {
         install_signed_providers(data_dir, &[("custody-provider", source)]).remove(0)
     }
@@ -14899,7 +14901,7 @@ fn main() {
     /// release with a trusted source, as an installed Home has. Native
     /// provider starts admit their executable against this release.
     #[cfg(unix)]
-    fn sign_test_home(data_dir: &Path) {
+    pub(crate) fn sign_test_home(data_dir: &Path) {
         sign_test_home_except(data_dir, &[]);
     }
 
@@ -14952,6 +14954,7 @@ fn main() {
             "did-provider",
             "wallet-provider",
             "ipfs-provider",
+            "availability-provider",
             "custody-provider",
             "model-provider",
         ] {
@@ -15224,6 +15227,119 @@ fn main() {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn provider_host_rejects_outside_paths_for_target_and_extra() {
+        use crate::provider_host::ProviderHostPlan;
+        let temp = TempDir::new().unwrap();
+        let data = fs::canonicalize(temp.path()).unwrap().join("data");
+        owner_only_test_dir(&data);
+        let outside = write_mock_ipfs_provider(temp.path());
+        let installed = install_signed_providers(
+            &data,
+            &[("ipfs-provider", &outside), ("custody-provider", &outside)],
+        );
+        let outside = outside.to_str().unwrap();
+        for target in ["ipfs-provider", installed[0].to_str().unwrap()] {
+            let plan = ProviderHostPlan::resolve(data.clone(), target, &[], None).unwrap();
+            assert_eq!(plan.provider_names(), ["ipfs-provider"]);
+            let extras = [target.to_owned()];
+            ProviderHostPlan::resolve(data.clone(), "custody-provider", &extras, None).unwrap();
+        }
+        for (target, extras) in [
+            (outside, vec![]),
+            ("custody-provider", vec![outside.to_owned()]),
+        ] {
+            let err = ProviderHostPlan::resolve(data.clone(), target, &extras, None)
+                .expect_err("the outside copy is not the installed provider path");
+            assert!(format!("{err:#}").contains("provider path"), "{err:#}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn provider_host_rechecks_extras_before_composition_and_bytes_at_spawn() {
+        use crate::provider_host::ProviderHostPlan;
+        let permit = crate::test_support::enter_heavy_test().await;
+        let temp = Arc::new(TempDir::new().unwrap());
+        let data = fs::canonicalize(temp.path()).unwrap().join("data");
+        owner_only_test_dir(&data);
+        let source = write_mock_ipfs_provider(temp.path());
+        let installed = install_signed_providers(
+            &data,
+            &[("ipfs-provider", &source), ("custody-provider", &source)],
+        );
+        let plan = ProviderHostPlan::resolve(
+            data.clone(),
+            "custody-provider",
+            &["ipfs-provider".into()],
+            None,
+        )
+        .unwrap();
+        let binary = &installed[0];
+        fs::write(binary, b"changed after resolution").unwrap();
+        let error = TestProviderHost::compose(&permit, &temp, &plan)
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            format!("{error:#}").contains("differs from signed release digest"),
+            "{error:#}"
+        );
+        for path in [
+            "host-process.lock",
+            "identity",
+            "run/provider-host.ready.json",
+        ] {
+            assert!(!data.join(path).exists(), "{path}");
+        }
+
+        fs::copy(&source, binary).unwrap();
+        elastos_server::setup::verify_provider_host_target(&data, "ipfs-provider", binary).unwrap();
+        let checked = checked_native_provider_with_data_dir(&data, binary);
+        checked.verify_at_spawn().unwrap();
+        fs::write(binary, b"changed after admission").unwrap();
+        assert_eq!(
+            checked.verify_at_spawn().unwrap_err(),
+            "provider executable differs from verified release checksum"
+        );
+        let registry = Arc::new(provider::ProviderRegistry::new());
+        let err = crate::test_support::on_provider_runtime(register_ipfs_provider_plane(
+            &registry, binary, &data,
+        ))
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("provider signed release admission refused"),
+            "{err:#}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn provider_host_refuses_a_corrupt_release_even_in_dev_mode() {
+        let temp = TempDir::new().unwrap();
+        let data = fs::canonicalize(temp.path()).unwrap().join("data");
+        owner_only_test_dir(&data);
+        let source = write_mock_ipfs_provider(temp.path());
+        let installed = install_signed_providers(&data, &[("ipfs-provider", &source)]);
+        fs::write(data.join("config.toml"), "dev_mode = true").unwrap();
+        fs::write(
+            elastos_common::localhost::publisher_release_manifest_path(&data),
+            b"bad",
+        )
+        .unwrap();
+        for target in ["ipfs-provider", installed[0].to_str().unwrap()] {
+            let err =
+                crate::provider_host::ProviderHostPlan::resolve(data.clone(), target, &[], None)
+                    .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("Installed release envelope verification failed"),
+                "{err:#}"
+            );
+        }
+    }
+
     /// The provider host admits each native provider against the signed
     /// release. A release that lists records and omits this provider's record
     /// is refused, and the refusal names that provider.
@@ -15268,16 +15384,23 @@ fn main() {
             serde_json::to_vec(&components).unwrap(),
         )
         .unwrap();
-        // The lists are present, so this is a records release. It has no
-        // record for the provider the host starts.
-        sign_test_home_except(&data_dir, &["ipfs-provider"]);
+        sign_test_home(&data_dir);
         let plan = crate::provider_host::ProviderHostPlan::resolve(
-            data_dir,
+            data_dir.clone(),
             binary.to_str().unwrap(),
             &[],
             Some("127.0.0.1:0"),
         )
         .unwrap();
+        // The new release omits the provider. Check a fresh plan and the one already resolved.
+        sign_test_home_except(&data_dir, &["ipfs-provider"]);
+        let error =
+            crate::provider_host::ProviderHostPlan::resolve(data_dir, "ipfs-provider", &[], None)
+                .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("no signed capsule record for ipfs-provider"),
+            "{error:#}"
+        );
         let error = match TestProviderHost::compose(&permit, &temp, &plan).await {
             Ok(_) => panic!("a provider host without the provider's record must be refused"),
             Err(error) => error,
@@ -15591,6 +15714,7 @@ fn main() {
                 Some(config) => fs::write(&config_path, config).unwrap(),
                 None => fs::remove_file(&config_path).unwrap(),
             }
+            let custody_binary = install_signed_custody_provider(&data_dir, &custody_binary);
             let plan = crate::provider_host::ProviderHostPlan::resolve(
                 data_dir,
                 custody_binary.to_str().unwrap(),
@@ -15781,6 +15905,7 @@ fn main() {
         let data_dir = fs::canonicalize(temp.path()).unwrap().join("data");
         owner_only_test_dir(&data_dir);
 
+        let custody_binary = install_signed_custody_provider(&data_dir, &custody_binary);
         let plan = crate::provider_host::ProviderHostPlan::resolve(
             data_dir,
             custody_binary.to_str().unwrap(),

@@ -2201,6 +2201,38 @@ async fn an_explicit_cid_of_a_release_member_must_match_its_bundle() {
 
 /// Opening an installed root checks the dependency's bytes, not only the root's receipts.
 #[tokio::test]
+async fn provider_host_refuses_a_changed_dependency_of_a_signed_member() {
+    let name = "ipfs-provider";
+    let mut manifest: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../capsules/ipfs-provider/capsule.json"
+    ))
+    .unwrap();
+    manifest["requires"] = serde_json::json!([{"name":"dep","kind":"capsule"}]);
+    let archives = [
+        (
+            "dep".into(),
+            pack_manifest(&closure_manifest("dep", &[]), &[("payload.bin", b"dep")]),
+        ),
+        (name.into(), pack_manifest(&manifest, &[])),
+    ];
+    let (home, admission, _) = signed_closure_fixture(&archives, &[name], &[]);
+    for (key, archive) in &archives {
+        install_row(&home, &admission, key, archive, true).await;
+    }
+    let binary = home.data.join("bin").join(name);
+    fs::create_dir_all(binary.parent().unwrap()).unwrap();
+    fs::write(&binary, format!("fixture native provider {name}")).unwrap();
+    verify_provider_host_target(&home.data, name, &binary).unwrap();
+    fs::write(home.data.join("capsules/dep/payload.bin"), b"bad").unwrap();
+    let err = verify_provider_host_target(&home.data, name, &binary).unwrap_err();
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("dep") && message.contains("installed bytes differ"),
+        "{message}"
+    );
+}
+
+#[tokio::test]
 async fn an_installed_launch_refuses_a_changed_dependency() {
     let root = pack_manifest(
         &closure_manifest("root", &["dep"]),

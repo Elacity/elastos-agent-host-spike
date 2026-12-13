@@ -116,7 +116,7 @@ enum Commands {
     /// Power-user path: run an arbitrary capsule from a local directory or IPFS
     /// CID, or host a native provider (e.g. `custody-provider`) standalone
     Run {
-        /// Capsule directory, or a native provider name or binary path
+        /// Capsule directory, or a signed native provider's name or installed bin path
         #[arg(required_unless_present_any = ["cid", "bundle"])]
         path: Option<PathBuf>,
 
@@ -137,7 +137,7 @@ enum Commands {
         )]
         bundle: Option<String>,
 
-        /// Additional native provider to host, by name or binary path (repeatable)
+        /// Additional signed native provider, by name or installed bin path (repeatable)
         #[arg(long = "with", value_name = "NAME_OR_PATH")]
         with: Vec<String>,
 
