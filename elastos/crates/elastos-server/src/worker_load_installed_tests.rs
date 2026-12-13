@@ -71,6 +71,10 @@ fn install_worker(data: &Path, bytes: &[u8], key: SigningKey) {
 }
 
 async fn installed() -> (Runtime, tempfile::TempDir, PathBuf, Vec<u8>) {
+    fixture(false).await
+}
+
+async fn fixture(parked: bool) -> (Runtime, tempfile::TempDir, PathBuf, Vec<u8>) {
     let (runtime, home) = tests::test_runtime().await;
     let data = home.path().canonicalize().unwrap();
     let key = SigningKey::from_bytes(&rand::random());
@@ -79,6 +83,14 @@ async fn installed() -> (Runtime, tempfile::TempDir, PathBuf, Vec<u8>) {
     let mut manifest: CapsuleManifest =
         serde_json::from_str(&tests::component_manifest_json("load-app")).unwrap();
     let mut bytes = tests::quiet_component();
+    if parked {
+        manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
+        manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+        bytes = wat::parse_str(include_str!(
+            "../../../tests/fixtures/components/v2-resident.wat"
+        ))
+        .unwrap();
+    }
     // A custom section with an empty name and 64 KiB of padding.
     bytes.extend_from_slice(&[0, 0x81, 0x80, 4, 0]);
     bytes.resize(bytes.len() + 65536, 0);
@@ -257,4 +269,61 @@ async fn worker_refuses_empty_or_oversized_components_before_launch() {
             .unwrap_err();
         assert_eq!(error.to_string(), "invalid worker load size");
     }
+}
+
+fn children() -> std::collections::HashSet<u32> {
+    let mut ps = Command::new("ps");
+    ps.args(["-axo", "pid=,ppid="])
+        .stdout(std::process::Stdio::piped());
+    let probe = ps.spawn().unwrap();
+    let id = probe.id();
+    let output = probe.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let rows = String::from_utf8(output.stdout).unwrap();
+    rows.lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace().map(|s| s.parse::<u32>().unwrap());
+            let pid = fields.next()?;
+            (pid != id && fields.next()? == std::process::id()).then_some(pid)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn resident_owns_the_loaded_child() -> anyhow::Result<()> {
+    use elastos_runtime::provider::bridge::WORKER_TRANSFERS;
+    use futures_util::future::Either::Right;
+    let name = "runtime::worker_load_installed_tests::resident_owns_the_loaded_child";
+    if !crate::binaries::run_isolated(name) {
+        return Ok(());
+    }
+    let (runtime, home, folder, bytes) = fixture(true).await;
+    let home_path = home.path().canonicalize()?;
+    let before = children();
+    runtime.load_checked_component_only(&folder).await?;
+    assert_eq!(WORKER_TRANSFERS.take().len(), 1);
+    assert_eq!(worker_load_home::REAPED.take(), [0]);
+    assert_eq!(children(), before);
+    for kill in [false, true] {
+        let json = fs::read(folder.join("capsule.json"))?;
+        let (request, started, control) = worker_load_home::request(&json, kill)?;
+        let run = worker_load_home::spawn(home_path.clone(), bytes.clone(), Some(request));
+        let done = tokio::spawn(run);
+        started.await?;
+        let live: Vec<_> = children().difference(&before).copied().collect();
+        assert_eq!(live.len(), 1);
+        assert_eq!(WORKER_TRANSFERS.take(), live);
+        control.send(tokio::time::Instant::now()).unwrap();
+        let result = done.await?;
+        let expected = if kill { libc::SIGKILL } else { 0 };
+        assert_eq!(worker_load_home::REAPED.take(), [expected]);
+        if kill {
+            assert!(result.is_err());
+        } else {
+            use elastos_common::worker_load::Outcome::Stopped;
+            assert!(matches!(result?, Right(Stopped)));
+        }
+        assert_eq!(children(), before);
+    }
+    Ok(())
 }

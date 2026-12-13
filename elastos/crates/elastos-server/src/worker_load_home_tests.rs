@@ -2,11 +2,25 @@ use super::*;
 use serde_json::{json, Value};
 use tokio::io::{duplex, DuplexStream};
 
+async fn exchange_load(
+    io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    exit: Exit,
+    bytes: Vec<u8>,
+) -> Result<Loaded> {
+    let (done, rx) = oneshot::channel();
+    tokio::spawn(super::exchange_load(io, exit, bytes, None, done));
+    load_only(rx.await??)
+}
+
 async fn receive(peer: &mut DuplexStream) -> Load {
+    Load::decode(&control_frame(peer).await).unwrap()
+}
+
+async fn control_frame(peer: &mut DuplexStream) -> Vec<u8> {
     let size = peer.read_u32().await.unwrap();
     let mut body = vec![0; size as usize];
     peer.read_exact(&mut body).await.unwrap();
-    Load::decode(&body).unwrap()
+    body
 }
 
 fn ack(request: Load) -> Value {
@@ -213,7 +227,7 @@ int main(void) {
         let mut exit = worker.bridge().clone_exit_watch().await.unwrap();
         let channel = worker.into_worker_channel().unwrap();
         let start = Instant::now();
-        let result = close_worker(channel, exit.clone(), start + EXCHANGE).await;
+        let result = close_worker(channel, &mut exit, start + EXCHANGE).await;
         let word = *tokio::time::timeout(Duration::from_secs(2), exit.wait_for(Option::is_some))
             .await
             .unwrap()
@@ -283,4 +297,94 @@ async fn maximum_load_round_trips_through_the_worker_protocol() {
     assert_eq!(receipt.digest, digest);
     assert_eq!(receipt.total, MAX_TOTAL_BYTES);
     assert_eq!(receipt.generation, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn resident_keeps_stdin_open_for_run() -> Result<()> {
+    use elastos_common::worker_load::Event::{Ended, GuestReady};
+    for case in
+        "fast duplicate nonzero silent lost withheld drop stop force partial".split_whitespace()
+    {
+        let (io, mut peer) = duplex(4096);
+        let (sender, exit) = watch::channel(None);
+        let (done, result) = oneshot::channel();
+        let json = crate::runtime::tests::component_manifest_json("app");
+        let (run, start, control) = request(json.as_bytes(), false)?;
+        let task = tokio::spawn(super::exchange_load(io, exit, vec![42], Some(run), done));
+        let ack = ack(receive(&mut peer).await);
+        let receipt = Loaded::decode(&serde_json::to_vec(&ack)?)?;
+        peer.write_all(&frame(ack)).await?;
+        assert_eq!(receipt.run_bus(&control_frame(&mut peer).await, 1)?, 1);
+        let at = Instant::now();
+        let stopping = matches!(case, "stop" | "force");
+        use Outcome::{Returned, Stopped};
+        let outcome = if stopping { Stopped } else { Returned };
+        let mut bytes = Vec::new();
+        receipt.write_event(&mut bytes, 2, GuestReady)?;
+        if case != "silent" {
+            peer.write_all(&bytes).await?;
+        }
+        bytes.clear();
+        receipt.write_event(&mut bytes, 3, Ended(outcome))?;
+        if matches!(case, "drop" | "stop" | "force") {
+            start.await?;
+        }
+        if stopping {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            if case == "stop" {
+                peer.write_all(&bytes[..2]).await?;
+                bytes.drain(..2);
+                tokio::task::yield_now().await;
+            }
+            control.send(Instant::now()).unwrap();
+            receipt.check_stop(&control_frame(&mut peer).await, 1)?;
+        }
+        match case {
+            "silent" | "drop" => (),
+            "partial" => peer.write_u8(0).await?,
+            "force" => {
+                tokio::time::sleep(Duration::from_millis(1100)).await;
+                sender.send_replace(Some(libc::SIGKILL));
+            }
+            _ => {
+                let repeats = if case == "duplicate" { 2 } else { 1 };
+                peer.write_all(&bytes.repeat(repeats)).await?;
+                peer.shutdown().await?;
+                if case == "lost" {
+                    drop(sender);
+                    assert!(result.await?.is_err());
+                    task.await?;
+                    continue;
+                }
+                if case == "nonzero" {
+                    tokio::task::yield_now().await;
+                }
+                if case != "withheld" {
+                    sender.send_replace(Some(if case == "nonzero" { 256 } else { 0 }));
+                }
+            }
+        }
+        if case == "drop" {
+            drop(result);
+            assert_eq!(peer.read(&mut [0]).await?, 0);
+        } else if case == "fast" || stopping {
+            assert!(matches!(result.await??, Either::Right(end) if end==outcome));
+        } else {
+            assert!(result.await?.is_err(), "{case}");
+        }
+        if sender.borrow().is_none() {
+            tokio::task::yield_now().await;
+            assert!(!task.is_finished(), "{case}");
+            let seconds = match case {
+                "silent" => 30,
+                "partial" => 5,
+                "withheld" => 2,
+                _ => 0,
+            };
+            assert_eq!(at.elapsed().as_secs(), seconds);
+            sender.send_replace(Some(0));
+        }
+        task.await?;
+    }
+    Ok(())
 }

@@ -1,12 +1,16 @@
 //! Home owns a single admitted worker from Ready through reaped exit.
 use std::{path::PathBuf, time::Duration};
 
+use crate::worker_resident::{drive, Resident};
 use anyhow::{ensure, Context, Result};
+use elastos_common::worker_load::Outcome;
 use elastos_common::worker_load::{
     body_length, Admitted, Load, Loaded, MAX_CHUNK_BYTES, MAX_TOTAL_BYTES,
 };
+use futures_util::future::Either;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
+use tokio::sync::oneshot;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::watch,
@@ -14,6 +18,20 @@ use tokio::{
 };
 
 pub(super) async fn load(home: PathBuf, bytes: Vec<u8>) -> Result<Loaded> {
+    load_only(spawn(home, bytes, None).await?)
+}
+
+fn load_only(reply: Either<Loaded, Outcome>) -> Result<Loaded> {
+    match reply {
+        Either::Left(receipt) => Ok(receipt),
+        Either::Right(_) => anyhow::bail!("unexpected resident"),
+    }
+}
+
+type Completion = Result<Either<Loaded, Outcome>>;
+type Exit = watch::Receiver<Option<i32>>;
+
+pub(super) async fn spawn(home: PathBuf, bytes: Vec<u8>, resident: Option<Resident>) -> Completion {
     use crate::{binaries::AdmittedProvider, setup};
     use elastos_runtime::provider::ProviderBridge;
 
@@ -58,12 +76,14 @@ pub(super) async fn load(home: PathBuf, bytes: Vec<u8>) -> Result<Loaded> {
         Default::default(),
     )
     .await?;
-    let exit = confined
-        .bridge()
-        .clone_exit_watch()
-        .await
-        .context("missing worker reaper")?;
-    exchange_load(confined.into_worker_channel()?, exit, bytes).await
+    let Some(exit) = confined.bridge().clone_exit_watch().await else {
+        tokio::task::spawn_blocking(move || drop(confined));
+        anyhow::bail!("missing worker reaper");
+    };
+    let channel = confined.into_worker_channel()?;
+    let (done, result) = oneshot::channel();
+    tokio::spawn(exchange_load(channel, exit, bytes, resident, done));
+    result.await?
 }
 
 const FRAME: Duration = Duration::from_secs(5);
@@ -77,12 +97,50 @@ async fn bounded<T>(end: Instant, op: impl std::future::Future<Output = Result<T
     Ok(value)
 }
 
+// The task owns the slot until reap even when the caller leaves or the
+// result deadline expires. Only the blocking pool drops a live child.
 async fn exchange_load(
-    mut channel: impl AsyncRead + AsyncWrite + Unpin,
-    exit: watch::Receiver<Option<i32>>,
+    channel: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    mut exit: Exit,
     bytes: Vec<u8>,
+    resident: Option<Resident>,
+    mut done: oneshot::Sender<Completion>,
+) {
+    let mut owner = Some(channel);
+    let exchange = async {
+        let end = Instant::now() + EXCHANGE;
+        let io = owner.as_mut().unwrap();
+        let receipt = transfer(io, bytes, end).await?;
+        if let Some(request) = resident {
+            let outcome = drive(&mut owner, &mut exit, receipt, request).await?;
+            Ok(Either::Right(outcome))
+        } else {
+            close_worker(io, &mut exit, end).await?;
+            Ok(Either::Left(receipt))
+        }
+    };
+    let result = tokio::select! {
+        biased;
+        _ = done.closed() => Err(anyhow::anyhow!("worker caller left")),
+        result = exchange => result,
+    };
+    let cleanup = tokio::task::spawn_blocking(move || drop(owner));
+    let _ = done.send(result);
+    if exit.borrow().is_none() {
+        let _ = exit.wait_for(Option::is_some).await;
+    }
+    #[cfg(test)]
+    if let Some(word) = *exit.borrow() {
+        REAPED.with_borrow_mut(|words| words.push(word));
+    }
+    let _ = cleanup.await;
+}
+
+async fn transfer(
+    channel: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    bytes: Vec<u8>,
+    end: Instant,
 ) -> Result<Loaded> {
-    let end = Instant::now() + EXCHANGE;
     let mut random = [0; 16];
     rand::rngs::OsRng.try_fill_bytes(&mut random)?;
     let expected = Loaded {
@@ -124,13 +182,12 @@ async fn exchange_load(
         Ok(())
     })
     .await?;
-    close_worker(channel, exit, end).await?;
     Ok(expected)
 }
 
 async fn close_worker(
     mut channel: impl AsyncRead + AsyncWrite + Unpin,
-    mut exit: watch::Receiver<Option<i32>>,
+    exit: &mut Exit,
     end: Instant,
 ) -> Result<()> {
     bounded(end, async {
@@ -147,3 +204,25 @@ async fn close_worker(
 #[cfg(test)]
 #[path = "worker_load_home_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static REAPED: std::cell::RefCell<Vec<i32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub(super) fn request(
+    json: &[u8],
+    kill: bool,
+) -> Result<(Resident, oneshot::Receiver<()>, oneshot::Sender<Instant>)> {
+    let (ready, start) = oneshot::channel();
+    let (control, stop) = oneshot::channel();
+    let manifest = serde_json::from_slice(json)?;
+    let run = Resident {
+        manifest,
+        ready,
+        stop,
+        kill,
+    };
+    Ok((run, start, control))
+}

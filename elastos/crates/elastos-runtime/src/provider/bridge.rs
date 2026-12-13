@@ -611,6 +611,10 @@ impl Confined {
                 reader: Box::new(tokio::io::empty()),
             },
         );
+        #[cfg(feature = "test-hooks")]
+        if let Some(child) = bridge.fork.get_mut() {
+            WORKER_TRANSFERS.with_borrow_mut(|pids| pids.push(child.pid().get() as u32));
+        }
         Ok(WorkerChannel {
             io,
             input_closed: false,
@@ -642,6 +646,18 @@ pub struct WorkerChannel {
     io: ProviderIo,
     input_closed: bool,
     _owner: ProviderBridge,
+}
+
+#[cfg(feature = "test-hooks")]
+thread_local! {
+    pub static WORKER_TRANSFERS: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(feature = "test-hooks")]
+impl WorkerChannel {
+    pub fn signal_worker_loss(&mut self) {
+        self._owner.fork.get_mut().as_ref().unwrap().signal_kill();
+    }
 }
 
 impl tokio::io::AsyncRead for WorkerChannel {
