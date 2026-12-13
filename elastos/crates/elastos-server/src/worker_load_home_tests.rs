@@ -351,38 +351,40 @@ async fn direct_worker() -> Result<(
     any(target_os = "macos", target_os = "linux"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-pub(in crate::runtime) async fn register_fixture(
-    provider: &elastos_compute::providers::ComponentProvider,
-    bytes: Vec<u8>,
-    manifest: elastos_common::CapsuleManifest,
-    child: oneshot::Sender<u32>,
-) -> Result<elastos_compute::CapsuleHandle> {
-    use elastos_common::ElastosError;
-    Ok(provider
-        .register_worker(manifest.clone(), move |ready, stop, order| async move {
-            let (_temp, pid, fork, io) = direct_worker()
-                .await
-                .map_err(|e| ElastosError::Compute(e.to_string()))?;
-            child.send(pid).unwrap();
-            let run = Resident {
-                manifest,
-                ready,
-                stop,
-                order,
-                mode: TestStop::LoseWorker,
-                run_sent: None,
-            };
-            let (done, result) = oneshot::channel();
-            super::exchange_load(io, fork.exit_watch(), bytes, Some(run), done, move |_| {
-                fork.signal_kill()
+impl crate::runtime::tests::ResidentFixture<'_> {
+    pub(in crate::runtime) async fn load_admitted(
+        &self,
+        bytes: Vec<u8>,
+        manifest: elastos_common::CapsuleManifest,
+    ) -> elastos_common::Result<elastos_compute::CapsuleHandle> {
+        use elastos_common::ElastosError;
+        let child = self.pid.clone();
+        self.provider
+            .register_worker(manifest.clone(), move |ready, stop, order| async move {
+                let (_temp, pid, fork, io) = direct_worker()
+                    .await
+                    .map_err(|e| ElastosError::Compute(e.to_string()))?;
+                child.set(pid).expect("only one child per handle");
+                let run = Resident {
+                    manifest,
+                    ready,
+                    stop,
+                    order,
+                    mode: TestStop::LoseWorker,
+                    run_sent: None,
+                };
+                let (done, result) = oneshot::channel();
+                super::exchange_load(io, fork.exit_watch(), bytes, Some(run), done, move |_| {
+                    fork.signal_kill()
+                })
+                .await;
+                match result.await.unwrap() {
+                    Ok(Either::Right(outcome)) => Ok(outcome),
+                    other => Err(ElastosError::Compute(format!("{other:?}"))),
+                }
             })
-            .await;
-            match result.await.unwrap() {
-                Ok(Either::Right(outcome)) => Ok(outcome),
-                other => Err(ElastosError::Compute(format!("{other:?}"))),
-            }
-        })
-        .await?)
+            .await
+    }
 }
 
 // Use the actual worker control reader and ForkChild reaper independently of
