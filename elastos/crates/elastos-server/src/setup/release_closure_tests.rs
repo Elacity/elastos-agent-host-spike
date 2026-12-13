@@ -387,7 +387,7 @@ fn closure_manifest(name: &str, names: &[&str]) -> serde_json::Value {
 #[tokio::test]
 async fn admit_capsule_refuses_unsigned_changed_unpinned_and_wrong_publisher_slots() {
     use crate::bundle_admission::{
-        admit_capsule, bundle_signature_path, bundle_slot, BUNDLE_WALK_BUDGET,
+        admit_capsule, bundle_signature_path, bundle_slot, AdmissionPolicy, BUNDLE_WALK_BUDGET,
     };
 
     for (requirements, expected) in [
@@ -451,8 +451,13 @@ async fn admit_capsule_refuses_unsigned_changed_unpinned_and_wrong_publisher_slo
         if expected == "bundle_missing" {
             fs::remove_dir_all(&slot).unwrap();
         }
-        let verdict =
-            admit_capsule((&cid).into(), pins, &row, BUNDLE_WALK_BUDGET, data.path()).await;
+        let verdict = admit_capsule(
+            (&cid).into(),
+            AdmissionPolicy::Release { pins, row: &row },
+            BUNDLE_WALK_BUDGET,
+            data.path(),
+        )
+        .await;
         if expected == "accepted" {
             verdict.unwrap();
         } else {
@@ -468,7 +473,7 @@ async fn admit_capsule_refuses_unsigned_changed_unpinned_and_wrong_publisher_slo
 #[tokio::test]
 async fn admit_capsule_refuses_a_carrier_with_no_record() {
     use crate::bundle_admission::{
-        admit_capsule, bundle_signature_path, bundle_slot, BUNDLE_WALK_BUDGET,
+        admit_capsule, bundle_signature_path, bundle_slot, AdmissionPolicy, BUNDLE_WALK_BUDGET,
     };
 
     let data = tempfile::tempdir().unwrap();
@@ -532,16 +537,21 @@ async fn admit_capsule_refuses_a_carrier_with_no_record() {
         ),
     )
     .unwrap();
-    let error = admit_capsule((&cid).into(), pins, &row, BUNDLE_WALK_BUDGET, data.path())
-        .await
-        .unwrap_err();
+    let error = admit_capsule(
+        (&cid).into(),
+        AdmissionPolicy::Release { pins, row: &row },
+        BUNDLE_WALK_BUDGET,
+        data.path(),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(error.code(), "bundle_record_missing", "{error}");
 }
 
 #[tokio::test]
 async fn admit_capsule_folder_shares_one_budget_with_both_pinned_hops() {
     use crate::bundle_admission::{
-        admit_capsule, bundle_signature_path, CapsuleSource, BUNDLE_WALK_BUDGET,
+        admit_capsule, bundle_signature_path, AdmissionPolicy, CapsuleSource, BUNDLE_WALK_BUDGET,
     };
 
     let payload: &[(&str, &[u8])] = &[("payload.bin", b"fixture")];
@@ -605,8 +615,7 @@ async fn admit_capsule_folder_shares_one_budget_with_both_pinned_hops() {
     let admit = |max_entries| {
         admit_capsule(
             CapsuleSource::Folder(&folder),
-            pins,
-            &row,
+            AdmissionPolicy::Release { pins, row: &row },
             elastos_bundle_identity::Budget {
                 max_entries,
                 ..BUNDLE_WALK_BUDGET
@@ -5308,4 +5317,241 @@ async fn repair_non_home_install_keeps_home_profile_absent() {
         .await
         .unwrap();
     assert_eq!(tree_snapshot(&home.data), before);
+}
+
+struct StoredMember {
+    home: crate::installed_release::tests::Fixture,
+    source: tempfile::TempDir,
+    cid: String,
+    signer: String,
+}
+
+async fn stored_member() -> StoredMember {
+    let dep = pack_manifest(&closure_manifest("dep", &[]), &[("payload.bin", b"dep")]);
+    let root = pack_manifest(
+        &closure_manifest("root", &["dep"]),
+        &[("payload.bin", b"root")],
+    );
+    let (home, admission, _) = signed_closure_with_seed(
+        &[("dep".into(), dep.clone()), ("root".into(), root.clone())],
+        &[],
+        &[],
+        Some([71; 32]),
+    );
+    install_row(&home, &admission, "dep", &dep, true).await;
+    let row = install_row(&home, &admission, "root", &root, true).await;
+    let record = admission.pins.as_ref().unwrap().record(&row).unwrap();
+    let installed = home.data.join(row.info().install_path.as_ref().unwrap());
+    let cid = crate::stage_cmd::bundle_cid(&installed).unwrap();
+    assert_eq!(cid, record.bundle_cid);
+    let source = tempfile::tempdir().unwrap();
+    copy_dir_recursive(&installed, source.path()).unwrap();
+    assert_eq!(crate::stage_cmd::bundle_cid(source.path()).unwrap(), cid);
+    let parsed: elastos_bundle_identity::LabCid = cid.parse().unwrap();
+    assert!(
+        fs::symlink_metadata(crate::bundle_admission::bundle_slot(&home.data, &parsed)).is_err()
+    );
+    assert!(
+        fs::symlink_metadata(crate::bundle_admission::bundle_signature_path(
+            &home.data, &parsed
+        ))
+        .is_err()
+    );
+    StoredMember {
+        home,
+        source,
+        cid,
+        signer: record.signer_did.clone(),
+    }
+}
+
+fn sign_outside(dir: &Path, name: &str, cid: &str, key: &ed25519_dalek::SigningKey) -> PathBuf {
+    let path = dir.join(name);
+    fs::write(&path, crate::bundle_admission::tests::signed(cid, key)).unwrap();
+    path
+}
+
+async fn runtime_on(
+    data: &Path,
+    extra: &[&ed25519_dalek::SigningKey],
+) -> (crate::runtime::Runtime, tempfile::TempDir) {
+    let (runtime, hold) = crate::runtime::tests::test_runtime().await;
+    let keys: Vec<String> = extra
+        .iter()
+        .map(|key| hex::encode(key.verifying_key().to_bytes()))
+        .collect();
+    runtime
+        .configure_capsule_admission(data, &keys, false)
+        .await
+        .unwrap();
+    (runtime, hold)
+}
+
+fn store_absent(data: &Path) -> bool {
+    !data.join("capsules/by-cid").exists()
+}
+
+#[tokio::test]
+async fn stored_stage_admits_a_named_member() {
+    let member = stored_member().await;
+    let signature = sign_outside(
+        &member.home.data,
+        "member.sig.json",
+        &member.cid,
+        &fixture_key(&member.home.data),
+    );
+    let (runtime, _hold) = runtime_on(&member.home.data, &[]).await;
+    let staged = crate::stage_cmd::stage_bundle(
+        &runtime,
+        &member.home.data,
+        member.source.path(),
+        &signature,
+    )
+    .await
+    .expect("named member");
+    assert!(staged.files_written);
+    assert_eq!(staged.cid, member.cid);
+    assert_eq!(staged.signer_did, member.signer);
+    let parsed: elastos_bundle_identity::LabCid = member.cid.parse().unwrap();
+    let slot = crate::bundle_admission::bundle_slot(&member.home.data, &parsed);
+    assert_eq!(tree_snapshot(&slot), tree_snapshot(member.source.path()));
+    assert_eq!(
+        fs::read(crate::bundle_admission::bundle_signature_path(
+            &member.home.data,
+            &parsed
+        ))
+        .unwrap(),
+        fs::read(&signature).unwrap()
+    );
+    assert!(crate::provider_install::pending(&member.home.data)
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn stored_stage_refuses_a_foreign_root_and_other_signer() {
+    let member = stored_member().await;
+    let other = crate::bundle_admission::tests::key(144);
+    let (runtime, _hold) = runtime_on(&member.home.data, &[&other]).await;
+    let pending = crate::provider_install::pending(&member.home.data)
+        .unwrap()
+        .len();
+    let foreign = tempfile::tempdir().unwrap();
+    fs::write(
+        foreign.path().join("capsule.json"),
+        serde_json::to_vec(&closure_manifest("foreign", &[])).unwrap(),
+    )
+    .unwrap();
+    fs::write(foreign.path().join("payload.bin"), b"foreign").unwrap();
+    let foreign_cid = crate::stage_cmd::bundle_cid(foreign.path()).unwrap();
+    let foreign_sig = sign_outside(
+        &member.home.data,
+        "foreign.sig.json",
+        &foreign_cid,
+        &fixture_key(&member.home.data),
+    );
+    let refusal =
+        crate::stage_cmd::stage_bundle(&runtime, &member.home.data, foreign.path(), &foreign_sig)
+            .await
+            .expect_err("foreign root staged");
+    assert_eq!(refusal.code(), "bundle_not_release_row", "{refusal}");
+    assert!(store_absent(&member.home.data));
+    let other_sig = sign_outside(&member.home.data, "other.sig.json", &member.cid, &other);
+    let refusal = crate::stage_cmd::stage_bundle(
+        &runtime,
+        &member.home.data,
+        member.source.path(),
+        &other_sig,
+    )
+    .await
+    .expect_err("other signer staged");
+    assert_eq!(refusal.code(), "bundle_signature_not_accepted", "{refusal}");
+    assert!(store_absent(&member.home.data));
+    assert_eq!(
+        crate::provider_install::pending(&member.home.data)
+            .unwrap()
+            .len(),
+        pending
+    );
+}
+
+#[test]
+fn stored_stage_source_uses_one_signed_input() {
+    let admission = include_str!("../bundle_admission.rs");
+    let runtime = include_str!("../runtime.rs");
+    let stage = &runtime[runtime.find("fn admit_staged_bundle(").unwrap()..];
+    let stage = &stage[..stage.find("\n    }\n").unwrap()];
+    let close = &admission[admission.find("fn close_staged_bundle(").unwrap()..];
+    let close = &close[..close.find("\n}\n").unwrap()];
+    assert!(admission.contains("bundle_not_release_row"));
+    assert!(admission.contains("CapsuleSource::Supplied"));
+    assert!(admission.contains("AdmissionPolicy::Store"));
+    assert!(stage.contains("signed_bundle("));
+    assert!(stage.contains("close_staged_bundle("));
+    assert!(!stage.contains("check_bundle_signature("));
+    assert!(close.contains("admit_capsule("));
+    assert!(close.contains("CapsuleSource::Supplied"));
+}
+
+#[tokio::test]
+async fn stored_stage_refuses_a_different_explicit_cid() {
+    use crate::bundle_admission::{bundle_slot, walk_folder, BUNDLE_WALK_BUDGET};
+
+    let member = stored_member().await;
+    let decoy = tempfile::tempdir().unwrap();
+    fs::write(
+        decoy.path().join("capsule.json"),
+        serde_json::to_vec(&closure_manifest("decoy", &[])).unwrap(),
+    )
+    .unwrap();
+    fs::write(decoy.path().join("payload.bin"), b"decoy-slot").unwrap();
+    let decoy_cid: elastos_bundle_identity::LabCid = crate::stage_cmd::bundle_cid(decoy.path())
+        .unwrap()
+        .parse()
+        .unwrap();
+    let slot = bundle_slot(&member.home.data, &decoy_cid);
+    copy_dir_recursive(decoy.path(), &slot).unwrap();
+    let before = fs::read(slot.join("payload.bin")).unwrap();
+    let mut manifest = serde_json::json!({
+        "schema": "elastos.capsule/v1",
+        "name": "edge",
+        "version": "0.1.0",
+        "role": "provider",
+        "type": "native-provider",
+        "execution": "native-provider",
+        "runtime_abi": "elastos.provider-stdio/v1",
+        "entrypoint": "payload.bin",
+        "provides": "elastos://example/*",
+        "asks": [{"resource": "elastos://example/probe", "actions": ["read"]}],
+        "authority": {
+            "reason": "Serve the example fixture",
+            "capabilities": [{
+                "resource": "elastos://example/*",
+                "actions": ["read"],
+                "operations": ["get"]
+            }],
+            "audit_events": ["example.read"]
+        }
+    });
+    manifest["requires"] = serde_json::json!([{
+        "name": "dep",
+        "kind": "capsule",
+        "cid": decoy_cid.to_string()
+    }]);
+    let provider = tempfile::tempdir().unwrap();
+    fs::write(
+        provider.path().join("capsule.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    fs::write(provider.path().join("payload.bin"), b"provider").unwrap();
+    let walked = walk_folder(provider.path(), BUNDLE_WALK_BUDGET).unwrap();
+    let pins = crate::setup::installed_stage_release_pins(&member.home.data)
+        .unwrap()
+        .unwrap();
+    let error =
+        crate::bundle_admission::admit_staged_release_provider(&walked.bundle, pins.as_ref())
+            .unwrap_err();
+    assert_eq!(error.code(), "bundle_requirement_mismatch", "{error}");
+    assert_eq!(fs::read(slot.join("payload.bin")).unwrap(), before);
 }

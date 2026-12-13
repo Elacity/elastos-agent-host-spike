@@ -79,7 +79,7 @@ class BookingTest(unittest.TestCase):
             [sys.executable, "-c", "import time; time.sleep(30)"], None, Path("."), timeout=0.1)
         self.assertIn("Timed out", observed["error"])
         self.assertEqual("FAIL", booking.outcome(
-            "clean", observed, None, None, "ba", "")["status"])
+            "member", observed, None, None, "bd", "")["status"])
 
     def test_later_pass_does_not_hide_failure(self):
         row = {"cases": [{"status": "FAIL"}, {"status": "PASS"},
@@ -89,31 +89,31 @@ class BookingTest(unittest.TestCase):
 
     def test_staging_start_error_is_not_a_product_failure(self):
         observed = dict(returncode=None, start_error="Runtime file is missing")
-        result = booking.outcome("clean", observed, None, None, "ba", "")
+        result = booking.outcome("member", observed, None, None, "bd", "")
         self.assertEqual("NOT RUN", result["status"])
         self.assertEqual("Runtime file is missing", result["reason"])
 
     def test_acceptance_needs_files_not_only_success_output(self):
-        accepted = {"returncode": 0, "stdout": '{"cid":"ba","files_written":true}'}
-        store = {".": [0, None], "ba": [0, None],
-                 "ba/index.html": [0, "body"], "ba.sig.json": [0, "sig"]}
+        accepted = {"returncode": 0, "stdout": '{"cid":"bd","files_written":true}'}
+        store = {".": [0, None], "bd": [0, None],
+                 "bd/index.html": [0, "body"], "bd.sig.json": [0, "sig"]}
         for state, status in (
             (store, "PASS"),
             (None, "FAIL"),
-            ({**store, "ba/index.html": [0, "different"]}, "FAIL"),
-            ({**store, "ba.sig.json": [0, "different"]}, "FAIL"),
+            ({**store, "bd/index.html": [0, "different"]}, "FAIL"),
+            ({**store, "bd.sig.json": [0, "different"]}, "FAIL"),
             ({**store, "unrelated": [0, "unexpected"]}, "FAIL"),
         ):
             self.assertEqual(status, booking.outcome(
-                "clean", accepted, None, state, "ba", "sig", {"index.html": "body"})["status"])
+                "member", accepted, None, state, "bd", "sig", {"index.html": "body"})["status"])
 
     def test_acceptance_requires_a_fresh_write_to_empty_store(self):
-        store = {".": [0, None], "ba": [0, None],
-                 "ba/index.html": [0, "body"], "ba.sig.json": [0, "sig"]}
+        store = {".": [0, None], "bd": [0, None],
+                 "bd/index.html": [0, "body"], "bd.sig.json": [0, "sig"]}
         for written, before in ((False, None), (True, store)):
-            accepted = dict(returncode=0, stdout=json.dumps(dict(cid="ba", files_written=written)))
+            accepted = dict(returncode=0, stdout=json.dumps(dict(cid="bd", files_written=written)))
             self.assertEqual("FAIL", booking.outcome(
-                "clean", accepted, before, store, "ba", "sig", {"index.html": "body"},
+                "member", accepted, before, store, "bd", "sig", {"index.html": "body"},
             )["status"])
 
     def test_staging_order_and_byte_change(self):
@@ -121,6 +121,7 @@ class BookingTest(unittest.TestCase):
             root = Path(directory)
             clean = root / "clean"
             unpinned = root / "unpinned"
+            member = root / "member"
             (clean / "browser").mkdir(parents=True)
             original = b"fixture"
             (clean / "browser/index.html").write_bytes(original)
@@ -129,44 +130,75 @@ class BookingTest(unittest.TestCase):
             (unpinned / "capsule.json").write_text(json.dumps({
                 "type": "web-projection", "requires": [{"kind": "capsule", "name": "dep"}],
             }))
+            shutil.copytree(clean, member)
+            (member / "capsule.json").write_text(json.dumps({
+                "type": "web-projection", "requires": [{"kind": "capsule", "name": "web"}],
+            }))
             for label, cid, publisher in (
-                ("clean", "ba", "a"), ("wrong-publisher", "ba", "b"), ("unpinned", "bc", "a"),
+                ("clean", "ba", "a"), ("wrong-publisher", "ba", "b"),
+                ("unpinned", "bc", "a"), ("member", "bd", "a"),
             ):
                 (root / (label + ".sig.json")).write_text(json.dumps({
                     "cid": cid, "signer_did": "did:key:" + publisher,
                 }))
             store = root / "capsules/by-cid"
-            calls = []
+            measured = []
+            staged = []
+            literal = {
+                "changed-byte": "bundle_signature_names_another_cid:",
+                "wrong-publisher": "bundle_signature_not_accepted:",
+                "unpinned": "bundle_not_release_row:",
+                "clean": "bundle_not_release_row:",
+            }
 
             def fake(argv, _env, _home):
-                folder = argv[2]
-                cid = {"clean": "ba", "changed-byte": "bb", "unpinned": "bc"}[folder.name]
+                folder = Path(argv[2])
+                cid = {"clean": "ba", "changed-byte": "bb", "unpinned": "bc", "member": "bd"}[
+                    folder.name]
                 if len(argv) == 3:
+                    measured.append(folder.name)
                     return dict(returncode=0, stdout=json.dumps(dict(cid=cid)))
-                signature = argv[4]
-                calls.append((folder.name, signature.name))
+                signature = Path(argv[4])
+                staged.append((folder.name, signature.name))
                 self.assertFalse(store.exists())
                 if folder.name == "changed-byte":
                     self.assertEqual(bytes([original[0] ^ 1]) + original[1:],
                                      (folder / "browser/index.html").read_bytes())
                     self.assertEqual(original, (clean / "browser/index.html").read_bytes())
                     case = "changed-byte"
-                elif signature.name != "clean.sig.json":
-                    case = signature.name.removesuffix(".sig.json")
-                else:
+                elif folder.name == "member":
                     shutil.copytree(folder, store / cid)
                     shutil.copyfile(signature, store / (cid + ".sig.json"))
-                    return dict(returncode=0, stdout='{"cid":"ba","files_written":true}')
-                return dict(returncode=1, stderr="Error: " + booking.REFUSALS[case])
+                    return dict(returncode=0, stdout='{"cid":"bd","files_written":true}')
+                elif signature.name == "wrong-publisher.sig.json":
+                    case = "wrong-publisher"
+                elif signature.name == "unpinned.sig.json":
+                    case = "unpinned"
+                else:
+                    case = "clean"
+                return dict(returncode=1, stderr="Error: " + literal[case])
 
             row = booking.census()[4]
             with patch.object(booking, "command", fake):
                 booking.stage("elastos", root, root, root, root, {}, row)
             self.assertEqual("PASS", row["status"])
-            self.assertEqual(["changed-byte", "wrong-publisher", "unpinned", "clean"],
-                             [case["case"] for case in row["cases"]])
-            self.assertEqual([("changed-byte", "clean.sig.json"), ("clean", "wrong-publisher.sig.json"),
-                              ("unpinned", "unpinned.sig.json"), ("clean", "clean.sig.json")], calls)
+            self.assertEqual(
+                ["changed-byte", "wrong-publisher", "unpinned", "clean", "member"],
+                [case["case"] for case in row["cases"]])
+            self.assertEqual(
+                ["changed-byte", "clean", "unpinned", "clean", "member"], measured)
+            self.assertEqual([
+                ("changed-byte", "clean.sig.json"),
+                ("clean", "wrong-publisher.sig.json"),
+                ("unpinned", "unpinned.sig.json"),
+                ("clean", "clean.sig.json"),
+                ("member", "member.sig.json"),
+            ], staged)
+            self.assertEqual(
+                {"clean": "ba", "changed-byte": "bb", "wrong-publisher": "ba",
+                 "unpinned": "bc", "member": "bd"},
+                row["fixture_cids"])
+            self.assertEqual(4, len(set(row["fixture_cids"].values())))
 
             def unchanged_cid(argv, env, home):
                 if len(argv) == 3 and argv[2].name == "changed-byte":
@@ -180,7 +212,11 @@ class BookingTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "CID relationships"):
                     booking.stage("elastos", root, root, root, root, {}, row)
             self.assertEqual("FAIL", row["status"])
-            for label, cid, did in (("wrong-publisher", "ba", "a"), ("unpinned", "bc", "b")):
+            for label, cid, did in (
+                ("wrong-publisher", "ba", "a"),
+                ("unpinned", "bc", "b"),
+                ("member", "bd", "b"),
+            ):
                 signature = root / (label + ".sig.json")
                 original_signature = signature.read_text()
                 signature.write_text(json.dumps(dict(cid=cid, signer_did="did:key:" + did)))
@@ -189,7 +225,7 @@ class BookingTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "distinct publisher"):
                         booking.stage("elastos", root, root, root, root, {}, booking.census()[4])
                 signature.write_text(original_signature)
-            self.assertEqual(4, len(calls))
+            self.assertEqual(5, len(staged))
 
 
     def test_receipts_do_not_turn_skips_into_passes(self):

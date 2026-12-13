@@ -6571,12 +6571,12 @@ async fn judge_installed_closure(
     );
     crate::bundle_admission::admit_capsule(
         crate::bundle_admission::CapsuleSource::ReleaseFolder(&folder),
-        pins,
-        row,
+        crate::bundle_admission::AdmissionPolicy::Release { pins, row },
         crate::bundle_admission::BUNDLE_WALK_BUDGET,
         store,
     )
     .await
+    .map(|_| ())
     .map_err(anyhow::Error::new)
 }
 
@@ -6589,6 +6589,21 @@ pub(crate) fn installed_release_pins(
         admit_installed_components(data, FirstPartyCarrierContext::Setup)?
             .and_then(|release| release.admission.pins),
     )
+}
+
+#[cfg(unix)]
+pub(crate) fn installed_stage_release_pins(
+    data: &Path,
+) -> anyhow::Result<Option<std::sync::Arc<crate::capsule_record::ReleasePins>>> {
+    let Some(release) = admit_installed_components(data, FirstPartyCarrierContext::Setup)? else {
+        return Ok(None);
+    };
+    Ok(Some(
+        release
+            .admission
+            .pins
+            .ok_or(crate::capsule_record::UpdateRequired)?,
+    ))
 }
 
 /// Launch reads the controller's claimed generation while its restart journal
