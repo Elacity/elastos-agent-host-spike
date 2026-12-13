@@ -424,15 +424,22 @@ impl CheckedExecutable {
         let check = self
             .chain_restart_check
             .ok_or("chain restart requires release admission")?;
-        if self.home_data_dir.as_deref() != Some(data) {
+        // The resolver holds the canonical Home, but a pin can name it through a symlink.
+        let resolve_home = |path: Option<&Path>| {
+            path.ok_or("chain restart requires a Home")?
+                .canonicalize()
+                .map_err(|error| format!("chain restart cannot resolve Home: {error}"))
+        };
+        let home = resolve_home(Some(data))?;
+        if resolve_home(self.home_data_dir.as_deref())? != home {
             return Err("chain restart Home differs from the original Home".into());
         }
-        let current = check(data, &self.path, authority)?;
+        let current = check(&home, &self.path, authority)?;
         if let Some(reason) = current.refusal {
             return Err(reason);
         }
         if current.path != self.path
-            || current.home_data_dir != self.home_data_dir
+            || resolve_home(current.home_data_dir.as_deref())? != home
             || current.digest != self.digest
         {
             return Err("chain restart executable differs from the original pin".into());

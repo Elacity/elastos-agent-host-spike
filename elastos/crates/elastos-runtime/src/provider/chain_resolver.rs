@@ -1310,6 +1310,28 @@ mod tests {
         }
 
         #[test]
+        fn chain_restart_accepts_the_resolved_home_of_a_symlinked_pin() {
+            let home = tempfile::tempdir().unwrap();
+            let data = home.path().join("data");
+            let alias = home.path().join("alias");
+            std::fs::create_dir(&data).unwrap();
+            std::os::unix::fs::symlink(&data, &alias).unwrap();
+            let path = alias.join("chain-provider");
+            std::fs::write(&path, b"original").unwrap();
+            let pin = pinned(&path, &alias)
+                .with_chain_restart_check(|data, path, _| Ok(pinned(path, data)));
+            let resolved = alias.canonicalize().unwrap();
+            pin.duplicate()
+                .recheck_chain_restart(&resolved, &authority())
+                .unwrap();
+            assert_eq!(
+                pin.recheck_chain_restart(home.path(), &authority())
+                    .unwrap_err(),
+                "chain restart Home differs from the original Home"
+            );
+        }
+
+        #[test]
         fn chain_restart_binds_path_home_and_digest() {
             let home = tempfile::tempdir().unwrap();
             let data = home.path();

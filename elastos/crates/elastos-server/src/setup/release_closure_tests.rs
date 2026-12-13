@@ -3471,6 +3471,10 @@ async fn check_chain_replacement(
     let pin = make_pin(data, &binary);
     let recheck = || pin.recheck_chain_restart(data, &authority);
     recheck().unwrap();
+    let alias = data.join("bin/..");
+    make_pin(&alias, &alias.join("bin").join(name))
+        .recheck_chain_restart(data, &authority)
+        .unwrap();
     let mut different = authority.clone();
     different.audit_events.clear();
     let error = pin.recheck_chain_restart(data, &different).unwrap_err();

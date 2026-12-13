@@ -318,4 +318,6 @@
 # CORE-1 G3b adds 56 lines to recheck the chain release outside the restart
 # lock, compare the original pin and return the first admission refusal.
 # Measured with scripts/core-size.py (18197 -> 18253).
-18253
+# CORE-1 G3b adds 6 lines to resolve the restart Home and both pins before
+# comparing their paths. Measured with scripts/core-size.py (18253 -> 18259).
+18259
