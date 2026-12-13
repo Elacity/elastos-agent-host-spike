@@ -155,9 +155,14 @@ class BookingTest(unittest.TestCase):
                 folder = Path(argv[2])
                 cid = {"clean": "ba", "changed-byte": "bb", "unpinned": "bc", "member": "bd"}[
                     folder.name]
+
+                def finish(result):
+                    result["command"] = [str(part) for part in argv]
+                    return result
+
                 if len(argv) == 3:
                     measured.append(folder.name)
-                    return dict(returncode=0, stdout=json.dumps(dict(cid=cid)))
+                    return finish(dict(returncode=0, stdout=json.dumps(dict(cid=cid))))
                 signature = Path(argv[4])
                 staged.append((folder.name, signature.name))
                 self.assertFalse(store.exists())
@@ -169,22 +174,34 @@ class BookingTest(unittest.TestCase):
                 elif folder.name == "member":
                     shutil.copytree(folder, store / cid)
                     shutil.copyfile(signature, store / (cid + ".sig.json"))
-                    return dict(returncode=0, stdout='{"cid":"bd","files_written":true}')
+                    return finish(dict(returncode=0, stdout='{"cid":"bd","files_written":true}'))
                 elif signature.name == "wrong-publisher.sig.json":
                     case = "wrong-publisher"
                 elif signature.name == "unpinned.sig.json":
                     case = "unpinned"
                 else:
                     case = "clean"
-                return dict(returncode=1, stderr="Error: " + literal[case])
+                return finish(dict(returncode=1, stderr="Error: " + literal[case]))
 
             row = booking.census()[4]
             with patch.object(booking, "command", fake):
                 booking.stage("elastos", root, root, root, root, {}, row)
-            self.assertEqual("PASS", row["status"])
             self.assertEqual(
                 ["changed-byte", "wrong-publisher", "unpinned", "clean", "member"],
                 [case["case"] for case in row["cases"]])
+            self.assertEqual(
+                ["changed-byte", "clean", "unpinned", "clean", "member"],
+                [Path(item["command"][2]).name for item in row["cid_commands"]])
+            self.assertEqual([
+                ("changed-byte", "clean.sig.json"),
+                ("clean", "wrong-publisher.sig.json"),
+                ("unpinned", "unpinned.sig.json"),
+                ("clean", "clean.sig.json"),
+                ("member", "member.sig.json"),
+            ], [
+                (Path(case["actual"]["command"][2]).name, Path(case["actual"]["command"][4]).name)
+                for case in row["cases"]
+            ])
             self.assertEqual(
                 ["changed-byte", "clean", "unpinned", "clean", "member"], measured)
             self.assertEqual([
@@ -194,11 +211,21 @@ class BookingTest(unittest.TestCase):
                 ("clean", "clean.sig.json"),
                 ("member", "member.sig.json"),
             ], staged)
+            self.assertEqual("PASS", row["status"])
             self.assertEqual(
                 {"clean": "ba", "changed-byte": "bb", "wrong-publisher": "ba",
                  "unpinned": "bc", "member": "bd"},
                 row["fixture_cids"])
             self.assertEqual(4, len(set(row["fixture_cids"].values())))
+            bare = json.loads((member / "capsule.json").read_text())
+            bare.pop("requires")
+            (member / "capsule.json").write_text(json.dumps(bare))
+            with self.assertRaisesRegex(ValueError, "name-only"):
+                booking.stage("elastos", root, root, root, root, {}, booking.census()[4])
+            (member / "capsule.json").write_text(json.dumps({
+                "type": "web-projection",
+                "requires": [{"kind": "capsule", "name": "web"}],
+            }))
 
             def unchanged_cid(argv, env, home):
                 if len(argv) == 3 and argv[2].name == "changed-byte":

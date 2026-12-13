@@ -5407,8 +5407,9 @@ async fn stored_stage_admits_a_named_member() {
         member.source.path(),
         &signature,
     )
-    .await
-    .expect("named member");
+    .await;
+    assert!(staged.is_ok(), "{}", staged.as_ref().unwrap_err());
+    let staged = staged.unwrap();
     assert!(staged.files_written);
     assert_eq!(staged.cid, member.cid);
     assert_eq!(staged.signer_did, member.signer);
@@ -5452,8 +5453,9 @@ async fn stored_stage_refuses_a_foreign_root_and_other_signer() {
     );
     let refusal =
         crate::stage_cmd::stage_bundle(&runtime, &member.home.data, foreign.path(), &foreign_sig)
-            .await
-            .expect_err("foreign root staged");
+            .await;
+    assert!(refusal.is_err(), "foreign root staged");
+    let refusal = refusal.unwrap_err();
     assert_eq!(refusal.code(), "bundle_not_release_row", "{refusal}");
     assert!(store_absent(&member.home.data));
     let other_sig = sign_outside(&member.home.data, "other.sig.json", &member.cid, &other);
@@ -5463,8 +5465,9 @@ async fn stored_stage_refuses_a_foreign_root_and_other_signer() {
         member.source.path(),
         &other_sig,
     )
-    .await
-    .expect_err("other signer staged");
+    .await;
+    assert!(refusal.is_err(), "other signer staged");
+    let refusal = refusal.unwrap_err();
     assert_eq!(refusal.code(), "bundle_signature_not_accepted", "{refusal}");
     assert!(store_absent(&member.home.data));
     assert_eq!(
@@ -5495,23 +5498,14 @@ fn stored_stage_source_uses_one_signed_input() {
 
 #[tokio::test]
 async fn stored_stage_refuses_a_different_explicit_cid() {
-    use crate::bundle_admission::{bundle_slot, walk_folder, BUNDLE_WALK_BUDGET};
-
-    let member = stored_member().await;
     let decoy = tempfile::tempdir().unwrap();
     fs::write(
         decoy.path().join("capsule.json"),
-        serde_json::to_vec(&closure_manifest("decoy", &[])).unwrap(),
+        serde_json::to_vec(&closure_manifest("dep", &[])).unwrap(),
     )
     .unwrap();
     fs::write(decoy.path().join("payload.bin"), b"decoy-slot").unwrap();
-    let decoy_cid: elastos_bundle_identity::LabCid = crate::stage_cmd::bundle_cid(decoy.path())
-        .unwrap()
-        .parse()
-        .unwrap();
-    let slot = bundle_slot(&member.home.data, &decoy_cid);
-    copy_dir_recursive(decoy.path(), &slot).unwrap();
-    let before = fs::read(slot.join("payload.bin")).unwrap();
+    let decoy_cid = crate::stage_cmd::bundle_cid(decoy.path()).unwrap();
     let mut manifest = serde_json::json!({
         "schema": "elastos.capsule/v1",
         "name": "edge",
@@ -5536,22 +5530,42 @@ async fn stored_stage_refuses_a_different_explicit_cid() {
     manifest["requires"] = serde_json::json!([{
         "name": "dep",
         "kind": "capsule",
-        "cid": decoy_cid.to_string()
+        "cid": decoy_cid
     }]);
-    let provider = tempfile::tempdir().unwrap();
+    let dep = pack_manifest(&closure_manifest("dep", &[]), &[("payload.bin", b"dep")]);
+    let edge = pack_manifest(&manifest, &[("payload.bin", b"provider")]);
+    let (home, admission, _) = signed_closure_with_seed(
+        &[("dep".into(), dep.clone()), ("edge".into(), edge.clone())],
+        &[],
+        &[],
+        Some([71; 32]),
+    );
+    install_row(&home, &admission, "dep", &dep, true).await;
+    let pins = admission.pins.as_ref().unwrap();
+    let resolved = pins.resolve("edge", false).unwrap();
+    let row = admission.row("edge", resolved.info()).unwrap();
+    let record = pins.record(&row).unwrap();
+    let (_archive, extracted) = crate::release_closure::unpack(&edge, &row).unwrap();
+    super::write_recorded_receipts(&row, &extracted, Some(pins)).unwrap();
+    let source = tempfile::tempdir().unwrap();
+    copy_dir_recursive(&extracted, source.path()).unwrap();
+    let cid = crate::stage_cmd::bundle_cid(source.path()).unwrap();
+    assert_eq!(cid, record.bundle_cid);
+    let parsed: elastos_bundle_identity::LabCid = decoy_cid.parse().unwrap();
+    let slot = crate::bundle_admission::bundle_slot(&home.data, &parsed);
+    copy_dir_recursive(decoy.path(), &slot).unwrap();
+    let before = fs::read(slot.join("payload.bin")).unwrap();
     fs::write(
-        provider.path().join("capsule.json"),
-        serde_json::to_vec(&manifest).unwrap(),
+        crate::bundle_admission::bundle_signature_path(&home.data, &parsed),
+        crate::bundle_admission::tests::signed(&decoy_cid, &fixture_key(&home.data)),
     )
     .unwrap();
-    fs::write(provider.path().join("payload.bin"), b"provider").unwrap();
-    let walked = walk_folder(provider.path(), BUNDLE_WALK_BUDGET).unwrap();
-    let pins = crate::setup::installed_stage_release_pins(&member.home.data)
-        .unwrap()
-        .unwrap();
+    let signature = sign_outside(&home.data, "edge.sig.json", &cid, &fixture_key(&home.data));
+    let (runtime, _hold) = runtime_on(&home.data, &[]).await;
     let error =
-        crate::bundle_admission::admit_staged_release_provider(&walked.bundle, pins.as_ref())
-            .unwrap_err();
+        crate::stage_cmd::stage_bundle(&runtime, &home.data, source.path(), &signature).await;
+    assert!(error.is_err(), "explicit cid staged");
+    let error = error.unwrap_err();
     assert_eq!(error.code(), "bundle_requirement_mismatch", "{error}");
     assert_eq!(fs::read(slot.join("payload.bin")).unwrap(), before);
 }

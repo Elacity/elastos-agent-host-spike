@@ -30,8 +30,8 @@ import subprocess
 import sys
 import tempfile
 
-CANDIDATE = "889ab9977760fd8170f931feebb440655b86aee2"
-TREE = "44e756e17279fcb90104eeba549cdb89acce4df0"
+CANDIDATE = "21fe7c160307f48c84521cfdd9887d0e4c3150f7"
+TREE = "ba8b3c4348e965a49302d7f596cd80f9ffe74bca"
 ROWS = (
     ("1", "CLI run, data and MicroVM", "#2089"),
     ("2", "CLI serve", "#2089"),
@@ -179,6 +179,22 @@ def stage(runtime, home, data, fixtures, work, env, row):
             or unpinned_manifest != {k: v for k, v in clean_manifest.items() if k != "requires"}
             or clean_manifest.get("type") != "web-projection"):
         raise ValueError("expected identical passive manifests except for one unpinned requirement")
+    member_manifest = json.loads((member / "capsule.json").read_text())
+    member_requires = None
+    if isinstance(member_manifest, dict):
+        member_requires = member_manifest.get("requires")
+    member_dep = None
+    if isinstance(member_requires, list) and len(member_requires) == 1:
+        member_dep = member_requires[0]
+    if (not isinstance(member_manifest, dict)
+            or member_manifest.get("type") != "web-projection"
+            or not isinstance(member_dep, dict)
+            or set(member_dep) != {"kind", "name"}
+            or member_dep.get("kind") != "capsule"
+            or not isinstance(member_dep.get("name"), str)
+            or not member_dep["name"]):
+        raise ValueError(
+            "member fixture must be a passive web manifest with one name-only dependency")
     other_files = lambda folder: {k: v[1] for k, v in snapshot(folder).items()
                                   if k != "capsule.json"}
     if other_files(clean) != other_files(unpinned):

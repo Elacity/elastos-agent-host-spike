@@ -1041,7 +1041,11 @@ pub(crate) async fn admit_capsule(
                     }
                     (slot, Some(cid))
                 }
-                CapsuleSource::ReleaseFolder(_) | CapsuleSource::Supplied(_) => unreachable!(),
+                CapsuleSource::ReleaseFolder(_) | CapsuleSource::Supplied(_) => {
+                    return Err(BundleRefusal::Store(
+                        "a release admission does not take a supplied stage".into(),
+                    ));
+                }
             };
             let FolderIdentity::Walked(walked) = walk_folder_or_archive(&folder, None, budget)?
             else {
@@ -1101,10 +1105,7 @@ async fn admit_stored_bundle(
         return Err(BundleRefusal::TrustSetEmpty);
     }
     let Some(pins) = pins else {
-        return Err(BundleRefusal::Walk {
-            code: "bundle_release_bytes",
-            detail: "stored admission has no release pins".into(),
-        });
+        return staged_without_release(signed, trust, budget, store).await;
     };
     let bundle = signed.bundle();
     let accepted = signed.accepted();
@@ -1218,7 +1219,10 @@ pub(crate) async fn admit_pinned_closure(
 pub(crate) fn admit_staged_provider(
     bundle: &CheckedBundle,
 ) -> Result<Option<AdmittedBundle>, BundleRefusal> {
-    admit_staged_provider_in(bundle, ManifestRelease::Standalone)
+    admit_staged_provider_in(
+        bundle,
+        ManifestRelease::Standalone(std::marker::PhantomData),
+    )
 }
 
 fn admit_staged_provider_in(
@@ -1344,24 +1348,25 @@ pub(crate) async fn close_staged_bundle(
 ) -> Result<AdmittedFolder, BundleRefusal> {
     #[cfg(unix)]
     {
-        match crate::setup::installed_stage_release_pins(store) {
-            Ok(Some(pins)) => {
-                return admit_capsule(
-                    CapsuleSource::Supplied(signed),
-                    AdmissionPolicy::Store {
-                        trust,
-                        pins: Some(pins.as_ref()),
-                    },
-                    budget_after(budget, report),
-                    store,
-                )
-                .await;
-            }
-            Ok(None) => {}
+        let pins = match crate::setup::installed_stage_release_pins(store) {
+            Ok(pins) => pins,
             Err(error) => return Err(stage_release_refusal(error)),
-        }
+        };
+        return admit_capsule(
+            CapsuleSource::Supplied(signed),
+            AdmissionPolicy::Store {
+                trust,
+                pins: pins.as_deref(),
+            },
+            budget_after(budget, report),
+            store,
+        )
+        .await;
     }
-    staged_without_release(signed, report, trust, budget, store).await
+    #[cfg(not(unix))]
+    {
+        staged_without_release(signed, trust, budget_after(budget, report), store).await
+    }
 }
 
 #[cfg(unix)]
@@ -1383,7 +1388,6 @@ fn stage_release_refusal(error: anyhow::Error) -> BundleRefusal {
 
 async fn staged_without_release(
     signed: &SignedBundle<'_>,
-    report: &WalkReport,
     trust: &SignatureVerifier,
     budget: Budget,
     store: &Path,
@@ -1400,7 +1404,7 @@ async fn staged_without_release(
         bundle.manifest_name(),
         &manifest,
         trust,
-        budget_after(budget, report),
+        budget,
         store,
     )
     .await?;
@@ -2005,11 +2009,14 @@ pub(crate) fn ordinary_manifest(bytes: &[u8]) -> Result<CapsuleManifest, serde_j
 /// bytes once, with that same reader, for the bundle's name and the form of
 /// its pins: see `Runtime::run_by_bundle`'s per-bundle checks.)
 pub fn admit_bundle_manifest(bundle: &CheckedBundle) -> Result<AdmittedBundle, BundleRefusal> {
-    admit_bundle_manifest_in(bundle, ManifestRelease::Standalone)
+    admit_bundle_manifest_in(
+        bundle,
+        ManifestRelease::Standalone(std::marker::PhantomData),
+    )
 }
 
 enum ManifestRelease<'a> {
-    Standalone,
+    Standalone(std::marker::PhantomData<&'a ()>),
     #[cfg(unix)]
     Member(&'a crate::capsule_record::ReleasePins),
 }
@@ -2188,7 +2195,7 @@ fn admit_bundle_manifest_in(
 
 fn release_keeps_external_outside_edges(release: &ManifestRelease<'_>) -> bool {
     match release {
-        ManifestRelease::Standalone => false,
+        ManifestRelease::Standalone(_) => false,
         #[cfg(unix)]
         ManifestRelease::Member(_) => true,
     }
@@ -2201,7 +2208,7 @@ fn manifest_edges(
     release: &ManifestRelease<'_>,
 ) -> Result<Vec<(String, String)>, BundleRefusal> {
     match release {
-        ManifestRelease::Standalone => Ok(parsed.to_vec()),
+        ManifestRelease::Standalone(_) => Ok(parsed.to_vec()),
         #[cfg(unix)]
         ManifestRelease::Member(pins) => release_member_edges(manifest, kind, parsed, pins),
     }
