@@ -145,7 +145,7 @@ fn bundle_file(root: &Path, path: &Path, create: bool) -> anyhow::Result<std::fs
 fn bundle_file(root: &Path, path: &Path, create: bool) -> anyhow::Result<std::fs::File> {
     let file = contained_output(root, path)?;
     if create {
-        create_missing_parents(root, path)?;
+        create_missing_parents(root, path, "bundle file")?;
         Ok(open_created(&file)?)
     } else {
         Ok(std::fs::File::open(file)?)
@@ -194,7 +194,7 @@ fn checked_bundle_path(dir: &Path, out: &Path) -> anyhow::Result<(PathBuf, PathB
 
 fn bundle_destination(dir: &Path, out: &Path) -> anyhow::Result<PathBuf> {
     let (root, relative) = checked_bundle_path(dir, out)?;
-    create_missing_parents(&root, &relative)?;
+    create_missing_parents(&root, &relative, "bundle destination")?;
     Ok(root.join(relative))
 }
 
@@ -418,7 +418,7 @@ fn parent_stays_inside(dir: &Path, entry: &Path, out: &Path) -> anyhow::Result<P
     Ok(out.to_path_buf())
 }
 
-fn create_missing_parents(dir: &Path, entry: &Path) -> anyhow::Result<()> {
+fn create_missing_parents(dir: &Path, entry: &Path, label: &str) -> anyhow::Result<()> {
     let parts = entry_parts(entry)?;
     let mut cursor = dir.to_path_buf();
     for name in parts.iter().take(parts.len().saturating_sub(1)) {
@@ -426,8 +426,9 @@ fn create_missing_parents(dir: &Path, entry: &Path) -> anyhow::Result<()> {
         match std::fs::symlink_metadata(&cursor) {
             Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
                 anyhow::bail!(
-                    "entrypoint {} is a symlink; refusing to write outside the capsule directory",
-                    entry.display()
+                    "{label} {} has a symlink or non-directory parent {}",
+                    dir.join(entry).display(),
+                    cursor.display()
                 );
             }
             Ok(_) => {}
@@ -435,7 +436,13 @@ fn create_missing_parents(dir: &Path, entry: &Path) -> anyhow::Result<()> {
                 if let Err(create_err) = std::fs::create_dir(&cursor) {
                     match std::fs::symlink_metadata(&cursor) {
                         Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
-                        _ => return Err(create_err.into()),
+                        _ => {
+                            return Err(anyhow::Error::new(create_err).context(format!(
+                                "cannot create parent {} for {label} {}",
+                                cursor.display(),
+                                dir.join(entry).display()
+                            )));
+                        }
                     }
                 }
             }
@@ -447,7 +454,7 @@ fn create_missing_parents(dir: &Path, entry: &Path) -> anyhow::Result<()> {
 
 fn write_component(dir: &Path, entry: &Path, bytes: &[u8]) -> anyhow::Result<PathBuf> {
     contained_output(dir, entry)?;
-    create_missing_parents(dir, entry)?;
+    create_missing_parents(dir, entry, "entrypoint")?;
     let out = contained_output(dir, entry)?;
     write_without_following(&out, bytes)?;
     Ok(out)
@@ -963,6 +970,15 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn default_bundle_keeps_only_declared_icons_and_nested_component() {
+        with_set_home(
+            "ELASTOS_TEST_DEFAULT_BUNDLE_CHILD",
+            "build_cmd::tests::default_bundle_keeps_only_declared_icons_and_nested_component",
+            check_default_bundle,
+        );
+    }
+
+    #[cfg(unix)]
+    fn check_default_bundle() {
         use std::fs;
         with_fake_cargo(&bus_v2_core(), |dir| {
             let path = dir.join("capsule.json");
@@ -987,7 +1003,8 @@ mod tests {
                 fs::write(icons.join(format!("icon-{size}.png")), size.to_string()).unwrap();
             }
             std::os::unix::fs::symlink("other.png", &first).unwrap();
-            assert!(build().is_err());
+            let err = build().unwrap_err().to_string();
+            assert!(err.contains("icon-32.png"), "{err}");
             assert!(!out.exists());
             fs::remove_file(&first).unwrap();
             fs::File::create(&first)
@@ -1026,6 +1043,24 @@ mod tests {
             );
             assert!(super::bundle_destination(&dir, &source.join("out")).is_err());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bundle_parent_replaced_after_validation_names_the_destination() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let out = root.join("new/bundle");
+        let (base, relative) = super::checked_bundle_path(&root.join("source"), &out).unwrap();
+        std::os::unix::fs::symlink(&root, root.join("new")).unwrap();
+        let err = super::create_missing_parents(&base, &relative, "bundle destination")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(&format!("bundle destination {}", out.display())),
+            "{err}"
+        );
+        assert!(!err.contains("entrypoint"), "{err}");
     }
 
     #[cfg(unix)]
