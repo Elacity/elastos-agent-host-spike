@@ -429,11 +429,12 @@ impl ActivationOrder {
     }
 
     /// Run `write` while this order is held, and only when no exit is recorded.
-    /// An exit that arrives during `write` waits until `write` returns, so
-    /// Running cannot be published after that exit was observed.
+    /// A clean process exit reserves `draining` before the wait word is frozen
+    /// into `exit`. An exit that arrives during `write` waits until `write`
+    /// returns, so Running cannot be published after that exit was observed.
     pub fn publish_unless_exited(&self, write: impl FnOnce() -> bool) -> bool {
         let order = self.0.lock().unwrap_or_else(|err| err.into_inner());
-        if order.exit.is_some() {
+        if order.boundary().is_some() {
             return false;
         }
         write()
@@ -1295,9 +1296,9 @@ impl ComponentProvider {
                 let host = self.host_state.clone();
                 drop(instances);
                 self.clear_bridge_principal(capsule_id).await;
-                // The supervisor removes the entry after reap. A lost watcher
-                // drops that task, so this end removes the entry once the
-                // outcome is published or the sender is gone.
+                // The supervisor removes the entry after reap, then publishes
+                // the outcome. A lost watcher drops that task, so this end
+                // removes the entry only once that publication arrives.
                 if starting {
                     std::thread::Builder::new()
                         .name("worker-forget".into())
@@ -1307,19 +1308,28 @@ impl ComponentProvider {
                                 .build()
                                 .expect("worker forget runtime");
                             runtime.block_on(async move {
-                                let _ = tokio::time::timeout(Duration::from_secs(5), async {
-                                    loop {
-                                        if outcome.borrow().is_some() {
-                                            break;
+                                // The supervisor publishes the outcome after the
+                                // driver returns. A five-second wait that ends
+                                // while that sender is still open is not reap:
+                                // the child can still be running, so the slot stays.
+                                // A dropped sender means that supervisor task is
+                                // gone and its child owner dropped with it.
+                                let confirmed =
+                                    tokio::time::timeout(Duration::from_secs(5), async {
+                                        loop {
+                                            if outcome.borrow().is_some() {
+                                                return true;
+                                            }
+                                            if outcome.changed().await.is_err() {
+                                                return true;
+                                            }
                                         }
-                                        if outcome.changed().await.is_err() {
-                                            break;
-                                        }
-                                    }
-                                })
-                                .await;
-                                instances_bg.write().await.remove(&id);
-                                host.close_guest(&id);
+                                    })
+                                    .await;
+                                if matches!(confirmed, Ok(true)) {
+                                    instances_bg.write().await.remove(&id);
+                                    host.close_guest(&id);
+                                }
                             });
                         })
                         .expect("worker forget thread");
@@ -9950,6 +9960,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cleanup_keeps_the_slot_until_the_outcome_is_published() {
+        let provider = ComponentProvider::new();
+        let local = load_v2_fixture(&provider, v2_variant(&[])).await;
+        let (release, hold) = oneshot::channel();
+        let handle = provider
+            .register_worker(local.manifest, |ready, stop, _| async move {
+                drop(stop);
+                ready.send(()).unwrap();
+                let _ = hold.await;
+                Ok(Outcome::Returned)
+            })
+            .await
+            .unwrap();
+        let mut activation = provider.start_resident(&handle).await.unwrap();
+        provider.forget_instance(&handle.id).await;
+        // The forget thread uses its own clock. Five seconds is its bound.
+        // The driver is still inside `hold`, so reap is not confirmed.
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert_eq!(
+            provider.status(&handle).await.unwrap(),
+            CapsuleStatus::Stopping
+        );
+        assert!(v2_slot(&provider.instances.read().await[&handle.id]));
+        release.send(()).unwrap();
+        assert_eq!(activation.ended().await, ActivationOutcome::Returned);
+        assert!(provider.status(&handle).await.is_err());
+    }
+
+    #[tokio::test]
     async fn resident_start_waits_for_failed_instantiation() {
         let provider = ComponentProvider::new();
         let (_, mut manifest) = component_fixture();
@@ -10084,6 +10123,20 @@ mod tests {
             true
         });
         assert!(!published);
+        assert!(!wrote);
+    }
+
+    #[test]
+    fn a_process_exit_drain_is_not_published() {
+        let order = ActivationOrder::default();
+        order.observe_process_exit();
+        assert!(!order.exit_observed());
+        let mut wrote = false;
+        let published = order.publish_unless_exited(|| {
+            wrote = true;
+            true
+        });
+        assert!(!published, "Running followed a process exit");
         assert!(!wrote);
     }
 

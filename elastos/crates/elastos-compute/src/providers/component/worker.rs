@@ -74,16 +74,17 @@ pub fn run_v1(bytes: Vec<u8>, stop: &WorkerStop, ready: impl FnOnce()) -> Outcom
     };
     drop(bytes);
     // The Run frame carries no fuel field, so this binary sets its own budget.
-    // `journey-spin` is the installed-journey build. Package tests keep
-    // `COMPONENT_FUEL` and the 10 s deadline.
-    #[cfg(feature = "journey-spin")]
+    // Package tests keep `COMPONENT_FUEL` and the 10 s deadline, including a
+    // build that enables the empty `journey-spin` feature. The installed
+    // journey binary is a separate `cargo build` with `--cfg journey_spin`.
+    #[cfg(journey_spin)]
     let state = {
         let mut state = sealed_state(stop);
         state.fuel = u64::MAX;
         state.run_deadline = std::time::Duration::from_secs(30);
         state
     };
-    #[cfg(not(feature = "journey-spin"))]
+    #[cfg(not(journey_spin))]
     let state = sealed_state(stop);
     let mut linker = Linker::new(&engine);
     if linker.instance("elastos:bus/types@1.0.0").is_err() {

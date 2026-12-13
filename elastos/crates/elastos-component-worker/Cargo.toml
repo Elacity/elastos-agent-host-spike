@@ -12,6 +12,7 @@ sha2 = "0.10"
 
 [features]
 test-hooks = ["elastos-compute/test-hooks"]
+# Does not change the worker binary. The journey fuel cfg is not this feature.
 journey-spin = ["elastos-compute/journey-spin"]
 
 [lints.rust]

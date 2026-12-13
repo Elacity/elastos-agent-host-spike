@@ -7,7 +7,7 @@ use std::{fs, process::Command, sync::OnceLock};
 const WORKER: &str = "elastos-component-worker";
 
 // A server-only test run also needs the worker from this checkout.
-fn built_worker(features: Option<&str>) -> Vec<u8> {
+fn built_worker(spin: bool) -> Vec<u8> {
     let mut build = Command::new(env!("CARGO"));
     build
         .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
@@ -19,8 +19,16 @@ fn built_worker(features: Option<&str>) -> Vec<u8> {
             "-p",
             WORKER,
         ]);
-    if let Some(features) = features {
-        build.args(["--features", features]);
+    if spin {
+        // Isolate the journey budget from package tests. `--features
+        // journey-spin` does not change fuel, so `worker_v1_lifecycle` keeps
+        // the seven-second limited case.
+        let mut flags = std::env::var("RUSTFLAGS").unwrap_or_default();
+        if !flags.is_empty() && !flags.ends_with(' ') {
+            flags.push(' ');
+        }
+        flags.push_str("--cfg journey_spin");
+        build.env("RUSTFLAGS", flags);
     }
     let build = build.output().unwrap();
     assert!(
@@ -43,18 +51,16 @@ pub(super) fn worker_binary() -> &'static [u8] {
     BYTES
         .get_or_init(|| {
             let spin = std::env::var("ELASTOS_TEST_WORKER_STARTS").ok().as_deref() == Some("1");
-            built_worker(spin.then_some("journey-spin"))
+            built_worker(spin)
         })
         .as_slice()
 }
 
-/// The installed journey binary. `journey-spin` sets that binary's own v1
-/// fuel. The worker package tests are not built with it.
+/// The installed journey binary. `--cfg journey_spin` sets that binary's own
+/// v1 fuel. The worker package tests are not built with it.
 pub(super) fn worker_spin_binary() -> &'static [u8] {
     static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
-    BYTES
-        .get_or_init(|| built_worker(Some("journey-spin")))
-        .as_slice()
+    BYTES.get_or_init(|| built_worker(true)).as_slice()
 }
 
 pub(super) fn install_worker(data: &Path, bytes: &[u8], key: SigningKey) {

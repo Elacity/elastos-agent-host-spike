@@ -142,16 +142,22 @@ fn child_commands(pids: &[u32]) -> String {
 }
 
 async fn gone(runtime: &Runtime, handle: &CapsuleHandle, pid: u32) {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if !children().contains(&pid) && !runtime.provider_entry_for_test(handle).await {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let live = children().contains(&pid);
+        let entry = runtime.provider_entry_for_test(handle).await;
+        if !live && !entry {
+            break;
         }
-    })
-    .await
-    .expect("reap and provider cleanup");
+        if tokio::time::Instant::now() >= deadline {
+            let name = runtime
+                .get_capsule(handle.id.as_str())
+                .await
+                .map(|row| row.name);
+            panic!("reap and provider cleanup for {name:?}: pid {pid} live {live} entry {entry}");
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert!(runtime
         .context_left_for_test(handle.id.as_str())
         .await
@@ -178,6 +184,44 @@ async fn worker_owner_reaps_and_publishes_once() {
         .configure_capsule_admission(&data, &[trusted], false)
         .await
         .unwrap();
+    // Selector stays off. A local start must move the engine counter, so a
+    // later unchanged count cannot pass while the counter is stuck at zero.
+    let local_before = children();
+    let engine_before = LOCAL_ENGINE_ENTRIES.load(Ordering::Relaxed);
+    let quiet = place(&data, &key, "quiet-local", &super::quiet_component(), false);
+    let local = started(&runtime, &quiet).await;
+    let ended = until_ended(&runtime, local.id.as_str(), false).await;
+    assert_eq!(ended.status, CAPSULE_STOPPED, "{ended:?}");
+    assert!(
+        LOCAL_ENGINE_ENTRIES.load(Ordering::Relaxed) > engine_before,
+        "the local engine did not run"
+    );
+    assert!(
+        born(&local_before).is_empty(),
+        "a local start has no worker child"
+    );
+    let local_v2 = place(&data, &key, "local-v2", &v2_home_bytes("stay"), true);
+    let kids = children();
+    let engine_before = LOCAL_ENGINE_ENTRIES.load(Ordering::Relaxed);
+    let guest = started(&runtime, &local_v2).await;
+    until_running(&runtime, guest.id.as_str()).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if LOCAL_ENGINE_ENTRIES.load(Ordering::Relaxed) >= engine_before + 3 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("v2 compile, instantiate and run were not all counted");
+    assert!(
+        born(&kids).is_empty(),
+        "a local v2 start has no worker child"
+    );
+    runtime.stop_capsule_by_id(guest.id.as_str()).await.unwrap();
+    until_ended(&runtime, guest.id.as_str(), false).await;
+
     runtime.select_worker_starts_for_test(true);
     let audit = Arc::new(AuditLog::new());
     let pending =
@@ -196,6 +240,50 @@ async fn worker_owner_reaps_and_publishes_once() {
         .await;
 
     let stay = v2_home_bytes("stay");
+    let worker_json = data
+        .join("capsules")
+        .join("elastos-component-worker")
+        .join("capsule.json");
+    let saved_worker = std::fs::read(&worker_json).unwrap();
+    let mut denied: serde_json::Value = serde_json::from_slice(&saved_worker).unwrap();
+    denied["authority"]["rights"] = serde_json::json!([{"id": "storage", "rules": ["read"]}]);
+    std::fs::write(&worker_json, denied.to_string()).unwrap();
+    let refused = place(&data, &key, "refused", &stay, true);
+    let before_engine = LOCAL_ENGINE_ENTRIES.load(Ordering::Relaxed);
+    let kids = children();
+    match runtime
+        .start_local_with_signer(&refused, Vec::new(), None, None, None)
+        .await
+    {
+        Err(error) => assert!(error.to_string().contains("zero rights"), "{error}"),
+        Ok((handle, _)) => {
+            let ended = until_ended(&runtime, handle.id.as_str(), true).await;
+            let cause = ended.cause.unwrap_or_default();
+            assert!(cause.contains("zero rights"), "{cause}");
+        }
+    }
+    assert_eq!(LOCAL_ENGINE_ENTRIES.load(Ordering::Relaxed), before_engine);
+    assert!(born(&kids).is_empty(), "a refused worker started a child");
+    std::fs::write(&worker_json, &saved_worker).unwrap();
+    let binary = data.join("bin").join("elastos-component-worker");
+    let saved_binary = std::fs::read(&binary).unwrap();
+    crate::test_support::write_from_child(&binary, b"not-the-worker", 0o700);
+    let before_engine = LOCAL_ENGINE_ENTRIES.load(Ordering::Relaxed);
+    match runtime
+        .start_local_with_signer(&refused, Vec::new(), None, None, None)
+        .await
+    {
+        Err(error) => assert!(error.to_string().contains("checksum"), "{error}"),
+        Ok((handle, _)) => {
+            let ended = until_ended(&runtime, handle.id.as_str(), true).await;
+            let cause = ended.cause.unwrap_or_default();
+            assert!(cause.contains("checksum"), "{cause}");
+        }
+    }
+    assert_eq!(LOCAL_ENGINE_ENTRIES.load(Ordering::Relaxed), before_engine);
+    assert!(born(&kids).is_empty(), "a swapped worker started a child");
+    crate::test_support::write_from_child(&binary, &saved_binary, 0o700);
+
     let peer_folder = place(&data, &key, "peer", &stay, true);
     let peer_before = children();
     let peer = started(&runtime, &peer_folder).await;
@@ -208,6 +296,45 @@ async fn worker_owner_reaps_and_publishes_once() {
             .any(|digest| *digest == <[u8; 32]>::from(Sha256::digest(&stay))),
         "the worker acknowledged a different digest"
     );
+    let swap_folder = place(&data, &key, "replaced", &stay, true);
+    let entry = swap_folder.join("app.component.wasm");
+    let _ = super::super::worker_load_home::take_acknowledged_digests();
+    let before_engine = LOCAL_ENGINE_ENTRIES.load(Ordering::Relaxed);
+    let swapped = runtime
+        .select_component(
+            &swap_folder,
+            Vec::new(),
+            (None, None, None),
+            None,
+            super::super::Selection::Start(super::super::LaunchMode::Detached),
+            (|_| {}, |_| std::fs::write(&entry, b"replaced").unwrap()),
+        )
+        .await
+        .unwrap();
+    let super::super::Selected::Started(swapped) = swapped else {
+        panic!("worker did not start");
+    };
+    until_running(&runtime, swapped.0.id.as_str()).await;
+    let admitted: [u8; 32] = Sha256::digest(&stay).into();
+    assert_ne!(admitted, <[u8; 32]>::from(Sha256::digest(b"replaced")));
+    assert_eq!(
+        super::super::worker_load_home::take_acknowledged_digests(),
+        vec![admitted],
+        "the worker ran the bytes written after admission"
+    );
+    assert_eq!(std::fs::read(&entry).unwrap(), b"replaced");
+    assert_eq!(
+        LOCAL_ENGINE_ENTRIES.load(Ordering::Relaxed),
+        before_engine,
+        "replacing the source compiled locally"
+    );
+    runtime
+        .stop_capsule_by_id(swapped.0.id.as_str())
+        .await
+        .unwrap();
+    until_ended(&runtime, swapped.0.id.as_str(), false).await;
+    // That stop reaped a clean exit. The loss below is the next signal.
+    let _ = super::super::worker_load_home::take_evidence();
     let component = runtime.component_provider.as_ref().unwrap();
 
     let before = children();
@@ -346,6 +473,27 @@ async fn worker_owner_reaps_and_publishes_once() {
     assert_eq!(ended.status, CAPSULE_STOPPED, "{ended:?}");
     assert_eq!(ended.cause.as_deref(), Some("stopped: user"), "{ended:?}");
 
+    // Exit first, then Stop. The recorded cause stays the exit, not the ticket.
+    let exit_before = children();
+    let exit_index = runtime.worker_control_len_for_test();
+    let exit_folder = place(&data, &key, "exit-first", &stay, true);
+    let exit_first = started(&runtime, &exit_folder).await;
+    until_running(&runtime, exit_first.id.as_str()).await;
+    let exit_pid = owner_pid(&exit_before);
+    let (_, interrupt) = runtime.worker_control_for_test(exit_index);
+    interrupt.notify_one();
+    let ended = until_ended(&runtime, exit_first.id.as_str(), false).await;
+    assert_eq!(ended.status, CAPSULE_FAILED, "{ended:?}");
+    assert_ne!(ended.cause.as_deref(), Some("stopped: user"), "{ended:?}");
+    let cause = ended.cause.clone();
+    gone(&runtime, &exit_first, exit_pid).await;
+    let again = runtime
+        .stop_capsule_by_id(exit_first.id.as_str())
+        .await
+        .unwrap()
+        .expect("the ended row is still listed");
+    assert_eq!(again.cause, cause, "a late stop renamed the end");
+
     let drop_folder = place(&data, &key, "dropped", &stay, true);
     let pending_for_drop = Arc::clone(&pending);
     let dropped = std::thread::scope(|scope| {
@@ -361,6 +509,11 @@ async fn worker_owner_reaps_and_publishes_once() {
                     let guest = started(&runtime, &drop_folder).await;
                     until_running(&runtime, guest.id.as_str()).await;
                     let pid = owner_pid(&before);
+                    assert_eq!(
+                        runtime.provider_principal_for_test(&guest).await,
+                        Some(None),
+                        "the running activation had no principal binding"
+                    );
                     let provider = runtime.component_provider.as_ref().unwrap();
                     provider
                         .testing_hold_grant(
@@ -401,6 +554,10 @@ async fn worker_owner_reaps_and_publishes_once() {
     assert_eq!(ended.status, CAPSULE_FAILED, "{ended:?}");
     assert_eq!(ended.cause.as_deref(), Some(super::super::CAUSE_TASK_LOST));
     gone(&runtime, &dropped.0, dropped.1).await;
+    assert!(runtime
+        .provider_principal_for_test(&dropped.0)
+        .await
+        .is_none());
     let reuse_before = children();
     let reuse = started(&runtime, &place(&data, &key, "reuse", &stay, true)).await;
     until_running(&runtime, reuse.id.as_str()).await;
@@ -413,6 +570,11 @@ async fn worker_owner_reaps_and_publishes_once() {
     runtime.stop_capsule_by_id(peer.id.as_str()).await.unwrap();
     let ended = until_ended(&runtime, peer.id.as_str(), false).await;
     assert_eq!(ended.status, CAPSULE_STOPPED, "{ended:?}");
+    assert_eq!(ended.cause.as_deref(), Some("stopped: user"), "{ended:?}");
+    assert!(
+        !children().contains(&peer_pid),
+        "stop left the child running"
+    );
     assert!(!component.guest_holds_grant(&dropped.0.id, "grant-a").await);
     assert!(!component.testing_read_noted(&dropped.0.id, "grant-a").await);
     assert!(component
@@ -432,6 +594,14 @@ async fn worker_owner_reaps_and_publishes_once() {
         })
         .count();
     assert_eq!(denials, 1);
+    let stops = audit
+        .recent_events(usize::MAX)
+        .into_iter()
+        .filter(|event| {
+            matches!(event, AuditEvent::CapsuleStop { capsule_id, .. } if capsule_id == dropped.0.id.as_str())
+        })
+        .count();
+    assert_eq!(stops, 1, "the end audited a second stop");
     runtime.stop_capsule_by_id(reuse.id.as_str()).await.unwrap();
 }
 

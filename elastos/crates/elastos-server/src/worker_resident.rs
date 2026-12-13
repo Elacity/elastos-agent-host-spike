@@ -85,6 +85,10 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
     // Production has no test interrupt. The arm stays so the select does not
     // depend on a cfg attribute. It is disabled because `saw_interrupt` starts set.
     let mut saw_interrupt = !cfg!(test);
+    // 2e: a grace kill continues the read so a buffered Ended can still arrive.
+    // The limit bit is fixed only after that frame, and only a confirmed SIGKILL
+    // may synthesize the stop outcome.
+    let mut escalated = false;
 
     // read() is cancellation safe. Keep the cursor and the first-byte timer
     // outside select so neither a Stop nor a wait word restarts a record.
@@ -101,34 +105,29 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
         if wake.is_some_and(|t| Instant::now() >= t) {
             ensure!(wake == grace, "worker timeout");
             // Closing stdin here would race SIGKILL with the worker's EOF exit.
-            request.order.observe_exit();
+            request.order.observe_process_exit();
             signal_kill(io);
             let end = deadline.unwrap();
-            let word = (*timeout_at(end, exit.wait_for(Option::is_some)).await??)
-                .context("missing worker status")?;
-            ensure!(
-                Instant::now() < end
-                    && libc::WIFSIGNALED(word)
-                    && libc::WTERMSIG(word) == libc::SIGKILL,
-                "unconfirmed worker stop"
-            );
-            ensure!(partial.is_none(), "incomplete worker event");
-            return Ok(if v2 {
-                Outcome::StopDeadline
-            } else {
-                Outcome::Stopped
-            });
+            status = *timeout_at(end, exit.wait_for(Option::is_some)).await??;
+            ensure!(Instant::now() < end, "unconfirmed worker stop");
+            // Reuse the frame cursor and the original Stop deadline. Even a
+            // killed worker may have flushed Ended before the signal arrived.
+            escalated = true;
+            continue;
         }
         tokio::select! {
             biased;
             _ = sleep_until(wake.unwrap_or(start)), if wake.is_some() => continue,
             word = async { exit.wait_for(Option::is_some).await.map(|s| *s) }, if !exited => {
                 status = word?;
-                if status == Some(0) {
-                    request.order.observe_process_exit();
-                } else {
-                    request.order.observe_exit();
-                }
+                request.order.observe_process_exit();
+            }
+            // A test loss is not left behind bytes the guest already wrote.
+            // Production disables this arm (`saw_interrupt` starts set).
+            _ = &mut interrupt_wait, if !terminal && !saw_interrupt => {
+                saw_interrupt = true;
+                signal_kill(io);
+                deadline = Some(Instant::now() + 2 * SECOND);
             }
             n = io.read(&mut buf[pos..]), if !eof => {
                 let n = n?;
@@ -165,11 +164,6 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
                     }
                 }
             }
-            _ = &mut interrupt_wait, if !terminal && !saw_interrupt => {
-                saw_interrupt = true;
-                signal_kill(io);
-                deadline = Some(Instant::now() + 2 * SECOND);
-            }
             stop = &mut request.stop, if !terminal && !controlled => {
                 controlled = true;
                 #[cfg(test)]
@@ -199,6 +193,19 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
             let drain = Instant::now() + 2 * SECOND;
             deadline = Some(deadline.unwrap_or(drain).min(drain));
         }
+    }
+    if escalated {
+        let word = status.context("missing worker status")?;
+        ensure!(
+            libc::WIFSIGNALED(word) && libc::WTERMSIG(word) == libc::SIGKILL,
+            "unconfirmed worker stop"
+        );
+        ensure!(partial.is_none(), "incomplete worker event");
+        return Ok(if v2 {
+            Outcome::StopDeadline
+        } else {
+            Outcome::Stopped
+        });
     }
     ensure!(status == Some(0), "abnormal worker exit");
     ended.context("unexpected worker EOF")

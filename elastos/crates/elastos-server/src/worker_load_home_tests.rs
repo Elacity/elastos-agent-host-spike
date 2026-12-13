@@ -351,40 +351,42 @@ async fn direct_worker() -> Result<(
     any(target_os = "macos", target_os = "linux"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-pub(in crate::runtime) async fn register_fixture(
-    provider: &elastos_compute::providers::ComponentProvider,
-    bytes: Vec<u8>,
-    manifest: elastos_common::CapsuleManifest,
-    child: oneshot::Sender<u32>,
-) -> Result<elastos_compute::CapsuleHandle> {
-    use elastos_common::ElastosError;
-    Ok(provider
-        .register_worker(manifest.clone(), move |ready, stop, order| async move {
-            let (_temp, pid, fork, io) = direct_worker()
-                .await
-                .map_err(|e| ElastosError::Compute(e.to_string()))?;
-            child.send(pid).unwrap();
-            let run = Resident {
-                manifest,
-                ready,
-                stop,
-                order,
-                mode: TestStop::LoseWorker,
-                loss: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                interrupt: std::sync::Arc::new(tokio::sync::Notify::new()),
-                run_sent: None,
-            };
-            let (done, result) = oneshot::channel();
-            super::exchange_load(io, fork.exit_watch(), bytes, Some(run), done, move |_| {
-                fork.signal_kill()
+impl crate::runtime::tests::ResidentFixture<'_> {
+    pub(in crate::runtime) async fn load_admitted(
+        &self,
+        bytes: Vec<u8>,
+        manifest: elastos_common::CapsuleManifest,
+    ) -> elastos_common::Result<elastos_compute::CapsuleHandle> {
+        use elastos_common::ElastosError;
+        let child = self.pid.clone();
+        self.provider
+            .register_worker(manifest.clone(), move |ready, stop, order| async move {
+                let (_temp, pid, fork, io) = direct_worker()
+                    .await
+                    .map_err(|e| ElastosError::Compute(e.to_string()))?;
+                child.set(pid).expect("only one child per handle");
+                let run = Resident {
+                    manifest,
+                    ready,
+                    stop,
+                    order,
+                    mode: TestStop::LoseWorker,
+                    loss: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    interrupt: std::sync::Arc::new(tokio::sync::Notify::new()),
+                    run_sent: None,
+                };
+                let (done, result) = oneshot::channel();
+                super::exchange_load(io, fork.exit_watch(), bytes, Some(run), done, move |_| {
+                    fork.signal_kill()
+                })
+                .await;
+                match result.await.unwrap() {
+                    Ok(Either::Right(outcome)) => Ok(outcome),
+                    other => Err(ElastosError::Compute(format!("{other:?}"))),
+                }
             })
-            .await;
-            match result.await.unwrap() {
-                Ok(Either::Right(outcome)) => Ok(outcome),
-                other => Err(ElastosError::Compute(format!("{other:?}"))),
-            }
-        })
-        .await?)
+            .await
+    }
 }
 
 // Use the actual worker control reader and ForkChild reaper independently of
@@ -531,6 +533,8 @@ async fn resident_keeps_stdin_open_for_run() -> Result<()> {
                 } else {
                     libc::SIGKILL
                 }));
+                // A reaped child closes stdout, including after a partial write.
+                peer.shutdown().await?;
             }
             _ => {
                 let repeats = if case == "duplicate" { 2 } else { 1 };
@@ -585,6 +589,80 @@ async fn resident_keeps_stdin_open_for_run() -> Result<()> {
         }
         task.await?;
     }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn nonzero_exit_drains_buffered_limit() -> Result<()> {
+    buffered_limit(false, 1 << 8).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn forced_stop_drains_buffered_limit() -> Result<()> {
+    buffered_limit(true, libc::SIGKILL).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn unconfirmed_stop_drains_buffered_limit() -> Result<()> {
+    buffered_limit(true, 1 << 8).await
+}
+
+async fn buffered_limit(force: bool, word: i32) -> Result<()> {
+    use elastos_common::worker_load::Event::{Ended, GuestReady};
+    let json = crate::runtime::tests::component_manifest_json("app");
+    let (run, started, stop) = request(json.as_bytes(), TestStop::Cooperate)?;
+    let order = run.order.clone();
+    let before = order.stop_intent();
+    let (io, mut peer) = duplex(4096);
+    let (sender, exit) = watch::channel(None);
+    let (done, result) = oneshot::channel();
+    let (signal, mut killed) = tokio::sync::mpsc::unbounded_channel();
+    let owner = tokio::spawn(super::exchange_load(
+        io,
+        exit,
+        vec![42],
+        Some(run),
+        done,
+        move |_| signal.send(()).unwrap(),
+    ));
+    let ack = ack(receive(&mut peer).await);
+    let receipt = Loaded::decode(&serde_json::to_vec(&ack)?)?;
+    peer.write_all(&frame(ack)).await?;
+    assert_eq!(receipt.run_bus(&control_frame(&mut peer).await, 1)?, 1);
+    let mut bytes = Vec::new();
+    receipt.write_event(&mut bytes, 2, GuestReady)?;
+    peer.write_all(&bytes).await?;
+    started.await?;
+    if force {
+        stop.send(Instant::now()).unwrap();
+        receipt.check_stop(&control_frame(&mut peer).await, 1)?;
+        assert_eq!(killed.recv().await, Some(()));
+        assert!(!order.precedes_exit(order.stop_intent()));
+    }
+    bytes.clear();
+    receipt.write_event(&mut bytes, 3, Ended(Outcome::Limited))?;
+    // Queue the whole frame and the wait word in one turn. The biased
+    // select sees the wait first, with Ended still in the duplex buffer.
+    assert_eq!(peer.write(&bytes).await?, bytes.len());
+    sender.send_replace(Some(word));
+    peer.shutdown().await?;
+    let result = result.await?;
+    assert!(
+        order.ended_by_runtime_limit(),
+        "buffered Limited at completion"
+    );
+    assert!(order.precedes_exit(before) && !order.precedes_exit(order.stop_intent()));
+    if word == libc::SIGKILL {
+        assert!(matches!(result?, Either::Right(Outcome::Stopped)));
+    } else {
+        let reason = if force {
+            "unconfirmed worker stop"
+        } else {
+            "abnormal worker exit"
+        };
+        assert_eq!(result.unwrap_err().to_string(), reason);
+    }
+    owner.await?;
     Ok(())
 }
 

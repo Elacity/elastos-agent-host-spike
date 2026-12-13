@@ -258,7 +258,7 @@ async fn close_worker(
 
 #[cfg(test)]
 #[path = "worker_load_home_tests.rs"]
-pub(super) mod tests;
+mod tests;
 
 // The isolated test collects both logs after completion, on another thread.
 #[cfg(test)]

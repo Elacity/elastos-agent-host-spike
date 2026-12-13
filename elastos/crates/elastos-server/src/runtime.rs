@@ -4736,7 +4736,7 @@ impl Runtime {
         let component_capsule = manifest.is_component_capsule();
         let mut admitted_bytes = admitted_bytes;
         let mut manifest = Some(manifest);
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         let worker_handle = if component_capsule
             && (self.worker_starts.load(Ordering::Acquire)
                 || std::env::var("ELASTOS_TEST_WORKER_STARTS").ok().as_deref() == Some("1"))
@@ -4754,7 +4754,7 @@ impl Runtime {
         } else {
             None
         };
-        #[cfg(not(test))]
+        #[cfg(not(all(test, unix)))]
         let worker_handle = None;
         let _ = component_capsule;
         let mut handle = if let Some(handle) = worker_handle {
@@ -4806,8 +4806,9 @@ impl Runtime {
 
     /// A test-only worker start. The guest bytes do not choose this path.
     /// Unsigned dev loads and a Home that is not the installed release are
-    /// refused before any local compile.
-    #[cfg(test)]
+    /// refused before any local compile. The resident type and `spawn` exist
+    /// only on the Unix worker module.
+    #[cfg(all(test, unix))]
     async fn admit_checked_worker(
         &self,
         bytes: Option<Vec<u8>>,
@@ -12999,6 +13000,32 @@ pub(crate) mod tests {
         assert_eq!(info.cause.as_deref(), Some(CAUSE_COMPLETED));
     }
 
+    // The fixture delegates to the ordinary provider. The direct worker
+    // adapter in worker_load_home_tests supplies only load_admitted. Without
+    // that adapter the same call compiles the guest locally.
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(super) struct ResidentFixture<'a> {
+        pub(super) provider: &'a ComponentProvider,
+        pub(super) pid: Arc<std::sync::OnceLock<u32>>,
+    }
+
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    impl std::ops::Deref for ResidentFixture<'_> {
+        type Target = ComponentProvider;
+
+        fn deref(&self) -> &Self::Target {
+            self.provider
+        }
+    }
+
     #[cfg(all(
         not(elastos_unsupported_os_check),
         any(target_os = "macos", target_os = "linux"),
@@ -13006,7 +13033,6 @@ pub(crate) mod tests {
     ))]
     #[tokio::test]
     async fn provider_owns_the_resident_child() -> anyhow::Result<()> {
-        use super::worker_load_home::tests::register_fixture;
         use elastos_compute::providers::ActivationOutcome;
         let name = "runtime::tests::provider_owns_the_resident_child";
         if !crate::binaries::run_isolated(name) {
@@ -13025,7 +13051,10 @@ pub(crate) mod tests {
             // SAFETY: waitid writes to one aligned siginfo_t. No pointers escape.
             if unsafe { libc::waitid(kind, pid.unwrap_or_default(), info.as_mut_ptr(), flags) } == 0
             {
-                return unsafe { info.assume_init().si_pid() } == 0;
+                // A successful wait with an exit status means the child is
+                // still waiting for reap. Only ECHILD proves absence.
+                assert_eq!(unsafe { info.assume_init().si_pid() }, 0, "unreaped child");
+                return true;
             }
             assert_eq!(
                 std::io::Error::last_os_error().raw_os_error(),
@@ -13048,12 +13077,17 @@ pub(crate) mod tests {
             } else {
                 spin_component()
             };
-            let (child, mut pid) = tokio::sync::oneshot::channel::<u32>();
-            let handle = register_fixture(&provider, bytes, manifest, child).await?;
+            let fixture = ResidentFixture {
+                provider: &provider,
+                pid: Arc::default(),
+            };
+            let handle = fixture.load_admitted(bytes, manifest).await?;
             assert!(!live_child(None));
             let mut activation = provider.start_resident(&handle).await?;
-            let owned = pid.try_recv().ok();
-            counts.push(usize::from(live_child(owned)));
+            let owned = fixture.pid.get().copied();
+            let live = live_child(owned);
+            assert_eq!(live, owned.is_some(), "live child must match its owner");
+            counts.push(usize::from(live));
             let stop = provider.stop_resident(&handle).await;
             let end = activation.ended().await;
             assert_eq!(activation.outcome(), Some(end.clone()));
