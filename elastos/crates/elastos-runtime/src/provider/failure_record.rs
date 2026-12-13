@@ -432,10 +432,14 @@ thread_local! {
 
 pub(super) fn with_launch_fd<T>(fd: i32, body: impl FnOnce() -> T) -> T {
     LAUNCH_FD.with(|slot| {
-        let previous = slot.replace(fd);
-        let result = body();
-        slot.set(previous);
-        result
+        struct ResetLaunchFd(i32);
+        impl Drop for ResetLaunchFd {
+            fn drop(&mut self) {
+                LAUNCH_FD.with(|slot| slot.set(self.0));
+            }
+        }
+        let _reset = ResetLaunchFd(slot.replace(fd));
+        body()
     })
 }
 
@@ -1186,6 +1190,17 @@ fn decode_with_sysctl(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_fd_restores_on_unwind() {
+        with_launch_fd(42, || {
+            let result = std::panic::catch_unwind(|| with_launch_fd(99, || panic!("injected")));
+            assert!(result.is_err());
+            assert_eq!(LAUNCH_FD.with(|slot| slot.get()), 42);
+        });
+        assert_eq!(LAUNCH_FD.with(|slot| slot.get()), -1);
+    }
+
     fn start(
         provider: RuntimeProviderId,
         admitted: &AdmittedRights,

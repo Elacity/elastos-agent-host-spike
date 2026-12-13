@@ -41,6 +41,28 @@ pub enum Item {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrameControl {
+    pub action: String,
+    pub grant: Option<String>,
+    pub disabled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tab {
+    pub spans: Vec<Span>,
+    pub content: Vec<Span>,
+    pub selection: Option<FrameControl>,
+}
+
+#[derive(Clone, Copy)]
+pub enum ControlKind {
+    Press,
+    Submit,
+    Tab,
+    Confirm,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Block {
     Heading {
         level: u8,
@@ -65,6 +87,20 @@ pub enum Block {
         spans: Vec<Span>,
         grant: Option<String>,
         disabled: bool,
+    },
+    Composer {
+        action: String,
+        spans: Vec<Span>,
+        grant: Option<String>,
+        disabled: bool,
+    },
+    Tabs {
+        tabs: Vec<Tab>,
+    },
+    ModalConfirm {
+        spans: Vec<Span>,
+        prompt: Vec<Span>,
+        control: FrameControl,
     },
     Image {
         grant: String,
@@ -368,6 +404,33 @@ pub fn present_blocks(
     Ok(frame)
 }
 
+fn check_action(
+    action: &str,
+    grant: Option<&str>,
+    book: &GrantBook,
+    now_ms: u64,
+    counts: &mut Counts,
+) -> Result<(), PresentError> {
+    if let Some(why) = elastos_frame_rules::action_refusal(action) {
+        return Err(PresentError::Invalid(why.into()));
+    }
+    if !counts.actions.insert(action.to_owned()) {
+        return Err(PresentError::Invalid(
+            "actions are unique within a frame".into(),
+        ));
+    }
+    if counts.actions.len() > MAX_BUTTONS {
+        return Err(PresentError::Invalid(format!(
+            "a document has at most {MAX_BUTTONS} buttons"
+        )));
+    }
+    count_text(action, counts)?;
+    if let Some(id) = grant {
+        button_grant(id, book, now_ms)?;
+    }
+    Ok(())
+}
+
 fn check_block(
     block: Block,
     depth: usize,
@@ -384,6 +447,7 @@ fn check_block(
             "a document has at most {MAX_BLOCKS} blocks"
         )));
     }
+    let composer = matches!(block, Block::Composer { .. });
     match block {
         Block::Heading { level, spans } => {
             if !(1..=6).contains(&level) {
@@ -448,29 +512,71 @@ fn check_block(
             spans,
             grant,
             ..
+        }
+        | Block::Composer {
+            action,
+            spans,
+            grant,
+            ..
         } => {
-            if let Some(why) = elastos_frame_rules::action_refusal(&action) {
-                return Err(PresentError::Invalid(why.into()));
-            }
-            if !counts.actions.insert(action.clone()) {
+            check_action(&action, grant.as_deref(), book, now_ms, counts)?;
+            let spans = check_spans(spans, counts)?;
+            Ok(if composer {
+                Block::Composer {
+                    action,
+                    spans,
+                    grant,
+                    disabled: false,
+                }
+            } else {
+                Block::Button {
+                    action,
+                    spans,
+                    grant,
+                    disabled: false,
+                }
+            })
+        }
+        Block::Tabs { mut tabs } => {
+            if tabs.is_empty() || tabs.len() > MAX_ITEMS - counts.items {
                 return Err(PresentError::Invalid(
-                    "actions are unique within a frame".into(),
+                    "tab count is outside the document item budget".into(),
                 ));
             }
-            if counts.actions.len() > MAX_BUTTONS {
-                return Err(PresentError::Invalid(format!(
-                    "a document has at most {MAX_BUTTONS} buttons"
-                )));
+            counts.items += tabs.len();
+            for tab in &mut tabs {
+                tab.spans = check_spans(std::mem::take(&mut tab.spans), counts)?;
+                tab.content = check_spans(std::mem::take(&mut tab.content), counts)?;
+                if let Some(control) = &mut tab.selection {
+                    check_action(
+                        &control.action,
+                        control.grant.as_deref(),
+                        book,
+                        now_ms,
+                        counts,
+                    )?;
+                    control.disabled = false;
+                }
             }
-            count_text(&action, counts)?;
-            if let Some(id) = &grant {
-                button_grant(id, book, now_ms)?;
-            }
-            Ok(Block::Button {
-                action,
+            Ok(Block::Tabs { tabs })
+        }
+        Block::ModalConfirm {
+            spans,
+            prompt,
+            mut control,
+        } => {
+            check_action(
+                &control.action,
+                control.grant.as_deref(),
+                book,
+                now_ms,
+                counts,
+            )?;
+            control.disabled = false;
+            Ok(Block::ModalConfirm {
                 spans: check_spans(spans, counts)?,
-                grant,
-                disabled: false,
+                prompt: check_spans(prompt, counts)?,
+                control,
             })
         }
         Block::Image { grant, alt, .. } => {
@@ -565,17 +671,41 @@ fn button_grant(id: &str, book: &GrantBook, now_ms: u64) -> Result<(), PresentEr
     }
 }
 
-/// Finds only a declared button, including a list item's nested blocks.
-pub fn button<'a>(nodes: &'a [Block], action: &str) -> Option<(Option<&'a str>, bool)> {
+/// Finds a declared control of the requested kind, including nested blocks.
+pub fn control<'a>(
+    nodes: &'a [Block],
+    action: &str,
+    composer: bool,
+) -> Option<(Option<&'a str>, bool, ControlKind)> {
     nodes.iter().find_map(|node| match node {
         Block::Button {
             action: named,
             grant,
             disabled,
             ..
-        } if named == action => Some((grant.as_deref(), *disabled)),
+        } if !composer && named == action => {
+            Some((grant.as_deref(), *disabled, ControlKind::Press))
+        }
+        Block::Composer {
+            action: named,
+            grant,
+            disabled,
+            ..
+        } if composer && named == action => {
+            Some((grant.as_deref(), *disabled, ControlKind::Submit))
+        }
+        Block::Tabs { tabs } if !composer => tabs
+            .iter()
+            .filter_map(|tab| tab.selection.as_ref())
+            .find(|control| control.action == action)
+            .map(|control| (control.grant.as_deref(), control.disabled, ControlKind::Tab)),
+        Block::ModalConfirm { control, .. } if !composer && control.action == action => Some((
+            control.grant.as_deref(),
+            control.disabled,
+            ControlKind::Confirm,
+        )),
         Block::List { items, .. } => items.iter().find_map(|item| match item {
-            Item::Blocks(nodes) => button(nodes, action),
+            Item::Blocks(nodes) => control(nodes, action, composer),
             Item::Spans(_) => None,
         }),
         _ => None,
@@ -589,7 +719,15 @@ pub fn button_grants(nodes: &[Block]) -> Vec<String> {
         match node {
             Block::Button {
                 grant: Some(id), ..
+            }
+            | Block::Composer {
+                grant: Some(id), ..
             } => grants.push(id.clone()),
+            Block::Tabs { tabs } => grants.extend(
+                tabs.iter()
+                    .filter_map(|tab| tab.selection.as_ref()?.grant.clone()),
+            ),
+            Block::ModalConfirm { control, .. } => grants.extend(control.grant.iter().cloned()),
             Block::List { items, .. } => {
                 for item in items {
                     if let Item::Blocks(nodes) = item {
@@ -630,7 +768,24 @@ fn blank_nodes(nodes: &mut [Block], hit: &mut dyn FnMut(&str, &mut bool)) {
                 grant: Some(grant),
                 disabled,
                 ..
+            }
+            | Block::Composer {
+                grant: Some(grant),
+                disabled,
+                ..
             } => hit(grant, disabled),
+            Block::Tabs { tabs } => {
+                for control in tabs.iter_mut().filter_map(|tab| tab.selection.as_mut()) {
+                    if let Some(grant) = &control.grant {
+                        hit(grant, &mut control.disabled);
+                    }
+                }
+            }
+            Block::ModalConfirm { control, .. } => {
+                if let Some(grant) = &control.grant {
+                    hit(grant, &mut control.disabled);
+                }
+            }
             _ => {}
         }
     }
@@ -738,9 +893,39 @@ fn encode_block(block: &Block) -> Value {
             spans,
             disabled,
             ..
-        } => {
-            json!({ "kind": "button", "action": action, "spans": encode_spans(spans), "disabled": disabled })
         }
+        | Block::Composer {
+            action,
+            spans,
+            disabled,
+            ..
+        } => {
+            let kind = if matches!(block, Block::Composer { .. }) {
+                "composer"
+            } else {
+                "button"
+            };
+            json!({ "kind": kind, "action": action, "spans": encode_spans(spans), "disabled": disabled })
+        }
+        Block::Tabs { tabs } => json!({
+            "kind": "tabs",
+            "tabs": tabs.iter().map(|tab| {
+                let mut value = json!({ "spans": encode_spans(&tab.spans), "content": encode_spans(&tab.content) });
+                if let Some(control) = &tab.selection {
+                    value["action"] = json!(control.action);
+                    value["disabled"] = json!(control.disabled);
+                }
+                value
+            }).collect::<Vec<_>>(),
+        }),
+        Block::ModalConfirm {
+            spans,
+            prompt,
+            control,
+        } => json!({
+            "kind": "modal-confirm", "action": control.action, "disabled": control.disabled,
+            "spans": encode_spans(spans), "prompt": encode_spans(prompt),
+        }),
         Block::Image {
             resource,
             alt,
@@ -894,18 +1079,38 @@ fn clean_block(value: &Value, depth: usize, caps: &mut Caps) -> Option<Value> {
                 "items": clean,
             }))
         }
-        "button" if object.len() == 4 => {
-            let action = object.get("action")?.as_str()?;
-            if elastos_frame_rules::action_refusal(action).is_some()
-                || !caps.actions.insert(action.to_string())
-                || caps.actions.len() > MAX_BUTTONS
-                || !take_text(action, caps)
-            {
+        "button" | "composer" | "modal-confirm"
+            if object.len() == if kind == "modal-confirm" { 5 } else { 4 } =>
+        {
+            let (action, disabled) = clean_action(value, caps)?;
+            let mut clean = json!({ "kind": kind, "action": action, "disabled": disabled,
+                "spans": clean_spans(object.get("spans")?, caps)? });
+            if kind == "modal-confirm" {
+                clean["prompt"] = json!(clean_spans(object.get("prompt")?, caps)?);
+            }
+            Some(clean)
+        }
+        "tabs" if object.len() == 2 => {
+            let tabs = object.get("tabs")?.as_array()?;
+            if tabs.is_empty() || !take(&mut caps.items, tabs.len(), MAX_ITEMS) {
                 return None;
             }
-            Some(
-                json!({ "kind": "button", "action": action, "spans": clean_spans(object.get("spans")?, caps)?, "disabled": object.get("disabled")?.as_bool()? }),
-            )
+            let mut clean = Vec::new();
+            for tab in tabs {
+                let mut value = json!({ "spans": clean_spans(tab.get("spans")?, caps)?,
+                    "content": clean_spans(tab.get("content")?, caps)? });
+                match tab.as_object()?.len() {
+                    2 => {}
+                    4 => {
+                        let (action, disabled) = clean_action(tab, caps)?;
+                        value["action"] = json!(action);
+                        value["disabled"] = json!(disabled);
+                    }
+                    _ => return None,
+                }
+                clean.push(value);
+            }
+            Some(json!({ "kind": "tabs", "tabs": clean }))
         }
         "rule" if object.len() == 1 => Some(json!({ "kind": "rule" })),
         "image" if object.len() == 4 => {
@@ -926,6 +1131,16 @@ fn clean_block(value: &Value, depth: usize, caps: &mut Caps) -> Option<Value> {
         }
         _ => None,
     }
+}
+
+fn clean_action<'a>(value: &'a Value, caps: &mut Caps) -> Option<(&'a str, bool)> {
+    let action = value.get("action")?.as_str()?;
+    let disabled = value.get("disabled")?.as_bool()?;
+    (elastos_frame_rules::action_refusal(action).is_none()
+        && caps.actions.insert(action.to_owned())
+        && caps.actions.len() <= MAX_BUTTONS
+        && take_text(action, caps))
+    .then_some((action, disabled))
 }
 
 fn clean_spans(value: &Value, caps: &mut Caps) -> Option<Vec<Value>> {
@@ -1057,7 +1272,10 @@ mod tests {
         let mut frame = present_blocks(vec![control("save", Some("g"))], &book, 9).unwrap();
         assert!(present_blocks(vec![control("save", Some("g"))], &book, 10).is_err());
         assert!(blank_grant(&mut frame, "g"));
-        assert_eq!(button(&frame.nodes, "save"), Some((Some("g"), true)));
+        assert!(matches!(
+            super::control(&frame.nodes, "save", false),
+            Some((Some("g"), true, super::ControlKind::Press))
+        ));
         let bytes = encode_frame(&frame);
         assert!(!String::from_utf8_lossy(&bytes).contains("localhost"));
         assert_eq!(
