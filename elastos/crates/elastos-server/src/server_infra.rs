@@ -1977,11 +1977,6 @@ async fn setup_server_infrastructure_impl(
                                 })?;
                             Ok(())
                         });
-                    // Each isolated startup probe counts calls into the platform launcher.
-                    #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
-                    if confinement.is_ok() {
-                        MODEL_PROVIDER_SPAWNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    }
                     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
                     let bridge_result: Result<
                         (provider::ProviderBridge, Option<()>, _, Option<()>),
@@ -2020,6 +2015,9 @@ async fn setup_server_infrastructure_impl(
                     };
                     match bridge_result {
                         Ok((bridge, local_sockets, confined_config, hosted_listener)) => {
+                            #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+                            MODEL_PROVIDER_SPAWNS
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             #[cfg(unix)]
                             let projection_changed =
                                 model_config.extra["offers"] != confined_config.extra["offers"];
@@ -15988,10 +15986,14 @@ fn main() {
             include_str!("../../elastos-runtime/tests/fixtures/linux_model_seccomp_probe.rs");
         #[cfg(target_os = "macos")]
         let program = r##"
+            use std::io::{self, BufRead as _, Write as _};
+
             fn main() {
-                for line in std::io::stdin().lines() {
+                let mut stdout = io::stdout().lock();
+                for line in io::stdin().lock().lines() {
                     let line = line.unwrap();
-                    println!("{}", r#"{"status":"ok","data":{"provider":"model-provider","protocol_version":"elastos.model-provider/v1"}}"#);
+                    writeln!(stdout, "{}", r#"{"status":"ok","data":{"provider":"model-provider","protocol_version":"elastos.model-provider/v1"}}"#).unwrap();
+                    stdout.flush().unwrap();
                     if line.contains("shutdown") { break; }
                 }
             }
@@ -16095,14 +16097,20 @@ fn main() {
             command
                 .args(["--exact", std::thread::current().name().unwrap()])
                 .env(PROBE, gateway)
-                .env("HOME", home)
-                .env("XDG_DATA_HOME", &xdg)
-                .env("ELASTOS_CAPSULE_BIN_DIR", gateway.join("bin"))
-                .env(
-                    "ELASTOS_ALLOW_SUBORDINATE_RUNTIME_HOST",
-                    if subordinate { "1" } else { "0" },
-                )
                 .kill_on_drop(true);
+            if subordinate {
+                crate::runtime_control::configure_subordinate_runtime(
+                    command.as_std_mut(),
+                    gateway,
+                    home,
+                );
+            } else {
+                command
+                    .env_remove("ELASTOS_ALLOW_SUBORDINATE_RUNTIME_HOST")
+                    .env("HOME", home)
+                    .env("XDG_DATA_HOME", &xdg)
+                    .env("ELASTOS_CAPSULE_BIN_DIR", gateway.join("bin"));
+            }
             let limit = Duration::from_secs(if subordinate { 15 } else { 30 });
             let result = tokio::time::timeout(limit, command.output())
                 .await
@@ -16123,6 +16131,16 @@ fn main() {
         }
 
         let Some(gateway) = std::env::var_os(PROBE).map(PathBuf::from) else {
+            // The probe replaces the serve arguments. Keep its environment writer
+            // tied to the command that ensure_managed_runtime actually starts.
+            let writer = include_str!("runtime_control.rs")
+                .split_once("async fn ensure_managed_runtime(")
+                .unwrap()
+                .1
+                .split_once("prepared.attach_std(&mut child")
+                .unwrap()
+                .0;
+            assert!(writer.contains("configure_subordinate_runtime(&mut child,"));
             let _heavy = crate::test_support::enter_heavy_test().await;
             let probe = staged_model_probe().await;
             run(probe.scratch.path(), &probe.root, false).await;
@@ -16145,11 +16163,11 @@ fn main() {
         }
         .await
         .unwrap();
-        let registered = infra
+        let route = infra
             .provider_registry
             .registration_for_uri("elastos://model/offers")
             .await
-            .is_some();
+            .map(|registration| registration.route);
         if owner {
             // Project the signed release and operator offer, sharing the gateway's bin/.
             for source in [
@@ -16167,7 +16185,7 @@ fn main() {
             owner_only_test_dir(&child.join("providers"));
             run(&home, &gateway, true).await;
         }
-        if registered {
+        if route.is_some() {
             infra
                 .provider_registry
                 .unregister_sub_provider("model")
@@ -16179,8 +16197,19 @@ fn main() {
         }
         let spawns = MODEL_PROVIDER_SPAWNS.load(std::sync::atomic::Ordering::Relaxed);
         fs::write(data.join(".model-spawns"), spawns.to_string()).unwrap();
-        if !owner {
-            assert!(!registered, "the managed child registered the model route");
+        if owner {
+            assert_eq!(route.as_deref(), Some("model"), "gateway model route");
+        } else {
+            assert!(
+                route.is_none(),
+                "the managed child registered the model route"
+            );
+            assert!(
+                binaries::resolve_verified_native_provider_binary(MODEL_PROVIDER_ID)
+                    .unwrap()
+                    .is_none(),
+                "the managed child selected a second model provider"
+            );
         }
     }
 

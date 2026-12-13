@@ -1306,6 +1306,21 @@ fn runtime_notices_enabled() -> bool {
         != Some("1")
 }
 
+/// A managed child has its own Home and shares the gateway's provider binaries.
+#[cfg(unix)]
+pub fn configure_subordinate_runtime(
+    child: &mut std::process::Command,
+    data_dir: &Path,
+    child_home: &Path,
+) {
+    child.env("ELASTOS_ALLOW_SUBORDINATE_RUNTIME_HOST", "1");
+    child.env("ELASTOS_CAPSULE_BIN_DIR", data_dir.join("bin"));
+    child.env("HOME", child_home).env(
+        "XDG_DATA_HOME",
+        managed_runtime_child_xdg_data_home(child_home),
+    );
+}
+
 #[cfg(unix)]
 async fn ensure_managed_runtime(
     data_dir: &Path,
@@ -1540,10 +1555,10 @@ async fn ensure_managed_runtime(
         .stdout(std::process::Stdio::from(log_file.try_clone()?))
         .stderr(std::process::Stdio::from(log_file))
         .stdin(std::process::Stdio::null());
-    if subordinate_gateway_host {
-        child.env("ELASTOS_ALLOW_SUBORDINATE_RUNTIME_HOST", "1");
+    if let Some(child_home_dir) = child_home_dir.as_ref() {
+        sync_managed_runtime_child_components_manifest(data_dir, child_home_dir)?;
+        configure_subordinate_runtime(&mut child, data_dir, child_home_dir);
         child.env("ELASTOS_RUNTIME_COORDS_FILE", &coords_path);
-        child.env("ELASTOS_CAPSULE_BIN_DIR", data_dir.join("bin"));
         child.env(
             crate::api::gateway::HOME_LAUNCH_TRUSTED_SIGNER_DID_ENV,
             &home_launch_signer_did,
@@ -1552,13 +1567,6 @@ async fn ensure_managed_runtime(
             crate::api::gateway::HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR_ENV,
             data_dir,
         );
-        if let Some(child_home_dir) = child_home_dir.as_ref() {
-            sync_managed_runtime_child_components_manifest(data_dir, child_home_dir)?;
-            child.env("HOME", child_home_dir).env(
-                "XDG_DATA_HOME",
-                managed_runtime_child_xdg_data_home(child_home_dir),
-            );
-        }
     }
     if let Some(owner) = gateway_owner.as_ref() {
         owner.configure(&mut child)?;
@@ -2716,14 +2724,12 @@ mod tests {
         let child = sync_managed_child(&parent.data);
         let home = managed_runtime_child_home_dir(&parent.data, RUNTIME_KIND_MANAGED_HOME);
         start_signed_provider(&parent.data, NAME);
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        configure_subordinate_runtime(&mut command, &parent.data, &home);
         let status = run_signed_home_command(
-            std::process::Command::new(std::env::current_exe().unwrap())
+            command
                 .args(["--exact", std::thread::current().name().unwrap()])
-                .env(PROBE, &child)
-                .env("HOME", &home)
-                .env("XDG_DATA_HOME", managed_runtime_child_xdg_data_home(&home))
-                .env("ELASTOS_ALLOW_SUBORDINATE_RUNTIME_HOST", "1")
-                .env("ELASTOS_CAPSULE_BIN_DIR", parent.data.join("bin")),
+                .env(PROBE, &child),
         );
         assert!(
             status.success() && child.join(".localhost-provider.started").is_file(),

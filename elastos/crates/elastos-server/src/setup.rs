@@ -13210,6 +13210,8 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn missing_source_engine_refuses_immediately_without_a_release_path() {
+        use std::os::unix::fs::PermissionsExt as _;
+
         let root = tempfile::tempdir().unwrap();
         let platform = detect_platform();
         let relative = format!("libexec/llama.cpp/fixture/{platform}");
@@ -13239,11 +13241,20 @@ pub(crate) mod tests {
         let bundle = root.path().join(relative);
         fs::create_dir_all(&bundle).unwrap();
         fs::write(bundle.join("llama-server"), b"unadmitted").unwrap();
-        let error = ensure_local_model_engine(root.path(), &manifest)
-            .await
-            .err()
-            .expect("an engine without a receipt must be refused");
+        // The writable bundle fails protection before the receipt is opened.
+        for directory in bundle.ancestors().take_while(|path| *path != root.path()) {
+            fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let start = std::time::Instant::now();
+        let error =
+            futures_lite::future::poll_once(ensure_local_model_engine(root.path(), &manifest))
+                .await
+                .expect("an unadmitted engine must not wait for acquisition")
+                .err()
+                .expect("an engine without a receipt must be refused");
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
         assert!(!error.is::<LocalModelExecutionUnavailable>());
+        assert_eq!(error.to_string(), "engine parent protection is invalid");
     }
 
     #[tokio::test]
