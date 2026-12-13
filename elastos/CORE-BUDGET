@@ -316,4 +316,5 @@
 # +14: CORE-3 test hooks record worker transfers and signal loss through the owned fork.
 # +6: CORE-3 sends Stop escalation through the owned fork and records transfers across the blocking pool.
 # +0: CORE-3 Bus records and assembly live in elastos-common. scripts/core-size.py measures 18228.
+# +0: CORE-3 Bus sequencing and reply matching live in elastos-common. scripts/core-size.py measures 18228.
 18228
