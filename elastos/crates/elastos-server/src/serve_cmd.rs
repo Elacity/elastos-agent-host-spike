@@ -117,6 +117,7 @@ pub async fn run_serve(
                     .map_err(|e| anyhow::anyhow!("Failed to init crosvm provider: {}", e))?;
 
                 let infra = crate::setup_server_infrastructure(&runtime).await?;
+                let has_builtin = infra.carrier_service.is_some();
                 let shutdown_registry = infra.provider_registry.clone();
                 let runtime = Arc::new(runtime);
                 let provider_updates = (!subordinate_host).then(|| {
@@ -317,6 +318,9 @@ pub async fn run_serve(
                     &shutdown_registry,
                 )
                 .await;
+                if !has_builtin {
+                    shutdown_registry.unregister_sub_provider("peer").await?;
+                }
                 if result.is_ok() {
                     println!("MicroVM stopped.");
                 }
@@ -353,6 +357,11 @@ pub async fn run_serve(
                 }
                 if let Some(service) = carrier_service.as_mut() {
                     service.shutdown().await?;
+                } else {
+                    infra
+                        .provider_registry
+                        .unregister_sub_provider("peer")
+                        .await?;
                 }
                 let handle =
                     run_result.map_err(|e| anyhow::anyhow!("WASM capsule failed: {}", e))?;
@@ -582,6 +591,9 @@ pub async fn run_serve(
         &shutdown_registry,
     )
     .await;
+    if carrier_service.is_none() {
+        shutdown_registry.unregister_sub_provider("peer").await?;
+    }
     drop(shutdown_registry);
     drop(provider_runtime);
     let collaboration_shutdown = async {

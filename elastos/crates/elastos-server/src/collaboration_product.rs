@@ -61,7 +61,8 @@ impl elastos_runtime::provider::Provider for CommunityStatusProvider {
             Self::CarrierModule => serde_json::json!({
                 "state":"isolated", "connected":false, "carrier_plane":"module",
                 "browser_exit_carrier":false, "carrier_endpoint":false, "collaboration_gossip":false,
-                "detail":"Carrier module active. Browser exit, the Carrier endpoint and collaboration gossip are off.",
+                "collaboration_service":false,
+                "detail":"Community is off. Chat needs the built-in Carrier. Browser exit, the Carrier endpoint and collaboration gossip are off.",
                 "next_retry_seconds":null,
             }),
             Self::WaitingForGrant => serde_json::json!({

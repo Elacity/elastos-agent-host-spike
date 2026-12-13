@@ -1,5 +1,5 @@
 //! The Runtime owns the selected Carrier, including startup and shutdown.
-use crate::{bundle_admission as admission, config_file, runtime::Runtime};
+use crate::{bundle_admission as admission, config_file, runtime::Runtime, stage_cmd::Stage};
 use anyhow::{ensure, Context};
 use elastos_runtime::provider::{
     CheckedExecutable, Provider, ProviderBridge, ProviderCarrierInvoker, ProviderCarrierRoute,
@@ -18,7 +18,7 @@ fn unavailable(error: impl std::fmt::Display) -> ProviderError {
     ProviderError::Unavailable(format!("Carrier module: {error}"))
 }
 
-pub(crate) fn configured(data: &Path) -> anyhow::Result<Option<String>> {
+pub fn configured(data: &Path) -> anyhow::Result<Option<String>> {
     Ok(config_file::read(data)?
         .remove("carrier_module")
         .map(toml::Value::try_into)
@@ -44,10 +44,8 @@ async fn admit(
     cid: &str,
 ) -> anyhow::Result<(CheckedExecutable, elastos_common::ProviderAuthority)> {
     let cid = cid.parse()?;
-    let slot = admission::bundle_slot(data, &cid);
     let budget = admission::BUNDLE_WALK_BUDGET;
-    let walked = admission::walk_folder(&slot, budget)?;
-    ensure!(walked.bundle.cid() == cid, "Carrier bundle CID mismatch");
+    let (slot, walked) = admission::walk_provider_slot(data, &cid, budget)?;
     let signature = admission::bundle_signature_path(data, &cid);
     let (_, provider) = runtime
         .admit_staged_bundle(&signature, &walked.bundle, &walked.report, budget, data)
@@ -86,8 +84,9 @@ pub async fn select(data: &Path, command: CarrierCommand) -> Result<String, Prov
         let runtime = admission_runtime(data).await?;
         let cid = match command {
             CarrierCommand::Install { dir } => {
-                let signature = crate::publisher_key::default_signature_path(&dir)?;
-                crate::stage_cmd::stage_bundle(&runtime, data, &dir, &signature)
+                let sig = crate::publisher_key::default_signature_path(&dir)?;
+                Stage::Carrier
+                    .stage_bundle(&runtime, data, &dir, &sig)
                     .await?
                     .cid
             }
@@ -180,6 +179,7 @@ async fn start_with(
         .await
         .map_err(unavailable)?;
     registry.set_carrier_invoker(invoker).await;
+    tracing::warn!("Community and Chat are off while the Carrier module is active.");
     Ok(())
 }
 
@@ -197,6 +197,9 @@ impl Provider for ModuleCarrierInvoker {
         Err(ProviderError::InvalidUri(
             "use send_raw for peer operations".into(),
         ))
+    }
+    async fn shutdown(&self) -> Result<(), ProviderError> {
+        self.0.shutdown().await.map_err(unavailable)
     }
     async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
         // Runtime owns init, init_node and shutdown.
@@ -270,6 +273,9 @@ mod tests {
         let send = async |op: &str| registry.send_raw("peer", &json!({"op":op})).await;
         assert!(send("provider_invoke").await.is_err());
         assert_eq!(send("get_ticket").await?["data"]["ticket"], "stub");
+        assert_eq!(status["collaboration_service"], false);
+        let detail = status["detail"].as_str().unwrap();
+        assert!(detail.contains("Community is off"));
         std::fs::write(data.join("config.toml"), "")?;
         start(data, &ProviderRegistry::new(), None, async {
             called = true;
@@ -277,6 +283,23 @@ mod tests {
         })
         .await?;
         assert!(called);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn carrier_module_shutdown_reaches_the_child() -> anyhow::Result<()> {
+        use tokio::io::AsyncReadExt;
+        let (mut child, writer) = tokio::io::duplex(512);
+        let reply = &b"{\"status\":\"ok\"}\n"[..];
+        let module = ModuleCarrierInvoker(Arc::new(ProviderBridge::from_io(reply, writer)));
+        let registry = ProviderRegistry::new();
+        registry
+            .register_sub_provider("peer", Arc::new(module))
+            .await?;
+        registry.unregister_sub_provider("peer").await?;
+        let mut sent = String::new();
+        child.read_to_string(&mut sent).await?;
+        assert_eq!(sent.trim(), r#"{"op":"shutdown"}"#);
         Ok(())
     }
 }

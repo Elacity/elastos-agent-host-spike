@@ -73,7 +73,26 @@ pub async fn stage_bundle(
     folder: &Path,
     signature: &Path,
 ) -> Result<Staged, BundleRefusal> {
-    stage_bundle_observed(runtime, data_dir, folder, signature, || {}).await
+    Stage::Any
+        .stage_bundle(runtime, data_dir, folder, signature)
+        .await
+}
+
+pub(crate) enum Stage {
+    Any,
+    Carrier,
+}
+
+impl Stage {
+    pub(crate) async fn stage_bundle(
+        self,
+        runtime: &Runtime,
+        data: &Path,
+        folder: &Path,
+        signature: &Path,
+    ) -> Result<Staged, BundleRefusal> {
+        stage_bundle_observed(runtime, data, folder, signature, self, || {}).await
+    }
 }
 
 /// [`stage_bundle`], telling `after_walk` when the one walk of `folder` is
@@ -84,6 +103,7 @@ async fn stage_bundle_observed(
     data_dir: &Path,
     folder: &Path,
     signature: &Path,
+    stage: Stage,
     after_walk: impl FnOnce(),
 ) -> Result<Staged, BundleRefusal> {
     // Enforce all walk limits before checking whether a signature exists.
@@ -101,6 +121,11 @@ async fn stage_bundle_observed(
         .admit_staged_bundle(signature, &bundle, &report, STAGING_BUNDLE_WALK_BUDGET, data_dir)
         .await?;
 
+    if matches!(stage, Stage::Carrier)
+        && provider.as_ref().and_then(|p| p.surface.provider_scheme().ok()) != Some("carrier")
+    {
+        return Err(BundleRefusal::ManifestInvalid("expected elastos://carrier".into()));
+    }
     let _lifecycle = crate::provider_install::lock_lifecycle(data_dir).await.map_err(|e| BundleRefusal::Store(e.to_string()))?;
     // Hold install custody across preflight and all bundle writes. A refused publisher
     // or unapprovable card leaves the first publisher's slot and signature intact.
@@ -192,6 +217,7 @@ fn store(error: std::io::Error) -> BundleRefusal {
 #[cfg(unix)]
 #[cfg(test)]
 mod tests {
+    use super::Stage::Any;
     use super::*;
     use crate::bundle_admission::tests::{did, file_for, key, sign_by_hand, signed, CID_A};
     use crate::bundle_admission::BUNDLE_SIGNATURE_DOMAIN;
@@ -414,7 +440,7 @@ mod tests {
         copy_of(&fixture("web-app"), &source);
         let signature = home.write("offered.sig.json", &signed(CID_A, &publisher));
         let data = home.data();
-        stage_bundle_observed(&home.runtime, &data, &source, &signature, || {
+        stage_bundle_observed(&home.runtime, &data, &source, &signature, Any, || {
             let mut uninstall = Box::pin(crate::provider_install::uninstall_provider_bundle(
                 &data, CID_A,
             ));
@@ -490,16 +516,15 @@ mod tests {
         let source = home.dir.path().join("source");
         copy_of(&fixture("web-app"), &source);
         let offered = signed(CID_A, &publisher);
-        let signature = home.write("offered.sig.json", &offered);
+        let sig = home.write("offered.sig.json", &offered);
 
         // The source changes right after the walk, as another process could
         // change it. The store must hold what was walked.
-        let staged =
-            stage_bundle_observed(&home.runtime, &home.data(), &source, &signature, || {
-                fs::write(source.join("browser/app.js"), b"changed after the walk").unwrap();
-            })
-            .await
-            .expect("staged");
+        let staged = stage_bundle_observed(&home.runtime, &home.data(), &source, &sig, Any, || {
+            fs::write(source.join("browser/app.js"), b"changed after the walk").unwrap();
+        })
+        .await
+        .expect("staged");
 
         assert_eq!(
             staged,

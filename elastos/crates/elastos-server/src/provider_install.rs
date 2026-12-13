@@ -1220,9 +1220,7 @@ pub(crate) async fn start_approved_provider_bundle_within(
         )
         .await?;
     let cid: LabCid = cid.parse()?;
-    let slot = bundle_admission::bundle_slot(data_dir, &cid);
-    let walked = bundle_admission::walk_folder(&slot, budget)?;
-    anyhow::ensure!(walked.bundle.cid() == cid, "provider_bundle_cid_mismatch");
+    let (slot, walked) = bundle_admission::walk_provider_slot(data_dir, &cid, budget)?;
     let trust = runtime.signature_verifier().await;
     let accepted = bundle_admission::check_bundle_signature(
         &bundle_admission::bundle_signature_path(data_dir, &cid),

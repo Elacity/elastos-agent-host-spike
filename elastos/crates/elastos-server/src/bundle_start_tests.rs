@@ -9028,6 +9028,15 @@ async fn carrier_use_preserves_config_until_readmission() -> anyhow::Result<()> 
     );
     fs::write(&config, &trusted)?;
     let binary = b"carrier";
+    let dir = write_bundle(&home, "ordinary", &provider_manifest(), binary, None);
+    let other = bundle_cid(&dir)?;
+    fs::write(dir.with_extension("sig.json"), signed(&other, &publisher))?;
+    let err = select(&data, Install { dir }).await.unwrap_err();
+    assert!(err.to_string().contains("elastos://carrier"), "{err}");
+    assert!(crate::provider_install::pending(&data)?.is_empty());
+    assert!(!bundle_slot(&data, &other.parse()?).exists());
+    assert!(!bundle_signature_path(&data, &other.parse()?).exists());
+    assert_eq!(fs::read(&config)?, trusted.as_bytes());
     let record = module_record(
         "carrier",
         &did(&publisher.verifying_key()),

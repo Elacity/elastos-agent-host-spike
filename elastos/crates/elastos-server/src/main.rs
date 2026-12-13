@@ -1657,7 +1657,7 @@ async fn run() -> anyhow::Result<()> {
 
         Commands::Carrier { command } => {
             let cid = elastos_server::carrier_module::select(&default_data_dir(), command).await?;
-            println!("Carrier {cid} selected. Restart Home to use it.");
+            println!("Carrier {cid} selected. Restart Home to use it. Community and Chat will be off while this module is active.");
         }
 
         Commands::StageBundle {
@@ -2058,6 +2058,7 @@ async fn serve_web_capsule(
     };
 
     let infra = setup_server_infrastructure(&runtime).await?;
+    let has_builtin = infra.carrier_service.is_some();
     let shutdown_registry = infra.provider_registry.clone();
     let runtime = Arc::new(runtime);
     let session_runtime = Arc::clone(&runtime);
@@ -2240,6 +2241,9 @@ async fn serve_web_capsule(
     .await;
     elastos_server::provider_install::shutdown_approved_providers(&runtime, &shutdown_registry)
         .await;
+    if !has_builtin {
+        shutdown_registry.unregister_sub_provider("peer").await?;
+    }
     result
 }
 
