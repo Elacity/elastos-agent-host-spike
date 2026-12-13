@@ -74,16 +74,8 @@ pub fn run_v1(bytes: Vec<u8>, stop: &WorkerStop, ready: impl FnOnce()) -> Outcom
     };
     drop(bytes);
     // The Run frame carries no fuel field, so this binary sets its own budget.
-    // `prepare_stop_target_for_test` writes the parent entry only.
-    // `journey-spin` is the installed-journey build. The worker package tests
-    // do not enable it, so they keep `COMPONENT_FUEL` and the 10 s deadline.
-    // `the_v1_store_reaches_the_stop_target_fuel` measures this v1 `Store`:
-    // `set_fuel` then `get_fuel` round-trips for `u64::MAX`, for `i64::MAX as u64`,
-    // and for one above `i64::MAX`. A `COMPONENT_FUEL` spin's wall time, from
-    // the thread's start until the `fuel-exhausted` trap, is asserted under
-    // 10 s. That sample is wall time, not CPU time. A `u64::MAX` spin is only
-    // checked to be unfinished 400 ms after its thread is spawned, before the
-    // test has confirmed that the guest is executing.
+    // `journey-spin` is the installed-journey build. Package tests keep
+    // `COMPONENT_FUEL` and the 10 s deadline.
     #[cfg(feature = "journey-spin")]
     let state = {
         let mut state = sealed_state(stop);

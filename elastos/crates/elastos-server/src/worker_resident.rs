@@ -1,10 +1,11 @@
 //! The owner of an admitted channel orders Stop, guest events and reap.
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use elastos_common::worker_load::{body_length, Event, Loaded, Outcome, MAX_CHUNK_BYTES};
 use elastos_common::{CapsuleManifest, ELASTOS_BUS_V2_CONTRACT};
 use elastos_compute::providers::ActivationOrder;
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::{
@@ -18,16 +19,24 @@ pub(crate) struct Resident {
     pub ready: oneshot::Sender<()>,
     pub stop: oneshot::Receiver<Instant>,
     #[cfg(test)]
-    pub kill: bool,
-    /// Set by the test before a stop. The owner then signals with the pipes open.
+    pub mode: TestStop,
+    /// Set before a stop. The owner then signals through `signal_kill`.
     #[cfg(test)]
     pub loss: Arc<AtomicBool>,
     /// The test notifies this to signal loss before any stop request.
     #[cfg(test)]
     pub interrupt: Arc<tokio::sync::Notify>,
-    pub order: Arc<ActivationOrder>,
+    pub order: std::sync::Arc<ActivationOrder>,
     #[cfg(test)]
     pub run_sent: Option<oneshot::Sender<()>>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TestStop {
+    Cooperate,
+    LoseWorker,
+    Stall,
 }
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -42,14 +51,14 @@ async fn send(io: &mut (impl AsyncWrite + Unpin), frame: &[u8], end: Instant) ->
     Ok(())
 }
 
-pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
-    owner: &mut Option<T>,
+pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
+    io: &mut T,
+    signal_kill: impl Fn(&mut T),
     exit: &mut watch::Receiver<Option<i32>>,
     loaded: Loaded,
     mut request: Resident,
 ) -> Result<Outcome> {
     let v2 = request.manifest.bus_contract.as_deref() == Some(ELASTOS_BUS_V2_CONTRACT);
-    let io = owner.as_mut().unwrap();
     let start = Instant::now() + 30 * SECOND;
     let mut frame = Vec::new();
     let chunks = loaded.total.div_ceil(MAX_CHUNK_BYTES as u64);
@@ -73,8 +82,8 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     let mut interrupt_wait = std::pin::pin!(interrupt.notified());
     #[cfg(not(test))]
     let mut interrupt_wait = std::pin::pin!(std::future::pending::<()>());
-    // Production has no test interrupt. The arm stays in the select so the
-    // macro does not depend on a cfg attribute.
+    // Production has no test interrupt. The arm stays so the select does not
+    // depend on a cfg attribute. It is disabled because `saw_interrupt` starts set.
     let mut saw_interrupt = !cfg!(test);
 
     // read() is cancellation safe. Keep the cursor and the first-byte timer
@@ -85,12 +94,41 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         let exited = status.is_some();
         let terminal = ended.is_some() || exited || eof;
         let limit = deadline.into_iter().chain(partial).min();
-        ensure!(limit.is_none_or(|t| Instant::now() < t), "worker timeout");
+        // A frame deadline can coincide with grace. Signal first on a tie,
+        // without extending the deadline for confirmation.
+        let grace = force.filter(|_| !terminal);
+        let wake = limit.into_iter().chain(grace).min();
+        if wake.is_some_and(|t| Instant::now() >= t) {
+            ensure!(wake == grace, "worker timeout");
+            // Closing stdin here would race SIGKILL with the worker's EOF exit.
+            request.order.observe_exit();
+            signal_kill(io);
+            let end = deadline.unwrap();
+            let word = (*timeout_at(end, exit.wait_for(Option::is_some)).await??)
+                .context("missing worker status")?;
+            ensure!(
+                Instant::now() < end
+                    && libc::WIFSIGNALED(word)
+                    && libc::WTERMSIG(word) == libc::SIGKILL,
+                "unconfirmed worker stop"
+            );
+            ensure!(partial.is_none(), "incomplete worker event");
+            return Ok(if v2 {
+                Outcome::StopDeadline
+            } else {
+                Outcome::Stopped
+            });
+        }
         tokio::select! {
             biased;
-            _ = sleep_until(limit.unwrap_or(start)), if limit.is_some() => bail!("worker timeout"),
+            _ = sleep_until(wake.unwrap_or(start)), if wake.is_some() => continue,
             word = async { exit.wait_for(Option::is_some).await.map(|s| *s) }, if !exited => {
                 status = word?;
+                if status == Some(0) {
+                    request.order.observe_process_exit();
+                } else {
+                    request.order.observe_exit();
+                }
             }
             n = io.read(&mut buf[pos..]), if !eof => {
                 let n = n?;
@@ -121,31 +159,24 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                         ensure!(ready.take().unwrap().send(()).is_ok(), "start caller left");
                     }
                     Event::GuestReady => {}
-                    Event::Ended(result) => ended = Some(result),
+                    Event::Ended(result) => {
+                        request.order.observe_worker_end(result);
+                        ended = Some(result);
+                    }
                 }
             }
             _ = &mut interrupt_wait, if !terminal && !saw_interrupt => {
                 saw_interrupt = true;
-                #[cfg(test)]
-                {
-                    use elastos_runtime::provider::bridge::WorkerChannel;
-                    (io as &mut dyn std::any::Any)
-                        .downcast_mut::<WorkerChannel>()
-                        .unwrap()
-                        .signal_worker_loss();
-                    deadline = Some(Instant::now() + 2 * SECOND);
-                    continue;
-                }
+                signal_kill(io);
+                deadline = Some(Instant::now() + 2 * SECOND);
             }
             stop = &mut request.stop, if !terminal && !controlled => {
                 controlled = true;
                 #[cfg(test)]
-                if request.kill || request.loss.load(Ordering::Acquire) {
-                    use elastos_runtime::provider::bridge::WorkerChannel;
-                    (io as &mut dyn std::any::Any)
-                        .downcast_mut::<WorkerChannel>()
-                        .unwrap()
-                        .signal_worker_loss();
+                if request.mode == TestStop::LoseWorker
+                    || request.loss.load(Ordering::Acquire)
+                {
+                    signal_kill(io);
                     deadline = Some(Instant::now() + 2 * SECOND);
                     continue;
                 }
@@ -156,21 +187,15 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 force = Some(grace);
                 frame.clear();
                 run.write_stop(&mut frame)?;
+                #[cfg(test)]
+                if request.mode == TestStop::Stall {
+                    // The installed worker waits for the last byte past the grace period.
+                    frame.pop();
+                }
                 send(io, &frame, grace.min(end)).await?;
-            }
-            _ = sleep_until(force.unwrap_or(start)), if !terminal && force.is_some() => {
-                ensure!(partial.is_none(), "incomplete worker event");
-                request.order.observe_exit();
-                let child = owner.take();
-                tokio::task::spawn_blocking(move || drop(child));
-                let end = deadline.unwrap();
-                let word = *timeout_at(end, exit.wait_for(Option::is_some)).await??;
-                ensure!(Instant::now() < end && word == Some(libc::SIGKILL), "unconfirmed worker stop");
-                return Ok(if v2 { Outcome::StopDeadline } else { Outcome::Stopped });
             }
         }
         if !terminal && (status.is_some() || ended.is_some()) {
-            request.order.observe_exit();
             let drain = Instant::now() + 2 * SECOND;
             deadline = Some(deadline.unwrap_or(drain).min(drain));
         }

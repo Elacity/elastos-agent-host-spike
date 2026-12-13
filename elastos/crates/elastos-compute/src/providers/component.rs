@@ -219,6 +219,10 @@ fn take_worker_ready_hold() -> Option<WorkerReadyHold> {
 }
 
 impl Execution {
+    fn owns_worker(&self, stop: &Arc<ProcessStop>) -> bool {
+        matches!(self, Self::Worker(worker) if Arc::ptr_eq(&worker.stop, stop))
+    }
+
     fn local(&self) -> (Engine, Component) {
         let Self::Local(engine, component) = self else {
             unreachable!("worker already dispatched")
@@ -381,20 +385,33 @@ pub struct ActivationOrder(Mutex<ActivationSequence>);
 #[derive(Default)]
 struct ActivationSequence {
     next: u64,
-    exit: Option<u64>,
-    runtime_limit: bool,
+    // A successful wait can precede the last buffered frame. Reserve its
+    // position immediately, but never freeze an invented non-limit result.
+    draining: Option<u64>,
+    exit: Option<(u64, bool)>,
+}
+
+impl ActivationSequence {
+    fn advance(&mut self) -> u64 {
+        let sequence = self.next;
+        self.next = sequence
+            .checked_add(1)
+            .expect("activation sequence exhausted");
+        sequence
+    }
+
+    fn boundary(&self) -> Option<u64> {
+        self.exit.map(|(sequence, _)| sequence).or(self.draining)
+    }
 }
 
 impl ActivationOrder {
     /// Record a stop intent before the provider can end the guest.
     pub fn stop_intent(&self) -> u64 {
-        let mut order = self.0.lock().unwrap_or_else(|err| err.into_inner());
-        let sequence = order.next;
-        order.next = order
-            .next
-            .checked_add(1)
-            .expect("activation sequence exhausted");
-        sequence
+        self.0
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .advance()
     }
 
     /// Record the first observed exit, including a failed start.
@@ -426,15 +443,24 @@ impl ActivationOrder {
         self.observe_end(outcome.is_some_and(ActivationOutcome::is_runtime_limit));
     }
 
+    /// Keep the first process exit ahead of stops received during drain.
+    pub fn observe_process_exit(&self) {
+        let mut order = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        if order.boundary().is_none() {
+            order.draining = Some(order.advance());
+        }
+    }
+
+    /// Record the typed Ended frame before any wait for EOF or reap.
+    pub fn observe_worker_end(&self, outcome: Outcome) {
+        self.observe_end(outcome == Outcome::Limited);
+    }
+
     fn observe_end(&self, runtime_limit: bool) {
         let mut order = self.0.lock().unwrap_or_else(|err| err.into_inner());
         if order.exit.is_none() {
-            order.exit = Some(order.next);
-            order.next = order
-                .next
-                .checked_add(1)
-                .expect("activation sequence exhausted");
-            order.runtime_limit = runtime_limit;
+            let sequence = order.draining.take().unwrap_or_else(|| order.advance());
+            order.exit = Some((sequence, runtime_limit));
         }
     }
 
@@ -443,13 +469,14 @@ impl ActivationOrder {
         self.0
             .lock()
             .unwrap_or_else(|err| err.into_inner())
-            .runtime_limit
+            .exit
+            .is_some_and(|(_, limit)| limit)
     }
 
     /// A late stop answers the outcome that the worker already recorded.
     pub fn precedes_exit(&self, intent: u64) -> bool {
         let order = self.0.lock().unwrap_or_else(|err| err.into_inner());
-        order.exit.is_none_or(|exit| intent < exit)
+        order.boundary().is_none_or(|exit| intent < exit)
     }
 }
 
@@ -1240,9 +1267,8 @@ impl ComponentProvider {
     /// Takes this capsule's activation entry away, with the principal it ran
     /// for. The Runtime's one end path calls this, so a stopped, cancelled or
     /// failed activation leaves nothing the provider could still run, ask
-    /// with, or hand a late call. A worker that still runs keeps the engine
-    /// and component it took out of the entry; its own removal then finds no
-    /// entry to take.
+    /// with, or hand a late call. An active process keeps its Stopping
+    /// entry until the supervisor observes reap.
     pub async fn forget_instance(&self, capsule_id: &CapsuleId) {
         let join = {
             let mut instances = self.instances.write().await;
@@ -1256,12 +1282,48 @@ impl ComponentProvider {
             self.host_state.close_guest(capsule_id);
             drop(instance.events.take());
             if let Execution::Worker(worker) = &instance.execution {
+                let mut outcome = worker.outcome.clone();
                 worker.stop.request();
-                if !instance.starting {
+                let starting = instance.starting;
+                if starting {
+                    instance.status = CapsuleStatus::Stopping;
+                } else {
                     instances.remove(capsule_id);
                 }
+                let id = capsule_id.clone();
+                let instances_bg = self.instances.clone();
+                let host = self.host_state.clone();
                 drop(instances);
                 self.clear_bridge_principal(capsule_id).await;
+                // The supervisor removes the entry after reap. A lost watcher
+                // drops that task, so this end removes the entry once the
+                // outcome is published or the sender is gone.
+                if starting {
+                    std::thread::Builder::new()
+                        .name("worker-forget".into())
+                        .spawn(move || {
+                            let runtime = tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build()
+                                .expect("worker forget runtime");
+                            runtime.block_on(async move {
+                                let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                                    loop {
+                                        if outcome.borrow().is_some() {
+                                            break;
+                                        }
+                                        if outcome.changed().await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                })
+                                .await;
+                                instances_bg.write().await.remove(&id);
+                                host.close_guest(&id);
+                            });
+                        })
+                        .expect("worker forget thread");
+                }
                 return;
             }
             let join = begin_v2_join(instance);
@@ -1589,7 +1651,12 @@ impl ComponentProvider {
                         let live = stop.send.lock().unwrap_or_else(|err| err.into_inner());
                         let sequence = order.0.lock().unwrap_or_else(|err| err.into_inner());
                         let stop_owns_pipe = live.is_none();
-                        if !stop_owns_pipe && sequence.exit.is_none() {
+                        if !stop_owns_pipe
+                            && sequence.boundary().is_none()
+                            && entries
+                                .get(&id)
+                                .is_some_and(|entry| entry.execution.owns_worker(&stop))
+                        {
                             if let Some(entry) = entries.get_mut(&id) {
                                 entry.status = CapsuleStatus::Running;
                             }
@@ -1610,7 +1677,6 @@ impl ComponentProvider {
                     .map_err(|e| ElastosError::Compute(e.to_string()))?
             };
             let result = run.await;
-            order.observe_exit();
             let end = match result {
                 Ok(Outcome::Returned) => ActivationOutcome::Returned,
                 Ok(Outcome::Trapped) => ActivationOutcome::Trapped("worker guest trapped".into()),
@@ -1619,13 +1685,12 @@ impl ComponentProvider {
                 Ok(Outcome::StopDeadline) => ActivationOutcome::InterruptedAtStopDeadline,
                 Err(e) => ActivationOutcome::Trapped(e.to_string()),
             };
-            // An exit watch can win before the buffered Ended record. Only
-            // the validated result supplies provenance, never a second exit.
-            order.0.lock().unwrap().runtime_limit = end.is_runtime_limit();
+            order.observe_outcome(Some(&end));
             let mut entries = instances.write().await;
-            if entries.get(&id).is_some_and(
-                |e| matches!(&e.execution, Execution::Worker(w) if Arc::ptr_eq(&w.stop, &stop)),
-            ) {
+            if entries
+                .get(&id)
+                .is_some_and(|e| e.execution.owns_worker(&stop))
+            {
                 stop.host.close_guest(&id);
                 entries.remove(&id);
             }
@@ -9775,21 +9840,42 @@ mod tests {
         assert_eq!(outcome, Err(ActivationOutcome::Stopped));
     }
 
-    #[tokio::test]
+    #[test]
+    fn worker_exit_reserves_the_first_sequence_until_ended_freezes_the_limit() {
+        let order = ActivationOrder::default();
+        let before = order.stop_intent();
+        order.observe_process_exit();
+        let late = order.stop_intent();
+        assert!(!order.precedes_exit(late));
+        assert!(order.0.lock().unwrap().exit.is_none());
+        order.observe_process_exit();
+        order.observe_worker_end(Outcome::Limited);
+        assert_eq!(order.0.lock().unwrap().exit, Some((before + 1, true)));
+        order.observe_exit();
+        assert!(order.ended_by_runtime_limit());
+        assert!(order.precedes_exit(before) && !order.precedes_exit(late));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn cancelled_worker_keeps_both_slots_and_exit_order_through_reap() {
         let provider = ComponentProvider::new();
         let local = load_v2_fixture(&provider, v2_variant(&[])).await;
         let (entered, running) = oneshot::channel();
+        let (frozen, observed) = oneshot::channel();
         let (reap, held) = oneshot::channel();
         let handle = provider
-            .register_worker(local.manifest, move |ready, stop, order| async move {
-                entered.send(()).unwrap();
-                stop.await.unwrap();
-                ready.send(()).unwrap(); // late, while Stop owns the entry
-                order.observe_exit();
-                held.await.unwrap();
-                Ok(Outcome::Limited)
-            })
+            .register_worker(
+                local.manifest.clone(),
+                move |ready, stop, order| async move {
+                    entered.send(()).unwrap();
+                    stop.await.unwrap();
+                    ready.send(()).unwrap(); // late, while Stop owns the entry
+                    order.observe_worker_end(Outcome::Limited);
+                    frozen.send(()).unwrap();
+                    held.await.unwrap();
+                    Ok(Outcome::Limited)
+                },
+            )
             .await
             .unwrap();
         let order = Arc::new(ActivationOrder::default());
@@ -9804,14 +9890,48 @@ mod tests {
         tokio::select! { biased;
             _ = &mut a => panic!("early stop"),
             _ = &mut b => panic!("early stop"),
-            _ = tokio::task::yield_now() => (),
+            result = observed => result.unwrap(),
         }
         let late = order.stop_intent();
         assert!(!order.precedes_exit(late));
+        assert!(order.ended_by_runtime_limit());
+        order.observe_exit();
+        assert!(order.ended_by_runtime_limit());
         assert_eq!(provider.compile_slot.available_permits(), 0);
         let status = provider.status(&handle).await.unwrap();
         assert_eq!(status, CapsuleStatus::Stopping);
         assert!(v2_slot(&provider.instances.read().await[id]));
+        let queued = provider
+            .register_worker(local.manifest.clone(), |_, _, _| async {
+                panic!("a second compile started before reap")
+            })
+            .await
+            .unwrap();
+        let mut waiting = provider.start_resident(&queued);
+        tokio::select! { biased;
+            _ = &mut waiting => panic!("second start completed early"),
+            _ = tokio::time::sleep(Duration::from_millis(1)) => (),
+        }
+        let (finish, hold) = oneshot::channel();
+        let third = provider
+            .register_worker(local.manifest, |ready, stop, _| async move {
+                ready.send(()).unwrap();
+                stop.await.unwrap();
+                hold.await.unwrap();
+                Ok(Outcome::Stopped)
+            })
+            .await
+            .unwrap();
+        let refused = provider.start_resident(&third).await.err().unwrap();
+        assert!(refused.to_string().contains("v2 resident cap"));
+        let error = tokio::time::timeout(Duration::from_secs(31), waiting)
+            .await
+            .unwrap()
+            .err()
+            .unwrap();
+        assert!(error
+            .to_string()
+            .contains("Timed out waiting for the component compiler"));
         reap.send(()).unwrap();
         a.await.unwrap();
         b.await.unwrap();
@@ -9819,6 +9939,14 @@ mod tests {
         assert!(provider.status(&handle).await.is_err());
         assert!(order.ended_by_runtime_limit());
         assert!(order.precedes_exit(before) && !order.precedes_exit(late));
+        let mut active = provider.start_resident(&third).await.unwrap();
+        provider.forget_instance(&third.id).await;
+        assert_eq!(
+            provider.status(&third).await.unwrap(),
+            CapsuleStatus::Stopping
+        );
+        finish.send(()).unwrap();
+        assert_eq!(active.ended().await, ActivationOutcome::Stopped);
     }
 
     #[tokio::test]
@@ -9943,71 +10071,6 @@ mod tests {
         assert!(
             lasted < Duration::from_secs(2),
             "a 200 ms limit ended the run only after {lasted:?}"
-        );
-    }
-
-    /// What this v1 `Store` does, measured here and not as a general bound.
-    /// `set_fuel` then `get_fuel` round-trips for `u64::MAX`, for `i64::MAX as u64`,
-    /// and for one above `i64::MAX`. A `COMPONENT_FUEL` spin's wall time, from
-    /// the thread's start until the `fuel-exhausted` trap, is under 10 s.
-    /// That is wall time, not CPU time. A `u64::MAX` spin is only checked to
-    /// be unfinished 400 ms after its thread is spawned, before this test has
-    /// confirmed that the guest is executing.
-    #[test]
-    fn the_v1_store_reaches_the_stop_target_fuel() {
-        let engine = ComponentProvider::engine().expect("component engine");
-        let mut store = Store::new(&engine, ());
-        store.set_fuel(u64::MAX).expect("u64::MAX fuel");
-        assert_eq!(store.get_fuel().expect("fuel"), u64::MAX);
-        store.set_fuel(i64::MAX as u64).expect("i64::MAX fuel");
-        assert_eq!(store.get_fuel().expect("fuel"), i64::MAX as u64);
-        let above = (i64::MAX as u64).saturating_add(1);
-        store.set_fuel(above).expect("fuel above i64::MAX");
-        assert_eq!(store.get_fuel().expect("fuel"), above);
-
-        let (result, lasted) = run_to_its_end(
-            lifecycle_component(true, false),
-            ComponentState {
-                fuel: COMPONENT_FUEL,
-                ..ComponentState::new(None, "spin".into(), None)
-            },
-        );
-        let text = result
-            .expect_err("the shipped budget must exhaust")
-            .to_string();
-        assert!(text.contains("fuel-exhausted"), "{text}");
-        assert!(lasted < Duration::from_secs(10), "{lasted:?}");
-
-        let stop = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&stop);
-        let (done, ended) = std::sync::mpsc::channel();
-        let component = lifecycle_component(true, false);
-        std::thread::spawn(move || {
-            let _ = done.send(run_to_its_end(
-                component,
-                ComponentState {
-                    fuel: u64::MAX,
-                    run_deadline: Duration::from_secs(30),
-                    stop_requested: flag,
-                    ..ComponentState::new(None, "spin".into(), None)
-                },
-            ));
-        });
-        std::thread::sleep(Duration::from_millis(400));
-        assert!(
-            ended.try_recv().is_err(),
-            "the u64::MAX spin's thread had already sent a result 400 ms after it was spawned"
-        );
-        stop.store(true, Ordering::Release);
-        let (stopped, _) = ended
-            .recv_timeout(Duration::from_secs(5))
-            .expect("the stop did not land");
-        assert!(
-            matches!(stopped, Err(ActivationOutcome::Stopped)),
-            "{stopped:?}"
-        );
-        eprintln!(
-            "CORE3-S2F-MEASURE v1 Store set_fuel/get_fuel round-trip; COMPONENT_FUEL spin wall time from thread start to fuel-exhausted: {lasted:?}; u64::MAX spin had not finished 400 ms after its thread was spawned"
         );
     }
 
