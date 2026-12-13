@@ -15,7 +15,15 @@ pub(crate) struct Resident {
     pub ready: oneshot::Sender<()>,
     pub stop: oneshot::Receiver<Instant>,
     #[cfg(test)]
-    pub kill: bool,
+    pub mode: TestStop,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TestStop {
+    Cooperate,
+    LoseWorker,
+    Stall,
 }
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -30,8 +38,9 @@ async fn send(io: &mut (impl AsyncWrite + Unpin), frame: &[u8], end: Instant) ->
     Ok(())
 }
 
-pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
-    owner: &mut Option<T>,
+pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
+    io: &mut T,
+    signal_kill: impl Fn(&mut T),
     exit: &mut watch::Receiver<Option<i32>>,
     loaded: Loaded,
     mut request: Resident,
@@ -42,7 +51,6 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     } else {
         STOPPED_BEFORE_RUN
     };
-    let io = owner.as_mut().unwrap();
     let start = Instant::now() + 30 * SECOND;
     let mut frame = Vec::new();
     let chunks = loaded.total.div_ceil(MAX_CHUNK_BYTES as u64);
@@ -106,9 +114,8 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             stop = &mut request.stop, if !terminal && !controlled => {
                 controlled = true;
                 #[cfg(test)]
-                if request.kill {
-                    use elastos_runtime::provider::bridge::WorkerChannel;
-                    (io as &mut dyn std::any::Any).downcast_mut::<WorkerChannel>().unwrap().signal_worker_loss();
+                if request.mode == TestStop::LoseWorker {
+                    signal_kill(io);
                     deadline = Some(Instant::now() + 2 * SECOND);
                     continue;
                 }
@@ -119,15 +126,22 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 force = Some(grace);
                 frame.clear();
                 run.write_stop(&mut frame)?;
+                #[cfg(test)]
+                if request.mode == TestStop::Stall {
+                    // The installed worker waits for the last byte past the grace period.
+                    frame.pop();
+                }
                 send(io, &frame, grace.min(end)).await?;
             }
             _ = sleep_until(force.unwrap_or(start)), if !terminal && force.is_some() => {
                 ensure!(partial.is_none(), "incomplete worker event");
-                let child = owner.take();
-                tokio::task::spawn_blocking(move || drop(child));
+                // Closing stdin here would race SIGKILL with the worker's EOF exit.
+                signal_kill(io);
                 let end = deadline.unwrap();
-                let word = *timeout_at(end, exit.wait_for(Option::is_some)).await??;
-                ensure!(Instant::now() < end && word == Some(libc::SIGKILL), "unconfirmed worker stop");
+                let word = (*timeout_at(end, exit.wait_for(Option::is_some)).await??)
+                    .context("missing worker status")?;
+                ensure!(Instant::now() < end && libc::WIFSIGNALED(word)
+                    && libc::WTERMSIG(word) == libc::SIGKILL, "unconfirmed worker stop");
                 ensure!(ready.is_none(), cancelled);
                 return Ok(if v2 { Outcome::StopDeadline } else { Outcome::Stopped });
             }

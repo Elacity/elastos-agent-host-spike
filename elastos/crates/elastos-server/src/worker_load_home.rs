@@ -1,6 +1,8 @@
 //! Home owns a single admitted worker from Ready through reaped exit.
 use std::{path::PathBuf, time::Duration};
 
+#[cfg(test)]
+use crate::worker_resident::TestStop;
 use crate::worker_resident::{drive, Resident};
 use anyhow::{ensure, Context, Result};
 use elastos_common::worker_load::Outcome;
@@ -33,7 +35,7 @@ type Exit = watch::Receiver<Option<i32>>;
 
 pub(super) async fn spawn(home: PathBuf, bytes: Vec<u8>, resident: Option<Resident>) -> Completion {
     use crate::{binaries::AdmittedProvider, setup};
-    use elastos_runtime::provider::ProviderBridge;
+    use elastos_runtime::provider::{bridge::WorkerChannel, ProviderBridge};
 
     const WORKER: &str = "elastos-component-worker";
     ensure!(
@@ -76,13 +78,24 @@ pub(super) async fn spawn(home: PathBuf, bytes: Vec<u8>, resident: Option<Reside
         Default::default(),
     )
     .await?;
-    let Some(exit) = confined.bridge().clone_exit_watch().await else {
-        tokio::task::spawn_blocking(move || drop(confined));
-        anyhow::bail!("missing worker reaper");
-    };
-    let channel = confined.into_worker_channel()?;
+    let exit = confined.bridge().clone_exit_watch().await;
     let (done, result) = oneshot::channel();
-    tokio::spawn(exchange_load(channel, exit, bytes, resident, done));
+    // A refused transfer can wait for reap in Drop. Complete it on the blocking
+    // pool and hand a successful transfer directly to its independent owner.
+    tokio::task::spawn_blocking(move || {
+        let exit = exit.context("missing worker reaper")?;
+        let channel = confined.into_worker_channel()?;
+        tokio::spawn(exchange_load(
+            channel,
+            exit,
+            bytes,
+            resident,
+            done,
+            WorkerChannel::signal_kill,
+        ));
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
     result.await?
 }
 
@@ -99,23 +112,22 @@ async fn bounded<T>(end: Instant, op: impl std::future::Future<Output = Result<T
 
 // The task owns the slot until reap even when the caller leaves or the
 // result deadline expires. Only the blocking pool drops a live child.
-async fn exchange_load(
-    channel: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+async fn exchange_load<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    mut channel: T,
     mut exit: Exit,
     bytes: Vec<u8>,
     resident: Option<Resident>,
     mut done: oneshot::Sender<Completion>,
+    signal_kill: impl Fn(&mut T) + Send,
 ) {
-    let mut owner = Some(channel);
     let exchange = async {
         let end = Instant::now() + EXCHANGE;
-        let io = owner.as_mut().unwrap();
-        let receipt = transfer(io, bytes, end).await?;
+        let receipt = transfer(&mut channel, bytes, end).await?;
         if let Some(request) = resident {
-            let outcome = drive(&mut owner, &mut exit, receipt, request).await?;
+            let outcome = drive(&mut channel, signal_kill, &mut exit, receipt, request).await?;
             Ok(Either::Right(outcome))
         } else {
-            close_worker(io, &mut exit, end).await?;
+            close_worker(&mut channel, &mut exit, end).await?;
             Ok(Either::Left(receipt))
         }
     };
@@ -124,7 +136,7 @@ async fn exchange_load(
         _ = done.closed() => Err(anyhow::anyhow!("worker caller left")),
         result = exchange => result,
     };
-    let cleanup = tokio::task::spawn_blocking(move || drop(owner));
+    let cleanup = tokio::task::spawn_blocking(move || drop(channel));
     let _ = done.send(result);
     if exit.borrow().is_none() {
         let _ = exit.wait_for(Option::is_some).await;
@@ -213,7 +225,7 @@ thread_local! {
 #[cfg(test)]
 pub(super) fn request(
     json: &[u8],
-    kill: bool,
+    mode: TestStop,
 ) -> Result<(Resident, oneshot::Receiver<()>, oneshot::Sender<Instant>)> {
     let (ready, start) = oneshot::channel();
     let (control, stop) = oneshot::channel();
@@ -222,7 +234,7 @@ pub(super) fn request(
         manifest,
         ready,
         stop,
-        kill,
+        mode,
     };
     Ok((run, start, control))
 }

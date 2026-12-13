@@ -291,7 +291,10 @@ fn children() -> std::collections::HashSet<u32> {
 
 #[tokio::test]
 async fn resident_owns_the_loaded_child() -> anyhow::Result<()> {
-    use elastos_runtime::provider::bridge::WORKER_TRANSFERS;
+    use crate::worker_resident::TestStop::{Cooperate, LoseWorker, Stall};
+    use elastos_common::worker_load::Outcome::{StopDeadline, Stopped};
+    use elastos_provider_fence::process_group::test_hooks::take_sigkills;
+    use elastos_runtime::provider::bridge::take_worker_transfers;
     use futures_util::future::Either::Right;
     let name = "runtime::worker_load_installed_tests::resident_owns_the_loaded_child";
     if !crate::binaries::run_isolated(name) {
@@ -301,27 +304,30 @@ async fn resident_owns_the_loaded_child() -> anyhow::Result<()> {
     let home_path = home.path().canonicalize()?;
     let before = children();
     runtime.load_checked_component_only(&folder).await?;
-    assert_eq!(WORKER_TRANSFERS.take().len(), 1);
+    assert_eq!(take_worker_transfers().len(), 1);
     assert_eq!(worker_load_home::REAPED.take(), [0]);
     assert_eq!(children(), before);
-    for kill in [false, true] {
+    for mode in [Cooperate, LoseWorker, Stall] {
         let json = fs::read(folder.join("capsule.json"))?;
-        let (request, started, control) = worker_load_home::request(&json, kill)?;
+        let (request, started, control) = worker_load_home::request(&json, mode)?;
         let run = worker_load_home::spawn(home_path.clone(), bytes.clone(), Some(request));
         let done = tokio::spawn(run);
         started.await?;
         let live: Vec<_> = children().difference(&before).copied().collect();
         assert_eq!(live.len(), 1);
-        assert_eq!(WORKER_TRANSFERS.take(), live);
+        assert_eq!(take_worker_transfers(), live);
+        take_sigkills();
         control.send(tokio::time::Instant::now()).unwrap();
         let result = done.await?;
-        let expected = if kill { libc::SIGKILL } else { 0 };
+        let expected = if mode == Cooperate { 0 } else { libc::SIGKILL };
         assert_eq!(worker_load_home::REAPED.take(), [expected]);
-        if kill {
-            assert!(result.is_err());
-        } else {
-            use elastos_common::worker_load::Outcome::Stopped;
-            assert!(matches!(result?, Right(Stopped)));
+        match mode {
+            Cooperate => assert!(matches!(result?, Right(Stopped))),
+            LoseWorker => assert!(result.is_err()),
+            Stall => {
+                assert!(take_sigkills().contains(&(live[0] as i32)));
+                assert!(matches!(result?, Right(StopDeadline)));
+            }
         }
         assert_eq!(children(), before);
     }
