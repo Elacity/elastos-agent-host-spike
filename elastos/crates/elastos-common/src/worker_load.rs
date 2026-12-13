@@ -172,7 +172,7 @@ fn screen_record(body: &[u8]) -> Result<(Value, Option<bus::Part>), WireError> {
         "load" => &["index", "chunk", "admitted"],
         "call" | "reply" | "event" => &["digest", "id", "index", "size", "chunk"],
         "loaded" | "stop" | "guest_ready" => &["digest"],
-        "run" => &["digest", "bus"],
+        "run" => &["digest", "bus", "calls"],
         "ended" => &["digest", "outcome"],
         _ => return Err(WireError::Field("op")),
     };
@@ -237,16 +237,19 @@ fn screen_record(body: &[u8]) -> Result<(Value, Option<bus::Part>), WireError> {
             match op {
                 "run" => {
                     let bus = number(fields, "bus")?;
-                    if !(2..=total + 1).contains(&seq) || !matches!(bus, 1 | 2) {
+                    if !(2..=total + 1).contains(&seq)
+                        || !matches!(bus, 1 | 2)
+                        || fields.get("calls").is_some_and(|v| v != true)
+                    {
                         return Err(WireError::Field("run"));
                     }
                 }
-                "stop" if !(3..=total + 2).contains(&seq) => return Err(WireError::Field("stop")),
+                "stop" if seq < 3 => return Err(WireError::Field("stop")),
                 "guest_ready" if seq != 2 => return Err(WireError::Field("guest_ready")),
                 "ended" => {
                     let outcome: Outcome =
                         serde_json::from_value(Value::from(string(fields, "outcome")?))?;
-                    if !matches!(seq, 2 | 3) || (seq == 2 && outcome == Outcome::Returned) {
+                    if seq < 2 || (seq == 2 && outcome == Outcome::Returned) {
                         return Err(WireError::Field("ended"));
                     }
                 }
@@ -385,13 +388,48 @@ impl Loaded {
     }
 
     pub fn run_bus(&self, body: &[u8], chunks: u64) -> Result<u64, WireError> {
+        self.decode_run(body, chunks, false)
+    }
+
+    fn decode_run(&self, body: &[u8], chunks: u64, calls: bool) -> Result<u64, WireError> {
         let fields = record(body, "run")?;
-        self.check(&fields, chunks.saturating_add(1))?;
+        let seq = chunks.checked_add(1).ok_or(WireError::Field("chunks"))?;
+        self.check(&fields, seq)?;
+        if fields.contains_key("calls") != calls {
+            return Err(WireError::Field("calls"));
+        }
         number(&fields, "bus")
     }
 
     pub fn check_stop(&self, body: &[u8], chunks: u64) -> Result<(), WireError> {
-        self.check(&record(body, "stop")?, chunks.saturating_add(2))
+        if !(1..=self.total.min(MAX_TOTAL_BYTES)).contains(&chunks) {
+            return Err(WireError::Field("chunks"));
+        }
+        self.check(&record(body, "stop")?, chunks + 2)
+    }
+
+    fn run_frame(
+        &self,
+        output: &mut impl Write,
+        chunks: u64,
+        manifest: &crate::CapsuleManifest,
+        calls: bool,
+    ) -> Result<u64, WireError> {
+        if !(1..=self.total.min(MAX_TOTAL_BYTES)).contains(&chunks) {
+            return Err(WireError::Field("chunks"));
+        }
+        let mut run = self.control("run", chunks + 1);
+        let bus: u64 = match manifest.bus_contract.as_deref() {
+            Some(crate::ELASTOS_BUS_V1_CONTRACT) => 1,
+            Some(crate::ELASTOS_BUS_V2_CONTRACT) => 2,
+            _ => return Err(WireError::Field("bus")),
+        };
+        run["bus"] = bus.into();
+        if calls {
+            run["calls"] = true.into();
+        }
+        write_frame(output, &serde_json::to_vec(&run)?)?;
+        Ok(bus)
     }
 
     /// Home consumes the checked acknowledgement once, after the last Load.
@@ -401,16 +439,7 @@ impl Loaded {
         chunks: u64,
         manifest: &crate::CapsuleManifest,
     ) -> Result<HomeRun, WireError> {
-        if !(1..=MAX_TOTAL_BYTES).contains(&chunks) {
-            return Err(WireError::Field("chunks"));
-        }
-        let mut run = self.control("run", chunks + 1);
-        run["bus"] = match manifest.bus_contract.as_deref() {
-            Some(crate::ELASTOS_BUS_V1_CONTRACT) => 1.into(),
-            Some(crate::ELASTOS_BUS_V2_CONTRACT) => 2.into(),
-            _ => return Err(WireError::Field("bus")),
-        };
-        write_frame(output, &serde_json::to_vec(&run)?)?;
+        self.run_frame(output, chunks, manifest, false)?;
         Ok(HomeRun {
             loaded: self,
             stop_seq: Some(chunks + 2),
@@ -558,6 +587,21 @@ mod tests {
         assert!(home.receive(&body).is_err());
         let mut fresh = ack().write_run(&mut frames, 2, &manifest).unwrap();
         assert!(fresh.receive(&body).is_err());
+    }
+
+    #[test]
+    fn bus_calls_share_control_sequences() {
+        let mut ack = Loaded::decode(&serde_json::to_vec(&loaded()).unwrap()).unwrap();
+        ack.total = 1;
+        let mut wire = Vec::new();
+        ack.write_event(&mut wire, 2, Event::GuestReady).unwrap();
+        for seq in [3, 4] {
+            let call = bus::Payload::Call(bus::Call::Context {});
+            let part = call.parts(seq - 2).unwrap().next().unwrap();
+            part.write(&ack, seq, &mut wire).unwrap();
+        }
+        let end = ack.write_event(&mut wire, 5, Event::Ended(Outcome::Returned));
+        assert!(end.is_ok(), "{end:?}");
     }
 
     #[test]

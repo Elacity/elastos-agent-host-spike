@@ -2,6 +2,9 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 
+mod session;
+pub use session::{BusSession, Message, Outbound};
+
 pub const MAX_PAYLOAD: usize = 1024 * 1024;
 const MAX_ERROR_TEXT: usize = 1024;
 
@@ -223,9 +226,15 @@ impl<'a> Assembly<'a> {
     }
 
     pub fn push(&mut self, seq: u64, body: &[u8]) -> Result<Option<(u64, Payload)>, WireError> {
-        let pending = self.pending.take();
-        let part = Part::decode(self.loaded, seq, body)?;
-        let mut whole = match pending {
+        let part = Part::decode(self.loaded, seq, body).inspect_err(|_| self.pending = None)?;
+        Self::assemble(&mut self.pending, part)
+    }
+
+    fn assemble(
+        pending: &mut Option<Part>,
+        part: Part,
+    ) -> Result<Option<(u64, Payload)>, WireError> {
+        let mut whole = match pending.take() {
             None if part.index == 0 => part,
             Some(mut prev)
                 if (prev.op, prev.id, prev.size, prev.index + 1)
@@ -244,7 +253,7 @@ impl<'a> Assembly<'a> {
                     .try_reserve_exact(whole.size - whole.chunk.len())
                     .map_err(|_| WireError::Oversize)?;
             }
-            self.pending = Some(whole);
+            *pending = Some(whole);
             return Ok(None);
         }
         let bytes = whole.chunk;
@@ -283,6 +292,149 @@ mod tests {
         record["index"] = json!(0);
         record["chunk"] = json!(STANDARD.encode(bytes));
         record
+    }
+
+    fn pair(bus: u64) -> (BusSession, BusSession) {
+        let mut manifest: crate::CapsuleManifest = serde_json::from_str(include_str!(
+            "../../../../tests/fixtures/components/bus-v1/capsule.json"
+        ))
+        .unwrap();
+        if bus == 2 {
+            manifest.bus_contract = Some(crate::ELASTOS_BUS_V2_CONTRACT.into());
+        }
+        let mut wire = Vec::new();
+        let home = binding().write_bus_run(&mut wire, 1, &manifest).unwrap();
+        let mut run = binding().control("run", 2);
+        run["bus"] = json!(bus);
+        run["calls"] = json!(true);
+        let body = run.to_string();
+        let actual = read_frame(&mut wire.as_slice()).unwrap().unwrap();
+        assert_eq!(screen_body(&actual).unwrap(), run);
+        assert!(binding().run_bus(body.as_bytes(), 1).is_err());
+        for invalid in [json!(false), json!(null), json!(1), json!("true")] {
+            run["calls"] = invalid;
+            assert!(screen_body(run.to_string().as_bytes()).is_err());
+        }
+        let worker = binding().read_bus_run(body.as_bytes(), 1).unwrap();
+        assert_eq!(worker.version().unwrap(), bus);
+        (home, worker)
+    }
+
+    fn send(from: &mut BusSession, msg: Outbound, seq: u64) -> Vec<u8> {
+        let mut wire = Vec::new();
+        from.send(&mut wire, msg).unwrap();
+        let mut input = wire.as_slice();
+        let body = read_frame(&mut input).unwrap().unwrap();
+        assert!(input.is_empty());
+        assert_eq!(screen_body(&body).unwrap()["seq"], seq);
+        body
+    }
+
+    fn ready(bus: u64) -> (BusSession, BusSession) {
+        let (mut h, mut w) = pair(bus);
+        let frame = send(&mut w, Outbound::Control(Event::GuestReady), 2);
+        let ready = Message::Control(Event::GuestReady);
+        assert_eq!(h.receive(&frame).unwrap(), Some(ready));
+        (h, w)
+    }
+
+    fn ask(n: usize) -> Outbound {
+        Outbound::Call(Call::Request {
+            resource: "r".into(),
+            action: "read".into(),
+            reason: "x".repeat(n),
+        })
+    }
+
+    fn grant() -> Reply {
+        Reply::Grant {
+            handle: "h".into(),
+            expires_at_ms: None,
+        }
+    }
+
+    #[test]
+    fn paired_v1_ask_invoke_and_stop() {
+        use Outbound::*;
+        let (mut h, mut w) = ready(1);
+        let invoke = Call(super::Call::Invoke {
+            resource: "r".into(),
+            operation: "read".into(),
+            grant: "h".into(),
+            body: Default::default(),
+        });
+        let result = super::Reply::Result {
+            status: "ok".into(),
+            body: Default::default(),
+            audit: None,
+        };
+        for (id, call, answer) in [(1, ask(1), grant()), (2, invoke, result)] {
+            let got = h.receive(&send(&mut w, call, id + 2)).unwrap();
+            assert!(matches!(got, Some(Message::Data(i, Payload::Call(_))) if i == id));
+            let got = w.receive(&send(&mut h, Reply(id, answer), id + 2)).unwrap();
+            assert!(matches!(got, Some(Message::Data(i, Payload::Reply(_))) if i == id));
+        }
+        let stop = send(&mut h, Stop, 5);
+        assert_eq!(w.receive(&stop).unwrap(), Some(Message::Stop));
+        let end = send(&mut w, Control(super::Event::Ended(Outcome::Returned)), 5);
+        assert!(h.receive(&end).unwrap().is_some());
+        assert!(h.receive(&end).is_err());
+    }
+
+    fn resequence(body: &[u8], seq: u64) -> Vec<u8> {
+        let mut frame = screen_body(body).unwrap();
+        frame["seq"] = json!(seq);
+        serde_json::to_vec(&frame).unwrap()
+    }
+
+    #[test]
+    fn v2_completes_by_id_once() {
+        let (mut h, mut w) = ready(2);
+        let event = send(&mut h, Outbound::Event(vec![]), 3);
+        let empty = Message::Data(1, Payload::Event(vec![]));
+        assert_eq!(w.receive(&event).unwrap(), Some(empty));
+        let first = send(&mut w, ask(1), 3);
+        h.receive(&first).unwrap();
+        h.receive(&send(&mut w, Outbound::Call(Call::Context {}), 4))
+            .unwrap();
+        let error = Reply::Error {
+            code: Code::Denied,
+            message: "denied".into(),
+        };
+        let second = send(&mut h, Outbound::Reply(2, error), 4);
+        let got = w.receive(&second).unwrap();
+        assert!(matches!(
+            got,
+            Some(Message::Data(2, Payload::Reply(Reply::Error { .. })))
+        ));
+        let answer = send(&mut h, Outbound::Reply(1, grant()), 5);
+        let expected = Message::Data(1, Payload::Reply(grant()));
+        assert_eq!(w.receive(&answer).unwrap(), Some(expected));
+        assert!(w.receive(&resequence(&answer, 6)).is_err());
+        assert!(h.receive(&resequence(&first, 5)).is_err());
+    }
+
+    #[test]
+    fn invalid_phase_or_binding_consumes_session() {
+        let (mut h, mut w) = ready(2);
+        let mut wire = Vec::new();
+        w.send(&mut wire, ask(MAX_CHUNK_BYTES)).unwrap();
+        let mut input = wire.as_slice();
+        let first = read_frame(&mut input).unwrap().unwrap();
+        let last = read_frame(&mut input).unwrap().unwrap();
+        assert_eq!(h.receive(&first).unwrap(), None);
+        let (mut drain, _) = ready(2);
+        assert_eq!(drain.receive(&first).unwrap(), None);
+        send(&mut drain, Outbound::Stop, 3);
+        assert_eq!(drain.receive(&last).unwrap(), None);
+        let mut bad = screen_body(&last).unwrap();
+        bad["activation"] = json!("other");
+        assert!(h.receive(bad.to_string().as_bytes()).is_err());
+        assert!(h.receive(&last).is_err());
+        let mut stopped = binding().control("ended", 2);
+        stopped["outcome"] = json!("stopped");
+        assert!(pair(1).0.receive(stopped.to_string().as_bytes()).is_err());
+        assert!(pair(1).0.receive(&resequence(&first, 2)).is_err());
     }
 
     #[test]
