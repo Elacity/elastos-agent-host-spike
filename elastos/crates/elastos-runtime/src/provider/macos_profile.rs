@@ -61,6 +61,7 @@ pub(super) fn render_macos_profile(
     forms.push("(allow sysctl-read)");
     for row in admitted.rows().iter().filter(|row| {
         row.id != "bound-executable"
+            && (row.id != "carrier-network" || matches!(provider, RuntimeProviderId::Carrier))
             && !(matches!(provider, RuntimeProviderId::Model) && row.id == "model-gpu")
     }) {
         forms.extend_from_slice(row.rules);

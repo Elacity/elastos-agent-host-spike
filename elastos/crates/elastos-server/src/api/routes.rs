@@ -287,6 +287,66 @@ pub(crate) struct ResidentFramePress {
     action: String,
 }
 
+pub(crate) const FRAME_SUBMIT_BODY_LIMIT: usize = 8192;
+
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ResidentFrameSubmit {
+    app: String,
+    revision: u64,
+    action: String,
+    text: String,
+}
+
+impl ResidentFrameSubmit {
+    pub(crate) fn parse(body: &[u8]) -> Result<Self, (StatusCode, &'static str)> {
+        let body =
+            std::str::from_utf8(body).map_err(|_| (StatusCode::BAD_REQUEST, "invalid UTF-8"))?;
+        serde_json::from_str(body)
+            .map_err(|_| (StatusCode::BAD_REQUEST, "invalid text submit JSON"))
+    }
+}
+
+pub(crate) async fn resident_frame_submit(
+    Extension(runtime): Extension<Arc<Runtime>>,
+    Extension(sessions): Extension<Arc<elastos_runtime::session::SessionRegistry>>,
+    Extension(shells): Extension<crate::api::handlers::attach::AttachShells>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    let principal = match resident_frame_principal(&sessions, &shells, &headers).await {
+        Ok(principal) => principal,
+        Err(refusal) => return refusal.into_response(),
+    };
+    let submit = match ResidentFrameSubmit::parse(&body) {
+        Ok(submit) => submit,
+        Err(refusal) => return refusal.into_response(),
+    };
+    if !valid_frame_action(&submit.app, &submit.action) {
+        return (StatusCode::BAD_REQUEST, "invalid app or action").into_response();
+    }
+    let Some(guests) = runtime.component_guests() else {
+        return (StatusCode::CONFLICT, "the app has stopped").into_response();
+    };
+    match guests
+        .submit_v2_frame(
+            Some(&principal),
+            &submit.app,
+            submit.revision,
+            &submit.action,
+            &submit.text,
+        )
+        .await
+    {
+        Ok(()) => Json(serde_json::json!({ "submitted": true })).into_response(),
+        Err(reason) => (StatusCode::CONFLICT, reason).into_response(),
+    }
+}
+
+fn valid_frame_action(app: &str, action: &str) -> bool {
+    !app.is_empty() && app.len() <= 128 && !action.is_empty() && action.len() <= 64
+}
+
 pub(crate) async fn resident_frame_press(
     Extension(runtime): Extension<Arc<Runtime>>,
     Extension(sessions): Extension<Arc<elastos_runtime::session::SessionRegistry>>,
@@ -298,11 +358,7 @@ pub(crate) async fn resident_frame_press(
         Ok(principal) => principal,
         Err(refusal) => return refusal.into_response(),
     };
-    if press.app.is_empty()
-        || press.app.len() > 128
-        || press.action.is_empty()
-        || press.action.len() > 64
-    {
+    if !valid_frame_action(&press.app, &press.action) {
         return (StatusCode::BAD_REQUEST, "invalid app or action").into_response();
     }
     let Some(guests) = runtime.component_guests() else {

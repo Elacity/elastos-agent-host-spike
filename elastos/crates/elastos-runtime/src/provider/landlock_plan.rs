@@ -1587,15 +1587,8 @@ mod tests {
         let full = super::super::rights::admit_runtime_grant(Carrier);
         let files = super::super::rights_table::carrier_file_grant();
         for arch in [LoaderArch::X86_64, LoaderArch::Aarch64] {
-            let paths = |rights| {
-                build_for_arch(Carrier, rights, &bindings, arch, 5)
-                    .unwrap()
-                    .rules
-                    .into_iter()
-                    .map(|r| (r.0, r.1, r.2))
-                    .collect::<Vec<_>>()
-            };
-            assert_eq!(paths(&full), paths(&files));
+            let plan = |rights| build_for_arch(Carrier, rights, &bindings, arch, 5).unwrap();
+            assert_eq!(plan(&full), plan(&files));
         }
     }
 

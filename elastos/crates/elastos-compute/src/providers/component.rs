@@ -225,7 +225,7 @@ struct ComponentActivation {
     #[cfg(feature = "test-fixtures")]
     publish_hold: Option<Arc<(tokio::sync::Notify, tokio::sync::Notify)>>,
     #[cfg(feature = "test-fixtures")]
-    observed_presses: Option<mpsc::UnboundedSender<String>>,
+    observed_inputs: Option<mpsc::UnboundedSender<ObservedInput>>,
     #[cfg(test)]
     attach_gate: Option<Arc<TestGate>>,
     /// The test holds a natural exit here after the worker has signalled done.
@@ -412,7 +412,7 @@ struct V2RunControl {
     #[cfg(test)]
     delivered_ticks: Option<Arc<Mutex<Vec<u64>>>>,
     #[cfg(feature = "test-fixtures")]
-    observed_presses: Option<mpsc::UnboundedSender<String>>,
+    observed_inputs: Option<mpsc::UnboundedSender<ObservedInput>>,
 }
 
 /// What a sealed component gets for any call to the bridge.
@@ -734,16 +734,19 @@ impl ComponentProvider {
         }
     }
 
-    /// Observe presses at the guest stream, not at the route or queue.
+    /// Observe typed inputs at the guest stream, not at the route or queue.
     #[cfg(feature = "test-fixtures")]
-    pub async fn testing_observe_presses(&self, id: &CapsuleId) -> mpsc::UnboundedReceiver<String> {
+    pub async fn testing_observe_inputs(
+        &self,
+        id: &CapsuleId,
+    ) -> mpsc::UnboundedReceiver<ObservedInput> {
         let (tx, rx) = mpsc::unbounded_channel();
         self.instances
             .write()
             .await
             .get_mut(id)
             .expect("guest")
-            .observed_presses = Some(tx);
+            .observed_inputs = Some(tx);
         rx
     }
 
@@ -823,6 +826,33 @@ impl ComponentProvider {
         revision: u64,
         action: &str,
     ) -> std::result::Result<(), &'static str> {
+        self.send_v2_frame_input(caller, app, revision, action, None)
+            .await
+    }
+
+    pub async fn submit_v2_frame(
+        &self,
+        caller: Option<&str>,
+        app: &str,
+        revision: u64,
+        action: &str,
+        text: &str,
+    ) -> std::result::Result<(), &'static str> {
+        if text.len() > crate::providers::bus2_ui::MAX_TEXT_BYTES {
+            return Err("text exceeds 1000 UTF-8 bytes");
+        }
+        self.send_v2_frame_input(caller, app, revision, action, Some(text))
+            .await
+    }
+
+    async fn send_v2_frame_input(
+        &self,
+        caller: Option<&str>,
+        app: &str,
+        revision: u64,
+        action: &str,
+        text: Option<&str>,
+    ) -> std::result::Result<(), &'static str> {
         let instances = self.instances.read().await;
         let instance = instances
             .get(&CapsuleId::new(app))
@@ -844,31 +874,51 @@ impl ComponentProvider {
         if stored.principal.as_deref() != caller {
             return Err("the frame belongs to another principal");
         }
-        let button = crate::providers::bus2_ui::button(&stored.frame.nodes, action);
-        let disabled = button.is_some_and(|(grant, disabled)| {
+        let control =
+            crate::providers::bus2_ui::control(&stored.frame.nodes, action, text.is_some());
+        let disabled = control.is_some_and(|(grant, disabled, _)| {
             disabled || grant.is_some_and(|id| !book.holds_unexpired(id))
         });
         if revision == stored.revision
             && disabled
-            && button.is_some_and(|(grant, disabled)| {
+            && control.is_some_and(|(grant, disabled, _)| {
                 !disabled && grant.is_some_and(|id| book.held_grant_expired(id))
             })
         {
-            return Err("the button grant has expired");
+            return Err(if text.is_some() {
+                "the composer grant has expired"
+            } else {
+                "the button grant has expired"
+            });
         }
-        if let Some(why) = elastos_frame_rules::press_refusal(
+        if let Some(why) = elastos_frame_rules::input_refusal(
             revision,
             stored.revision,
-            button.is_some(),
+            control.is_some(),
             disabled,
             stored.pressed.contains(action),
+            text.is_some(),
         ) {
             return Err(why);
         }
-        stored.pressed.insert(action.to_string());
+        use crate::providers::bus2_ui::ControlKind;
+        use v2::elastos::bus::types::Event;
+        let action = action.to_owned();
+        let event = match control.map(|(_, _, kind)| kind) {
+            Some(ControlKind::Tab) => Event::TabSelected(action.clone()),
+            Some(ControlKind::Confirm) => Event::Confirmed(action.clone()),
+            Some(ControlKind::Press) => Event::Pressed(action.clone()),
+            Some(ControlKind::Submit) => Event::TextSubmitted((
+                action.clone(),
+                text.ok_or("the composer requires text")?.to_owned(),
+            )),
+            None => return Err("the control is not declared"),
+        };
         sender
-            .send(v2::elastos::bus::types::Event::Pressed(action.to_string()))
-            .map_err(|_| "the guest event pipe is closed")
+            .send(event)
+            .map_err(|_| "the guest event pipe is closed")?;
+        stored.pressed.insert(action);
+        Ok(())
     }
 
     /// The grant behind the picture of `resource` that `app` shows `caller`
@@ -1387,7 +1437,7 @@ impl ComponentProvider {
                 #[cfg(feature = "test-fixtures")]
                 publish_hold: None,
                 #[cfg(feature = "test-fixtures")]
-                observed_presses: None,
+                observed_inputs: None,
                 #[cfg(test)]
                 attach_gate: None,
                 #[cfg(test)]
@@ -1514,7 +1564,7 @@ impl ComponentProvider {
             #[cfg(test)]
             delivered_ticks: None,
             #[cfg(feature = "test-fixtures")]
-            observed_presses: instance.observed_presses.take(),
+            observed_inputs: instance.observed_inputs.take(),
         };
         let ending_limit = control.runtime_limit.clone();
         let ending_cancel = control.cancel_requested.clone();
@@ -1960,7 +2010,7 @@ impl ComponentProvider {
                 #[cfg(test)]
                 control.delivered_ticks.clone(),
                 #[cfg(feature = "test-fixtures")]
-                control.observed_presses,
+                control.observed_inputs,
             ),
         )
         .map_err(|err| run_error("Failed to open v2 events", err))?;
@@ -2011,6 +2061,9 @@ impl ComponentProvider {
     }
 }
 
+#[cfg(feature = "test-fixtures")]
+type ObservedInput = (String, Option<String>);
+
 struct V2EventFeed(
     mpsc::UnboundedReceiver<v2::elastos::bus::types::Event>,
     Arc<Mutex<crate::providers::bus2_ui::GrantBook>>,
@@ -2019,7 +2072,7 @@ struct V2EventFeed(
     Arc<Mutex<crate::providers::fuel_bucket::FuelBucket>>,
     #[cfg(test)] Arc<AtomicBool>,
     #[cfg(test)] Option<Arc<Mutex<Vec<u64>>>>,
-    #[cfg(feature = "test-fixtures")] Option<mpsc::UnboundedSender<String>>,
+    #[cfg(feature = "test-fixtures")] Option<mpsc::UnboundedSender<ObservedInput>>,
 );
 
 impl<D> StreamProducer<D> for V2EventFeed {
@@ -2047,14 +2100,25 @@ impl<D> StreamProducer<D> for V2EventFeed {
                 store.set_epoch_deadline(1);
                 note_delivered_event(&self.1, &self.2, &self.3, &event);
                 #[cfg(feature = "test-fixtures")]
-                if let (Some(observed), Self::Item::Pressed(action)) = (
+                if let Some(observed) = {
                     #[cfg(test)]
-                    &self.7,
+                    let observed = &self.7;
                     #[cfg(not(test))]
-                    &self.5,
-                    &event,
-                ) {
-                    let _ = observed.send(action.clone());
+                    let observed = &self.5;
+                    observed
+                } {
+                    let input = match &event {
+                        Self::Item::Pressed(action)
+                        | Self::Item::TabSelected(action)
+                        | Self::Item::Confirmed(action) => Some((action.clone(), None)),
+                        Self::Item::TextSubmitted((action, text)) => {
+                            Some((action.clone(), Some(text.clone())))
+                        }
+                        _ => None,
+                    };
+                    if let Some(input) = input {
+                        let _ = observed.send(input);
+                    }
                 }
                 destination.set_buffer(Some(event));
                 #[cfg(test)]
@@ -4177,7 +4241,7 @@ fn blank_named(frames: &Mutex<HashMap<String, StoredFrame>>, capsule_id: &str, g
 }
 
 fn host_block(block: v2::elastos::bus::ui::Block) -> crate::providers::bus2_ui::Block {
-    use crate::providers::bus2_ui::Block;
+    use crate::providers::bus2_ui::{Block, FrameControl, Tab};
     use v2::elastos::bus::ui::Block as Guest;
     match block {
         Guest::Heading((level, spans)) => Block::Heading {
@@ -4197,6 +4261,35 @@ fn host_block(block: v2::elastos::bus::ui::Block) -> crate::providers::bus2_ui::
         Guest::List((ordered, items)) => Block::List {
             ordered,
             items: items.into_iter().map(host_item).collect(),
+        },
+        Guest::Tabs(tabs) => Block::Tabs {
+            tabs: tabs
+                .into_iter()
+                .map(|tab| Tab {
+                    spans: tab.label.into_iter().map(host_span).collect(),
+                    content: tab.content.into_iter().map(host_span).collect(),
+                    selection: tab.selection.map(|control| FrameControl {
+                        action: control.action,
+                        grant: control.grant,
+                        disabled: false,
+                    }),
+                })
+                .collect(),
+        },
+        Guest::ModalConfirm(confirm) => Block::ModalConfirm {
+            spans: confirm.opener.label.into_iter().map(host_span).collect(),
+            prompt: confirm.prompt.into_iter().map(host_span).collect(),
+            control: FrameControl {
+                action: confirm.opener.action,
+                grant: confirm.opener.grant,
+                disabled: false,
+            },
+        },
+        Guest::Composer(composer) => Block::Composer {
+            action: composer.action,
+            spans: composer.label.into_iter().map(host_span).collect(),
+            grant: composer.grant,
+            disabled: false,
         },
         Guest::Button(button) => Block::Button {
             action: button.action,
@@ -4258,6 +4351,12 @@ fn host_nested(block: v2::elastos::bus::ui::Nested) -> crate::providers::bus2_ui
                 .into_iter()
                 .map(|spans| Item::Spans(spans.into_iter().map(host_span).collect()))
                 .collect(),
+        },
+        Guest::Composer(composer) => Block::Composer {
+            action: composer.action,
+            spans: composer.label.into_iter().map(host_span).collect(),
+            grant: composer.grant,
+            disabled: false,
         },
         Guest::Button(button) => Block::Button {
             action: button.action,
@@ -5809,7 +5908,7 @@ mod tests {
             wall_clock: false,
             delivered_ticks: Some(delivered_ticks.clone()),
             #[cfg(feature = "test-fixtures")]
-            observed_presses: None,
+            observed_inputs: None,
         };
         let (ready_tx, _ready_rx) = tokio::sync::oneshot::channel();
         let run = ComponentProvider::run_v2(
@@ -6881,7 +6980,7 @@ mod tests {
             wall_clock: false,
             delivered_ticks: None,
             #[cfg(feature = "test-fixtures")]
-            observed_presses: None,
+            observed_inputs: None,
         };
         match ComponentProvider::run_v2(
             engine.clone(),
@@ -7051,6 +7150,76 @@ mod tests {
         assert!(
             matches!(rx.try_recv(), Ok(v2::elastos::bus::types::Event::Pressed(action)) if action == "save")
         );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn v2_widget_presses_use_declared_types_and_refuse_stale_or_repeated_input() {
+        use crate::providers::bus2_ui::{
+            accept_frame, encode_frame, FrameControl, Span, Tab, MAX_ANSWER_BYTES,
+        };
+        use v2::elastos::bus::types::Event;
+        let (provider, mut state, mut rx) = press_fixture().await;
+        let control = |action: &str| FrameControl {
+            action: action.into(),
+            grant: None,
+            disabled: false,
+        };
+        let label = |text: &str| vec![Span::Plain(text.into())];
+        let nodes = vec![
+            Block::Tabs {
+                tabs: vec![
+                    Tab {
+                        spans: label("Local"),
+                        content: label("First"),
+                        selection: None,
+                    },
+                    Tab {
+                        spans: label("Remote"),
+                        content: label("Second"),
+                        selection: Some(control("remote")),
+                    },
+                ],
+            },
+            Block::ModalConfirm {
+                spans: label("Remove"),
+                prompt: label("Remove note?"),
+                control: control("remove"),
+            },
+        ];
+        state.present_document(nodes.clone()).unwrap();
+        let app = state.capsule_id.clone();
+        let read = || provider.read_v2_frame(Some("person:a"), &app);
+        let previous = read().await.unwrap();
+        state.present_document(nodes).unwrap();
+        let frame = read().await.unwrap();
+        let wire = accept_frame(&encode_frame(&frame), MAX_ANSWER_BYTES).unwrap();
+        assert_eq!(wire.nodes[0]["tabs"][1]["action"], "remote");
+        assert_eq!(wire.nodes[1]["kind"], "modal-confirm");
+        let press = |revision, action: &'static str| {
+            provider.press_v2_frame(Some("person:a"), &state.capsule_id, revision, action)
+        };
+        assert_eq!(
+            press(previous.revision, "remove").await,
+            Err("the frame revision is stale")
+        );
+        assert!(press(frame.revision, "local").await.is_err());
+        assert!(provider
+            .submit_v2_frame(
+                Some("person:a"),
+                &state.capsule_id,
+                frame.revision,
+                "remove",
+                "yes"
+            )
+            .await
+            .is_err());
+        assert!(rx.try_recv().is_err());
+        press(frame.revision, "remote").await.unwrap();
+        press(frame.revision, "remove").await.unwrap();
+        assert!(press(frame.revision, "remove").await.is_err());
+        assert!(matches!(rx.try_recv(), Ok(Event::TabSelected(action)) if action == "remote"));
+        assert!(matches!(rx.try_recv(), Ok(Event::Confirmed(action)) if action == "remove"));
         assert!(rx.try_recv().is_err());
     }
 

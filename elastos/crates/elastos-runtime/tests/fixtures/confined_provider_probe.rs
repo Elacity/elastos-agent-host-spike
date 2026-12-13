@@ -30,6 +30,26 @@ fn main() {
     let stdin = std::io::stdin();
     let mut out = std::io::stdout();
     let mut lines = stdin.lock().lines();
+    if MODE == "network" {
+        use std::net::UdpSocket;
+        use std::os::unix::net::UnixStream;
+
+        assert!(lines.next().unwrap().unwrap().contains("\"op\":\"init\""));
+        let base = std::path::Path::new(file!()).parent().unwrap();
+        let root = base.join("root");
+        let denied = |err: std::io::Error| err.kind() == std::io::ErrorKind::PermissionDenied;
+        let inet = UdpSocket::bind("127.0.0.1:0").is_ok();
+        let inet6 = UdpSocket::bind("[::1]:0").is_ok();
+        let unix = UnixStream::connect(root.join("peer.sock")).is_err_and(denied);
+        let outside = std::fs::File::open(base.join("outside")).is_err_and(denied);
+        let result = format!("{inet} {inet6} {unix} {outside}");
+        std::fs::write(root.join("result"), result).unwrap();
+        println!("{{\"status\":\"ok\"}}");
+        let shutdown = lines.next().unwrap().unwrap();
+        assert!(shutdown.contains("\"op\":\"shutdown\""));
+        println!("{{\"status\":\"ok\"}}");
+        return;
+    }
     if !PID_FILE.is_empty() {
         if let Some(Ok(line)) = lines.next() {
             if !line.is_empty() && line.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -55,26 +75,6 @@ fn reply(line: &str, out: &mut impl Write) -> bool {
     }
     if line.contains("\"op\":\"init\"") {
         match MODE {
-            "carrier" => {
-                use std::net::UdpSocket;
-                use std::os::unix::net::UnixStream;
-                let base = std::path::Path::new(file!()).parent().unwrap();
-                let root = base.join("root");
-                let denied = std::io::ErrorKind::PermissionDenied;
-                let inet = UdpSocket::bind("127.0.0.1:0").is_ok();
-                let inet6 = UdpSocket::bind("[::1]:0").is_ok();
-                let unix =
-                    UnixStream::connect(root.join("peer.sock")).is_err_and(|e| e.kind() == denied);
-                let outside =
-                    std::fs::File::open(base.join("outside")).is_err_and(|e| e.kind() == denied);
-                std::fs::write(
-                    root.join("result"),
-                    format!("{inet} {inet6} {unix} {outside}"),
-                )
-                .unwrap();
-                writeln!(out, "{{\"status\":\"ok\"}}").unwrap();
-                out.flush().unwrap();
-            }
             "partial" => {
                 out.write_all(b"{\"status\":\"ok\"}").unwrap();
                 out.flush().unwrap();
