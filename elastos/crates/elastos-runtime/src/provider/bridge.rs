@@ -102,6 +102,27 @@ pub use super::bridge_protocol::{
 
 // === ProviderBridge ===
 
+// A growing Vec can release a partial Init (including the file key) before
+// the final buffer is wiped. Wipe the old storage on each growth as well.
+struct RequestBuffer(zeroize::Zeroizing<Vec<u8>>);
+
+impl std::io::Write for RequestBuffer {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let needed = self.0.len() + bytes.len();
+        if needed > self.0.capacity() {
+            let mut next = Vec::with_capacity(needed.max(self.0.capacity() * 2));
+            next.extend_from_slice(&self.0);
+            self.0 = next.into();
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Internal I/O state for the bridge
 struct ProviderIo {
     writer: Box<dyn AsyncWrite + Unpin + Send>,
@@ -2799,17 +2820,18 @@ impl ProviderBridge {
         #[cfg(target_os = "macos")]
         let bindings = Arc::clone(&self.hosted_run_bindings);
         tokio::spawn(async move {
-            // Serialize first so the op can be named in the trace even when
-            // the request is an untyped JSON value.
-            let json = serde_json::to_string(&request).map_err(BridgeError::Serde)?;
-            let op = serde_json::from_str::<serde_json::Value>(&json)
-                .ok()
-                .and_then(|value| {
-                    value
-                        .get("op")
-                        .and_then(|op| op.as_str().map(str::to_string))
-                })
-                .unwrap_or_else(|| "?".to_string());
+            // The Init key travels in both the request and its wire buffer.
+            // Read only the operation for tracing, without copying the key.
+            #[derive(serde::Deserialize)]
+            struct Operation {
+                op: String,
+            }
+            let mut json = RequestBuffer(Vec::with_capacity(128).into());
+            serde_json::to_writer(&mut json, &request).map_err(BridgeError::Serde)?;
+            drop(request);
+            let op = serde_json::from_slice::<Operation>(&json.0)
+                .map(|value| value.op)
+                .unwrap_or_else(|_| "?".to_string());
             let started = std::time::Instant::now();
             // A raw request has no timeout (media preparation and custody
             // rounds legitimately run long) and holds this bridge's I/O
@@ -2884,9 +2906,10 @@ impl ProviderBridge {
                     tracing::info!(op = %op, bridge_role = "provider", queue_wait_ms, "provider request dispatched");
                 }
                 io.writer
-                    .write_all(json.as_bytes())
+                    .write_all(&json.0)
                     .await
                     .map_err(BridgeError::Io)?;
+                drop(json);
                 io.writer.write_all(b"\n").await.map_err(BridgeError::Io)?;
                 io.writer.flush().await.map_err(BridgeError::Io)?;
                 drop(dispatch_guard);
@@ -4086,7 +4109,7 @@ mod tests {
                 base_path: "/tmp".into(),
                 allowed_paths: vec!["*".into()],
                 read_only: false,
-                encryption_key: String::new(),
+                encryption_key: Default::default(),
                 ..Default::default()
             },
         };
@@ -4429,6 +4452,34 @@ mod tests {
                 .any(|event| { event.get("level").is_some_and(|level| level == "INFO") }),
             "background and playback calls must not gain per-call INFO noise"
         );
+    }
+
+    #[tokio::test]
+    async fn rejected_init_preserves_the_file_key_on_the_wire() {
+        let replies = b"{\"status\":\"error\",\"code\":\"fixture\",\"message\":\"refused\"}\n{\"status\":\"ok\"}\n";
+        let (reader, writer) = tokio::io::duplex(4096);
+        let bridge = ProviderBridge::from_io(&replies[..], writer);
+        let config = ProviderConfig {
+            encryption_key: "a".repeat(64).into(),
+            // Force buffer growth after the key has been serialized.
+            extra: serde_json::json!({"file_key": true, "padding": "b".repeat(512)}),
+            ..Default::default()
+        };
+        let err = bridge
+            .init_provider(config, INIT_TIMEOUT)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, BridgeError::InitFailed(message) if message.contains("fixture: refused"))
+        );
+        let mut lines = tokio::io::BufReader::new(reader).lines();
+        let line = lines.next_line().await.unwrap().unwrap();
+        let ProviderRequest::Init { config } = serde_json::from_str(&line).unwrap() else {
+            panic!("missing Init")
+        };
+        assert_eq!(config.encryption_key.len(), 64);
+        assert!(config.encryption_key.bytes().all(|byte| byte == b'a'));
+        assert_eq!(config.extra["file_key"], true);
     }
 
     #[tokio::test]

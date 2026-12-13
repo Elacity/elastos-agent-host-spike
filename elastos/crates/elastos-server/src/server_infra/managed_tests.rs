@@ -1464,7 +1464,7 @@ async fn checked_helper_keeps_the_derived_configuration_in_runtime() {
     .unwrap();
     let (mut config, _events) = config.unwrap();
     let key = elastos_identity::load_existing_device_key(root).unwrap();
-    assert!(config.encryption_key == hex::encode(localhost_file_key(&key).unwrap()));
+    assert!(config.encryption_key.as_str() == hex::encode(localhost_file_key(&key).unwrap()));
     config.encryption_key.zeroize();
     assert_eq!(config.extra["file_key"], true);
     assert_eq!(config.base_path, root.to_string_lossy());
@@ -1533,6 +1533,8 @@ fn main() {
     let mut lines = io::stdin().lock().lines().map(Result::unwrap);
     let init = lines.next().unwrap();
     assert!(init.contains("\"op\":\"init\"") && init.contains("\"file_key\":true"));
+    let key = init.split("\"encryption_key\":\"").nth(1).unwrap().split('"').next().unwrap();
+    assert_eq!(key.len(), 64);
     let root = init.split("\"base_path\":\"").nth(1).unwrap().split('"').next().unwrap();
     let public = std::path::Path::new(root).join("Public");
     let mut log = fs::OpenOptions::new().create(true).append(true).open(public.join("spawn")).unwrap();

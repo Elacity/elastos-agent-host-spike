@@ -1969,7 +1969,7 @@ impl LocalhostBringup {
             base_path: data_dir.to_string_lossy().to_string(),
             allowed_paths: file_backed_prefixes(),
             read_only: false,
-            encryption_key: device_key_hex,
+            encryption_key: device_key_hex.into(),
             extra: serde_json::json!({ "file_key": given_file_key }),
         }
     }
@@ -2128,7 +2128,7 @@ mod windows_header {
         let dir = tempfile::tempdir().unwrap();
         let device_key = [0x5au8; 32];
         let config = localhost_provider_bridge_config(dir.path(), &device_key).unwrap();
-        assert_eq!(config.encryption_key, hex::encode(device_key));
+        assert_eq!(config.encryption_key.as_str(), hex::encode(device_key));
         assert_eq!(config.extra["file_key"], serde_json::json!(false));
     }
 }

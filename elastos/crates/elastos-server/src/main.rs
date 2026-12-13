@@ -3228,7 +3228,7 @@ fn did_provider_config_omits_raw_device_key() {
     assert_ne!(storage_key, device_key);
     assert_ne!(signing_seed, storage_key);
     let config = server_infra::did_provider_bridge_config(temp.path(), &device_key);
-    assert_eq!(config.encryption_key, hex::encode(storage_key));
+    assert_eq!(config.encryption_key.as_str(), hex::encode(storage_key));
     assert_eq!(config.extra["signing_seed"], hex::encode(signing_seed));
     let init = serde_json::to_value(provider::bridge::ProviderRequest::Init { config }).unwrap();
     assert_eq!(init["op"], "init");

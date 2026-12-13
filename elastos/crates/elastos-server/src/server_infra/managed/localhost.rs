@@ -14,7 +14,7 @@ use elastos_server::{binaries, gateway_cmd, host_lock::FileLock, local_apps, pro
 use std::{path::Path, sync::Arc};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 /// Only Ready admits object and Library after both gateway checks.
 pub(in crate::server_infra) enum LocalRoots {
@@ -236,12 +236,11 @@ impl ManagedStartup {
         );
         let result = migrated_localhost_config(&self.root, &key);
         drop(key);
-        let (plan, mut config) = match result {
+        let (plan, config) = match result {
             Err(err) if err.to_string() == LOCALHOST_FILES_PENDING_UPDATE => return Ok(None),
             other => other?,
         };
-        self.verify_roots(StartupMarker::Checked(plan))
-            .inspect_err(|_| config.encryption_key.zeroize())?;
+        self.verify_roots(StartupMarker::Checked(plan))?;
         Ok(Some(config))
     }
 }
@@ -352,8 +351,8 @@ impl InitialCheck {
                 Ok(Some(config)) if self.helper.is_some() => {
                     return Ok((self.host, Some((config, events))))
                 }
-                Ok(Some(mut config)) => {
-                    config.encryption_key.zeroize();
+                Ok(Some(config)) => {
+                    drop(config);
                     send_event(&mut events, startup.runtime, LocalhostEvent::Withdraw).await?;
                     local_apps::set_local_apps_refusal(&startup.root, None);
                     return Ok((self.host, None));
@@ -393,10 +392,10 @@ impl InitialCheck {
             .clone()
             .context("localhost helper was not selected")?;
         let (host, input) = self.run_ticks(channel).await?;
-        let (mut config, mut events) = input.context("missing localhost configuration")?;
+        let (config, mut events) = input.context("missing localhost configuration")?;
         #[cfg(test)]
         if std::env::var_os("ELASTOS_TEST_RESTORE_HOME_SPAWN").is_some() {
-            config.encryption_key.zeroize();
+            drop(config);
             events.write_u8(0).await?;
             return Ok(host);
         }
@@ -421,16 +420,12 @@ impl InitialCheck {
                 Ok::<_, anyhow::Error>(pin.with_home_data_dir(&dir))
             })
             .await??;
-            let config = std::mem::take(&mut config);
-            super::super::spawn_allow_listed_provider("localhost-provider", &helper, root, config)
-                .await
-                .map_err(anyhow::Error::from)
+            spawn_localhost(&helper, root, config).await
         }
         .await;
         let bridge = match start {
             Ok(bridge) => bridge,
             Err(err) => {
-                config.encryption_key.zeroize();
                 local_apps::set_local_apps_refusal(root, Some(VERIFY_FAILED.into()));
                 send_event(&mut events, startup.runtime, LocalhostEvent::Refused).await?;
                 return Err(err);
@@ -446,6 +441,21 @@ impl InitialCheck {
         .await?;
         Ok(host)
     }
+}
+
+async fn spawn_localhost(
+    helper: &CheckedExecutable,
+    root: &Path,
+    config: BridgeProviderConfig,
+) -> Result<Arc<ProviderBridge>> {
+    ensure!(
+        config.encryption_key.len() == 64
+            && config.encryption_key.bytes().all(|b| b.is_ascii_hexdigit()),
+        "localhost file encryption key must contain exactly 64 hexadecimal characters"
+    );
+    super::super::spawn_allow_listed_provider("localhost-provider", helper, root, config)
+        .await
+        .map_err(anyhow::Error::from)
 }
 
 async fn serve_helper(
@@ -472,6 +482,78 @@ mod tests {
     use super::*;
     use crate::server_infra::managed_tests::{HOME, LIMIT, RUNTIME};
     use tokio::io::{self, BufReader};
+
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering::SeqCst};
+
+    // Observe only the fixture's original allocation, before System frees it.
+    struct KeyProbe;
+    #[global_allocator]
+    static ALLOCATOR: KeyProbe = KeyProbe;
+    static WATCHED: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
+    static WIPED: AtomicBool = AtomicBool::new(false);
+
+    // SAFETY: System owns all allocations. The probe neither allocates nor
+    // panics, and only the test below registers a live, initialized 64-byte key.
+    unsafe impl GlobalAlloc for KeyProbe {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            if layout.size() >= 64 && WATCHED.load(SeqCst) == ptr {
+                WATCHED.store(std::ptr::null_mut(), SeqCst);
+                let bytes = unsafe { std::slice::from_raw_parts(ptr, 64) };
+                WIPED.store(bytes == [0; 64], SeqCst);
+            }
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    async fn failed_spawn(root: &Path, config: BridgeProviderConfig) -> String {
+        let helper = CheckedExecutable::refused(
+            &root.join("bin/localhost-provider"),
+            "fixture refusal".into(),
+        );
+        let Err(err) = spawn_localhost(&helper, root, config).await else {
+            panic!("unexpected localhost start")
+        };
+        err.to_string()
+    }
+
+    #[tokio::test]
+    async fn localhost_spawn_rejects_wrong_file_key_lengths_before_admission() {
+        let root = tempfile::tempdir().unwrap();
+        for key in [
+            String::new(),
+            "a".repeat(63),
+            "a".repeat(65),
+            "é".repeat(32),
+            "g".repeat(64),
+        ] {
+            let mut config = BridgeProviderConfig::default();
+            config.encryption_key.push_str(&key);
+            assert_eq!(
+                failed_spawn(root.path(), config).await,
+                "localhost file encryption key must contain exactly 64 hexadecimal characters"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn localhost_spawn_wipes_the_moved_key_on_failure() {
+        let root = tempfile::tempdir().unwrap();
+        crate::server_infra::managed_tests::start_install(root.path());
+        let key = elastos_identity::load_existing_device_key(root.path()).unwrap();
+        let (_, config) = migrated_localhost_config(root.path(), &key).unwrap();
+        assert_eq!(config.encryption_key.len(), 64);
+        WATCHED.store(config.encryption_key.as_ptr().cast_mut(), SeqCst);
+        // The signed release passes admission. Executable preparation fails
+        // inside the bridge, after ownership has crossed both spawn calls.
+        assert_eq!(failed_spawn(root.path(), config).await, "fixture refusal");
+        assert!(WATCHED.load(SeqCst).is_null(), "key allocation still held");
+        assert!(WIPED.load(SeqCst), "file key released without wiping");
+    }
 
     async fn session(conflict: bool) -> (String, String) {
         let home = tempfile::tempdir().unwrap();

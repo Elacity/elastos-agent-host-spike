@@ -92,7 +92,7 @@ pub struct ProviderConfig {
 
     /// Hex-encoded AES-256 encryption key (empty = no encryption)
     #[serde(default)]
-    pub encryption_key: String,
+    pub encryption_key: zeroize::Zeroizing<String>,
 
     /// Provider-specific configuration (passed through to provider init)
     #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
