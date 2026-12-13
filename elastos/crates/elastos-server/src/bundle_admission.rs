@@ -887,6 +887,8 @@ impl<'a> From<&'a LabCid> for CapsuleSource<'a> {
 #[cfg(unix)]
 pub(crate) enum AdmissionPolicy<'a> {
     Local(&'a str, crate::runtime::FolderProof),
+    #[cfg(not(elastos_unsupported_os_check))]
+    Agent(&'a SignatureVerifier),
     Release {
         pins: &'a crate::capsule_record::ReleasePins,
         row: &'a crate::capsule_record::AdmittedRow,
@@ -936,6 +938,42 @@ pub(crate) async fn admit_capsule(
                     .ok_or_else(|| walk_refusal(Refusal::NoManifest))?
                     .to_vec(),
                 publisher: Some(did.to_owned()),
+            });
+        }
+        #[cfg(not(elastos_unsupported_os_check))]
+        AdmissionPolicy::Agent(trust) => {
+            let CapsuleSource::HeldWalk(_, walked) = source else {
+                return Err(BundleRefusal::Unsigned);
+            };
+            let cid = walked.bundle.cid();
+            let manifest = walked
+                .bundle
+                .entry(MANIFEST_FILE)
+                .ok_or_else(|| walk_refusal(Refusal::NoManifest))?;
+            admit_pinned_closure(
+                &cid,
+                walked.bundle.manifest_name(),
+                manifest,
+                trust,
+                budget_after(budget, &walked.report),
+                store,
+            )
+            .await?;
+            let entry = ordinary_manifest(manifest)
+                .map_err(|e| BundleRefusal::ManifestInvalid(e.to_string()))?
+                .entrypoint;
+            let bytes = walked.bundle.entry(&entry).ok_or(BundleRefusal::Unsigned)?;
+            let hash = elastos_runtime::signature::hash_content(bytes);
+            let key =
+                crate::agent_admission::manifest_signed_by_release(trust, manifest, &hash, None)
+                    .ok_or(BundleRefusal::SignatureNotAccepted)?;
+            let did = crate::crypto::encode_did_key(&key)
+                .map_err(|_| BundleRefusal::SignatureNotAccepted)?;
+            admit_module_record(&walked.bundle, &did)?;
+            return Ok(AdmittedFolder {
+                cid: cid.to_string(),
+                manifest: manifest.to_vec(),
+                publisher: Some(did),
             });
         }
         AdmissionPolicy::Release { pins, row } => (pins, row),
@@ -1155,28 +1193,6 @@ pub(crate) async fn admit_capsule(
         manifest,
         publisher: Some(publisher.clone()),
     })
-}
-
-/// Requirements of a root already walked. `budget` is what the root walk left.
-#[cfg(unix)]
-pub(crate) fn judge_release_closure(
-    root_pin: &str,
-    root_name: &str,
-    manifest: &[u8],
-    trust: &SignatureVerifier,
-    budget: Budget,
-    store: &Path,
-    release: RequirementRelease<'_>,
-) -> Result<(), BundleRefusal> {
-    futures_lite::future::block_on(close_release(
-        (root_pin, root_name, manifest),
-        trust,
-        budget,
-        store,
-        release,
-        None,
-        store,
-    ))
 }
 
 /// Close the CID pins of a signed store bundle without release records.

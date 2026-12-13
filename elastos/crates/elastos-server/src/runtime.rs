@@ -387,6 +387,7 @@ struct AgentModelCeiling {
 }
 
 struct AdmittedComponentStart {
+    signer: Option<Signer>,
     manifest: CapsuleManifest,
     entrypoint: Vec<u8>,
     manifest_bytes: Vec<u8>,
@@ -4426,12 +4427,14 @@ impl Runtime {
                 })?;
         }
         let cid = admission.bundle_cid().to_string();
+        let signer = admission.signer();
         let (manifest, entrypoint, manifest_bytes) = admission.into_parts();
         self.run_signer(
             path,
             args,
             (Some(actor), None, None, FolderLaunchPolicy::RuntimeDefault),
             Some(AdmittedComponentStart {
+                signer,
                 manifest,
                 entrypoint,
                 manifest_bytes,
@@ -4459,7 +4462,7 @@ impl Runtime {
             Option<String>,
             FolderLaunchPolicy<'_>,
         ),
-        admitted: Option<AdmittedComponentStart>,
+        mut admitted: Option<AdmittedComponentStart>,
         mode: LaunchMode,
         walk_hooks: (
             impl FnOnce(&Path) + Send,
@@ -4479,6 +4482,7 @@ impl Runtime {
         };
         let (before_folder_walk, after_folder_walk) = walk_hooks;
         let admitted_launch = admitted.is_some();
+        let agent_signer = admitted.as_mut().and_then(|a| a.signer.take());
         let source_home = matches!(
             *self.unsigned_capsules.read().await,
             UnsignedCapsules::Allowed(_)
@@ -4500,6 +4504,7 @@ impl Runtime {
                     model_admission,
                     live_run,
                     cid,
+                    ..
                 }) => (
                     Some(manifest),
                     Some(entrypoint),
@@ -4631,11 +4636,10 @@ impl Runtime {
         let archive_verified = folder_start
             .as_ref()
             .is_some_and(|start| start.cid.archive_verified());
-        // The archive path already compared the installed files and retains
-        // the authenticated entrypoint. Other starts keep their disk check.
+        // Archive and agent admission already checked and retained the entrypoint.
         #[cfg(test)]
         self.live_run_await("entrypoint").await;
-        if !archive_verified && serve_wasm.is_none() {
+        if !archive_verified && serve_wasm.is_none() && agent_signer.is_none() {
             check_entrypoint_file(path, &manifest.entrypoint).await?;
         }
 
@@ -4703,7 +4707,11 @@ impl Runtime {
         };
 
         // Defer unsigned release identity until the held root has passed.
-        let signer = if let Some(signer) = folder_signer {
+        let signer = if let Some(signer) = agent_signer {
+            #[cfg(test)]
+            self.live_run_await("signature").await;
+            Some(signer)
+        } else if let Some(signer) = folder_signer {
             Some(signer)
         } else if folder_cid.is_some()
             && manifest.signature.is_none()
@@ -6336,7 +6344,7 @@ impl Runtime {
                 &verifier,
                 bytes,
                 &content_hash,
-                &pinned_keys,
+                Some(&pinned_keys),
             ) else {
                 return Err(ElastosError::InvalidManifest(
                     "Capsule signature verification failed".into(),
