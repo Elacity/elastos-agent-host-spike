@@ -52,6 +52,32 @@ pub(super) mod imp {
         fn minherit(addr: *mut c_void, len: libc::size_t, inherit: libc::c_int) -> libc::c_int;
     }
 
+    // Own the operation's cipher until the callback returns or unwinds. Wipe
+    // its storage after the library destructor runs, including any padding.
+    struct CipherSlot(MaybeUninit<Aes256Gcm>);
+    impl CipherSlot {
+        fn new(source: &aes_gcm::Key<Aes256Gcm>) -> Self {
+            #[cfg(test)]
+            CIPHER_SOURCE.with(|cell| cell.set(Some(source.as_ptr() as usize)));
+            Self(MaybeUninit::new(Aes256Gcm::new(source)))
+        }
+    }
+    impl Drop for CipherSlot {
+        fn drop(&mut self) {
+            // SAFETY: new initializes the only cipher. Its borrow has ended.
+            unsafe { self.0.assume_init_drop() };
+            std::slice::from_mut(&mut self.0).zeroize();
+            #[cfg(test)]
+            {
+                let ptr = self.0.as_ptr().cast::<u8>();
+                // SAFETY: slice zeroization just wrote every byte of this live slot.
+                let zero = (0..std::mem::size_of::<Aes256Gcm>())
+                    .all(|i| unsafe { ptr.add(i).read_volatile() } == 0);
+                WIPED_CIPHER.with(|cell| cell.set(zero.then_some(ptr as usize)));
+            }
+        }
+    }
+
     /// Ephemeral 256-bit key pinned in one dedicated `mlock`ed page and wiped on drop.
     pub struct EnclaveKey {
         ptr: NonNull<u8>,
@@ -86,8 +112,9 @@ pub(super) mod imp {
         }
         pub(crate) fn with_cipher<R>(&self, use_cipher: impl FnOnce(&Aes256Gcm) -> R) -> R {
             self.with_key_bytes(|bytes| {
-                let cipher = Aes256Gcm::new(bytes.into());
-                use_cipher(&cipher)
+                let slot = CipherSlot::new(bytes.into());
+                // SAFETY: new initialized the cipher and the slot outlives this borrow.
+                use_cipher(unsafe { slot.0.assume_init_ref() })
             })
         }
         fn generate_with_locker(
@@ -179,12 +206,12 @@ pub(super) mod imp {
             std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
             observe_pre_unmap(p);
             // SAFETY: Every `EnclaveKey` owns a dedicated `mlock`ed mapping; no refs survive.
-            unsafe {
+            let _unmapped = unsafe {
                 let _ = libc::munlock(p.cast(), self.mapping_len);
-                let _ = libc::munmap(p.cast(), self.mapping_len);
-            }
+                libc::munmap(p.cast(), self.mapping_len) == 0
+            };
             #[cfg(test)]
-            RELEASED.with(|cell| cell.set(Some((p as usize, self.mapping_len))));
+            RELEASED.with(|cell| cell.set(_unmapped.then_some((p as usize, self.mapping_len))));
         }
     }
     fn reject_all_zero(buf: &[u8; ENCLAVE_KEY_BYTES]) -> Result<(), EnclaveError> {
@@ -204,6 +231,8 @@ pub(super) mod imp {
     }
     #[cfg(test)]
     thread_local! {
+        static CIPHER_SOURCE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+        static WIPED_CIPHER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
         static RELEASED: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
         static LAST_PRE_UNMAP_ZERO: std::cell::Cell<Option<bool>> =
             const { std::cell::Cell::new(None) };
@@ -236,6 +265,12 @@ pub(super) mod imp {
         use super::*;
 
         pub(crate) static KEY_TEST_LOCK: Mutex<()> = Mutex::new(());
+        pub(crate) fn cipher_source() -> Option<usize> {
+            CIPHER_SOURCE.with(|cell| cell.take())
+        }
+        pub(crate) fn wiped_cipher() -> Option<usize> {
+            WIPED_CIPHER.with(|cell| cell.take())
+        }
         fn gen() -> EnclaveKey {
             EnclaveKey::generate().unwrap()
         }
@@ -275,27 +310,10 @@ pub(super) mod imp {
             assert!(matches!(err, EnclaveError::MemoryLockFailed { .. }));
             let msg = err.to_string();
             assert!(msg.contains("memory-lock limit") && msg.contains("RLIMIT_MEMLOCK"));
-        }
-        #[test]
-        fn entropy_failure_unmaps_the_locked_page() {
-            let _g = KEY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            LAST_MAPPING.with(|cell| cell.set(None));
-            RELEASED.with(|cell| cell.set(None));
-            LAST_PRE_UNMAP_ZERO.with(|cell| cell.set(None));
-            let err = EnclaveKey::generate_with_locker(
-                |_, _| Ok(()),
-                |dest| {
-                    // SAFETY: `dest` is the key slot in the mapping just locked above.
-                    let buf = unsafe { &mut *dest.cast::<[u8; ENCLAVE_KEY_BYTES]>() };
-                    *buf = [0; ENCLAVE_KEY_BYTES];
-                    reject_all_zero(buf)
-                },
-            )
-            .unwrap_err();
-            assert_eq!(err, EnclaveError::KeyEntropyInvalid);
-            let mapped = LAST_MAPPING.with(|cell| cell.get()).expect("mmap recorded");
-            assert_eq!(RELEASED.with(|cell| cell.take()), Some(mapped));
-            assert_eq!(LAST_PRE_UNMAP_ZERO.with(|cell| cell.take()), Some(true));
+            assert_eq!(
+                reject_all_zero(&[0; 32]),
+                Err(EnclaveError::KeyEntropyInvalid)
+            );
         }
         #[test]
         fn key_bytes_are_constructed_only_in_the_locked_page() {
@@ -312,10 +330,6 @@ pub(super) mod imp {
                 "key bytes were written outside the locked page"
             );
             assert!(filled + ENCLAVE_KEY_BYTES <= mapped + len);
-            // SAFETY: `sysconf(_SC_PAGESIZE)` takes no pointers and is thread-safe.
-            let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
-            assert_eq!(len, page, "one key locks one page");
-            assert_eq!(key.locked_bytes(), page);
             key.with_key_bytes(|bytes| {
                 assert_eq!(bytes.as_ptr() as usize, filled);
             });
@@ -334,6 +348,43 @@ pub(super) mod imp {
             });
             assert!(res.is_err());
             assert_eq!(LAST_PRE_UNMAP_ZERO.with(|cell| cell.take()), Some(true));
+        }
+        #[test]
+        fn entropy_failure_unmaps_the_locked_page() {
+            let _g = KEY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            LAST_MAPPING.with(|cell| cell.set(None));
+            RELEASED.with(|cell| cell.set(None));
+            LAST_PRE_UNMAP_ZERO.with(|cell| cell.set(None));
+            let err = EnclaveKey::generate_with_locker(os_mlock, |dest| {
+                // SAFETY: `dest` is the key slot in the mapping just locked above.
+                let buf = unsafe { &mut *dest.cast::<[u8; ENCLAVE_KEY_BYTES]>() };
+                *buf = [0; ENCLAVE_KEY_BYTES];
+                reject_all_zero(buf)
+            })
+            .unwrap_err();
+            assert_eq!(err, EnclaveError::KeyEntropyInvalid);
+            let mapped = LAST_MAPPING.with(|cell| cell.get()).expect("mmap recorded");
+            assert_eq!(RELEASED.with(|cell| cell.take()), Some(mapped));
+            assert_eq!(LAST_PRE_UNMAP_ZERO.with(|cell| cell.take()), Some(true));
+        }
+        #[test]
+        fn every_key_byte_is_in_one_locked_page() {
+            let _g = KEY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            LAST_MAPPING.with(|cell| cell.set(None));
+            let key = gen();
+            let (mapped, len) = LAST_MAPPING.with(|cell| cell.get()).expect("mmap recorded");
+            // SAFETY: `sysconf(_SC_PAGESIZE)` takes no pointers and is thread-safe.
+            let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+            assert_eq!(len, page, "one key locks one page");
+            assert_eq!(key.locked_bytes(), page);
+            key.with_key_bytes(|bytes| {
+                assert_eq!(bytes.len(), ENCLAVE_KEY_BYTES);
+                for (offset, byte) in bytes.iter().enumerate() {
+                    let addr = std::ptr::from_ref(byte) as usize;
+                    assert!((mapped..mapped + len).contains(&addr));
+                    assert_eq!(addr, mapped + offset);
+                }
+            });
         }
         #[test]
         fn debug_and_key_id_never_leak_raw_key() {

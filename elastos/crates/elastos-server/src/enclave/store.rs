@@ -43,8 +43,13 @@ mod imp {
     use nix::errno::Errno;
     use nix::fcntl::{openat, renameat, AtFlags, OFlag as F, AT_FDCWD};
     use nix::sys::stat::{fstat, fstatat, mkdirat, FileStat, Mode};
-    use nix::unistd::{fsync, geteuid, unlinkat, UnlinkatFlags::NoRemoveDir};
+    use nix::unistd::{
+        fsync, geteuid, unlinkat,
+        UnlinkatFlags::{NoRemoveDir, RemoveDir},
+    };
+    use std::collections::BTreeMap;
     use std::sync::atomic::Ordering::Relaxed;
+    use std::sync::{Arc, Mutex, Weak};
     use std::{fs::File, io::Read, io::Write, os::fd::OwnedFd};
     use E::{AuthenticationFailed as Auth, LimitExceeded as Limit};
     const MAGIC: &[u8; 9] = b"ELENCF01\x01";
@@ -54,10 +59,18 @@ mod imp {
     const SAFE: F = F::O_NOFOLLOW.union(F::O_CLOEXEC);
     // Include hidden temporary files and directory metadata in peak usage.
     const DIR_BYTES: u64 = 4096;
-    type Files = std::collections::BTreeMap<String, u64>;
-    fn slot_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    type Files = BTreeMap<String, u64>;
+    type SlotId = (libc::dev_t, libc::ino_t);
+    fn slot_lock(fd: &OwnedFd) -> Res<Arc<Mutex<()>>> {
+        // Only open touches the registry. Handles pin the directory and its lock together.
+        static LOCKS: Mutex<BTreeMap<SlotId, Weak<Mutex<()>>>> = Mutex::new(BTreeMap::new());
+        let stat = fstat(fd)?;
+        let mut locks = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        locks.retain(|_, lock| lock.strong_count() != 0);
+        let entry = locks.entry((stat.st_dev, stat.st_ino)).or_default();
+        let lock = entry.upgrade().unwrap_or_default();
+        *entry = Arc::downgrade(&lock);
+        Ok(lock)
     }
     impl From<Errno> for E {
         fn from(e: Errno) -> E {
@@ -137,6 +150,7 @@ mod imp {
     pub struct EnclaveStore {
         id: EnclaveId,
         fd: OwnedFd,
+        lock: Arc<Mutex<()>>,
         salt: [u8; 4],
         cap: (usize, u64),
     }
@@ -145,9 +159,24 @@ mod imp {
             let (fd, mut salt) = (directory(AT_FDCWD, path)?, [0; 4]);
             getrandom::getrandom(&mut salt).map_err(|e| E::OsCallFailed("salt", e.to_string()))?;
             let cap = (MAX_ENCLAVE_FILES, MAX_ENCLAVE_TOTAL_BYTES);
-            Ok(Self { id, fd, salt, cap })
+            let lock = slot_lock(&fd)?;
+            Ok(Self {
+                id,
+                fd,
+                lock,
+                salt,
+                cap,
+            })
         }
-        fn parent<'a>(&self, path: &'a Rel, create: bool) -> Res<(OwnedFd, &'a str)> {
+        fn lock_slot(&self) -> std::sync::MutexGuard<'_, ()> {
+            self.lock.lock().unwrap_or_else(|e| e.into_inner())
+        }
+        fn parent<'a>(
+            &self,
+            path: &'a Rel,
+            create: bool,
+            mut visit: impl FnMut(OwnedFd, &'a str),
+        ) -> Res<(OwnedFd, &'a str)> {
             let mut dir = directory(&self.fd, ".".as_ref())?;
             let mut parts = path.as_str().split('/');
             let leaf = parts.next_back().ok_or(E::InvalidPath)?;
@@ -160,6 +189,7 @@ mod imp {
                 }
                 let next = directory(&dir, name.as_ref())?;
                 reject_case_alias(&dir, name)?;
+                visit(dir, name);
                 dir = next;
             }
             reject_case_alias(&dir, leaf)?;
@@ -182,7 +212,7 @@ mod imp {
             Ok(())
         }
         pub fn list_files(&self) -> Res<Vec<Rel>> {
-            let _guard = slot_lock();
+            let _guard = self.lock_slot();
             let mut files = Files::new();
             walk(&self.fd, "", &mut files)?;
             Ok(files
@@ -191,19 +221,29 @@ mod imp {
                 .collect())
         }
         pub fn remove_file(&self, path: &Rel) -> Res<()> {
-            let _guard = slot_lock();
-            let (dir, leaf) = self.parent(path, false)?;
+            let _guard = self.lock_slot();
+            let mut ancestors = Vec::new();
+            let (dir, leaf) = self.parent(path, false, |dir, name| ancestors.push((dir, name)))?;
             size(fstatat(&dir, leaf, AtFlags::AT_SYMLINK_NOFOLLOW)?)?;
             unlinkat(&dir, leaf, NoRemoveDir)?;
-            Ok(fsync(dir)?)
+            fsync(dir)?;
+            // Reclaim both quota charges. The kernel checks emptiness at removal.
+            for (parent, name) in ancestors.into_iter().rev() {
+                match unlinkat(&parent, name, RemoveDir) {
+                    Ok(()) => fsync(parent)?,
+                    Err(Errno::ENOTEMPTY | Errno::EEXIST) => break,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            Ok(())
         }
         fn aad(&self, key: &Key, path: &Rel) -> String {
             let (id, kid, name) = (&self.id, key.key_id(), path.as_str());
             format!("elastos.enclave.file.v1\0{id}\0{}\0{name}", kid.as_str())
         }
         pub fn read_file(&self, key: &Key, path: &Rel) -> Res<Zeroizing<Vec<u8>>> {
-            let _guard = slot_lock();
-            let (dir, leaf) = self.parent(path, false)?;
+            let _guard = self.lock_slot();
+            let (dir, leaf) = self.parent(path, false, |_, _| {})?;
             let fd = openat(dir, leaf, SAFE | F::O_NONBLOCK, Mode::empty())?;
             let len = size(fstat(&fd)?)?;
             check(len <= MAX_ENV, "file size")?;
@@ -219,7 +259,7 @@ mod imp {
             key.with_cipher(open).map(Zeroizing::new).or(Err(Auth))
         }
         pub fn write_file(&self, key: &Key, path: &Rel, data: &[u8]) -> Res<()> {
-            let _guard = slot_lock();
+            let _guard = self.lock_slot();
             let v = nix::sys::statvfs::fstatvfs(&self.fd)?;
             let free = u128::from(v.blocks_available()) * u128::from(v.fragment_size());
             self.write_at(key, path, data, free)
@@ -249,7 +289,7 @@ mod imp {
             let (n, aad) = (nonce.as_slice().into(), aad.as_bytes());
             let seal = |c: &aes_gcm::Aes256Gcm| c.encrypt(n, Payload { msg, aad });
             let ct = key.with_cipher(seal).or(Err(Auth))?;
-            let (dir, leaf) = self.parent(path, true)?;
+            let (dir, leaf) = self.parent(path, true, |_, _| {})?;
             match fstatat(&dir, leaf, AtFlags::AT_SYMLINK_NOFOLLOW) {
                 Ok(s) => size(s)?,
                 Err(Errno::ENOENT) => 0,
@@ -275,7 +315,7 @@ mod imp {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::enclave::key::imp::tests::KEY_TEST_LOCK;
+        use crate::enclave::key::imp::tests::{cipher_source, wiped_cipher, KEY_TEST_LOCK};
         use std::fs;
         use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
         fn slot(dir: &Path, name: &str) -> anyhow::Result<EnclaveStore> {
@@ -318,6 +358,12 @@ mod imp {
             s.write_file(&k, &p, b"x")?;
             let first = fs::read(dir.join("x"))?;
             let mut other = EnclaveStore::open(s.id.clone(), &dir)?;
+            {
+                let independent = slot(root, "b")?;
+                let _held = s.lock_slot();
+                assert!(matches!(other.lock.try_lock(), Err(std::sync::TryLockError::WouldBlock)));
+                assert!(independent.lock.try_lock().is_ok());
+            }
             other.salt = s.salt; // Force a salt collision across handles.
             other.write_file(&k, &p, b"x")?;
             assert_ne!(first[MAGIC.len()..HEADER], fs::read(dir.join("x"))?[MAGIC.len()..HEADER]);
@@ -346,6 +392,9 @@ mod imp {
             let nested = Rel::parse("d/x")?;
             s.write_file(&k, &nested, b"")?;
             s.remove_file(&nested)?;
+            assert!(!dir.join("d").exists());
+            // A pre-existing empty directory still counts toward both quotas.
+            fs::DirBuilder::new().mode(0o700).create(dir.join("d"))?;
             assert!(EnclaveStore::publish(s.fd.try_clone()?, ".tmp-failed", "d", b"test").is_err());
             assert!(!dir.join(".tmp-failed").exists());
             fs::write(dir.join(".tmp-old"), [1])?;
@@ -356,6 +405,18 @@ mod imp {
             fs::remove_file(dir.join(".tmp-old"))?;
             s.cap.1 -= 1;
             assert_eq!(s.write_file(&k, &p, b""), Err(Limit("total bytes".into())));
+        }}
+        slot_test! { removal_reclaims_empty_ancestors_and_preserves_siblings |root, mut s, k, _p| {
+            let (a, b) = (Rel::parse("d/e/a")?, Rel::parse("d/b")?);
+            s.cap = (4, 2 * DIR_BYTES + 2 * (OVERHEAD as u64 + 1));
+            s.write_file(&k, &a, b"a")?;
+            s.write_file(&k, &b, b"b")?;
+            s.remove_file(&a)?;
+            assert!(!root.join("a/d/e").exists());
+            assert_eq!(&*s.read_file(&k, &b)?, b"b");
+            s.remove_file(&b)?;
+            assert!(!root.join("a/d").exists());
+            s.write_file(&k, &Rel::parse("f/g/c")?, b"c")?;
         }}
         slot_test! { nested_enclave_lock_file_is_counted |root, mut s, k, p| {
             let slot_dir = root.join("a");
@@ -379,6 +440,22 @@ mod imp {
             for to in ["a/y", "b/x"] { fs::copy(root.join("a/x"), root.join(to))?; }
             for r in [a.read_file(&k, &y), b.read_file(&k, &p), b.read_file(&other, &p), a.read_file(&other, &p)] {
                 assert_eq!(r.unwrap_err(), E::AuthenticationFailed);
+            }
+        }}
+        slot_test! { malformed_envelopes_fail_authentication |root, s, k, p| {
+            s.write_file(&k, &p, b"secret")?;
+            let file = root.join("a/x");
+            let original = fs::read(&file)?;
+            for len in [0, MAGIC.len(), HEADER - 1, OVERHEAD - 1] {
+                fs::write(&file, &original[..len])?;
+                assert_eq!(s.read_file(&k, &p).unwrap_err(), Auth);
+            }
+            // Change only the magic, version, ciphertext or tag in a valid envelope.
+            for index in [0, MAGIC.len() - 1, HEADER, original.len() - 1] {
+                let mut altered = original.clone();
+                altered[index] ^= 1;
+                fs::write(&file, altered)?;
+                assert_eq!(s.read_file(&k, &p).unwrap_err(), Auth);
             }
         }}
         slot_test! { symlink_inside_slot_is_refused |root, s, k, p| {
@@ -410,24 +487,35 @@ mod imp {
         slot_test! { quotas_list_and_remove |_root, mut s, k, p| {
             let a = Rel::parse("z/a")?;
             assert_eq!(s.cap, (MAX_ENCLAVE_FILES, MAX_ENCLAVE_TOTAL_BYTES));
+            let base = k.with_key_bytes(|bytes| bytes.as_ptr() as usize);
+            cipher_source();
             s.write_file(&k, &a, b"aaa")?;
+            assert_eq!(cipher_source(), Some(base), "AES must read the locked key");
             s.write_file(&k, &p, b"bbb")?;
             assert_eq!(s.list_files()?, [p.clone(), a.clone()]);
             s.remove_file(&a)?;
             assert_eq!(s.read_file(&k, &a).unwrap_err(), E::NotFound);
             s.cap.0 = 1; assert_eq!(s.write_file(&k, &a, b"z"), Err(Limit("file count".into())));
             s.cap.0 = MAX_ENCLAVE_FILES; s.cap.1 = 1; assert_eq!(s.write_file(&k, &p, b"more"), Err(Limit("total bytes".into())));
+            cipher_source();
             assert_eq!(&*s.read_file(&k, &p)?, b"bbb");
+            assert_eq!(cipher_source(), Some(base));
         }}
         slot_test! { cipher_use_unwind_leaves_the_key_usable |_root, s, k, p| {
+            let used = std::sync::atomic::AtomicUsize::new(0);
+            wiped_cipher();
             let panicked = std::panic::catch_unwind(|| {
-                k.with_cipher(|_| {
+                k.with_cipher(|cipher| {
+                    used.store(std::ptr::from_ref(cipher) as usize, Relaxed);
                     let _ = std::backtrace::Backtrace::force_capture();
                     panic!("in use");
                 })
             });
             assert!(panicked.is_err());
+            assert_ne!(used.load(Relaxed), 0);
+            assert_eq!(wiped_cipher(), Some(used.load(Relaxed)), "cipher schedule survived unwind");
             s.write_file(&k, &p, b"after")?;
+            assert!(wiped_cipher().is_some());
             assert_eq!(&*s.read_file(&k, &p)?, b"after");
         }}
         slot_test! { listed_spelling_reads_the_bytes_written_for_that_path |_root, s, k, _p| {
