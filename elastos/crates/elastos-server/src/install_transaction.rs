@@ -669,6 +669,8 @@ impl InstallTransaction {
                     );
                 }
             }
+            support::require_installed(self, &journal.support, false)?;
+            support::record_capsule_folders(self, &journal.support);
         } else {
             // Validate the complete restore plan before changing a release file.
             for entry in &journal.entries {

@@ -4169,7 +4169,8 @@ pub(crate) async fn repair_installed_support(
 
 /// The target release's catalogue joins its staged support, so Undo restores the
 /// previous file. A target without a pin removes a present file.
-pub(crate) async fn stage_model_catalog(
+#[cfg(unix)]
+async fn stage_model_catalog(
     data_dir: &Path,
     new: &ComponentsManifest,
     stage: &Path,
@@ -4913,7 +4914,7 @@ pub(crate) async fn refresh_installed_components_for_update(
     .await
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) async fn refresh_installed_components_for_update_in_context(
     data_dir: &Path,
     old_components: Option<&[u8]>,
@@ -5502,6 +5503,7 @@ pub(crate) fn plan_update_support_stage(
     let old: ComponentsManifest = serde_json::from_slice(old_bytes)?;
     let new: ComponentsManifest = serde_json::from_slice(new_bytes)?;
     let plan = plan_update_support(data_dir, &old, &new, platform, true, records)?;
+    refuse_unwritable_plan(&plan, platform)?;
     admit_planned_records(&plan, platform, records)?;
     let artifacts = plan
         .iter()

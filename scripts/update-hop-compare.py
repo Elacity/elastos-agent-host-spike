@@ -299,7 +299,7 @@ def update_evidence(config, before, after, host_text, command_text):
     replaced = after["binary_sha256"] == expected_hash and before["binary_sha256"] != expected_hash
     install_line = (r"^[ \t]*Installing " + re.escape(config["old"]["version"])
                     + " → " + re.escape(config["new"]["version"]) + r"\.\.\.[ \t]*$")
-    cache_line = (r"^[ \t]*(?:Capsule cache unchanged|Cleared [1-9][0-9]* changed cached capsule\(s\): "
+    cache_line = (r"^[ \t]*(?:Capsule cache unchanged|(?:Cleared [1-9][0-9]* changed|Updated [1-9][0-9]*) cached capsule\(s\): "
                   r"[a-zA-Z0-9_-]+(?:, [a-zA-Z0-9_-]+)*)[ \t]*$")
     return {
         "attempted": replaced or bool(re.search(install_line, host_text + "\n" + command_text, re.M)),

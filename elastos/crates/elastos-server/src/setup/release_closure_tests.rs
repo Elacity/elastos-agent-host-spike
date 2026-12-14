@@ -3855,7 +3855,14 @@ pub(crate) mod transport {
     tokio::task_local! {
         pub(crate) static FILES: HashMap<String, Vec<u8>>;
     }
+    thread_local! {
+        pub(crate) static FETCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    pub(crate) fn count_fetch() {
+        FETCHES.set(FETCHES.get() + 1);
+    }
     fn bytes(cid: &str, maximum: usize) -> anyhow::Result<Vec<u8>> {
+        count_fetch();
         let bytes = FILES
             .with(|files| files.get(cid).cloned())
             .ok_or_else(|| anyhow::anyhow!("fixture CID missing: {cid}"))?;

@@ -325,6 +325,7 @@ pub(super) fn validate_scratch(tx: &InstallTransaction, journal: &Journal) -> an
     if !directory.exists() {
         if !journal.support.is_empty() && journal.phase != Phase::Staging {
             let previous = match journal.restart.as_ref().map(|restart| restart.phase) {
+                None if journal.phase == Phase::Committed => false,
                 Some(RestartPhase::CandidateReady) => false,
                 Some(RestartPhase::PreviousReady) => true,
                 _ => bail!("support scratch missing; retain recovery journal"),
@@ -344,13 +345,20 @@ pub(super) fn validate_scratch(tx: &InstallTransaction, journal: &Journal) -> an
                 {
                     // An interrupted copy has no activation authority.
                     if journal.phase != Phase::Staging {
+                        // A live handle can change the parked original. Only
+                        // an intact independent snapshot permits that drift.
+                        let parked = !candidate
+                            && entry.original.is_some()
+                            && journal.phase != Phase::Prepared
+                            && item.path() == delivery(tx, index, false);
                         anyhow::ensure!(
                             state(&item.path())?
                                 == if candidate {
                                     entry.candidate.clone()
                                 } else {
                                     entry.original.clone()
-                                },
+                                }
+                                || parked && state(&scratch(tx, index, false))? == entry.original,
                             "release support scratch changed at {}. Keep recovery files for operator repair.", item.path().display()
                         );
                     }
@@ -498,6 +506,15 @@ fn has_recorded_cache_repair(
     Ok(false)
 }
 
+fn require_snapshot(path: &Path, entry: &Entry) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        state(path)? == entry.original,
+        "release support rollback changed at {}. Keep recovery files for operator repair.",
+        path.display()
+    );
+    Ok(())
+}
+
 pub(super) fn validate_restore(tx: &InstallTransaction, entries: &[Entry]) -> anyhow::Result<()> {
     let allow_missing = tx
         .read_journal()?
@@ -513,11 +530,7 @@ pub(super) fn validate_restore(tx: &InstallTransaction, entries: &[Entry]) -> an
             tx.data_dir.join(&entry.path).display()
         );
         if current != entry.original {
-            anyhow::ensure!(
-                state(&scratch(tx, index, false))? == entry.original,
-                "release support rollback changed at {}. Keep recovery files for operator repair.",
-                scratch(tx, index, false).display()
-            );
+            require_snapshot(&scratch(tx, index, false), entry)?;
         }
     }
     Ok(())
@@ -540,15 +553,17 @@ pub(super) fn restore(tx: &InstallTransaction, entries: &[Entry]) -> anyhow::Res
             remove(&destination)?;
             if entry.original.is_some() {
                 let prepared = delivery(tx, index, false);
-                // Preserve compatibility with journals made before delivery copies.
-                fs::rename(
-                    if fs::symlink_metadata(&prepared).is_ok() {
-                        prepared
-                    } else {
-                        recorded
-                    },
-                    &destination,
-                )?;
+                if state(&prepared)? == entry.original {
+                    fs::rename(&prepared, &destination)?;
+                }
+                // Recheck after rename in case an open handle wrote during it.
+                if state(&destination)? != entry.original {
+                    require_snapshot(&recorded, entry)?;
+                    remove(&prepared)?;
+                    remove(&destination)?;
+                    fs::rename(&recorded, &destination)?;
+                }
+                sync_directory(recorded.parent().unwrap())?;
             }
         }
         sync_directory(destination.parent().unwrap())?;

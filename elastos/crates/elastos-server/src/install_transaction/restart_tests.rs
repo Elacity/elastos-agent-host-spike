@@ -1235,6 +1235,64 @@ fn normal_admitted_prefix_finishes_all_five_consumed_roles() {
 }
 
 #[test]
+fn cli_support_checks_migration_commit_and_interrupted_cleanup() {
+    for step in ["migration", "commit", "cleanup", "missing", "damaged"] {
+        let fixture = RestartFixture::new();
+        let writer = fixture.writer();
+        let relative = PathBuf::from("bin/provider");
+        let live = fixture.data.join(&relative);
+        let candidate = fixture.root.path().join("candidate");
+        fs::create_dir(live.parent().unwrap()).unwrap();
+        write_new(&live, b"old", 0o755).unwrap();
+        write_new(&candidate, b"new", 0o755).unwrap();
+        prepare_release(&writer);
+        writer.prepare_support(&[(relative, candidate)]).unwrap();
+        let activation = writer.activate_artifacts_for_support().unwrap();
+        let scratch = fixture.data.join(support::SCRATCH);
+        let parked = scratch.join("restore-0");
+        match step {
+            "migration" => {
+                fs::write(&live, b"changed").unwrap();
+                assert!(activation
+                    .authorize_principal_root_migration(&fixture.data)
+                    .is_err());
+                fs::write(&live, b"new").unwrap();
+            }
+            "commit" => {
+                let result = writer.commit_with(|_| Ok(fs::write(&live, b"changed")?), || Ok(()));
+                assert!(result.is_err());
+                fs::write(&live, b"new").unwrap();
+            }
+            "cleanup" => {
+                fs::write(parked, b"late write").unwrap();
+                activation
+                    .authorize_principal_root_migration(&fixture.data)
+                    .unwrap();
+                let mut journal = writer.read_journal().unwrap().unwrap();
+                writer.commit_checked(|| Ok(())).unwrap();
+                journal.phase = Phase::Committed;
+                writer.write_journal(&journal).unwrap();
+            }
+            "missing" => fs::remove_file(parked).unwrap(),
+            _ => {
+                fs::write(parked, b"late write").unwrap();
+                fs::write(scratch.join("rollback-0"), b"damaged").unwrap();
+                assert!(writer.recover().is_err());
+                assert_eq!(fs::read(&live).unwrap(), b"new");
+                fs::write(scratch.join("rollback-0"), b"old").unwrap();
+            }
+        }
+        writer.recover().unwrap();
+        fixture.assert_release(&writer, step != "cleanup");
+        assert_eq!(
+            fs::read(live).unwrap(),
+            if step == "cleanup" { b"new" } else { b"old" }
+        );
+        assert_no_transaction_scratch(&writer);
+    }
+}
+
+#[test]
 fn staged_support_change_refuses_activation_before_any_release_rename() {
     let fixture = RestartFixture::new();
     let writer = fixture.writer();
