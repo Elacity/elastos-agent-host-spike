@@ -94,7 +94,8 @@ pub async fn select(data: &Path, command: CarrierCommand) -> anyhow::Result<Stri
     config_file::update(data, |table| {
         table.insert("carrier_module".into(), toml::Value::String(cid.clone()));
         Ok(())
-    })?;
+    })
+    .map_err(&refuse)?;
     Ok(cid)
 }
 

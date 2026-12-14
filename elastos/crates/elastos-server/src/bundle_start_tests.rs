@@ -9087,6 +9087,7 @@ async fn carrier_use_preserves_config_until_readmission() -> anyhow::Result<()> 
             && !refused.to_string().contains("peer unavailable")
     ));
     assert_eq!(fs::read(&config)?, trusted.as_bytes());
+    fs::write(&signature, signed(&cid, &publisher))?;
     let bad = "trusted_keys = [\"zz\"]\n";
     fs::write(&config, bad)?;
     let bad_use = select(&data, Use { cid: cid.clone() }).await.unwrap_err();
@@ -9097,7 +9098,22 @@ async fn carrier_use_preserves_config_until_readmission() -> anyhow::Result<()> 
     );
     assert_eq!(fs::read(&config)?, bad.as_bytes());
     fs::write(&config, &trusted)?;
-    fs::write(signature, signed(&cid, &publisher))?;
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(data.join(".config.lock"))?;
+    held.lock()?;
+    let busy = select(&data, Use { cid: cid.clone() }).await.unwrap_err();
+    assert!(
+        matches!(busy.downcast_ref(), Some(ProviderError::Unavailable(_)))
+            && !busy.to_string().contains("peer unavailable")
+            && busy.to_string().contains("operation would block"),
+        "{busy}"
+    );
+    assert_eq!(fs::read(&config)?, trusted.as_bytes());
+    held.unlock()?;
     select(&data, Use { cid: cid.clone() }).await?;
     assert_eq!(crate::carrier_module::configured(&data)?, Some(cid.clone()));
     let registry = Arc::new(ProviderRegistry::new());
