@@ -14367,7 +14367,7 @@ pub(crate) mod tests {
         fs::write(dir.join("browser/index.html"), b"<p>home</p>").unwrap();
     }
 
-    pub(super) fn pack_tree(dir: &Path, prefix: &str) -> Vec<u8> {
+    pub(crate) fn pack_tree(dir: &Path, prefix: &str) -> Vec<u8> {
         let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         let mut archive = tar::Builder::new(encoder);
         fn add(

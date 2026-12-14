@@ -4214,24 +4214,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    // Same receipts `write_recorded_receipts` adds before the folder walk.
-    fn update_capsule_folder_cid(archive: &[u8], installed: bool) -> String {
-        use sha2::Digest as _;
-        let scratch = tempfile::tempdir().unwrap();
-        tar::Archive::new(flate2::read::GzDecoder::new(archive))
-            .unpack(scratch.path())
-            .unwrap();
-        let folder = scratch.path().join("pkg");
-        if installed {
-            let cid = raw_cid(archive);
-            let sha = hex::encode(sha2::Sha256::digest(archive));
-            std::fs::write(folder.join(".elastos-cid"), format!("{cid}\n")).unwrap();
-            std::fs::write(folder.join(".elastos-artifact-sha256"), format!("{sha}\n")).unwrap();
-        }
-        crate::stage_cmd::bundle_cid(&folder).unwrap()
-    }
-
-    #[cfg(unix)]
     fn update_capsule_component(name: &str, bytes: &[u8]) -> serde_json::Value {
         use sha2::Digest as _;
         let path = format!("capsules/{name}");
@@ -4240,7 +4222,7 @@ mod tests {
                 "release_path":format!("{name}.tar.gz"), "install_path":path,
                 "extract_path":"pkg", "cid":raw_cid(bytes), "size":bytes.len(),
                 "checksum":format!("sha256:{}",hex::encode(sha2::Sha256::digest(bytes))),
-                "bundle_cid":update_capsule_folder_cid(bytes, true)
+                "bundle_cid":crate::setup::release_closure_tests::recorded_member_cid(name, bytes)
             }}
         })
     }
@@ -4252,9 +4234,11 @@ mod tests {
         // setup writes. Carrier transport is replaced; the transaction,
         // archive and closure checks all run through the normal update path.
         let dep = update_capsule_archive("dep", b"signed dependency", serde_json::json!([]));
-        // The explicit requirement names the unpacked bundle. The release
-        // record separately binds the installed folder with its receipts.
-        let dep_bundle = update_capsule_folder_cid(&dep, false);
+        let platform = crate::setup::detect_platform();
+        let original = update_capsule_component("dep", &dep);
+        let dep_bundle = original["platforms"][&platform]["bundle_cid"]
+            .as_str()
+            .unwrap();
         let old = update_capsule_archive(
             "system",
             b"previous release support",
@@ -4262,19 +4246,28 @@ mod tests {
                 {"name":"dep", "kind":"capsule", "cid":dep_bundle}
             ]),
         );
-        let components = |dependency: &[u8]| {
+        let system = update_capsule_component("system", &old);
+        let components = |dependency: &serde_json::Value| {
             serde_json::to_vec(&serde_json::json!({
                 "schema":"elastos.components/v1",
-                "external":{"system":update_capsule_component("system", &old), "dep":update_capsule_component("dep", dependency)},
+                "external":{"system":system, "dep":dependency},
                 "capsules":{}, "profiles":{"home":{"components":["system", "dep"]}}
             }))
             .unwrap()
         };
-        let previous_components = components(&dep);
+        let previous_components = components(&original);
         let other_dep = update_capsule_archive("dep", b"changed dependency", serde_json::json!([]));
-        // A correctly signed archive still cannot satisfy a different
-        // bundle CID in the root's requirement.
-        let changed_components = components(&other_dep);
+        // Check the root pin against a new record, then the changed folder
+        // against a record that still agrees with the root pin.
+        let mut other = update_capsule_component("dep", &other_dep);
+        let other_bundle = other["platforms"][&platform]["bundle_cid"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(dep_bundle, other_bundle);
+        let changed_components = components(&other);
+        other["platforms"][&platform]["bundle_cid"] = serde_json::json!(dep_bundle);
+        let stale_components = components(&other);
         let (fixture, data, binary, _) = default_apply_fixture(&previous_components);
         let previous_binary = std::fs::read(&binary).unwrap();
         std::fs::write(data.join("owner-data"), b"keep owner data").unwrap();
@@ -4344,6 +4337,29 @@ mod tests {
                 )
                 .await
                 .expect_err("rollback accepted a dependency that changed the root's CID");
+                let text = format!("{error:#}");
+                assert!(
+                    text.contains("bundle_requirement_mismatch") && text.contains("dep:"),
+                    "{text}"
+                );
+                assert!(
+                    text.contains(dep_bundle) && text.contains(&other_bundle),
+                    "{text}"
+                );
+                assert!(!text.contains("original release files restored"), "{text}");
+                assert_eq!(installer::files(fixture.path(), false), before);
+
+                let error = apply_signed_fixture_with_version(
+                    &data,
+                    &previous_binary,
+                    &stale_components,
+                    ApplyMode::Normal,
+                    "0.7.0",
+                    false,
+                    true,
+                )
+                .await
+                .expect_err("rollback accepted a folder that differs from its signed CID");
                 let text = format!("{error:#}");
                 assert!(
                     text.contains("bundle_cid_mismatch") && text.contains("dep"),

@@ -8225,7 +8225,7 @@ int main(void) {
             .unwrap()
             .expect("the next release row has a surface");
         assert!(!compared.approval_may_move);
-        assert!(successor_surface.approval_may_move);
+        assert!(!successor_surface.approval_may_move);
         assert_eq!(
             compared.admitted.manifest.name,
             successor_surface.admitted.manifest.name

@@ -1238,7 +1238,7 @@ pub(crate) fn stored_provider_surface(
                 .flatten()
                 .map(|admitted| ComparedProvider {
                     admitted,
-                    approval_may_move: true,
+                    approval_may_move: false,
                 }));
         }
     }
