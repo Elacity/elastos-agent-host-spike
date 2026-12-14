@@ -139,12 +139,12 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
                 let event = run.receive(&buf)?;
                 buf.resize(4, 0);
                 match event {
-                    Event::GuestReady if force.is_none() => {
-                        if !terminal { deadline = None; }
+                    Event::GuestReady => {
+                        // The worker decides whether Ready won. Keep any Stop or drain deadline.
+                        if !terminal && force.is_none() { deadline = None; }
                         let notify = ready.take().context("duplicate GuestReady")?;
                         ensure!(notify.send(()).is_ok(), "start caller left");
                     }
-                    Event::GuestReady => {}
                     Event::Ended(result) => ended = Some(result),
                 }
             }

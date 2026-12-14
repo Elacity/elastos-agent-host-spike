@@ -429,6 +429,65 @@ async fn resident_ended_before_guest_ready_is_a_start_error() -> Result<()> {
 }
 
 #[tokio::test(start_paused = true)]
+async fn resident_guest_ready_after_home_stop_counts_as_running() -> Result<()> {
+    use elastos_common::worker_load::Event::{Ended, GuestReady};
+    use Outcome::{StopDeadline, Stopped};
+
+    for (bus, forced_outcome) in [(1, Stopped), (2, StopDeadline)] {
+        for force in [false, true] {
+            let (io, mut peer) = duplex(4096);
+            let (sender, exit) = watch::channel(None);
+            let (done, result) = oneshot::channel();
+            let json = crate::runtime::tests::component_manifest_json("app");
+            let (mut run, start, control) = request(json.as_bytes(), TestStop::Cooperate)?;
+            if bus == 2 {
+                run.manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
+                run.manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+            }
+            let (signal, mut killed) = tokio::sync::mpsc::unbounded_channel();
+            let task = tokio::spawn(super::exchange_load(
+                io,
+                exit,
+                vec![42],
+                Some(run),
+                done,
+                move |_| signal.send(()).unwrap(),
+            ));
+            let ack = ack(receive(&mut peer).await);
+            let receipt = Loaded::decode(&serde_json::to_vec(&ack)?)?;
+            peer.write_all(&frame(ack)).await?;
+            assert_eq!(receipt.run_bus(&control_frame(&mut peer).await, 1)?, bus);
+
+            // The worker decided Ready first, but Home sent Stop before seeing it.
+            let at = Instant::now();
+            control.send(at).unwrap();
+            receipt.check_stop(&control_frame(&mut peer).await, 1)?;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let mut bytes = Vec::new();
+            receipt.write_event(&mut bytes, 2, GuestReady)?;
+            peer.write_all(&bytes).await?;
+            let expected = if force {
+                assert_eq!(killed.recv().await, Some(()));
+                assert_eq!(at.elapsed(), Duration::from_secs(1));
+                sender.send_replace(Some(libc::SIGKILL));
+                forced_outcome
+            } else {
+                bytes.clear();
+                receipt.write_event(&mut bytes, 3, Ended(Stopped))?;
+                peer.write_all(&bytes).await?;
+                peer.shutdown().await?;
+                sender.send_replace(Some(0));
+                Stopped
+            };
+            assert!(matches!(result.await??, Either::Right(end) if end == expected));
+            start.await?;
+            task.await?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
 async fn resident_keeps_stdin_open_for_run() -> Result<()> {
     use elastos_common::worker_load::Event::{Ended, GuestReady};
     use Outcome::{Returned, Stopped, Trapped};
