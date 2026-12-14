@@ -7860,13 +7860,30 @@ int main(void) {
         fs::write(&path, bytes).unwrap();
     }
 
-    /// A second signed Home. The approval surface is the requirement-free
-    /// fixture. A member plants the release tree, including its receipts.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     async fn released_provider(
         member: bool,
         scheme: &str,
         alter_dependency: bool,
+    ) -> ReleasedProvider {
+        released_provider_with(
+            member,
+            scheme,
+            alter_dependency,
+            serde_json::json!([{"name": "provider-dep", "kind": "capsule"}]),
+        )
+        .await
+    }
+
+    /// A second signed Home. The approval surface is the requirement-free
+    /// fixture. A member plants the release tree, including its receipts.
+    /// `requires` is the member manifest's dependency list.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn released_provider_with(
+        member: bool,
+        scheme: &str,
+        alter_dependency: bool,
+        requires: serde_json::Value,
     ) -> ReleasedProvider {
         let publisher = key(144);
         let (origin, origin_cid) = fixture_manifest(true, |manifest| {
@@ -7886,8 +7903,7 @@ int main(void) {
         let publisher_did = did(&publisher.verifying_key());
         let mut member_manifest: serde_json::Value =
             serde_json::from_slice(&manifest_bytes).unwrap();
-        member_manifest["requires"] =
-            serde_json::json!([{"name": "provider-dep", "kind": "capsule"}]);
+        member_manifest["requires"] = requires;
         let provider_archive = crate::setup::tests::pack_manifest(
             &member_manifest,
             &[(ENTRYPOINT, binary.as_slice())],
@@ -8118,12 +8134,15 @@ int main(void) {
         );
     }
 
-    /// R1 approved a name-only provider. R2 names a new folder for that same
-    /// provider. The old folder still supplies the update comparison, and
-    /// the old folder still cannot start.
+    /// R1 approved a provider whose requirements are not explicit CID pins.
+    /// R2 names a new folder for that provider. The old folder still supplies
+    /// the update comparison. The signed approval stays on the old folder, and
+    /// the new folder needs a fresh approval. The old folder still cannot start.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[tokio::test]
-    async fn a_release_upgrade_keeps_the_name_only_provider_surface() {
+    async fn prove_superseded_provider_needs_fresh_approval(
+        requires: serde_json::Value,
+        scheme: &str,
+    ) {
         let heavy = crate::test_support::enter_heavy_test().await;
         let ReleasedProvider {
             runtime,
@@ -8131,7 +8150,7 @@ int main(void) {
             fixture,
             cid: old_cid,
             scheme,
-        } = released_provider(true, "released-upgrade", false).await;
+        } = released_provider_with(true, scheme, false, requires).await;
         let data = fixture.data.clone();
         let registry = Arc::new(ProviderRegistry::new());
         let shutdown_runtime = Arc::clone(&runtime);
@@ -8187,10 +8206,15 @@ int main(void) {
         .unwrap();
         make_executable(&slot.join(ENTRYPOINT));
         let compared = crate::bundle_admission::stored_provider_surface(&data, &old_cid)
-            .expect("a superseded name-only provider still compares");
+            .expect("a superseded provider still compares");
         let successor_surface = crate::bundle_admission::stored_provider_surface(&data, &new_cid)
             .expect("the next release row has a surface");
-        assert_eq!(compared.manifest.name, successor_surface.manifest.name);
+        assert!(!compared.approval_may_move);
+        assert!(successor_surface.approval_may_move);
+        assert_eq!(
+            compared.admitted.manifest.name,
+            successor_surface.admitted.manifest.name
+        );
         assert_provider_stays_down(
             runtime.as_ref(),
             &data,
@@ -8205,22 +8229,68 @@ int main(void) {
             &data,
             &new_cid,
             &publisher_did,
-            &successor_surface.surface,
-            Some(&successor_surface.manifest.name),
+            &successor_surface.admitted.surface,
+            Some(&successor_surface.admitted.manifest.name),
             || Ok(()),
         )
         .unwrap();
         install::with_store(&data, false, |store| {
             assert_eq!(
                 store.replacements.get(&new_cid).map(String::as_str),
+                Some(old_cid.as_str()),
+                "the update still names its predecessor"
+            );
+            assert!(
+                !store.grants.contains_key(&new_cid),
+                "a superseded approval does not move"
+            );
+            assert!(
+                store.pending.contains_key(&new_cid),
+                "the successor needs a fresh approval"
+            );
+            let kept = store.grants.get(&old_cid).expect("the old approval stays");
+            assert_eq!(kept.request.bundle_cid, old_cid);
+            assert_eq!(
+                kept.signed_approval
+                    .as_ref()
+                    .and_then(|event| event.challenge_id.as_deref()),
                 Some(old_cid.as_str())
             );
             Ok(((), false))
         })
         .unwrap();
+        assert_provider_stays_down(
+            runtime.as_ref(),
+            &data,
+            &new_cid,
+            &scheme,
+            &registry,
+            "provider_install_grant_missing",
+        )
+        .await;
         heavy.keep_until_released(hold);
         heavy.keep_until_released(fixture);
         heavy.keep_until_released(successor);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn a_release_upgrade_keeps_the_name_only_provider_surface() {
+        prove_superseded_provider_needs_fresh_approval(
+            serde_json::json!([{"name": "provider-dep", "kind": "capsule"}]),
+            "released-upgrade",
+        )
+        .await;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn a_release_upgrade_keeps_an_external_requirement_surface() {
+        prove_superseded_provider_needs_fresh_approval(
+            serde_json::json!([{"name": "kubo", "kind": "external"}]),
+            "released-external",
+        )
+        .await;
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

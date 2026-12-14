@@ -1214,7 +1214,14 @@ pub(crate) fn admit_staged_release_provider(
     admit_staged_provider_in(bundle, ManifestRelease::Member(pins))
 }
 
-pub(crate) fn stored_provider_surface(data: &Path, cid: &str) -> Option<AdmittedBundle> {
+/// A stored provider's manifest surface, and whether its signed approval may
+/// move onto a successor. Comparison of a superseded provider never moves it.
+pub(crate) struct ComparedProvider {
+    pub(crate) admitted: AdmittedBundle,
+    pub(crate) approval_may_move: bool,
+}
+
+pub(crate) fn stored_provider_surface(data: &Path, cid: &str) -> Option<ComparedProvider> {
     use elastos_bundle_identity::checked_bundle_within;
     let cid = cid.parse().ok()?;
     let bundle = checked_bundle_within(&bundle_slot(data, &cid), BUNDLE_WALK_BUDGET).ok()?;
@@ -1224,15 +1231,28 @@ pub(crate) fn stored_provider_surface(data: &Path, cid: &str) -> Option<Admitted
     // One walk site for every platform. A current release row is Unix-only.
     #[cfg(unix)]
     if let Some(pins) = current_release_pins(data, &bundle) {
-        return admit_staged_release_provider(&bundle, &pins).ok().flatten();
+        let admitted = admit_staged_release_provider(&bundle, &pins)
+            .ok()
+            .flatten()?;
+        return Some(ComparedProvider {
+            admitted,
+            approval_may_move: true,
+        });
     }
     match admit_bundle_manifest(&bundle) {
-        Ok(admitted) => Some(admitted),
-        // A superseded name-only provider is no longer this release's row.
-        // Comparison still reads its surface. Launch keeps the strict close.
+        Ok(admitted) => Some(ComparedProvider {
+            admitted,
+            approval_may_move: true,
+        }),
+        // A superseded provider is no longer this release's row. Comparison
+        // still reads a name-only or external surface. That read does not
+        // keep the signed approval, and launch keeps the strict close.
         #[cfg(unix)]
         Err(BundleRefusal::RequirementUnpinned(_)) if bundle.manifest_role() == "provider" => {
-            compared_provider_surface(&bundle)
+            compared_provider_surface(&bundle).map(|admitted| ComparedProvider {
+                admitted,
+                approval_may_move: false,
+            })
         }
         Err(_) => None,
     }
@@ -1374,9 +1394,20 @@ pub(crate) async fn close_staged_bundle(
         )
         .await;
     }
+    // A signed release is admitted on Unix. On every other platform the plain
+    // stage is only for a Home with no release. A present release, or a
+    // release that cannot be read, fails closed.
     #[cfg(not(unix))]
     {
-        staged_without_release(signed, trust, budget_after(budget, report), store).await
+        match crate::setup::installed_release_source(store) {
+            Ok(None) => {
+                staged_without_release(signed, trust, budget_after(budget, report), store).await
+            }
+            Ok(Some(_)) => Err(BundleRefusal::Store(
+                "this platform does not stage onto a signed release".into(),
+            )),
+            Err(error) => Err(BundleRefusal::Store(format!("{error:#}"))),
+        }
     }
 }
 
@@ -2210,8 +2241,10 @@ fn release_keeps_external_outside_edges(release: &ManifestRelease<'_>) -> bool {
         ManifestRelease::Standalone(_) => false,
         #[cfg(unix)]
         ManifestRelease::Member(_) => true,
+        // The same external host row stays outside the capsule edges when the
+        // provider is only being compared after its release row has moved.
         #[cfg(unix)]
-        ManifestRelease::PriorProvider => false,
+        ManifestRelease::PriorProvider => true,
     }
 }
 

@@ -185,8 +185,15 @@ fn install_request_from_surface(cid: &str, publisher: &str, surface: &BundleAuth
     anyhow::ensure!(serde_json::to_vec(&serde_json::to_value(&request)?)?.len() <= MAX_REQUEST_BYTES, "install approval request exceeds the passkey request limit");
     Ok(request)
 }
-fn stored_provider(data: &Path, cid: &str) -> Option<crate::bundle_admission::AdmittedBundle> {
+fn stored_provider(data: &Path, cid: &str) -> Option<crate::bundle_admission::ComparedProvider> {
     crate::bundle_admission::stored_provider_surface(data, cid)
+}
+
+fn authority_unchanged(delta: &InstallRequest) -> bool {
+    delta.scheme.is_empty()
+        && delta.operations.is_empty()
+        && delta.asks.is_empty()
+        && delta.rights.is_empty()
 }
 fn bound_text(text: &str, max_chars: usize) -> String {
     let mut chars = text.chars();
@@ -279,7 +286,7 @@ fn compute_update_card(
     let Some(old) = stored_provider(data, &old_request.bundle_cid) else {
         anyhow::bail!("previous provider bundle missing");
     };
-    delta.rights = added_rights(&new.surface, &old.surface);
+    delta.rights = added_rights(&new.admitted.surface, &old.admitted.surface);
     Ok(delta)
 }
 
@@ -337,16 +344,21 @@ pub(crate) fn stage_provider<T>(data: &Path, cid: &str, publisher: &str, surface
             store.grants.iter().find_map(|(old_cid, grant)| {
                 if grant.request.publisher_did != publisher { return None; }
                 let bundle = stored_provider(data, &grant.request.bundle_cid)?;
-                (bundle.manifest.name == name).then(|| (old_cid.clone(), grant.clone(), bundle.surface))
+                (bundle.admitted.manifest.name == name).then(|| (
+                    old_cid.clone(),
+                    grant.clone(),
+                    bundle.admitted.surface,
+                    bundle.approval_may_move,
+                ))
             })
         });
-        if let Some((old, mut grant, previous_surface)) = prior {
+        if let Some((old, mut grant, previous_surface, approval_may_move)) = prior {
             verify_saved_approval(data, &grant.request, &grant)?;
             anyhow::ensure!(!store.replacements.contains_key(&old) && !store.replacements.values().any(|cid| cid == &old), "provider update already pending");
             store.replacements.insert(cid.into(), old.clone());
             let mut delta = added_asks(&request, &grant.request);
             delta.rights = added_rights(surface, &previous_surface);
-            if delta.scheme.is_empty() && delta.operations.is_empty() && delta.asks.is_empty() && delta.rights.is_empty() {
+            if authority_unchanged(&delta) && approval_may_move {
                 grant.request = request.clone();
                 let mut event = grant.signed_approval.take().context("missing approval")?;
                 event.challenge_id = Some(cid.into()); event.reason = serde_json::to_string(&request)?;
@@ -356,7 +368,9 @@ pub(crate) fn stage_provider<T>(data: &Path, cid: &str, publisher: &str, surface
                 validate_approval_capacity(store)?;
                 return Ok((persist()?, true));
             }
-            store.update_cards.insert(cid.into(), delta);
+            if !authority_unchanged(&delta) {
+                store.update_cards.insert(cid.into(), delta);
+            }
         }
         store.pending.insert(cid.into(), request);
         validate_store(store)?;
@@ -2173,7 +2187,10 @@ mod startup_wiring_tests {
             "pub(crate) async fn start_approved_provider_bundle_within(",
         );
         let kind = body.find("manifest_role()").expect("kind");
-        let closure = body.find("admit_capsule(").expect("closure");
+        let unix_closure = body.find("admit_capsule(").expect("unix closure");
+        let pinned_closure = body
+            .find("admit_pinned_closure(")
+            .expect("non-unix closure");
         let unlock_trust = body.find("drop(trust)").expect("release trust guard");
         let digest = body.find("Sha256::digest(").expect("executable digest");
         let lock_running = body
@@ -2183,8 +2200,9 @@ mod startup_wiring_tests {
         let claim = body.find("claim_scheme_before_spawn(").expect("claim");
         let spawn = body.find("spawn_confined(").expect("spawn");
         assert!(
-            kind < closure
-                && closure < unlock_trust
+            kind < unix_closure
+                && unix_closure < pinned_closure
+                && pinned_closure < unlock_trust
                 && unlock_trust < digest
                 && digest < lock_running
                 && lock_running < approval
@@ -2204,8 +2222,30 @@ mod startup_wiring_tests {
         assert!(body.contains("admit_staged_release_provider("));
         assert!(body.contains("admit_bundle_manifest("));
         assert!(body.contains(".record("));
+        assert!(body.contains("approval_may_move: false"));
         assert!(!body.contains("admit_capsule("));
         assert!(!body.contains("close_release("));
+    }
+
+    #[test]
+    fn signed_release_stage_fails_closed_off_unix() {
+        let body = source_fn(
+            include_str!("bundle_admission.rs"),
+            "pub(crate) async fn close_staged_bundle(",
+        );
+        let source = body
+            .find("installed_release_source(")
+            .expect("release source");
+        let plain = body.find("staged_without_release(").expect("plain stage");
+        assert!(
+            source < plain,
+            "a signed release is staged before it is seen"
+        );
+        let arm = &body[source..];
+        assert!(arm.contains("Ok(None)"));
+        assert!(arm.contains("Ok(Some(_))"));
+        assert!(arm.contains("Err(error)"));
+        assert!(arm.contains("BundleRefusal::Store"));
     }
 
     #[test]
