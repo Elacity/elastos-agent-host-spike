@@ -1,4 +1,4 @@
-//! Verified Auth snapshots for readiness and audit-chain reads.
+//! Verified Auth snapshots for readiness, principals and audit-chain reads.
 
 use std::path::Path;
 
@@ -26,6 +26,86 @@ impl VerifiedAuth {
 pub(crate) fn verify_ready(data_dir: &Path) -> anyhow::Result<VerifiedAuth> {
     let (state, _) = super::load_auth_state_with_identity(data_dir)?;
     Ok(VerifiedAuth { state })
+}
+
+/// Stored principals and guest policy from one verified Auth read.
+pub(crate) struct PrincipalView {
+    verified: VerifiedAuth,
+}
+
+impl PrincipalView {
+    pub(crate) fn read(data_dir: &Path) -> anyhow::Result<Self> {
+        Ok(Self {
+            verified: verify_ready(data_dir)?,
+        })
+    }
+
+    pub(crate) fn by_id(&self, id: &str) -> Option<&PrincipalRecord> {
+        self.verified
+            .state
+            .principals
+            .iter()
+            .find(|p| p.principal_id == id)
+    }
+
+    /// Presence matches a stored binding. A live-person check also requires
+    /// the quarantine check in `load_principal_for_proof_binding`.
+    pub(crate) fn by_proof_binding(&self, id: &str) -> Option<&PrincipalRecord> {
+        self.verified
+            .state
+            .principals
+            .iter()
+            .find(|p| p.proof_binding_id == id)
+    }
+
+    fn into_principals(self) -> Vec<PrincipalRecord> {
+        self.verified.state.principals
+    }
+
+    fn into_passkeys(self) -> impl Iterator<Item = PrincipalRecord> {
+        self.into_principals()
+            .into_iter()
+            .filter(|principal| principal.proof_binding.passkey.is_some())
+    }
+
+    fn guest_registration_enabled(&self) -> bool {
+        self.verified.state.guest_registration_enabled
+    }
+}
+
+/// Agent code receives only the owner's principals from the sign-in file.
+pub(crate) fn load_owner_principals(data_dir: &Path) -> anyhow::Result<Vec<PrincipalRecord>> {
+    Ok(PrincipalView::read(data_dir)?.into_principals())
+}
+
+pub fn list_passkey_principals(data_dir: &Path) -> anyhow::Result<Vec<PrincipalRecord>> {
+    Ok(PrincipalView::read(data_dir)?.into_passkeys().collect())
+}
+
+pub fn active_passkey_principals(data_dir: &Path) -> anyhow::Result<Vec<PrincipalRecord>> {
+    Ok(PrincipalView::read(data_dir)?
+        .into_passkeys()
+        .filter(active_passkey)
+        .collect())
+}
+
+pub fn guest_registration_enabled(data_dir: &Path) -> anyhow::Result<bool> {
+    Ok(PrincipalView::read(data_dir)?.guest_registration_enabled())
+}
+
+pub fn load_principal_for_proof_binding(
+    data_dir: &Path,
+    proof_binding_id: &str,
+) -> anyhow::Result<PrincipalRecord> {
+    if proof_binding_id.starts_with("proof:signin-wallet:") {
+        return wallet_signin::principal(data_dir, proof_binding_id);
+    }
+    let view = PrincipalView::read(data_dir)?;
+    let principal = view
+        .by_proof_binding(proof_binding_id)
+        .ok_or_else(|| anyhow!("proof binding not found"))?;
+    refuse_named_quarantine(view.verified.state(), &principal.principal_id)?;
+    Ok(principal.clone())
 }
 
 /// Retained rows and their boundary from one verified read.

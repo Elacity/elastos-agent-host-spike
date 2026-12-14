@@ -130,6 +130,11 @@ pub(crate) mod principal_object_io {
 }
 
 pub(crate) mod reads;
+pub(crate) use reads::load_owner_principals;
+pub use reads::{
+    active_passkey_principals, guest_registration_enabled, list_passkey_principals,
+    load_principal_for_proof_binding,
+};
 pub(crate) mod wallet_signin;
 // The frozen rc.1 wallet sign-in fixture is reached through a test-only child
 // module: a `#[path]` leaving this folder here would make the trusted-code
@@ -5167,12 +5172,6 @@ pub fn load_auth_state(data_dir: &Path) -> anyhow::Result<AuthState> {
     Ok(state)
 }
 
-/// The owner's principals, and nothing else of the sign-in file. Agent code
-/// reads people through this, so no protection record crosses the boundary.
-pub(crate) fn load_owner_principals(data_dir: &Path) -> anyhow::Result<Vec<PrincipalRecord>> {
-    Ok(load_auth_state(data_dir)?.principals)
-}
-
 fn load_auth_state_with_identity(
     data_dir: &Path,
 ) -> anyhow::Result<(AuthState, Option<RegularFileIdentity>)> {
@@ -7770,15 +7769,6 @@ pub(crate) fn b64_url_decode(value: &str) -> anyhow::Result<Vec<u8>> {
         .map_err(Into::into)
 }
 
-pub fn list_passkey_principals(data_dir: &Path) -> anyhow::Result<Vec<PrincipalRecord>> {
-    let state = load_auth_state(data_dir)?;
-    Ok(state
-        .principals
-        .into_iter()
-        .filter(|principal| principal.proof_binding.passkey.is_some())
-        .collect())
-}
-
 pub fn active_passkey_principal_count(data_dir: &Path) -> anyhow::Result<usize> {
     Ok(active_passkey_principals(data_dir)?.len())
 }
@@ -7788,25 +7778,6 @@ pub fn active_admin_passkey_principal_count(data_dir: &Path) -> anyhow::Result<u
         .into_iter()
         .filter(is_admin)
         .count())
-}
-
-pub fn active_passkey_principals(data_dir: &Path) -> anyhow::Result<Vec<PrincipalRecord>> {
-    let state = load_auth_state(data_dir)?;
-    Ok(state
-        .principals
-        .into_iter()
-        .filter(|principal| {
-            principal
-                .proof_binding
-                .passkey
-                .as_ref()
-                .is_some_and(|passkey| passkey.revoked_at.is_none())
-        })
-        .collect())
-}
-
-pub fn guest_registration_enabled(data_dir: &Path) -> anyhow::Result<bool> {
-    Ok(load_auth_state(data_dir)?.guest_registration_enabled)
 }
 
 pub fn set_guest_registration_enabled(
@@ -7859,24 +7830,6 @@ pub(crate) fn set_guest_registration_enabled_approved(
 
 pub fn is_admin(record: &PrincipalRecord) -> bool {
     record.role == RuntimePrincipalRole::Admin
-}
-
-pub fn load_principal_for_proof_binding(
-    data_dir: &Path,
-    proof_binding_id: &str,
-) -> anyhow::Result<PrincipalRecord> {
-    if proof_binding_id.starts_with("proof:signin-wallet:") {
-        return wallet_signin::principal(data_dir, proof_binding_id);
-    }
-    let state = load_auth_state(data_dir)?;
-    let principal = state
-        .principals
-        .iter()
-        .find(|principal| principal.proof_binding_id == proof_binding_id)
-        .ok_or_else(|| anyhow!("proof binding not found"))?
-        .clone();
-    refuse_named_quarantine(&state, &principal.principal_id)?;
-    Ok(principal)
 }
 
 pub fn ensure_proof_binding_not_revoked(record: &PrincipalRecord) -> anyhow::Result<()> {
