@@ -197,7 +197,8 @@ localhost-provider = { path = "../../capsules/localhost-provider" }
 nix = { version = "=0.31.3", default-features = false, features = ["fs", "signal", "user"] }
 
 [features]
-default = ["product-bundle"]
+# Runtime clears Argon2's internal digest as well as the caller's work area.
+default = ["product-bundle", "argon2/zeroize"]
 product-bundle = ["dep:custody-provider"]
 # Agents that belong to one person: an owner turns them on for a Home, then
 # creates, lists, renames and retires them. Off by default.

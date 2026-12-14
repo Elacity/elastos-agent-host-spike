@@ -10,6 +10,41 @@ fn unlock_home(dir: &Path) -> Result<()> {
 }
 
 #[test]
+fn repeated_unlock_refuses_missing_envelope_on_fresh_home() -> Result<()> {
+    check_missing_envelope(false)
+}
+
+#[test]
+fn repeated_unlock_refuses_missing_envelope_on_migrated_home() -> Result<()> {
+    check_missing_envelope(true)
+}
+
+fn check_missing_envelope(migrated: bool) -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    elastos_identity::load_or_create_did(dir)?;
+    let plain = recovery_archive_key_path(dir)?;
+    let enc = plain.with_extension("key.enc");
+    if migrated {
+        load_or_create_recovery_archive_key(dir)?;
+    }
+    unlock_home(dir)?;
+    let original = HomeKeyVault::archive_key(dir)?;
+    fs::remove_file(&enc)?;
+
+    let result = HomeKeyVault::unlock_with_kek(dir, Zeroizing::new("another passphrase".into()));
+    assert!(result.is_err(), "accepted repeated unlock");
+    assert!(!enc.try_exists()?);
+    assert!(HomeKeyVault::archive_key(dir)? == original);
+    assert_eq!(plain.try_exists()?, migrated);
+    if migrated {
+        verify_retained_archive_key(&plain, &original)?;
+    }
+    HomeKeyVault::lock(dir);
+    Ok(())
+}
+
+#[test]
 fn secret_key_owner_must_match_for_both_files() -> Result<()> {
     let home = tempfile::tempdir()?;
     let uid = nix::unistd::Uid::effective().as_raw();

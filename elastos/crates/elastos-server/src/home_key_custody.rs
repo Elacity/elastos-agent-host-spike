@@ -36,7 +36,7 @@ impl HomeKekBackend for Zeroizing<String> {
         let kdf = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
         let result =
             kdf.hash_password_into_with_memory(self.as_bytes(), salt, &mut *key, &mut memory);
-        // Argon2's internal H0 remains unwiped until we enable its deferred zeroize feature.
+        // Argon2's zeroize feature clears H0. The caller owns the work area.
         memory.iter_mut().for_each(|block| block.as_mut().zeroize());
         result.map_err(|_| anyhow!("Home key derivation failed"))?;
         Ok(key)

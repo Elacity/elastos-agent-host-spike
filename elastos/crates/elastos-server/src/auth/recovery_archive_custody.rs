@@ -50,20 +50,26 @@ pub(crate) fn prepare_object_helper_key(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+// Under the directory lock, only a Home without a live vault can start migration.
+fn envelope_present(dir: &Path, enc: &Path) -> Result<bool> {
+    let present = observe_optional_regular_file_identity(enc, PURPOSE)?.is_some();
+    ensure!(
+        present || !HomeKeyVault::is_unlocked(dir),
+        "the wrapped recovery archive key is missing"
+    );
+    Ok(present)
+}
+
 pub fn load_or_create_recovery_archive_key(dir: &Path) -> Result<Key> {
     let path = recovery_archive_key_path(dir)?;
     let _guard = lock_directory(dir, &path)?;
     let enc = path.with_extension("key.enc");
-    if observe_optional_regular_file_identity(&enc, PURPOSE)?.is_some() {
+    if envelope_present(dir, &enc)? {
         if object_helper_process() {
             return legacy_or_new(&path, false);
         }
         return HomeKeyVault::archive_key(dir);
     }
-    ensure!(
-        !HomeKeyVault::is_unlocked(dir),
-        "the wrapped recovery archive key is missing"
-    );
     legacy_or_new(&path, true)
 }
 
@@ -73,7 +79,7 @@ pub(crate) fn unlock(dir: &Path, backend: impl HomeKekBackend) -> Result<(HomeKe
     let path = recovery_archive_key_path(dir)?;
     let guard = lock_directory(dir, &path)?;
     let enc = path.with_extension("key.enc");
-    let (kek, archive) = if observe_optional_regular_file_identity(&enc, PURPOSE)?.is_some() {
+    let (kek, archive) = if envelope_present(dir, &enc)? {
         let envelope = Envelope::read(&enc, PURPOSE)?;
         let kek = backend.derive_passphrase_kek(&envelope.salt)?;
         let key = envelope.open(&did, &kek)?;

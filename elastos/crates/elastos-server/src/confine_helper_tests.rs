@@ -2000,8 +2000,8 @@ async fn fenced_library_publish_rename_move_share_survive_restart() {
     again.shutdown().await.unwrap();
 }
 
-/// One write and one read with a Recovery Kit already on disk. The key is
-/// widened to 0644 first. The helper reads it and leaves that mode.
+/// Runtime repairs the Recovery Kit key from 0644 to 0600 before launch.
+/// The helper leaves it at 0600 through one write and one read.
 #[cfg(any(
     all(not(elastos_unsupported_os_check), target_os = "macos"),
     all(
