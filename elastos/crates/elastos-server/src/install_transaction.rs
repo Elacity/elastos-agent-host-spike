@@ -890,19 +890,25 @@ impl InstallTransaction {
         self.restore_on_error(result)
     }
 
-    pub(crate) fn prepare_support(&self, paths: &[(PathBuf, PathBuf)]) -> anyhow::Result<()> {
+    pub(crate) fn prepare_release_support(
+        &self,
+        paths: &[(PathBuf, PathBuf)],
+        admission: Option<&crate::capsule_record::Admission>,
+    ) -> anyhow::Result<()> {
         // A new root is walked when staging its ledger. Apply the same
         // admission check to individual folders before allocating scratch.
         #[cfg(unix)]
         for (relative, source) in paths {
             if support::is_capsule_folder(relative, source) {
-                elastos_bundle_identity::checked_bundle_within(
+                if let Err(error) = elastos_bundle_identity::checked_bundle_within(
                     source,
                     crate::bundle_admission::BUNDLE_WALK_BUDGET,
-                )?;
+                ) {
+                    support::verify_archive(source, admission, error.into())?;
+                }
             }
         }
-        support::prepare(self, paths)
+        support::prepare(self, paths, admission)
     }
 
     pub(crate) fn verify_support(&self, previous: bool) -> anyhow::Result<()> {
@@ -1382,7 +1388,8 @@ impl InstallTransaction {
             check_file(&file, &temporary, true)?;
             fs::remove_file(&temporary)?;
         }
-        let bytes = serde_json::to_vec_pretty(journal)?;
+        // Keep the full recovery list within the existing reader limit on a full CLI upgrade.
+        let bytes = serde_json::to_vec(journal)?;
         if bytes.len() as u64 > MAX_JOURNAL {
             bail!("installation journal exceeds size limit");
         }

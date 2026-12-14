@@ -1,5 +1,6 @@
 //! Hash-bound support trees share the release journal and its recovery owner.
 use super::*;
+use crate::capsule_record::Admission;
 
 pub(super) const SCRATCH: &str = ".elastos.update-support";
 
@@ -220,7 +221,11 @@ fn remove(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(super) fn prepare(tx: &InstallTransaction, paths: &[(PathBuf, PathBuf)]) -> anyhow::Result<()> {
+pub(super) fn prepare(
+    tx: &InstallTransaction,
+    paths: &[(PathBuf, PathBuf)],
+    _admission: Option<&Admission>,
+) -> anyhow::Result<()> {
     if paths.is_empty() {
         return Ok(());
     }
@@ -239,7 +244,7 @@ pub(super) fn prepare(tx: &InstallTransaction, paths: &[(PathBuf, PathBuf)]) -> 
         );
         #[cfg(unix)]
         if relative == Path::new("capsules") {
-            stage_capsule_records(tx, source)?;
+            stage_capsule_records(tx, source, _admission)?;
         }
         journal.support.push(Entry {
             path: relative.clone(),
@@ -304,14 +309,46 @@ fn record_capsule_folders(tx: &InstallTransaction, entries: &[Entry]) -> anyhow:
 }
 
 #[cfg(unix)]
-fn stage_capsule_records(tx: &InstallTransaction, stage: &Path) -> anyhow::Result<()> {
+pub(super) fn verify_archive(
+    dir: &Path,
+    admission: Option<&Admission>,
+    error: anyhow::Error,
+) -> anyhow::Result<()> {
+    use crate::bundle_admission::{archive_walk_limit, walk_refusal};
+    use elastos_bundle_identity::Refusal;
+    // Only the two size limits can defer to archive identity. Replay the signed
+    // release check, which compares streamed file digests without a folder CID.
+    let Some(pins) = admission.and_then(|a| a.pins.as_deref()) else {
+        return Err(error);
+    };
+    let refusal = error.downcast::<Refusal>()?;
+    if !archive_walk_limit(&walk_refusal(refusal.clone())) {
+        return Err(refusal.into());
+    }
+    let store = dir.ancestors().nth(2).context("missing capsule store")?;
+    let row = pins
+        .resolve_installed_path(store, dir)
+        .context("capsule outside signed destinations")?;
+    futures_lite::future::block_on(crate::setup::judge_installed_closure(store, &row, pins))
+}
+
+#[cfg(unix)]
+fn stage_capsule_records(
+    tx: &InstallTransaction,
+    stage: &Path,
+    admission: Option<&Admission>,
+) -> anyhow::Result<()> {
     let mut rows = BTreeMap::new();
     let root = tx.data_dir.join("capsules");
     for child in fs::read_dir(stage)? {
         let dir = child?.path();
         if dir.join("capsule.json").is_file() {
-            let cid = crate::setup::write_install_record(&dir, &dir)?;
-            rows.insert(root.join(dir.file_name().unwrap()), cid);
+            match crate::setup::write_install_record(&dir, &dir) {
+                Ok(cid) => {
+                    rows.insert(root.join(dir.file_name().unwrap()), cid);
+                }
+                Err(error) => verify_archive(&dir, admission, error)?,
+            }
         }
     }
     let ledger = stage.join(crate::setup::INSTALL_CID_LEDGER);

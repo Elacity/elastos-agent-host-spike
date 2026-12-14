@@ -314,6 +314,33 @@ fn release_platform_for(os: &str, arch: &str) -> &'static str {
     }
 }
 
+// An explicit downgrade preserves a native-only provider paired with a separate,
+// unplanned local capsule. Release-owned capsule metadata never protects a
+// dropped binary from the removal scheduled by the support plan.
+fn filter_rollback_removals(
+    data_dir: &Path,
+    old_components: &[u8],
+    planned: &std::collections::BTreeSet<PathBuf>,
+    paths: &mut Vec<(PathBuf, PathBuf)>,
+) -> anyhow::Result<()> {
+    let old: crate::setup::ComponentsManifest = serde_json::from_slice(old_components)?;
+    paths.retain(|(path, staged)| {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            return true;
+        };
+        let folder = Path::new("capsules").join(name);
+        !staged.as_os_str().is_empty()
+            || path.parent() != Some(Path::new("bin"))
+            || old
+                .external
+                .get(name)
+                .is_none_or(|c| c.capsule_metadata.is_some())
+            || planned.contains(&folder)
+            || !data_dir.join(folder).join("capsule.json").is_file()
+    });
+    Ok(())
+}
+
 pub fn changed_capsule_names(
     old_components: Option<&[u8]>,
     new_components: &[u8],
@@ -1747,13 +1774,7 @@ async fn run_upgrade_with_restart(
         .await?;
         let planned: std::collections::BTreeSet<_> = paths.iter().map(|(p, _)| p.clone()).collect();
         if explicit_rollback {
-            paths.retain(|(path, staged)| {
-                let folder = Path::new("capsules").join(path.file_name().unwrap());
-                !staged.as_os_str().is_empty()
-                    || path.parent() != Some(Path::new("bin"))
-                    || planned.contains(&folder)
-                    || !data_dir.join(folder).join("capsule.json").is_file()
-            });
+            filter_rollback_removals(data_dir, &old_components, &planned, &mut paths)?;
         }
         let cache = data_dir.join("capsules");
         changed
@@ -1796,7 +1817,7 @@ async fn run_upgrade_with_restart(
         )?;
         prepare_release(&transaction, &files)?;
         if !paths.is_empty() {
-            if let Err(error) = transaction.prepare_support(&paths) {
+            if let Err(error) = transaction.prepare_release_support(&paths, Some(&records.next)) {
                 transaction.abort()?;
                 return Err(error);
             }
@@ -1940,7 +1961,7 @@ async fn run_upgrade_with_restart(
             planned_components == old_components && current_plan.same_work(&support_plan),
             "Home's installed support changed while the update was being prepared. Run the update again."
         );
-        Some(
+        Some((
             on_heap(|| {
                 crate::setup::stage_planned_update_support(
                     data_dir,
@@ -1952,7 +1973,8 @@ async fn run_upgrade_with_restart(
                 )
             })
             .await?,
-        )
+            records.next,
+        ))
     } else {
         None
     };
@@ -2016,8 +2038,8 @@ async fn run_upgrade_with_restart(
         repair_version,
     )?;
     prepare_release(&transaction, &files)?;
-    if let Some((_, paths)) = &staged_support {
-        if let Err(error) = transaction.prepare_support(paths) {
+    if let Some(((_, paths), admission)) = &staged_support {
+        if let Err(error) = transaction.prepare_release_support(paths, Some(admission)) {
             transaction.abort()?;
             return Err(error);
         }
@@ -5484,6 +5506,41 @@ mod tests {
             b"owner data"
         );
         assert!(!InstallTransaction::has_pending_recovery(&binary));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_removes_dropped_bin_with_release_metadata() -> anyhow::Result<()> {
+        let components = serde_json::to_vec(&serde_json::json!({
+            "profiles": {}, "external": {"provider":{
+                "platforms": {"*":{"install_path":"bin/provider"}},
+                "capsule_metadata":{"install_path":"capsules/provider","platforms":{}}
+            }}
+        }))?;
+        let (_fixture, data, binary, _) = default_apply_fixture(EMPTY_COMPONENTS);
+        let bin = data.join("bin/provider");
+        std::fs::create_dir_all(data.join("bin"))?;
+        std::fs::write(&bin, b"provider")?;
+        std::fs::create_dir_all(data.join("capsules/provider"))?;
+        std::fs::write(data.join("capsules/provider/capsule.json"), b"metadata")?;
+        let mut paths = vec![(PathBuf::from("bin/provider"), PathBuf::new())];
+        let planned = paths.iter().map(|(path, _)| path.clone()).collect();
+        filter_rollback_removals(&data, &components, &planned, &mut paths)?;
+        let tx = InstallTransaction::acquire(&data, &binary)?;
+        let files = [
+            ReleaseFile::RuntimeBinary,
+            ReleaseFile::Components,
+            ReleaseFile::Sources,
+            ReleaseFile::ReleaseHead,
+            ReleaseFile::ReleaseManifest,
+        ]
+        .map(|id| (id, b"previous".as_slice()));
+        tx.prepare(&files)?;
+        tx.prepare_release_support(&paths, None)?;
+        tx.activate_artifacts_for_support()?;
+        tx.commit_checked(|| Ok(()))?;
+        assert!(!bin.exists());
+        Ok(())
     }
 
     #[cfg(unix)]

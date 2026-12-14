@@ -1342,6 +1342,12 @@ fn cli_resumes_retired_support_cleanup() -> anyhow::Result<()> {
     Ok(())
 }
 
+impl InstallTransaction {
+    fn prepare_support(&self, paths: &[(PathBuf, PathBuf)]) -> anyhow::Result<()> {
+        self.prepare_release_support(paths, None)
+    }
+}
+
 fn stage_test_capsule(stage: &Path, name: &str) -> anyhow::Result<PathBuf> {
     let dir = stage.join(name);
     fs::create_dir_all(&dir)?;
@@ -1470,6 +1476,137 @@ fn cli_committed_downgrade_preserves_pending_capsule_records() -> anyhow::Result
     Ok(())
 }
 
+#[tokio::test]
+async fn cli_stages_verified_large_capsules() -> anyhow::Result<()> {
+    use crate::setup::{self, release_closure_tests::supervisor_manifest};
+    use std::io::Seek;
+    let _heavy = crate::test_support::enter_heavy_test().await;
+    for (whole, mib) in [(true, 65), (false, 45)] {
+        let fixture = RestartFixture::new();
+        let writer = fixture.writer();
+        let archive = setup::tests::pack_manifest(
+            &supervisor_manifest("large", "app"),
+            &[("rootfs.ext4", b"rootfs"), ("data", &vec![0; mib << 20])],
+        );
+        let (home, next, served) = setup::release_closure_tests::signed_closure_with_seed(
+            &[("large".into(), archive)],
+            &[],
+            &[],
+            None,
+        );
+        let bytes = fs::read(home.data.join("components.json"))?;
+        let records = crate::capsule_record::UpdateRecords {
+            installed: None,
+            next,
+        };
+        let fetch: crate::update::FetchFn = Box::new(move |cid| {
+            let bytes = served[&cid].clone();
+            Box::pin(async move { Ok(bytes) })
+        });
+        // Select the optional capsule in the source Home, then exercise both destination layouts.
+        fs::create_dir_all(home.data.join("capsules/large"))?;
+        fs::write(home.data.join("capsules/large/capsule.json"), b"{}")?;
+        let (stage, mut paths) = setup::stage_update_support(
+            &home.data,
+            &bytes,
+            &bytes,
+            &setup::detect_platform(),
+            &records,
+            &fetch,
+            &mut (),
+        )
+        .await?;
+        let dest = fixture.data.join("capsules/large");
+        if whole {
+            paths = vec![("capsules".into(), stage.path().join("capsules"))];
+        } else {
+            fs::create_dir_all(&dest)?;
+            fs::write(dest.join("previous"), b"old")?;
+        }
+        prepare_release(&writer);
+        let payload = stage.path().join("capsules/large/data");
+        let mut file = OpenOptions::new().write(true).open(payload)?;
+        file.write_all(b"x")?;
+        let err = writer
+            .prepare_release_support(&paths, Some(&records.next))
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("installed bytes differ"),
+            "{err:#}"
+        );
+        assert!(!fixture.data.join(support::SCRATCH).exists());
+        file.rewind()?;
+        file.write_all(&[0])?;
+        writer.prepare_release_support(&paths, Some(&records.next))?;
+        writer.activate_artifacts_for_support()?;
+        writer.commit_checked(|| Ok(()))?;
+        assert_eq!(fs::metadata(dest.join("data"))?.len(), (mib as u64) << 20);
+        assert_eq!(setup::recorded_install_cid(&fixture.data, &dest), None);
+        assert!(!setup::install_cid_record(&dest)?.exists());
+        assert_no_transaction_scratch(&writer);
+    }
+    Ok(())
+}
+
+#[test]
+fn cli_full_profile_journal_recovers_offline() -> anyhow::Result<()> {
+    use crate::setup::{resolve_install_path, resolve_platform_info, ComponentsManifest};
+    let manifest: ComponentsManifest =
+        serde_json::from_slice(include_bytes!("../../../../../components.json"))?;
+    let fixture = RestartFixture::new();
+    let writer = fixture.writer();
+    let mut names = vec![PathBuf::from("model-catalog.json")];
+    for profile in ["home", "browser-host"] {
+        for name in &manifest.profiles[profile].components {
+            let component = &manifest.external[name];
+            let Some(info) = resolve_platform_info(component, "linux-arm64") else {
+                continue;
+            };
+            let path = resolve_install_path(component, Some(info)).unwrap();
+            names.push(path.into());
+            if path.starts_with("capsules/") {
+                names.push(Path::new("capsules/.archives").join(sha256(name.as_bytes())));
+            }
+            if info.binary_path.is_some() {
+                names.push(Path::new("bin").join(name));
+            }
+        }
+    }
+    assert!(names.len() >= 69);
+    let stage = fixture.root.path().join("stage");
+    let mut paths = Vec::new();
+    for name in names {
+        let dest = fixture.data.join(&name);
+        fs::create_dir_all(dest.parent().unwrap())?;
+        fs::write(dest, b"old")?;
+        let candidate = stage.join(&name);
+        fs::create_dir_all(candidate.parent().unwrap())?;
+        fs::write(&candidate, b"new")?;
+        paths.push((name, candidate));
+    }
+    prepare_release(&writer);
+    writer.prepare_support(&paths)?;
+    writer.activate_artifacts_for_support()?;
+    let mut journal = writer.read_journal()?.unwrap();
+    assert_eq!(journal.support.len(), paths.len());
+    journal.phase = Phase::Committed;
+    journal.pending_capsule_records = true;
+    let size = serde_json::to_vec(&journal)?.len() as u64;
+    eprintln!(
+        "{} support paths, {size} bytes with pending capsule records",
+        paths.len()
+    );
+    assert!(size <= MAX_JOURNAL);
+    drop(writer);
+    let writer = fixture.writer();
+    writer.recover()?;
+    for (path, _) in paths {
+        assert_eq!(fs::read(fixture.data.join(path))?, b"old");
+    }
+    assert_no_transaction_scratch(&writer);
+    Ok(())
+}
+
 #[test]
 fn cli_refuses_an_existing_capsules_folder_over_the_walk_budget() -> anyhow::Result<()> {
     let fixture = RestartFixture::new();
@@ -1545,6 +1682,7 @@ fn cli_recovers_capsules_after_interrupted_committed_cleanup() -> anyhow::Result
                     ("capsules/probe".into(), probe),
                     ("capsules/big".into(), big),
                 ],
+                None,
             )?;
         }
         let probe = fixture.data.join("capsules/probe");

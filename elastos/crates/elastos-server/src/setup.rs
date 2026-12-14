@@ -6582,7 +6582,7 @@ pub(crate) async fn verify_installed_launch_closure(
 /// publishes nothing. `store` is the data directory whose `capsules/` tree and
 /// archive cache the check reads.
 #[cfg(unix)]
-async fn judge_installed_closure(
+pub(crate) async fn judge_installed_closure(
     store: &Path,
     row: &crate::capsule_record::AdmittedRow,
     pins: &crate::capsule_record::ReleasePins,
