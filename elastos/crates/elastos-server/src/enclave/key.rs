@@ -114,35 +114,20 @@ mod imp {
             Ok(key)
         }
     }
-    /// Stores one drawn byte with `ptr::write` into the locked page, then wipes the draw.
-    fn write_key_byte(dest: *mut u8, index: usize, drawn: &mut u8) {
-        // SAFETY: `fill_os_entropy` calls this with `index < ENCLAVE_KEY_BYTES`
-        // after `generate_with_locker` has locked a page larger than the key.
-        // Adding `index` stays inside that page.
-        let addr = unsafe { dest.add(index) };
-        // SAFETY: `addr` is that page byte. `ptr::write` stores `*drawn` and
-        // does not read the previous contents, initialized or not.
-        unsafe { std::ptr::write(addr, *drawn) };
-        drawn.zeroize();
+    fn draw_os_entropy(dest: &mut [u8]) -> Result<(), EnclaveError> {
+        // `dest` is the buffer `getrandom` fills. The residency test records it.
         #[cfg(test)]
-        note_key_write(addr);
+        note_entropy_dest(dest);
+        getrandom::getrandom(dest)
+            .map_err(|err| EnclaveError::OsCallFailed("getrandom", err.to_string()))
     }
     fn fill_os_entropy(dest: *mut u8) -> Result<(), EnclaveError> {
-        // One stack byte per draw, then `ptr::write` into the locked page.
-        // The draw is wiped before the next byte, so no `[u8; 32]` is built
-        // outside the page. `generate_with_locker` calls this only after `mlock`.
-        #[cfg(test)]
-        clear_key_writes();
-        for index in 0..ENCLAVE_KEY_BYTES {
-            let mut drawn = 0u8;
-            if let Err(err) = getrandom::getrandom(std::slice::from_mut(&mut drawn)) {
-                drawn.zeroize();
-                return Err(EnclaveError::OsCallFailed("getrandom", err.to_string()));
-            }
-            write_key_byte(dest, index, &mut drawn);
-        }
-        // SAFETY: the loop `ptr::write`s every byte of this array before the read.
-        reject_all_zero(unsafe { &*dest.cast::<[u8; ENCLAVE_KEY_BYTES]>() })
+        // SAFETY: `generate_with_locker` calls this only after `mlock` on this
+        // key's private anonymous page. The kernel zero-fills that page, so
+        // this array is initialized and this key owns it alone.
+        let bytes = unsafe { &mut *dest.cast::<[u8; ENCLAVE_KEY_BYTES]>() };
+        draw_os_entropy(bytes)?;
+        reject_all_zero(bytes)
     }
     impl fmt::Debug for EnclaveKey {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -217,20 +202,25 @@ mod imp {
             const { std::cell::Cell::new(None) };
         static LAST_MAPPING: std::cell::Cell<Option<(usize, usize)>> =
             const { std::cell::Cell::new(None) };
-        static KEY_WRITES: std::cell::RefCell<Vec<usize>> =
+        static ENTROPY_BYTES: std::cell::RefCell<Vec<usize>> =
             const { std::cell::RefCell::new(Vec::new()) };
     }
     #[cfg(test)]
-    fn clear_key_writes() {
-        KEY_WRITES.with(|cell| cell.borrow_mut().clear());
+    fn clear_entropy_dest() {
+        ENTROPY_BYTES.with(|cell| cell.borrow_mut().clear());
     }
     #[cfg(test)]
-    fn note_key_write(addr: *mut u8) {
-        KEY_WRITES.with(|cell| cell.borrow_mut().push(addr as usize));
+    fn note_entropy_dest(dest: &[u8]) {
+        let start = dest.as_ptr() as usize;
+        ENTROPY_BYTES.with(|cell| {
+            let mut bytes = cell.borrow_mut();
+            bytes.clear();
+            bytes.extend(start..start + dest.len());
+        });
     }
     #[cfg(test)]
-    fn key_write_addrs() -> Vec<usize> {
-        KEY_WRITES.with(|cell| cell.borrow().clone())
+    fn entropy_byte_addrs() -> Vec<usize> {
+        ENTROPY_BYTES.with(|cell| cell.borrow().clone())
     }
     #[cfg(test)]
     fn remember_mapping(ptr: *mut c_void, len: usize) {
@@ -305,30 +295,31 @@ mod imp {
         fn key_bytes_are_constructed_only_in_the_locked_page() {
             let _g = KEY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             LAST_MAPPING.with(|cell| cell.set(None));
-            clear_key_writes();
+            clear_entropy_dest();
             let key = gen();
-            let writes = key_write_addrs();
+            let entropy = entropy_byte_addrs();
             let (mapped, len) = LAST_MAPPING.with(|cell| cell.get()).expect("mmap recorded");
             assert_eq!(
-                writes.len(),
+                entropy.len(),
                 ENCLAVE_KEY_BYTES,
-                "generator did not record one write per key byte"
+                "entropy destination was not the whole key"
             );
-            let filled = writes[0];
+            let filled = entropy[0];
             assert_eq!(
                 filled, mapped,
-                "key bytes were written outside the locked page"
+                "entropy destination starts outside the locked page"
             );
             assert!(filled + ENCLAVE_KEY_BYTES <= mapped + len);
-            for (offset, addr) in writes.iter().enumerate() {
+            for (offset, addr) in entropy.iter().enumerate() {
                 assert!(
                     *addr >= mapped && *addr < mapped + len,
-                    "generator wrote outside the locked page"
+                    "entropy byte lies outside the locked page"
                 );
                 assert_eq!(*addr, filled + offset);
             }
             key.with_key_bytes(|bytes| {
                 assert_eq!(bytes.as_ptr() as usize, filled);
+                assert_eq!(bytes.len(), entropy.len());
             });
         }
         #[test]
