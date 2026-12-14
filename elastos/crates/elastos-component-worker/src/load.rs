@@ -28,9 +28,9 @@ fn set_stdin_nonblocking_fd() -> i64 {
     unsafe {
         libc::syscall(
             libc::SYS_fcntl,
-            libc::STDIN_FILENO,
-            libc::F_SETFL,
-            libc::O_NONBLOCK,
+            libc::STDIN_FILENO as libc::c_long,
+            libc::F_SETFL as libc::c_long,
+            libc::O_NONBLOCK as libc::c_long,
         ) as i64
     }
 }

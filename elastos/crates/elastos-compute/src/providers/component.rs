@@ -1195,6 +1195,8 @@ impl ComponentProvider {
                 // interrupted receive; the Unix signal handler traps on the
                 // faulting thread instead. Signals-based traps stay on.
                 config.macos_use_mach_ports(false);
+                // Copy static data directly, as in v2. The Linux worker cannot create a memfd.
+                config.memory_init_cow(false);
                 let engine = Engine::new(&config).map_err(|err| err.to_string())?;
                 // The one ticker. A store with no deadline set traps at once,
                 // so a run can never be left without one.
@@ -1257,7 +1259,7 @@ impl ComponentProvider {
             // The worker filter returns EACCES for memfd_create. Wasmtime
             // skips that image only when the call returns ENOSYS, so EACCES
             // fails instantiation and the guest ends trapped before
-            // GuestReady. The v1 engine keeps the default.
+            // GuestReady.
             .memory_init_cow(false)
             .wasm_features(
                 WasmFeatures::THREADS

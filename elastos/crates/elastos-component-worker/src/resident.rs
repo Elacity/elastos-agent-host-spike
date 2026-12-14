@@ -13,7 +13,8 @@ pub(super) fn run(
     let (tx, rx) = std::sync::mpsc::sync_channel(0);
     std::thread::Builder::new().spawn(move || {
         let mut input = std::io::stdin().lock();
-        if matches!(input.read(&mut [0]), Err(e) if e.kind() == io::ErrorKind::WouldBlock) {
+        // read_exact retries Interrupted. Only WouldBlock means Home is still idle.
+        if matches!(input.read_exact(&mut [0]), Err(e) if e.kind() == io::ErrorKind::WouldBlock) {
             let _ = tx.send(());
             let _ = PipeReader {
                 input,
