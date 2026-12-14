@@ -12,6 +12,12 @@ use std::sync::{
 };
 use tokio::sync::{mpsc, oneshot};
 
+/// Admitted bytes that carry this marker sleep for the v2 stop grace after
+/// GuestReady. The confined worker test measures that wait. A normal build
+/// leaves `test-hooks` off, so this scan is absent.
+#[cfg(feature = "test-hooks")]
+pub const STOP_GRACE_MARKER: &[u8] = b"elastos-worker-stop-grace";
+
 fn sealed_state() -> ComponentState {
     let mut state = ComponentState::new(None, String::new(), None);
     state.sealed = true;
@@ -49,6 +55,10 @@ pub fn run_v1(bytes: Vec<u8>, ready: impl FnOnce()) -> io::Result<Outcome> {
 }
 
 pub fn run_v2_guest(bytes: Vec<u8>, ready: impl FnOnce() -> io::Result<()>) -> io::Result<Outcome> {
+    #[cfg(feature = "test-hooks")]
+    let prove_stop_grace = bytes
+        .windows(STOP_GRACE_MARKER.len())
+        .any(|window| window == STOP_GRACE_MARKER);
     let Ok((engine, component)) = ComponentProvider::compile_component(&bytes, true) else {
         if exports_lifecycle(&bytes, false, "elastos:bus/lifecycle@1.0.0") {
             return Err(io::ErrorKind::InvalidData.into());
@@ -122,6 +132,13 @@ pub fn run_v2_guest(bytes: Vec<u8>, ready: impl FnOnce() -> io::Result<()>) -> i
         // The caller owns the locked stdout. Keep run suspended until the flush succeeds.
         if let Ok(flushed) = start.await {
             ready()?;
+            // GuestReady is already flushed. The first sleep lets the test
+            // start its clock. The second sleep is the stop grace, in full.
+            #[cfg(feature = "test-hooks")]
+            if prove_stop_grace {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                std::thread::sleep(super::V2_STOP_GRACE);
+            }
             flushed.send(()).map_err(|_| io::ErrorKind::BrokenPipe)?;
         }
         let result = task.await;

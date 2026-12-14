@@ -14,10 +14,36 @@ const FRAME_TIME: Duration = Duration::from_secs(5);
 pub fn set_stdin_nonblocking() -> io::Result<()> {
     // The launcher gives the worker its own stdin pipe read end. There are no
     // mutable file status flags to preserve on that end.
-    if unsafe { libc::fcntl(libc::STDIN_FILENO, libc::F_SETFL, libc::O_NONBLOCK) } == -1 {
+    if set_stdin_nonblocking_fd() == -1 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn set_stdin_nonblocking_fd() -> i64 {
+    // Musl's fcntl ORs O_LARGEFILE into an F_SETFL argument. The worker
+    // filter admits only descriptor 0, F_SETFL, and O_NONBLOCK. This is
+    // that call, with no extra flag bit.
+    unsafe {
+        libc::syscall(
+            libc::SYS_fcntl,
+            libc::STDIN_FILENO,
+            libc::F_SETFL,
+            libc::O_NONBLOCK,
+        ) as i64
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn set_stdin_nonblocking_fd() -> i64 {
+    unsafe {
+        i64::from(libc::fcntl(
+            libc::STDIN_FILENO,
+            libc::F_SETFL,
+            libc::O_NONBLOCK,
+        ))
+    }
 }
 
 pub fn serve(input: StdinLock<'_>, mut output: impl Write) -> io::Result<()> {

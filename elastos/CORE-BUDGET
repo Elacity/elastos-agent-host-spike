@@ -313,4 +313,9 @@
 # #1961: P2-13 S1 confined key-free worker launch, supervision, and the worker flag in the Linux filter. Measured 17340 -> 17764 (+424) with python3 scripts/core-size.py.
 # #2023: P2-13 S3a worker pipe channel and Linux launcher recovery add 431 lines; main is now 17766. Measured 17766 -> 18197 with python3 scripts/core-size.py.
 # +11: CORE-3 admitted Load lets the Linux worker set only O_NONBLOCK on stdin. Measured 18197 -> 18208 with python3 scripts/core-size.py on the merged tree.
-18208
+# +22: CORE-3 slice 2b round c. The Linux worker filter admits clock_nanosleep
+# only for CLOCK_MONOTONIC and relative flags, so the Wasmtime deadline ticker
+# and the v2 stop grace can sleep. The worker channel can close stdout while
+# stdin stays open, so that grace and the broken-pipe falsifier run under the
+# real fence. Measured 18208 -> 18230 with python3 scripts/core-size.py.
+18230
