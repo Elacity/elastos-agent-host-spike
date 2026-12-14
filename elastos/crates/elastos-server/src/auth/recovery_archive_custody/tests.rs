@@ -9,16 +9,56 @@ fn unlock_home(dir: &Path) -> Result<()> {
     HomeKeyVault::unlock_with_kek(dir, Zeroizing::new(PHRASE.to_owned()))
 }
 
+#[cfg(not(feature = "passphrase-unlock"))]
+#[test]
+fn passphrase_unlock_refuses_before_derivation_without_zeroize() -> Result<()> {
+    struct UnexpectedDerivation;
+    impl HomeKekBackend for UnexpectedDerivation {
+        fn derive_passphrase_kek(self, _: &[u8; 16]) -> Result<Key> {
+            panic!("unlock called the key backend")
+        }
+    }
+
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    let did = elastos_identity::load_or_create_did(dir)?.1;
+    let plain = recovery_archive_key_path(dir)?;
+    let original = load_or_create_recovery_archive_key(dir)?;
+    let error = unlock_home(dir).unwrap_err().to_string();
+    assert!(error.contains("passphrase-unlock") && error.contains("zeroize"));
+    let enc = plain.with_extension("key.enc");
+    assert!(!enc.try_exists()?);
+    assert!(Zeroizing::new(PHRASE.to_owned())
+        .derive_passphrase_kek(&[0; 16])
+        .is_err());
+
+    let envelope = Envelope::wrap((PURPOSE, &did), [5; 16], &Key::new([9; 32]), &original)?;
+    write_secret_json_atomic(&enc, &envelope)?;
+    assert_eq!(
+        HomeKeyVault::unlock_with_kek(dir, UnexpectedDerivation)
+            .unwrap_err()
+            .to_string(),
+        error
+    );
+    assert!(!HomeKeyVault::is_unlocked(dir));
+    assert!(load_or_create_recovery_archive_key(dir).is_err_and(|e| e.is::<HomeLockedError>()));
+    verify_retained_archive_key(&plain, &original)?;
+    Ok(())
+}
+
+#[cfg(feature = "passphrase-unlock")]
 #[test]
 fn repeated_unlock_refuses_missing_envelope_on_fresh_home() -> Result<()> {
     check_missing_envelope(false)
 }
 
+#[cfg(feature = "passphrase-unlock")]
 #[test]
 fn repeated_unlock_refuses_missing_envelope_on_migrated_home() -> Result<()> {
     check_missing_envelope(true)
 }
 
+#[cfg(feature = "passphrase-unlock")]
 fn check_missing_envelope(migrated: bool) -> Result<()> {
     let home = tempfile::tempdir()?;
     let dir = home.path();
@@ -91,6 +131,7 @@ fn secret_key_requires_exact_private_mode() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "passphrase-unlock")]
 #[test]
 fn repair_legacy_mode_before_and_after_wrapping() -> Result<()> {
     let home = tempfile::tempdir()?;
@@ -184,6 +225,7 @@ fn envelope_rejects_each_changed_header_and_fingerprint() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "passphrase-unlock")]
 #[test]
 fn saved_envelope_contains_only_the_wrapped_key_and_metadata() -> Result<()> {
     let home = tempfile::tempdir()?;
@@ -215,6 +257,7 @@ fn saved_envelope_contains_only_the_wrapped_key_and_metadata() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "passphrase-unlock")]
 #[test]
 fn unlocked_attach_uses_the_envelope_and_refuses_its_removal() -> Result<()> {
     let source = tempfile::tempdir()?;
@@ -239,6 +282,7 @@ fn unlocked_attach_uses_the_envelope_and_refuses_its_removal() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "passphrase-unlock")]
 #[test]
 fn object_helper_refuses_vault_unlock_and_public_raw_key() -> Result<()> {
     use std::os::unix::process::CommandExt;

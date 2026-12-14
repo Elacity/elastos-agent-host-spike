@@ -5,14 +5,13 @@ use crate::auth::{
 };
 use crate::auth_state_files::{home_key, home_mutex, HomeMutexes};
 use anyhow::{anyhow, ensure, Result};
-use argon2::{Algorithm, Argon2, Block, Params, Version};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, OnceLock};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 pub(crate) type Key = Zeroizing<[u8; 32]>;
 const SCHEMA: &str = "elastos.home.wrapped-key/v1";
@@ -24,21 +23,30 @@ pub fn probe_platform_kek() -> PlatformKekAvailability {
     PlatformKekAvailability::Unavailable
 }
 
+pub(crate) const PASSPHRASE_UNLOCK_DISABLED: &str =
+    "Home passphrase unlock requires the passphrase-unlock feature (argon2/zeroize)";
+
 pub trait HomeKekBackend {
     fn derive_passphrase_kek(self, salt: &[u8; 16]) -> Result<Key>;
 }
 impl HomeKekBackend for Zeroizing<String> {
+    #[cfg(not(feature = "passphrase-unlock"))]
+    fn derive_passphrase_kek(self, _: &[u8; 16]) -> Result<Key> {
+        anyhow::bail!(PASSPHRASE_UNLOCK_DISABLED)
+    }
+
+    #[cfg(feature = "passphrase-unlock")]
     fn derive_passphrase_kek(self, salt: &[u8; 16]) -> Result<Key> {
+        use argon2::{Algorithm, Argon2, Block, Params, Version};
+
         ensure!(self.chars().count() >= 12, "use at least 12 characters");
         let mut key = Key::default();
         let params = Params::new(19456, 2, 1, Some(32)).expect("fixed v1 parameters");
-        let mut memory = vec![Block::default(); params.block_count()];
+        // Block implements Zeroize only when Argon2 also clears its internal digest.
+        let mut memory = Zeroizing::new(vec![Block::default(); params.block_count()]);
         let kdf = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-        let result =
-            kdf.hash_password_into_with_memory(self.as_bytes(), salt, &mut *key, &mut memory);
-        // Argon2's zeroize feature clears H0. The caller owns the work area.
-        memory.iter_mut().for_each(|block| block.as_mut().zeroize());
-        result.map_err(|_| anyhow!("Home key derivation failed"))?;
+        kdf.hash_password_into_with_memory(self.as_bytes(), salt, &mut *key, &mut memory[..])
+            .map_err(|_| anyhow!("Home key derivation failed"))?;
         Ok(key)
     }
 }

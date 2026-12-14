@@ -920,6 +920,7 @@ jobs:
           set -euo pipefail
           if [ -n "${CI_COMPILE_CGROUP:-}" ]; then echo $$ | sudo tee "$CI_COMPILE_CGROUP/cgroup.procs" >/dev/null; fi
           for name in \
+            auth::recovery_archive_custody::tests::passphrase_unlock_refuses_before_derivation_without_zeroize \
             protected_content_runtime::custody::custody_adapters_require_product_bundle \
             protected_content_runtime::custody::custody_state_listing_requires_product_bundle_when_base_exists \
             protected_content_runtime::custody::custody_boot_without_protected_content_skips_optional_provider \

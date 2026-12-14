@@ -75,6 +75,10 @@ pub fn load_or_create_recovery_archive_key(dir: &Path) -> Result<Key> {
 
 pub(crate) fn unlock(dir: &Path, backend: impl HomeKekBackend) -> Result<(HomeKeyVault, File)> {
     ensure!(!object_helper_process(), "only Runtime can unlock Home");
+    ensure!(
+        cfg!(feature = "passphrase-unlock"),
+        PASSPHRASE_UNLOCK_DISABLED
+    );
     let did = elastos_identity::load_existing_did(dir)?.1;
     let path = recovery_archive_key_path(dir)?;
     let guard = lock_directory(dir, &path)?;
@@ -120,6 +124,7 @@ fn locked_archive_refuses_attach_without_creating_plaintext() -> anyhow::Result<
 }
 
 #[cfg(test)]
+#[cfg(feature = "passphrase-unlock")]
 #[test]
 fn archive_migration_and_crash_recovery() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -179,6 +184,7 @@ fn archive_migration_and_crash_recovery() -> Result<()> {
 }
 
 #[cfg(test)]
+#[cfg(feature = "passphrase-unlock")]
 #[test]
 fn wrong_passphrase_keeps_the_unlocked_vault() -> Result<()> {
     let home = tempfile::tempdir()?;
@@ -195,6 +201,7 @@ fn wrong_passphrase_keeps_the_unlocked_vault() -> Result<()> {
 }
 
 #[cfg(test)]
+#[cfg(feature = "passphrase-unlock")]
 #[test]
 fn pending_vault_keeps_directory_locked_until_publication() -> Result<()> {
     let home = tempfile::tempdir()?;
@@ -212,6 +219,7 @@ fn pending_vault_keeps_directory_locked_until_publication() -> Result<()> {
 }
 
 #[cfg(test)]
+#[cfg(feature = "passphrase-unlock")]
 #[test]
 fn object_helper_reads_retained_archive_key() -> Result<()> {
     use std::os::unix::process::CommandExt;
