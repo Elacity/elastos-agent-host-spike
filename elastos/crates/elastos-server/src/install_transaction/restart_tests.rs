@@ -1239,23 +1239,21 @@ fn cli_support_checks_migration_commit_and_interrupted_cleanup() -> anyhow::Resu
     for step in ["migration", "commit", "cleanup", "missing", "damaged"] {
         let fixture = RestartFixture::new();
         let writer = fixture.writer();
-        let relative = PathBuf::from("bin/provider");
-        let live = fixture.data.join(&relative);
+        let live = fixture.data.join("bin/provider");
         let candidate = fixture.root.path().join("candidate");
         fs::create_dir(live.parent().unwrap())?;
         write_new(&live, b"old", 0o755)?;
         write_new(&candidate, b"new", 0o755)?;
         prepare_release(&writer);
-        writer.prepare_support(&[(relative, candidate)])?;
+        writer.prepare_support(&[("bin/provider".into(), candidate)])?;
         let activation = writer.activate_artifacts_for_support()?;
         let scratch = fixture.data.join(support::SCRATCH);
         let parked = scratch.join("restore-0");
         match step {
             "migration" => {
                 fs::write(&live, b"changed")?;
-                assert!(activation
-                    .authorize_principal_root_migration(&fixture.data)
-                    .is_err());
+                let result = activation.authorize_principal_root_migration(&fixture.data);
+                assert!(result.is_err());
                 fs::write(&live, b"new")?;
             }
             "commit" => {
@@ -1291,25 +1289,40 @@ fn cli_support_checks_migration_commit_and_interrupted_cleanup() -> anyhow::Resu
 
 #[test]
 fn cli_recovers_capsules_after_interrupted_committed_cleanup() -> anyhow::Result<()> {
-    let fixture = RestartFixture::new();
-    let writer = prepared_capsules(&fixture);
-    let probe = fixture.data.join("capsules/probe");
-    writer.activate_artifacts_for_support()?;
-    let cid = crate::stage_cmd::bundle_cid(&probe).unwrap();
-    // Stop cleanup after the committed journal is durable.
-    let scratch = fixture.data.join(support::SCRATCH);
-    let interrupt = || Ok(fs::write(scratch.join("foreign"), b"stop")?);
-    assert!(writer.commit_checked(interrupt).is_err());
-    assert_eq!(writer.read_journal()?.unwrap().phase, Phase::Committed);
-    fs::remove_dir_all(scratch)?;
-    drop(writer);
-    let writer = fixture.writer();
-    writer.recover()?;
-    writer.recover()?;
-    fixture.assert_release(&writer, false);
-    assert_no_transaction_scratch(&writer);
-    let recorded = crate::setup::recorded_install_cid(&fixture.data, &probe);
-    assert_eq!(recorded, Some(cid));
+    for (whole, after_cleanup) in [(true, false), (true, true), (false, true)] {
+        let fixture = RestartFixture::new();
+        let writer = fixture.writer();
+        let stage = fixture.root.path().join("stage");
+        fs::create_dir_all(stage.join("probe"))?;
+        let manifest = br#"{"schema":"elastos.capsule/v1","version":"0.1.0","name":"probe","role":"app","type":"wasm","entrypoint":"probe.wasm"}"#;
+        write_new(&stage.join("probe/capsule.json"), manifest, 0o644)?;
+        write_new(&stage.join("probe/probe.wasm"), b"\0asm\x01", 0o644)?;
+        prepare_release(&writer);
+        let path = if whole { "capsules" } else { "capsules/probe" };
+        let source = if whole { stage } else { stage.join("probe") };
+        writer.prepare_support(&[(path.into(), source)])?;
+        let probe = fixture.data.join("capsules/probe");
+        writer.activate_artifacts_for_support()?;
+        let cid = crate::stage_cmd::bundle_cid(&probe).unwrap();
+        let scratch = fixture.data.join(support::SCRATCH);
+        let interrupt = || Ok(fs::write(scratch.join("foreign"), b"stop")?);
+        assert!(writer.commit_checked(interrupt).is_err());
+        let journal = writer.read_journal()?.unwrap();
+        assert_eq!(journal.phase, Phase::Committed);
+        fs::remove_dir_all(scratch)?;
+        if after_cleanup {
+            writer.cleanup(&journal)?;
+            assert!(!writer.journal_path().exists());
+        }
+        drop(writer);
+        let writer = fixture.writer();
+        writer.recover()?;
+        writer.recover()?;
+        fixture.assert_release(&writer, false);
+        assert_no_transaction_scratch(&writer);
+        let recorded = crate::setup::recorded_install_cid(&fixture.data, &probe);
+        assert_eq!(recorded, Some(cid));
+    }
     Ok(())
 }
 
@@ -1436,7 +1449,10 @@ fn staged_support_recovers_interrupted_activation_and_preserves_owner_data() {
 /// A support folder that is a component capsule keeps the Home's record of
 /// the walk CID of the bytes the transaction verified, so a start after the
 /// update reads an accepted folder.
-fn prepared_capsules(fixture: &RestartFixture) -> InstallTransaction {
+#[test]
+fn finished_restart_records_support_capsule_folders() {
+    let fixture = RestartFixture::new();
+    let destination = fixture.data.join("capsules/probe");
     let manifest = br#"{"schema":"elastos.capsule/v1","version":"0.1.0","name":"probe","role":"app","type":"wasm","entrypoint":"probe.wasm"}"#;
     let candidate = fixture.root.path().join("candidate-probe");
     fs::create_dir_all(candidate.join("probe")).unwrap();
@@ -1447,14 +1463,6 @@ fn prepared_capsules(fixture: &RestartFixture) -> InstallTransaction {
     writer
         .prepare_support(&[(PathBuf::from("capsules"), candidate)])
         .unwrap();
-    writer
-}
-
-#[test]
-fn finished_restart_records_support_capsule_folders() {
-    let fixture = RestartFixture::new();
-    let destination = fixture.data.join("capsules/probe");
-    let writer = prepared_capsules(&fixture);
     writer.prepare_restart(restart_plan()).unwrap();
     writer.commit_checked(|| Ok(())).unwrap();
     let candidate_start = started(&writer, false);

@@ -237,6 +237,9 @@ pub(super) fn prepare(tx: &InstallTransaction, paths: &[(PathBuf, PathBuf)]) -> 
                 || source.is_dir(),
             "new support root must be a directory"
         );
+        if relative == Path::new("capsules") {
+            stage_capsule_records(tx, source)?;
+        }
         journal.support.push(Entry {
             path: relative.clone(),
             original: state(&tx.data_dir.join(relative))?,
@@ -280,22 +283,24 @@ pub(super) fn require_original(tx: &InstallTransaction, entries: &[Entry]) -> an
     require_installed(tx, entries, true)
 }
 
-/// Each support folder that is a component capsule keeps the Home's record of
-/// the walk CID of the bytes now at its path, so a start reads an accepted
-/// folder. A support path that is not a capsule folder keeps no record.
-pub(super) fn record_capsule_folders(tx: &InstallTransaction, entries: &[Entry]) {
-    for entry in entries {
-        let dest = tx.data_dir.join(&entry.path);
-        if entry.path == Path::new("capsules") {
-            if let Ok(children) = fs::read_dir(dest) {
-                for child in children.flatten() {
-                    crate::setup::record_installed_capsule_folder(&tx.data_dir, &child.path());
-                }
-            }
-        } else {
-            crate::setup::record_installed_capsule_folder(&tx.data_dir, &dest);
+// A first install hashes the entire private stage, including the final Home paths.
+fn stage_capsule_records(tx: &InstallTransaction, stage: &Path) -> anyhow::Result<()> {
+    use crate::{bundle_admission::BUNDLE_WALK_BUDGET, setup::install_cid_record};
+    let mut rows = BTreeMap::new();
+    let root = tx.data_dir.join("capsules");
+    for child in fs::read_dir(stage)? {
+        let child = child?;
+        let dir = child.path();
+        if dir.join("capsule.json").is_file() {
+            let bundle = elastos_bundle_identity::checked_bundle_within(&dir, BUNDLE_WALK_BUDGET)?;
+            let cid = bundle.cid().to_string();
+            let record = install_cid_record(&dir)?;
+            write_new(&record, format!("{cid}\n").as_bytes(), 0o600)?;
+            rows.insert(root.join(child.file_name()), cid);
         }
     }
+    let ledger = stage.join(crate::setup::INSTALL_CID_LEDGER);
+    write_new(&ledger, &serde_json::to_vec_pretty(&rows)?, 0o600)
 }
 
 pub(super) fn require_installed(
@@ -344,8 +349,7 @@ pub(super) fn validate_scratch(tx: &InstallTransaction, journal: &Journal) -> an
                 {
                     // An interrupted copy has no activation authority.
                     if journal.phase != Phase::Staging {
-                        // A live handle can change the parked original. Only
-                        // an intact independent snapshot permits that drift.
+                        // A late write to the parked original requires an intact snapshot.
                         let parked = !candidate
                             && entry.original.is_some()
                             && journal.phase != Phase::Prepared
@@ -394,10 +398,7 @@ pub(super) fn activate(tx: &InstallTransaction, entries: &[Entry]) -> anyhow::Re
             fs::rename(&destination, &previous)?;
             sync_directory(destination.parent().unwrap())?;
             sync_directory(previous.parent().unwrap())?;
-            anyhow::ensure!(
-                state(&previous)? == entry.original,
-                "release support changed during activation"
-            );
+            anyhow::ensure!(state(&previous)? == entry.original, "support changed");
         }
         if entry.candidate.is_some() {
             let prepared = delivery(tx, index, true);
@@ -545,16 +546,19 @@ pub(super) fn restore(tx: &InstallTransaction, entries: &[Entry]) -> anyhow::Res
             remove(&destination)?;
             if entry.original.is_some() {
                 let prepared = delivery(tx, index, false);
-                if state(&prepared)? == entry.original {
-                    fs::rename(&prepared, &destination)?;
-                }
-                // Recheck after rename in case an open handle wrote during it.
+                // Preserve compatibility with journals made before delivery copies.
+                fs::rename(
+                    if state(&prepared)? == entry.original {
+                        prepared
+                    } else {
+                        remove(&prepared)?;
+                        recorded.clone()
+                    },
+                    &destination,
+                )?;
+                // An open handle can still change the parked file during rename.
                 if state(&destination)? != entry.original {
-                    anyhow::ensure!(
-                        state(&recorded)? == entry.original,
-                        "release support rollback changed"
-                    );
-                    remove(&prepared)?;
+                    anyhow::ensure!(state(&recorded)? == entry.original, "rollback changed");
                     remove(&destination)?;
                     fs::rename(&recorded, &destination)?;
                 }
@@ -629,6 +633,25 @@ pub(super) fn repair_installed(
 
 pub(super) fn cleanup(tx: &InstallTransaction, journal: &Journal) -> anyhow::Result<()> {
     validate_scratch(tx, journal)?;
-    remove(&tx.data_dir.join(SCRATCH))?;
+    let mut scratch = tx.data_dir.join(SCRATCH);
+    let final_release = journal.phase == Phase::Committed || journal.restart.is_some();
+    if final_release && !journal.support.is_empty() {
+        for entry in &journal.support {
+            let dir = tx.data_dir.join(&entry.path);
+            if dir.join("capsule.json").is_file() {
+                crate::setup::write_install_cid(&tx.data_dir, &dir, &dir)?;
+            }
+        }
+        // Retire the verified tree atomically before recursive deletion can interrupt it.
+        let id = &journal.transaction_id;
+        let retired = tx.data_dir.join(format!("{SCRATCH}.{id}"));
+        if scratch.exists() {
+            anyhow::ensure!(!retired.try_exists()?, "cleanup path occupied");
+            fs::rename(&scratch, &retired)?;
+            sync_directory(&tx.data_dir)?;
+        }
+        scratch = retired;
+    }
+    remove(&scratch)?;
     sync_directory(&tx.data_dir)
 }

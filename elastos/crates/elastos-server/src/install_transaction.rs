@@ -670,7 +670,6 @@ impl InstallTransaction {
                 }
             }
             support::require_installed(self, &journal.support, false)?;
-            return self.finish_release(&journal);
         } else {
             // Validate the complete restore plan before changing a release file.
             for entry in &journal.entries {
@@ -1137,17 +1136,10 @@ impl InstallTransaction {
             )?;
         }
         support::require_installed(self, &journal.support, previous)?;
-        self.finish_release(&journal)
+        self.cleanup(&journal)
     }
 
-    fn finish_release(&self, journal: &Journal) -> anyhow::Result<()> {
-        // CID records can change a journaled directory. Retire its hash first.
-        self.cleanup(journal)?;
-        support::record_capsule_folders(self, &journal.support);
-        Ok(())
-    }
-
-    /// The CLI activates verified support with the binary and components before migration.
+    /// Normal setup needs the admitted candidate components while it refreshes support.
     /// Keep original backups and the committing journal until the final metadata save.
     pub(crate) fn activate_artifacts_for_support(&self) -> anyhow::Result<SupportActivation<'_>> {
         let mut journal = self
@@ -1269,7 +1261,7 @@ impl InstallTransaction {
         if journal.restart.is_some() {
             Ok(())
         } else {
-            self.finish_release(&journal)
+            self.cleanup(&journal)
         }
     }
 

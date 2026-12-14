@@ -1716,7 +1716,7 @@ async fn run_upgrade_with_restart(
     }
 
     if apply_mode == ApplyMode::Normal {
-        // 10. Plan and stage the entire CLI update under the installation writer.
+        // 10. Atomic replace binary
         let bin_path = if source.install_path.is_empty() {
             default_install_path()
         } else {
@@ -1770,8 +1770,7 @@ async fn run_upgrade_with_restart(
             )
         })
         .await?;
-        // Keep a native companion only when its installed metadata stays
-        // outside the Undo plan. Journal all other removals with their trees.
+        // Undo keeps native companions whose capsule metadata stays installed.
         if explicit_rollback {
             let planned: std::collections::BTreeSet<_> =
                 paths.iter().map(|(p, _)| p.clone()).collect();
@@ -1824,9 +1823,11 @@ async fn run_upgrade_with_restart(
             repair_version,
         )?;
         prepare_release(&transaction, &files)?;
-        if let Err(error) = transaction.prepare_support(&paths) {
-            transaction.abort()?;
-            return Err(error);
+        if !paths.is_empty() {
+            if let Err(error) = transaction.prepare_support(&paths) {
+                transaction.abort()?;
+                return Err(error);
+            }
         }
         drop(stage);
         let activation = transaction.activate_artifacts_for_support()?;
@@ -1879,11 +1880,9 @@ async fn run_upgrade_with_restart(
         if changed_capsules.is_empty() {
             println!("  Capsule cache unchanged");
         } else {
-            println!(
-                "  Updated {} cached capsule(s): {}",
-                changed_capsules.len(),
-                changed_capsules.join(", ")
-            );
+            let names = changed_capsules.join(", ");
+            let count = changed_capsules.len();
+            println!("  Updated {count} cached capsule(s): {names}");
         }
 
         println!();
@@ -3920,7 +3919,6 @@ mod tests {
             (binary_cid, executable.to_vec()),
             (components_cid, components.to_vec()),
         ]);
-        // The staged updater uses the same CID source for support and release files.
         let _ = crate::setup::release_closure_tests::transport::FILES
             .try_with(|files| artifacts.extend(files.clone()));
         artifacts.extend(support);
@@ -6155,12 +6153,10 @@ mod tests {
         let previous = components(b"old provider", &old);
         let next = components(b"new provider", &new);
         let (_fixture, data, binary, _) = default_apply_fixture(EMPTY_COMPONENTS);
-        let mut served = std::collections::HashMap::from([
-            (raw_cid(&old), old),
-            (raw_cid(&new), new),
-            (raw_cid(b"old provider"), b"old provider".to_vec()),
-            (raw_cid(b"new provider"), b"new provider".to_vec()),
-        ]);
+        let mut served = std::collections::HashMap::new();
+        for bytes in [old, new, b"old provider".to_vec(), b"new provider".to_vec()] {
+            served.insert(raw_cid(&bytes), bytes);
+        }
         let executable = |version: &str| format!("#!/bin/sh\nprintf 'elastos {version}\\n'\n");
         let mut publish = |version: &str, manifest: &[u8]| {
             let (_root, dir, bin, mut source) = default_apply_fixture(manifest);
@@ -6177,10 +6173,9 @@ mod tests {
         let older = publish("0.7.0", EMPTY_COMPONENTS);
         let fetches = std::sync::Arc::new(AtomicUsize::new(0));
         let calls = fetches.clone();
-        let artifacts = served.clone();
         let fetch: FetchFn = Box::new(move |cid| {
             calls.fetch_add(1, Ordering::SeqCst);
-            let bytes = artifacts[&cid].clone();
+            let bytes = FILES.with(|files| files[&cid].clone());
             Box::pin(async move { Ok(bytes) })
         });
         let apply = |head, undo| {
@@ -6192,34 +6187,21 @@ mod tests {
         apply(Some(installed), false).await?;
         let provider = data.join("bin/did-provider");
         let bundle = data.join("capsules/system");
-        assert_eq!(
-            crate::setup::recorded_install_cid(&data, &bundle),
-            Some(crate::stage_cmd::bundle_cid(&bundle).unwrap())
-        );
-        let snapshot = || {
-            let mut files = release_files(&data, &binary);
-            files.push((provider.clone(), fs::read(&provider).unwrap()));
-            for (path, (_, bytes)) in installer::files(&bundle, false) {
-                files.push((path, bytes));
-            }
-            files
-                .into_iter()
-                .map(|(path, bytes)| (path, Sha256::digest(bytes)))
-                .collect::<Vec<_>>()
-        };
+        let cid = crate::stage_cmd::bundle_cid(&bundle).unwrap();
+        let recorded = crate::setup::recorded_install_cid(&data, &bundle);
+        assert_eq!(recorded, Some(cid));
+        let capsule = || installer::files(&bundle, false);
+        let support = || (fs::read(&provider).unwrap(), capsule());
+        let snapshot = || (release_files(&data, &binary), support());
         let before = snapshot();
         let auth = crate::auth::auth_state_path(&data)?;
         fs::create_dir_all(auth.parent().unwrap())?;
         fs::write(&auth, b"invalid owner state")?;
         let update = || apply(Some(upgrade.clone()), false);
-        let error = update().await.unwrap_err();
-        assert!(
-            format!("{error:#}").contains("original release files restored"),
-            "{error:#}"
-        );
+        let error = format!("{:#}", update().await.unwrap_err());
+        assert!(error.contains("original release files restored"), "{error}");
         assert_eq!(snapshot(), before);
-        // Hold the host lock so the update yields after activation. Dropping
-        // the future leaves a committing journal for a fresh offline writer.
+        // Suspend after activation, then drop the update as if its process exited.
         let host = crate::host_lock::acquire_host_process_lock(&data, "fixture", "online")?;
         let original = fs::File::open(&bundle)?;
         let mut held = fs::File::options().write(true).open(&provider)?;
@@ -6244,7 +6226,6 @@ mod tests {
         })?;
         assert_eq!(fetches.load(Ordering::SeqCst), requests);
         assert_eq!(snapshot(), before);
-        // Activation moves the complete directory aside in one rename.
         assert_eq!(original.metadata()?.ino(), fs::metadata(&bundle)?.ino());
         assert!(!InstallTransaction::has_pending_recovery(&binary));
 
