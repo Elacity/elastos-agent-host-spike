@@ -6,6 +6,8 @@ pub const ENCLAVE_LOCK_FILE_NAME: &str = ".enclave-live.lock";
 pub const MAX_ENCLAVE_DIR_DEPTH: usize = 8;
 pub const MAX_ENCLAVE_PATH_BYTES: usize = 512;
 pub const MAX_ENCLAVE_FILE_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_ENCLAVE_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_ENCLAVE_FILES: usize = 4096;
 pub const MAX_ENCLAVE_WRITES: u64 = 1 << 32;
 const TEMP_PREFIX: &str = ".tmp-";
 
@@ -47,11 +49,14 @@ mod imp {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use aes_gcm::aead::{Aead as _, Payload};
-    use aes_gcm::{Aes256Gcm, KeyInit as _, Nonce};
+    use aes_gcm::{Aes256Gcm, Key as AesKey, KeyInit as _, Nonce};
     use elastos_common::require_free_space;
-    use zeroize::Zeroizing;
+    use zeroize::{Zeroize as _, Zeroizing};
 
-    use super::{EnclaveRelPath as Rel, MAX_ENCLAVE_FILE_BYTES, MAX_ENCLAVE_WRITES};
+    use super::{
+        EnclaveRelPath as Rel, MAX_ENCLAVE_FILES, MAX_ENCLAVE_FILE_BYTES, MAX_ENCLAVE_TOTAL_BYTES,
+        MAX_ENCLAVE_WRITES,
+    };
     use crate::enclave::{EnclaveError as E, EnclaveId as Id, EnclaveKey as Key};
 
     type Res<T> = Result<T, E>;
@@ -66,6 +71,8 @@ mod imp {
         fd: OwnedFd,
         salt: [u8; 4],
         seq: AtomicU64,
+        file_cap: usize,
+        byte_cap: u64,
     }
     impl EnclaveStore {
         pub fn open(enclave_id: Id, slot_dir: &Path) -> Res<Self> {
@@ -78,6 +85,8 @@ mod imp {
                 fd,
                 salt,
                 seq: AtomicU64::new(0),
+                file_cap: MAX_ENCLAVE_FILES,
+                byte_cap: MAX_ENCLAVE_TOTAL_BYTES,
             })
         }
         pub fn write_file(&self, key: &Key, path: &Rel, pt: &[u8]) -> Res<()> {
@@ -85,7 +94,7 @@ mod imp {
         }
         fn write_at(&self, key: &Key, path: &Rel, pt: &[u8], avail: Option<u128>) -> Res<()> {
             if pt.len() > MAX_ENCLAVE_FILE_BYTES {
-                return Err(E::LimitExceeded("file exceeds max size".into()));
+                return Err(E::LimitExceeded("write exceeds max file size".into()));
             }
             let free = match avail {
                 Some(n) => n,
@@ -111,13 +120,15 @@ mod imp {
             let mut nonce = [0u8; 12];
             nonce[..4].copy_from_slice(&self.salt);
             nonce[4..].copy_from_slice(&seq.to_be_bytes());
-            let ct = aead(&self.id, key, path, &nonce, pt, true)?;
+            let ct = self.aead(key, path, &nonce, pt, true)?;
             let env = [MAGIC.as_slice(), &[1u8][..], &nonce[..], ct.as_slice()].concat();
             let (p, lf) = parent_of(&self.fd, path, true)?.ok_or(E::NotFound)?;
             let dir = p.as_ref().unwrap_or(&self.fd).as_raw_fd();
             if let Some(st) = stat_fd(dir, Some(&lf))? {
                 reg_size(&st)?;
             }
+            let env_len = (HDR + pt.len() + TAG) as u64;
+            self.enforce_quota(dir, &lf, env_len)?;
             let tmp = format!("{}{}", super::TEMP_PREFIX, hex::encode(nonce));
             let tmp = cstr(tmp.as_bytes())?;
             let fl =
@@ -151,20 +162,76 @@ mod imp {
             let sz = usize::try_from(reg_size(&st)?)
                 .ok()
                 .filter(|&n| n <= MAX_ENV)
-                .ok_or_else(|| E::LimitExceeded("file exceeds max size".into()))?;
+                .ok_or_else(|| E::LimitExceeded("read exceeds max file size".into()))?;
             let mut raw = Vec::with_capacity(sz);
             File::from(fd)
                 .take((MAX_ENV + 1) as u64)
                 .read_to_end(&mut raw)
                 .map_err(|e| E::OsCallFailed("read", e.to_string()))?;
             if raw.len() > MAX_ENV {
-                return Err(E::LimitExceeded("file exceeds max size".into()));
+                return Err(E::LimitExceeded("read exceeds max file size".into()));
             }
             if raw.len() < HDR + TAG || raw[..8] != MAGIC || raw[8] != 1 {
                 return Err(E::AuthenticationFailed);
             }
-            let pt = aead(&self.id, key, path, &raw[9..HDR], &raw[HDR..], false)?;
+            let pt = self.aead(key, path, &raw[9..HDR], &raw[HDR..], false)?;
             Ok(Zeroizing::new(pt))
+        }
+        pub fn remove_file(&self, path: &Rel) -> Res<()> {
+            let (p, leaf) = parent_of(&self.fd, path, false)?.ok_or(E::NotFound)?;
+            let dir = p.as_ref().unwrap_or(&self.fd).as_raw_fd();
+            let st = stat_fd(dir, Some(&leaf))?.ok_or(E::NotFound)?;
+            reg_size(&st)?;
+            // SAFETY: `dir` is a live directory fd and `leaf` is NUL-terminated.
+            if unsafe { libc::unlinkat(dir, leaf.as_ptr(), 0) } != 0 {
+                return Err(os("unlinkat"));
+            }
+            fsync_fd(dir)
+        }
+        pub fn list_files(&self) -> Res<Vec<Rel>> {
+            let mut out = Vec::new();
+            walk(self.fd.as_raw_fd(), 0, "", &mut |rel, _| {
+                out.push(Rel::parse(rel)?);
+                Ok(())
+            })?;
+            out.sort();
+            Ok(out)
+        }
+        fn aead(&self, key: &Key, path: &Rel, nonce: &[u8], msg: &[u8], enc: bool) -> Res<Vec<u8>> {
+            let kid = key.key_id();
+            let aad = format!(
+                "elastos.enclave.file.v1\0{}\0{}\0{}",
+                self.id.as_str(),
+                kid.as_str(),
+                path.as_str()
+            );
+            key.with_locked_page(|k, page, len| seal(k, page, len, aad.as_bytes(), nonce, msg, enc))
+        }
+        fn enforce_quota(&self, dir: RawFd, leaf: &CStr, env_len: u64) -> Res<()> {
+            let (mut files, mut bytes) = (0usize, 0u64);
+            walk(self.fd.as_raw_fd(), 0, "", &mut |_, st| {
+                files += 1;
+                bytes = bytes.saturating_add(u64::try_from(st.st_size).unwrap_or(u64::MAX));
+                Ok(())
+            })?;
+            if let Some(st) = stat_fd(dir, Some(leaf))? {
+                if (st.st_mode & libc::S_IFMT) == libc::S_IFREG {
+                    let old = u64::try_from(st.st_size).unwrap_or(0);
+                    bytes = bytes.saturating_sub(old);
+                } else {
+                    files += 1;
+                }
+            } else {
+                files += 1;
+            }
+            bytes = bytes.saturating_add(env_len);
+            if files > self.file_cap {
+                return Err(E::LimitExceeded("write exceeds max file count".into()));
+            }
+            if bytes > self.byte_cap {
+                return Err(E::LimitExceeded("write exceeds max total bytes".into()));
+            }
+            Ok(())
         }
     }
     impl fmt::Debug for EnclaveStore {
@@ -175,19 +242,127 @@ mod imp {
         }
     }
 
-    fn aead(eid: &Id, key: &Key, path: &Rel, nonce: &[u8], msg: &[u8], e: bool) -> Res<Vec<u8>> {
-        let (kid, rel) = (key.key_id(), path.as_str());
-        let aad = format!("elastos.enclave.file.v1\0{eid}\0{kid}\0{rel}");
-        let p = Payload {
-            msg,
-            aad: aad.as_bytes(),
+    fn seal(
+        k: &[u8; 32],
+        page: *mut u8,
+        page_len: usize,
+        aad: &[u8],
+        nonce: &[u8],
+        msg: &[u8],
+        enc: bool,
+    ) -> Res<Vec<u8>> {
+        let size = std::mem::size_of::<Aes256Gcm>();
+        let addr = (page as usize).saturating_add(Key::cipher_off());
+        if addr + size > (page as usize).saturating_add(page_len) {
+            return Err(E::OsCallFailed("cipher-slot", "page too small".into()));
+        }
+        let slot = addr as *mut Aes256Gcm;
+        // SAFETY: `slot` is aligned, inside the key's locked page, and past the hasher slot.
+        unsafe { std::ptr::write(slot, Aes256Gcm::new(AesKey::<Aes256Gcm>::from_slice(k))) };
+        #[cfg(test)]
+        LAST_CIPHER.with(|cell| cell.set(Some((slot as usize, page as usize, page_len))));
+        let n = Nonce::from_slice(nonce);
+        let out = {
+            // SAFETY: `slot` holds the cipher written above for this call only.
+            let cipher = unsafe { &*slot };
+            let p = Payload { msg, aad };
+            if enc {
+                cipher.encrypt(n, p)
+            } else {
+                cipher.decrypt(n, p)
+            }
         };
-        key.with_key_bytes(|k| {
-            let c = Aes256Gcm::new_from_slice(k).map_err(|_| E::AuthenticationFailed)?;
-            let n = Nonce::from_slice(nonce);
-            let out = if e { c.encrypt(n, p) } else { c.decrypt(n, p) };
-            out.map_err(|_| E::AuthenticationFailed)
-        })
+        // SAFETY: the borrow ended. Drop the cipher, then wipe its bytes in the locked page.
+        unsafe {
+            std::ptr::drop_in_place(slot);
+            std::slice::from_raw_parts_mut(slot.cast::<u8>(), size).zeroize();
+        }
+        out.map_err(|_| E::AuthenticationFailed)
+    }
+    fn names(dir: RawFd) -> Res<Vec<CString>> {
+        // SAFETY: `dup` of a live directory descriptor.
+        let fd = unsafe { libc::dup(dir) };
+        if fd < 0 {
+            return Err(os("dup"));
+        }
+        // SAFETY: `fdopendir` consumes `fd`.
+        let dp = unsafe { libc::fdopendir(fd) };
+        if dp.is_null() {
+            // SAFETY: `fdopendir` failed, so `fd` is still open.
+            unsafe { libc::close(fd) };
+            return Err(os("fdopendir"));
+        }
+        // SAFETY: `dp` is a live DIR. Rewind it to the first entry.
+        unsafe { libc::rewinddir(dp) };
+        let mut out = Vec::new();
+        loop {
+            clear_errno();
+            // SAFETY: `dp` is a live DIR from `fdopendir`.
+            let ent = unsafe { libc::readdir(dp) };
+            if ent.is_null() {
+                let err = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                // SAFETY: `dp` is a live DIR.
+                unsafe { libc::closedir(dp) };
+                if err != 0 {
+                    return Err(E::OsCallFailed("readdir", format!("errno {err}")));
+                }
+                return Ok(out);
+            }
+            // SAFETY: `d_name` is a NUL-terminated name in this entry.
+            let name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
+            let bytes = name.to_bytes();
+            if bytes != b"." && bytes != b".." {
+                out.push(name.to_owned());
+            }
+        }
+    }
+    fn walk(
+        dir: RawFd,
+        depth: usize,
+        prefix: &str,
+        f: &mut dyn FnMut(&str, &libc::stat) -> Res<()>,
+    ) -> Res<()> {
+        for name in names(dir)? {
+            let label = std::str::from_utf8(name.to_bytes()).map_err(|_| E::InvalidPath)?;
+            if label.starts_with(super::TEMP_PREFIX) || label == super::ENCLAVE_LOCK_FILE_NAME {
+                continue;
+            }
+            let st = stat_fd(dir, Some(&name))?.ok_or(E::NotFound)?;
+            let rel = if prefix.is_empty() {
+                label.to_string()
+            } else {
+                format!("{prefix}/{label}")
+            };
+            let kind = st.st_mode & libc::S_IFMT;
+            if kind == libc::S_IFDIR {
+                if depth >= super::MAX_ENCLAVE_DIR_DEPTH {
+                    return Err(E::LimitExceeded("read exceeds directory depth".into()));
+                }
+                let child = open_dir(dir, &name)?;
+                walk(child.as_raw_fd(), depth + 1, &rel, f)?;
+            } else if kind == libc::S_IFREG {
+                f(&rel, &st)?;
+            } else if kind != libc::S_IFLNK {
+                return Err(E::UnsafeSlot("special file in slot"));
+            }
+        }
+        Ok(())
+    }
+    fn clear_errno() {
+        // SAFETY: the pointer is this thread's errno cell.
+        #[cfg(target_os = "linux")]
+        unsafe {
+            *libc::__errno_location() = 0;
+        }
+        #[cfg(target_os = "macos")]
+        unsafe {
+            *libc::__error() = 0;
+        }
+    }
+    #[cfg(test)]
+    thread_local! {
+        static LAST_CIPHER: std::cell::Cell<Option<(usize, usize, usize)>> =
+            const { std::cell::Cell::new(None) };
     }
     fn open_at(at: RawFd, name: &CStr, fl: libc::c_int) -> Res<OwnedFd> {
         // SAFETY: `at` is `AT_FDCWD` or a valid dir fd; `name` is NUL-terminated; no `O_CREAT`.
@@ -281,6 +456,9 @@ mod imp {
 
         use super::*;
 
+        fn guard() -> std::sync::MutexGuard<'static, ()> {
+            crate::enclave::key::enclave_key_test_guard()
+        }
         fn open_slot(root: &Path, name: &str) -> (PathBuf, EnclaveStore) {
             let p = root.join(name);
             fs::create_dir(&p).unwrap();
@@ -297,6 +475,7 @@ mod imp {
         fn disk_contains_no_plaintext_bytes() {
             fn assert_send_sync<T: Send + Sync>() {}
             assert_send_sync::<EnclaveStore>();
+            let _g = guard();
             let tmp = tempfile::tempdir().unwrap();
             let (slot, store) = open_slot(tmp.path(), "enc-a");
             let (key, sentinel) = (
@@ -327,6 +506,7 @@ mod imp {
         }
         #[test]
         fn ciphertext_transplanted_to_other_path_or_enclave_fails_closed() {
+            let _g = guard();
             let tmp = tempfile::tempdir().unwrap();
             let (sa, a) = open_slot(tmp.path(), "enc-a");
             let (sb, b) = open_slot(tmp.path(), "enc-b");
@@ -346,6 +526,7 @@ mod imp {
         }
         #[test]
         fn symlink_inside_slot_is_refused() {
+            let _g = guard();
             let tmp = tempfile::tempdir().unwrap();
             let (slot, store) = open_slot(tmp.path(), "enc-sym");
             let (out_dir, key) = (tmp.path().join("outside"), Key::generate().unwrap());
@@ -360,11 +541,14 @@ mod imp {
                     store.write_file(&key, &p, b"x"),
                     Err(E::UnsafeSlot(_))
                 ));
+                assert!(matches!(store.remove_file(&p), Err(E::UnsafeSlot(_))));
             }
+            assert!(store.list_files().unwrap().is_empty());
             assert_eq!(fs::read(&out_file).unwrap(), b"outside-original");
         }
         #[test]
         fn limits_slot_mode_and_free_space_fail_closed() {
+            let _g = guard();
             let tmp = tempfile::tempdir().unwrap();
             let loose = tmp.path().join("loose");
             fs::create_dir(&loose).unwrap();
@@ -392,6 +576,38 @@ mod imp {
             ));
             assert_eq!(fs::read_dir(&slot).unwrap().count(), 0);
         }
+        #[test]
+        fn quotas_list_remove_and_locked_cipher_schedule() {
+            let _g = guard();
+            let tmp = tempfile::tempdir().unwrap();
+            let (_slot, mut store) = open_slot(tmp.path(), "enc-q");
+            assert_eq!(
+                (store.file_cap, store.byte_cap),
+                (MAX_ENCLAVE_FILES, MAX_ENCLAVE_TOTAL_BYTES)
+            );
+            let key = Key::generate().unwrap();
+            let (one, two) = (rp("n/a.txt"), rp("b.txt"));
+            store.write_file(&key, &one, b"aaa").unwrap();
+            let (at, base, span) = LAST_CIPHER.with(|cell| cell.take()).expect("cipher");
+            assert!(at >= base && at + std::mem::size_of::<Aes256Gcm>() <= base + span);
+            store.write_file(&key, &two, b"bbb").unwrap();
+            assert_eq!(store.list_files().unwrap(), vec![two.clone(), one.clone()]);
+            store.remove_file(&one).unwrap();
+            assert!(matches!(store.read_file(&key, &one), Err(E::NotFound)));
+            store.file_cap = 1;
+            assert!(store
+                .write_file(&key, &one, b"z")
+                .unwrap_err()
+                .to_string()
+                .contains("file count"));
+            store.byte_cap = 1;
+            assert!(store
+                .write_file(&key, &two, b"bigger")
+                .unwrap_err()
+                .to_string()
+                .contains("total bytes"));
+            assert_eq!(&*store.read_file(&key, &two).unwrap(), b"bbb");
+        }
     }
 }
 
@@ -417,6 +633,12 @@ mod imp {
             match self.0 {}
         }
         pub fn read_file(&self, _k: &Key, _p: &Rel) -> Result<Zeroizing<Vec<u8>>, E> {
+            match self.0 {}
+        }
+        pub fn remove_file(&self, _p: &Rel) -> Result<(), E> {
+            match self.0 {}
+        }
+        pub fn list_files(&self) -> Result<Vec<Rel>, E> {
             match self.0 {}
         }
     }
