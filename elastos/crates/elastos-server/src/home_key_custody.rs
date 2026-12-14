@@ -58,7 +58,7 @@ pub(crate) struct WrappedHomeKeyEnvelopeV1 {
 
 impl WrappedHomeKeyEnvelopeV1 {
     pub(crate) fn read(path: &Path, purpose: &str) -> Result<Self> {
-        let file = crate::auth_state_files::open_secret_key(path, false)?;
+        let file = crate::auth_state_files::open_secret_key(path)?;
         let m = file.metadata()?;
         ensure!(m.mode() & 0o7777 == 0o600 && m.len() <= 8192);
         let mut bytes = Vec::new();
@@ -121,8 +121,7 @@ impl HomeKeyVault {
     pub fn unlock_with_kek(dir: &Path, backend: impl HomeKekBackend) -> Result<()> {
         let dir = dir.canonicalize()?;
         let _guard = home_mutex(&LOCKS, &dir).lock().unwrap();
-        VAULTS.lock().unwrap().remove(&dir);
-        let vault = crate::auth::recovery_archive_custody::unlock(&dir, backend)?;
+        let (vault, _directory) = crate::auth::recovery_archive_custody::unlock(&dir, backend)?;
         VAULTS.lock().unwrap().insert(dir, Box::new(vault));
         Ok(())
     }

@@ -1,3 +1,7 @@
+//! Runtime reads a wrapped Home's archive key from its unlocked vault.
+//! The fenced object-provider reads the existing plaintext key until Unit 9
+//! supplies its data key from Runtime. Unit 10 removes the plaintext file.
+
 use super::*;
 use crate::auth_state_files::*;
 use crate::home_key_custody::{WrappedHomeKeyEnvelopeV1 as Envelope, *};
@@ -10,7 +14,7 @@ const PURPOSE: &str = "recovery-archive";
 fn legacy_or_new(path: &Path, persist: bool) -> Result<Key> {
     let mut key = Key::default();
     if observe_optional_regular_file_identity(path, PURPOSE)?.is_some() {
-        let mut file = open_secret_key(path, false)?;
+        let mut file = open_secret_key(path)?;
         ensure!(file.metadata()?.len() == 32, "invalid recovery archive key");
         file.read_exact(&mut *key)?;
         if persist {
@@ -41,17 +45,20 @@ pub fn load_or_create_recovery_archive_key(dir: &Path) -> Result<Key> {
     let _guard = lock_directory(dir, &path)?;
     let enc = path.with_extension("key.enc");
     if observe_optional_regular_file_identity(&enc, PURPOSE)?.is_some() {
+        if object_helper_process() {
+            return legacy_or_new(&path, false);
+        }
         return HomeKeyVault::archive_key(dir);
     }
     ensure!(!HomeKeyVault::is_unlocked(dir), "missing envelope");
     legacy_or_new(&path, true)
 }
 
-pub(crate) fn unlock(dir: &Path, backend: impl HomeKekBackend) -> Result<HomeKeyVault> {
+pub(crate) fn unlock(dir: &Path, backend: impl HomeKekBackend) -> Result<(HomeKeyVault, File)> {
     ensure!(!object_helper_process());
     let did = elastos_identity::load_existing_did(dir)?.1;
     let path = recovery_archive_key_path(dir)?;
-    let _guard = lock_directory(dir, &path)?;
+    let guard = lock_directory(dir, &path)?;
     let enc = path.with_extension("key.enc");
     let (kek, archive) = if observe_optional_regular_file_identity(&enc, PURPOSE)?.is_some() {
         let envelope = Envelope::read(&enc, PURPOSE)?;
@@ -68,9 +75,9 @@ pub(crate) fn unlock(dir: &Path, backend: impl HomeKekBackend) -> Result<HomeKey
         (kek, key)
     };
     if observe_optional_regular_file_identity(&path, PURPOSE)?.is_some() {
-        wipe_and_unlink_secret_file(&path, &archive)?;
+        verify_retained_archive_key(&path, &archive)?;
     }
-    Ok(HomeKeyVault { _kek: kek, archive })
+    Ok((HomeKeyVault { _kek: kek, archive }, guard))
 }
 
 #[cfg(test)]
@@ -104,21 +111,41 @@ fn archive_migration_and_crash_recovery() -> Result<()> {
     let unlock = |s: &str| HomeKeyVault::unlock_with_kek(dir, zeroize::Zeroizing::new(s.into()));
     let phrase = "twelve chars";
     assert!(unlock("ééééééééééé").is_err());
+    // Before rename only a partial temporary file can survive. After rename
+    // the envelope is complete, even if verification and publication never run.
+    std::fs::write(
+        enc.with_file_name(".recovery-archive.key.enc.1.2.tmp"),
+        b"{",
+    )?;
+    AUTH_STATE_WRITE_HOOKS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .insert(
+            plain.canonicalize()?.with_extension("key.enc"),
+            Box::new(|_| anyhow::bail!("interrupted after rename")),
+        );
+    assert_eq!(
+        unlock(phrase).unwrap_err().to_string(),
+        "interrupted after rename"
+    );
+    assert!(enc.exists() && !HomeKeyVault::is_unlocked(dir));
     unlock(phrase)?;
     assert!(HomeKeyVault::is_unlocked(&dir.join(".")));
-    assert!(!plain.exists() && enc.metadata()?.permissions().mode() & 0o777 == 0o600);
-    let mut wiped = Key::default();
-    held.read_exact(&mut *wiped)?;
-    assert!(wiped.iter().all(|b| *b == 0));
-    HomeKeyVault::lock(dir);
+    assert!(plain.exists() && enc.metadata()?.permissions().mode() & 0o777 == 0o600);
+    let mut retained = Key::default();
+    held.read_exact(&mut *retained)?;
+    assert!(retained == original);
     write_secret_bytes_atomic(&plain, &[1; 32])?;
+    assert!(load_or_create_recovery_archive_key(dir)? == original);
+    HomeKeyVault::lock(dir);
     let error = load_or_create_recovery_archive_key(dir).err().unwrap();
     assert!(error.is::<HomeLockedError>());
     assert!(unlock(phrase).is_err() && plain.exists() && enc.exists());
     write_secret_bytes_atomic(&plain, original.as_ref())?;
     assert!(unlock("wrong phrase").is_err() && !HomeKeyVault::is_unlocked(dir));
     unlock(phrase)?;
-    assert!(!plain.exists() && original == load_or_create_recovery_archive_key(dir)?);
+    assert!(plain.exists() && original == load_or_create_recovery_archive_key(dir)?);
     HomeKeyVault::lock(dir);
     std::fs::set_permissions(&enc, std::fs::Permissions::from_mode(0o644))?;
     assert!(unlock(phrase).is_err());
@@ -126,5 +153,67 @@ fn archive_migration_and_crash_recovery() -> Result<()> {
     padded.resize(8193, b' ');
     write_secret_bytes_atomic(&enc, &padded)?;
     assert!(unlock(phrase).is_err());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn wrong_passphrase_keeps_the_unlocked_vault() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    elastos_identity::load_or_create_did(dir)?;
+    let unlock = |s: &str| HomeKeyVault::unlock_with_kek(dir, zeroize::Zeroizing::new(s.into()));
+    unlock("twelve chars")?;
+    let original = load_or_create_recovery_archive_key(dir)?;
+    assert!(unlock("wrong phrase").is_err());
+    assert!(HomeKeyVault::is_unlocked(dir));
+    assert!(load_or_create_recovery_archive_key(dir)? == original);
+    HomeKeyVault::lock(dir);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn pending_vault_keeps_directory_locked_until_publication() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    elastos_identity::load_or_create_did(dir)?;
+    let pending = unlock(dir, zeroize::Zeroizing::new(String::from("twelve chars")))?;
+    let reader = File::open(recovery_archive_key_path(dir)?.parent().unwrap())?;
+    assert!(matches!(
+        reader.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    drop(pending);
+    reader.try_lock()?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn object_helper_reads_retained_archive_key() -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    const FIXTURE: &str = "TEST_ARCHIVE_HELPER_HOME";
+    if let Some(path) = std::env::var_os(FIXTURE) {
+        assert!(object_helper_process());
+        let dir = Path::new(&path);
+        let mut expected = Key::default();
+        File::open(recovery_archive_key_path(dir)?)?.read_exact(&mut *expected)?;
+        assert!(load_or_create_recovery_archive_key(dir)? == expected);
+        return Ok(());
+    }
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    elastos_identity::load_or_create_did(dir)?;
+    load_or_create_recovery_archive_key(dir)?;
+    HomeKeyVault::unlock_with_kek(dir, zeroize::Zeroizing::new(String::from("twelve chars")))?;
+    let status = std::process::Command::new(std::env::current_exe()?)
+        .arg0("object-provider")
+        .env("ELASTOS_OBJECT_HELPER", "1")
+        .env(FIXTURE, dir)
+        .arg("object_helper_reads_retained_archive_key")
+        .status()?;
+    HomeKeyVault::lock(dir);
+    assert!(status.success());
     Ok(())
 }
