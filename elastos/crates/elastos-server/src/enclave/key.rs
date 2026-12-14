@@ -84,20 +84,42 @@ pub(super) mod imp {
             let (mut job, mut result) = (Some(f), None);
             use std::panic::{catch_unwind, AssertUnwindSafe};
             let mut invoke = || result = Some(catch_unwind(AssertUnwindSafe(job.take().unwrap())));
-            extern "C" fn run(job: &mut &mut dyn FnMut()) {
-                job()
+            // A trait-object reference is not a C type. Pass its address as a thin pointer.
+            extern "C" fn run(job: *mut c_void) {
+                // SAFETY: `job` points at the live `call` fat pointer for this `on_stack`.
+                let call = unsafe { &mut *job.cast::<&mut dyn FnMut()>() };
+                call();
             }
             let mut call: &mut dyn FnMut() = &mut invoke;
             // SAFETY: The private stack is locked, guarded below and 16-byte aligned.
             // Save SP in a callee-saved register, pass only a live job pointer, and
             // restore SP before returning. run catches unwinds inside its C boundary.
+            // The operand borrows `call` for the whole asm so the pointer stays valid.
             unsafe {
                 #[cfg(target_arch = "aarch64")]
-                std::arch::asm!("mov x20, sp", "mov sp, x1", "blr x2", "mov sp, x20",
-                    in("x0") &mut call, in("x1") top, in("x2") run as *const (), out("x20") _, clobber_abi("C"));
+                std::arch::asm!(
+                    "mov x20, sp",
+                    "mov sp, x1",
+                    "blr x2",
+                    "mov sp, x20",
+                    in("x0") std::ptr::from_mut(&mut call).cast::<c_void>(),
+                    in("x1") top,
+                    in("x2") run as *const (),
+                    out("x20") _,
+                    clobber_abi("C"),
+                );
                 #[cfg(target_arch = "x86_64")]
-                std::arch::asm!("mov r12, rsp", "mov rsp, rsi", "call rdx", "mov rsp, r12",
-                    in("rdi") &mut call, in("rsi") top, in("rdx") run as *const (), out("r12") _, clobber_abi("C"));
+                std::arch::asm!(
+                    "mov r12, rsp",
+                    "mov rsp, rsi",
+                    "call rdx",
+                    "mov rsp, r12",
+                    in("rdi") std::ptr::from_mut(&mut call).cast::<c_void>(),
+                    in("rsi") top,
+                    in("rdx") run as *const (),
+                    out("r12") _,
+                    clobber_abi("C"),
+                );
                 std::slice::from_raw_parts_mut(base.cast::<MaybeUninit<u8>>(), STACK).zeroize();
             }
             result

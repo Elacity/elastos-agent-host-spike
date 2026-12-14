@@ -91,13 +91,18 @@ mod imp {
         for entry in nix::dir::Dir::from_fd(directory(dir, ".".as_ref())?)? {
             let entry = entry?;
             let name = entry.file_name().to_str().map_err(|_| E::InvalidPath)?;
-            if matches!(name, "." | ".." | ENCLAVE_LOCK_FILE_NAME) {
+            // The live lock belongs at the slot root. A nested copy is ordinary usage.
+            let root_lock = prefix.is_empty() && name == ENCLAVE_LOCK_FILE_NAME;
+            if matches!(name, "." | "..") || root_lock {
                 continue;
             }
             let stat = fstatat(dir, name, AtFlags::AT_SYMLINK_NOFOLLOW)?;
             let path = format!("{prefix}{name}");
             let kind = stat.st_mode & libc::S_IFMT;
-            if kind == libc::S_IFDIR || !name.starts_with(TEMP_PREFIX) {
+            // Temps and a nested lock are not rel paths. Count them; do not list them.
+            let quota_only = kind != libc::S_IFDIR
+                && (name.starts_with(TEMP_PREFIX) || name == ENCLAVE_LOCK_FILE_NAME);
+            if !quota_only {
                 Rel::parse(&path)?;
             }
             match kind {
@@ -318,6 +323,22 @@ mod imp {
             fs::remove_file(dir.join(".tmp-old"))?;
             s.cap.1 -= 1;
             assert_eq!(s.write_file(&k, &p, b""), Err(Limit("total bytes".into())));
+        }}
+        slot_test! { nested_enclave_lock_file_is_counted |root, mut s, k, p| {
+            let slot_dir = root.join("a");
+            let nested = slot_dir.join("d");
+            fs::create_dir(&nested)?;
+            fs::set_permissions(&nested, fs::Permissions::from_mode(0o700))?;
+            let lock = super::super::ENCLAVE_LOCK_FILE_NAME;
+            fs::write(nested.join(lock), [1])?;
+            fs::write(slot_dir.join(lock), [1])?;
+            assert!(s.list_files()?.is_empty());
+            // `d/` plus the nested lock fill the cap. The root lock stays uncounted.
+            s.cap.0 = 2;
+            assert_eq!(s.write_file(&k, &p, b""), Err(Limit("file count".into())));
+            fs::remove_file(nested.join(lock))?;
+            s.write_file(&k, &p, b"ok")?;
+            assert_eq!(&*s.read_file(&k, &p)?, b"ok");
         }}
         slot_test! { ciphertext_transplanted_to_other_path_or_enclave_fails_closed |root, a, k, p| {
             let (b, other, y) = (slot(root, "b")?, Key::generate()?, Rel::parse("y")?);
