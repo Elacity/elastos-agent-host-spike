@@ -347,8 +347,9 @@ fn rebuild_verifier(
 }
 
 /// A folder start of a component refuses a requirement: that closure is the
-/// by-CID start's and the install's. An admitted launch already walked its
-/// closure, so the loader does not refuse the requirement again.
+/// by-CID start's and the install's. An admitted launch, including a WASM
+/// folder the CLI already admitted, already walked its closure, so the loader
+/// does not refuse the requirement again.
 pub(crate) fn component_folder_requires_refusal(
     admitted_launch: bool,
     manifest: &CapsuleManifest,
@@ -4801,7 +4802,11 @@ impl Runtime {
                 .filter(|admission| {
                     manifest.signature.is_none()
                         && manifest.agent.is_none()
-                        && (source_home || admission.signer == Signer::InstalledRelease)
+                        && (source_home
+                            || matches!(
+                                admission.signer,
+                                Signer::Key { .. } | Signer::InstalledRelease
+                            ))
                 })
                 .map(|admission| admission.signer.clone())
         };
@@ -4921,9 +4926,10 @@ impl Runtime {
         };
         #[cfg(not(unix))]
         let closed_release = false;
-        if let Some(text) =
-            component_folder_requires_refusal(admitted_launch || closed_release, &manifest)
-        {
+        if let Some(text) = component_folder_requires_refusal(
+            admitted_launch || closed_release || serve_wasm.is_some(),
+            &manifest,
+        ) {
             return Err(ElastosError::InvalidManifest(text));
         }
         if let Some(bytes) = &admitted_bytes {
@@ -9382,6 +9388,85 @@ pub(crate) mod tests {
             "dev_mode {dev_mode}: {error}"
         );
         assert!(runtime.list_capsules().await.is_empty());
+    }
+
+    /// A non-dev Home already admitted this folder: detached signature, trusted
+    /// publisher, and a pinned requirement whose bundle is staged. The WASM
+    /// start must reach the component load.
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
+    #[tokio::test]
+    async fn admitted_detached_wasm_with_a_pinned_requirement_reaches_load_admitted() {
+        use crate::bundle_admission::tests::{key, signed};
+        use crate::stage_cmd::{bundle_cid, stage_bundle};
+
+        let (runtime, temp) = component_runtime().await;
+        let publisher = key(29);
+        runtime
+            .configure_capsule_admission(
+                temp.path(),
+                &[hex::encode(publisher.verifying_key().to_bytes())],
+                false,
+            )
+            .await
+            .unwrap();
+        let store = shared_home_bundle_and_trust_dir(temp.path());
+        let wasm = quiet_component();
+        let prepare = |name: &str, manifest: &serde_json::Value| {
+            let folder = temp.path().join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(
+                folder.join("capsule.json"),
+                serde_json::to_vec(manifest).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(folder.join("app.component.wasm"), &wasm).unwrap();
+            let cid = bundle_cid(&folder).unwrap();
+            let signature = temp.path().join(format!("{name}.sig.json"));
+            std::fs::write(&signature, signed(&cid, &publisher)).unwrap();
+            (folder, cid, signature)
+        };
+
+        let dep_manifest: serde_json::Value =
+            serde_json::from_str(&component_manifest_json("needed")).unwrap();
+        let (dep_folder, dep_cid, dep_signature) = prepare("needed", &dep_manifest);
+        stage_bundle(&runtime, &store, &dep_folder, &dep_signature)
+            .await
+            .unwrap();
+
+        let mut root_manifest: serde_json::Value =
+            serde_json::from_str(&component_manifest_json("served-wasm")).unwrap();
+        root_manifest["requires"] = serde_json::json!([{
+            "name": "needed",
+            "kind": "capsule",
+            "cid": dep_cid,
+        }]);
+        let (folder, root_cid, root_signature) = prepare("served-wasm", &root_manifest);
+        stage_bundle(&runtime, &store, &folder, &root_signature)
+            .await
+            .unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(folder.join("capsule.json")).unwrap()).unwrap();
+        assert!(raw.get("signature").is_none());
+        assert!(raw["requires"][0].get("cid").is_some());
+
+        let asked: elastos_bundle_identity::LabCid = root_cid.parse().unwrap();
+        let admission = runtime
+            .admit_folder_with_signer(&folder, Some(&asked))
+            .await
+            .unwrap();
+        let did = elastos_identity::encode_did_key(&publisher.verifying_key()).unwrap();
+        assert_eq!(admission.signer, Signer::Key { did });
+
+        let handle = runtime
+            .run_admitted_wasm_folder(&folder, &admission)
+            .await
+            .expect("a detached-signed pinned WASM folder loads");
+        assert_eq!(handle.manifest.name, "served-wasm");
+        assert!(
+            handle.id.as_str().starts_with("component-"),
+            "{}",
+            handle.id.as_str()
+        );
     }
 
     /// The dev-only component load refuses unless the owner turned dev mode

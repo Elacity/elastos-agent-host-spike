@@ -201,7 +201,7 @@ pub async fn run_open(uri: String, browser: bool, port: Option<u16>) -> anyhow::
     }
 
     let (capsule_dir, preview_cid) =
-        materialize_share_preview(&content_registry, &catalog, &cid).await?;
+        materialize_admitted_share_preview(&content_registry, &catalog, &cid).await?;
     let expected_cid = share_preview_identity(&cid, preview_cid.as_ref())?;
     let addr = crate::choose_local_open_addr(port)?;
     open_capsule_dir(
@@ -221,19 +221,33 @@ fn share_preview_identity(cid: &str, preview_cid: Option<&LabCid>) -> anyhow::Re
     }
 }
 
-async fn materialize_share_preview(
-    registry: &ProviderRegistry,
-    catalog: &ShareCatalog,
-    cid: &str,
-) -> anyhow::Result<(tempfile::TempDir, Option<LabCid>)> {
-    let preview_cid = catalog
+fn catalog_preview_cid(catalog: &ShareCatalog, cid: &str) -> anyhow::Result<Option<LabCid>> {
+    Ok(catalog
         .channels
         .values()
         .flat_map(|channel| &channel.history)
         .filter(|entry| entry.cid == cid)
         .find_map(|entry| entry.preview_bundle_cid.as_deref())
         .map(str::parse)
-        .transpose()?;
+        .transpose()?)
+}
+
+async fn materialize_admitted_share_preview(
+    registry: &ProviderRegistry,
+    catalog: &ShareCatalog,
+    cid: &str,
+) -> anyhow::Result<(tempfile::TempDir, Option<LabCid>)> {
+    let listed = catalog_preview_cid(catalog, cid)?;
+    share_preview_identity(cid, listed.as_ref())?;
+    materialize_share_preview(registry, catalog, cid).await
+}
+
+async fn materialize_share_preview(
+    registry: &ProviderRegistry,
+    catalog: &ShareCatalog,
+    cid: &str,
+) -> anyhow::Result<(tempfile::TempDir, Option<LabCid>)> {
+    let preview_cid = catalog_preview_cid(catalog, cid)?;
     let folder = elastos_server::content::materialize_capsule_for_preview(registry, cid).await?;
     if preview_cid.is_some() {
         // The provider adds its transport manifest after the Home signs.
@@ -656,5 +670,80 @@ mod tests {
         let expected = format!("cannot open storage {}", storage.display());
         let refused = matches!(&outcome, Ok(Ok(Err(e))) if e.to_string().contains(&expected));
         assert!(refused, "want {expected:?}; got {outcome:?}");
+    }
+
+    struct PreviewFetch(std::sync::atomic::AtomicBool);
+
+    #[async_trait::async_trait]
+    impl elastos_runtime::provider::Provider for PreviewFetch {
+        async fn handle(
+            &self,
+            _: elastos_runtime::provider::ResourceRequest,
+        ) -> Result<
+            elastos_runtime::provider::ResourceResponse,
+            elastos_runtime::provider::ProviderError,
+        > {
+            Err(elastos_runtime::provider::ProviderError::Provider(
+                "preview fetch uses the raw content protocol".into(),
+            ))
+        }
+
+        fn schemes(&self) -> Vec<&'static str> {
+            Vec::new()
+        }
+
+        fn name(&self) -> &'static str {
+            "preview-fetch-probe"
+        }
+
+        async fn send_raw(
+            &self,
+            _: &serde_json::Value,
+        ) -> Result<serde_json::Value, elastos_runtime::provider::ProviderError> {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            Err(elastos_runtime::provider::ProviderError::NotFound(
+                "preview content fetched".into(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_foreign_share_cid_is_refused_before_preview_content_is_fetched() {
+        use elastos_runtime::provider::ProviderRegistry;
+        use std::sync::Arc;
+
+        let fetched = Arc::new(PreviewFetch(std::sync::atomic::AtomicBool::new(false)));
+        let registry = ProviderRegistry::new();
+        registry
+            .register_sub_provider("content", fetched.clone())
+            .await
+            .unwrap();
+        let foreign = "QmYwAPJzv5CZsnAzt8auVZRnGawJ2tPdQZysTmvyM5KqgA";
+        let error = super::materialize_admitted_share_preview(
+            &registry,
+            &elastos_server::shares::ShareCatalog::default(),
+            foreign,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            !fetched.0.load(std::sync::atomic::Ordering::SeqCst),
+            "preview content was fetched for {foreign}: {error}"
+        );
+        assert!(error.to_string().contains("bundle_cid_invalid"), "{error}");
+
+        let lab = "bafybeibc5wcwbtdmjt7qbwbi2rfqvfcfzumivqsoct2ekdqeec2yodqy7q";
+        let error = super::materialize_admitted_share_preview(
+            &registry,
+            &elastos_server::shares::ShareCatalog::default(),
+            lab,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            fetched.0.load(std::sync::atomic::Ordering::SeqCst),
+            "a Lab CID still fetches its preview: {error}"
+        );
+        assert!(!error.to_string().contains("bundle_cid_invalid"), "{error}");
     }
 }
