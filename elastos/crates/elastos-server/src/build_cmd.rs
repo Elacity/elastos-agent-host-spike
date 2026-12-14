@@ -79,7 +79,7 @@ fn build_component(dir: &Path, entry: &Path) -> anyhow::Result<Vec<u8>> {
     let remaps = remap_rustflags(dir, &target_dir, home_folder)?;
     let built = cargo(dir)
         .args([
-            "build",
+            "rustc",
             "--locked",
             "--lib",
             "--target",
@@ -88,7 +88,11 @@ fn build_component(dir: &Path, entry: &Path) -> anyhow::Result<Vec<u8>> {
             "--manifest-path",
         ])
         .arg(dir.join("Cargo.toml"))
+        // Keep the per-build directory out of Cargo's shared rustflags.
+        .arg("--")
+        .arg(remap_prefix(&path_text(&target_dir)?, "/target")?)
         .env("CARGO_ENCODED_RUSTFLAGS", remaps.encoded)
+        .env("CARGO_BUILD_BUILD_DIR", &target_dir)
         .env("CARGO_TARGET_DIR", &target_dir)
         .output()?;
     if !built.status.success() {
@@ -170,6 +174,14 @@ fn bundle_destination(dir: &Path, out: &Path) -> anyhow::Result<PathBuf> {
     let path: PathBuf = std::env::current_dir()?.join(out).components().collect();
     for ancestor in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
         if is_symlink(ancestor)? {
+            // macOS routes /tmp and /var (including $TMPDIR) through /private.
+            #[cfg(target_os = "macos")]
+            if matches!(ancestor.to_str(), Some("/tmp" | "/var"))
+                && ancestor.canonicalize()?
+                    == Path::new("/private").join(ancestor.file_name().unwrap())
+            {
+                continue;
+            }
             anyhow::bail!("bundle path {} contains a symlink", out.display());
         }
     }
@@ -592,8 +604,16 @@ fn cargo(dir: &Path) -> Command {
             command.env(key, value);
         }
     }
+    #[cfg(windows)]
+    for key in ["SYSTEMROOT", "USERPROFILE", "TEMP", "TMP", "PATHEXT"] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
     command.envs([
         ("RUSTUP_AUTO_INSTALL", "0"),
+        ("RUSTC_WRAPPER", ""),
+        ("RUSTC_WORKSPACE_WRAPPER", ""),
         ("CARGO_INCREMENTAL", "0"),
         ("SOURCE_DATE_EPOCH", "0"),
         ("TZ", "UTC"),
@@ -626,24 +646,36 @@ fn remap_rustflags(
     target_dir: &Path,
     resolve_home: impl FnOnce() -> anyhow::Result<String>,
 ) -> anyhow::Result<Remaps> {
-    let home = resolve_home()?;
-    let cargo_home = std::env::var_os("CARGO_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| Path::new(&home).join(".cargo"));
+    let home = PathBuf::from(resolve_home()?);
+    let host_dir = |key, default| {
+        std::env::var_os(key)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or(default)
+    };
     // rustc uses the last matching prefix. Put the specific build paths last.
     let mut flags = Vec::new();
-    let mut forbidden_paths = Vec::new();
-    for (from, to) in [
-        (home, "/home/builder"),
-        (path_text(&cargo_home)?, "/cargo"),
-        (source_root()?, "/src/elastos-runtime"),
-        (rustc_sysroot(dir)?, "/rust"),
-        (path_text(dir)?, "/workspace"),
-        (path_text(target_dir)?, "/target"),
+    let mut forbidden_paths = vec![path_text(target_dir)?];
+    for (path, to) in [
+        (home.clone(), "/home/builder"),
+        (host_dir("TMPDIR", std::env::temp_dir()), "/scratch"),
+        (host_dir("RUSTUP_HOME", home.join(".rustup")), "/rustup"),
+        (host_dir("CARGO_HOME", home.join(".cargo")), "/cargo"),
+        (PathBuf::from(source_root()?), "/src/elastos-runtime"),
+        (PathBuf::from(rustc_sysroot(dir)?), "/rust"),
+        (dir.to_owned(), "/workspace"),
     ] {
-        flags.push(remap_prefix(&from, to)?);
-        forbidden_paths.push(from);
+        // A lexical prefix can still be embedded when the directory is absent.
+        let canonical = dir.join(&path).canonicalize().ok();
+        for alias in std::iter::once(&path).chain(canonical.as_ref()) {
+            let text = path_text(alias)?;
+            let from = text.trim_end_matches(std::path::is_separator);
+            let flag = remap_prefix(from, to)?;
+            if flags.last() != Some(&flag) {
+                flags.push(flag);
+                forbidden_paths.push(from.to_owned());
+            }
+        }
     }
     flags.extend(["-Cdebuginfo=0".into(), "-Cstrip=symbols".into()]);
     Ok(Remaps {
@@ -935,6 +967,143 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn host_remaps_and_scan_cover_links_and_their_targets() {
+        with_set_home(
+            "ELASTOS_TEST_HOST_ALIASES_CHILD",
+            "build_cmd::tests::host_remaps_and_scan_cover_links_and_their_targets",
+            || {
+                use std::fs;
+                use std::os::unix::fs::{symlink, PermissionsExt};
+                let root = tempfile::tempdir().unwrap();
+                let dir = root.path().canonicalize().unwrap();
+                let mut paths = Vec::new();
+                for (key, to) in [
+                    ("HOME", "/home/builder"),
+                    ("CARGO_HOME", "/cargo"),
+                    ("RUSTUP_HOME", "/rustup"),
+                    ("TMPDIR", "/scratch"),
+                    ("SYSROOT", "/rust"),
+                ] {
+                    let link = dir.join(key);
+                    let real = dir.join(format!("real-{key}"));
+                    fs::create_dir(&real).unwrap();
+                    symlink(&real, &link).unwrap();
+                    std::env::set_var(key, link.join(""));
+                    paths.extend([(link, to), (real, to)]);
+                }
+                let rustc = dir.join("rustc");
+                fs::write(&rustc, "#!/bin/sh\necho \"$SYSROOT\"\n").unwrap();
+                fs::set_permissions(&rustc, fs::Permissions::from_mode(0o755)).unwrap();
+                std::env::set_var("PATH", &dir);
+                fs::create_dir(dir.join("project")).unwrap();
+                let maps = super::remap_rustflags(
+                    &dir.join("project"),
+                    &dir.join("build"),
+                    super::home_folder,
+                )
+                .unwrap();
+                for (path, to) in paths {
+                    let flag = format!("--remap-path-prefix={}={to}", path.display());
+                    assert!(
+                        maps.encoded.split('\u{1f}').any(|arg| arg == flag),
+                        "{flag}"
+                    );
+                    let bytes = path.as_os_str().as_encoded_bytes();
+                    assert!(
+                        super::scan_forbidden_host_paths(bytes, &maps.forbidden_paths).is_err(),
+                        "{path:?}"
+                    );
+                }
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn real_cargo_repeats_component_bytes_and_bundle_cid() {
+        with_set_home(
+            "ELASTOS_TEST_REAL_CARGO_CHILD",
+            "build_cmd::tests::real_cargo_repeats_component_bytes_and_bundle_cid",
+            || {
+                use std::fs;
+                let (_root, project) = generated();
+                // Reuse the fixture's WIT metadata so this crate has no dependencies.
+                let core = bus_v2_core();
+                let world = wasmparser::Parser::new(0)
+                    .parse_all(&core)
+                    .find_map(|item| match item.unwrap() {
+                        wasmparser::Payload::CustomSection(s)
+                            if s.name().starts_with("component-type:") =>
+                        {
+                            Some(s.data())
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                fs::write(project.join("src/world"), world).unwrap();
+                fs::write(
+                    project.join("Cargo.toml"),
+                    r#"[package]
+name = "hello"
+version = "0.1.0"
+edition = "2021"
+[lib]
+crate-type = ["cdylib"]
+"#,
+                )
+                .unwrap();
+                fs::write(
+                    project.join("src/lib.rs"),
+                    r#"
+#[used]
+#[link_section = "component-type:hello"]
+static WORLD: [u8; include_bytes!("world").len()] = *include_bytes!("world");
+#[export_name = "[async-lift]elastos:bus/lifecycle@2.0.0#run"]
+pub fn run(_: i32) -> i32 {
+    use std::{any::TypeId, hash::{DefaultHasher, Hash, Hasher}};
+    struct Local;
+    let mut h = DefaultHasher::new();
+    (TypeId::of::<()>(), TypeId::of::<Local>()).hash(&mut h);
+    h.finish() as i32
+}
+#[export_name = "[callback][async-lift]elastos:bus/lifecycle@2.0.0#run"]
+pub fn callback(_: i32, _: i32, _: i32) -> i32 { 0 }
+#[no_mangle]
+pub fn cabi_realloc(_: i32, _: i32, _: i32, _: i32) -> i32 { 0 }
+"#,
+                )
+                .unwrap();
+                assert!(Command::new("cargo")
+                    .current_dir(&project)
+                    .args(["generate-lockfile", "--offline"])
+                    .status()
+                    .unwrap()
+                    .success());
+                let build = |dir: &Path, base: &Path| {
+                    let temp = tempfile::tempdir_in(base).unwrap();
+                    let out = base.join(temp.path().file_name().unwrap()).join("bundle");
+                    super::run_with_options(super::BuildOptions {
+                        dir: dir.to_owned(),
+                        out: Some(out.clone()),
+                        json: true,
+                    })
+                    .unwrap();
+                    (
+                        fs::read(out.join("hello.component.wasm")).unwrap(),
+                        elastos_server::stage_cmd::bundle_cid(&out).unwrap(),
+                    )
+                };
+                let first = build(&project, Path::new("/tmp"));
+                assert_eq!(first, build(&project, &std::env::temp_dir()));
+                let moved = project.with_file_name("different length");
+                fs::rename(&project, &moved).unwrap();
+                assert_eq!(first, build(&moved, &std::env::temp_dir()));
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn build_scrubs_ambient_wrapper_and_profile_env_and_remaps_capsule_dir() {
         with_set_home(
             "ELASTOS_TEST_BUILD_ENV_CHILD",
@@ -944,20 +1113,39 @@ mod tests {
                 std::env::set_var("RUSTFLAGS", "ambient");
                 std::env::set_var("CARGO_PROFILE_RELEASE_LTO", "false");
                 std::env::set_var("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "16");
-                with_fake_cargo(&bus_v2_core(), |project, fake| {
+                std::env::set_var("RUSTC_WORKSPACE_WRAPPER", "other-wrapper");
+                with_fake_cargo(&bus_v2_core(), |project| {
                     let dir = project.canonicalize().unwrap();
-                    run(dir.clone()).unwrap();
+                    let fake = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+                        .next()
+                        .unwrap();
+                    // Record before validation, even with the original four-remap stand-in.
+                    let recorder = r#"#!/usr/bin/env python3
+import os, sys, json
+keys = ("RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTFLAGS", "CARGO_PROFILE_RELEASE_LTO",
+        "CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "CARGO_NET_OFFLINE", "CARGO_ENCODED_RUSTFLAGS", "CARGO_TARGET_DIR")
+with open("metadata.json" if sys.argv[1] == "metadata" else "build.json", "w") as f:
+    json.dump({k: os.getenv(k) for k in keys}, f)
+"#;
+                    std::fs::write(fake.join("cargo"), format!("{recorder}{FAKE_CARGO}")).unwrap();
+                    let result = run(dir.clone());
                     for step in ["metadata", "build"] {
-                        let env: serde_json::Value =
-                            serde_json::from_slice(&std::fs::read(fake.join(step)).unwrap())
-                                .unwrap();
-                        assert!(env["RUSTC_WRAPPER"].is_null(), "{step}: {env}");
+                        let env: serde_json::Value = serde_json::from_slice(
+                            &std::fs::read(dir.join(format!("{step}.json"))).unwrap(),
+                        )
+                        .unwrap();
+                        assert_eq!(env["RUSTC_WRAPPER"], "", "{step}: {env}");
+                        assert_eq!(env["RUSTC_WORKSPACE_WRAPPER"], "");
                         assert!(env["RUSTFLAGS"].is_null(), "{step}: {env}");
                         assert_eq!(env["CARGO_PROFILE_RELEASE_LTO"], "true");
                         assert_eq!(env["CARGO_PROFILE_RELEASE_CODEGEN_UNITS"], "1");
                         assert_eq!(env["CARGO_NET_OFFLINE"], "true");
                         if step == "build" {
                             let remap = format!("--remap-path-prefix={}=/workspace", dir.display());
+                            assert!(!env["CARGO_ENCODED_RUSTFLAGS"]
+                                .as_str()
+                                .unwrap()
+                                .contains(env["CARGO_TARGET_DIR"].as_str().unwrap()));
                             assert!(
                                 env["CARGO_ENCODED_RUSTFLAGS"]
                                     .as_str()
@@ -968,6 +1156,7 @@ mod tests {
                             );
                         }
                     }
+                    result.unwrap();
                 });
             },
         );
@@ -976,34 +1165,52 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn build_refuses_component_containing_unremapped_host_path() {
-        use wasm_encoder::Section;
-        with_fake_cargo(&bus_v2_core(), |project, fake| {
-            let dir = project.canonicalize().unwrap();
-            let out = dir.with_file_name("out");
-            let core = fake.join("core.wasm");
-            let mut bytes = std::fs::read(&core).unwrap();
-            wasm_encoder::CustomSection {
-                name: "host-path".into(),
-                data: dir.as_os_str().as_encoded_bytes().into(),
-            }
-            .append_to(&mut bytes);
-            std::fs::write(core, bytes).unwrap();
-            let result = super::run_with_options(super::BuildOptions {
-                dir,
-                out: Some(out.clone()),
-                json: true,
-            });
-            assert!(
-                matches!(&result, Err(e) if e.to_string().contains("unremapped host path")),
-                "{result:?}"
-            );
-            assert!(!out.exists());
-        });
+        with_set_home(
+            "ELASTOS_TEST_HOST_PATH_CHILD",
+            "build_cmd::tests::build_refuses_component_containing_unremapped_host_path",
+            || {
+                with_fake_cargo(&bus_v2_core(), |project| {
+                    use wasm_encoder::Section;
+                    let fake = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+                        .next()
+                        .unwrap();
+                    let dir = project.canonicalize().unwrap();
+                    let out = dir.with_file_name("out");
+                    let core = fake.join("core.wasm");
+                    let mut bytes = std::fs::read(&core).unwrap();
+                    wasm_encoder::CustomSection {
+                        name: "host-path".into(),
+                        data: dir.as_os_str().as_encoded_bytes().into(),
+                    }
+                    .append_to(&mut bytes);
+                    std::fs::write(core, bytes).unwrap();
+                    let result = super::run_with_options(super::BuildOptions {
+                        dir,
+                        out: Some(out.clone()),
+                        json: true,
+                    });
+                    assert!(
+                        matches!(&result, Err(e) if e.to_string().contains("unremapped host path")),
+                        "{result:?}"
+                    );
+                    assert!(!out.exists());
+                })
+            },
+        );
     }
 
     #[cfg(unix)]
     #[test]
     fn capsule_build_assembles_clean_bundle_and_prints_stage_bundle_cid() {
+        with_set_home(
+            "ELASTOS_TEST_BUNDLE_RECEIPT_CHILD",
+            "build_cmd::tests::capsule_build_assembles_clean_bundle_and_prints_stage_bundle_cid",
+            check_bundle_receipt,
+        );
+    }
+
+    #[cfg(unix)]
+    fn check_bundle_receipt() {
         use sha2::{Digest, Sha256};
 
         const CHILD: &str = "ELASTOS_TEST_BUNDLE_PROJECT";
@@ -1018,7 +1225,7 @@ mod tests {
             .unwrap();
             return;
         }
-        with_fake_cargo(&bus_v2_core(), |project, fake| {
+        with_fake_cargo_files(&bus_v2_core(), |project, fake| {
             std::fs::write(fake.join("plant"), r#"{"kind":"manifest"}"#).unwrap();
             let project = project.canonicalize().unwrap();
             let out = project.with_file_name("out");
@@ -1064,8 +1271,17 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn default_bundle_keeps_only_declared_icons_and_nested_component() {
+        with_set_home(
+            "ELASTOS_TEST_DEFAULT_BUNDLE_CHILD",
+            "build_cmd::tests::default_bundle_keeps_only_declared_icons_and_nested_component",
+            check_default_bundle,
+        );
+    }
+
+    #[cfg(unix)]
+    fn check_default_bundle() {
         use std::fs;
-        with_fake_cargo(&bus_v2_core(), |dir, _| {
+        with_fake_cargo(&bus_v2_core(), |dir| {
             let path = dir.join("capsule.json");
             let mut manifest: serde_json::Value =
                 serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -1152,7 +1368,12 @@ mod tests {
     /// directory, or the path-remap flags. When asked, it plants a symlink
     /// during `build`, after the pre-build path check has already passed.
     #[cfg(unix)]
-    fn with_fake_cargo(core: &[u8], body: impl FnOnce(&Path, &Path)) {
+    fn with_fake_cargo(core: &[u8], body: impl FnOnce(&Path)) {
+        with_fake_cargo_files(core, |dir, _| body(dir));
+    }
+
+    #[cfg(unix)]
+    fn with_fake_cargo_files(core: &[u8], body: impl FnOnce(&Path, &Path)) {
         let _guard = build_lock();
         let cargo = install_fake_cargo(core);
         let (_dir, project) = generated();
@@ -1251,7 +1472,7 @@ def split_remap(flag):
     if not flag.startswith(prefix):
         fail("not a remap flag: %r" % (flag,))
     body = flag[len(prefix) :]
-    destinations = ("/home/builder", "/cargo", "/src/elastos-runtime", "/rust", "/workspace", "/target")
+    destinations = ("/home/builder", "/cargo", "/src/elastos-runtime", "/rust", "/workspace", "/scratch", "/rustup")
     for dest in destinations:
         suffix = "=" + dest
         if body.endswith(suffix):
@@ -1281,8 +1502,8 @@ def require_build_rustflags():
     if raw.startswith("\x1f") or raw.endswith("\x1f") or "\x1f\x1f" in raw:
         fail("remap flags have an empty entry: %r" % (raw,))
     parts = raw.split("\x1f")
-    if len(parts) != 8 or parts[-2:] != ["-Cdebuginfo=0", "-Cstrip=symbols"]:
-        fail("want 6 remap flags and two codegen flags, got %r" % (parts,))
+    if len(parts) < 9 or parts[-2:] != ["-Cdebuginfo=0", "-Cstrip=symbols"]:
+        fail("want all remap flags and two codegen flags, got %r" % (parts,))
     parsed = [split_remap(part) for part in parts[:-2]]
     home = home_folder()
     set_home = (fixture / "home").read_text() if (fixture / "home").exists() else ""
@@ -1296,20 +1517,23 @@ def require_build_rustflags():
     sysroot = subprocess.check_output(
         ["rustc", "--print", "sysroot"], text=True
     ).strip()
-    expected = [
+    root = next(src for src, dst in parsed if dst == "/src/elastos-runtime")
+    expected = []
+    for src, dst in [
         (home, "/home/builder"),
+        (temporary, "/scratch"),
+        (os.getenv("RUSTUP_HOME") or os.path.join(home, ".rustup"), "/rustup"),
         (cargo_home, "/cargo"),
-        (None, "/src/elastos-runtime"),
+        (root, "/src/elastos-runtime"),
         (sysroot, "/rust"),
         (str(capsule), "/workspace"),
-        (str(target_dir), "/target"),
-    ]
-    for (got_from, got_to), (want_from, want_to) in zip(parsed, expected):
-        if got_to != want_to:
-            fail("remap to %r want %r in %r" % (got_to, want_to, parts))
-        if want_from is not None and got_from != want_from:
-            fail("remap from %r want %r" % (got_from, want_from))
-    root = parsed[2][0]
+    ]:
+        src = src.rstrip("/")
+        expected.append((src, dst))
+        if os.path.exists(src) and os.path.realpath(src) != src:
+            expected.append((os.path.realpath(src), dst))
+    if parsed != expected or str(target_dir) in raw:
+        fail("remaps %r want %r without scratch target" % (parsed, expected))
     if not os.path.isabs(root) or ".." in Path(root).parts:
         fail("repo root remap is not a normalized absolute path: %r" % (root,))
     marker = os.path.join(root, "scripts", "build-component-capsule.sh")
@@ -1395,9 +1619,6 @@ if Path.cwd().resolve() != capsule:
 
 resolved_manifest = str(Path(manifest).resolve())
 command = args[0]
-observed = ["RUSTC_WRAPPER", "RUSTFLAGS", "CARGO_PROFILE_RELEASE_LTO",
-            "CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "CARGO_NET_OFFLINE", "CARGO_ENCODED_RUSTFLAGS"]
-(fixture / command).write_text(json.dumps({k: os.getenv(k) for k in observed}))
 if command == "metadata":
     expected = [
         "metadata",
@@ -1423,9 +1644,10 @@ if command == "metadata":
     )
     sys.exit(0)
 
-if command == "build":
+if command == "rustc":
+    target = os.environ.get("CARGO_TARGET_DIR")
     expected = [
-        "build",
+        "rustc",
         "--locked",
         "--lib",
         "--target",
@@ -1433,12 +1655,14 @@ if command == "build":
         "--release",
         "--manifest-path",
         resolved_manifest,
+        "--",
+        "--remap-path-prefix=%s=/target" % target,
     ]
     if not args_match(args, expected):
         fail("cargo build args %r want %r" % (args, expected))
     require("CARGO_INCREMENTAL", "0")
     require("SOURCE_DATE_EPOCH", "0")
-    target = os.environ.get("CARGO_TARGET_DIR")
+    require("CARGO_BUILD_BUILD_DIR", target)
     if not target:
         fail("CARGO_TARGET_DIR missing")
     target_dir = Path(target).resolve()
@@ -1477,10 +1701,19 @@ fail("unexpected cargo command " + command)
     #[test]
     #[cfg(unix)]
     fn build_capsule_refuses_a_symlinked_entrypoint_outside_the_folder() {
+        with_set_home(
+            "ELASTOS_TEST_SYMLINK_ENTRY_CHILD",
+            "build_cmd::tests::build_capsule_refuses_a_symlinked_entrypoint_outside_the_folder",
+            check_symlinked_entry,
+        );
+    }
+
+    #[cfg(unix)]
+    fn check_symlinked_entry() {
         let outside = tempfile::tempdir().unwrap();
         let victim = outside.path().join("victim.wasm");
         std::fs::write(&victim, b"keep these exact bytes").unwrap();
-        with_fake_cargo(&bus_v2_core(), |project, _| {
+        with_fake_cargo(&bus_v2_core(), |project| {
             std::os::unix::fs::symlink(&victim, project.join("hello.component.wasm")).unwrap();
             let err = run(project.to_path_buf()).unwrap_err().to_string();
             assert!(
@@ -1494,10 +1727,19 @@ fail("unexpected cargo command " + command)
     #[test]
     #[cfg(unix)]
     fn build_capsule_refuses_a_symlinked_parent_outside_the_folder() {
+        with_set_home(
+            "ELASTOS_TEST_SYMLINK_PARENT_CHILD",
+            "build_cmd::tests::build_capsule_refuses_a_symlinked_parent_outside_the_folder",
+            check_symlinked_parent,
+        );
+    }
+
+    #[cfg(unix)]
+    fn check_symlinked_parent() {
         let outside = tempfile::tempdir().unwrap();
         let victim = outside.path().join("app.component.wasm");
         std::fs::write(&victim, b"keep these exact bytes").unwrap();
-        with_fake_cargo(&bus_v2_core(), |project, _| {
+        with_fake_cargo(&bus_v2_core(), |project| {
             std::os::unix::fs::symlink(outside.path(), project.join("out")).unwrap();
             set_entrypoint(project, "out/app.component.wasm");
             let err = run(project.to_path_buf()).unwrap_err().to_string();
@@ -1552,7 +1794,7 @@ fail("unexpected cargo command " + command)
             format!("--remap-path-prefix={home}=/home/builder")
         );
         #[cfg(unix)]
-        with_fake_cargo(&bus_v2_core(), |project, _| {
+        with_fake_cargo(&bus_v2_core(), |project| {
             run(project.to_path_buf()).unwrap()
         });
     }
@@ -1653,6 +1895,10 @@ fail("unexpected cargo command " + command)
             output.status.success(),
             "HOME {home} was the remap folder\n{stdout}{stderr}"
         );
+        assert!(
+            stdout.contains("1 passed"),
+            "child selected no test: {stdout}"
+        );
     }
 
     /// The symlink appears while `cargo build` is running, after the pre-build
@@ -1672,7 +1918,7 @@ fail("unexpected cargo command " + command)
                 let outside = tempfile::tempdir().unwrap();
                 let victim = outside.path().join("victim.wasm");
                 std::fs::write(&victim, b"keep these exact bytes").unwrap();
-                with_fake_cargo(&bus_v2_core(), |project, fake| {
+                with_fake_cargo_files(&bus_v2_core(), |project, fake| {
                     let plant = serde_json::json!({
                         "kind": "entrypoint", "entry": "hello.component.wasm", "victim": victim
                     });
@@ -1712,7 +1958,7 @@ fail("unexpected cargo command " + command)
                 let outside = tempfile::tempdir().unwrap();
                 let victim = outside.path().join("app.component.wasm");
                 std::fs::write(&victim, b"keep these exact bytes").unwrap();
-                with_fake_cargo(&bus_v2_core(), |project, fake| {
+                with_fake_cargo_files(&bus_v2_core(), |project, fake| {
                     set_entrypoint(project, "out/app.component.wasm");
                     let plant = serde_json::json!({
                         "kind": "parent", "entry": "out/app.component.wasm", "outside": outside.path()
@@ -1749,7 +1995,7 @@ fail("unexpected cargo command " + command)
                 "build_capsule_writes_an_entrypoint_in_a_missing_subfolder"
             ),
             || {
-                with_fake_cargo(&bus_v2_core(), |project, _| {
+                with_fake_cargo(&bus_v2_core(), |project| {
                     assert!(!project.join("nested").exists());
                     set_entrypoint(project, "nested/app.component.wasm");
                     run(project.to_path_buf()).unwrap();
@@ -1778,7 +2024,7 @@ fail("unexpected cargo command " + command)
                 "build_capsule_refuses_invalid_component_exports_by_name"
             ),
             || {
-                with_fake_cargo(b"\0asm\x01\0\0\0", |project, _| {
+                with_fake_cargo(b"\0asm\x01\0\0\0", |project| {
                     let err = run(project.to_path_buf()).unwrap_err().to_string();
                     assert!(err.contains("elastos:bus/lifecycle@2.0.0"), "{err}");
                     assert!(!project.join("hello.component.wasm").is_file());

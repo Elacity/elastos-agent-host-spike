@@ -672,17 +672,17 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum CapsuleSubcommand {
-    /// Build a Bus v2 capsule in place and print its component checksum
+    /// Build a clean Bus v2 capsule bundle and print its CID and directory
     Build {
         /// Capsule directory
         #[arg(default_value = ".")]
         dir: PathBuf,
 
-        /// Reserved for bundle output. The component is written in place.
+        /// Use a new directory outside the capsule or the default <DIR>/dist/bundle
         #[arg(long)]
         out: Option<PathBuf>,
 
-        /// Reserved for JSON output. The builder prints a checksum and path.
+        /// Print bundle_cid, bundle_dir and component_sha256 as JSON
         #[arg(long)]
         json: bool,
     },
@@ -2658,6 +2658,15 @@ mod tests {
         use std::path::{Path, PathBuf};
 
         let parsed = |args: &[&str]| super::Cli::try_parse_from(args);
+        let help = parsed(&["elastos", "capsule", "build", "--help"])
+            .err()
+            .unwrap();
+        assert_eq!(help.kind(), ErrorKind::DisplayHelp);
+        let help = help.to_string();
+        assert!(help.contains("dist/bundle"), "{help}");
+        for field in ["bundle_cid", "bundle_dir", "component_sha256"] {
+            assert!(help.contains(field), "{help}");
+        }
         let build = [
             "elastos",
             "capsule",
