@@ -4821,15 +4821,25 @@ fn zero_run_budget_is_refused_before_any_engine_starts() {
     assert!(names(&work).is_empty(), "{:?}", names(&work));
 }
 
-/// Task 043: stream 128 KiB of x's to stderr, then to stdout, without
-/// building a large shell string. Exit with `status`.
+/// Task 043: a stand-in that writes 128 KiB, twice a pipe buffer, to stderr
+/// and then to stdout with shell builtins only (no child process can hold a
+/// pipe), then exits with `status`.
 fn loud(folder: &Path, name: &str, status: u8) -> PathBuf {
     let script = format!(
-        r"#!/bin/sh
-head -c 131072 /dev/zero | tr '\0' x >&2
-head -c 131072 /dev/zero | tr '\0' x
+        r#"#!/bin/sh
+s=x
+for i in 1 2 3 4 5 6 7 8 9 10 11 12; do s="$s$s"; done
+write_stream() {{
+    i=0
+    while [ "$i" -lt 32 ]; do
+        printf '%s' "$s"
+        i=$((i + 1))
+    done
+}}
+write_stream >&2
+write_stream
 exit {status}
-"
+"#
     );
     stand_in(folder, name, &script)
 }
