@@ -5608,7 +5608,6 @@ pub(crate) fn plan_update_support_stage(
     })
 }
 
-#[cfg(all(test, unix))]
 pub(crate) async fn stage_update_support(
     data_dir: &Path,
     old_bytes: &[u8],

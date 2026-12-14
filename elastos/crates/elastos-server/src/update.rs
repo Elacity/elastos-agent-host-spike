@@ -1757,18 +1757,12 @@ async fn run_upgrade_with_restart(
             &source.publisher_dids,
         );
         let mut changed_capsules = changed_capsule_names(Some(&old_components), &comp_data)?;
-        let plan = crate::setup::plan_update_support_stage(
-            data_dir,
-            &old_components,
-            &comp_data,
-            &component_platform,
-            &records,
-        )?;
         let mut progress = CliProgress;
         let (stage, mut paths) = on_heap(|| {
-            crate::setup::stage_planned_update_support(
+            crate::setup::stage_update_support(
                 data_dir,
-                plan,
+                &old_components,
+                &comp_data,
                 &component_platform,
                 &records,
                 fetch_fn,
@@ -3931,7 +3925,6 @@ mod tests {
             .try_with(|files| artifacts.extend(files.clone()));
         artifacts.extend(support);
         let fetch: FetchFn = Box::new(move |cid| {
-            crate::setup::release_closure_tests::transport::count_fetch();
             let bytes = artifacts
                 .get(&cid)
                 .cloned()
@@ -6137,9 +6130,11 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn normal_update_recovers_changed_support_offline() {
-        use crate::setup::release_closure_tests::transport::{FETCHES, FILES};
+    async fn normal_update_recovers_changed_support_offline() -> anyhow::Result<()> {
+        use crate::setup::release_closure_tests::transport::FILES;
         use sha2::{Digest, Sha256};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::{fs, io::Write, os::unix::fs::MetadataExt};
         let components = |provider: &[u8], archive: &[u8]| {
             serde_json::to_vec(&serde_json::json!({
                 "schema":"elastos.components/v1", "capsules":{},
@@ -6160,28 +6155,41 @@ mod tests {
         let previous = components(b"old provider", &old);
         let next = components(b"new provider", &new);
         let (_fixture, data, binary, _) = default_apply_fixture(EMPTY_COMPONENTS);
-        let served = std::collections::HashMap::from([
+        let mut served = std::collections::HashMap::from([
             (raw_cid(&old), old),
             (raw_cid(&new), new),
             (raw_cid(b"old provider"), b"old provider".to_vec()),
             (raw_cid(b"new provider"), b"new provider".to_vec()),
         ]);
-        let apply = |exe: &'static [u8], manifest, version, undo| {
-            FILES.scope(
-                served.clone(),
-                apply_signed_fixture_with_version(
-                    &data,
-                    exe,
-                    manifest,
-                    ApplyMode::Normal,
-                    version,
-                    false,
-                    undo,
-                ),
-            )
+        let executable = |version: &str| format!("#!/bin/sh\nprintf 'elastos {version}\\n'\n");
+        let mut publish = |version: &str, manifest: &[u8]| {
+            let (_root, dir, bin, mut source) = default_apply_fixture(manifest);
+            source.installed_version = version.into();
+            fs::write(&bin, executable(version)).unwrap();
+            publish_installed_fixture(&dir, &bin, &source, manifest);
+            for (_, bytes) in release_files(&dir, &bin) {
+                served.insert(raw_cid(&bytes), bytes);
+            }
+            raw_cid(&fs::read(installation_release_head_path(&dir)).unwrap())
         };
-        let installed = b"#!/bin/sh\nprintf 'elastos 2.0.2\\n'\n";
-        apply(installed, &previous, "2.0.2", false).await.unwrap();
+        let installed = publish("2.0.2", &previous);
+        let upgrade = publish("3.0.0", &next);
+        let older = publish("0.7.0", EMPTY_COMPONENTS);
+        let fetches = std::sync::Arc::new(AtomicUsize::new(0));
+        let calls = fetches.clone();
+        let artifacts = served.clone();
+        let fetch: FetchFn = Box::new(move |cid| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let bytes = artifacts[&cid].clone();
+            Box::pin(async move { Ok(bytes) })
+        });
+        let apply = |head, undo| {
+            let run = run_update_for_data_dir(
+                &data, &fetch, None, false, head, "0.6.0", true, undo, false,
+            );
+            FILES.scope(served.clone(), run)
+        };
+        apply(Some(installed), false).await?;
         let provider = data.join("bin/did-provider");
         let bundle = data.join("capsules/system");
         assert_eq!(
@@ -6190,14 +6198,9 @@ mod tests {
         );
         let snapshot = || {
             let mut files = release_files(&data, &binary);
-            for path in [
-                provider.clone(),
-                bundle.join("payload.bin"),
-                bundle.join("capsule.json"),
-                bundle.join(".elastos-cid"),
-                bundle.join(".elastos-artifact-sha256"),
-            ] {
-                files.push((path.clone(), std::fs::read(path).unwrap()));
+            files.push((provider.clone(), fs::read(&provider).unwrap()));
+            for (path, (_, bytes)) in installer::files(&bundle, false) {
+                files.push((path, bytes));
             }
             files
                 .into_iter()
@@ -6205,11 +6208,10 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let before = snapshot();
-        let executable = b"#!/bin/sh\nprintf 'elastos 3.0.0\\n'\n";
-        let auth = crate::auth::auth_state_path(&data).unwrap();
-        std::fs::create_dir_all(auth.parent().unwrap()).unwrap();
-        std::fs::write(&auth, b"invalid owner state").unwrap();
-        let update = || apply(executable, &next, "3.0.0", false);
+        let auth = crate::auth::auth_state_path(&data)?;
+        fs::create_dir_all(auth.parent().unwrap())?;
+        fs::write(&auth, b"invalid owner state")?;
+        let update = || apply(Some(upgrade.clone()), false);
         let error = update().await.unwrap_err();
         assert!(
             format!("{error:#}").contains("original release files restored"),
@@ -6218,51 +6220,38 @@ mod tests {
         assert_eq!(snapshot(), before);
         // Hold the host lock so the update yields after activation. Dropping
         // the future leaves a committing journal for a fresh offline writer.
-        let host = crate::host_lock::acquire_host_process_lock(&data, "fixture", "online").unwrap();
-        let original = std::fs::File::open(&bundle).unwrap();
-        let mut held = std::fs::File::options()
-            .write(true)
-            .open(&provider)
-            .unwrap();
+        let host = crate::host_lock::acquire_host_process_lock(&data, "fixture", "online")?;
+        let original = fs::File::open(&bundle)?;
+        let mut held = fs::File::options().write(true).open(&provider)?;
         tokio::select! {
             result = update() => panic!("expected a pending activation: {result:?}"),
             () = async {
-                while std::fs::read(&binary).unwrap() != executable {
+                while fs::read(&binary).unwrap() != executable("3.0.0").as_bytes() {
                     tokio::task::yield_now().await;
                 }
             } => {}
         }
         drop(host);
         assert!(InstallTransaction::has_pending_recovery(&binary));
-        assert_eq!(std::fs::read(&provider).unwrap(), b"new provider");
-        assert_eq!(
-            std::fs::read(bundle.join("payload.bin")).unwrap(),
-            b"new support"
-        );
-        use std::io::Write;
-        held.write_all(b"late writer").unwrap();
-        let requests = FETCHES.get();
+        assert_eq!(fs::read(&provider)?, b"new provider");
+        assert_eq!(fs::read(bundle.join("payload.bin"))?, b"new support");
+        held.write_all(b"late writer")?;
+        let requests = fetches.load(Ordering::SeqCst);
         assert!(requests > 0);
-        FILES.sync_scope(Default::default(), || {
-            InstallTransaction::acquire(&data, &binary)
-                .unwrap()
-                .recover()
-                .unwrap();
-        });
-        assert_eq!(FETCHES.get(), requests);
+        let offline = std::collections::HashMap::from([("offline".into(), vec![])]);
+        FILES.sync_scope(offline, || {
+            InstallTransaction::acquire(&data, &binary)?.recover()
+        })?;
+        assert_eq!(fetches.load(Ordering::SeqCst), requests);
         assert_eq!(snapshot(), before);
         // Activation moves the complete directory aside in one rename.
-        use std::os::unix::fs::MetadataExt;
-        assert_eq!(
-            original.metadata().unwrap().ino(),
-            std::fs::metadata(&bundle).unwrap().ino()
-        );
+        assert_eq!(original.metadata()?.ino(), fs::metadata(&bundle)?.ino());
         assert!(!InstallTransaction::has_pending_recovery(&binary));
 
-        std::fs::remove_file(auth).unwrap();
-        let older = b"#!/bin/sh\nprintf 'elastos 0.7.0\\n'\n";
-        apply(older, EMPTY_COMPONENTS, "0.7.0", true).await.unwrap();
+        fs::remove_file(auth)?;
+        apply(Some(older), true).await?;
         assert!(!provider.exists() && !bundle.exists());
+        Ok(())
     }
 
     #[cfg(unix)]

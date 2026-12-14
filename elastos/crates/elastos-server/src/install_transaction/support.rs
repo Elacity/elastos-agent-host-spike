@@ -266,8 +266,6 @@ pub(super) fn prepare(tx: &InstallTransaction, paths: &[(PathBuf, PathBuf)]) -> 
             }
             if entry.original.is_some() {
                 copy_tree(&tx.data_dir.join(&entry.path), &scratch(tx, index, false))?;
-                // Activation moves the original into its delivery slot. The
-                // checksummed rollback copy stays independent of live handles.
             }
             require_original(tx, &journal.support)?;
         }
@@ -313,8 +311,9 @@ pub(super) fn require_installed(
                 } else {
                     entry.candidate.clone()
                 },
-            "installed release support changed at {}. Keep recovery files and run `elastos home --browser` to finish recovery.",
-            tx.data_dir.join(&entry.path).display()
+            "installed release support changed at {}. Keep recovery files and run `elastos {}` to finish recovery.",
+            tx.data_dir.join(&entry.path).display(),
+            if tx.restart_record_if_any()?.is_some() { "home --browser" } else { "update" }
         );
     }
     Ok(())
@@ -389,9 +388,7 @@ pub(super) fn activate(tx: &InstallTransaction, entries: &[Entry]) -> anyhow::Re
         let destination = tx.data_dir.join(&entry.path);
         tx.check_parent(destination.parent().unwrap(), true)?;
         if entry.original.is_some() {
-            // A recursive eviction can leave a half-deleted live tree on a
-            // crash. Move the complete original aside before publishing its
-            // replacement. Recovery already accepts a missing destination.
+            // Park the whole tree atomically. The snapshot stays independent of live handles.
             let previous = delivery(tx, index, false);
             anyhow::ensure!(state(&previous)?.is_none(), "support restore path occupied");
             fs::rename(&destination, &previous)?;
@@ -506,15 +503,6 @@ fn has_recorded_cache_repair(
     Ok(false)
 }
 
-fn require_snapshot(path: &Path, entry: &Entry) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        state(path)? == entry.original,
-        "release support rollback changed at {}. Keep recovery files for operator repair.",
-        path.display()
-    );
-    Ok(())
-}
-
 pub(super) fn validate_restore(tx: &InstallTransaction, entries: &[Entry]) -> anyhow::Result<()> {
     let allow_missing = tx
         .read_journal()?
@@ -530,7 +518,11 @@ pub(super) fn validate_restore(tx: &InstallTransaction, entries: &[Entry]) -> an
             tx.data_dir.join(&entry.path).display()
         );
         if current != entry.original {
-            require_snapshot(&scratch(tx, index, false), entry)?;
+            anyhow::ensure!(
+                state(&scratch(tx, index, false))? == entry.original,
+                "release support rollback changed at {}. Keep recovery files for operator repair.",
+                scratch(tx, index, false).display()
+            );
         }
     }
     Ok(())
@@ -558,7 +550,10 @@ pub(super) fn restore(tx: &InstallTransaction, entries: &[Entry]) -> anyhow::Res
                 }
                 // Recheck after rename in case an open handle wrote during it.
                 if state(&destination)? != entry.original {
-                    require_snapshot(&recorded, entry)?;
+                    anyhow::ensure!(
+                        state(&recorded)? == entry.original,
+                        "release support rollback changed"
+                    );
                     remove(&prepared)?;
                     remove(&destination)?;
                     fs::rename(&recorded, &destination)?;

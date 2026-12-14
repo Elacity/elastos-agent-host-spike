@@ -1235,61 +1235,82 @@ fn normal_admitted_prefix_finishes_all_five_consumed_roles() {
 }
 
 #[test]
-fn cli_support_checks_migration_commit_and_interrupted_cleanup() {
+fn cli_support_checks_migration_commit_and_interrupted_cleanup() -> anyhow::Result<()> {
     for step in ["migration", "commit", "cleanup", "missing", "damaged"] {
         let fixture = RestartFixture::new();
         let writer = fixture.writer();
         let relative = PathBuf::from("bin/provider");
         let live = fixture.data.join(&relative);
         let candidate = fixture.root.path().join("candidate");
-        fs::create_dir(live.parent().unwrap()).unwrap();
-        write_new(&live, b"old", 0o755).unwrap();
-        write_new(&candidate, b"new", 0o755).unwrap();
+        fs::create_dir(live.parent().unwrap())?;
+        write_new(&live, b"old", 0o755)?;
+        write_new(&candidate, b"new", 0o755)?;
         prepare_release(&writer);
-        writer.prepare_support(&[(relative, candidate)]).unwrap();
-        let activation = writer.activate_artifacts_for_support().unwrap();
+        writer.prepare_support(&[(relative, candidate)])?;
+        let activation = writer.activate_artifacts_for_support()?;
         let scratch = fixture.data.join(support::SCRATCH);
         let parked = scratch.join("restore-0");
         match step {
             "migration" => {
-                fs::write(&live, b"changed").unwrap();
+                fs::write(&live, b"changed")?;
                 assert!(activation
                     .authorize_principal_root_migration(&fixture.data)
                     .is_err());
-                fs::write(&live, b"new").unwrap();
+                fs::write(&live, b"new")?;
             }
             "commit" => {
                 let result = writer.commit_with(|_| Ok(fs::write(&live, b"changed")?), || Ok(()));
                 assert!(result.is_err());
-                fs::write(&live, b"new").unwrap();
+                fs::write(&live, b"new")?;
             }
             "cleanup" => {
-                fs::write(parked, b"late write").unwrap();
-                activation
-                    .authorize_principal_root_migration(&fixture.data)
-                    .unwrap();
-                let mut journal = writer.read_journal().unwrap().unwrap();
-                writer.commit_checked(|| Ok(())).unwrap();
+                fs::write(parked, b"late write")?;
+                activation.authorize_principal_root_migration(&fixture.data)?;
+                let mut journal = writer.read_journal()?.unwrap();
+                writer.commit_checked(|| Ok(()))?;
                 journal.phase = Phase::Committed;
-                writer.write_journal(&journal).unwrap();
+                writer.write_journal(&journal)?;
             }
-            "missing" => fs::remove_file(parked).unwrap(),
+            "missing" => fs::remove_file(parked)?,
             _ => {
-                fs::write(parked, b"late write").unwrap();
-                fs::write(scratch.join("rollback-0"), b"damaged").unwrap();
+                fs::write(parked, b"late write")?;
+                fs::write(scratch.join("rollback-0"), b"damaged")?;
                 assert!(writer.recover().is_err());
-                assert_eq!(fs::read(&live).unwrap(), b"new");
-                fs::write(scratch.join("rollback-0"), b"old").unwrap();
+                assert_eq!(fs::read(&live)?, b"new");
+                fs::write(scratch.join("rollback-0"), b"old")?;
             }
         }
-        writer.recover().unwrap();
+        writer.recover()?;
         fixture.assert_release(&writer, step != "cleanup");
-        assert_eq!(
-            fs::read(live).unwrap(),
-            if step == "cleanup" { b"new" } else { b"old" }
-        );
+        let expected = if step == "cleanup" { b"new" } else { b"old" };
+        assert_eq!(fs::read(live)?, expected);
         assert_no_transaction_scratch(&writer);
     }
+    Ok(())
+}
+
+#[test]
+fn cli_recovers_capsules_after_interrupted_committed_cleanup() -> anyhow::Result<()> {
+    let fixture = RestartFixture::new();
+    let writer = prepared_capsules(&fixture);
+    let probe = fixture.data.join("capsules/probe");
+    writer.activate_artifacts_for_support()?;
+    let cid = crate::stage_cmd::bundle_cid(&probe).unwrap();
+    // Stop cleanup after the committed journal is durable.
+    let scratch = fixture.data.join(support::SCRATCH);
+    let interrupt = || Ok(fs::write(scratch.join("foreign"), b"stop")?);
+    assert!(writer.commit_checked(interrupt).is_err());
+    assert_eq!(writer.read_journal()?.unwrap().phase, Phase::Committed);
+    fs::remove_dir_all(scratch)?;
+    drop(writer);
+    let writer = fixture.writer();
+    writer.recover()?;
+    writer.recover()?;
+    fixture.assert_release(&writer, false);
+    assert_no_transaction_scratch(&writer);
+    let recorded = crate::setup::recorded_install_cid(&fixture.data, &probe);
+    assert_eq!(recorded, Some(cid));
+    Ok(())
 }
 
 #[test]
@@ -1415,10 +1436,7 @@ fn staged_support_recovers_interrupted_activation_and_preserves_owner_data() {
 /// A support folder that is a component capsule keeps the Home's record of
 /// the walk CID of the bytes the transaction verified, so a start after the
 /// update reads an accepted folder.
-#[test]
-fn finished_restart_records_support_capsule_folders() {
-    let fixture = RestartFixture::new();
-    let destination = fixture.data.join("capsules/probe");
+fn prepared_capsules(fixture: &RestartFixture) -> InstallTransaction {
     let manifest = br#"{"schema":"elastos.capsule/v1","version":"0.1.0","name":"probe","role":"app","type":"wasm","entrypoint":"probe.wasm"}"#;
     let candidate = fixture.root.path().join("candidate-probe");
     fs::create_dir_all(candidate.join("probe")).unwrap();
@@ -1429,6 +1447,14 @@ fn finished_restart_records_support_capsule_folders() {
     writer
         .prepare_support(&[(PathBuf::from("capsules"), candidate)])
         .unwrap();
+    writer
+}
+
+#[test]
+fn finished_restart_records_support_capsule_folders() {
+    let fixture = RestartFixture::new();
+    let destination = fixture.data.join("capsules/probe");
+    let writer = prepared_capsules(&fixture);
     writer.prepare_restart(restart_plan()).unwrap();
     writer.commit_checked(|| Ok(())).unwrap();
     let candidate_start = started(&writer, false);

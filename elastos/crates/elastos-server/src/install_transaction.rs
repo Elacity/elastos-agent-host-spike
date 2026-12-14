@@ -670,7 +670,7 @@ impl InstallTransaction {
                 }
             }
             support::require_installed(self, &journal.support, false)?;
-            support::record_capsule_folders(self, &journal.support);
+            return self.finish_release(&journal);
         } else {
             // Validate the complete restore plan before changing a release file.
             for entry in &journal.entries {
@@ -1137,11 +1137,14 @@ impl InstallTransaction {
             )?;
         }
         support::require_installed(self, &journal.support, previous)?;
-        // The release is final here: support verification is done and no
-        // rollback can follow, so each support folder that is a component
-        // capsule keeps this release's walk CID.
+        self.finish_release(&journal)
+    }
+
+    fn finish_release(&self, journal: &Journal) -> anyhow::Result<()> {
+        // CID records can change a journaled directory. Retire its hash first.
+        self.cleanup(journal)?;
         support::record_capsule_folders(self, &journal.support);
-        self.cleanup(&journal)
+        Ok(())
     }
 
     /// The CLI activates verified support with the binary and components before migration.
@@ -1266,8 +1269,7 @@ impl InstallTransaction {
         if journal.restart.is_some() {
             Ok(())
         } else {
-            support::record_capsule_folders(self, &journal.support);
-            self.cleanup(&journal)
+            self.finish_release(&journal)
         }
     }
 
