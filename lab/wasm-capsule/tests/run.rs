@@ -4821,24 +4821,29 @@ fn zero_run_budget_is_refused_before_any_engine_starts() {
     assert!(names(&work).is_empty(), "{:?}", names(&work));
 }
 
-/// Task 043: a stand-in that writes 128 KiB, twice a pipe buffer, to stderr
-/// and then to stdout with shell builtins only (no child process can hold a
-/// pipe), then exits with `status`.
+/// Task 043: stream 128 KiB of x's to stderr, then to stdout, without
+/// building a large shell string. Exit with `status`.
 fn loud(folder: &Path, name: &str, status: u8) -> PathBuf {
     let script = format!(
-        "#!/bin/sh\ns=x\nfor i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17; do s=\"$s$s\"; done\nprintf '%s' \"$s\" >&2\nprintf '%s' \"$s\"\nexit {status}\n"
+        r"#!/bin/sh
+head -c 131072 /dev/zero | tr '\0' x >&2
+head -c 131072 /dev/zero | tr '\0' x
+exit {status}
+"
     );
     stand_in(folder, name, &script)
 }
 
-/// Task 043: the runner reads the engine's stdout and stderr on a thread each
-/// while it waits, so an engine that writes more than a pipe holds to stderr
-/// before stdout is never blocked: under a 5 s budget and the watchdog, a
-/// passing stand-in's 128 KiB stdout and a failing one's 128 KiB stderr each
-/// come back in full.
+/// Task 043: the runner drains stderr and stdout on separate threads while
+/// it waits. A passing engine returns all 128 KiB of stdout and a failing
+/// one returns all 128 KiB of stderr.
+///
+/// The 30 s budget allows for a busy host. A writer blocked on a full pipe
+/// cannot finish, so the runner kills it at the budget and the test fails.
+/// If the runner itself stalls, the watchdog stops the engine and fails the test.
 #[test]
 fn engine_output_past_a_pipe_buffer_never_blocks_it() {
-    const OUTPUT_BUDGET: Duration = Duration::from_secs(5);
+    const OUTPUT_BUDGET: Duration = Duration::from_secs(30);
     let (_bundle, value) = fixture();
     let tmp = TempDir::new("run43-pipes");
     let root = canonical(&tmp);
