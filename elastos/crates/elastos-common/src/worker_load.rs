@@ -445,10 +445,12 @@ pub struct HomeRun {
 impl HomeRun {
     pub fn write_stop(&mut self, output: &mut impl Write) -> Result<(), WireError> {
         let seq = self.stop_seq.ok_or(WireError::Field("stop"))?;
-        let next = self.next.take().ok_or(WireError::Field("ended"))?;
+        // A failed write leaves the next reply in place so Home can drain it.
+        if self.next.is_none() {
+            return Err(WireError::Field("ended"));
+        }
         let stop = self.loaded.control("stop", seq);
         write_frame(output, &serde_json::to_vec(&stop)?)?;
-        self.next = Some(next);
         self.stop_seq = None;
         Ok(())
     }
@@ -541,6 +543,41 @@ mod tests {
         assert!(home.receive(&body).is_err());
         let mut fresh = ack().write_run(&mut frames, 2, &manifest).unwrap();
         assert!(fresh.receive(&body).is_err());
+    }
+
+    #[test]
+    fn stop_write_error_keeps_the_next_reply() {
+        let manifest = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/components/bus-v1/capsule.json"
+        ))
+        .unwrap();
+        let ack = || Loaded::decode(&serde_json::to_vec(&loaded()).unwrap()).unwrap();
+        let mut home = ack().write_run(&mut Vec::new(), 2, &manifest).unwrap();
+        let error = home.write_stop(&mut BrokenWrite).unwrap_err();
+        assert!(
+            matches!(error, WireError::Io(ref io) if io.kind() == io::ErrorKind::BrokenPipe),
+            "stop write must report the I/O error, got {error:?}"
+        );
+        let ready = serde_json::to_vec(&ack().control("guest_ready", 2)).unwrap();
+        assert_eq!(home.receive(&ready).unwrap(), Event::GuestReady);
+        let mut end = ack().control("ended", 3);
+        end["outcome"] = json!("returned");
+        assert_eq!(
+            home.receive(&serde_json::to_vec(&end).unwrap()).unwrap(),
+            Event::Ended(Outcome::Returned)
+        );
+    }
+
+    struct BrokenWrite;
+
+    impl Write for BrokenWrite {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "worker exited"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
     }
 
     #[test]
