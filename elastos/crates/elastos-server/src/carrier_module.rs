@@ -91,7 +91,7 @@ pub async fn select(data: &Path, command: CarrierCommand) -> anyhow::Result<Stri
     let _lock = lock_lifecycle(data).await.map_err(&refuse)?;
     let (runtime, _scratch) = admission_runtime(data).await.map_err(&refuse)?;
     admit(&runtime, data, &cid).await.map_err(&refuse)?;
-    config_file::update(data, |table| {
+    config_file::update_carrier_selection(data, |table| {
         table.insert("carrier_module".into(), toml::Value::String(cid.clone()));
         Ok(())
     })

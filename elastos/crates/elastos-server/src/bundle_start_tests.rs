@@ -9114,6 +9114,26 @@ async fn carrier_use_preserves_config_until_readmission() -> anyhow::Result<()> 
     );
     assert_eq!(fs::read(&config)?, trusted.as_bytes());
     held.unlock()?;
+    crate::config_file::fail_next_config_parent_sync(&config);
+    let sync_refused = select(&data, Use { cid: cid.clone() }).await.unwrap_err();
+    assert!(
+        matches!(
+            sync_refused.downcast_ref(),
+            Some(ProviderError::Unavailable(_))
+        ) && sync_refused
+            .to_string()
+            .contains("parent directory sync failed")
+            && !sync_refused.to_string().contains("peer unavailable"),
+        "{sync_refused}"
+    );
+    assert_eq!(fs::read(&config)?, trusted.as_bytes());
+    let staged_tmp = fs::read_dir(&data)?.flatten().any(|entry| {
+        entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".config.toml.")
+    });
+    assert!(!staged_tmp, "a refused sync left a staged config file");
     select(&data, Use { cid: cid.clone() }).await?;
     assert_eq!(crate::carrier_module::configured(&data)?, Some(cid.clone()));
     let registry = Arc::new(ProviderRegistry::new());
