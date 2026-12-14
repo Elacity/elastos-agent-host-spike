@@ -565,17 +565,28 @@ impl HostState {
         caller: Option<&str>,
         id: &str,
     ) -> Option<crate::providers::bus2_ui::Frame> {
-        let book = self.book(&CapsuleId::new(id))?;
+        self.try_read_v2_frame(caller, id).ok()
+    }
+
+    /// Keep the refusal cause for input to components without a Runtime registry entry.
+    pub fn try_read_v2_frame(
+        &self,
+        caller: Option<&str>,
+        id: &str,
+    ) -> std::result::Result<Frame, &'static str> {
+        let book = self
+            .book(&CapsuleId::new(id))
+            .ok_or("the app was not found")?;
         // Book, then frames: the same order as stop, forget, and the exit task.
         let book = book.lock().expect("grant book");
         if book.closed {
-            return None;
+            return Err("the app is not running");
         }
         let stored = {
             let frames = self.frames.lock().expect("frames");
-            let stored = frames.get(id)?;
+            let stored = frames.get(id).ok_or("the app has no frame")?;
             if stored.principal.as_deref() != caller {
-                return None;
+                return Err("the frame belongs to another principal");
             }
             stored.frame.clone()
         };
@@ -592,7 +603,7 @@ impl HostState {
                 crate::providers::bus2_ui::blank_grant(&mut frame, &grant);
             }
         }
-        Some(frame)
+        Ok(frame)
     }
 
     /// The grant behind the picture of `resource` that `app` shows `caller`

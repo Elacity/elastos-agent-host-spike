@@ -12118,6 +12118,7 @@ mod service_decision_ticket_tests {
 mod home_frame_binding_tests {
     use super::{home_frame_binding_refusal, HomeLaunchTokenContext};
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn people_guest_input_reaches_the_runtime_boundary() {
         use super::super::*;

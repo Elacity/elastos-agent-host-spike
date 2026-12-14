@@ -199,8 +199,9 @@ pub(crate) async fn resident_press(
     let Some(provider) = runtime.component_guests() else {
         return (StatusCode::CONFLICT, "the app has stopped").into_response();
     };
-    let Some(app) = resident_app_id(&runtime, &request.app, &principal).await else {
-        return resident_input_refusal(&request.app);
+    let app = match resolve_app(&runtime, &request.app, &principal).await {
+        Ok(id) => id,
+        Err(reason) => return (StatusCode::CONFLICT, reason).into_response(),
     };
     match provider
         .press_v2_frame(Some(&principal), &app, request.revision, &request.action)
@@ -324,8 +325,9 @@ pub(crate) async fn resident_frame_submit(
     let Some(guests) = runtime.component_guests() else {
         return (StatusCode::CONFLICT, "the app has stopped").into_response();
     };
-    let Some(app) = resident_app_id(&runtime, &submit.app, &principal).await else {
-        return resident_input_refusal(&submit.app);
+    let app = match resolve_app(&runtime, &submit.app, &principal).await {
+        Ok(id) => id,
+        Err(reason) => return (StatusCode::CONFLICT, reason).into_response(),
     };
     match guests
         .submit_v2_frame(
@@ -381,8 +383,9 @@ pub(crate) async fn resident_frame_change(
     let Some(guests) = runtime.component_guests() else {
         return (StatusCode::CONFLICT, "the app has stopped").into_response();
     };
-    let Some(app) = resident_app_id(&runtime, &change.app, &principal).await else {
-        return resident_input_refusal(&change.app);
+    let app = match resolve_app(&runtime, &change.app, &principal).await {
+        Ok(id) => id,
+        Err(reason) => return (StatusCode::CONFLICT, reason).into_response(),
     };
     match guests
         .change_v2_frame(
@@ -420,8 +423,9 @@ pub(crate) async fn resident_frame_press(
     let Some(guests) = runtime.component_guests() else {
         return (StatusCode::CONFLICT, "the app has stopped").into_response();
     };
-    let Some(app) = resident_app_id(&runtime, &press.app, &principal).await else {
-        return resident_input_refusal(&press.app);
+    let app = match resolve_app(&runtime, &press.app, &principal).await {
+        Ok(id) => id,
+        Err(reason) => return (StatusCode::CONFLICT, reason).into_response(),
     };
     match guests
         .press_v2_frame(Some(&principal), &app, press.revision, &press.action)
@@ -476,34 +480,40 @@ fn home_app_session_token(token: &str) -> bool {
         == Some("elastos.home.launch-token/v4")
 }
 
-fn resident_input_refusal(app: &str) -> axum::response::Response {
-    let reason = if app.starts_with("component-") {
-        "the frame belongs to another principal"
-    } else {
-        "the app has stopped or has multiple activations"
-    };
-    (StatusCode::CONFLICT, reason).into_response()
+async fn resident_app_id(runtime: &Runtime, app: &str, principal: &str) -> Option<String> {
+    resolve_app(runtime, app, principal).await.ok()
 }
 
 /// A public name selects one live activation. An exact id still requires ownership.
-async fn resident_app_id(runtime: &Runtime, app: &str, principal: &str) -> Option<String> {
+async fn resolve_app(runtime: &Runtime, app: &str, caller: &str) -> Result<String, &'static str> {
     let capsules = runtime.list_capsules().await;
     let live = |c: &crate::runtime::RunningCapsuleInfo| {
-        c.principal.as_deref() == Some(principal)
-            && c.ended_at.is_none()
+        c.ended_at.is_none()
             && matches!(c.status.as_str(), "starting" | "running")
             && !runtime.activation_is_stopping(&c.id)
     };
-    let mut named = capsules.iter().filter(|c| c.name == app && live(c));
+    let mut named = capsules
+        .iter()
+        .filter(|c| c.name == app && c.principal.as_deref() == Some(caller) && live(c));
     if let Some(first) = named.next() {
-        return named.next().is_none().then(|| first.id.clone());
+        if named.next().is_some() {
+            return Err("the app has multiple activations");
+        }
+        return Ok(first.id.clone());
     }
     if let Some(exact) = capsules.iter().find(|c| c.id == app) {
-        return live(exact).then(|| exact.id.clone());
+        if !live(exact) {
+            return Err("the app is not running");
+        }
+        if exact.principal.as_deref() != Some(caller) {
+            return Err("the frame belongs to another principal");
+        }
+        return Ok(exact.id.clone());
     }
     // A component started directly by the provider has only its bound frame.
-    runtime.host_state().read_v2_frame(Some(principal), app)?;
-    Some(app.to_owned())
+    let host = runtime.host_state();
+    host.try_read_v2_frame(Some(caller), app)?;
+    Ok(app.to_owned())
 }
 
 async fn resident_frame_body(
@@ -1726,6 +1736,49 @@ pub(crate) mod tests {
                 .map(crate::resource_bridge::BridgePrincipal::principal_str),
             Some(context.principal_id())
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn people_launch_route_reuses_the_running_session_and_audits_once() {
+        use crate::runtime::tests::{people_runtime, wait_v2_status};
+        use axum::{body::Body, http::Request, routing::post};
+        use tower::ServiceExt;
+
+        let (runtime, dir) = people_runtime().await;
+        let runtime = Arc::new(runtime);
+        let audit = Arc::new(AuditLog::new());
+        let data = dir.path();
+        let context = gateway::bind_device_session_grant(data, &["people"]).unwrap();
+        let app = axum::Router::new()
+            .route("/api/capsules", post(launch_capsule))
+            .layer(Extension(Some(data.to_owned())))
+            .layer(Extension(audit.clone()))
+            .layer(Extension(runtime.clone()));
+        let launch = async || {
+            let grant =
+                gateway::issue_home_launch_token_with_context(data, "people", &context).unwrap();
+            let body = serde_json::json!({"path": data.join("people"), "launch_grant": grant});
+            let request = Request::post("/api/capsules")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let (status, text) = answer_of(app.clone().oneshot(request).await.unwrap()).await;
+            assert_eq!(status, StatusCode::OK, "{text}");
+            serde_json::from_str::<serde_json::Value>(&text).unwrap()
+        };
+        let first = launch().await;
+        let id = first["id"].as_str().unwrap();
+        assert_eq!(first["status"], "starting");
+        assert_eq!(first["session_id"], id);
+        assert_eq!(wait_v2_status(&runtime, id, true).await.status, "running");
+        let reused = launch().await;
+        runtime.stop_capsule_by_id(id).await.unwrap();
+        assert_eq!(reused["status"], "running");
+        assert_eq!(reused["id"], id);
+        assert_eq!(reused["session_id"], id);
+        assert!(matches!(audit.recent_events(2).as_slice(),
+            [AuditEvent::CapsuleLaunch { capsule_id, .. }] if capsule_id == id));
     }
 
     #[cfg(unix)]

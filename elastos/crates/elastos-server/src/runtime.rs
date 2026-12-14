@@ -11996,8 +11996,7 @@ pub(crate) mod tests {
             .unwrap();
     }
 
-    #[tokio::test]
-    async fn people_guest_single_window_reuses_one_activation_per_person() {
+    pub(crate) async fn people_runtime() -> (Runtime, tempfile::TempDir) {
         let (runtime, dir) = component_runtime().await;
         runtime
             .configure_capsule_admission(dir.path(), &[], true)
@@ -12013,6 +12012,13 @@ pub(crate) mod tests {
         let bytes = serde_json::to_vec(&manifest).unwrap();
         std::fs::write(folder.join("capsule.json"), bytes).unwrap();
         std::fs::write(folder.join(&manifest.entrypoint), v2_home_bytes("stay")).unwrap();
+        (runtime, dir)
+    }
+
+    #[tokio::test]
+    async fn people_guest_single_window_reuses_one_activation_per_person() {
+        let (runtime, dir) = people_runtime().await;
+        let folder = dir.path().join("people");
         let open = |person: &str| {
             let launcher = Some(BridgePrincipal::for_test(person));
             runtime.start_local_with_signer(&folder, vec![], launcher, Some("people"), None)
@@ -12030,7 +12036,6 @@ pub(crate) mod tests {
         let runtime = Arc::new(runtime);
         assert_people_inputs(&runtime, id.as_str()).await;
         runtime.stop_capsule_by_id(other.as_str()).await.unwrap();
-        runtime.stop_capsule_by_id(id.as_str()).await.unwrap();
     }
 
     async fn assert_people_inputs(runtime: &Arc<Runtime>, id: &str) {
@@ -12075,6 +12080,20 @@ pub(crate) mod tests {
                 .unwrap();
             let answer = app.clone().oneshot(req).await.unwrap();
             assert_eq!(answer.status(), 200, "{kind}");
+        }
+        runtime.stop_capsule_by_id(id).await.unwrap();
+        let missing = ("component-missing", "the app was not found");
+        for (target, reason) in [(id, "the app is not running"), missing] {
+            let press = serde_json::json!({"app": target, "revision": 1, "action": "press"});
+            let req = Request::post("/api/residents/frame/press")
+                .header("authorization", format!("Bearer {}", shell.token))
+                .header("content-type", "application/json")
+                .body(Body::from(press.to_string()))
+                .unwrap();
+            let reply = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(reply.status(), 409);
+            let body = axum::body::to_bytes(reply.into_body(), 256).await.unwrap();
+            assert_eq!(body, reason, "{target}");
         }
     }
 
@@ -12560,7 +12579,7 @@ pub(crate) mod tests {
         (runtime, component, handle, temp)
     }
 
-    async fn wait_v2_status(runtime: &Runtime, id: &str, running: bool) -> RunningCapsuleInfo {
+    pub async fn wait_v2_status(runtime: &Runtime, id: &str, running: bool) -> RunningCapsuleInfo {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 if let Some(entry) = runtime.get_capsule(id).await {
