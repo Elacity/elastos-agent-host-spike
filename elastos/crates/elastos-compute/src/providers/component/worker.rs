@@ -1,7 +1,7 @@
 //! Single-use engine entry for the confined worker.
 use super::{
-    ActivationOutcome, ComponentProvider, ComponentState, Linker, V2End, V2RunControl,
-    V2_FUEL_SLICE,
+    ActivationOutcome, ComponentProvider, ComponentState, EngineProfile, Linker, V2End,
+    V2RunControl, V2_FUEL_SLICE,
 };
 use elastos_common::worker_load::Outcome;
 use elastos_common::ElastosError;
@@ -190,10 +190,15 @@ fn resolve_engine(v2: bool) -> elastos_common::Result<Engine> {
     if REFUSE_ENGINE_INIT.with(std::cell::Cell::get) {
         return Err(ElastosError::Compute("component engine init failed".into()));
     }
-    if v2 {
-        ComponentProvider::v2_engine()
+    let profile = if cfg!(target_os = "linux") {
+        EngineProfile::LinuxWorker
     } else {
-        ComponentProvider::engine()
+        EngineProfile::Standard
+    };
+    if v2 {
+        ComponentProvider::v2_engine_for(profile)
+    } else {
+        ComponentProvider::engine_for(profile)
     }
 }
 
@@ -246,6 +251,25 @@ mod tests {
     use super::super::V2End;
     use super::{cancellation, guest_end};
     use elastos_common::worker_load::Outcome;
+
+    #[test]
+    fn only_linux_workers_copy_static_memory() {
+        use super::ComponentProvider;
+
+        for (bus, v2, resident) in [
+            ("v1", false, ComponentProvider::engine()),
+            ("v2", true, ComponentProvider::v2_engine()),
+        ] {
+            let worker = super::resolve_engine(v2).expect("worker engine");
+            let resident = resident.expect("resident engine");
+            assert!(resident.get_memory_init_cow(), "{bus} resident");
+            assert_eq!(
+                worker.get_memory_init_cow(),
+                !cfg!(target_os = "linux"),
+                "{bus} worker"
+            );
+        }
+    }
 
     #[test]
     fn stop_outcomes_require_the_armed_flag() {
