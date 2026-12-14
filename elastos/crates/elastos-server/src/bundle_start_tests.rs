@@ -8259,6 +8259,29 @@ int main(void) {
             Ok(((), false))
         })
         .unwrap();
+        let cards = install::pending_cards(&data).expect("inbox cards");
+        assert_eq!(cards.len(), 1, "one fresh approval");
+        let card = &cards[0];
+        assert_eq!(card.request.bundle_cid, new_cid);
+        let shown = card
+            .update
+            .as_ref()
+            .expect("a fresh approval shows a card")
+            .as_ref()
+            .expect("the fresh approval card reads");
+        assert_eq!(shown.scheme, card.request.scheme);
+        assert!(!shown.scheme.is_empty(), "scheme is blank");
+        assert_eq!(shown.operations, card.request.operations);
+        assert_eq!(shown.asks, card.request.asks);
+        assert_eq!(shown.rights, card.request.rights);
+        let again = install::pending_cards(&data).expect("inbox cards again");
+        let shown_again = again[0]
+            .update
+            .as_ref()
+            .expect("the stored card is still there")
+            .as_ref()
+            .expect("the stored card still reads");
+        assert_eq!(shown_again, shown);
         assert_provider_stays_down(
             runtime.as_ref(),
             &data,

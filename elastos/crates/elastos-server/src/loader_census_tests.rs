@@ -1862,6 +1862,12 @@ fn binds() -> Vec<Bind> {
             needle: needle.to_string(),
         });
     }
+    binds.push(Bind {
+        file: "elastos-server/src/bundle_admission.rs",
+        function: "close_staged_bundle",
+        call: String::new(),
+        needle: "admit_capsule(".to_string(),
+    });
     for (file, function) in [
         (
             "elastos-server/src/setup.rs",
@@ -2033,7 +2039,7 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
     };
     let binds = binds();
     let closure = binds.iter().filter(|bind| is_closure(bind)).count();
-    assert_eq!(closure, 28, "a closure row was added or dropped");
+    assert_eq!(closure, 29, "a closure row was added or dropped");
     let closure_calls: BTreeSet<_> = binds
         .iter()
         .filter(|bind| is_closure(bind))
@@ -2041,7 +2047,7 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
         .collect();
     assert_eq!(
         closure_calls.len(),
-        28,
+        29,
         "a closure bind dropped its call key: {closure_calls:?}"
     );
     assert_eq!(
@@ -2101,7 +2107,7 @@ fn each_bound_needle_stripped_from_a_copy_makes_the_binder_refuse() {
     let binds = binds();
     assert_eq!(
         binds.len(),
-        43,
+        44,
         "a bound row or needle was added or dropped"
     );
     for bind in &binds {

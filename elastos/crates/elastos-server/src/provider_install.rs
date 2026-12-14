@@ -368,9 +368,15 @@ pub(crate) fn stage_provider<T>(data: &Path, cid: &str, publisher: &str, surface
                 validate_approval_capacity(store)?;
                 return Ok((persist()?, true));
             }
-            if !authority_unchanged(&delta) {
-                store.update_cards.insert(cid.into(), delta);
-            }
+            // Unchanged authority has an empty delta. A superseded provider
+            // still needs a fresh approval, so the Inbox card is the full
+            // request. A changed authority keeps only the added authority.
+            let card = if authority_unchanged(&delta) {
+                request.clone()
+            } else {
+                delta
+            };
+            store.update_cards.insert(cid.into(), card);
         }
         store.pending.insert(cid.into(), request);
         validate_store(store)?;
@@ -2229,23 +2235,26 @@ mod startup_wiring_tests {
 
     #[test]
     fn signed_release_stage_fails_closed_off_unix() {
-        let body = source_fn(
-            include_str!("bundle_admission.rs"),
-            "pub(crate) async fn close_staged_bundle(",
+        let text = include_str!("bundle_admission.rs");
+        let body = source_fn(text, "pub(crate) async fn close_staged_bundle(");
+        let gate = body
+            .find("non_unix_installed_release_blocks_stage(")
+            .expect("release guard");
+        let plain = body.find("staged_without_release(").expect("plain stage");
+        assert!(gate < plain, "a signed release is staged before it is seen");
+        let guard = source_fn(
+            text,
+            "pub(crate) fn non_unix_installed_release_blocks_stage(",
         );
-        let source = body
+        let source = guard
             .find("installed_release_source(")
             .expect("release source");
-        let plain = body.find("staged_without_release(").expect("plain stage");
-        assert!(
-            source < plain,
-            "a signed release is staged before it is seen"
-        );
-        let arm = &body[source..];
+        let arm = &guard[source..];
         assert!(arm.contains("Ok(None)"));
         assert!(arm.contains("Ok(Some(_))"));
         assert!(arm.contains("Err(error)"));
         assert!(arm.contains("BundleRefusal::Store"));
+        assert!(arm.contains("Signed capsule staging is unavailable"));
     }
 
     #[test]
