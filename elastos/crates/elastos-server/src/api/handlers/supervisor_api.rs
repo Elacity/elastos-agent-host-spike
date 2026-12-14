@@ -759,6 +759,96 @@ mod tests {
         assert!(error.contains("bundle_cid_mismatch"), "{error}");
     }
 
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
+    #[tokio::test]
+    async fn admitted_microvm_accepts_the_signed_archive_cid_for_an_oversized_rootfs() {
+        use crate::setup::release_closure_tests::{
+            install_supervisor_capsules, supervisor_manifest,
+        };
+        let (runtime, home) = crate::runtime::tests::test_runtime().await;
+        let data = home.path();
+        let _guard = crate::api::gateway::set_test_home_launch_auth_data_dir(data);
+        let name = "large-vm";
+        let installed = data.join("capsules").join(name);
+        std::fs::create_dir_all(&installed).unwrap();
+        // Exceed the folder walk's per-file leaf limit before signing.
+        std::fs::File::create(installed.join("rootfs.ext4"))
+            .unwrap()
+            .set_len(45 * 1024 * 1024)
+            .unwrap();
+        let registry = install_supervisor_capsules(data, &[supervisor_manifest(name, "app")], None);
+        runtime
+            .configure_capsule_admission(data, &[], false)
+            .await
+            .unwrap();
+        let admitted = runtime
+            .admit_folder_with_signer(&installed, None)
+            .await
+            .unwrap();
+        assert!(admitted.cid().starts_with("bafkrei"), "{}", admitted.cid());
+
+        let app = launch_router(SupervisorState {
+            supervisor: Arc::new(Supervisor::new(data.to_owned(), registry)),
+            data_dir: Some(data.to_owned()),
+        });
+        let launch = |cid: &str| serde_json::json!({"name": name, "admitted_cid": cid});
+        // A CIDv0 archive name is valid, but still has to match this release.
+        let other = crate::content::file_cid(b"other archive", cid::Version::V0, false);
+        let (_, error) = post_launch(app.clone(), launch(&other.to_string())).await;
+        assert!(error.contains("bundle_cid_mismatch"), "{error}");
+
+        let (_, error) = post_launch(app, launch(admitted.cid())).await;
+        assert!(
+            error.contains("microVM capsules are not available"),
+            "{error}"
+        );
+    }
+
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
+    async fn post_admitted_provider(name: &str) -> (StatusCode, String) {
+        use crate::setup::release_closure_tests::{
+            install_supervisor_capsules, supervisor_carrier_manifest,
+        };
+        let home = tempfile::tempdir().unwrap();
+        let data = home.path();
+        let registry = install_supervisor_capsules(
+            data,
+            &[supervisor_carrier_manifest(name)],
+            Some(b"fixture service"),
+        );
+        let cid = crate::stage_cmd::bundle_cid(&data.join("capsules").join(name)).unwrap();
+        let mut supervisor = Supervisor::new(data.to_owned(), registry);
+        supervisor
+            .set_provider_registry(Arc::new(elastos_runtime::provider::ProviderRegistry::new()));
+        let app = launch_router(SupervisorState {
+            supervisor: Arc::new(supervisor),
+            data_dir: Some(data.to_owned()),
+        });
+        post_launch(app, serde_json::json!({"name": name, "admitted_cid": cid})).await
+    }
+
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
+    #[tokio::test]
+    async fn admitted_microvm_refuses_builtin_carrier() {
+        let (status, error) = post_admitted_provider("peer-provider").await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{error}");
+        assert_eq!(
+            error,
+            "launch_capsule failed: built-in Carrier cannot launch an admitted MicroVM folder"
+        );
+    }
+
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
+    #[tokio::test]
+    async fn admitted_microvm_refuses_host_process_even_with_matching_cid() {
+        let (status, error) = post_admitted_provider("carrier-service").await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{error}");
+        assert_eq!(
+            error,
+            "launch_capsule failed: the admitted folder must launch as a MicroVM"
+        );
+    }
+
     /// a1 (R6-2a): the HTTP handler hands the supervisor `interactive` and
     /// `capsule_args` from the typed fields. This captures the built
     /// `SupervisorRequest` through the handler's own constructor

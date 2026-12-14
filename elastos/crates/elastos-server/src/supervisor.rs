@@ -910,9 +910,8 @@ impl Supervisor {
         crate::setup::admit_installed_release_capsule(&self.data_dir, name, &capsule_dir).await?;
         let manifest = Self::read_capsule_manifest(name, &capsule_dir).await?;
         if let Some(expected) = admitted_cid {
-            expected
-                .parse::<elastos_bundle_identity::LabCid>()
-                .map_err(|_| anyhow::anyhow!("bundle_cid_form_invalid: invalid admitted CID"))?;
+            use crate::bundle_admission::NamedBundleCid;
+
             // Use the same folder-or-archive identity as release admission.
             // The registry download CID can name a different object.
             let pins = crate::setup::installed_launch_release_pins(&self.data_dir)?
@@ -920,6 +919,13 @@ impl Supervisor {
             let row = pins.resolve(name, false)?;
             let record = pins.record(&row)?;
             let installed = crate::bundle_admission::folder_or_archive_cid(&capsule_dir, &row)?;
+            let valid = match &installed {
+                NamedBundleCid::Folder(_) => {
+                    expected.parse::<elastos_bundle_identity::LabCid>().is_ok()
+                }
+                NamedBundleCid::Archive(_) => cid::Cid::try_from(expected).is_ok(),
+            };
+            anyhow::ensure!(valid, "bundle_cid_form_invalid: invalid admitted CID");
             for actual in [record.bundle_cid.as_str(), installed.cid()] {
                 if actual == expected {
                     continue;
