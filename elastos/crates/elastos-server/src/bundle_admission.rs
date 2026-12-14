@@ -1212,27 +1212,42 @@ pub(crate) struct ComparedProvider {
     pub(crate) approval_may_move: bool,
 }
 
-pub(crate) fn stored_provider_surface(data: &Path, cid: &str) -> Option<ComparedProvider> {
+fn stored_provider_bundle(data: &Path, cid: &str) -> Option<CheckedBundle> {
     use elastos_bundle_identity::checked_bundle_within;
     let cid = cid.parse().ok()?;
     let bundle = checked_bundle_within(&bundle_slot(data, &cid), BUNDLE_WALK_BUDGET).ok()?;
-    if bundle.cid() != cid {
-        return None;
-    }
-    // One walk site for every platform. A current release row is Unix-only.
+    (bundle.cid() == cid).then_some(bundle)
+}
+
+pub(crate) fn stored_provider_surface(
+    data: &Path,
+    cid: &str,
+) -> anyhow::Result<Option<ComparedProvider>> {
+    let Some(bundle) = stored_provider_bundle(data, cid) else {
+        return Ok(None);
+    };
+    // A strict manifest can also belong to a superseded release. Only a
+    // standalone Home can transfer approval on the strength of that parse.
     #[cfg(unix)]
-    if let Some(pins) = current_release_pins(data, &bundle) {
-        let admitted = admit_staged_release_provider(&bundle, &pins)
-            .ok()
-            .flatten()?;
-        return Some(ComparedProvider {
-            admitted,
-            approval_may_move: true,
-        });
+    let pins = crate::setup::installed_launch_release_pins(data)?;
+    #[cfg(unix)]
+    if let Some(pins) = pins.as_deref() {
+        if current_release_row(pins, &bundle)? {
+            return Ok(admit_staged_release_provider(&bundle, pins)
+                .ok()
+                .flatten()
+                .map(|admitted| ComparedProvider {
+                    admitted,
+                    approval_may_move: true,
+                }));
+        }
     }
-    match admit_bundle_manifest(&bundle) {
+    Ok(match admit_bundle_manifest(&bundle) {
         Ok(admitted) => Some(ComparedProvider {
             admitted,
+            #[cfg(unix)]
+            approval_may_move: pins.is_none(),
+            #[cfg(not(unix))]
             approval_may_move: true,
         }),
         // A superseded provider is no longer this release's row. Comparison
@@ -1246,7 +1261,7 @@ pub(crate) fn stored_provider_surface(data: &Path, cid: &str) -> Option<Compared
             })
         }
         Err(_) => None,
-    }
+    })
 }
 
 #[cfg(unix)]
@@ -1257,16 +1272,17 @@ fn compared_provider_surface(bundle: &CheckedBundle) -> Option<AdmittedBundle> {
 }
 
 #[cfg(unix)]
-fn current_release_pins(
-    data: &Path,
+fn current_release_row(
+    pins: &crate::capsule_record::ReleasePins,
     bundle: &CheckedBundle,
-) -> Option<std::sync::Arc<crate::capsule_record::ReleasePins>> {
-    let pins = crate::setup::installed_launch_release_pins(data).ok()??;
+) -> anyhow::Result<bool> {
     let name = bundle.manifest_name();
-    pins.component(name)?;
-    let row = pins.resolve(name, false).ok()?;
-    let record = pins.record(&row).ok()?;
-    (record.name == name && record.bundle_cid == bundle.cid().to_string()).then_some(pins)
+    if pins.component(name).is_none() {
+        return Ok(false);
+    }
+    let row = pins.resolve(name, false)?;
+    let record = pins.record(&row)?;
+    Ok(record.name == name && record.bundle_cid == bundle.cid().to_string())
 }
 
 /// Bundle path of the module record.

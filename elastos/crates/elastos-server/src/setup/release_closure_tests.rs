@@ -6112,7 +6112,7 @@ int main(void) {
 "#
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 fn stage_probe_source() -> &'static str {
     r#"
 #include <stdio.h>
@@ -6129,6 +6129,7 @@ int main(void) {
 "#
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn compile_stdio_probe(dir: &Path) -> Vec<u8> {
     let source = dir.join("probe.c");
     let target = dir.join("probe");
@@ -6165,7 +6166,7 @@ fn compile_stdio_probe(dir: &Path) -> Vec<u8> {
     fs::read(target).unwrap()
 }
 
-fn recorded_member_cid(name: &str, archive: &[u8]) -> String {
+pub(crate) fn recorded_member_cid(name: &str, archive: &[u8]) -> String {
     let (_home, admission, _) = signed_closure_with_seed(
         &[(name.to_owned(), archive.to_vec())],
         &[],
@@ -6209,7 +6210,9 @@ async fn start_text(data: &Path, cid: &str, extra: &[&ed25519_dalek::SigningKey]
         Err(error) => format!("{error:#}"),
     }
 }
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 struct RestoreGeneration(Option<std::ffi::OsString>);
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl Drop for RestoreGeneration {
     fn drop(&mut self) {
         match self.0.take() {
@@ -6219,6 +6222,7 @@ impl Drop for RestoreGeneration {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn claim_installed_restart(data: &Path, binary: &Path) -> String {
     use crate::install_transaction::{InstallTransaction, ReleaseFile, RestartPlan};
     let read = |path: &Path| fs::read(path).unwrap();
@@ -6256,6 +6260,7 @@ fn claim_installed_restart(data: &Path, binary: &Path) -> String {
 /// A signed release provider whose dependency is name-only stages, and the
 /// pending Inbox card starts. Start resolves that dependency from the release
 /// records, the same way staging does.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tokio::test]
 async fn stored_stage_starts_a_named_provider_from_the_card() {
     let _permit = crate::test_support::enter_heavy_test().await;

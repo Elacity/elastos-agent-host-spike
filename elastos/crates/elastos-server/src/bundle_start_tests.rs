@@ -8134,7 +8134,16 @@ int main(void) {
         );
     }
 
-    /// R1 approved a provider whose requirements are not explicit CID pins.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    struct ApprovedSuccessor {
+        _heavy: crate::test_support::HeavyTestPermit,
+        runtime: Arc<Runtime>,
+        registry: Arc<ProviderRegistry>,
+        data: PathBuf,
+        cid: String,
+    }
+
+    /// R1 approved a provider. Its requirements can be empty, named or pinned.
     /// R2 names a new folder for that provider. The old folder still supplies
     /// the update comparison. The signed approval stays on the old folder, and
     /// the new folder needs a fresh approval. The old folder still cannot start.
@@ -8142,7 +8151,7 @@ int main(void) {
     async fn prove_superseded_provider_needs_fresh_approval(
         requires: serde_json::Value,
         scheme: &str,
-    ) {
+    ) -> ApprovedSuccessor {
         let heavy = crate::test_support::enter_heavy_test().await;
         let ReleasedProvider {
             runtime,
@@ -8161,8 +8170,12 @@ int main(void) {
         let old_slot = bundle_slot(&data, &old_cid.parse().unwrap());
         let manifest: serde_json::Value =
             serde_json::from_slice(&fs::read(old_slot.join("capsule.json")).unwrap()).unwrap();
-        let mut binary = fs::read(old_slot.join(ENTRYPOINT)).unwrap();
-        binary.push(1);
+        // A second compiled probe has its own fixture path and a valid executable
+        // signature. Keep its out-of-root file alive through the launch check.
+        let (replacement, replacement_cid) = self::fixture(true).await;
+        let binary = fs::read(replacement.slot_file(&replacement_cid, ENTRYPOINT)).unwrap();
+        assert_ne!(binary, fs::read(old_slot.join(ENTRYPOINT)).unwrap());
+        heavy.keep_until_released(replacement.dir);
         let provider_archive =
             crate::setup::tests::pack_manifest(&manifest, &[(ENTRYPOINT, binary.as_slice())]);
         let dep = content_archive("provider-dep", b"provider dependency");
@@ -8206,8 +8219,10 @@ int main(void) {
         .unwrap();
         make_executable(&slot.join(ENTRYPOINT));
         let compared = crate::bundle_admission::stored_provider_surface(&data, &old_cid)
+            .unwrap()
             .expect("a superseded provider still compares");
         let successor_surface = crate::bundle_admission::stored_provider_surface(&data, &new_cid)
+            .unwrap()
             .expect("the next release row has a surface");
         assert!(!compared.approval_may_move);
         assert!(successor_surface.approval_may_move);
@@ -8291,9 +8306,109 @@ int main(void) {
             "provider_install_grant_missing",
         )
         .await;
+        crate::api::gateway::approve_bundle_for_start_test(&data, &new_cid).await;
+        install::with_store(&data, false, |store| {
+            assert!(!store.pending.contains_key(&new_cid));
+            let granted = &store.grants[&new_cid];
+            assert_eq!(granted.request, card.request);
+            let event = granted.signed_approval.as_ref().unwrap();
+            assert_eq!(event.challenge_id.as_deref(), Some(new_cid.as_str()));
+            Ok(((), false))
+        })
+        .unwrap();
         heavy.keep_until_released(hold);
         heavy.keep_until_released(fixture);
         heavy.keep_until_released(successor);
+        ApprovedSuccessor {
+            _heavy: heavy,
+            runtime,
+            registry,
+            data,
+            cid: new_cid,
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_update_returns_the_release_pin_error_before_persisting() {
+        let (home, old) = fixture(false).await;
+        approve(&home, &old).await;
+        let data = home.data();
+        let slot = bundle_slot(&data, &old.parse().unwrap());
+        let walked = crate::bundle_admission::walk_folder(&slot, BUNDLE_WALK_BUDGET).unwrap();
+        let previous = crate::bundle_admission::admit_bundle_manifest(&walked.bundle).unwrap();
+        fs::create_dir(data.join("installation")).unwrap();
+        let expected = crate::setup::installed_launch_release_pins(&data)
+            .err()
+            .expect("an installation without a trusted source")
+            .to_string();
+        let mut persisted = false;
+        let result = install::stage_provider(
+            &data,
+            ASKS_NOTHING_CID,
+            &did(&key(144).verifying_key()),
+            &previous.surface,
+            Some(&previous.manifest.name),
+            || {
+                persisted = true;
+                Ok(())
+            },
+        );
+        assert!(!persisted);
+        assert_eq!(result.unwrap_err().to_string(), expected);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn a_release_upgrade_keeps_approval_on_the_provider_without_requirements() {
+        prove_superseded_provider_needs_fresh_approval(serde_json::json!([]), "released-empty")
+            .await;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn pinned_provider_requirements() -> serde_json::Value {
+        let (name, archive) = content_archive("provider-dep", b"provider dependency");
+        let cid = crate::setup::release_closure_tests::recorded_member_cid(&name, &archive);
+        serde_json::json!([{"name": name, "kind": "capsule", "cid": cid}])
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn a_release_upgrade_keeps_approval_on_the_provider_with_an_explicit_pin() {
+        prove_superseded_provider_needs_fresh_approval(
+            pinned_provider_requirements(),
+            "released-pinned",
+        )
+        .await;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn probe_approved_successor(requires: serde_json::Value, scheme: &str) {
+        let home = prove_superseded_provider_needs_fresh_approval(requires, scheme).await;
+        crate::test_support::on_provider_runtime(start(
+            &home.runtime,
+            &home.registry,
+            &home.data,
+            &home.cid,
+        ))
+        .await
+        .expect("the newly approved successor starts");
+        let pid = probe_on(&home.registry, scheme).await;
+        stop(&home.runtime, &home.registry, &home.cid)
+            .await
+            .unwrap();
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn a_release_upgrade_starts_the_approved_successor_without_requirements() {
+        probe_approved_successor(serde_json::json!([]), "updated-empty").await;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn a_release_upgrade_starts_the_approved_successor_with_an_explicit_pin() {
+        probe_approved_successor(pinned_provider_requirements(), "updated-pinned").await;
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

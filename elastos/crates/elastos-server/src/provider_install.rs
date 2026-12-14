@@ -1,7 +1,7 @@
 //! CID-bound provider approval and confined activation.
 #[cfg(unix)]
 use crate::auth_state_files as custody;
-use crate::bundle_admission::BundleAuthoritySurface;
+use crate::bundle_admission::{stored_provider_surface, BundleAuthoritySurface};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
@@ -185,9 +185,6 @@ fn install_request_from_surface(cid: &str, publisher: &str, surface: &BundleAuth
     anyhow::ensure!(serde_json::to_vec(&serde_json::to_value(&request)?)?.len() <= MAX_REQUEST_BYTES, "install approval request exceeds the passkey request limit");
     Ok(request)
 }
-fn stored_provider(data: &Path, cid: &str) -> Option<crate::bundle_admission::ComparedProvider> {
-    crate::bundle_admission::stored_provider_surface(data, cid)
-}
 
 fn authority_unchanged(delta: &InstallRequest) -> bool {
     delta.scheme.is_empty()
@@ -280,10 +277,10 @@ fn compute_update_card(
     old_request: &InstallRequest,
 ) -> anyhow::Result<InstallRequest> {
     let mut delta = added_asks(request, old_request);
-    let Some(new) = stored_provider(data, &request.bundle_cid) else {
+    let Some(new) = stored_provider_surface(data, &request.bundle_cid)? else {
         anyhow::bail!("updated provider bundle missing");
     };
-    let Some(old) = stored_provider(data, &old_request.bundle_cid) else {
+    let Some(old) = stored_provider_surface(data, &old_request.bundle_cid)? else {
         anyhow::bail!("previous provider bundle missing");
     };
     delta.rights = added_rights(&new.admitted.surface, &old.admitted.surface);
@@ -340,25 +337,24 @@ pub(crate) fn stage_provider<T>(data: &Path, cid: &str, publisher: &str, surface
         if let Some(prior) = store.pending.get(cid).or_else(|| store.grants.get(cid).map(|g| &g.request)) {
             anyhow::ensure!(prior.publisher_did == publisher, "provider publisher changed"); return Ok((persist()?, false));
         }
-        let prior = name.and_then(|name| {
-            store.grants.iter().find_map(|(old_cid, grant)| {
-                if grant.request.publisher_did != publisher { return None; }
-                let bundle = stored_provider(data, &grant.request.bundle_cid)?;
-                (bundle.admitted.manifest.name == name).then(|| (
-                    old_cid.clone(),
-                    grant.clone(),
-                    bundle.admitted.surface,
-                    bundle.approval_may_move,
-                ))
-            })
-        });
-        if let Some((old, mut grant, previous_surface, approval_may_move)) = prior {
+        let mut prior = None;
+        if let Some(name) = name {
+            for (old_cid, grant) in &store.grants {
+                if grant.request.publisher_did != publisher { continue; }
+                let Some(bundle) = stored_provider_surface(data, &grant.request.bundle_cid)? else { continue; };
+                if bundle.admitted.manifest.name == name {
+                    prior = Some((old_cid.clone(), grant.clone(), bundle));
+                    break;
+                }
+            }
+        }
+        if let Some((old, mut grant, previous)) = prior {
             verify_saved_approval(data, &grant.request, &grant)?;
             anyhow::ensure!(!store.replacements.contains_key(&old) && !store.replacements.values().any(|cid| cid == &old), "provider update already pending");
             store.replacements.insert(cid.into(), old.clone());
             let mut delta = added_asks(&request, &grant.request);
-            delta.rights = added_rights(surface, &previous_surface);
-            if authority_unchanged(&delta) && approval_may_move {
+            delta.rights = added_rights(surface, &previous.admitted.surface);
+            if authority_unchanged(&delta) && previous.approval_may_move {
                 grant.request = request.clone();
                 let mut event = grant.signed_approval.take().context("missing approval")?;
                 event.challenge_id = Some(cid.into()); event.reason = serde_json::to_string(&request)?;
