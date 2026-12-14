@@ -5391,6 +5391,48 @@ fn store_absent(data: &Path) -> bool {
     !data.join("capsules/by-cid").exists()
 }
 
+/// The non-Unix arm of `close_staged_bundle` has to refuse an installed signed
+/// release before it can admit the bundle as an ordinary store object.
+#[tokio::test]
+async fn non_unix_stage_refuses_an_installed_signed_release() {
+    let member = stored_member().await;
+    let refused =
+        crate::bundle_admission::non_unix_installed_release_blocks_stage(&member.home.data)
+            .expect_err("an installed release was admitted");
+    assert_eq!(refused.code(), "bundle_store_io", "{refused}");
+    let text = refused.to_string();
+    assert!(
+        text.contains("Signed capsule staging is unavailable"),
+        "{text}"
+    );
+    let empty = tempfile::tempdir().unwrap();
+    crate::bundle_admission::non_unix_installed_release_blocks_stage(empty.path())
+        .expect("a Home with no signed release");
+    let source = include_str!("../bundle_admission.rs");
+    let start = source
+        .find("pub(crate) async fn close_staged_bundle")
+        .expect("close_staged_bundle");
+    let end = start
+        + source[start..]
+            .find("async fn staged_without_release")
+            .expect("staged_without_release");
+    let body = &source[start..end];
+    let arm = body
+        .find("#[cfg(not(unix))]")
+        .map(|at| &body[at..])
+        .expect("non-unix arm");
+    let gate = arm
+        .find("non_unix_installed_release_blocks_stage(")
+        .expect("installed-release gate");
+    let fallback = arm
+        .find("staged_without_release(")
+        .expect("unpinned fallback");
+    assert!(
+        gate < fallback,
+        "non-unix staging admits a bundle before it checks the installed release"
+    );
+}
+
 #[tokio::test]
 async fn stored_stage_admits_a_named_member() {
     let member = stored_member().await;
@@ -5628,8 +5670,170 @@ async fn stored_stage_refuses_a_passive_explicit_cid() {
     assert_eq!(fs::read(slot.join("payload.bin")).unwrap(), before);
 }
 
+/// Place a signed member's archive and installed tree without running its
+/// closure, so a later stage can open that manifest and refuse a bad pin.
+fn plant_release_tree(
+    home: &crate::installed_release::tests::Fixture,
+    admission: &crate::capsule_record::Admission,
+    name: &str,
+    archive: &[u8],
+) {
+    let pins = admission.pins.as_ref().unwrap();
+    let resolved = pins.resolve(name, false).unwrap();
+    let row = admission.row(name, resolved.info()).unwrap();
+    let (_hold, extracted) = crate::release_closure::unpack(archive, &row).unwrap();
+    super::write_recorded_receipts(&row, &extracted, Some(pins)).unwrap();
+    let dest = home.data.join(row.info().install_path.as_ref().unwrap());
+    copy_dir_recursive(&extracted, &dest).unwrap();
+    super::atomic_write_file(
+        &crate::release_closure::archive_path(&home.data, &row).unwrap(),
+        archive,
+    )
+    .unwrap();
+}
+
+/// An explicit CID below the staged root is refused before that dependency's
+/// archive is opened. The mismatch sits on a dependency of a dependency, so
+/// the same check covers depth 2 and anything deeper.
+#[tokio::test]
+async fn stored_stage_refuses_a_deeper_explicit_cid() {
+    let dep = pack_manifest(&closure_manifest("dep", &[]), &[("payload.bin", b"dep")]);
+    let leaf = pack_manifest(
+        &explicit_requirement("leaf", "dep", crate::bundle_admission::tests::CID_A),
+        &[("payload.bin", b"leaf")],
+    );
+    let mid = pack_manifest(
+        &closure_manifest("mid", &["leaf"]),
+        &[("payload.bin", b"mid")],
+    );
+    let root = pack_manifest(
+        &closure_manifest("root", &["mid"]),
+        &[("payload.bin", b"root")],
+    );
+    let (home, admission, _) = signed_closure_with_seed(
+        &[
+            ("dep".into(), dep.clone()),
+            ("leaf".into(), leaf.clone()),
+            ("mid".into(), mid.clone()),
+            ("root".into(), root.clone()),
+        ],
+        &[],
+        &[],
+        Some([71; 32]),
+    );
+    install_row(&home, &admission, "dep", &dep, true).await;
+    plant_release_tree(&home, &admission, "leaf", &leaf);
+    plant_release_tree(&home, &admission, "mid", &mid);
+    let pins = admission.pins.as_ref().unwrap();
+    let resolved = pins.resolve("root", false).unwrap();
+    let row = admission.row("root", resolved.info()).unwrap();
+    let record = pins.record(&row).unwrap();
+    let signed_dep = pins
+        .record(&pins.resolve("dep", false).unwrap())
+        .unwrap()
+        .bundle_cid
+        .clone();
+    assert_ne!(signed_dep, crate::bundle_admission::tests::CID_A);
+    let (_hold, extracted) = crate::release_closure::unpack(&root, &row).unwrap();
+    super::write_recorded_receipts(&row, &extracted, Some(pins)).unwrap();
+    let source = tempfile::tempdir().unwrap();
+    copy_dir_recursive(&extracted, source.path()).unwrap();
+    let cid = crate::stage_cmd::bundle_cid(source.path()).unwrap();
+    assert_eq!(cid, record.bundle_cid);
+    let dep_payload = home.data.join("capsules/dep/payload.bin");
+    let before = fs::read(&dep_payload).unwrap();
+    let signature = sign_outside(&home.data, "root.sig.json", &cid, &fixture_key(&home.data));
+    let (runtime, _hold) = runtime_on(&home.data, &[]).await;
+    let error =
+        crate::stage_cmd::stage_bundle(&runtime, &home.data, source.path(), &signature).await;
+    assert!(error.is_err(), "deeper explicit cid staged");
+    let error = error.unwrap_err();
+    assert_eq!(error.code(), "bundle_requirement_mismatch", "{error}");
+    let text = error.to_string();
+    assert!(text.contains("explicit CID"), "{text}");
+    assert!(text.contains("differs"), "{text}");
+    assert!(
+        text.contains(crate::bundle_admission::tests::CID_A),
+        "{text}"
+    );
+    assert!(text.contains(&signed_dep), "{text}");
+    assert!(!text.contains("holds files"), "{text}");
+    assert_eq!(fs::read(&dep_payload).unwrap(), before);
+    assert!(store_absent(&home.data));
+    assert!(crate::provider_install::pending(&home.data)
+        .unwrap()
+        .is_empty());
+}
+
 #[tokio::test]
 async fn stored_stage_registers_a_named_provider() {
+    let manifest = serde_json::json!({
+        "schema": "elastos.capsule/v1",
+        "name": "edge",
+        "version": "0.1.0",
+        "role": "provider",
+        "type": "native-provider",
+        "execution": "native-provider",
+        "runtime_abi": "elastos.provider-stdio/v1",
+        "entrypoint": "payload.bin",
+        "provides": "elastos://example/*",
+        "asks": [{"resource": "elastos://example/probe", "actions": ["read"]}],
+        "authority": {
+            "reason": "Serve the example fixture",
+            "capabilities": [{
+                "resource": "elastos://example/*",
+                "actions": ["read"],
+                "operations": ["get"]
+            }],
+            "audit_events": ["example.read"]
+        }
+    });
+    let edge = pack_manifest(&manifest, &[("payload.bin", b"provider")]);
+    let (home, admission, _) =
+        signed_closure_with_seed(&[("edge".into(), edge.clone())], &[], &[], Some([71; 32]));
+    let pins = admission.pins.as_ref().unwrap();
+    let resolved = pins.resolve("edge", false).unwrap();
+    let row = admission.row("edge", resolved.info()).unwrap();
+    let record = pins.record(&row).unwrap();
+    let (_archive, extracted) = crate::release_closure::unpack(&edge, &row).unwrap();
+    super::write_recorded_receipts(&row, &extracted, Some(pins)).unwrap();
+    let source = tempfile::tempdir().unwrap();
+    copy_dir_recursive(&extracted, source.path()).unwrap();
+    let cid = crate::stage_cmd::bundle_cid(source.path()).unwrap();
+    assert_eq!(cid, record.bundle_cid);
+    let parsed: elastos_bundle_identity::LabCid = cid.parse().unwrap();
+    assert!(
+        fs::symlink_metadata(crate::bundle_admission::bundle_slot(&home.data, &parsed)).is_err()
+    );
+    let signature = sign_outside(&home.data, "edge.sig.json", &cid, &fixture_key(&home.data));
+    let (runtime, _hold) = runtime_on(&home.data, &[]).await;
+    let staged =
+        crate::stage_cmd::stage_bundle(&runtime, &home.data, source.path(), &signature).await;
+    assert!(staged.is_ok(), "{}", staged.as_ref().unwrap_err());
+    let staged = staged.unwrap();
+    assert!(staged.files_written);
+    assert_eq!(staged.cid, cid);
+    assert_eq!(staged.signer_did, record.signer_did);
+    let slot = crate::bundle_admission::bundle_slot(&home.data, &parsed);
+    assert_eq!(tree_snapshot(&slot), tree_snapshot(source.path()));
+    assert_eq!(
+        fs::read(crate::bundle_admission::bundle_signature_path(
+            &home.data, &parsed
+        ))
+        .unwrap(),
+        fs::read(&signature).unwrap()
+    );
+    let pending = crate::provider_install::pending(&home.data).unwrap();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending[0].bundle_cid, cid);
+    assert_eq!(pending[0].publisher_did, record.signer_did);
+    assert_eq!(pending[0].scheme, "example");
+}
+
+/// A release provider whose dependency has no CID would take a pending card
+/// that start cannot run. Staging refuses it and writes nothing.
+#[tokio::test]
+async fn stored_stage_refuses_an_unpinned_provider() {
     let dep = pack_manifest(&closure_manifest("dep", &[]), &[("payload.bin", b"dep")]);
     let mut manifest = serde_json::json!({
         "schema": "elastos.capsule/v1",
@@ -5674,31 +5878,19 @@ async fn stored_stage_registers_a_named_provider() {
     copy_dir_recursive(&extracted, source.path()).unwrap();
     let cid = crate::stage_cmd::bundle_cid(source.path()).unwrap();
     assert_eq!(cid, record.bundle_cid);
-    let parsed: elastos_bundle_identity::LabCid = cid.parse().unwrap();
-    assert!(
-        fs::symlink_metadata(crate::bundle_admission::bundle_slot(&home.data, &parsed)).is_err()
-    );
+    let pending = crate::provider_install::pending(&home.data).unwrap().len();
     let signature = sign_outside(&home.data, "edge.sig.json", &cid, &fixture_key(&home.data));
     let (runtime, _hold) = runtime_on(&home.data, &[]).await;
-    let staged =
+    let error =
         crate::stage_cmd::stage_bundle(&runtime, &home.data, source.path(), &signature).await;
-    assert!(staged.is_ok(), "{}", staged.as_ref().unwrap_err());
-    let staged = staged.unwrap();
-    assert!(staged.files_written);
-    assert_eq!(staged.cid, cid);
-    assert_eq!(staged.signer_did, record.signer_did);
-    let slot = crate::bundle_admission::bundle_slot(&home.data, &parsed);
-    assert_eq!(tree_snapshot(&slot), tree_snapshot(source.path()));
+    assert!(error.is_err(), "unpinned provider staged");
+    let error = error.unwrap_err();
+    assert_eq!(error.code(), "bundle_requirement_unpinned", "{error}");
+    let text = error.to_string();
+    assert!(text.contains("dep"), "{text}");
+    assert!(store_absent(&home.data));
     assert_eq!(
-        fs::read(crate::bundle_admission::bundle_signature_path(
-            &home.data, &parsed
-        ))
-        .unwrap(),
-        fs::read(&signature).unwrap()
+        crate::provider_install::pending(&home.data).unwrap().len(),
+        pending
     );
-    let pending = crate::provider_install::pending(&home.data).unwrap();
-    assert_eq!(pending.len(), 1, "{pending:?}");
-    assert_eq!(pending[0].bundle_cid, cid);
-    assert_eq!(pending[0].publisher_did, record.signer_did);
-    assert_eq!(pending[0].scheme, "example");
 }

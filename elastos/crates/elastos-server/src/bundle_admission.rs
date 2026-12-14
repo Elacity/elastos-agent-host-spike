@@ -1085,6 +1085,12 @@ async fn admit_stored_bundle(
         };
     admit_module_record(bundle, &accepted.signer_did)?;
     let provider = admit_staged_release_provider(bundle, pins)?;
+    // Start parses the provider again with no release pins. A dependency that
+    // parser refuses would sit on a pending card and never start, so staging
+    // refuses it with that same reason before anything is written.
+    if provider.is_some() {
+        admit_bundle_manifest(bundle)?;
+    }
     let manifest = bundle
         .entry(MANIFEST_FILE)
         .ok_or_else(|| walk_refusal(Refusal::NoManifest))?
@@ -1380,7 +1386,25 @@ pub(crate) async fn close_staged_bundle(
     }
     #[cfg(not(unix))]
     {
+        // An installed signed release has no release admission on this host.
+        // Admitting the bundle as an ordinary store object would stage bytes
+        // the release check is supposed to refuse.
+        non_unix_installed_release_blocks_stage(store)?;
         staged_without_release(signed, trust, budget_after(budget, report), store).await
+    }
+}
+
+/// A non-Unix Home that already has a signed release cannot stage a bundle.
+/// The release admission path is Unix-only, so staging refuses instead of
+/// storing the bundle without that check.
+#[cfg(any(test, not(unix)))]
+pub(crate) fn non_unix_installed_release_blocks_stage(store: &Path) -> Result<(), BundleRefusal> {
+    match crate::setup::installed_release_source(store) {
+        Ok(None) => Ok(()),
+        Ok(Some(_)) => Err(BundleRefusal::Store(
+            "Signed capsule staging is unavailable on this platform".into(),
+        )),
+        Err(error) => Err(BundleRefusal::Store(format!("{error:#}"))),
     }
 }
 
@@ -1449,7 +1473,7 @@ async fn close_release(
         .as_ref()
         .and_then(|row| row.info().checksum.as_deref())
         .unwrap_or(root_pin);
-    let pins = requirement_pins(manifest, release)?;
+    let pins = requirement_pins(manifest, release, false)?;
     let state = tokio::sync::Mutex::new((
         budget,
         crate::release_closure::Session::new(destination, fetch),
@@ -1493,7 +1517,7 @@ async fn close_release(
                             recorded_folder_cid_matches(pins, destination, &row)?;
                         }
                     }
-                    return requirement_pins(&manifest, release);
+                    return requirement_pins(&manifest, release, true);
                 }
                 let walked = session
                     .open(&row, *budget)
@@ -1551,6 +1575,7 @@ async fn close_release(
                     .entry(MANIFEST_FILE)
                     .ok_or_else(|| walk_refusal(Refusal::NoManifest))?,
                 member_release,
+                true,
             )
         },
     )
@@ -1750,6 +1775,7 @@ struct ClosedRequirement {
 fn requirement_pins(
     bytes: &[u8],
     release: RequirementRelease<'_>,
+    nested: bool,
 ) -> Result<Vec<(String, String, ClosedRequirement)>, BundleRefusal> {
     let value: serde_json::Value = serde_json::from_slice(bytes)
         .map_err(|error| walk_refusal(Refusal::ManifestUnparsed(error.to_string())))?;
@@ -1781,6 +1807,21 @@ fn requirement_pins(
                     .resolve(name, external)
                     .map_err(|error| release_refusal(name, &error))?;
                 if !external {
+                    // The root's own explicit CID is judged by its caller.
+                    // A dependency's manifest is read only after that dependency
+                    // is opened, so its explicit CIDs are judged here, before
+                    // the next archive is opened. This holds at every depth.
+                    if nested {
+                        let record = release_pins
+                            .record(&row)
+                            .map_err(|error| release_refusal(name, &error))?;
+                        if pin != record.bundle_cid {
+                            return Err(BundleRefusal::ExplicitCidDiffers {
+                                explicit: pin.to_owned(),
+                                signed: record.bundle_cid.clone(),
+                            });
+                        }
+                    }
                     let checksum = row.info().checksum.clone().unwrap_or_default();
                     pins.push((
                         name.to_owned(),
@@ -2217,6 +2258,8 @@ fn manifest_edges(
     parsed: &[(String, String)],
     release: &ManifestRelease<'_>,
 ) -> Result<Vec<(String, String)>, BundleRefusal> {
+    #[cfg(not(unix))]
+    let _ = (manifest, kind);
     match release {
         ManifestRelease::Standalone(_) => Ok(parsed.to_vec()),
         #[cfg(unix)]
