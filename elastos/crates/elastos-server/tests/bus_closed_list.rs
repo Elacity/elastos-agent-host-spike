@@ -847,13 +847,7 @@ fn bus_v2_doc_lists_no_open_addressing_decision() {
 #[test]
 fn declared_versus_mapped_open() {
     let declared = pairs(&manifests());
-    // Check Home's internal action separately from provider declarations.
-    let mut mapped = mapped_pairs();
-    assert_eq!(
-        mapped.remove("worker"),
-        Some(BTreeSet::from(["load".to_owned()]))
-    );
-    let mapped = pairs(&mapped);
+    let mapped = pairs(&mapped_pairs());
     let declared_only: Vec<_> = declared.difference(&mapped).collect();
     let mapped_only: Vec<_> = mapped.difference(&declared).collect();
     println!(
@@ -898,10 +892,9 @@ fn file_operations_first() {
     );
     // v2.0.2: `object/download_owned_copy` joins the file operations;
     // `ipfs/ensure_started` and the 36 retired legacy pairs are not file
-    // operations. `worker/load` is Home's admitted-byte load, not a file
-    // operation.
+    // operations.
     assert_eq!(file.len(), 62);
-    assert_eq!(all.len() - file.len(), 95);
+    assert_eq!(all.len() - file.len(), 94);
 }
 
 /// OPEN (P2-10): today the proxy refuses a scheme/operation without a Runtime
@@ -914,9 +907,10 @@ fn third_party_operation_open() {
     let map = mapped_pairs();
     let first_party = manifests();
     assert!(!first_party.contains_key("worker"));
+    assert!(!map.contains_key("worker"));
     // Mapped schemes with no first-party manifest. `localhost` has one
     // (elastos/capsules/localhost-provider), found by the repository walk.
-    let internal = ["launch", "content", "inspect", "peer", "worker"];
+    let internal = ["launch", "content", "inspect", "peer"];
     for scheme in map.keys() {
         assert!(
             first_party.contains_key(scheme) || internal.contains(&scheme.as_str()),
@@ -1155,7 +1149,7 @@ fn not_dispatchable(
 /// provider_resource.rs, and prints the count next to layer 2's total so the
 /// headline number is not over-read.
 ///
-/// Today's 17. (Until v2.0.2 it was 40: `drm` 7, `key` 7, `decrypt` 6 and
+/// Today's 16. (Until v2.0.2 it was 40: `drm` 7, `key` 7, `decrypt` 6 and
 /// `rights` 4 shared the nine-operation `read_only_provider_action` helper
 /// with smaller builders; v2.0.2 retired those four schemes from both the
 /// action map and the builder, so those 24 pairs are gone.) `did` 6
@@ -1163,9 +1157,7 @@ fn not_dispatchable(
 /// not build (chat_completions, health, list_backends, list_models, ping,
 /// status); the did manifest declares only the eight buildable ones.
 /// `browser-engine` 1 is `readiness`, mapped and manifest-declared but
-/// without a `browser_engine_resource` arm (provider_resource.rs:763-778).
-/// `worker` 1 is `load`. Home owns that load on the worker's private stdio
-/// channel; the generic provider path does not build a resource for it.
+/// without a `browser_engine_resource` arm (provider_resource.rs:757-772).
 /// `webspace` 9 has no builder arm at all: WebSpace requests are addressed
 /// as `localhost://WebSpaces/` URIs and dispatched under the `localhost`
 /// scheme, and provider_resource.rs pins the bare-scheme refusal in its own
@@ -1213,7 +1205,6 @@ fn mapped_but_not_dispatchable_today() {
             ]
             .as_slice(),
         ),
-        ("worker", ["load"].as_slice()),
     ]
     .into_iter()
     .map(|(scheme, ops)| {
@@ -1223,7 +1214,7 @@ fn mapped_but_not_dispatchable_today() {
         )
     })
     .collect();
-    assert_eq!(pairs(&table).len(), 157);
-    assert_eq!(total, 17);
+    assert_eq!(pairs(&table).len(), 156);
+    assert_eq!(total, 16);
     assert_eq!(gap, expected);
 }

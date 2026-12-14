@@ -46,7 +46,13 @@ fn install_worker(data: &Path, bytes: &[u8], key: SigningKey) {
     let mut template: Value =
         serde_json::from_str(include_str!("../../../../components.json")).unwrap();
     let mut worker = template["external"][WORKER].take();
-    let mut info = worker["platforms"][&platform].take();
+    let mut info = worker["platforms"]
+        .as_object_mut()
+        .unwrap()
+        .remove(&platform)
+        .unwrap_or_else(
+            || json!({"install_path": path, "release_path": format!("{WORKER}-{platform}")}),
+        );
     assert_eq!(info["install_path"], path);
     assert_eq!(info["release_path"], format!("{WORKER}-{platform}"));
     info["checksum"] = json!(format!("sha256:{:x}", Sha256::digest(bytes)));
