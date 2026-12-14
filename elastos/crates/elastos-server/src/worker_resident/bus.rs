@@ -120,10 +120,14 @@ impl Pump {
         std::mem::take(&mut self.pipe_closed)
     }
 
-    pub fn close(&mut self) {
+    pub fn cancel_calls(&mut self) {
         self.endpoint = None;
         self.jobs.clear();
         self.answers.clear();
+    }
+
+    pub fn close(&mut self) {
+        self.cancel_calls();
         self.frame.clear();
         self.pos = 0;
         self.until = None;
@@ -131,9 +135,7 @@ impl Pump {
 
     pub fn stop(&mut self) -> Result<bool> {
         if self.pos != 0 {
-            self.endpoint = None;
-            self.jobs.clear();
-            self.answers.clear();
+            self.cancel_calls();
             return Ok(false);
         }
         self.close();
@@ -197,8 +199,10 @@ impl Pump {
                     self.pos += n;
                     if self.pos < self.frame.len() {
                         tokio::task::yield_now().await;
-                        return Ok(());
                     }
+                    // Recheck the driver's read guard after the last byte,
+                    // before a pending flush can yield to input in this select.
+                    return Ok(());
                 }
                 if let Err(err) = io.flush().await {
                     if err.kind() == std::io::ErrorKind::BrokenPipe {
@@ -300,8 +304,15 @@ mod tests {
         io.write_all(bytes).await.unwrap();
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn cooperative_stop_waits_for_flush() -> Result<()> {
+    fn delayed_pipe(
+        run: Resident,
+        mut exit: watch::Receiver<Option<i32>>,
+        kill: impl Fn() + Send + Sync + 'static,
+    ) -> (
+        tokio::io::DuplexStream,
+        tokio::sync::mpsc::UnboundedSender<()>,
+        tokio::task::JoinHandle<Result<Outcome>>,
+    ) {
         use std::{
             io,
             pin::Pin,
@@ -333,6 +344,135 @@ mod tests {
             }
         }
 
+        let (home, worker) = duplex(4096);
+        let (read, write) = tokio::io::split(home);
+        let (flush, tickets) = mpsc::unbounded_channel();
+        let mut io = tokio::io::join(read, Writer(write, tickets));
+        let task = tokio::spawn(async move {
+            let mut budget = None;
+            drive(
+                &mut io,
+                |_| kill(),
+                &mut exit,
+                loaded(),
+                run,
+                &AtomicBool::new(false),
+                &mut budget,
+            )
+            .await
+        });
+        (worker, flush, task)
+    }
+
+    async fn read_body(worker: &mut tokio::io::DuplexStream) -> Result<Vec<u8>> {
+        let mut frame = vec![0; worker.read_u32().await? as usize];
+        worker.read_exact(&mut frame).await?;
+        Ok(frame)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn immediate_call_waits_for_reply_flush() -> Result<()> {
+        for (v2, exit_first) in [(false, false), (true, false), (true, true)] {
+            let (status, exit) = watch::channel(None);
+            let endpoint: Endpoint = Arc::new(|call| {
+                async move {
+                    Ok(match call {
+                        Call::Context {} => std::future::pending().await,
+                        Call::Request { .. } => Reply::Grant {
+                            handle: "h".into(),
+                            expires_at_ms: None,
+                        },
+                        Call::Invoke { .. } => Reply::Result {
+                            status: "ok".into(),
+                            body: Default::default(),
+                            audit: None,
+                        },
+                    })
+                }
+                .boxed()
+            });
+            let (run, ready, _stop) = resident(v2, Some(endpoint));
+            let (mut worker, flush, task) = delayed_pipe(run, exit, || panic!("kill"));
+            let mut wire = loaded().read_bus_run(&read_body(&mut worker).await?, 1)?;
+            flush.send(())?;
+            let event = Outbound::Control(Event::GuestReady);
+            put(&mut worker, &body(&mut wire, event)).await;
+            ready.await?;
+            // Keep three requests open so v2 also needs the newly freed slot.
+            let slots = if v2 { 4 } else { 1 };
+            for _ in 1..slots {
+                let held = Outbound::Call(Call::Context {});
+                put(&mut worker, &body(&mut wire, held)).await;
+            }
+            put(&mut worker, &body(&mut wire, ask(1))).await;
+            let Some(Message::Data(id, Payload::Reply(Reply::Grant { handle, .. }))) =
+                wire.receive(&read_body(&mut worker).await?)?
+            else {
+                panic!("missing grant")
+            };
+            assert_eq!(id, slots);
+            let next = if v2 {
+                ask(1)
+            } else {
+                Outbound::Call(Call::Invoke {
+                    resource: "r".into(),
+                    operation: "read".into(),
+                    grant: handle,
+                    body: Default::default(),
+                })
+            };
+            put(&mut worker, &body(&mut wire, next)).await;
+            if exit_first {
+                let end = Outbound::Control(Event::Ended(Outcome::Limited));
+                put(&mut worker, &body(&mut wire, end)).await;
+                worker.shutdown().await?;
+                status.send_replace(Some(0));
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            assert!(
+                !task.is_finished(),
+                "next Call rejected during Reply flush (v2={v2}, exit={exit_first})"
+            );
+            flush.send(())?;
+            if exit_first {
+                assert_eq!(task.await??, Outcome::Limited);
+                assert_eq!(worker.read(&mut [0]).await?, 0, "reply after exit");
+                continue;
+            }
+            assert!(matches!(wire.receive(&read_body(&mut worker).await?)?,
+                Some(Message::Data(id, Payload::Reply(_))) if id == slots + 1));
+            flush.send(())?;
+            let end = Outbound::Control(Event::Ended(Outcome::Returned));
+            put(&mut worker, &body(&mut wire, end)).await;
+            worker.shutdown().await?;
+            status.send_replace(Some(0));
+            assert_eq!(task.await??, Outcome::Returned);
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn forced_stop_during_run_flush_drains_buffered_limit() -> Result<()> {
+        let (status, exit) = watch::channel(None);
+        let (run, ready, stop) = resident(false, Some(hold()));
+        let order = run.order.clone();
+        let (mut worker, _flush, task) = delayed_pipe(run, exit, move || {
+            status.send_replace(Some(libc::SIGKILL));
+        });
+        let mut wire = loaded().read_bus_run(&read_body(&mut worker).await?, 1)?;
+        for event in [Event::GuestReady, Event::Ended(Outcome::Limited)] {
+            put(&mut worker, &body(&mut wire, Outbound::Control(event))).await;
+        }
+        worker.shutdown().await?;
+        stop.send(Instant::now()).unwrap();
+        assert_eq!(task.await??, Outcome::Stopped);
+        assert!(ready.await.is_err());
+        assert!(order.ended_by_runtime_limit());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cooperative_stop_waits_for_flush() -> Result<()> {
         for case in [
             "run_ready",
             "run_exit",
@@ -342,30 +482,11 @@ mod tests {
             "broken_exit",
             "broken_ended",
         ] {
-            let (home, mut worker) = duplex(4096);
-            let (read, write) = tokio::io::split(home);
-            let (flush, tickets) = mpsc::unbounded_channel();
-            let mut io = tokio::io::join(read, Writer(write, tickets));
-            let (status, mut exit) = watch::channel(None);
+            let (status, exit) = watch::channel(None);
             let (run, mut ready, stop) = resident(false, Some(hold()));
             let order = run.order.clone();
-            let task = tokio::spawn(async move {
-                let reap = AtomicBool::new(false);
-                let mut budget = None;
-                drive(
-                    &mut io,
-                    |_| panic!("kill"),
-                    &mut exit,
-                    loaded(),
-                    run,
-                    &reap,
-                    &mut budget,
-                )
-                .await
-            });
-            let mut frame = vec![0; worker.read_u32().await? as usize];
-            worker.read_exact(&mut frame).await?;
-            let mut wire = loaded().read_bus_run(&frame, 1)?;
+            let (mut worker, flush, task) = delayed_pipe(run, exit, || panic!("kill"));
+            let mut wire = loaded().read_bus_run(&read_body(&mut worker).await?, 1)?;
             let event = Outbound::Control(Event::GuestReady);
             if matches!(case, "run_ready" | "run_exit") {
                 put(&mut worker, &body(&mut wire, event)).await;
@@ -397,8 +518,7 @@ mod tests {
                 ready.await?;
                 stop.send(Instant::now()).unwrap();
             }
-            let mut frame = vec![0; worker.read_u32().await? as usize];
-            worker.read_exact(&mut frame).await?;
+            let frame = read_body(&mut worker).await?;
             assert!(matches!(wire.receive(&frame)?, Some(Message::Stop)));
             let end = Outbound::Control(Event::Ended(Outcome::Stopped));
             put(&mut worker, &body(&mut wire, end)).await;
@@ -517,6 +637,8 @@ mod tests {
         let mut panicked = Pump::new(loaded(), &mut panicked).unwrap();
         let mut sink = tokio::io::sink();
         panicked.poll_output(&mut sink).await.unwrap();
+        assert!(panicked.awaiting_flush());
+        panicked.poll_output(&mut sink).await.unwrap();
         let (_, mut worker) = pair(true);
         let mut partial = None;
         panicked
@@ -535,6 +657,8 @@ mod tests {
 
         let (mut slow, slow_start, _hold) = resident(true, Some(hold()));
         let mut slow = Pump::new(loaded(), &mut slow).unwrap();
+        slow.poll_output(&mut sink).await.unwrap();
+        assert!(slow.awaiting_flush());
         slow.poll_output(&mut sink).await.unwrap();
         let (_, mut worker) = pair(true);
         let mut partial = None;

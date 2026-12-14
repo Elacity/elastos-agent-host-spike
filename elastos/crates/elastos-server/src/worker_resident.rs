@@ -135,6 +135,8 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
             ensure!(wake == grace, "worker timeout");
             // Closing stdin here would race SIGKILL with the worker's EOF exit.
             request.order.observe_process_exit();
+            // Abandon the Run flush so buffered worker events can drain.
+            starting = false;
             pump.close();
             signal_kill(input.unsplit(output));
             (input, output) = tokio::io::split(&mut *io);
@@ -146,10 +148,10 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
             escalated = true;
             continue;
         }
-        // A file-backed pipe can expose Run before flush completes. Keep
-        // polling Stop, exit and the original timers, but hold worker events
-        // until the write is confirmed, even when exit wins the race.
-        let flushing_run = starting && pump.awaiting_flush();
+        // The worker can see Run or Reply before the file reports completion.
+        // Confirm Run and free the Reply slot before reading, even across exit.
+        // Stop keeps reading so its acknowledgement can settle the flush.
+        let hold_input = pump.awaiting_flush() && (starting || force.is_none());
         let mut send_stop = false;
         tokio::select! {
             biased;
@@ -163,8 +165,8 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
             }
             stop = &mut request.stop, if !terminal && !controlled => {
                 let at = stop.context("worker owner left")?;
-                // poll_output may have written the last byte since select
-                // evaluated its guards. Read the current cursor here.
+                // A complete Run may already be visible to the worker.
+                // Finish its flush before sending the requested Stop.
                 if starting && !pump.awaiting_flush() { return Ok(Outcome::Stopped); }
                 controlled = true;
                 cfg_host_test! {
@@ -182,7 +184,7 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
                 force = Some(grace);
                 send_stop = !starting;
             }
-            progress = pump.poll_output(&mut output), if !terminal || flushing_run => {
+            progress = pump.poll_output(&mut output), if !terminal || hold_input => {
                 progress?;
                 if pump.take_pipe_closed() {
                     pump.close();
@@ -204,7 +206,7 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
                 }
                 pump.complete()?;
             }
-            n = input.read(&mut buf[pos..]), if !eof && !flushing_run => {
+            n = input.read(&mut buf[pos..]), if !eof && !hold_input => {
                 let n = n?;
                 if n == 0 {
                     request.order.observe_exit();
@@ -277,7 +279,10 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
             }
         }
         if !terminal && (status.is_some() || ended.is_some()) {
-            if !starting || !pump.awaiting_flush() {
+            if hold_input {
+                // Only the pending flush can make progress after exit.
+                pump.cancel_calls();
+            } else {
                 pump.close();
             }
             let drain = Instant::now() + 2 * SECOND;
