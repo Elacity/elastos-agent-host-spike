@@ -12,6 +12,22 @@ const parserTest = "tests::forwarded_boot_digests_match_admitted_image";
 const openSchema = "elastos.browser.vm-engine.open/v1";
 const launchSchema = "elastos.browser.engine.launch-request/v1";
 const planeSchema = "elastos.browser.vm-control-service.launch/v1";
+const inheritedImageOverrides = [
+  "ELASTOS_BROWSER_VM_KERNEL",
+  "ELASTOS_BROWSER_VM_ROOTFS",
+  "ELASTOS_BROWSER_VM_ROOTFS_MANIFEST",
+  "ELASTOS_BROWSER_VM_INITRD",
+  "ELASTOS_BROWSER_VM_INITRAMFS",
+  "ELASTOS_BROWSER_VM_STATE_DIR",
+  "ELASTOS_BROWSER_VM_BOOT_ARGS",
+];
+
+function clearInheritedImageOverrides(env, explicit) {
+  for (const key of inheritedImageOverrides) {
+    if (explicit && Object.hasOwn(explicit, key)) continue;
+    delete env[key];
+  }
+}
 
 if (process.argv[2] === "--launcher") {
   try {
@@ -64,7 +80,7 @@ function runParser(parserBin, dataDir, raw, mode, initramfs) {
     ELASTOS_BROWSER_VM_ROOT: path.join(dataDir, "sessions"),
     ELASTOS_BROWSER_VM_SOCKET_ROOT: path.join(dataDir, "sockets"),
   };
-  delete env.ELASTOS_BROWSER_VM_INITRAMFS;
+  clearInheritedImageOverrides(env);
   if (initramfs) env.ELASTOS_BROWSER_VM_INITRAMFS = initramfs;
   const result = spawnSync(parserBin, ["--exact", parserTest, "--nocapture"], {
     input: raw,
@@ -87,16 +103,19 @@ function rejectSwappedInitramfs(supervisorBin, dataDir, raw, swapped) {
       ELASTOS_BROWSER_VM_ROOT: path.join(dataDir, "sessions"),
       ELASTOS_BROWSER_VM_SOCKET_ROOT: path.join(dataDir, "sockets"),
       ELASTOS_BROWSER_VM_INITRAMFS: swapped,
+      ELASTOS_BROWSER_VM_TRACE: "1",
     }),
     encoding: "utf8",
     timeout: 30000,
   });
   const text = `${result.stdout || ""}\n${result.stderr || ""}`;
+  const traceLive = text.includes("stage=validated_request");
+  const vmUnreached = !text.includes("load_vm_start") && !text.includes("start_vm_start");
   const rejected = result.status !== 0
     && text.includes("initrd_sha256")
     && text.includes("\"state\":\"did_not_act\"")
-    && !text.includes("load_vm_start")
-    && !text.includes("start_vm_start");
+    && traceLive
+    && vmUnreached;
   if (!rejected) {
     throw new Error(`production VZ supervisor did not reject the swapped initramfs\n${text}`);
   }
@@ -139,6 +158,7 @@ function isolatedEnv(extra) {
   ]) {
     delete env[key];
   }
+  clearInheritedImageOverrides(env, extra);
   return env;
 }
 

@@ -2393,6 +2393,10 @@ fn remove_file_if_present(path: &Path) -> Result<(), String> {
     }
 }
 
+// One boot file, kernel or initrd. A larger claim is refused before the hash
+// read, including the preflight pass that copies nothing.
+const MAX_BOOT_ARTIFACT_BYTES: u64 = 512 * 1024 * 1024;
+
 // Hash the same stream we copy so a replacement after preflight cannot reach the VM.
 fn check_boot_file(
     source: &Path, expected: &str, destination: Option<&Path>, cancelled: &impl Fn() -> bool,
@@ -2402,6 +2406,11 @@ fn check_boot_file(
     let meta = input.metadata()?;
     if !meta.is_file() || meta.len() == 0 {
         return Err(Error::other("expected a nonempty regular file"));
+    }
+    if meta.len() > MAX_BOOT_ARTIFACT_BYTES {
+        return Err(Error::other(format!(
+            "boot artifact exceeds {MAX_BOOT_ARTIFACT_BYTES} bytes"
+        )));
     }
     let mut output = destination.map(|path| {
         let file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
@@ -6413,6 +6422,20 @@ mod tests {
             std::env::remove_var("ELASTOS_BROWSER_VM_INITRAMFS");
             reject(&launch, "initrd_sha256");
         });
+    }
+
+    #[test]
+    fn boot_file_rejects_an_artifact_above_the_ceiling() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let path = temp.path().join("over");
+        let file = File::create(&path).unwrap();
+        file.set_len(MAX_BOOT_ARTIFACT_BYTES + 1).unwrap();
+        let error = check_boot_file(&path, &"ab".repeat(32), None, &|| false).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains(&MAX_BOOT_ARTIFACT_BYTES.to_string()),
+            "{message}"
+        );
     }
 
     #[test]
