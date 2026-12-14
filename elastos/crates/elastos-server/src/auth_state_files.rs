@@ -452,14 +452,14 @@ pub(crate) fn open_auth_directory(path: &Path) -> anyhow::Result<File> {
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open(path)
-        .context("cannot open the authentication directory")
+        .with_context(|| format!("cannot open directory {}", path.display()))
 }
 
 #[cfg(unix)]
 pub(crate) fn check_secret_key_metadata(
     m: &std::fs::Metadata,
     uid: libc::uid_t,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<u32> {
     use anyhow::ensure;
     use std::os::unix::fs::MetadataExt;
     ensure!(
@@ -467,20 +467,51 @@ pub(crate) fn check_secret_key_metadata(
         "the key must be a regular file with one link"
     );
     ensure!(m.uid() == uid, "another user owns the key file");
-    ensure!(
-        m.mode() & 0o7777 == 0o600,
-        "the key file needs permissions 0600"
-    );
-    Ok(())
+    Ok(m.mode() & 0o7777)
+}
+
+#[cfg(unix)]
+fn secret_key_uid() -> anyhow::Result<libc::uid_t> {
+    #[cfg(target_os = "linux")]
+    if elastos_identity::object_helper_process() {
+        // The helper keeps its exec-time credentials. Read the kernel's
+        // auxiliary vector in memory. A missing entry differs from UID zero.
+        nix::errno::Errno::clear();
+        // SAFETY: AT_EUID selects an integer and takes no pointer arguments.
+        let uid = unsafe { libc::getauxval(libc::AT_EUID) };
+        anyhow::ensure!(nix::errno::Errno::last_raw() == 0, "missing helper user ID");
+        return Ok(uid.try_into()?);
+    }
+    Ok(nix::unistd::Uid::effective().as_raw())
 }
 
 #[cfg(unix)]
 pub(crate) fn open_secret_key(path: &Path) -> anyhow::Result<File> {
+    let remedy = || {
+        format!(
+            "Check ownership of {} and set permissions to 0600",
+            path.display()
+        )
+    };
     let mut options = OpenOptions::new();
     options.read(true);
     options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    let file = options.open(path).context("failed to read secret key")?;
-    check_secret_key_metadata(&file.metadata()?, nix::unistd::Uid::effective().as_raw())?;
+    let file = options
+        .open(path)
+        .with_context(|| format!("failed to read secret key. {}", remedy()))?;
+    let uid = secret_key_uid()?;
+    let inspect = || check_secret_key_metadata(&file.metadata()?, uid);
+    let mode = inspect().with_context(remedy)?;
+    if mode == 0o644
+        && path.ends_with("recovery-archive.key")
+        && !elastos_identity::object_helper_process()
+    {
+        set_open_secret_file_permissions(&file).with_context(remedy)?;
+        anyhow::ensure!(inspect().with_context(remedy)? == 0o600, "{}", remedy());
+        tracing::warn!("Runtime restored permissions 0600 on the recovery archive key");
+    } else {
+        anyhow::ensure!(mode == 0o600, "{}", remedy());
+    }
     Ok(file)
 }
 

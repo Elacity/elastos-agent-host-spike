@@ -20,6 +20,8 @@ fn secret_key_owner_must_match_for_both_files() -> Result<()> {
         check_secret_key_metadata(&metadata, uid)?;
         // Exercise a foreign owner without changing the process credentials.
         assert!(check_secret_key_metadata(&metadata, uid ^ 1).is_err());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+        assert!(check_secret_key_metadata(&path.metadata()?, uid ^ 1).is_err());
     }
     Ok(())
 }
@@ -46,28 +48,42 @@ fn secret_key_requires_exact_private_mode() -> Result<()> {
     let path = home.path().join("recovery-archive.key");
     write_secret_bytes_atomic(&path, &[7; 32])?;
     open_secret_key(&path)?;
-    for mode in [0o644, 0o400, 0o700, 0o1600] {
+    for mode in [0o640, 0o400, 0o700, 0o1600] {
         fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
-        assert!(open_secret_key(&path).is_err(), "accepted {mode:o}");
+        let error = open_secret_key(&path).unwrap_err().to_string();
+        assert!(error.contains(&path.display().to_string()) && error.contains("0600"));
     }
     Ok(())
 }
 
 #[test]
-fn refuse_public_raw_key_before_and_after_wrapping() -> Result<()> {
+fn repair_legacy_mode_before_and_after_wrapping() -> Result<()> {
     let home = tempfile::tempdir()?;
     let dir = home.path();
     elastos_identity::load_or_create_did(dir)?;
     let plain = recovery_archive_key_path(dir)?;
     let enc = plain.with_extension("key.enc");
     let original = load_or_create_recovery_archive_key(dir)?;
-    fs::set_permissions(&plain, fs::Permissions::from_mode(0o644))?;
+    let held = fs::File::open(&plain)?;
+    let loosen = || held.set_permissions(fs::Permissions::from_mode(0o644));
+    let mode = || held.metadata().unwrap().permissions().mode() & 0o7777;
+    loosen()?;
+    crate::library::object_helper_init_extra(dir, "test")?;
+    assert_eq!(mode(), 0o600);
+    loosen()?;
+    assert!(load_or_create_recovery_archive_key(dir)? == original);
+    assert_eq!(mode(), 0o600);
+    fs::set_permissions(&plain, fs::Permissions::from_mode(0o640))?;
     assert!(unlock_home(dir).is_err());
     assert!(!enc.exists() && !HomeKeyVault::is_unlocked(dir));
     assert!(load_or_create_recovery_archive_key(dir).is_err());
-    fs::set_permissions(&plain, fs::Permissions::from_mode(0o600))?;
+    loosen()?;
     unlock_home(dir)?;
+    assert_eq!(mode(), 0o600);
     HomeKeyVault::lock(dir);
+    loosen()?;
+    verify_retained_archive_key(&plain, &original)?;
+    assert_eq!(mode(), 0o600);
     fs::set_permissions(&plain, fs::Permissions::from_mode(0o640))?;
     assert!(verify_retained_archive_key(&plain, &original).is_err());
     assert!(unlock_home(dir).is_err());
@@ -200,7 +216,12 @@ fn object_helper_refuses_vault_unlock_and_public_raw_key() -> Result<()> {
             "only Runtime can unlock Home"
         );
         assert!(!HomeKeyVault::is_unlocked(dir));
-        assert!(load_or_create_recovery_archive_key(dir).is_err());
+        let error = load_or_create_recovery_archive_key(dir)
+            .unwrap_err()
+            .to_string();
+        let key = recovery_archive_key_path(dir)?;
+        assert!(error.contains(&key.display().to_string()) && error.contains("0600"));
+        assert_eq!(key.metadata()?.permissions().mode() & 0o7777, 0o644);
         return Ok(());
     }
     let home = tempfile::tempdir()?;

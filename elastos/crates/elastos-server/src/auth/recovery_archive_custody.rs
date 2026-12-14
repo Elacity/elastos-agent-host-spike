@@ -20,9 +20,6 @@ fn legacy_or_new(path: &Path, persist: bool) -> Result<Key> {
         let mut file = open_secret_key(path)?;
         ensure!(file.metadata()?.len() == 32, "invalid recovery archive key");
         file.read_exact(&mut *key)?;
-        if persist {
-            set_open_secret_file_permissions(&file)?;
-        }
     } else {
         ensure!(!object_helper_process(), OBJECT_HELPER_RECOVERY_KEY_REFUSAL);
         rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut *key);
@@ -41,6 +38,16 @@ fn lock_directory(dir: &Path, path: &Path) -> Result<File> {
         file.lock()?;
     }
     Ok(file)
+}
+
+/// Runtime prepares an existing key before launch. The helper only reads it.
+pub(crate) fn prepare_object_helper_key(dir: &Path) -> Result<()> {
+    let path = recovery_archive_key_path(dir)?;
+    if observe_optional_regular_file_identity(&path, PURPOSE)?.is_some() {
+        let _guard = lock_directory(dir, &path)?;
+        open_secret_key(&path)?;
+    }
+    Ok(())
 }
 
 pub fn load_or_create_recovery_archive_key(dir: &Path) -> Result<Key> {
