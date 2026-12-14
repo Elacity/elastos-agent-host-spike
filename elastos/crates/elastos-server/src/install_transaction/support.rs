@@ -304,9 +304,8 @@ fn stage_capsule_records(tx: &InstallTransaction, stage: &Path) -> anyhow::Resul
     for child in fs::read_dir(stage)? {
         let dir = child?.path();
         if dir.join("capsule.json").is_file() {
-            if let Some(cid) = crate::setup::write_install_record(&dir, &dir)? {
-                rows.insert(root.join(dir.file_name().unwrap()), cid);
-            }
+            let cid = crate::setup::write_install_record(&dir, &dir)?;
+            rows.insert(root.join(dir.file_name().unwrap()), cid);
         }
     }
     let ledger = stage.join(crate::setup::INSTALL_CID_LEDGER);

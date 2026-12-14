@@ -3353,24 +3353,26 @@ fn record_installed_component_folders(
 /// record.
 #[cfg(unix)]
 pub(crate) fn write_install_cid(data_dir: &Path, walked: &Path, dir: &Path) -> anyhow::Result<()> {
-    let cid = write_install_record(walked, dir)?;
+    let cid = match write_install_record(walked, dir) {
+        Ok(cid) => Some(cid),
+        // An individual component may use its signed archive when the folder walk refuses it.
+        Err(error) if error.is::<elastos_bundle_identity::Refusal>() => {
+            match fs::remove_file(install_cid_record(dir)?) {
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
+                _ => {}
+            }
+            None
+        }
+        Err(error) => return Err(error),
+    };
     write_install_cid_ledger(data_dir, dir, cid.as_deref())
 }
 
 #[cfg(unix)]
-pub(crate) fn write_install_record(walked: &Path, dir: &Path) -> anyhow::Result<Option<String>> {
+pub(crate) fn write_install_record(walked: &Path, dir: &Path) -> anyhow::Result<String> {
     use crate::bundle_admission::BUNDLE_WALK_BUDGET;
+    let bundle = elastos_bundle_identity::checked_bundle_within(walked, BUNDLE_WALK_BUDGET)?;
     let record = install_cid_record(dir)?;
-    let bundle = match elastos_bundle_identity::checked_bundle_within(walked, BUNDLE_WALK_BUDGET) {
-        Ok(bundle) => bundle,
-        Err(_) => {
-            match fs::remove_file(&record) {
-                Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
-                _ => {}
-            }
-            return Ok(None);
-        }
-    };
     let parent = record
         .parent()
         .context("install CID record has no parent")?;
@@ -3383,7 +3385,7 @@ pub(crate) fn write_install_record(walked: &Path, dir: &Path) -> anyhow::Result<
     scratch.as_file().sync_all()?;
     scratch.persist(&record).map_err(|err| err.error)?;
     sync_path(parent)?;
-    Ok(Some(bundle.cid().to_string()))
+    Ok(bundle.cid().to_string())
 }
 
 #[cfg(windows)]

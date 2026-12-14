@@ -180,6 +180,15 @@ fn started(writer: &InstallTransaction, previous: bool) -> RestartRecord {
 
 fn assert_no_transaction_scratch(writer: &InstallTransaction) {
     assert!(!writer.journal_path().exists());
+    for item in fs::read_dir(&writer.data_dir).unwrap() {
+        let name = item.unwrap().file_name();
+        assert!(
+            !name
+                .as_encoded_bytes()
+                .starts_with(support::SCRATCH.as_bytes()),
+            "{name:?}"
+        );
+    }
     for parent in writer.parents() {
         for directory in [STAGE, ROLLBACK] {
             assert!(!parent.join(directory).exists());
@@ -1298,24 +1307,89 @@ fn cli_support_checks_migration_commit_and_interrupted_cleanup() -> anyhow::Resu
 }
 
 #[test]
+fn cli_resumes_retired_support_cleanup() -> anyhow::Result<()> {
+    for phase in [Phase::Committed, Phase::Recovering] {
+        let fixture = RestartFixture::new();
+        let writer = fixture.writer();
+        let candidate = fixture.root.path().join("candidate");
+        write_new(&candidate, b"new", 0o600)?;
+        prepare_release(&writer);
+        writer.prepare_support(&[("model-catalog.json".into(), candidate)])?;
+        writer.activate_artifacts_for_support()?;
+        let scratch = fixture.data.join(support::SCRATCH);
+        let retired = scratch.with_added_extension(writer.read_journal()?.unwrap().transaction_id);
+        // Stop cleanup at the rename, then replay a crash just after it.
+        fs::create_dir(&retired)?;
+        let result = if phase == Phase::Committed {
+            writer.commit()
+        } else {
+            writer.abort()
+        };
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("cleanup path occupied"));
+        assert_eq!(writer.read_journal()?.unwrap().phase, phase);
+        fs::remove_dir(&retired)?;
+        fs::rename(&scratch, &retired)?;
+        assert!(retired.join("stage-0").is_file());
+        drop(writer);
+        let writer = fixture.writer();
+        writer.recover()?;
+        fixture.assert_release(&writer, phase == Phase::Recovering);
+        assert_no_transaction_scratch(&writer);
+    }
+    Ok(())
+}
+
+fn stage_test_capsule(stage: &Path, name: &str) -> anyhow::Result<PathBuf> {
+    let dir = stage.join(name);
+    fs::create_dir_all(&dir)?;
+    let manifest = crate::setup::release_closure_tests::supervisor_manifest(name, "app");
+    fs::write(dir.join("capsule.json"), serde_json::to_vec(&manifest)?)?;
+    write_new(&dir.join("rootfs.ext4"), b"rootfs", 0o644)?;
+    if name == "big" {
+        fs::File::create(dir.join("data"))?.set_len(65 << 20)?;
+    }
+    Ok(dir)
+}
+
+#[test]
+fn cli_refuses_a_capsules_root_when_a_child_exceeds_the_walk_budget() -> anyhow::Result<()> {
+    let fixture = RestartFixture::new();
+    let writer = fixture.writer();
+    let stage = fixture.root.path().join("stage");
+    stage_test_capsule(&stage, "big")?;
+    prepare_release(&writer);
+    let error = writer
+        .prepare_support(&[("capsules".into(), stage)])
+        .unwrap_err();
+    assert!(error.is::<elastos_bundle_identity::Refusal>(), "{error:#}");
+    assert!(!fixture.data.join("capsules").exists());
+    writer.abort()?;
+    fixture.assert_release(&writer, true);
+    assert_no_transaction_scratch(&writer);
+    Ok(())
+}
+
+#[test]
 fn cli_recovers_capsules_after_interrupted_committed_cleanup() -> anyhow::Result<()> {
     use crate::setup::recorded_install_cid;
-    for (whole, after_cleanup) in [(true, false), (true, true), (false, true)] {
+    for (whole, after_cleanup) in [(true, false), (true, true), (false, false), (false, true)] {
         let fixture = RestartFixture::new();
         let writer = fixture.writer();
         let stage = fixture.root.path().join("stage");
-        for name in ["probe", "big"] {
-            let dir = stage.join(name);
-            fs::create_dir_all(&dir)?;
-            let manifest = crate::setup::release_closure_tests::supervisor_manifest(name, "app");
-            fs::write(dir.join("capsule.json"), serde_json::to_vec(&manifest)?)?;
-            write_new(&dir.join("rootfs.ext4"), b"rootfs", 0o644)?;
-        }
-        fs::File::create(stage.join("big/data"))?.set_len(65 << 20)?;
+        let probe = stage_test_capsule(&stage, "probe")?;
         prepare_release(&writer);
-        let path = if whole { "capsules" } else { "capsules/probe" };
-        let source = if whole { stage } else { stage.join("probe") };
-        writer.prepare_support(&[(path.into(), source)])?;
+        if whole {
+            writer.prepare_support(&[("capsules".into(), stage)])?;
+        } else {
+            let big = stage_test_capsule(&stage, "big")?;
+            writer.prepare_support(&[
+                ("capsules/probe".into(), probe),
+                ("capsules/big".into(), big),
+            ])?;
+        }
         let probe = fixture.data.join("capsules/probe");
         writer.activate_artifacts_for_support()?;
         let cid = crate::stage_cmd::bundle_cid(&probe).unwrap();
@@ -1324,7 +1398,23 @@ fn cli_recovers_capsules_after_interrupted_committed_cleanup() -> anyhow::Result
         assert!(writer.commit_checked(interrupt).is_err());
         let journal = writer.read_journal()?.unwrap();
         assert_eq!(journal.phase, Phase::Committed);
-        fs::remove_dir_all(scratch)?;
+        fs::remove_file(scratch.join("foreign"))?;
+        if !whole && !after_cleanup {
+            let before = recorded_install_cid(&fixture.data, &probe);
+            fs::write(probe.join("rootfs.ext4"), b"changed")?;
+            let error = writer.recover().unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("installed release support changed"),
+                "{error:#}"
+            );
+            assert_eq!(recorded_install_cid(&fixture.data, &probe), before);
+            assert!(scratch.is_dir() && writer.journal_path().exists());
+            fs::write(probe.join("rootfs.ext4"), b"rootfs")?;
+        } else {
+            fs::remove_dir_all(scratch)?;
+        }
         if after_cleanup {
             writer.cleanup(&journal)?;
             assert!(!writer.journal_path().exists());
@@ -1336,6 +1426,9 @@ fn cli_recovers_capsules_after_interrupted_committed_cleanup() -> anyhow::Result
         fixture.assert_release(&writer, false);
         assert_no_transaction_scratch(&writer);
         let big = fixture.data.join("capsules/big");
+        if !whole {
+            assert_eq!(fs::metadata(big.join("data"))?.len(), 65 << 20);
+        }
         assert_eq!(recorded_install_cid(&fixture.data, &big), None);
         assert_eq!(recorded_install_cid(&fixture.data, &probe), Some(cid));
     }

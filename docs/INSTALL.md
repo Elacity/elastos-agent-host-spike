@@ -392,6 +392,15 @@ key if you need to recover across that first update.
 
 ### Recover an interrupted update
 
+If a downgrade stops after it installs the older Runtime, that Runtime may
+be unable to finish cleanup or restore a file that changed during the update.
+If the recovery command stops again, keep Home closed. Leave the installation,
+the recovery journal and all support directories in place, including
+`.elastos.update-support` and any copy with a transaction ID in its name.
+Give the operator both release versions and the exact error. The operator
+can use the verified Runtime that started the downgrade to resume recovery
+with the same installation and data directory.
+
 On 2.0.0 and its test releases from 0.8.0-alpha.25, an update that stops partway
 keeps Home closed until it is recovered. Keep the installation files and data
 in place, and stay connected to the network Home updates over.

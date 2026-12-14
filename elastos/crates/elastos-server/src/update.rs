@@ -1723,7 +1723,7 @@ async fn run_upgrade_with_restart(
         )?;
         let data_dir = transaction.data_dir();
         let bin_path = transaction.binary_path().to_path_buf();
-        let old_components = std::fs::read(data_dir.join("components.json")).ok();
+        let old_components = std::fs::read(data_dir.join("components.json"))?;
         let records = crate::capsule_record::UpdateRecords::new(
             &previous.release,
             next_admission.take().context(
@@ -1731,13 +1731,11 @@ async fn run_upgrade_with_restart(
             )?,
             &source.publisher_dids,
         );
-        let mut changed = changed_capsule_names(old_components.as_deref(), &comp_data)?;
+        let mut changed = changed_capsule_names(Some(&old_components), &comp_data)?;
         let (stage, mut paths) = on_heap(|| async {
             crate::setup::stage_update_support(
                 data_dir,
-                old_components
-                    .as_deref()
-                    .context("installed components are missing")?,
+                &old_components,
                 &comp_data,
                 &component_platform,
                 &records,
@@ -3842,6 +3840,7 @@ mod tests {
             repair_invalid_version,
             rollback,
             Vec::new(),
+            Default::default(),
         )
         .await
     }
@@ -3858,6 +3857,7 @@ mod tests {
         repair_invalid_version: bool,
         rollback: bool,
         support: Vec<(String, Vec<u8>)>,
+        fetches: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     ) -> anyhow::Result<()> {
         use sha2::Digest;
 
@@ -3900,7 +3900,7 @@ mod tests {
             .try_with(|files| artifacts.extend(files.clone()));
         artifacts.extend(support);
         let fetch: FetchFn = Box::new(move |cid| {
-            FIXTURE_FETCHES.set(FIXTURE_FETCHES.get() + 1);
+            fetches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let bytes = artifacts
                 .get(&cid)
                 .cloned()
@@ -4280,6 +4280,7 @@ mod tests {
                     false,
                     false,
                     Vec::new(),
+                    Default::default(),
                 )
                 .await
                 .unwrap();
@@ -4344,6 +4345,7 @@ mod tests {
                     false,
                     true,
                     Vec::new(),
+                    Default::default(),
                 )
                 .await
                 .unwrap();
@@ -4466,6 +4468,7 @@ mod tests {
             false,
             false,
             vec![(b_cid, b.clone())],
+            Default::default(),
         )
         .await
         .unwrap();
@@ -4482,6 +4485,7 @@ mod tests {
             false,
             true,
             vec![(a_cid, a.clone())],
+            Default::default(),
         )
         .await
         .unwrap();
@@ -4498,6 +4502,7 @@ mod tests {
             false,
             true,
             Vec::new(),
+            Default::default(),
         )
         .await
         .unwrap();
@@ -4527,6 +4532,7 @@ mod tests {
             false,
             false,
             Vec::new(),
+            Default::default(),
         )
         .await
         .unwrap_err();
@@ -4547,6 +4553,7 @@ mod tests {
             false,
             false,
             vec![(cid, bytes.clone())],
+            Default::default(),
         )
         .await
         .unwrap();
@@ -4633,6 +4640,7 @@ mod tests {
                 false,
                 false,
                 vec![catalog, (raw_cid(&bundle), bundle.clone())],
+                Default::default(),
             )
             .await
             .unwrap();
@@ -6102,14 +6110,13 @@ mod tests {
         }
     }
 
-    thread_local! {
-        static FIXTURE_FETCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    }
-
-    #[tokio::test]
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn normal_update_recovers_changed_support_offline() -> anyhow::Result<()> {
         use crate::setup::release_closure_tests::transport::FILES;
         use sha2::{Digest, Sha256};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
         use std::{fs, io::Write, os::unix::fs::MetadataExt};
         let components = |provider: &[u8], archive: &[u8]| {
             serde_json::to_vec(&serde_json::json!({
@@ -6133,11 +6140,20 @@ mod tests {
         let (_fixture, data, binary, _) = default_apply_fixture(EMPTY_COMPONENTS);
         let files = [old, new, b"old provider".to_vec(), b"new provider".to_vec()];
         let executable = |v| format!("#!/bin/sh\nprintf 'elastos {v}\\n'\n");
+        let fetches = Arc::new(AtomicUsize::new(0));
         let apply = async |version: &'static str, manifest: &[u8], undo| {
             let exe = executable(version).into_bytes();
             let mode = ApplyMode::Normal;
-            let run = apply_signed_fixture_with_version(
-                &data, &exe, manifest, mode, version, false, undo,
+            let run = apply_signed_fixture_serving(
+                &data,
+                &exe,
+                manifest,
+                mode,
+                version,
+                false,
+                undo,
+                Vec::new(),
+                fetches.clone(),
             );
             let served = files.clone().map(|b| (raw_cid(&b), b));
             FILES.scope(served.into(), run).await
@@ -6162,6 +6178,7 @@ mod tests {
         let host = crate::host_lock::acquire_host_process_lock(&data, "fixture", "online")?;
         let original = fs::File::open(&bundle)?;
         let mut held = fs::File::options().write(true).open(&provider)?;
+        let before_update = fetches.load(Ordering::SeqCst);
         tokio::select! {
             result = update() => panic!("expected a pending activation: {result:?}"),
             () = async {
@@ -6175,12 +6192,12 @@ mod tests {
         assert_eq!(fs::read(&provider)?, b"new provider");
         assert_eq!(fs::read(bundle.join("payload.bin"))?, b"new support");
         held.write_all(b"late writer")?;
-        let requests = FIXTURE_FETCHES.get();
-        assert!(requests > 0);
+        let requests = fetches.load(Ordering::SeqCst);
+        assert!(requests > before_update);
         let offline = [("offline".into(), vec![])].into();
         let recover = || InstallTransaction::acquire(&data, &binary)?.recover();
         FILES.sync_scope(offline, recover)?;
-        assert_eq!(FIXTURE_FETCHES.get(), requests);
+        assert_eq!(fetches.load(Ordering::SeqCst), requests);
         assert_eq!(snapshot(), before);
         assert_eq!(original.metadata()?.ino(), fs::metadata(&bundle)?.ino());
         assert!(!InstallTransaction::has_pending_recovery(&binary));
