@@ -189,6 +189,12 @@ pub fn provider_operation_action(scheme: &str, op: &str) -> Option<Action> {
             Some(Action::Admin).filter(|_| matches!(op, "start" | "stop" | "status" | "ping"))
         }
         "inspect" => inspect_op_required_action(op),
+        // Home owns load on the worker's private stdio channel. The generic
+        // provider path does not build a resource for this scheme.
+        "worker" => match op {
+            "load" => Some(Action::Write),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -1640,6 +1646,10 @@ mod tests {
                 "browser-engine",
                 "../../../capsules/browser-engine-adapter/capsule.json",
             ),
+            (
+                "worker",
+                "../../../capsules/elastos-component-worker/capsule.json",
+            ),
         ];
 
         for (scheme, manifest_path) in manifests {
@@ -1674,6 +1684,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn worker_load_is_a_write_owned_by_home() {
+        assert_eq!(
+            provider_operation_action("worker", "load"),
+            Some(Action::Write)
+        );
+        assert_eq!(provider_operation_action("worker", "run"), None);
+        assert!(build_capability_resource("worker", "load", &serde_json::json!({})).is_err());
     }
 
     #[test]
