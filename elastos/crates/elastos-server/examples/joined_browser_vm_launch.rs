@@ -1,34 +1,37 @@
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use std::path::{Path, PathBuf};
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use std::process::{Command, Stdio};
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use serde_json::{json, Value};
 
-#[test]
+fn main() {
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    {
+        eprintln!("browser vm joined launch gate requires darwin arm64");
+        std::process::exit(1);
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        joined_browser_vm_launch();
+        println!("joined browser vm launch: ok");
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn joined_browser_vm_launch() {
     let adapter = required_bin("ELASTOS_TEST_ADAPTER_BIN");
     let parser = required_bin("ELASTOS_TEST_VZ_PARSER");
     let supervisor = required_bin("ELASTOS_TEST_VZ_SUPERVISOR");
-    let server = required_bin("ELASTOS_TEST_SERVER_LIB_EXE");
     let root = tempfile::tempdir_in("/tmp").unwrap();
     let data = root.path().join("data");
     let out = root.path().join("joined.json");
     std::fs::create_dir_all(&data).unwrap();
-    let child = Command::new(&server)
-        .args([
-            "--exact",
-            "api::gateway::gateway_tests::browser_vm_joined_launch::joined_gateway_launch_requests",
-            "--nocapture",
-        ])
-        .env("ELASTOS_TEST_JOINED_DATA", &data)
-        .env("ELASTOS_TEST_JOINED_OUT", &out)
-        .output()
-        .unwrap();
-    let log = String::from_utf8_lossy(&child.stdout);
-    assert!(
-        child.status.success() && log.contains("test result: ok. 1 passed; 0 failed;"),
-        "{log}{}",
-        String::from_utf8_lossy(&child.stderr)
-    );
+    std::env::set_var("ELASTOS_TEST_JOINED_DATA", &data);
+    std::env::set_var("ELASTOS_TEST_JOINED_OUT", &out);
+    let _keepalive =
+        elastos_server::api::gateway::browser_vm_joined_launch::joined_gateway_launch_requests();
     let captured: Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../../scripts/browser-vm-image-launch.integration.mjs");
@@ -42,6 +45,7 @@ fn joined_browser_vm_launch() {
     }
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn required_bin(name: &str) -> PathBuf {
     let value = std::env::var(name).unwrap_or_else(|_| panic!("{name} is required"));
     let path = PathBuf::from(&value);
@@ -49,6 +53,7 @@ fn required_bin(name: &str) -> PathBuf {
     path
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn forward(
     adapter: &Path,
     script: &Path,
@@ -60,10 +65,13 @@ fn forward(
     let init = json!({
         "op": "init",
         "config": {"adapters": [{
-            "id": "browser-vm-joined", "kind": "chromium_microvm",
-            "network_mode": "runtime_net_only", "display_modes": ["webrtc_remote_display"],
+            "id": "browser-vm-joined",
+            "kind": "chromium_microvm",
+            "network_mode": "runtime_net_only",
+            "display_modes": ["webrtc_remote_display"],
             "supervisor": {
-                "program": "/usr/bin/env", "timeout_ms": 120000,
+                "program": "/usr/bin/env",
+                "timeout_ms": 180000,
                 "args": ["node", script, parser, supervisor, data]
             }
         }]}

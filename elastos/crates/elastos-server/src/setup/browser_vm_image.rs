@@ -1030,7 +1030,14 @@ pub(super) async fn install_via_carrier(
     .map_err(|error| BrowserVmImageInvalid::new(error).into())
 }
 
-#[cfg(test)]
+#[cfg(any(
+    test,
+    all(
+        feature = "browser-vm-joined-launch",
+        target_os = "macos",
+        target_arch = "aarch64"
+    )
+))]
 fn install_archive(
     data: &Path,
     bytes: &[u8],
@@ -1323,23 +1330,24 @@ fn available_space(path: &Path) -> anyhow::Result<u64> {
     bail!("Browser image free-space check requires a supported Unix host")
 }
 
+#[cfg(any(
+    test,
+    all(
+        feature = "browser-vm-joined-launch",
+        target_os = "macos",
+        target_arch = "aarch64"
+    )
+))]
+#[path = "browser_vm_image_fixture.rs"]
+pub(super) mod fixture;
+
 #[cfg(test)]
 pub(super) mod tests {
+    use super::fixture::{
+        archive, fixture, fixture_for_platform, install_signed_browser_vm_image_fixture, sha,
+    };
     use super::*;
     use crate::test_support::wait_for_later_ctime;
-    use sha2::Digest;
-
-    fn sha(bytes: &[u8]) -> String {
-        hex::encode(sha2::Sha256::digest(bytes))
-    }
-
-    fn fixture(rootfs: &[u8]) -> Vec<(String, Vec<u8>)> {
-        fixture_for_platform(rootfs, &super::super::detect_platform())
-    }
-
-    fn arm64_fixture(rootfs: &[u8]) -> Vec<(String, Vec<u8>)> {
-        fixture_for_platform(rootfs, "linux-arm64")
-    }
 
     /// Installs of entry-less unsigned fixtures exercise the dev-branch, which
     /// only `signed_image_for_home` grants inside a dev-marked source Home.
@@ -1348,110 +1356,12 @@ pub(super) mod tests {
         fs::write(data.join("config.toml"), "dev_mode = true\n").unwrap();
     }
 
-    fn fixture_for_platform(rootfs: &[u8], platform: &str) -> Vec<(String, Vec<u8>)> {
-        let target = guest_platform(platform).unwrap();
-        let mut receipt = json!({
-            "schema":"elastos.browser.vm-rootfs-build/v1", "ok":true, "target_platform":target,
-            "inputs_sha256":"c".repeat(64),
-            "recipe_options":{"target_platform":target, "rootfs_size":"8192M",
-                "debian_suite":"bookworm", "debian_mirror":"https://deb.debian.org/debian",
-                "cdp_timeout_ms":"20000"},
-            "size":rootfs.len(), "sha256":sha(rootfs),
-            "kernel":{"size":6,"sha256":sha(b"kernel")},
-            "initrd":{"size":6,"sha256":sha(b"initrd")},
-            "preflight":{"ok":true,"audio_default_ready":true,"missing":[],"manifest_errors":[],"script_errors":[],
-                "manifest":{"schema":"elastos.browser.vm-target/v1","engine":"chromium_microvm","network_mode":"runtime_net_only","direct_network":false,"wallet_injection":false,"media_transport":"runtime_relay","display_mode":"webrtc_remote_display","guarantee_level":"mechanism_microvm","control_transport":"vsock_relay","control_port":19092,"runtime_exit_transport":"vsock_relay","display_backend":"vm_selkies_gstreamer_webrtc"}}
-        });
-        for (group, names) in [("required", "manifest init native_proxy runtime_relay guest_control_bridge control_service selkies_start node chromium xvfb python3 gst_inspect"), ("optional_audio", "pipewire pipewire_pulse wireplumber pw_cli")] {
-            receipt["preflight"][group] = names.split_whitespace().map(|name| (name.to_owned(), json!({"ok":true}))).collect::<serde_json::Map<_,_>>().into();
-        }
-        vec![
-            (RECEIPT.into(), serde_json::to_vec(&receipt).unwrap()),
-            ("rootfs.ext4".into(), rootfs.into()),
-            ("vmlinux".into(), b"kernel".to_vec()),
-            ("initrd".into(), b"initrd".to_vec()),
-        ]
-    }
-
-    fn archive(files: &[(String, Vec<u8>)]) -> (Vec<u8>, PlatformInfo) {
-        let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
-            Vec::new(),
-            flate2::Compression::fast(),
-        ));
-        for (name, bytes) in files {
-            let mut header = tar::Header::new_gnu();
-            header.set_size(bytes.len() as u64);
-            header.set_mode(0o644);
-            header.set_cksum();
-            builder
-                .append_data(&mut header, format!("{NAME}/{name}"), &bytes[..])
-                .unwrap();
-        }
-        let bytes = builder.into_inner().unwrap().finish().unwrap();
-        let info = serde_json::from_value(json!({"install_path":INSTALL_PATH,"extract_path":NAME,"strategy":NAME,"release_path":"test/browser-image.tar.gz","checksum":format!("sha256:{}",sha(&bytes)),"size":bytes.len()})).unwrap();
-        (bytes, info)
+    fn arm64_fixture(rootfs: &[u8]) -> Vec<(String, Vec<u8>)> {
+        fixture_for_platform(rootfs, "linux-arm64")
     }
 
     fn manifest(info: &PlatformInfo) -> ComponentsManifest {
         serde_json::from_value(json!({"external":{NAME:{"install_path":INSTALL_PATH,"platforms":{"darwin-arm64":info}}},"profiles":{}})).unwrap()
-    }
-
-    pub(crate) fn install_signed_browser_vm_image_fixture(data: &Path) {
-        let rootfs = b"signed-image";
-        let (archive, mut info) = archive(&fixture(rootfs));
-        info.cid = Some(super::super::catalog_head_cid(&archive).unwrap());
-        info.extra.insert(
-            "vm_image".into(),
-            json!({
-                "path":"rootfs.ext4", "size":rootfs.len(), "sha256":sha(rootfs),
-                "cid":super::super::catalog_head_cid(rootfs).unwrap(),
-                "kernel":{"path":"vmlinux","size":6,"sha256":sha(b"kernel")},
-                "initrd":{"path":"initrd","size":6,"sha256":sha(b"initrd")}
-            }),
-        );
-        let platform = super::super::detect_platform();
-        let manifest_path = data.join("components.json");
-        let mut components: Value = if manifest_path.exists() {
-            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap()
-        } else {
-            json!({"external":{},"profiles":{}})
-        };
-        components["external"][NAME] = json!({
-            "install_path":INSTALL_PATH,"platforms":{(platform.clone()):info}
-        });
-        fs::write(&manifest_path, serde_json::to_vec(&components).unwrap()).unwrap();
-        let record_key = ed25519_dalek::SigningKey::from_bytes(&[0x71; 32]);
-        let checksum = info
-            .checksum
-            .as_deref()
-            .unwrap()
-            .strip_prefix("sha256:")
-            .unwrap();
-        let cid = info.cid.clone().unwrap();
-        let record = crate::capsule_record::signed_record_v2(
-            &record_key,
-            json!({
-                "schema": "elastos.capsule.record/v2",
-                "name": NAME,
-                "platform": platform.clone(),
-                "capsule_version": serde_json::Value::Null,
-                "sha256": checksum,
-                "size": info.size.unwrap(),
-                "cid": cid.clone(),
-                "bundle_cid": cid,
-                "release_path": info.release_path.as_deref().unwrap(),
-                "signer_did": crate::crypto::encode_signing_key_did(&record_key),
-            }),
-        );
-        crate::installed_release::tests::sign_recorded_test_install(
-            data,
-            Some(crate::capsule_record::record_release_fields(
-                &record_key,
-                vec![record],
-            )),
-        );
-        install_archive(data, &archive, &info, &platform).unwrap();
-        verify_installed(data, &info, &platform).unwrap();
     }
 
     #[tokio::test]

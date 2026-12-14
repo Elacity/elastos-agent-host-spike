@@ -6328,26 +6328,30 @@ mod tests {
     }
 
     #[test]
-    fn boot_files_require_matching_launch_digests() {
-        if let Ok(mode) = std::env::var("ELASTOS_TEST_VM_LAUNCH_STDIN") {
-            let mut raw = String::new();
-            std::io::Read::read_to_string(&mut std::io::stdin(), &mut raw).unwrap();
-            let request: Value = serde_json::from_str(raw.trim()).unwrap();
-            let launch = request.get("launch_request").unwrap_or(&request);
-            match mode.as_str() {
-                "admitted" => {
-                    let paths = LaunchPaths::from_env(launch).expect("admitted launch");
-                    recheck_verified_rootfs(&paths).expect("admitted rootfs");
-                }
-                "swapped" => {
-                    let error = LaunchPaths::from_env(launch).expect_err("swapped initrd");
-                    assert!(error.contains("initrd_sha256"), "{error}");
-                }
-                other => panic!("unknown stdin mode {other}"),
-            }
-            println!("checked forwarded image");
+    fn forwarded_boot_digests_match_admitted_image() {
+        let Ok(mode) = std::env::var("ELASTOS_TEST_VM_LAUNCH_STDIN") else {
             return;
+        };
+        let mut raw = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut raw).unwrap();
+        let request: Value = serde_json::from_str(raw.trim()).unwrap();
+        let launch = request.get("launch_request").unwrap_or(&request);
+        match mode.as_str() {
+            "admitted" => {
+                let paths = LaunchPaths::from_env(launch).expect("admitted launch");
+                recheck_verified_rootfs(&paths).expect("admitted rootfs");
+            }
+            "swapped" => {
+                let error = LaunchPaths::from_env(launch).expect_err("swapped initrd");
+                assert!(error.contains("initrd_sha256"), "{error}");
+            }
+            other => panic!("unknown stdin mode {other}"),
         }
+        println!("checked forwarded image");
+    }
+
+    #[test]
+    fn boot_files_require_matching_launch_digests() {
         with_boot_files(|_, launch| {
             LaunchPaths::from_env(&launch).expect("valid boot fixture");
             let reject = |bad: &Value, field: &str| {

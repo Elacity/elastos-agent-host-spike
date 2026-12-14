@@ -2156,6 +2156,16 @@ fn home_error_response(err: anyhow::Error) -> Response {
     (status, shown).into_response()
 }
 
+// The joined Browser proof is an example the Apple Silicon gate runs.
+// `cargo test`, including `--all-features`, does not execute it.
+#[cfg(all(
+    feature = "browser-vm-joined-launch",
+    target_os = "macos",
+    target_arch = "aarch64"
+))]
+#[path = "gateway_tests/browser_vm_joined_launch.rs"]
+pub mod browser_vm_joined_launch;
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------

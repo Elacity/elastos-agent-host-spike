@@ -9,9 +9,9 @@ description = "ElastOS Server - HTTP API, CLI, and orchestration"
 name = "elastos"
 path = "src/main.rs"
 
-[[test]]
-name = "browser_vm_joined_launch"
-path = "tests/browser_vm_joined_launch.rs"
+[[example]]
+name = "joined_browser_vm_launch"
+path = "examples/joined_browser_vm_launch.rs"
 required-features = ["browser-vm-joined-launch"]
 
 [dependencies]
