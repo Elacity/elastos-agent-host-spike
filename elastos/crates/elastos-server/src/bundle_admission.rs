@@ -595,22 +595,45 @@ pub(crate) struct WalkedBundle {
     pub report: WalkReport,
 }
 
+impl WalkedBundle {
+    pub(crate) fn admitted_cid(&mut self, expected: &str) -> Result<LabCid, BundleRefusal> {
+        let asked = expected
+            .parse()
+            .map_err(|error: Refusal| BundleRefusal::CidFormInvalid(error.to_string()))?;
+        crate::stage_cmd::identity_for_asked(
+            &self.bundle,
+            &mut self.report,
+            &asked,
+            BUNDLE_WALK_BUDGET,
+        )
+    }
+}
+
 /// Copy a bounded folder walk only when it still has its admitted identity.
 pub fn snapshot_admitted_folder(
     source: &Path,
     expected: &str,
     destination: &Path,
 ) -> anyhow::Result<()> {
-    let bundle = walk_folder(source, BUNDLE_WALK_BUDGET)?.bundle;
-    let cid = bundle.cid().to_string();
-    if cid != expected {
+    let mut walked = walk_folder(
+        source,
+        crate::stage_cmd::folder_walk_budget(BUNDLE_WALK_BUDGET, true),
+    )?;
+    let cid = walked.admitted_cid(expected)?;
+    if cid.to_string() != expected {
         return Err(BundleRefusal::CidMismatch {
             asked: expected.to_owned(),
-            computed: cid,
+            computed: cid.to_string(),
         }
         .into());
     }
-    for entry in bundle.entries() {
+    // The admitted identity omitted the transport manifest. The snapshot is
+    // those signed bytes, not the publication file beside them.
+    let omit_transport = cid != walked.bundle.cid();
+    for entry in walked.bundle.entries() {
+        if omit_transport && entry.path == crate::content::CONTENT_OBJECT_MANIFEST_PATH {
+            continue;
+        }
         let path = destination.join(&entry.path);
         std::fs::create_dir_all(path.parent().expect("bundle entry has a parent"))?;
         std::fs::write(path, &entry.content)?;
@@ -914,36 +937,19 @@ pub(crate) async fn admit_capsule(
                     "standalone admission requires a folder".into(),
                 ));
             };
-            let walked = walk_folder(
+            let mut walked = walk_folder(
                 folder,
-                match expected_cid {
-                    Some(_) => crate::stage_cmd::transport_room(budget),
-                    None => budget,
-                },
+                crate::stage_cmd::folder_walk_budget(budget, expected_cid.is_some()),
             )?;
             let cid = match expected_cid {
                 Some(asked) => crate::stage_cmd::identity_for_asked(
                     &walked.bundle,
-                    &walked.report,
+                    &mut walked.report,
                     asked,
                     budget,
                 )?,
                 None => walked.bundle.cid(),
             };
-            let mut signed_report = WalkReport {
-                entries: walked.report.entries,
-                bytes: walked.report.bytes,
-                empty_folders: Vec::new(),
-            };
-            if cid != walked.bundle.cid() {
-                if let Some(bytes) = walked
-                    .bundle
-                    .entry(crate::content::CONTENT_OBJECT_MANIFEST_PATH)
-                {
-                    signed_report.entries = signed_report.entries.saturating_sub(1);
-                    signed_report.bytes = signed_report.bytes.saturating_sub(bytes.len() as u64);
-                }
-            }
             let signature =
                 check_bundle_signature(&bundle_signature_path(store, &cid), &cid, trust)?;
             admit_module_record(&walked.bundle, &signature.signer_did)?;
@@ -954,7 +960,7 @@ pub(crate) async fn admit_capsule(
             close_release(
                 (&cid.to_string(), walked.bundle.manifest_name(), manifest),
                 trust,
-                budget_after(budget, &signed_report),
+                budget_after(budget, &walked.report),
                 store,
                 RequirementRelease::UnpinnedRefused,
                 None,

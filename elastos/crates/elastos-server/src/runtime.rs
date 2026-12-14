@@ -4717,7 +4717,7 @@ impl Runtime {
         let folder_start = if manifest.is_component_capsule() && !admitted_launch {
             self.walk_folder_start(
                 path,
-                serve_wasm.is_some(),
+                serve_wasm.map(FolderAdmission::cid),
                 before_folder_walk,
                 after_folder_walk,
             )
@@ -5062,10 +5062,11 @@ impl Runtime {
     async fn walk_folder_start(
         &self,
         path: &Path,
-        signed_cli: bool,
+        expected_cid: Option<&str>,
         before_walk: impl FnOnce(&Path),
         after_walk: impl FnOnce(&CheckedBundle),
     ) -> Result<Option<FolderStart>> {
+        let signed_cli = expected_cid.is_some();
         let data_dir = {
             let admission = self.unsigned_capsules.read().await;
             match &*admission {
@@ -5077,8 +5078,10 @@ impl Runtime {
             }
         };
         before_walk(path);
-        let walked = match bundle_admission::walk_folder(path, bundle_admission::BUNDLE_WALK_BUDGET)
-        {
+        let mut walked = match bundle_admission::walk_folder(
+            path,
+            crate::stage_cmd::folder_walk_budget(bundle_admission::BUNDLE_WALK_BUDGET, signed_cli),
+        ) {
             Ok(walked) => walked,
             #[cfg(unix)]
             Err(refusal) if bundle_admission::archive_walk_limit(&refusal) => {
@@ -5106,6 +5109,12 @@ impl Runtime {
                     refusal
                 )));
             }
+        };
+        let cid = match expected_cid {
+            Some(expected) => walked
+                .admitted_cid(expected)
+                .map_err(|error| ElastosError::InvalidManifest(error.to_string()))?,
+            None => walked.bundle.cid(),
         };
         #[cfg(unix)]
         let left =
@@ -5141,7 +5150,7 @@ impl Runtime {
             manifest_bytes: manifest_bytes.to_vec(),
             #[cfg(unix)]
             left,
-            cid: FolderIdentity::Walk(bundle.cid()),
+            cid: FolderIdentity::Walk(cid),
             entrypoint: entrypoint.to_vec(),
             data_dir,
         }))

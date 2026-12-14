@@ -1985,14 +1985,15 @@ pub(crate) mod tests {
     /// before the launch entry, and nothing is minted. The control is the same
     /// body without a kind, launched for real, so the refusals cannot pass
     /// because the route refuses everything. Every violated check is reported
-    /// in one run, so a plant shows all of them.
-    #[cfg(unix)]
+    /// in one run, so a plant shows all of them. Forged fields are refused on
+    /// every platform; the control launch runs on Unix.
     #[tokio::test]
     async fn a_forged_kind_is_refused_through_the_launch_route_and_mints_nothing() {
         use crate::runtime::tests::test_runtime;
         use axum::body::Body;
         use axum::http::Request;
         use axum::routing::post;
+        #[cfg(unix)]
         use elastos_runtime::primitives::audit::AuditEvent;
         use tower::ServiceExt;
 
@@ -2014,6 +2015,7 @@ pub(crate) mod tests {
             capsule_dir.join("capsule.json"),
             r#"{"schema":"elastos.capsule/v1","version":"0.1.0","name":"signed-app","role":"app","type":"microvm","entrypoint":"rootfs.ext4"}"#,
         ).unwrap();
+        #[cfg(unix)]
         sign_folder_fixture(temp.path(), &capsule_dir, &key);
 
         let audit_log = Arc::new(AuditLog::new());
@@ -2084,24 +2086,35 @@ pub(crate) mod tests {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
 
         // The control: the same body without a forged field really launches.
+        // Signed folder admission, and this MicroVM launch, run on Unix.
+        #[cfg(unix)]
         let (status, text) = send(serde_json::json!({ "path": path })).await;
+        #[cfg(unix)]
         assert_eq!(status, StatusCode::OK, "the control body launches: {text}");
+        #[cfg(unix)]
         let control: serde_json::Value = serde_json::from_str(&text).unwrap();
+        #[cfg(unix)]
         assert_eq!(
             control["status"], "launched",
             "the control names its status"
         );
+        #[cfg(unix)]
         let id = control["id"].as_str().unwrap_or_default();
+        #[cfg(unix)]
         assert!(!id.is_empty(), "the control names its instance id");
+        #[cfg(unix)]
         let events = audit_log.recent_events(4);
+        #[cfg(unix)]
         assert_eq!(
             events.len(),
             1,
             "the control emits one launch event: {events:?}"
         );
+        #[cfg(unix)]
         let AuditEvent::CapsuleLaunch { capsule_id, .. } = &events[0] else {
             unreachable!("the control launch emits a capsule_launch event")
         };
+        #[cfg(unix)]
         assert_eq!(
             capsule_id, id,
             "the one launch event names the launched instance"

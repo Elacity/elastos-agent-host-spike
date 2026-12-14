@@ -618,10 +618,8 @@ async fn published_component_cid_starts_the_materialized_folder() {
     assert_eq!(refusal.code(), "bundle_cid_mismatch");
 }
 
-/// Copy `source` and add a transport `_elastos_object.json`, the file a
-/// published tree has and the signed folder does not.
 #[cfg(all(unix, not(elastos_unsupported_os_check)))]
-fn with_transport_manifest(source: &Path, dest: &Path) {
+fn copy_folder_files(source: &Path, dest: &Path) {
     fs::create_dir_all(dest).unwrap();
     for entry in fs::read_dir(source).unwrap() {
         let entry = entry.unwrap();
@@ -629,9 +627,30 @@ fn with_transport_manifest(source: &Path, dest: &Path) {
             fs::copy(entry.path(), dest.join(entry.file_name())).unwrap();
         }
     }
+}
+
+/// Copy `source` and add a transport `_elastos_object.json`, the file a
+/// published tree has and the signed folder does not.
+#[cfg(all(unix, not(elastos_unsupported_os_check)))]
+fn with_transport_manifest(source: &Path, dest: &Path) {
+    copy_folder_files(source, dest);
     fs::write(
         dest.join(crate::content::CONTENT_OBJECT_MANIFEST_PATH),
         b"{\"schema\":\"transport-only\"}\n",
+    )
+    .unwrap();
+}
+
+/// Copy `source` and write the `_elastos_object.json` bytes `elastos publish`
+/// stores. The folder CID is then the printed publication CID.
+#[cfg(all(unix, not(elastos_unsupported_os_check)))]
+fn with_real_publication(source: &Path, dest: &Path) {
+    copy_folder_files(source, dest);
+    let bundle = crate::stage_cmd::staged_bundle(source).unwrap();
+    let bytes = crate::content::publication_manifest_bytes(&bundle).unwrap();
+    fs::write(
+        dest.join(crate::content::CONTENT_OBJECT_MANIFEST_PATH),
+        bytes,
     )
     .unwrap();
 }
@@ -708,6 +727,32 @@ async fn published_multi_file_component_runs_serves_and_stages_by_its_published_
         refused.to_string().contains("bundle_cid_mismatch"),
         "{refused}"
     );
+
+    let real = parent.join("published-multi");
+    with_real_publication(&folder, &real);
+    assert_eq!(bundle_cid(&real).unwrap(), published.to_string());
+    let (real_handle, _) = crate::stage_cmd::run_staged_folder_expected(
+        &home.runtime,
+        &home.data(),
+        &real,
+        Vec::new(),
+        Some(&published),
+    )
+    .await
+    .unwrap();
+    assert_eq!(real_handle.manifest.name, "multi");
+    let admission = home
+        .runtime
+        .admit_folder_with_signer(&real, Some(&published))
+        .await
+        .unwrap();
+    assert_eq!(admission.cid(), payload);
+    let started = home
+        .runtime
+        .run_admitted_wasm_folder(&real, &admission)
+        .await
+        .unwrap();
+    assert_eq!(started.manifest.name, "multi");
 }
 
 /// `run --cid` and `serve --cid` of a data bundle both admit the folder.
@@ -757,6 +802,28 @@ async fn published_data_bundle_admits_by_its_published_cid() {
         .await
         .unwrap();
     assert_eq!(second.cid(), payload);
+
+    let real = folder.parent().unwrap().join("published-notes");
+    with_real_publication(&folder, &real);
+    assert_eq!(bundle_cid(&real).unwrap(), published.to_string());
+    let real_admitted = home
+        .runtime
+        .admit_folder_with_signer(&real, Some(&published))
+        .await
+        .unwrap();
+    assert_eq!(real_admitted.cid(), payload);
+    let snap = tempfile::tempdir().unwrap();
+    crate::bundle_admission::snapshot_admitted_folder(&real, real_admitted.cid(), snap.path())
+        .unwrap();
+    assert_eq!(
+        fs::read(snap.path().join("index.html")).unwrap(),
+        b"<p>notes</p>"
+    );
+    assert_eq!(fs::read(snap.path().join("extra.txt")).unwrap(), b"more\n");
+    assert!(!snap
+        .path()
+        .join(crate::content::CONTENT_OBJECT_MANIFEST_PATH)
+        .exists());
 }
 
 fn tree_bytes(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
@@ -853,6 +920,15 @@ fn publication_cid_names_4096_payload_entries_without_counting_the_manifest() {
     let named = crate::stage_cmd::bundle_named_by_asked(&copy, &published).unwrap();
     assert_eq!(named.to_string(), payload);
     assert_eq!(tree_bytes(&copy), copy_before);
+    let bundle = crate::stage_cmd::staged_bundle(&source).unwrap();
+    fs::write(
+        copy.join(crate::content::CONTENT_OBJECT_MANIFEST_PATH),
+        crate::content::publication_manifest_bytes(&bundle).unwrap(),
+    )
+    .unwrap();
+    let named = crate::stage_cmd::bundle_named_by_asked(&copy, &published).unwrap();
+    assert_eq!(named.to_string(), payload);
+    assert_ne!(named, published);
     fs::write(source.join("overflow.txt"), b"z").unwrap();
     assert_eq!(listed_entries(&source), 4_097);
     let error = crate::content::component_publication_cid(&source).unwrap_err();

@@ -80,9 +80,12 @@ pub async fn run_staged_folder_expected(
     runtime.run_by_bundle(data_dir, &cid, args, None).await
 }
 
-/// Room for one `_elastos_object.json` beyond `budget`. The signed payload
+/// A CID lookup has room for one extra `_elastos_object.json`. The signed payload
 /// is still judged against `budget`.
-pub(crate) const fn transport_room(budget: Budget) -> Budget {
+pub(crate) const fn folder_walk_budget(budget: Budget, by_cid: bool) -> Budget {
+    if !by_cid {
+        return budget;
+    }
     Budget {
         max_entries: budget.max_entries.saturating_add(1),
         max_total_bytes: budget
@@ -93,7 +96,7 @@ pub(crate) const fn transport_room(budget: Budget) -> Budget {
     }
 }
 
-const NAMING_BUNDLE_WALK_BUDGET: Budget = transport_room(STAGING_BUNDLE_WALK_BUDGET);
+const NAMING_BUNDLE_WALK_BUDGET: Budget = folder_walk_budget(STAGING_BUNDLE_WALK_BUDGET, true);
 
 /// The CID a start may use for `folder` when the caller asked for `asked`.
 ///
@@ -107,12 +110,13 @@ pub(crate) fn bundle_named_by_asked(
     let mut report = WalkReport::default();
     let bundle = checked_bundle_within_reported(folder, NAMING_BUNDLE_WALK_BUDGET, &mut report)
         .map_err(walk_refusal)?;
-    identity_for_asked(&bundle, &report, asked, STAGING_BUNDLE_WALK_BUDGET)
+    identity_for_asked(&bundle, &mut report, asked, STAGING_BUNDLE_WALK_BUDGET)
 }
 
+/// Charge the closure for exactly the files named by the returned CID.
 pub(crate) fn identity_for_asked(
     bundle: &CheckedBundle,
-    report: &WalkReport,
+    report: &mut WalkReport,
     asked: &LabCid,
     limit: Budget,
 ) -> Result<LabCid, BundleRefusal> {
@@ -133,9 +137,6 @@ pub(crate) fn identity_for_asked(
         return Err(walk_over(report.entries, limit));
     }
     let full = bundle.cid();
-    if full_fits && full == *asked {
-        return Ok(full);
-    }
     let payload = if omit {
         bundle
             .cid_replacing(transport, None)
@@ -143,17 +144,22 @@ pub(crate) fn identity_for_asked(
     } else {
         full
     };
-    if payload_fits && payload == *asked {
+    // A real publication also matches the full folder CID. Prefer the
+    // signed payload, and reuse its counts for the remaining closure.
+    let staging = STAGING_BUNDLE_WALK_BUDGET;
+    if payload_fits
+        && (payload == *asked
+            || (small
+                && payload_entries <= staging.max_entries
+                && payload_bytes <= staging.max_total_bytes
+                && crate::content::publication_cid(bundle)? == *asked))
+    {
+        report.entries = payload_entries;
+        report.bytes = payload_bytes;
         return Ok(payload);
     }
-    let staging = STAGING_BUNDLE_WALK_BUDGET;
-    if small
-        && payload_fits
-        && payload_entries <= staging.max_entries
-        && payload_bytes <= staging.max_total_bytes
-        && crate::content::publication_cid(bundle)? == *asked
-    {
-        return Ok(payload);
+    if full_fits && full == *asked {
+        return Ok(full);
     }
     if !full_fits {
         return Err(walk_over(report.entries, limit));

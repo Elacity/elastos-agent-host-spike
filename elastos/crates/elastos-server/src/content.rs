@@ -10659,7 +10659,19 @@ pub(crate) fn component_publication_cid(
 pub(crate) fn publication_cid(
     bundle: &elastos_bundle_identity::CheckedBundle,
 ) -> Result<elastos_bundle_identity::LabCid, crate::bundle_admission::BundleRefusal> {
-    use crate::bundle_admission::{walk_refusal, BundleRefusal};
+    use crate::bundle_admission::walk_refusal;
+    let bytes = publication_manifest_bytes(bundle)?;
+    bundle
+        .cid_replacing(OBJECT_MANIFEST_PATH, Some((OBJECT_MANIFEST_PATH, &bytes)))
+        .map_err(walk_refusal)
+}
+
+/// The pretty-printed `_elastos_object.json` bytes `elastos publish` stores
+/// for `bundle`. The folder on disk is not read and not changed.
+pub(crate) fn publication_manifest_bytes(
+    bundle: &elastos_bundle_identity::CheckedBundle,
+) -> Result<Vec<u8>, crate::bundle_admission::BundleRefusal> {
+    use crate::bundle_admission::BundleRefusal;
     let mut files = Vec::new();
     for entry in bundle.entries() {
         if entry.path == OBJECT_MANIFEST_PATH {
@@ -10681,9 +10693,7 @@ pub(crate) fn publication_cid(
             "content object manifest exceeds its bound".into(),
         ));
     }
-    bundle
-        .cid_replacing(OBJECT_MANIFEST_PATH, Some((OBJECT_MANIFEST_PATH, &bytes)))
-        .map_err(walk_refusal)
+    Ok(bytes)
 }
 
 fn directory_object_manifest(
