@@ -100,10 +100,36 @@ fn replace_config_bytes_unix(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
         file.sync_all()?;
         drop(file);
         let parent = open_config_parent(path)?;
-        std::fs::rename(&temp, path)?;
-        parent.sync_all()?;
-        #[cfg(test)]
-        note_config_parent_sync(path);
+        // Keep the original inode until the new name is durable. Both writer
+        // locks stay held through rollback, including a first write.
+        let previous = temp.with_extension("previous");
+        let existed = match std::fs::hard_link(path, &previous) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e.into()),
+        };
+        let renamed = std::fs::rename(&temp, path);
+        if renamed.is_ok() {
+            if let Err(error) = sync_config_parent(&parent, path) {
+                use anyhow::Context as _;
+                if existed {
+                    std::fs::rename(&previous, path)
+                } else {
+                    std::fs::remove_file(path)
+                }
+                .context(
+                    "Directory sync and rollback failed. Check config.toml before retrying.",
+                )?;
+                parent
+                    .sync_all()
+                    .context("Could not sync the restored configuration")?;
+                return Err(error);
+            }
+        }
+        if existed {
+            let _ = std::fs::remove_file(previous);
+        }
+        renamed?;
         Ok(())
     })();
     if published.is_err() {
@@ -118,35 +144,59 @@ fn open_config_parent(path: &Path) -> anyhow::Result<std::fs::File> {
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
         .ok_or_else(|| anyhow::anyhow!("config path has no parent"))?;
+    #[cfg(test)]
+    if take_config_parent_failure(path, ParentStep::Open) {
+        anyhow::bail!("parent directory open failed");
+    }
     let file = std::fs::File::open(parent)?;
     anyhow::ensure!(
         file.metadata()?.is_dir(),
         "config parent must be a directory"
     );
-    #[cfg(test)]
-    if take_config_parent_sync_failure(path) {
-        anyhow::bail!("parent directory sync failed");
-    }
     Ok(file)
 }
 
 #[cfg(all(test, unix))]
-static CONFIG_PARENT_SYNC_FAILURE: std::sync::Mutex<Option<std::path::PathBuf>> =
-    std::sync::Mutex::new(None);
-
-#[cfg(all(test, unix))]
-pub(crate) fn fail_next_config_parent_sync(path: &Path) {
-    *CONFIG_PARENT_SYNC_FAILURE.lock().unwrap() = Some(path.to_path_buf());
+#[derive(PartialEq)]
+pub(crate) enum ParentStep {
+    Open,
+    Sync,
 }
 
 #[cfg(all(test, unix))]
-fn take_config_parent_sync_failure(path: &Path) -> bool {
-    let mut armed = CONFIG_PARENT_SYNC_FAILURE.lock().unwrap();
-    let failed = armed.as_deref() == Some(path);
+static CONFIG_PARENT_FAILURE: std::sync::Mutex<Option<(std::path::PathBuf, ParentStep)>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(all(test, unix))]
+pub(crate) fn fail_next_config_parent(path: &Path, step: ParentStep) {
+    *CONFIG_PARENT_FAILURE.lock().unwrap() = Some((path.to_path_buf(), step));
+}
+
+#[cfg(all(test, unix))]
+fn take_config_parent_failure(path: &Path, step: ParentStep) -> bool {
+    let mut armed = CONFIG_PARENT_FAILURE.lock().unwrap();
+    let failed = armed.as_ref().is_some_and(|(p, s)| p == path && *s == step);
     if failed {
         *armed = None;
     }
     failed
+}
+
+#[cfg(unix)]
+fn sync_config_parent(parent: &std::fs::File, _path: &Path) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    // A pipe forces the actual sync_all call to fail. Keep the directory
+    // handle available to sync the restored name.
+    #[cfg(test)]
+    let parent = if take_config_parent_failure(_path, ParentStep::Sync) {
+        std::fs::File::from(std::os::fd::OwnedFd::from(std::io::pipe()?.0))
+    } else {
+        parent.try_clone()?
+    };
+    let result = parent.sync_all();
+    #[cfg(test)]
+    note_config_parent_sync(_path);
+    result.context("parent directory sync failed")
 }
 
 #[cfg(all(test, unix))]

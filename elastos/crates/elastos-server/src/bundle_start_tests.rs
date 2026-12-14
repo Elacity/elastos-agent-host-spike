@@ -9127,7 +9127,22 @@ async fn carrier_use_preserves_config_until_readmission() -> anyhow::Result<()> 
     );
     assert_eq!(fs::read(&config)?, trusted.as_bytes());
     held.unlock()?;
-    crate::config_file::fail_next_config_parent_sync(&config);
+    use crate::config_file::{fail_next_config_parent, ParentStep};
+    let before_failure = crate::config_file::config_parent_syncs(&config).len();
+    fail_next_config_parent(&config, ParentStep::Open);
+    let open = select(&data, Use { cid: cid.clone() }).await.unwrap_err();
+    assert!(matches!(
+        open.downcast_ref(),
+        Some(ProviderError::Unavailable(_))
+    ));
+    assert!(open.to_string().contains("parent directory open failed"));
+    assert!(!printed_chain(&open).contains("peer unavailable"));
+    assert_eq!(fs::read(&config)?, trusted.as_bytes());
+    assert_eq!(
+        crate::config_file::config_parent_syncs(&config).len(),
+        before_failure
+    );
+    fail_next_config_parent(&config, ParentStep::Sync);
     let sync_refused = select(&data, Use { cid: cid.clone() }).await.unwrap_err();
     assert!(
         matches!(
@@ -9141,6 +9156,18 @@ async fn carrier_use_preserves_config_until_readmission() -> anyhow::Result<()> 
         "{sync_refused:?}"
     );
     assert_eq!(fs::read(&config)?, trusted.as_bytes());
+    let attempts = crate::config_file::config_parent_syncs(&config);
+    assert_eq!(
+        attempts.len(),
+        before_failure + 1,
+        "sync must fail after rename"
+    );
+    let fresh = tempfile::tempdir()?;
+    let missing = fresh.path().join("config.toml");
+    fail_next_config_parent(&missing, ParentStep::Sync);
+    let first = crate::config_file::update(fresh.path(), |_| Ok(())).unwrap_err();
+    assert!(first.to_string().contains("parent directory sync failed"));
+    assert!(!missing.try_exists()?);
     let staged_tmp = fs::read_dir(&data)?.flatten().any(|entry| {
         entry
             .file_name()
@@ -9157,6 +9184,13 @@ async fn carrier_use_preserves_config_until_readmission() -> anyhow::Result<()> 
         "parent sync did not follow rename"
     );
     assert_eq!(syncs.last().unwrap(), &saved);
+    assert_eq!(attempts.last().unwrap(), &saved);
+    for entry in fs::read_dir(&data)? {
+        assert!(!entry?
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".config.toml."));
+    }
     assert_eq!(crate::carrier_module::configured(&data)?, Some(cid.clone()));
     let registry = Arc::new(ProviderRegistry::new());
     let error = start_bundle(&home.runtime, &registry, &data, &cid)
