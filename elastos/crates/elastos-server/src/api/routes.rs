@@ -1462,7 +1462,20 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn people_guest_resolves_only_owned_live_activations() {
-        let (runtime, _dir) = crate::runtime::tests::test_runtime().await;
+        use axum::{body::Body, http::Request};
+        use elastos_compute::providers::ComponentProvider;
+        use elastos_runtime::session::{SessionRegistry, SessionType};
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = elastos_storage::providers::LocalFSProvider::new(dir.path())
+            .await
+            .unwrap();
+        let runtime = Arc::new(Runtime::with_providers_and_component(
+            Arc::new(storage),
+            Vec::new(),
+            Some(Arc::new(ComponentProvider::new())),
+        ));
         let guest = "person:guest";
         let resolve = |app| resident_app_id(&runtime, app, guest);
         let entry = |id: &str, principal: &str, status: &str| crate::runtime::RunningCapsuleInfo {
@@ -1486,13 +1499,28 @@ pub(crate) mod tests {
         }
         assert_eq!(resolve("people").await.as_deref(), Some("mine"));
         assert_eq!(resolve("mine").await.as_deref(), Some("mine"));
-        for app in ["foreign", "ended", "unknown"] {
+        for app in ["foreign", "foreign-ended", "ended", "unknown"] {
             assert_eq!(resolve(app).await, None);
         }
-        assert_eq!(
-            resolve_app(&runtime, "foreign-ended", guest).await,
-            Err("the frame belongs to another principal")
-        );
+
+        // A press must report ownership before it reports the stopped state.
+        let sessions = Arc::new(SessionRegistry::new(Arc::new(AuditLog::new())));
+        let shell = sessions.create_session(SessionType::Shell, None).await;
+        let shells = crate::api::handlers::attach::AttachShells::default();
+        shells.note_frame(&shell.token, guest);
+        let app = crate::api::server::resident_frame_routes(runtime.clone(), sessions, shells);
+        let request = Request::post("/api/residents/frame/press")
+            .header("authorization", format!("Bearer {}", shell.token))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"app":"foreign-ended","revision":1,"action":"press"}"#,
+            ))
+            .unwrap();
+        let reply = app.oneshot(request).await.unwrap();
+        assert_eq!(reply.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(reply.into_body(), 256).await.unwrap();
+        assert_eq!(body, "the frame belongs to another principal");
+
         let starting = entry("new", guest, "starting");
         runtime.register_capsule(starting).await;
         assert_eq!(resolve("people").await, None);
