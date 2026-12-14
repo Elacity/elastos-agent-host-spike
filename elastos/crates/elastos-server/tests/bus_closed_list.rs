@@ -258,6 +258,9 @@ fn manifests() -> BTreeMap<String, BTreeSet<String>> {
             "webspace".to_owned()
         } else if provides == "localhost://*" {
             "localhost".to_owned()
+        } else if provides == "localhost://worker/*" {
+            // Home owns this scheme. The worker is a native stdio process.
+            "worker".to_owned()
         } else {
             panic!("unknown first-party provider scheme in {}", path.display());
         };
@@ -822,8 +825,9 @@ fn bus_v2_doc_lists_no_open_addressing_decision() {
 
 /// OPEN (P2-3 and P2-10): report both directions of manifest/action drift.
 /// The manifest scan walks the repository (see `manifests`); today it finds
-/// 15 first-party provider manifests (v2.0.2 deleted the four legacy
-/// decrypt, drm, key and rights provider manifests), including
+/// 16 first-party provider manifests (v2.0.2 deleted the four legacy
+/// decrypt, drm, key and rights provider manifests; the component worker
+/// is the sixteenth), including
 /// `elastos/capsules/localhost-provider/capsule.json` with its seven
 /// localhost operations.
 #[test]
@@ -874,9 +878,10 @@ fn file_operations_first() {
     );
     // v2.0.2: `object/download_owned_copy` joins the file operations;
     // `ipfs/ensure_started` and the 36 retired legacy pairs are not file
-    // operations.
+    // operations. `worker/load` is Home's admitted-byte load, not a file
+    // operation.
     assert_eq!(file.len(), 62);
-    assert_eq!(all.len() - file.len(), 94);
+    assert_eq!(all.len() - file.len(), 95);
 }
 
 /// OPEN (P2-10): today the proxy refuses a scheme/operation without a Runtime
@@ -1129,7 +1134,7 @@ fn not_dispatchable(
 /// provider_resource.rs, and prints the count next to layer 2's total so the
 /// headline number is not over-read.
 ///
-/// Today's 16. (Until v2.0.2 it was 40: `drm` 7, `key` 7, `decrypt` 6 and
+/// Today's 17. (Until v2.0.2 it was 40: `drm` 7, `key` 7, `decrypt` 6 and
 /// `rights` 4 shared the nine-operation `read_only_provider_action` helper
 /// with smaller builders; v2.0.2 retired those four schemes from both the
 /// action map and the builder, so those 24 pairs are gone.) `did` 6
@@ -1137,7 +1142,9 @@ fn not_dispatchable(
 /// not build (chat_completions, health, list_backends, list_models, ping,
 /// status); the did manifest declares only the eight buildable ones.
 /// `browser-engine` 1 is `readiness`, mapped and manifest-declared but
-/// without a `browser_engine_resource` arm (provider_resource.rs:754-768).
+/// without a `browser_engine_resource` arm (provider_resource.rs:763-778).
+/// `worker` 1 is `load`. Home owns that load on the worker's private stdio
+/// channel; the generic provider path does not build a resource for it.
 /// `webspace` 9 has no builder arm at all: WebSpace requests are addressed
 /// as `localhost://WebSpaces/` URIs and dispatched under the `localhost`
 /// scheme, and provider_resource.rs pins the bare-scheme refusal in its own
@@ -1185,6 +1192,7 @@ fn mapped_but_not_dispatchable_today() {
             ]
             .as_slice(),
         ),
+        ("worker", ["load"].as_slice()),
     ]
     .into_iter()
     .map(|(scheme, ops)| {
@@ -1194,7 +1202,7 @@ fn mapped_but_not_dispatchable_today() {
         )
     })
     .collect();
-    assert_eq!(pairs(&table).len(), 156);
-    assert_eq!(total, 16);
+    assert_eq!(pairs(&table).len(), 157);
+    assert_eq!(total, 17);
     assert_eq!(gap, expected);
 }

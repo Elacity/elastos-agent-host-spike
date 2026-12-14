@@ -128,6 +128,7 @@ have no mapped operations and stay reserved names that a capsule cannot claim.
 | mapped | legacy | 2026-12-03 v1 compatibility; Runtime tunnel lifecycle | tunnel | Admin | start stop status ping |
 | mapped | legacy | 2026-12-03 v1 compatibility; inspector provider | inspect | Read | capsules capsule self plan |
 | mapped | legacy | 2026-12-03 v1 compatibility; inspector provider | inspect | Write | submit_agent_plan revoke |
+| mapped | internal | Home owns the admitted component load; native stdio worker, not a network path | worker | Write | load |
 
 ## Planned operations
 

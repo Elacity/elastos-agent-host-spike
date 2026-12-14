@@ -2395,14 +2395,41 @@ mod tests {
                         "{}",
                         path.display()
                     );
-                    assert_eq!(
-                        manifest.capsule_type,
-                        CapsuleType::MicroVM,
-                        "{}",
-                        path.display()
-                    );
-                    assert!(manifest.execution.is_none(), "{}", path.display());
-                    assert!(manifest.runtime_abi.is_none(), "{}", path.display());
+                    // The component worker is a native stdio process. Home
+                    // starts the installed binary and exchanges load frames
+                    // on its pipes (`worker_load_home::spawn`). It does not
+                    // run in a microVM, so the legacy `microvm` wire label
+                    // would mis-report the execution. This capsule ships the
+                    // native-provider type, execution, and provider-stdio ABI.
+                    if manifest.name == "elastos-component-worker" {
+                        assert_eq!(
+                            manifest.capsule_type,
+                            CapsuleType::NativeProvider,
+                            "{}",
+                            path.display()
+                        );
+                        assert_eq!(
+                            manifest.execution.as_ref(),
+                            Some(&CapsuleExecution::NativeProvider),
+                            "{}",
+                            path.display()
+                        );
+                        assert_eq!(
+                            manifest.runtime_abi.as_ref(),
+                            Some(&CapsuleRuntimeAbi::ProviderStdioV1),
+                            "{}",
+                            path.display()
+                        );
+                    } else {
+                        assert_eq!(
+                            manifest.capsule_type,
+                            CapsuleType::MicroVM,
+                            "{}",
+                            path.display()
+                        );
+                        assert!(manifest.execution.is_none(), "{}", path.display());
+                        assert!(manifest.runtime_abi.is_none(), "{}", path.display());
+                    }
                 }
                 checked += 1;
             }
