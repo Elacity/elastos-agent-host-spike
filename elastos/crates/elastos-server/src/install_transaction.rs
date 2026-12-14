@@ -28,7 +28,9 @@ const JOURNAL: &str = ".elastos.update-journal.json";
 const JOURNAL_TMP: &str = ".elastos.update-journal.tmp";
 const STAGE: &str = ".elastos.update-stage";
 const ROLLBACK: &str = ".elastos.update-rollback";
-const MAX_JOURNAL: u64 = 16 * 1024;
+// A full CLI rollback with optional components and cached archives needs
+// about 24 KiB. Leave room for longer paths and additional components.
+const MAX_JOURNAL: u64 = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1388,7 +1390,7 @@ impl InstallTransaction {
             check_file(&file, &temporary, true)?;
             fs::remove_file(&temporary)?;
         }
-        // Keep the full recovery list within the existing reader limit on a full CLI upgrade.
+        // Keep the recovery list compact and enforce the same bound as the reader.
         let bytes = serde_json::to_vec(journal)?;
         if bytes.len() as u64 > MAX_JOURNAL {
             bail!("installation journal exceeds size limit");

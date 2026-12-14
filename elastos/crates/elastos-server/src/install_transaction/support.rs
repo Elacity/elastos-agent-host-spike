@@ -244,7 +244,7 @@ pub(super) fn prepare(
         );
         #[cfg(unix)]
         if relative == Path::new("capsules") {
-            stage_capsule_records(tx, source, _admission)?;
+            stage_capsule_records(&tx.data_dir, source, _admission)?;
         }
         journal.support.push(Entry {
             path: relative.clone(),
@@ -334,18 +334,19 @@ pub(super) fn verify_archive(
 
 #[cfg(unix)]
 fn stage_capsule_records(
-    tx: &InstallTransaction,
+    data_dir: &Path,
     stage: &Path,
     admission: Option<&Admission>,
 ) -> anyhow::Result<()> {
     let mut rows = BTreeMap::new();
-    let root = tx.data_dir.join("capsules");
+    let root = data_dir.join("capsules");
     for child in fs::read_dir(stage)? {
         let dir = child?.path();
         if dir.join("capsule.json").is_file() {
             match crate::setup::write_install_record(&dir, &dir) {
                 Ok(cid) => {
-                    rows.insert(root.join(dir.file_name().unwrap()), cid);
+                    let dest = root.join(dir.file_name().unwrap());
+                    rows.insert(dest.to_string_lossy().into_owned(), cid);
                 }
                 Err(error) => verify_archive(&dir, admission, error)?,
             }
@@ -353,6 +354,22 @@ fn stage_capsule_records(
     }
     let ledger = stage.join(crate::setup::INSTALL_CID_LEDGER);
     write_new(&ledger, &serde_json::to_vec_pretty(&rows)?, 0o600)
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn cli_stages_capsule_records_for_non_utf8_data_dir() -> anyhow::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let stage = tempfile::tempdir()?;
+    let dir = super::restart_tests::stage_test_capsule(stage.path(), "probe")?;
+    let data_dir = Path::new(std::ffi::OsStr::from_bytes(b"/home/\xff"));
+    stage_capsule_records(data_dir, stage.path(), None)?;
+    let rows: BTreeMap<String, String> = serde_json::from_slice(&fs::read(
+        stage.path().join(crate::setup::INSTALL_CID_LEDGER),
+    )?)?;
+    let cid = fs::read_to_string(crate::setup::install_cid_record(&dir)?)?;
+    assert_eq!(rows["/home/\u{fffd}/capsules/probe"], cid.trim());
+    Ok(())
 }
 
 pub(super) fn require_installed(

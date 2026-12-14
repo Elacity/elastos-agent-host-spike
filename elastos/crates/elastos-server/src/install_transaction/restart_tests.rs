@@ -1348,7 +1348,7 @@ impl InstallTransaction {
     }
 }
 
-fn stage_test_capsule(stage: &Path, name: &str) -> anyhow::Result<PathBuf> {
+pub(super) fn stage_test_capsule(stage: &Path, name: &str) -> anyhow::Result<PathBuf> {
     let dir = stage.join(name);
     fs::create_dir_all(&dir)?;
     let manifest = crate::setup::release_closure_tests::supervisor_manifest(name, "app");
@@ -1549,6 +1549,34 @@ async fn cli_stages_verified_large_capsules() -> anyhow::Result<()> {
 }
 
 #[test]
+fn cli_journal_refuses_one_byte_over_the_limit() -> anyhow::Result<()> {
+    let fixture = RestartFixture::new();
+    let writer = fixture.writer();
+    prepare_release(&writer);
+    let mut journal = writer.read_journal()?.unwrap();
+    let size = serde_json::to_vec(&journal)?.len();
+    journal
+        .binary_basename
+        .push_str(&"x".repeat(MAX_JOURNAL as usize + 1 - size));
+    let bytes = serde_json::to_vec(&journal)?;
+    assert_eq!(bytes.len() as u64, MAX_JOURNAL + 1);
+    let expected = "installation journal exceeds size limit";
+    assert_eq!(
+        writer.write_journal(&journal).unwrap_err().to_string(),
+        expected
+    );
+    assert!(writer.read_journal()?.is_some());
+    let path = fixture.data.join("oversized");
+    write_new(&path, &bytes, 0o600)?;
+    assert_eq!(
+        read_journal_file(&path).err().unwrap().to_string(),
+        expected
+    );
+    writer.abort()?;
+    Ok(())
+}
+
+#[test]
 fn cli_full_profile_journal_recovers_offline() -> anyhow::Result<()> {
     use crate::setup::{resolve_install_path, resolve_platform_info, ComponentsManifest};
     let manifest: ComponentsManifest =
@@ -1556,8 +1584,18 @@ fn cli_full_profile_journal_recovers_offline() -> anyhow::Result<()> {
     let fixture = RestartFixture::new();
     let writer = fixture.writer();
     let mut names = vec![PathBuf::from("model-catalog.json")];
-    for profile in ["home", "browser-host"] {
-        for name in &manifest.profiles[profile].components {
+    let profiles: BTreeSet<_> = ["home", "browser-host"]
+        .into_iter()
+        .flat_map(|profile| &manifest.profiles[profile].components)
+        .collect();
+    // As in plan_update_support, the VM image has its own installer.
+    let optional = manifest
+        .external
+        .keys()
+        .filter(|name| *name != "browser-vm-image" && !profiles.contains(name))
+        .collect();
+    for (components, minimum_paths) in [(profiles, 69), (optional, 98)] {
+        for name in components {
             let component = &manifest.external[name];
             let Some(info) = resolve_platform_info(component, "linux-arm64") else {
                 continue;
@@ -1571,8 +1609,15 @@ fn cli_full_profile_journal_recovers_offline() -> anyhow::Result<()> {
                 names.push(Path::new("bin").join(name));
             }
         }
+        assert!(names.len() >= minimum_paths);
     }
-    assert!(names.len() >= 69);
+    for name in manifest.capsules.keys() {
+        let path = Path::new("capsules").join(name);
+        if !names.contains(&path) {
+            names.push(path);
+        }
+    }
+    names.sort();
     let stage = fixture.root.path().join("stage");
     let mut paths = Vec::new();
     for name in names {
