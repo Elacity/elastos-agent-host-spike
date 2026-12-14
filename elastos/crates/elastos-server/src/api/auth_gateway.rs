@@ -4651,7 +4651,10 @@ async fn passkey_register_complete_inner(
     let manager = state.identity_manager()?;
     let mut manager = manager.lock().await;
     let guest_registration = guest_registration_client_claim(headers, &rp.origin)?;
-    let claimant = if guest_registration.is_some() && headers.get(OWNER_CLAIM_HEADER).is_none() {
+    let claimant = if guest_registration.is_some()
+        && headers.get(OWNER_CLAIM_HEADER).is_none()
+        && crate::auth::reads::verify_ready(&state.data_dir)?.owner_setup_completed()
+    {
         zeroize::Zeroizing::new(String::new())
     } else {
         owner_claim(headers)?.unwrap_or_default()
@@ -6901,6 +6904,14 @@ mod tests {
         axum::Router::new()
             .route("/begin", axum::routing::post(passkey_register_begin))
             .route("/complete", axum::routing::post(passkey_register_complete))
+            .route(
+                "/authenticate/begin",
+                axum::routing::post(passkey_authenticate_begin),
+            )
+            .route(
+                "/authenticate/complete",
+                axum::routing::post(passkey_authenticate_complete),
+            )
             .with_state(state)
     }
 
@@ -7216,6 +7227,69 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn first_owner_http_accepts_owner_claim_with_stale_guest_cookie() {
+        let root = local_profile_fixture_root();
+        let app = guided_owner_test_router(test_gateway_state(root.path()));
+        let intent = json!({"purpose": "create", "public_name": "Alice"});
+        let stale = format!("elastos-guest-registration={}", "a".repeat(64));
+        let (status, cookie, begin) =
+            guided_owner_http(&app, "/begin", &stale, json!({"intent": intent})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(cookie.starts_with("elastos-owner-claim="));
+        let response = crate::auth::owner_attestation_for_test(
+            begin["options"]["publicKey"]["challenge"].as_str().unwrap(),
+            "localhost",
+            "http://localhost:61180",
+        );
+        let (status, _, done) = guided_owner_http(
+            &app,
+            "/complete",
+            &format!("{stale}; {cookie}"),
+            json!({"ceremony_id": begin["ceremony_id"], "response": response, "intent": intent}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let owner = crate::auth::load_principal_for_proof_binding(
+            root.path(),
+            done["proof_binding_id"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(owner.role, crate::auth::RuntimePrincipalRole::Admin);
+    }
+
+    #[cfg(unix)]
+    async fn sign_in_saved_owner(app: &axum::Router, credential: &Value) -> Value {
+        use p256::ecdsa::{signature::Signer, Signature, SigningKey};
+        let (status, _, begin) = guided_owner_http(app, "/authenticate/begin", "", json!({})).await;
+        assert_eq!(status, StatusCode::OK);
+        let client = json!({
+            "type": "webauthn.get", "challenge": begin["options"]["publicKey"]["challenge"],
+            "origin": "http://localhost:61180", "crossOrigin": false
+        })
+        .to_string();
+        let mut auth = Sha256::digest(b"localhost").to_vec();
+        auth.push(0x05);
+        auth.extend_from_slice(&1u32.to_be_bytes());
+        let mut signed = auth.clone();
+        signed.extend_from_slice(&Sha256::digest(client.as_bytes()));
+        // The owner attestation fixture uses the P-256 generator as its public key.
+        let mut key = [0u8; 32];
+        key[31] = 1;
+        let signature: Signature = SigningKey::from_bytes((&key).into()).unwrap().sign(&signed);
+        let input = json!({"ceremony_id": begin["ceremony_id"], "response": {
+            "id": credential, "rawId": credential, "type": "public-key", "response": {
+                "clientDataJson": URL_SAFE_NO_PAD.encode(client),
+                "authenticatorData": URL_SAFE_NO_PAD.encode(auth),
+                "signature": URL_SAFE_NO_PAD.encode(signature.to_der().as_bytes())
+            }
+        }});
+        let (status, _, done) = guided_owner_http(app, "/authenticate/complete", "", input).await;
+        assert_eq!(status, StatusCode::OK);
+        done
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn guided_owner_http_preserves_intent_and_exact_retry_after_restart() {
         for intent in [
             json!({"purpose": "create", "public_name": "Alice"}),
@@ -7321,9 +7395,20 @@ mod tests {
                 &saved.sessions[0].grant.proof_binding_id,
             )
             .unwrap();
-            if intent["purpose"] == "create" {
-                passkey_response_for_grant(&state, saved.sessions[0].grant.clone()).unwrap();
-            }
+            assert_eq!((saved.principals.len(), saved.sessions.len()), (1, 1));
+            assert!(
+                crate::collaboration_profile_authority::load_profile_authority(
+                    root.path(),
+                    &principal.principal_id,
+                    &principal.localhost_root
+                )
+                .unwrap()
+                .is_none()
+            );
+            let signed_in = sign_in_saved_owner(&app, &completion["response"]["id"]).await;
+            assert_eq!(signed_in["principal_id"], principal.principal_id);
+            assert_ne!(signed_in["session_id"], saved.sessions[0].grant.session_id);
+            let signed_in_auth = std::fs::read(&auth_path).unwrap();
             let profile = crate::collaboration_profile_authority::load_profile_authority(
                 root.path(),
                 &principal.principal_id,
@@ -7346,6 +7431,7 @@ mod tests {
             retry.as_object_mut().unwrap().remove("response");
             let (status, _, replay) = guided_owner_http(&app, "/complete", &cookie, retry).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{replay}");
+            assert_eq!(std::fs::read(&auth_path).unwrap(), signed_in_auth);
             assert_eq!(
                 crate::collaboration_profile_authority::load_profile_authority(
                     root.path(),
@@ -7369,7 +7455,7 @@ mod tests {
                         .credentials()
                         .len()
                 ),
-                (1, 1, 1)
+                (1, 2, 1)
             );
         }
     }

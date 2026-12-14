@@ -50,6 +50,10 @@ pub(super) fn close_setup_key(
             session_id: state
                 .sessions
                 .last()
+                .filter(|session| {
+                    session.revoked_at.is_none()
+                        && owner.is_some_and(|p| p.principal_id == session.grant.principal_id)
+                })
                 .map(|session| session.grant.session_id.clone()),
             challenge_id: None,
             capsule_id: None,
@@ -171,7 +175,9 @@ pub(super) fn refuse_expired_owner_recovery(
 pub(super) fn scrub_expired_owner_recovery(data_dir: &Path) -> anyhow::Result<()> {
     let now = super::now_ts();
     super::mutate_auth_state(data_dir, |state| {
-        refuse_expired_owner_recovery(data_dir, state, now)
+        // Another request may have cleared the code, or the operator replaced it.
+        destroy_expired_owner_recovery(data_dir, state, now)?;
+        super::enrollment_denied()
     })
 }
 
@@ -201,11 +207,13 @@ pub(super) fn assert_setup_key_absent_for_test(root: &Path, secret: &str) {
 
 #[cfg(all(test, unix))]
 pub(super) fn assert_saved_recovery_for_test(root: &Path, before: &[u8], case: &str) {
-    let mut expected: serde_json::Value = serde_json::from_slice(before).unwrap();
-    if case == "expired" {
-        expected.as_object_mut().unwrap().remove("owner_recovery");
-    }
     let saved = std::fs::read(super::auth_state_path(root).unwrap()).unwrap();
+    if case != "expired" {
+        assert_eq!(saved, before, "{case}");
+        return;
+    }
+    let mut expected: serde_json::Value = serde_json::from_slice(before).unwrap();
+    expected.as_object_mut().unwrap().remove("owner_recovery");
     let actual: serde_json::Value = serde_json::from_slice(&saved).unwrap();
     assert_eq!(actual, expected, "{case}");
 }
@@ -232,6 +240,7 @@ fn recovery_client(code: &str) -> super::OwnerRecoveryClient<'_> {
 
 #[cfg(all(test, unix))]
 pub(super) fn assert_expired_recovery_scrubbed_for_test(root: &Path, code: &str) {
+    expire_owner_recovery_for_test(root);
     let read = || std::fs::read(super::auth_state_path(root).unwrap()).unwrap();
     let deny = |presented: &str| {
         super::check_owner_recovery_code(root, &recovery_client(presented)).is_err()
@@ -245,8 +254,124 @@ pub(super) fn assert_expired_recovery_scrubbed_for_test(root: &Path, code: &str)
 }
 
 #[cfg(all(test, unix))]
+pub(super) fn assert_concurrent_expiry_for_test(root: &Path) {
+    let arm =
+        || super::arm_owner_recovery(root, "http://localhost:61180", "localhost", 300).unwrap();
+    let _expired = arm();
+    expire_owner_recovery_for_test(root);
+    let both_read = std::sync::Barrier::new(2);
+    let request = || {
+        let snapshot = super::load_auth_state(root);
+        both_read.wait();
+        assert!(snapshot.unwrap().owner_recovery.unwrap().expires_at <= now_ts());
+        scrub_expired_owner_recovery(root)
+    };
+    std::thread::scope(|scope| {
+        let other = scope.spawn(request);
+        for result in [request(), other.join().unwrap()] {
+            assert!(result.unwrap_err().is::<super::OwnerEnrollmentDenied>());
+        }
+    });
+    assert!(super::load_auth_state(root)
+        .unwrap()
+        .owner_recovery
+        .is_none());
+
+    // A delayed scrub must also refuse after the operator replaces the code.
+    let fresh = arm();
+    let path = super::auth_state_path(root).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    assert!(scrub_expired_owner_recovery(root)
+        .unwrap_err()
+        .is::<super::OwnerEnrollmentDenied>());
+    assert_eq!(std::fs::read(path).unwrap(), before);
+    super::check_owner_recovery_code(root, &recovery_client(&fresh)).unwrap();
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::super::*;
+
+    fn owner_completion() -> OwnerEnrollmentCompletion<'static> {
+        OwnerEnrollmentCompletion {
+            intent: None,
+            names: OwnerEnrollmentNames {
+                display_name: Some("Owner"),
+                profile_display_name: None,
+            },
+        }
+    }
+
+    #[test]
+    fn setup_key_is_destroyed_when_first_owner_onboarding_completes() {
+        let root = tempfile::tempdir().unwrap();
+        let secret =
+            arm_owner_enrollment(root.path(), "https://home.example", "home.example", 300).unwrap();
+        let mut identity = elastos_identity::IdentityManager::new(root.path().into()).unwrap();
+        let admission = OwnerAdmission {
+            origin: "https://home.example",
+            rp_id: "home.example",
+            claimant: &secret,
+            loopback: false,
+        };
+        let (ceremony, options) = begin_owner_enrollment_with_intent(
+            root.path(),
+            &mut identity,
+            &admission,
+            "setup-key",
+            None,
+            now_ts(),
+        )
+        .unwrap()
+        .unwrap();
+        let response = owner_attestation_for_test(
+            &options.unwrap().public_key.challenge,
+            admission.rp_id,
+            admission.origin,
+        );
+        let mut complete = || {
+            complete_owner_enrollment_with_intent(
+                root.path(),
+                &mut identity,
+                &admission,
+                &ceremony,
+                Some(&response),
+                owner_completion(),
+                now_ts(),
+            )
+        };
+        let grant = complete().unwrap().unwrap();
+        super::assert_setup_key_absent_for_test(root.path(), &secret);
+        assert!(
+            complete().is_err(),
+            "setup secret replayed after destruction"
+        );
+        assert!(arm_owner_enrollment(root.path(), admission.origin, admission.rp_id, 300).is_err());
+
+        let saved = load_auth_state(root.path()).unwrap();
+        let event = saved.audit.last().unwrap();
+        assert_eq!(event.event_type, "auth.setup_key.destroyed");
+        assert_eq!(event.session_id.as_ref(), Some(&grant.session_id));
+
+        // A legacy Home can still have an armed key when a guest signs in last.
+        let legacy = tempfile::tempdir().unwrap();
+        let path = legacy.path();
+        arm_owner_enrollment(path, admission.origin, admission.rp_id, 300).unwrap();
+        let guest = store_test_human_principal(path, "person:guest");
+        mutate_auth_state(path, |state| {
+            state.principals.extend(saved.principals);
+            state.sessions = saved.sessions;
+            state.sessions[0].grant.principal_id = guest.principal_id;
+            state.sessions[0].grant.proof_binding_id = guest.proof_binding_id;
+            Ok(())
+        })
+        .unwrap();
+        mutate_auth_state(path, |_| Ok(())).unwrap();
+        let migrated = load_auth_state(path).unwrap();
+        let event = migrated.audit.last().unwrap();
+        assert_eq!(event.event_type, "auth.setup_key.destroyed");
+        assert!(event.session_id.is_none());
+    }
 
     #[test]
     fn tombstone_only_refuses_arm_and_begin() {

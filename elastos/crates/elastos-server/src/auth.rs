@@ -3549,19 +3549,19 @@ mod owner_recovery_tests {
 
     #[cfg(unix)]
     #[test]
-    fn owner_recovery_unarmed_or_expired_refuses_without_writing() {
+    fn owner_recovery_preserves_unarmed_and_scrubs_expired() {
         let home = home();
         let before = auth_bytes(&home);
         assert!(check(&home, &random_secret_hex()).is_err());
         assert_eq!(auth_bytes(&home), before, "unarmed");
 
         let code = arm(&home);
-        mutate_auth_state(home.root.path(), |state| {
-            state.owner_recovery.as_mut().unwrap().expires_at = now_ts() - 1;
-            Ok(())
-        })
-        .unwrap();
         setup_lifecycle::assert_expired_recovery_scrubbed_for_test(home.root.path(), &code);
+    }
+
+    #[test]
+    fn concurrent_expired_recovery_requests_are_both_denied() {
+        setup_lifecycle::assert_concurrent_expiry_for_test(home().root.path());
     }
 
     #[cfg(unix)]
