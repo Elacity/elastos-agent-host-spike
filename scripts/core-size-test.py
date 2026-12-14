@@ -441,9 +441,8 @@ class CheckTest(unittest.TestCase):
         self.write(10, budget=61)
         status, output = self.run_check()
         self.assertEqual(status, 1)
-        self.assertIn("FAIL: core code is 10 lines, 51 below the budget of 61: lower the budget to 10"
-                      " in this change (elastos/core-budget.d/<slug>.toml with a negative delta and a reason,"
-                      " or a lower elastos/CORE-BUDGET)", output)
+        self.assertIn("FAIL: core code is 10 lines, 51 below the budget of 61", output)
+        self.assertIn("negative delta and a reason, or a lower elastos/CORE-BUDGET", output)
         self.write(10, budget=60)
         status, output = self.run_check()
         self.assertEqual(status, 0)
@@ -511,8 +510,6 @@ class CheckTest(unittest.TestCase):
         self.write(13, budget=10)
         self.write_delta("grow.toml", 'delta = +3\nreason = "grow the core"\n')
         self.commit("grow by delta")
-        self.git("checkout", "-q", "main")
-        self.git("checkout", "-q", "grow")
         status, output = self.run_check("--base", "main")
         self.assertEqual(status, 0, output)
         self.assertIn("core code +3 lines (10 -> 13).", output)
@@ -532,46 +529,56 @@ class CheckTest(unittest.TestCase):
         self.assertIn("core code +1 lines (11 -> 12).", output)
         self.assertIn("elastos/core-budget.d: +1 from delta files (1 -> 2).", output)
 
-    def test_editing_an_old_delta_does_not_cover_growth(self):
-        self.write(10, budget=10)
-        self.write_delta("old.toml", 'delta = +0\nreason = "present"\n')
-        self.commit("old delta")
-        self.git("checkout", "-q", "-b", "grow")
-        self.write(11, budget=10)
-        self.write_delta("old.toml", 'delta = +1\nreason = "edited"\n')
-        self.commit("edit the old delta")
-        status, output = self.run_check("--base", "main")
-        self.assertEqual(status, 1, output)
-        self.assertIn("grew by 1 lines", output)
-        self.assertIn("without a new", output)
+    def _growth(self, budget, before, after):
+        directory = self.root / core_size.DELTA_DIR
 
-    def test_deleting_a_delta_does_not_cover_growth(self):
-        self.write(10, budget=11)
-        self.write_delta("cut.toml", 'delta = -1\nreason = "held slack"\n')
-        self.commit("budget holds a negative delta")
+        def place(files, lines):
+            if directory.is_dir():
+                for child in list(directory.iterdir()):
+                    child.unlink()
+            self.write(lines, budget=budget)
+            for name, text in files.items():
+                self.write_delta(name, text)
+        place(before, 10)
+        self.git("add", "-A")
+        self.git("commit", "-q", "--allow-empty", "-m", "base state")
         self.git("checkout", "-q", "-b", "grow")
-        self.write(11, budget=11)
-        (self.root / core_size.DELTA_DIR / "cut.toml").unlink()
-        self.commit("drop the delta and grow")
-        status, output = self.run_check("--base", "main")
-        self.assertEqual(status, 1, output)
-        self.assertIn("grew by 1 lines", output)
-        self.assertIn("without a new", output)
+        place(after, 11)
+        self.commit("growth")
+        result = self.run_check("--base", "main")
+        self.git("checkout", "-q", "main")
+        self.git("branch", "-D", "grow")
+        return result
 
-    def test_growth_inside_old_slack_needs_a_new_delta(self):
-        self.write(10, budget=16)
-        self.commit("slack")
-        self.git("checkout", "-q", "-b", "grow")
-        self.write(11, budget=16)
-        self.commit("one line inside slack")
-        status, output = self.run_check("--base", "main")
-        self.assertEqual(status, 1, output)
-        self.assertIn("grew by 1 lines", output)
-        self.assertIn("without a new", output)
-        self.write_delta("grow.toml", 'delta = +1\nreason = "one line"\n')
-        self.commit("record the line")
-        status, output = self.run_check("--base", "main")
+    def test_old_slack_and_old_deltas_do_not_cover_growth(self):
+        original = 'delta = +1\nreason = "present"\n'
+        rewritten = 'delta = +1\nreason = "rewritten"\n'
+        larger = 'delta = +2\nreason = "rewritten"\n'
+        zero = 'delta = +0\nreason = "present"\n'
+        held = 'delta = -1\nreason = "held slack"\n'
+        refused = (
+            (10, {"old.toml": zero}, {"old.toml": original}),
+            (11, {"cut.toml": held}, {}),
+            (16, {}, {}),
+            (10, {"old.toml": original}, {"renamed.toml": original}),
+            (10, {"old.toml": original}, {"renamed.toml": rewritten}),
+            (10, {"old.toml": original}, {"renamed.toml": larger}),
+            (10, {"old.toml": original, "cut.toml": held}, {"renamed.toml": original}),
+        )
+        for budget, before, after in refused:
+            status, output = self._growth(budget, before, after)
+            self.assertEqual(status, 1, (budget, before, after, output))
+            self.assertIn("grew by 1 lines", output)
+            self.assertIn("without a new", output)
+        status, output = self._growth(16, {}, {"grow.toml": 'delta = +1\nreason = "one line"\n'})
         self.assertEqual(status, 0, output)
+
+    def test_worktree_deltas_counts_each_path_once(self):
+        self.write_delta("one.toml", 'delta = +1\nreason = "one"\n')
+        self.commit("delta")
+        path = f"{core_size.DELTA_DIR}/one.toml"
+        with mock.patch.object(core_size, "git", return_value=f"{path}\0{path}\0"):
+            self.assertEqual(len(core_size.worktree_deltas(self.root)), 1)
 
     def test_a_gitignored_store_file_is_not_a_delta(self):
         (self.root / ".gitignore").write_text(".DS_Store\n")
@@ -588,19 +595,15 @@ class CheckTest(unittest.TestCase):
         parent = self.root / "elastos"
         parent.mkdir(parents=True, exist_ok=True)
         link = parent / "core-budget.d"
-        link.symlink_to("missing-delta-dir")
-        errors = io.StringIO()
-        with contextlib.redirect_stderr(errors):
-            self.assertEqual(self.run_check()[0], 2)
-        self.assertIn("must be a directory of delta files", errors.getvalue())
-        link.unlink()
         real = parent / "real-deltas"
         real.mkdir()
-        link.symlink_to(real, target_is_directory=True)
-        errors = io.StringIO()
-        with contextlib.redirect_stderr(errors):
-            self.assertEqual(self.run_check()[0], 2)
-        self.assertIn("must be a directory of delta files", errors.getvalue())
+        for target in ("missing-delta-dir", real):
+            link.symlink_to(target, target_is_directory=target is real)
+            errors = io.StringIO()
+            with contextlib.redirect_stderr(errors):
+                self.assertEqual(self.run_check()[0], 2, target)
+            self.assertIn("must be a directory of delta files", errors.getvalue())
+            link.unlink()
 
     def test_read_delta_when_tomllib_is_absent(self):
         with mock.patch.object(core_size, "tomllib", None):

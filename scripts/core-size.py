@@ -19,6 +19,7 @@ guess at, a missing base or an unknown CORE_BUDGET_MODE exits 2 in every mode.
 """
 import argparse
 import bisect
+from collections import Counter
 import json
 import os
 import posixpath
@@ -551,7 +552,7 @@ def worktree_deltas(root):
         raise Refusal(f"{DELTA_DIR} must be a directory of delta files")
     listed = git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", DELTA_DIR)
     found = []
-    for path in sorted(filter(None, listed.split("\0"))):
+    for path in sorted(set(filter(None, listed.split("\0")))):
         delta_name(path)
         full = root / path
         if full.is_symlink() or not full.is_file():
@@ -571,6 +572,19 @@ def ref_deltas(root, ref):
 
 def delta_sum(entries):
     return sum(read_delta(text, path) for path, text in entries)
+
+
+def growth_credit(old_entries, new_entries):
+    """New growth from deltas whose path and text are both absent on the base. A disappeared positive delta cancels it."""
+    old_paths = {path for path, _text in old_entries}
+    old_counts = Counter(text for _path, text in old_entries)
+    fresh = delta_sum(
+        (path, text) for path, text in new_entries if path not in old_paths and not old_counts[text]
+    )
+    gone = old_counts - Counter(text for _path, text in new_entries)
+    if any(read_delta(text, f"{DELTA_DIR}/removed") > 0 for text in gone):
+        return min(fresh, 0)
+    return fresh
 
 
 def budget_parts(root):
@@ -710,15 +724,11 @@ def check(root, totals, base):
             notes.append(base_rose)
         if code > before:
             growth = code - before
-            old_paths = {path for path, _text in ref_deltas(root, point)}
-            added_total = delta_sum(
-                (path, text) for path, text in worktree_deltas(root) if path not in old_paths
-            )
-            if added_total < growth:
+            if growth_credit(ref_deltas(root, point), worktree_deltas(root)) < growth:
                 growth_gap = (
                     f"FAIL: core code grew by {growth} lines ({before} -> {code}) without a new "
-                    f"{DELTA_DIR}/<slug>.toml covering that growth. Deleting or editing an existing "
-                    "delta does not record it, and slack in the old budget does not either."
+                    f"{DELTA_DIR}/<slug>.toml covering that growth. Deleting, editing, renaming, or "
+                    "rewriting an existing delta does not record it, and slack in the old budget does not either."
                 )
                 notes.append(growth_gap)
     where = BUDGET if delta_total == 0 else f"{BUDGET} + {DELTA_DIR}"

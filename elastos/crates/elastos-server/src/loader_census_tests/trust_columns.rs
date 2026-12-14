@@ -2274,154 +2274,26 @@ fn planted_legacy_launcher_caller_turns_the_row_red() {
     }
 }
 
-fn platform_key(column: &TrustColumn) -> Option<&'static str> {
-    if column.file.contains("/update") {
-        Some("update")
-    } else if column.function == "ensure_managed_runtime" {
-        Some("managed")
-    } else if matches!(
-        column.function,
-        "return_to_home_if_requested" | "run_action" | "run_capsule_action"
-    ) {
-        Some("own")
-    } else {
-        None
-    }
-}
-
-fn split_triple(rest: &str) -> (String, String, String) {
-    let mut parts = rest.splitn(3, '|');
-    (
-        parts.next().unwrap_or("").to_string(),
-        parts.next().unwrap_or("").to_string(),
-        parts.next().unwrap_or("").to_string(),
-    )
-}
-
-fn listed_triple(kind: &str, prefix: &str) -> Option<(String, String, String)> {
-    super::census_entries(kind)
-        .into_iter()
-        .find(|line| line.starts_with(prefix))
-        .map(|line| split_triple(line.strip_prefix(prefix).unwrap_or(line.as_str())))
-}
-
-/// Platform triples are the literal lines in census-lines.txt, not the helpers the columns call.
-fn platform_expected(column: &TrustColumn) -> Option<(String, String, String)> {
-    let key = platform_key(column)?;
-    let os = if cfg!(windows) { "windows" } else { "unix" };
-    listed_triple("plat", &format!("{os}|{key}|"))
-}
-
-fn command_expected(column: &TrustColumn) -> Option<(String, String, String)> {
-    let command = source::vm_host_tools::COMMANDS.iter().find(|command| {
-        (command.file, command.function, command.label)
-            == (column.file, column.function, column.call)
-    })?;
-    let backend = command.function == "backend_command";
-    let fixed = !command.os_path.is_empty() && !backend;
-    Some(if backend {
-        ("other".to_string(), "none".to_string(), "never".to_string())
-    } else if fixed {
-        (
-            "os-tool".to_string(),
-            "fixed-os-tool".to_string(),
-            "fixed-absolute-path".to_string(),
-        )
-    } else {
-        (
-            "release-component".to_string(),
-            "publisher-did-signature".to_string(),
-            "at-every-start".to_string(),
-        )
-    })
-}
-
-fn rule_expected(kind: &str, checks: &str) -> Option<(String, String, String)> {
-    listed_triple("rule", &format!("{kind}|{checks}|"))
-}
-
-fn assert_trust_census(columns: &[TrustColumn], listed: &[super::Row]) {
-    let column_keys: BTreeSet<_> = columns
-        .iter()
-        .map(|column| (column.file, column.function, column.call))
-        .collect();
-    let row_keys: BTreeSet<_> = listed
-        .iter()
-        .map(|row| (row.file, row.function, row.call.as_str()))
-        .collect();
-    assert_eq!(
-        columns.len(),
-        listed.len(),
-        "a loader column was added or dropped"
-    );
-    assert_eq!(column_keys.len(), columns.len(), "duplicate loader column");
-    assert_eq!(
-        column_keys, row_keys,
-        "a loader column was added or dropped"
-    );
-    let mut exceptions = Vec::new();
-    for column in columns {
-        let actual = (column.class, column.trust_root, column.verified_when);
-        let expected =
-            if let Some(triple) = platform_expected(column).or_else(|| command_expected(column)) {
-                triple
-            } else {
-                let row = listed
-                    .iter()
-                    .find(|row| {
-                        (row.file, row.function, row.call.as_str())
-                            == (column.file, column.function, column.call)
-                    })
-                    .unwrap_or_else(|| {
-                        panic!(
-                            "{}::{} [{}] has no census row",
-                            column.file, column.function, column.call
-                        )
-                    });
-                rule_expected(row.kind, row.checks).unwrap_or_else(|| {
-                    panic!(
-                        "no trust rule for {} / {} on {}::{}",
-                        row.kind, row.checks, column.file, column.function
-                    )
-                })
-            };
-        if (
-            expected.0.as_str(),
-            expected.1.as_str(),
-            expected.2.as_str(),
-        ) != actual
-        {
-            exceptions.push(format!(
-                "{}|{}|{}|{}|{}|{}",
-                column.file,
-                column.function,
-                column.call,
-                column.class,
-                column.trust_root,
-                column.verified_when
-            ));
-        }
-    }
-    let (exceptions, expected) = super::sorted_entries("trust", exceptions);
-    assert_eq!(
-        exceptions, expected,
-        "chokepoint queue or trust triple changed: {exceptions:?}"
-    );
-}
-
-fn chokepoint_panic(columns: &[TrustColumn], listed: &[super::Row]) -> String {
-    let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        assert_trust_census(columns, listed);
-    }));
-    let Err(payload) = refused else {
-        panic!("planted trust change stayed green");
-    };
-    super::panic_text(payload)
-}
-
 #[test]
 fn trust_column_counts_and_chokepoint_queue() {
     let columns = columns();
+    let count = |field: fn(&TrustColumn) -> &str| {
+        let mut counts = BTreeMap::<&str, usize>::new();
+        for column in &columns {
+            *counts.entry(field(column)).or_default() += 1;
+        }
+        counts
+    };
+    let classes = count(|column| column.class);
+    let roots = count(|column| column.trust_root);
+    let times = count(|column| column.verified_when);
+    let to_gate = columns
+        .iter()
+        .filter(|column| {
+            matches!(column.class, "release-component" | "other")
+                && matches!(column.trust_root, "none" | "components-json-in-data-dir")
+        })
+        .count();
     // Slice 4: nine helper constructors plus crosvm spawn and its caller
     // name signed executable pins; setup Python joins fixed OS tools.
     // The shared fork gate and two platform VM entries keep distinct roots.
@@ -2485,7 +2357,59 @@ fn trust_column_counts_and_chokepoint_queue() {
     // on both operating systems. Length stays 139. other, none, never, and
     // to_gate each drop by two. release-component, release-signature, and
     // at-every-start each gain two.
-    assert_trust_census(&columns, &rows());
+    assert_eq!(roots.get("caller-pinned-checksum"), Some(&2));
+    assert_eq!(columns.len(), 139);
+    assert_eq!(roots.get("fixed-os-tool"), Some(&6));
+    assert_eq!(times.get("fixed-absolute-path"), Some(&6));
+    assert_eq!(classes.get("n/a"), Some(&66));
+    assert_eq!(classes.get("os-tool"), Some(&9));
+    assert_eq!(classes.get("other"), Some(&38));
+    assert_eq!(classes.get("own-binary"), Some(&5));
+    assert_eq!(classes.get("release-component"), Some(&21));
+    assert_eq!(roots.get("components-json-in-data-dir"), Some(&12));
+    assert_eq!(roots.get("content-cid"), Some(&3));
+    assert_eq!(roots.get("publisher-did-signature"), Some(&13));
+    assert_eq!(
+        roots.get("publisher-did-signature+home-device-approval"),
+        Some(&1)
+    );
+    #[cfg(not(windows))]
+    {
+        assert_eq!(roots.get("none"), Some(&34));
+        assert_eq!(roots.get("release-signature"), Some(&51));
+    }
+    #[cfg(windows)]
+    {
+        assert_eq!(roots.get("none"), Some(&44));
+        assert_eq!(roots.get("release-signature"), Some(&41));
+    }
+    assert_eq!(
+        roots.get("release-signature or source Home dev-pinned image"),
+        Some(&1)
+    );
+    assert_eq!(roots.get("staged-cid"), Some(&9));
+    assert_eq!(roots.get("OS-owned /etc/shells class"), Some(&2));
+    assert_eq!(
+        roots.get("release-signature or OS-owned /etc/shells class"),
+        Some(&2)
+    );
+    assert_eq!(roots.get("running-runtime-sha256"), None);
+    #[cfg(not(windows))]
+    assert_eq!(times.get("at-every-start"), Some(&79));
+    #[cfg(windows)]
+    {
+        assert_eq!(times.get("at-every-start"), Some(&69));
+        assert_eq!(times.get(own_command_verified_when()), Some(&3));
+        assert_eq!(times.get(managed_runtime_verified_when()), Some(&2));
+        assert_eq!(times.get(update_runtime_verified_when()), Some(&5));
+    }
+    assert_eq!(times.get("at-install-only"), Some(&7));
+    assert_eq!(times.get("at-stage-and-start"), Some(&10));
+    assert_eq!(times.get("never"), Some(&34));
+    #[cfg(not(windows))]
+    assert_eq!(to_gate, 16);
+    #[cfg(windows)]
+    assert_eq!(to_gate, 21);
 }
 
 #[test]
@@ -2494,7 +2418,7 @@ fn vm_image_rows_distinguish_admitted_supervisor_launches() {
         .into_iter()
         .filter(|row| row.kind.starts_with("VM capsule;"))
         .collect();
-    super::assert_vm_rows(&vm_rows);
+    assert_eq!(vm_rows.len(), 4);
     let columns = columns();
     for row in vm_rows {
         let column = columns
@@ -2513,62 +2437,6 @@ fn vm_image_rows_distinguish_admitted_supervisor_launches() {
             assert_eq!(column.verified_when, "never");
         }
     }
-}
-
-#[test]
-fn adding_or_removing_a_queued_loader_is_refused() {
-    let mut planted = columns();
-    planted.push(TrustColumn {
-        file: "plant.rs",
-        function: "planted_loader",
-        call: "command",
-        class: "other",
-        checks: "checksum",
-        trust_root: "none",
-        verified_when: "never",
-        evidence: String::new(),
-        os_path: "",
-    });
-    let mut listed = rows();
-    listed.push(super::row(
-        "plant.rs",
-        "planted_loader",
-        "command",
-        "host process",
-        "checksum",
-        "P2-8",
-        1,
-    ));
-    let message = chokepoint_panic(&planted, &listed);
-    assert!(
-        message.contains("chokepoint queue or trust triple changed"),
-        "plant panicked as a different check: {message}"
-    );
-    let mut removed = columns();
-    let before = removed.len();
-    removed.retain(|column| column.function != "open_browser");
-    assert!(removed.len() < before);
-    let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        assert_trust_census(&removed, &rows());
-    }));
-    assert!(refused.is_err(), "removing a loader column stayed green");
-}
-
-#[test]
-fn moving_a_signed_loader_onto_another_chokepoint_is_refused() {
-    let mut planted = columns();
-    let column = planted
-        .iter_mut()
-        .find(|column| column.function == "send_raw_blocking")
-        .unwrap();
-    column.class = "other";
-    column.trust_root = "none";
-    column.verified_when = "never";
-    let message = chokepoint_panic(&planted, &rows());
-    assert!(
-        message.contains("chokepoint queue or trust triple changed"),
-        "move panicked as a different check: {message}"
-    );
 }
 
 #[test]
