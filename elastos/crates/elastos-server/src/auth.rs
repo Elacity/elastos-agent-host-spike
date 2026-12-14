@@ -1804,17 +1804,13 @@ pub fn arm_owner_enrollment(
         return enrollment_denied();
     }
     require_secure_owner_persistence(data_dir)?;
-    if reads::verify_ready(data_dir).is_ok_and(|verified| verified.owner_setup_completed()) {
-        return enrollment_denied();
-    }
+    setup_lifecycle::refuse_arm_if_setup_closed(data_dir)?;
     let secret = zeroize::Zeroizing::new(random_secret_hex());
     let digest = claimant_digest(&secret)?;
     let (_, runtime_id) = elastos_identity::load_or_create_did(data_dir)?;
     let now = now_ts();
     mutate_auth_state(data_dir, |state| {
-        if setup_lifecycle::setup_closed(state) {
-            return enrollment_denied();
-        }
+        setup_lifecycle::refuse_closed_setup(state)?;
         let identity = elastos_identity::IdentityManager::new(data_dir.to_path_buf())?;
         require_unowned(data_dir, state, &identity, false)?;
         if let Some(previous) = &state.owner_enrollment {
@@ -2008,9 +2004,7 @@ pub(crate) fn complete_owner_recovery(
     }
     mutate_auth_state(data_dir, |state| {
         let now = now_ts();
-        if setup_lifecycle::destroy_expired_owner_recovery(data_dir, state, now)? {
-            return enrollment_denied();
-        }
+        setup_lifecycle::refuse_expired_owner_recovery(data_dir, state, now)?;
         authorize_principal_protection(state, &kit.principal_id)?;
         require_owner_recovery(state, client, now)?;
         normalize_principal_records(state);
@@ -2373,12 +2367,7 @@ pub(crate) fn begin_owner_enrollment_with_intent(
     validate_owner_enrollment_intent(intent)?;
     mutate_auth_state(data_dir, |state| {
         identity.reload_credentials()?;
-        if setup_lifecycle::setup_closed(state) && state.principals.is_empty() {
-            return enrollment_denied();
-        }
-        if setup_lifecycle::setup_closed(state) {
-            return Ok(None);
-        }
+        setup_lifecycle::guard_closed_begin(state)?;
         if let Some(record) = &state.owner_enrollment {
             if let OwnerEnrollmentPhase::Verified { verification } = &record.phase {
                 check_owner_claim(data_dir, record, request)?;
@@ -2557,12 +2546,7 @@ pub(crate) fn complete_owner_enrollment_with_intent(
     let result = mutate_auth_state(data_dir, |state| {
         identity.reload_credentials()?;
         let Some(mut record) = state.owner_enrollment.clone() else {
-            if state.owner_setup_completed_at.is_some()
-                && !request.claimant.is_empty()
-                && !ceremony_id.is_empty()
-            {
-                return enrollment_denied();
-            }
+            setup_lifecycle::refuse_setup_replay(state, request.claimant, ceremony_id)?;
             if !state.principals.is_empty() {
                 return Ok(None);
             }
@@ -2638,11 +2622,7 @@ pub(crate) fn complete_owner_enrollment_with_intent(
         {
             return enrollment_denied();
         }
-        if matches!(record.phase, OwnerEnrollmentPhase::Consumed { .. }) {
-            setup_lifecycle::close_setup_key(data_dir, state, now)?;
-            save_auth_state(data_dir, state, None)?;
-            return enrollment_denied();
-        }
+        setup_lifecycle::refuse_consumed_enrollment(data_dir, state, &record.phase, now)?;
         require_unowned(data_dir, state, identity, true)?;
         #[cfg(test)]
         owner_enrollment_test_fault(data_dir, OwnerEnrollmentTestFault::BeforeCredential)?;

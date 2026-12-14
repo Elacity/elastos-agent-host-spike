@@ -75,7 +75,7 @@ pub(super) fn scrub_loaded_legacy_setup(
     state: &mut AuthState,
     loaded_legacy: bool,
 ) -> anyhow::Result<()> {
-    if loaded_legacy && state.owner_enrollment.is_some() {
+    if loaded_legacy {
         close_setup_key(data_dir, state, now_ts())?;
     }
     Ok(())
@@ -102,6 +102,70 @@ pub(super) fn destroy_expired_owner_recovery(
     clear_owner_recovery(state);
     save_auth_state(data_dir, state, None)?;
     Ok(true)
+}
+
+pub(super) fn refuse_arm_if_setup_closed(data_dir: &Path) -> anyhow::Result<()> {
+    if super::reads::verify_ready(data_dir).is_ok_and(|verified| verified.owner_setup_completed()) {
+        return super::enrollment_denied();
+    }
+    Ok(())
+}
+
+pub(super) fn refuse_closed_setup(state: &AuthState) -> anyhow::Result<()> {
+    if setup_closed(state) {
+        return super::enrollment_denied();
+    }
+    Ok(())
+}
+
+pub(super) fn guard_closed_begin(state: &mut AuthState) -> anyhow::Result<()> {
+    if !setup_closed(state) {
+        return Ok(());
+    }
+    if state.principals.is_empty() {
+        return super::enrollment_denied();
+    }
+    if let Some(enrollment) = state.owner_enrollment.as_mut() {
+        enrollment.secret_digest.zeroize();
+    }
+    state.owner_enrollment = None;
+    Ok(())
+}
+
+pub(super) fn refuse_setup_replay(
+    state: &AuthState,
+    claimant: &str,
+    ceremony_id: &str,
+) -> anyhow::Result<()> {
+    if state.owner_setup_completed_at.is_some() && !claimant.is_empty() && !ceremony_id.is_empty() {
+        return super::enrollment_denied();
+    }
+    Ok(())
+}
+
+pub(super) fn refuse_consumed_enrollment(
+    data_dir: &Path,
+    state: &mut AuthState,
+    phase: &OwnerEnrollmentPhase,
+    now: u64,
+) -> anyhow::Result<()> {
+    if !matches!(phase, OwnerEnrollmentPhase::Consumed { .. }) {
+        return Ok(());
+    }
+    close_setup_key(data_dir, state, now)?;
+    super::save_auth_state(data_dir, state, None)?;
+    super::enrollment_denied()
+}
+
+pub(super) fn refuse_expired_owner_recovery(
+    data_dir: &Path,
+    state: &mut AuthState,
+    now: u64,
+) -> anyhow::Result<()> {
+    if destroy_expired_owner_recovery(data_dir, state, now)? {
+        return super::enrollment_denied();
+    }
+    Ok(())
 }
 
 #[cfg(test)]

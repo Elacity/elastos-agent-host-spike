@@ -2107,6 +2107,46 @@ pub(crate) fn principal_root_protected_object_inventory(
     inventory
 }
 
+fn recover_committed_owner_profile(state: &GatewayState) -> anyhow::Result<()> {
+    let auth = crate::auth::load_auth_state(&state.data_dir)?;
+    if auth.owner_setup_completed_at.is_none() {
+        return Ok(());
+    }
+    let Some(principal) = auth
+        .principals
+        .iter()
+        .find(|principal| {
+            principal.kind == crate::auth::PrincipalKind::Human
+                && principal.role == crate::auth::RuntimePrincipalRole::Admin
+                && principal.initial_profile_display_name.is_some()
+        })
+        .cloned()
+    else {
+        return Ok(());
+    };
+    if crate::collaboration_profile_authority::load_profile_authority(
+        &state.data_dir,
+        &principal.principal_id,
+        &principal.localhost_root,
+    )?
+    .is_some()
+    {
+        return Ok(());
+    }
+    let Some(name) = principal.initial_profile_display_name.clone() else {
+        return Ok(());
+    };
+    let Some(session_id) = auth.sessions.iter().find_map(|session| {
+        (session.revoked_at.is_none()
+            && session.grant.principal_id == principal.principal_id
+            && session.grant.proof_binding_id == principal.proof_binding_id)
+            .then(|| session.grant.session_id.clone())
+    }) else {
+        return Ok(());
+    };
+    initialize_local_profile(state, &principal, &session_id, &name)
+}
+
 pub(in crate::api) fn initialize_local_profile(
     state: &GatewayState,
     principal: &crate::auth::PrincipalRecord,
@@ -4658,7 +4698,7 @@ async fn passkey_register_complete_inner(
             None,
         )?;
     }
-    if let Some(grant) = crate::auth::complete_owner_enrollment_with_intent(
+    let owner_grant = match crate::auth::complete_owner_enrollment_with_intent(
         &state.data_dir,
         &mut manager,
         &crate::auth::OwnerAdmission {
@@ -4677,7 +4717,18 @@ async fn passkey_register_complete_inner(
             },
         },
         crate::auth::now_ts(),
-    )? {
+    ) {
+        Ok(grant) => grant,
+        Err(error) => {
+            let finish_profile = error.is::<crate::auth::OwnerEnrollmentDenied>();
+            drop(manager);
+            if finish_profile {
+                recover_committed_owner_profile(state)?;
+            }
+            return Err(error);
+        }
+    };
+    if let Some(grant) = owner_grant {
         drop(manager);
         record_passkey_added_from(
             &state.data_dir,
@@ -7318,7 +7369,7 @@ mod tests {
             )
             .unwrap();
             if intent["purpose"] == "create" {
-                assert!(profile.is_none());
+                assert_eq!(profile.as_ref().unwrap().document().display_name, "Alice");
                 assert_eq!(
                     principal.initial_profile_display_name.as_deref(),
                     Some("Alice")
