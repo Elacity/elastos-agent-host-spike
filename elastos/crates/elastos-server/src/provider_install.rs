@@ -1230,12 +1230,29 @@ pub(crate) async fn start_approved_provider_bundle_within(
     // A signed release resolves name-only dependencies from its records.
     // A Home with no release keeps the store's CID pins.
     #[cfg(unix)]
-    let release_pins = crate::setup::installed_stage_release_pins(data_dir)
+    let release_pins = crate::setup::installed_launch_release_pins(data_dir)
         .map_err(|error| anyhow::anyhow!("{error:#}"))?;
     #[cfg(unix)]
     let admitted = match release_pins.as_deref() {
-        Some(pins) => bundle_admission::admit_staged_release_provider(&walked.bundle, pins)?
-            .context("the signed release did not admit this provider")?,
+        Some(pins) => {
+            let signed = bundle_admission::signed_bundle(
+                &bundle_admission::bundle_signature_path(data_dir, &cid),
+                &walked.bundle,
+                &trust,
+            )?;
+            bundle_admission::admit_capsule(
+                bundle_admission::CapsuleSource::Supplied(&signed),
+                bundle_admission::AdmissionPolicy::Store {
+                    trust: &trust,
+                    pins: Some(pins),
+                },
+                bundle_admission::budget_after(budget, &walked.report),
+                data_dir,
+            )
+            .await?
+            .provider
+            .ok_or(ProviderBundleKindMismatch)?
+        }
         None => bundle_admission::admit_bundle_manifest(&walked.bundle)?,
     };
     #[cfg(not(unix))]
@@ -1248,18 +1265,7 @@ pub(crate) async fn start_approved_provider_bundle_within(
         .entry(MANIFEST_FILE)
         .context("provider manifest missing")?;
     #[cfg(unix)]
-    if let Some(pins) = release_pins.as_deref() {
-        let dependency_trust = pins.trust().context("release trust")?;
-        bundle_admission::admit_release_member_closure(
-            &admitted.manifest.name,
-            manifest_bytes,
-            &dependency_trust,
-            bundle_admission::budget_after(budget, &walked.report),
-            data_dir,
-            pins,
-        )
-        .await?;
-    } else {
+    if release_pins.is_none() {
         bundle_admission::admit_pinned_closure(
             &cid,
             &admitted.manifest.name,
@@ -2180,6 +2186,9 @@ mod startup_wiring_tests {
             "pub(crate) async fn start_approved_provider_bundle_within(",
         );
         let closure = body.find("admit_pinned_closure(").expect("closure");
+        let release = body.find("admit_capsule(").expect("release admission");
+        let launch = body.find("installed_launch_release_pins(").expect("launch");
+        assert!(!body.contains("installed_stage_release_pins("));
         let unlock_trust = body.find("drop(trust)").expect("release trust guard");
         let lock_running = body
             .find("running_bundle_providers.lock()")
@@ -2188,6 +2197,8 @@ mod startup_wiring_tests {
         let spawn = body.find("spawn_confined(").expect("spawn");
         assert!(
             closure < unlock_trust
+                && release < unlock_trust
+                && launch < unlock_trust
                 && unlock_trust < lock_running
                 && lock_running < claim
                 && claim < spawn
