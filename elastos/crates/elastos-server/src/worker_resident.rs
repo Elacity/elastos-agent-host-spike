@@ -18,6 +18,18 @@ pub(crate) struct Resident {
     pub mode: TestStop,
 }
 
+/// Keep an engine limit distinguishable from a trap when startup fails.
+#[derive(Debug)]
+pub(crate) struct StartFailure(pub Outcome);
+
+impl std::fmt::Display for StartFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "worker ended before GuestReady: {:?}", self.0)
+    }
+}
+
+impl std::error::Error for StartFailure {}
+
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TestStop {
@@ -129,7 +141,8 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
                 match event {
                     Event::GuestReady if force.is_none() => {
                         if !terminal { deadline = None; }
-                        ensure!(ready.take().unwrap().send(()).is_ok(), "start caller left");
+                        let notify = ready.take().context("duplicate GuestReady")?;
+                        ensure!(notify.send(()).is_ok(), "start caller left");
                     }
                     Event::GuestReady => {}
                     Event::Ended(result) => ended = Some(result),
@@ -165,5 +178,7 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
     }
     ensure!(status == Some(0), "abnormal worker exit");
     ensure!(ready.is_none() || force.is_none(), cancelled);
-    ended.context("unexpected worker EOF")
+    let outcome = ended.context("unexpected worker EOF")?;
+    ensure!(ready.is_none(), StartFailure(outcome));
+    Ok(outcome)
 }

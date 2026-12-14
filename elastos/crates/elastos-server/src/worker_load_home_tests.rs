@@ -377,11 +377,65 @@ async fn resident_escalation_waits_for_the_worker_signal() -> Result<()> {
 }
 
 #[tokio::test(start_paused = true)]
+async fn resident_ended_before_guest_ready_is_a_start_error() -> Result<()> {
+    use crate::worker_resident::StartFailure;
+    use elastos_common::worker_load::Event::Ended;
+    use elastos_compute::providers::{STOPPED_BEFORE_RUN, STOPPED_DURING_START};
+    use Outcome::{Limited, Stopped, Trapped};
+
+    for (bus, cancelled) in [(1, STOPPED_BEFORE_RUN), (2, STOPPED_DURING_START)] {
+        for outcome in [Trapped, Limited, Stopped] {
+            let (io, mut peer) = duplex(4096);
+            let (sender, exit) = watch::channel(None);
+            let (done, result) = oneshot::channel();
+            let json = crate::runtime::tests::component_manifest_json("app");
+            let (mut run, start, control) = request(json.as_bytes(), TestStop::Cooperate)?;
+            if bus == 2 {
+                run.manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
+                run.manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+            }
+            let task = tokio::spawn(super::exchange_load(
+                io,
+                exit,
+                vec![42],
+                Some(run),
+                done,
+                |_| unreachable!(),
+            ));
+            let ack = ack(receive(&mut peer).await);
+            let receipt = Loaded::decode(&serde_json::to_vec(&ack)?)?;
+            peer.write_all(&frame(ack)).await?;
+            assert_eq!(receipt.run_bus(&control_frame(&mut peer).await, 1)?, bus);
+            if outcome == Stopped {
+                control.send(Instant::now()).unwrap();
+                receipt.check_stop(&control_frame(&mut peer).await, 1)?;
+            }
+            let mut bytes = Vec::new();
+            receipt.write_event(&mut bytes, 2, Ended(outcome))?;
+            peer.write_all(&bytes).await?;
+            peer.shutdown().await?;
+            sender.send_replace(Some(0));
+            let error = result.await?.unwrap_err();
+            assert!(start.await.is_err(), "bus {bus} {outcome:?}");
+            if outcome == Stopped {
+                assert_eq!(error.to_string(), cancelled);
+            } else {
+                assert_eq!(error.downcast_ref::<StartFailure>().unwrap().0, outcome);
+            }
+            task.await?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
 async fn resident_keeps_stdin_open_for_run() -> Result<()> {
     use elastos_common::worker_load::Event::{Ended, GuestReady};
-    for case in "fast exit_first duplicate nonzero silent lost withheld drop \
+    use Outcome::{Returned, Stopped, Trapped};
+    for case in
+        "fast run_trap exit_first duplicate duplicate_ready nonzero silent lost withheld drop \
                  stop force wrong_exit partial partial_force partial_tie"
-        .split_whitespace()
+            .split_whitespace()
     {
         let (io, mut peer) = duplex(4096);
         let (sender, exit) = watch::channel(None);
@@ -402,13 +456,18 @@ async fn resident_keeps_stdin_open_for_run() -> Result<()> {
         peer.write_all(&frame(ack)).await?;
         assert_eq!(receipt.run_bus(&control_frame(&mut peer).await, 1)?, 1);
         let at = Instant::now();
+        let mut bytes = Vec::new();
         let stopping = matches!(
             case,
             "stop" | "force" | "wrong_exit" | "partial_force" | "partial_tie"
         );
-        use Outcome::{Returned, Stopped};
-        let outcome = if stopping { Stopped } else { Returned };
-        let mut bytes = Vec::new();
+        let outcome = if stopping {
+            Stopped
+        } else if case == "run_trap" {
+            Trapped
+        } else {
+            Returned
+        };
         receipt.write_event(&mut bytes, 2, GuestReady)?;
         if case == "exit_first" {
             sender.send_replace(Some(0));
@@ -419,8 +478,15 @@ async fn resident_keeps_stdin_open_for_run() -> Result<()> {
         if case != "silent" {
             peer.write_all(&bytes).await?;
         }
-        bytes.clear();
-        receipt.write_event(&mut bytes, 3, Ended(outcome))?;
+        if case == "duplicate_ready" {
+            // The normal writer only allows GuestReady at sequence 2.
+            let mut replay: Value = serde_json::from_slice(&bytes[4..])?;
+            replay["seq"] = json!(3);
+            bytes = frame(replay);
+        } else {
+            bytes.clear();
+            receipt.write_event(&mut bytes, 3, Ended(outcome))?;
+        }
         if case == "drop" || stopping {
             start.await?;
         }
@@ -483,9 +549,13 @@ async fn resident_keeps_stdin_open_for_run() -> Result<()> {
             }
         }
         if case == "drop" {
+            assert_eq!(
+                result.try_recv().unwrap_err(),
+                oneshot::error::TryRecvError::Empty
+            );
             drop(result);
             assert_eq!(peer.read(&mut [0]).await?, 0);
-        } else if matches!(case, "fast" | "exit_first" | "stop" | "force") {
+        } else if matches!(case, "fast" | "exit_first" | "stop" | "force" | "run_trap") {
             assert!(matches!(result.await??, Either::Right(end) if end==outcome));
         } else if case == "partial_force" {
             assert_eq!(
