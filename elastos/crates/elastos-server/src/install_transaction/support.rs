@@ -266,7 +266,8 @@ pub(super) fn prepare(tx: &InstallTransaction, paths: &[(PathBuf, PathBuf)]) -> 
             }
             if entry.original.is_some() {
                 copy_tree(&tx.data_dir.join(&entry.path), &scratch(tx, index, false))?;
-                copy_tree(&scratch(tx, index, false), &delivery(tx, index, false))?;
+                // Activation moves the original into its delivery slot. The
+                // checksummed rollback copy stays independent of live handles.
             }
             require_original(tx, &journal.support)?;
         }
@@ -379,8 +380,20 @@ pub(super) fn activate(tx: &InstallTransaction, entries: &[Entry]) -> anyhow::Re
         }
         let destination = tx.data_dir.join(&entry.path);
         tx.check_parent(destination.parent().unwrap(), true)?;
-        remove(&destination)?;
-        sync_directory(destination.parent().unwrap())?;
+        if entry.original.is_some() {
+            // A recursive eviction can leave a half-deleted live tree on a
+            // crash. Move the complete original aside before publishing its
+            // replacement. Recovery already accepts a missing destination.
+            let previous = delivery(tx, index, false);
+            anyhow::ensure!(state(&previous)?.is_none(), "support restore path occupied");
+            fs::rename(&destination, &previous)?;
+            sync_directory(destination.parent().unwrap())?;
+            sync_directory(previous.parent().unwrap())?;
+            anyhow::ensure!(
+                state(&previous)? == entry.original,
+                "release support changed during activation"
+            );
+        }
         if entry.candidate.is_some() {
             let prepared = delivery(tx, index, true);
             // Journals from older controllers have only the stage copy.

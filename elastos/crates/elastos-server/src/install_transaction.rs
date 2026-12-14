@@ -368,6 +368,7 @@ impl SupportActivation<'_> {
             bail!("principal-root migration requires its own pending CLI activation");
         }
         transaction.validate_scratch(&journal)?;
+        support::require_installed(transaction, &journal.support, false)?;
         for entry in &journal.entries {
             transaction.check_metadata_custody(entry.id)?;
             let activated = matches!(
@@ -1141,7 +1142,7 @@ impl InstallTransaction {
         self.cleanup(&journal)
     }
 
-    /// Normal setup needs the admitted candidate components while it refreshes support.
+    /// The CLI activates verified support with the binary and components before migration.
     /// Keep original backups and the committing journal until the final metadata save.
     pub(crate) fn activate_artifacts_for_support(&self) -> anyhow::Result<SupportActivation<'_>> {
         let mut journal = self
@@ -1154,6 +1155,7 @@ impl InstallTransaction {
             bail!("support activation requires a prepared consumed CLI release");
         }
         self.validate_scratch(&journal)?;
+        support::require_original(self, &journal.support)?;
         for entry in &journal.entries {
             self.require_state(
                 entry.id,
@@ -1174,7 +1176,7 @@ impl InstallTransaction {
                 sync_directory(self.destinations[&id].parent().unwrap())?;
                 self.require_state(id, Some(&entry.staged_sha256), Some(entry.staged_mode))?;
             }
-            Ok(())
+            support::activate(self, &journal.support)
         })();
         self.restore_on_error(result)?;
         Ok(SupportActivation {
@@ -1221,7 +1223,8 @@ impl InstallTransaction {
                 require_hash(&self.scratch(entry.id, ROLLBACK), original)?;
             }
         }
-        support::require_original(self, &journal.support)?;
+        let cli_activated = journal.phase == Phase::Committing && journal.restart.is_none();
+        support::require_installed(self, &journal.support, !cli_activated)?;
         let result = (|| {
             journal.phase = Phase::Committing;
             self.write_journal(&journal)?;
@@ -1248,7 +1251,11 @@ impl InstallTransaction {
                     Some(entry.staged_mode),
                 )?;
             }
-            support::activate(self, &journal.support)?;
+            if cli_activated {
+                support::require_installed(self, &journal.support, false)?;
+            } else {
+                support::activate(self, &journal.support)?;
+            }
             after_activation()?;
             journal.phase = Phase::Committed;
             self.write_journal(&journal)
@@ -1257,6 +1264,7 @@ impl InstallTransaction {
         if journal.restart.is_some() {
             Ok(())
         } else {
+            support::record_capsule_folders(self, &journal.support);
             self.cleanup(&journal)
         }
     }

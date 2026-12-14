@@ -915,6 +915,31 @@ pub(crate) trait RestartOwner: Send {
     fn stop<'a>(&'a mut self) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>>;
 }
 
+/// The CLI reports downloads on stdout. Only the controller can restart Home.
+struct CliProgress;
+
+impl RestartOwner for CliProgress {
+    fn progress(&self, _: &str, _: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn download_plan(&self, _: u64, _: Option<u64>) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn plan(&self, _: String, _: &str, _: &str) -> anyhow::Result<RestartPlan> {
+        anyhow::bail!("A CLI update cannot restart Home.")
+    }
+    fn start<'a>(
+        &'a mut self,
+        _: &'a InstallTransaction,
+        _: RestartRecord,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
+        Box::pin(async { anyhow::bail!("A CLI update cannot start Home.") })
+    }
+    fn stop(&mut self) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + '_>> {
+        Box::pin(async { anyhow::bail!("A CLI update cannot stop Home.") })
+    }
+}
+
 pub(crate) async fn run_restarting_update(
     data_dir: &Path,
     fetch_fn: &FetchFn,
@@ -1691,7 +1716,7 @@ async fn run_upgrade_with_restart(
     }
 
     if apply_mode == ApplyMode::Normal {
-        // 10. Atomic replace binary
+        // 10. Plan and stage the entire CLI update under the installation writer.
         let bin_path = if source.install_path.is_empty() {
             default_install_path()
         } else {
@@ -1723,7 +1748,7 @@ async fn run_upgrade_with_restart(
         )?;
         let data_dir = transaction.data_dir();
         let bin_path = transaction.binary_path().to_path_buf();
-        let old_components = std::fs::read(data_dir.join("components.json")).ok();
+        let old_components = std::fs::read(data_dir.join("components.json"))?;
         let records = crate::capsule_record::UpdateRecords::new(
             &previous.release,
             next_admission.take().context(
@@ -1731,33 +1756,50 @@ async fn run_upgrade_with_restart(
             )?,
             &source.publisher_dids,
         );
-        let changed_capsules =
-            changed_capsule_names(old_components.as_deref(), &comp_data).unwrap_or_default();
-        let new_manifest: crate::setup::ComponentsManifest = serde_json::from_slice(&comp_data)?;
+        let mut changed_capsules = changed_capsule_names(Some(&old_components), &comp_data)?;
         #[cfg(unix)]
         if explicit_rollback {
             crate::setup::verify_rollback_support(
                 data_dir,
-                old_components
-                    .as_deref()
-                    .context("installed components are missing")?,
-                &new_manifest,
+                &old_components,
+                &manifest,
                 &component_platform,
                 &records,
                 carrier_context,
             )
             .await?;
         }
-        let catalog_stage = tempfile::tempdir_in(data_dir)?;
-        let catalog = on_heap(|| {
-            crate::setup::stage_model_catalog(
+        let plan = crate::setup::plan_update_support_stage(
+            data_dir,
+            &old_components,
+            &comp_data,
+            &component_platform,
+            &records,
+        )?;
+        let mut progress = CliProgress;
+        let (stage, mut paths) = on_heap(|| {
+            crate::setup::stage_planned_update_support(
                 data_dir,
-                &new_manifest,
-                catalog_stage.path(),
+                plan,
+                &component_platform,
+                &records,
                 fetch_fn,
+                &mut progress,
             )
         })
         .await?;
+        // Explicit Undo keeps native providers owned only by the newer release.
+        if explicit_rollback {
+            paths.retain(|(path, staged)| {
+                !staged.as_os_str().is_empty() || !path.starts_with("bin")
+            });
+        }
+        // Activation evicts the old cache as it replaces or removes each staged
+        // tree. A separate eviction here would delete the new, verified bundle.
+        changed_capsules.retain(|name| {
+            let path = Path::new("capsules").join(name);
+            data_dir.join(&path).is_dir() && paths.iter().any(|(root, _)| path.starts_with(root))
+        });
         // Prepare all five original backups before the first live artifact changes.
         let mut sources = load_trusted_sources(data_dir)?;
         if let Some(stored_source) = sources.source_named_mut(Some(&source.name)) {
@@ -1795,12 +1837,11 @@ async fn run_upgrade_with_restart(
             repair_version,
         )?;
         prepare_release(&transaction, &files)?;
-        if let Some(entry) = &catalog {
-            if let Err(error) = transaction.prepare_support(std::slice::from_ref(entry)) {
-                transaction.abort()?;
-                return Err(error);
-            }
+        if let Err(error) = transaction.prepare_support(&paths) {
+            transaction.abort()?;
+            return Err(error);
         }
+        drop(stage);
         let activation = transaction.activate_artifacts_for_support()?;
         println!("  Installed binary: {}", bin_path.display());
         println!("  Installed binary verified (version ✓)");
@@ -1808,38 +1849,15 @@ async fn run_upgrade_with_restart(
             "  Installed components: {}",
             data_dir.join("components.json").display()
         );
-        // Existing support refresh remains inside the same writer guard. Complete
-        // support staging/rollback is still required by the release activation gate.
         let support_result: anyhow::Result<()> = async {
-            let refreshed_components = on_heap(|| {
-                crate::setup::refresh_installed_components_for_update_in_context(
-                    data_dir,
-                    old_components.as_deref(),
-                    &comp_data,
-                    &component_platform,
-                    &records,
-                    carrier_context,
-                )
-            })
-            .await?;
-            if refreshed_components.is_empty() {
-                println!("  Installed support assets unchanged");
-            } else {
-                println!(
-                    "  Refreshed installed support assets: {}",
-                    refreshed_components.join(", ")
-                );
-            }
-
-            // 12. Clear only changed capsule cache entries.
-            let cleared = evict_changed_capsule_cache(data_dir, &changed_capsules);
+            let cleared = changed_capsules.len();
             if cleared > 0 {
                 println!(
                     "  Cleared {} changed cached capsule(s): {}",
                     cleared,
                     changed_capsules.join(", ")
                 );
-            } else if old_components.is_some() {
+            } else {
                 println!("  Capsule cache unchanged");
             }
 
@@ -3917,6 +3935,9 @@ mod tests {
             (binary_cid, executable.to_vec()),
             (components_cid, components.to_vec()),
         ]);
+        // The staged updater uses the same CID source for support and release files.
+        let _ = crate::setup::release_closure_tests::transport::FILES
+            .try_with(|files| artifacts.extend(files.clone()));
         artifacts.extend(support);
         let fetch: FetchFn = Box::new(move |cid| {
             let bytes = artifacts
@@ -3941,27 +3962,24 @@ mod tests {
         .await
     }
 
-    #[cfg(unix)]
-    fn publish_installed_fixture(
-        data: &Path,
-        binary: &Path,
-        source: &TrustedSource,
+    fn fixture_release(
+        version: &str,
+        channel: &str,
+        binary_bytes: &[u8],
         components: &[u8],
-    ) {
+    ) -> Vec<u8> {
         use sha2::Digest;
-        use std::os::unix::fs::PermissionsExt;
-        let binary_bytes = std::fs::read(binary).unwrap();
         let descriptor = |bytes: &[u8]| {
             serde_json::json!({
                 "cid":raw_cid(bytes), "sha256":hex::encode(sha2::Sha256::digest(bytes)), "size":bytes.len()
             })
         };
-        let release = binding_envelope(
+        binding_envelope(
             crate::capsule_record::with_record_fields(
                 serde_json::json!({
-                    "schema":"elastos.release/v1", "version":source.installed_version, "channel":source.channel,
+                    "schema":"elastos.release/v1", "version":version, "channel":channel,
                     "platforms":{(detect_release_platform()):{
-                        "binary":descriptor(&binary_bytes), "components":descriptor(components)
+                        "binary":descriptor(binary_bytes), "components":descriptor(components)
                     }}
                 }),
                 crate::capsule_record::records_matching_components(
@@ -3970,6 +3988,22 @@ mod tests {
                 ),
             ),
             "elastos.release.v1",
+        )
+    }
+
+    #[cfg(unix)]
+    fn publish_installed_fixture(
+        data: &Path,
+        binary: &Path,
+        source: &TrustedSource,
+        components: &[u8],
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+        let release = fixture_release(
+            &source.installed_version,
+            &source.channel,
+            &std::fs::read(binary).unwrap(),
+            components,
         );
         let mut head = binding_head(&release);
         head["version"] = serde_json::json!(source.installed_version);
@@ -4649,7 +4683,10 @@ mod tests {
                 version,
                 false,
                 false,
-                vec![(catalogue_cid.clone(), catalogue.clone())],
+                vec![
+                    (catalogue_cid.clone(), catalogue.clone()),
+                    (raw_cid(&bundle), bundle.clone()),
+                ],
             )
             .await
             .unwrap();
@@ -6117,6 +6154,163 @@ mod tests {
             );
             assert!(!InstallTransaction::has_pending_recovery(&binary));
         }
+    }
+
+    #[tokio::test]
+    async fn normal_update_recovers_changed_support_offline() {
+        use crate::setup::release_closure_tests::transport::FILES;
+        use sha2::{Digest, Sha256};
+        let components = |provider: &[u8], archive: &[u8]| {
+            serde_json::to_vec(&serde_json::json!({
+                "schema":"elastos.components/v1", "capsules":{},
+                "profiles":{"home":{"components":["system","did-provider"]}},
+                "external":{
+                    "system":update_capsule_component("system", archive),
+                    "did-provider":{"platforms":{(crate::setup::detect_platform()):{
+                        "release_path":"did-provider", "install_path":"bin/did-provider",
+                        "cid":raw_cid(provider), "size":provider.len(),
+                        "checksum":format!("sha256:{:x}", Sha256::digest(provider))
+                    }}}
+                }
+            }))
+            .unwrap()
+        };
+        let old = update_capsule_archive("system", b"old support", serde_json::json!([]));
+        let new = update_capsule_archive("system", b"new support", serde_json::json!([]));
+        let previous = components(b"old provider", &old);
+        let next = components(b"new provider", &new);
+        let (_fixture, data, binary, _) = default_apply_fixture(EMPTY_COMPONENTS);
+        let served = std::collections::HashMap::from([
+            (raw_cid(&old), old),
+            (raw_cid(&new), new),
+            (raw_cid(b"old provider"), b"old provider".to_vec()),
+            (raw_cid(b"new provider"), b"new provider".to_vec()),
+        ]);
+        FILES
+            .scope(
+                served.clone(),
+                apply_signed_fixture_serving(
+                    &data,
+                    b"#!/bin/sh\nprintf 'elastos 2.0.2\\n'\n",
+                    &previous,
+                    ApplyMode::Normal,
+                    "2.0.2",
+                    false,
+                    false,
+                    served.clone().into_iter().collect(),
+                ),
+            )
+            .await
+            .unwrap();
+        let source = load_trusted_sources(&data)
+            .unwrap()
+            .default_source()
+            .unwrap()
+            .clone();
+        let provider = data.join("bin/did-provider");
+        let bundle = data.join("capsules/system");
+        let snapshot = || {
+            let mut files = release_files(&data, &binary);
+            for path in [
+                provider.clone(),
+                bundle.join("payload.bin"),
+                bundle.join("capsule.json"),
+                bundle.join(".elastos-cid"),
+                bundle.join(".elastos-artifact-sha256"),
+            ] {
+                files.push((path.clone(), std::fs::read(path).unwrap()));
+            }
+            files
+                .into_iter()
+                .map(|(path, bytes)| (path, Sha256::digest(bytes)))
+                .collect::<Vec<_>>()
+        };
+        let before = snapshot();
+        let executable = b"#!/bin/sh\nprintf 'elastos 3.0.0\\n'\n";
+        let release = fixture_release("3.0.0", "stable", executable, &next);
+        let cid = raw_cid(&release);
+        let mut payload = binding_head(&release);
+        payload["version"] = serde_json::json!("3.0.0");
+        let bytes = binding_envelope(payload, "elastos.release.head.v1");
+        let head =
+            verify_release_envelope(&bytes, "elastos.release.head.v1", &source.publisher_dids[0])
+                .unwrap();
+        let mut artifacts = served.clone();
+        artifacts.extend([
+            (cid.clone(), release),
+            (raw_cid(executable), executable.to_vec()),
+            (raw_cid(&next), next),
+        ]);
+        let fetch: FetchFn = Box::new(move |cid| {
+            let bytes = artifacts[&cid].clone();
+            Box::pin(async move { Ok(bytes) })
+        });
+        let auth = crate::auth::auth_state_path(&data).unwrap();
+        std::fs::create_dir_all(auth.parent().unwrap()).unwrap();
+        std::fs::write(auth, b"invalid owner state").unwrap();
+        let update = || {
+            FILES.scope(
+                served.clone(),
+                on_heap(|| {
+                    run_upgrade_from_head(
+                        &fetch,
+                        &head,
+                        &bytes,
+                        None,
+                        "3.0.0",
+                        &cid,
+                        None,
+                        "2.0.2",
+                        &source,
+                        &data,
+                        false,
+                        true,
+                        false,
+                        "fixture",
+                        crate::setup::FirstPartyCarrierContext::Setup,
+                        ApplyMode::Normal,
+                    )
+                }),
+            )
+        };
+        let error = update().await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("original release files restored"),
+            "{error:#}"
+        );
+        assert_eq!(snapshot(), before);
+        // Hold the host lock so the update yields after activation. Dropping
+        // the future leaves a committing journal for a fresh offline writer.
+        let host = crate::host_lock::acquire_host_process_lock(&data, "fixture", "online").unwrap();
+        let original = std::fs::File::open(&bundle).unwrap();
+        tokio::select! {
+            result = update() => panic!("expected a pending activation: {result:?}"),
+            () = async {
+                while std::fs::read(&binary).unwrap() != executable {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+        drop(host);
+        assert!(InstallTransaction::has_pending_recovery(&binary));
+        assert_eq!(std::fs::read(&provider).unwrap(), b"new provider");
+        assert_eq!(
+            std::fs::read(bundle.join("payload.bin")).unwrap(),
+            b"new support"
+        );
+        drop(fetch);
+        InstallTransaction::acquire(&data, &binary)
+            .unwrap()
+            .recover()
+            .unwrap();
+        assert_eq!(snapshot(), before);
+        // Activation moves the complete directory aside in one rename.
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(
+            original.metadata().unwrap().ino(),
+            std::fs::metadata(&bundle).unwrap().ino()
+        );
+        assert!(!InstallTransaction::has_pending_recovery(&binary));
     }
 
     #[cfg(unix)]

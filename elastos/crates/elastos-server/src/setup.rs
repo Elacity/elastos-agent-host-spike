@@ -4913,6 +4913,7 @@ pub(crate) async fn refresh_installed_components_for_update(
     .await
 }
 
+#[cfg(test)]
 pub(crate) async fn refresh_installed_components_for_update_in_context(
     data_dir: &Path,
     old_components: Option<&[u8]>,
