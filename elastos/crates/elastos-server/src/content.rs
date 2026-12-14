@@ -10639,6 +10639,84 @@ fn with_directory_object_manifest(
     Ok(Value::Array(files))
 }
 
+/// The CID `elastos capsule publish` prints for a component folder.
+///
+/// Publication collects the folder's files and adds `_elastos_object.json`.
+/// The folder on disk is unchanged. The name is the budgeted walk of that set.
+pub(crate) fn component_publication_cid(
+    folder: &Path,
+) -> Result<elastos_bundle_identity::LabCid, String> {
+    let mut paths = Vec::new();
+    crate::ipfs::collect_files_for_ipfs(folder, folder, &mut paths)
+        .map_err(|error| error.to_string())?;
+    if paths.is_empty() {
+        return Err(format!("no files found in {}", folder.display()));
+    }
+    let mut listed = Vec::with_capacity(paths.len());
+    let mut entries = Vec::with_capacity(paths.len().saturating_add(1));
+    for rel in paths {
+        let text = rel.to_string_lossy().replace('\\', "/");
+        if text == OBJECT_MANIFEST_PATH {
+            return Err(format!(
+                "{OBJECT_MANIFEST_PATH} is reserved for the content object manifest"
+            ));
+        }
+        let content = std::fs::read(folder.join(&rel)).map_err(|error| error.to_string())?;
+        listed.push(json!({
+            "path": text,
+            "data": base64::engine::general_purpose::STANDARD.encode(&content),
+        }));
+        entries.push(elastos_bundle_identity::BundleEntry {
+            path: text,
+            content,
+        });
+    }
+    let published =
+        with_directory_object_manifest(Value::Array(listed), "capsule", None, None, None)
+            .map_err(|error| error.to_string())?;
+    let manifest = published
+        .as_array()
+        .and_then(|files| {
+            files.iter().find(|file| {
+                file.get("path").and_then(|path| path.as_str()) == Some(OBJECT_MANIFEST_PATH)
+            })
+        })
+        .ok_or_else(|| "published directory has no object manifest".to_string())?;
+    let data = manifest
+        .get("data")
+        .and_then(|data| data.as_str())
+        .ok_or_else(|| "object manifest is missing data".to_string())?;
+    let content = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(|error| error.to_string())?;
+    entries.push(elastos_bundle_identity::BundleEntry {
+        path: OBJECT_MANIFEST_PATH.to_string(),
+        content,
+    });
+    let scratch = tempfile::tempdir().map_err(|error| error.to_string())?;
+    for entry in &entries {
+        if entry
+            .path
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+        {
+            return Err(format!(
+                "published file path leaves the folder: {}",
+                entry.path
+            ));
+        }
+        let path = scratch.path().join(&entry.path);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        std::fs::write(&path, &entry.content).map_err(|error| error.to_string())?;
+    }
+    let named = crate::stage_cmd::bundle_cid(scratch.path()).map_err(|error| error.to_string())?;
+    named
+        .parse::<elastos_bundle_identity::LabCid>()
+        .map_err(|error| error.to_string())
+}
+
 fn directory_object_manifest(
     files: &[Value],
     kind: &str,

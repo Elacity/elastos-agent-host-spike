@@ -72,13 +72,26 @@ pub async fn run_staged_folder_expected(
     expected_cid: Option<&LabCid>,
 ) -> Result<(CapsuleHandle, AcceptedSignature), BundleRefusal> {
     let cid = bundle_cid(folder)?;
-    if let Some(asked) = expected_cid.filter(|asked| cid != asked.to_string()) {
-        return Err(BundleRefusal::CidMismatch {
-            asked: asked.to_string(),
-            computed: cid,
-        });
+    if let Some(asked) = expected_cid {
+        let asked_text = asked.to_string();
+        // Publication prints the directory CID of these files plus
+        // `_elastos_object.json`. Materialization keeps the manifest and
+        // the entrypoint, so that printed CID is not this walk. The staged
+        // slot is still the walk CID.
+        if cid != asked_text && !publication_names_this_component(folder, asked) {
+            return Err(BundleRefusal::CidMismatch {
+                asked: asked_text,
+                computed: cid,
+            });
+        }
     }
     runtime.run_by_bundle(data_dir, &cid, args, None).await
+}
+
+fn publication_names_this_component(folder: &Path, asked: &LabCid) -> bool {
+    crate::content::component_publication_cid(folder)
+        .ok()
+        .is_some_and(|published| published == *asked)
 }
 
 /// Stage the bundle in `folder`, signed by the file at `signature`, into the

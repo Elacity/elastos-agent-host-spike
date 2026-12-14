@@ -548,6 +548,76 @@ async fn legacy_component_correctly_signed_cid_starts() {
     assert_eq!(refusal.code(), "bundle_cid_mismatch");
 }
 
+/// The CID printed after publication names the component files plus the
+/// `_elastos_object.json` publication adds. Materialization keeps only the
+/// manifest and the entrypoint, and `run --cid` of that printed CID still
+/// starts the staged component. A different CID, and the same CID after an
+/// entrypoint byte changes, are refused.
+#[tokio::test]
+async fn published_component_cid_starts_the_materialized_folder() {
+    let publisher = key(116);
+    let home = Home::trusting(&[&publisher]).await;
+    let folder = home.bundle("published", &manifest("published"), &quiet_component());
+    let component = bundle_cid(&folder).unwrap();
+    home.stage(&folder, &publisher).await;
+    let published = crate::content::component_publication_cid(&folder).unwrap();
+    assert_ne!(published.to_string(), component);
+
+    let materialized = folder.parent().unwrap().join("materialized-published");
+    fs::create_dir(&materialized).unwrap();
+    fs::copy(
+        folder.join("capsule.json"),
+        materialized.join("capsule.json"),
+    )
+    .unwrap();
+    fs::copy(folder.join(ENTRYPOINT), materialized.join(ENTRYPOINT)).unwrap();
+    assert_eq!(bundle_cid(&materialized).unwrap(), component);
+    assert_eq!(
+        crate::content::component_publication_cid(&materialized).unwrap(),
+        published
+    );
+
+    let (handle, _) = crate::stage_cmd::run_staged_folder_expected(
+        &home.runtime,
+        &home.data(),
+        &materialized,
+        Vec::new(),
+        Some(&published),
+    )
+    .await
+    .unwrap();
+    assert_eq!(handle.manifest.name, "published");
+
+    let mut other = quiet_component();
+    other.push(1);
+    let changed = home.bundle("changed-pub", &manifest("changed-pub"), &other);
+    let wrong = crate::content::component_publication_cid(&changed).unwrap();
+    let refusal = crate::stage_cmd::run_staged_folder_expected(
+        &home.runtime,
+        &home.data(),
+        &materialized,
+        Vec::new(),
+        Some(&wrong),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refusal.code(), "bundle_cid_mismatch");
+
+    let mut bytes = fs::read(materialized.join(ENTRYPOINT)).unwrap();
+    bytes[0] ^= 0xff;
+    fs::write(materialized.join(ENTRYPOINT), bytes).unwrap();
+    let refusal = crate::stage_cmd::run_staged_folder_expected(
+        &home.runtime,
+        &home.data(),
+        &materialized,
+        Vec::new(),
+        Some(&published),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refusal.code(), "bundle_cid_mismatch");
+}
+
 /// The bus fixture component: it calls the bridge once when it runs for
 /// `PERSON`, and ends in an error when that call is refused.
 fn calling_component() -> Vec<u8> {

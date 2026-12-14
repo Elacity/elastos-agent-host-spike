@@ -11,6 +11,24 @@ use elastos_crosvm::{CrosvmConfig, CrosvmProvider};
 use elastos_runtime::capsule::check_entrypoint_file;
 use elastos_runtime::{bootstrap, session};
 
+/// A shell that fails verification is skipped. Plain `elastos serve` keeps
+/// serving. A missing binary is not a verification failure; the caller logs
+/// that separately.
+fn skip_unverified_shell(
+    verified: anyhow::Result<elastos_server::setup::verified_executable::VerifiedExecutable>,
+) -> Option<elastos_server::setup::verified_executable::VerifiedExecutable> {
+    match verified {
+        Ok(prepared) => Some(prepared),
+        Err(error) => {
+            tracing::warn!(
+                "Skipping shell capsule due to verification failure: {}",
+                error
+            );
+            None
+        }
+    }
+}
+
 #[rustfmt::skip]
 fn refuse_bounded_v2(manifest: &elastos_common::CapsuleManifest) -> anyhow::Result<()> {
     if manifest.bus_contract.as_deref() == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT) { anyhow::bail!(crate::runtime::BOUNDED_V2_REFUSAL); } Ok(())
@@ -389,9 +407,11 @@ pub async fn run_serve(
         return crate::serve_web_capsule(runtime, folders, &addr, false, None).await;
     }
 
-    let shell = crate::find_installed_provider_binary("shell")
-        .map(|path| crate::setup::verify_installed_component_start(&data_dir, "shell", &path))
-        .transpose()?;
+    let shell_binary = crate::find_installed_provider_binary("shell");
+    let shell = shell_binary
+        .as_ref()
+        .map(|path| crate::setup::verify_installed_component_start(&data_dir, "shell", path))
+        .and_then(skip_unverified_shell);
     let infra = crate::setup_server_infrastructure(&runtime).await?;
     let collaboration_context = infra.collaboration_context.clone();
     let mut collaboration_service = infra.collaboration_service;
@@ -450,7 +470,9 @@ pub async fn run_serve(
             }
         }
     } else {
-        tracing::info!("Shell capsule not found, skipping spawn");
+        if shell_binary.is_none() {
+            tracing::info!("Shell capsule not found, skipping spawn");
+        }
         None
     };
 
@@ -695,6 +717,49 @@ fn current_binary_sha256() -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_serve_skips_an_optional_shell_whose_verification_fails() {
+        let run_serve = include_str!("serve_cmd.rs")
+            .split_once("pub async fn run_serve(")
+            .unwrap()
+            .1
+            .split_once("\npub(crate) fn ")
+            .unwrap()
+            .0;
+        let shell = run_serve
+            .find("find_installed_provider_binary(\"shell\")")
+            .expect("plain serve looks up the shell");
+        let after_shell = &run_serve[shell..];
+        let between = &after_shell[..after_shell
+            .find("setup_server_infrastructure")
+            .expect("plain serve still starts")];
+        assert!(between.contains("verify_installed_component_start("));
+        assert!(between.contains("and_then(skip_unverified_shell)"));
+        assert!(!between.contains(".transpose()") && !between.contains('?'));
+
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path();
+        let binary = data.join("shell");
+        std::fs::write(&binary, b"not a release binary").unwrap();
+        let verified =
+            elastos_server::setup::verify_installed_component_start(data, "shell", &binary);
+        assert!(verified.is_err(), "an untrusted shell does not verify");
+        assert!(
+            skip_unverified_shell(verified).is_none(),
+            "verification failure must skip the shell and keep serving"
+        );
+
+        #[cfg(unix)]
+        {
+            std::fs::write(data.join("config.toml"), "dev_mode = true\n").unwrap();
+            let verified =
+                elastos_server::setup::verify_installed_component_start(data, "shell", &binary)
+                    .expect("dev_mode starts the source shell unchecked");
+            assert!(skip_unverified_shell(Ok(verified)).is_some());
+        }
+    }
+
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use axum::{middleware as axum_middleware, routing::post, Router};
