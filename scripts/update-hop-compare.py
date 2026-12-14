@@ -1394,6 +1394,7 @@ CLI_WEB_CAPSULES = ("home", "home-gui", "system", "library")
 CLI_PROTECTED_PROVIDERS = ("protected-content-protect-provider", "protected-content-decrypt-provider")
 # The installed Home must start its confined DID helper on each release host.
 CLI_DID_SETUP = ("did-provider",)
+CLI_DOCUMENT_SHA256 = hashlib.sha256(b"My Home upgrade document.\n").hexdigest()
 CLI_DATA_PROVIDERS = ("object-provider", "wallet-provider")
 CLI_NATIVE_SETUP = ("ipfs-provider", "kubo", "localhost-provider", *CLI_DATA_PROVIDERS, *CLI_DID_SETUP, *CLI_PROTECTED_PROVIDERS)
 CLI_SETUP_COMPONENTS = (*CLI_WEB_CAPSULES, *CLI_NATIVE_SETUP)
@@ -1624,16 +1625,17 @@ def cli_admit_setup(root, manifest):
                  and selected.get("size") == binding["bytes"], "signed setup artifact binding differs")
             need(manifest["files"].get(manifest["holder"]["content"].get(binding["cid"]), {}).get("sha256") == binding["sha256"],
                  "setup holder artifact is missing")
-            if artifact.endswith(".tar.gz"):
+            if name in CLI_WEB_CAPSULES:
+                entry = cli_capsule_entries(root, manifest, components)[name]
                 need(cli_path(root, relative).read_bytes() == cli_home_archive(root, manifest, mapping, name),
                      "Home setup archive differs from qualified bytes")
-                if name in providers:
-                    need(selected["extract_path"] == name and target + "/capsule.json" in mapping, "provider metadata differs")
-                    continue
-                entry = cli_capsule_entries(root, manifest, components)[name]
                 need(selected.get("extract_path") == name
                      and entry["cid"] == binding["cid"] and entry["sha256"] == "sha256:" + binding["sha256"]
                      and entry["size"] == binding["bytes"], "Home setup package identity differs")
+            elif artifact.endswith(".tar.gz"):
+                need(selected["extract_path"] == name and target + "/capsule.json" in mapping
+                     and cli_path(root, relative).read_bytes() == cli_home_archive(root, manifest, mapping, name),
+                     "provider metadata differs")
             else:
                 need(relative == mapping[target] and binding["mode"] & 0o111
                      and not selected.get("extract_path"), "native setup artifact differs from output inventory")
@@ -3647,14 +3649,11 @@ def cli_port_released(value):
             need(probe.connect_ex(address) != 0, "initial Home listener survives shutdown")
 
 
-CLI_DOCUMENT_SHA256 = hashlib.sha256(b"My Home upgrade document.\n").hexdigest()
-
-
 def cli_check_sentinels(manifest, directory):
     for name in ("config/fixture.json", "state/sentinel", "capsules/sentinel/data"):
         path = cli_path(directory, name)
         source = manifest["consumer"]["files"].get(name)
-        need(path.is_file() and source in manifest["files"] and digest(path) == manifest["files"][source]["sha256"],
+        need(path.is_file() and digest(path) == manifest["files"].get(source, {}).get("sha256"),
              "Home lost or changed " + name)
 
 
@@ -3679,19 +3678,31 @@ def cli_check_user_data(proof, stages):
          and written["revision"] == proof["undo"]["revision"], "Home preference revision changed")
 
 
-def cli_interrupt_update(process, directory, manifest, stop):
-    """Interrupt the approved request during staging, while the old Home still owns its files."""
+def cli_interrupt_update(process, directory, manifest, stop, existing=()):
+    # v2.0.2 setup.rs stages downloaded support in tempdir_in(data_dir) before the install journal.
     deadline = time.monotonic() + 210
+    support = cli_setup_files(manifest)
     while process.poll() is None and time.monotonic() < deadline:
         status = cli_private_json(directory / "update-controller/status.json")
-        if status["phase"] != "ready":
-            need(status["controller_pid"] == process.pid and status["phase"] in ("staging", "downloading", "verifying")
+        phase = status["phase"]
+        if phase != "ready":
+            need(status["controller_pid"] == process.pid and phase in ("staging", "downloading", "verifying")
                  and status["current_version"] == manifest["old"]["version"] and status["id"]
                  and status["new_version"] == manifest["new"]["version"], "missed the approved pre-cutover update")
-            need(stop() == 0, "Home did not stop during staging")
-            return status["id"]
+        if phase in ("downloading", "verifying"):
+            for stage in set(directory.glob(".tmp*")).difference(existing):
+                if stage.is_symlink() or not stage.is_dir():
+                    continue
+                for target, source in support.items():
+                    path = stage / target
+                    if path.is_file() and not path.is_symlink() and digest(path) == manifest["files"][source]["sha256"]:
+                        need(stop() == 0, "Home did not stop during staging")
+                        stopped = cli_private_json(directory / "update-controller/status.json")
+                        need(stopped["controller_pid"] == process.pid and stopped["id"] == status["id"]
+                             and stopped["phase"] in ("downloading", "verifying"), "interruption missed support staging")
+                        return status["id"], stage, stopped["phase"], target
         time.sleep(.05)
-    raise ValueError("System did not start staging the approved update")
+    raise ValueError("System did not stage candidate support")
 
 
 def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None, root=None, recover=None):
@@ -3782,11 +3793,16 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
         return ready
 
     user_data = {}
+    existing = set(directory.glob(".tmp*"))
 
     def recover_home():
-        request = recover(process, directory, manifest, stop)
+        request, stage, phase, target = recover(process, directory, manifest, stop, existing)
+        need(digest(binary) == before["binary"], "interruption missed cutover")
         released()
         ready = start("rollback-home-start", "old", request)
+        need(not stage.exists() and not (directory / "update-controller/active-request.json").exists()
+             and not any(binary.parent.glob(".elastos.update-*")), "Home retained interrupted update files")
+        evidence["interruption"] = proof["interruption"] = {"phase": phase, "staged": target, "cleaned": True}
         need(ready["generation"] != proof["generation"] and cli_home_snapshot(manifest, home_path) == before,
              "pre-cutover recovery changed the installation or data")
         cli_verify_setup_support(root, cli_support_view(manifest, "old"), home_path)
@@ -3802,7 +3818,6 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
         written = cli_path(directory, "state/written-after-update")
         written.write_text(os.urandom(16).hex() + "\n")
         written.chmod(0o600)
-        # Extend the original snapshot only by the file we just wrote.
         before["preserved"]["data"]["state"]["written-after-update"] = digest(written)
         need(stop() == 0, "Home did not stop cleanly before Undo")
         released()
@@ -4477,6 +4492,9 @@ def cli_check_result(result, platform):
          and published.get("to") == result["new"]["version"],
          "the published release's System did not install the release with changed support")
     stages, next_version = home["system"]["stages"], cli_advance_version(target)
+    interruption = home.get("interruption", {})
+    need(interruption.get("phase") in ("downloading", "verifying") and interruption.get("cleaned") is True
+         and str(interruption.get("staged")).startswith(CLI_RELEASE_SUPPORT), "missing support staging and recovery proof")
     retry = stages.get("retry-offer", {})
     need(retry.get("current_version") == previous["version"] and retry.get("new_version") == target,
          "the recovered Home did not offer the same upgrade")

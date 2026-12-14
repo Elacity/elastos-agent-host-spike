@@ -4393,8 +4393,7 @@ async function launchSystem(page, homeToken, passkey) {
 }
 
 // #region system-update-journey
-// /api/localhost/ serves public storage. Library owns access to the signed-in
-// person's protected localhost:// Documents, including encryption on write.
+// Library writes the signed-in person's encrypted localhost:// Documents.
 async function checkUpdateDocument(page, root, create) {
   const frame = await openDesktopAppWindow(page, "library");
   const content = "My Home upgrade document.\n";
@@ -4471,14 +4470,15 @@ async function checkSystemUpdate(page, passkey) {
     // Home asks the virtual authenticator for the owner's step-up proof.
     await frame.locator("#runtime-update-apply").evaluate((button) => button.click());
   };
+  let same_passkey, same_principal, binding, root, preference;
   const sameAccount = async (message) => {
     const refreshed = await refreshCurrentHomeToken(page);
     assert(refreshed.ok && refreshed.homeToken, message, { status: refreshed.status });
     const current = await currentPasskey(page, refreshed.homeToken);
-    const same_passkey = Boolean(passkey.proof_binding_id) && current?.proof_binding_id === passkey.proof_binding_id;
-    const same_principal = Boolean(passkey.principal_id) && current?.principal_id === passkey.principal_id;
+    same_passkey = Boolean(passkey.proof_binding_id) && current?.proof_binding_id === passkey.proof_binding_id;
+    same_principal = Boolean(passkey.principal_id) && current?.principal_id === passkey.principal_id;
     assert(same_passkey && same_principal, "Home changed account: " + message);
-    return { token: refreshed.homeToken, same_passkey, same_principal };
+    return refreshed.homeToken;
   };
   // The runner stopped Home, changed the installed release and started Home again:
   // open Home again, as a person does, and find the same account.
@@ -4494,32 +4494,28 @@ async function checkSystemUpdate(page, passkey) {
     assert(signed, message);
     return sameAccount(message);
   };
-  let binding, root, preference;
-  const storePreference = async (token, theme) => {
-    const stored = await browserApi(page, token, "/api/apps/home/appearance/preferences",
-      { method: "POST", body: { theme } });
-    const revision = stored.body?.revision;
-    assert(stored.ok && stored.body?.theme === theme && Number.isSafeInteger(revision)
-      && revision > (preference?.revision ?? 0), "Home did not save the account preference");
-    preference = { theme, revision };
-  };
-  const checkData = async (name, { token, same_passkey, same_principal }) => {
+  const checkData = async (name, token) => {
     const initial = name === "before";
     let root_encrypted, recovery_binding_matches;
-    if (initial) await storePreference(token, "auto");
+    if (initial) {
+      const saved = await browserApi(page, token, "/api/apps/home/appearance/preferences",
+        { method: "POST", body: { theme: "auto" } });
+      const revision = saved.body?.revision;
+      assert(saved.ok && saved.body?.theme === "auto" && Number.isSafeInteger(revision)
+        && revision > 0, "Preference write failed");
+      preference = { theme: "auto", revision };
+    }
     const summary = await browserApi(page, token, "/api/apps/home/summary");
     const appearance = summary.body?.appearance;
     assert(summary.ok && appearance?.theme === preference.theme && appearance.revision === preference.revision,
       `Home lost the saved preference at ${name}`);
     // Check protection before another export can create or repair it.
     const protectedRoot = async () => {
-      const status = await browserApi(page, token, "/api/auth/recovery/status");
-      const info = status.body;
+      const { ok, body: info } = await browserApi(page, token, "/api/auth/recovery/status");
       root_encrypted = info?.root_encrypted;
-      assert(status.ok && info?.principal_id === passkey.principal_id && info.localhost_root === root
-        && info.protection_configured === true && root_encrypted === true
-        && info.recovery_configured === true && info.recovery_download_available === true,
-      `Home lost protected storage at ${name}`);
+      assert(ok && info?.principal_id === passkey.principal_id && info.localhost_root === root
+        && info.protection_configured === true && root_encrypted === true && info.recovery_configured === true
+        && info.recovery_download_available === true, `Home lost protected storage at ${name}`);
     };
     if (!initial) await protectedRoot();
     const system = await openDesktopAppWindow(page, "system");
@@ -4535,6 +4531,7 @@ async function checkSystemUpdate(page, passkey) {
     shownFrame = null;
     record("data-" + name, { ...preference, localhost_file_sha256: sha, same_passkey,
       same_principal, recovery_binding_matches, root_encrypted });
+    return summary;
   };
   await checkData("before", await sameAccount("Home lost the new passkey"));
   const upToDateCurrent = await reach("up-to-date", upToDate(SYSTEM_UPDATE_CURRENT), "System did not report Home up to date");
@@ -4543,7 +4540,6 @@ async function checkSystemUpdate(page, passkey) {
   await reach("new-offer", offered("new", SYSTEM_UPDATE_CURRENT, SYSTEM_UPDATE_NEW),
     "System did not offer the new release");
   await approve();
-  // A pre-cutover recovery runner signals the restored old Home before retrying.
   if (process.env.HOME_VIRTUAL_AUTH_UPDATE_ROLLBACK === "1") {
     await checkData("rollback", await reopen("rollback", "Home did not reopen after recovery"));
     await reach("retry-offer", offered("new", SYSTEM_UPDATE_CURRENT, SYSTEM_UPDATE_NEW),
@@ -4584,12 +4580,19 @@ async function checkSystemUpdate(page, passkey) {
   const nextUpdated = await reach("next-updated", updatedTo(SYSTEM_UPDATE_NEXT), "System did not reconnect on the next version");
   // Home reconnected by itself: no navigation, and the same account is signed in.
   await waitForSignedHome(page, 60_000);
-  const account = await sameAccount("Home session did not survive the System update");
-  await checkData("next", account);
-  await storePreference(account.token, "light");
-  record("post-update-item", preference);
-  await checkData("undo", await reopen("undo", "Home did not sign in again after the signed rollback"));
-  const undone = { ...preference, same_account: true };
+  const token = await sameAccount("Home session did not survive the System update");
+  await checkData("next", token);
+  const stored = await browserApi(page, token, "/api/apps/home/appearance/preferences",
+    { method: "POST", body: { theme: "light" } });
+  assert(stored.ok && stored.body?.theme === "light", "Home did not store the account preference", stored);
+  assert(Number.isSafeInteger(stored.body.revision) && stored.body.revision > preference.revision, "Preference revision did not advance");
+  preference = { theme: "light", revision: stored.body.revision };
+  record("post-update-item", { theme: stored.body.theme, revision: stored.body.revision });
+  // The runner undoes the update with `elastos update --rollback-to` and starts Home on the
+  // first release with signed records. The account and the new preference remain.
+  const after = await checkData("undo", await reopen("undo", "Home did not sign in again after the signed rollback"));
+  assert(after.ok && after.body?.appearance?.theme === "light", "Undo lost the account preference", after);
+  const undone = { theme: after.body.appearance.theme, revision: after.body.appearance.revision, same_account: true };
   record("undone", undone);
   return { up_to_date: upToDateCurrent, updated, tampered, refused, installer_required: installerRequired,
     next_offer: nextOffer, next_updated: nextUpdated, undone, same_account: true };

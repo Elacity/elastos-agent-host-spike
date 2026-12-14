@@ -2040,9 +2040,24 @@ class CliFixtureTests(unittest.TestCase):
              patch.object(observer, "cli_home_response", side_effect=response), patch.object(observer, "lock_state", return_value="held"):
             proof = observer.cli_observe_initial_home(manager, self.manifest, home, process, status)
             approved = dict(status, id="approved", new_version=self.manifest["new"]["version"])
-            for phase in ("staging", "downloading", "verifying"):
-                with patch.object(observer, "cli_private_json", side_effect=[status, dict(approved, phase=phase)]):
-                    self.assertEqual(observer.cli_interrupt_update(process, directory, self.manifest, lambda: 0), approved["id"])
+            stage = directory / ".tmpfixture"
+            for phase in ("downloading", "verifying"):
+                def updates():
+                    yield from (status, dict(approved, phase="staging"), dict(approved, phase=phase))
+                    (stage / "bin").mkdir(parents=True)
+                    (stage / "bin/ipfs-provider").write_bytes(b"incomplete")
+                    yield dict(approved, phase=phase)
+                    shutil.copyfile(directory / "bin/ipfs-provider", stage / "bin/ipfs-provider")
+                    yield from [dict(approved, phase=phase)] * 2
+                with patch.object(observer, "cli_private_json", side_effect=updates()), patch.object(observer.time, "sleep"):
+                    stop = unittest.mock.Mock(return_value=0)
+                    result = observer.cli_interrupt_update(process, directory, self.manifest, stop)
+                    stop.assert_called_once_with()
+                    self.assertTrue((stage / "bin/ipfs-provider").is_file(), "stopped before support staging")
+                    self.assertEqual(result, ("approved", stage, phase, "bin/ipfs-provider"))
+                shutil.rmtree(stage)
+            with patch.object(observer, "cli_private_json", return_value=dict(approved, phase="restarting")), self.assertRaises(ValueError):
+                observer.cli_interrupt_update(process, directory, self.manifest, lambda: 0)
             restored = dict(approved, phase="restored")
             with self.assertRaises(ValueError):
                 observer.cli_observe_initial_home(manager, self.manifest, home, process, restored)
@@ -3112,6 +3127,7 @@ class CliFixtureTests(unittest.TestCase):
                 "previous_release": {"version": pinned},
                 "paths": {"m1-install": {"checks": {**refusals, "initial-home": {
                     "user_data_zero_loss": data,
+                    "interruption": {"phase": "downloading", "staged": "bin/wallet-provider", "cleaned": True},
                     "system": {"did_provider_started": True, "provider_warnings": {"new": []},
                                "published_system": {"phase": "updated", "from": pinned, "to": new},
                                "installer_required": {"phase": "failed", "home_kept": True, "support_unchanged": True},
@@ -3154,22 +3170,18 @@ class CliFixtureTests(unittest.TestCase):
         home["user_data_zero_loss"] = dict(proof, localhost_file_sha256_matches=False)
         refused("file changed")
         home["user_data_zero_loss"] = proof
-        with patch.dict(stages), patch.dict(proof):
-            del stages["retry-offer"]
-            refused("missing retry")
-            del proof["rollback"]
-            refused("skipped recovery")
+        for obj, key in [(stages, "retry-offer"), (home, "interruption"), *((proof, k) for k in proof)]:
+            with patch.dict(obj):
+                del obj[key]
+                refused(key)
         self.assertEqual(observer.cli_check_result(result, "x86_64-linux")["status"], "passed")
         for stage in ("before", "rollback", "cutover", "next", "undo"):
-            row = proof.pop(stage)
-            refused(stage)
-            for field in row:
+            for field in proof[stage]:
                 value = {"theme": "dark", "revision": 3, "localhost_file_sha256": "b" * 64}.get(field, False)
-                proof[stage] = dict(row, **{field: value})
-                refused((stage, field))
-            proof[stage] = row
+                with patch.dict(proof[stage], {field: value}):
+                    refused((stage, field))
 
-    def test_system_reads_the_original_document_after_each_restart(self):
+    def test_v202_controller_can_stage_candidate_provider_metadata(self):
         root, manifest = self.assert_generated_signed_fixture(target_version="3.0.0")
         for release in ("old", "new"):
             registry = observer.cli_json(root / manifest["publications"][release]["components"])
@@ -3179,8 +3191,13 @@ class CliFixtureTests(unittest.TestCase):
             self.assertIn("capsule_metadata", registry["external"][name])
             info = registry["external"][name]["capsule_metadata"]["platforms"]["darwin-arm64"]
             with observer.tarfile.open(root / manifest["setup"]["artifacts"][info["release_path"]]) as archive:
-                self.assertEqual(archive.extractfile(name + "/capsule.json").read(),
-                                 (Path(__file__).resolve().parents[1] / "capsules" / name / "capsule.json").read_bytes())
+                raw = archive.extractfile(name + "/capsule.json").read()
+                self.assertEqual(raw, (Path(__file__).resolve().parents[1] / "capsules" / name / "capsule.json").read_bytes())
+                # v2.0.2 setup.rs:2017,4183 parses ProviderAuthority (manifest.rs:955) before transaction.prepare.
+                self.assertEqual(set(json.loads(raw)["authority"]), {"reason", "capabilities", "audit_events"},
+                                 f"v2.0.2 rejects {name} authority before cutover")
+
+    def test_system_reads_the_original_document_after_each_restart(self):
         source = Path(__file__).with_name("home-passkey-virtual-auth-smoke.mjs").read_text()
         functions, = re.findall(r"// #region system-update-journey(.*?)// #endregion system-update-journey", source, re.S)
         script = r"""
@@ -3223,8 +3240,7 @@ async function checkSystemRecoveryExport(_, frame, user, bind) {
 async function fetch(path, options) {
   assert.equal(new URL(path, "http://localhost").searchParams.get("uri"), root + "/Documents/upgrade.txt");
   if (options.method === "PUT") {
-    doc = options.body;
-    writes++;
+    [doc, writes] = [options.body, writes + 1];
     return Response.json({status: "ok"});
   }
   assert(path.startsWith("/api/provider/object/download/raw?"));
@@ -3245,17 +3261,13 @@ for (corrupt of [null, 0, 2, 3, 4, 5, ...Object.keys(failures)]) {
   if (corrupt) await assert.rejects(run, failures[corrupt] ?? /document changed/);
   else {
     await run;
-    assert.equal(reads, retry ? 5 : 4);
-    assert.equal(writes, 1);
-    assert.equal("rollback" in rows, retry);
+    assert.deepEqual([reads, writes, "rollback" in rows], [retry ? 5 : 4, 1, retry]);
     if (retry) console.log(JSON.stringify(rows));
   }
 }
 """
-        run = subprocess.run(["node", "--input-type=module"], input=functions + script, text=True,
-                             capture_output=True, timeout=10)
-        self.assertEqual(run.returncode, 0, run.stderr)
-        rows = json.loads(run.stdout)
+        rows = json.loads(subprocess.check_output(
+            ["node", "--input-type=module"], input=functions + script, text=True, timeout=10))
         self.assertIn("rollback", rows)
         home = self.hop_result()["paths"]["m1-install"]["checks"]["initial-home"]
         proof = {k: dict(v, sentinels_match=True) for k, v in rows.items()} | {"localhost_file_sha256_matches": True}
