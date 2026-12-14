@@ -9016,7 +9016,6 @@ async fn carrier_use_preserves_config_until_readmission() -> anyhow::Result<()> 
         select,
         CarrierCommand::{Install, Use},
     };
-    use elastos_runtime::provider::ProviderError;
     let publisher = key(219);
     let home = Home::trusting(&[&publisher]).await;
     let data = home.data();
@@ -9054,11 +9053,56 @@ async fn carrier_use_preserves_config_until_readmission() -> anyhow::Result<()> 
     fs::write(&config, &trusted)?;
     assert!(matches!(
         select(&data, Use { cid: cid.clone() }).await,
-        Err(ProviderError::Unavailable(_))
+        Err(refused) if !refused.to_string().contains("peer unavailable")
     ));
     assert_eq!(fs::read(&config)?, trusted.as_bytes());
     fs::write(signature, signed(&cid, &publisher))?;
     select(&data, Use { cid: cid.clone() }).await?;
-    assert_eq!(crate::carrier_module::configured(&data)?, Some(cid));
+    assert_eq!(crate::carrier_module::configured(&data)?, Some(cid.clone()));
+    let registry = Arc::new(ProviderRegistry::new());
+    let error = crate::provider_install::start_approved_provider_bundle(
+        &home.runtime,
+        &registry,
+        &data,
+        &cid,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("carrier is not a bundle provider"),
+        "{error}"
+    );
+    assert!(registry.schemes().await.is_empty());
+    assert!(!elastos_runtime::provider::provider_scheme_interned(
+        "carrier"
+    ));
+    #[cfg(target_os = "linux")]
+    crate::carrier_module::prove_staged_slot_private_copy(&data, &cid).await?;
     Ok(())
+}
+
+#[test]
+fn carrier_select_locks_before_admit_and_copies() {
+    let source = include_str!("carrier_module.rs");
+    let select = source.split("pub async fn select(").nth(1).unwrap();
+    let lock = select.find("lock_lifecycle(").unwrap();
+    let admit = select.find("admit(").unwrap();
+    assert!(select[lock..admit].contains("admission_runtime("));
+    let body = source.split("async fn admit(").nth(1).unwrap();
+    assert!(body.contains("require_private_copy()"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn carrier_install_of_root_does_not_ask_for_out() {
+    use crate::carrier_module::{select, CarrierCommand::Install};
+    let error = select(Path::new("unused"), Install { dir: "/".into() })
+        .await
+        .unwrap_err();
+    let text = error.to_string();
+    assert!(!text.contains("--out"), "{text}");
+    assert!(!text.contains("peer unavailable"), "{text}");
+    assert!(text.contains("parent") || text.contains("name"), "{text}");
 }

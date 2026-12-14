@@ -501,7 +501,7 @@ enum Commands {
         out: Option<PathBuf>,
     },
 
-    /// Select a signed Carrier module for the next Runtime start on Unix
+    /// Verify a signed Carrier and save the owner's choice on Unix
     Carrier {
         #[command(subcommand)]
         command: elastos_server::carrier_module::CarrierCommand,
@@ -1657,7 +1657,9 @@ async fn run() -> anyhow::Result<()> {
 
         Commands::Carrier { command } => {
             let cid = elastos_server::carrier_module::select(&default_data_dir(), command).await?;
-            println!("Carrier {cid} selected. Restart Home to use it. The module chooses its own listener and ignores carrier_bind_addr. Community and Chat will be off. Standalone provider hosts require the built-in Carrier.");
+            println!(
+                "Carrier {cid} verified and saved as carrier_module. Home keeps the built-in Carrier."
+            );
         }
 
         Commands::StageBundle {

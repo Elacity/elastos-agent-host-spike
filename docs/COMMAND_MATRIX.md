@@ -39,19 +39,9 @@ it when it starts. A command must not silently start a competing host.
 | `elastos capsule <name>` with `--lifecycle interactive` or `--interactive` | Managed user lane | Reuses an active operator, managed Home, or managed Chat runtime recorded for the same data home. If none is recorded, it starts the managed Home runtime. Either option selects the interactive runtime path; `--interactive` also sets the capsule launch flag. |
 | `elastos capsule <name>` without an interactive option, Component | Operator lane | Resolves and installs through the operator runtime, then executes the Component locally with Runtime Bus authorization and waits for it. |
 | `elastos capsule <name>` without an interactive option, other supported types | Operator lane | Resolves, installs, launches, and waits through the operator supervisor. |
-| `elastos carrier install <dir>`, `elastos carrier use <cid>` | Self-contained | On Unix, `install` stages a signed Carrier folder with its adjacent `<dir>.sig.json` file. `use` selects a staged bundle. Both verify the bundle before saving `carrier_module`. Restart Home to apply the choice. |
+| `elastos carrier install <dir>`, `elastos carrier use <cid>` | Self-contained | On Unix, `install` stages a signed Carrier folder with its adjacent `<dir>.sig.json` file. `use` names a staged bundle. Both verify the bundle before saving `carrier_module`. Saving the choice does not start the module, and an approved `elastos://carrier/*` grant does not start that bundle as a generic provider. |
 | `elastos serve` | Service | Starts the operator runtime and writes operator runtime coordinates. `--capsule` and `--cid` add an initial capsule launch. |
 | `elastos gateway` | Service | Starts the direct gateway host. It does not reuse `elastos serve`; it fails if another host owns the same home. `--public` also starts the public tunnel path. |
-
-### Carrier ownership
-
-Runtime starts the selected module and keeps its peer identity stable for that
-Home and bundle CID. A different bundle gets a different identity. Select a
-Carrier with `carrier use`, even if the provider already has approval.
-The module chooses its listener and ignores `carrier_bind_addr`.
-
-Community, Chat and standalone provider hosts require the built-in Carrier.
-To restore it, remove `carrier_module` from Home's `config.toml` and restart Home.
 
 ## Local administration and release
 
