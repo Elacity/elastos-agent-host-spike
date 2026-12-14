@@ -2645,6 +2645,21 @@ fn consumed_request_completion_preserves_a_different_request_identity() {
     controller.finish_request().unwrap();
 }
 
+#[test]
+fn prepared_update_hands_off_only_with_a_consumed_request() {
+    let fixture = PrivateFixture::new();
+    publish_retained_receipt(&fixture);
+    drop(prepare_host_fence_release(&fixture, &fixture.binary, false));
+    let handoff = || restart_recovery_handoff(&fixture.data, &fixture.binary);
+    assert!(handoff().unwrap().is_none());
+    let hint =
+        crate::install_transaction::refuse_pending_home_start(&fixture.data, &fixture.binary)
+            .unwrap_err();
+    assert!(hint.to_string().contains("elastos update"));
+    write_private(&fixture.directory.join(ACTIVE_REQUEST), &choice_fixture().1).unwrap();
+    assert!(handoff().unwrap().is_some());
+}
+
 #[tokio::test]
 async fn pre_restart_reconciliation_retires_only_consumed_request_after_both_locks_are_available() {
     use crate::install_transaction::ReleaseFile;
@@ -3732,7 +3747,7 @@ struct RealRestartOwner {
     candidate_process: Option<(u32, Option<String>)>,
     candidate_exit: Option<std::process::ExitStatus>,
     candidate_phase: Option<RestartPhase>,
-    interrupt_after_ready: Option<RestartPhase>,
+    interrupt_at: Option<RestartPhase>,
 }
 
 impl crate::update::RestartOwner for RealRestartOwner {
@@ -3759,7 +3774,13 @@ impl crate::update::RestartOwner for RealRestartOwner {
             )
             .unwrap();
         }
-        crate::update::RestartOwner::stop(&mut self.controller)
+        Box::pin(async move {
+            crate::update::RestartOwner::stop(&mut self.controller).await?;
+            if self.interrupt_at == Some(RestartPhase::CandidatePending) {
+                bail!("fixture stopped before activation");
+            }
+            Ok(())
+        })
     }
 
     fn start<'a>(
@@ -3792,7 +3813,7 @@ impl crate::update::RestartOwner for RealRestartOwner {
             } else {
                 RestartPhase::PreviousReady
             };
-            if result.is_ok() && self.interrupt_after_ready == Some(ready_phase) {
+            if result.is_ok() && self.interrupt_at == Some(ready_phase) {
                 crate::update::finish_ready_restart(transaction)?;
                 panic!("fixture lost its controller at {ready_phase:?}");
             }
@@ -3960,6 +3981,25 @@ async fn restart_scenario_with_no_open(
     candidate_budget: Option<Duration>,
     no_open: bool,
 ) -> RestartScenario {
+    versioned_restart_scenario(
+        _heavy,
+        candidate,
+        previous_delay,
+        candidate_budget,
+        no_open,
+        ("0.7.0", "0.7.1"),
+    )
+    .await
+}
+
+async fn versioned_restart_scenario(
+    _heavy: &crate::test_support::HeavyTestPermit,
+    candidate: impl FnOnce(&PrivateFixture) -> String,
+    previous_delay: u64,
+    candidate_budget: Option<Duration>,
+    no_open: bool,
+    (current, next): (&str, &str),
+) -> RestartScenario {
     let fixture = PrivateFixture::new();
     let interpreter = fixture.data.join("previous-interpreter");
     symlink("/bin/sh", &interpreter).unwrap();
@@ -3967,7 +4007,7 @@ async fn restart_scenario_with_no_open(
         "#!{}\n{}",
         interpreter.display(),
         fixture_home_exec(&format!(
-            "RESTART_FIXTURE_ROLE=previous RESTART_FIXTURE_READY_DELAY={previous_delay}"
+            "RESTART_FIXTURE_ROLE=previous RESTART_FIXTURE_VERSION={current} RESTART_FIXTURE_READY_DELAY={previous_delay}"
         ))
     );
     crate::test_support::write_from_child(&fixture.binary, &previous, 0o755);
@@ -4007,10 +4047,19 @@ async fn restart_scenario_with_no_open(
         }
     })).unwrap()
     };
-    fixture.publish_installed_release_with_components(&components(b"old support"));
+    let installed = components(b"old support");
+    let source = fixture.publish_installed_release_on_channel(
+        &installed,
+        crate::capsule_record::records_matching_components(&installed, &test_key()),
+        "stable",
+        current,
+    );
     publish_retained_receipt(&fixture);
     let path = fixture.directory.join(RECEIPT);
     let mut receipt: Receipt = read_private_json(&path).unwrap();
+    receipt.trusted_source = source;
+    receipt.signed_controller_release =
+        BASE64.encode(fs::read(installation_release_manifest_path(&fixture.data)).unwrap());
     receipt.launch = LaunchPlan::capture_environment([], fixture.data.clone(), no_open);
     receipt.launch_sha256 = receipt.launch.sha256().unwrap();
     write_private(&path, &receipt).unwrap();
@@ -4022,7 +4071,7 @@ async fn restart_scenario_with_no_open(
     let release = signed(
         crate::capsule_record::with_record_fields(
             json!({
-                "schema":"elastos.release/v1", "version":"0.7.1", "channel":"stable",
+                "schema":"elastos.release/v1", "version":next, "channel":"stable",
                 "platforms":{(crate::update::detect_release_platform()):{
                     "binary":descriptor(candidate.as_bytes()), "components":descriptor(&candidate_components)
                 }}
@@ -4033,12 +4082,14 @@ async fn restart_scenario_with_no_open(
     );
     let head = signed(
         json!({
-            "schema":"elastos.release.head/v1", "version":"0.7.1", "channel":"stable",
+            "schema":"elastos.release.head/v1", "version":next, "channel":"stable",
             "latest_release_cid":raw_cid(&release), "release_sha256":digest(&release)
         }),
         "elastos.release.head.v1",
     );
     let (_, mut request, _) = choice_fixture();
+    request.current_version = current.into();
+    request.new_version = next.into();
     request.head_cid = raw_cid(&head);
     request.release_cid = raw_cid(&release);
     let items = std::collections::BTreeMap::from([
@@ -4062,7 +4113,7 @@ async fn restart_scenario_with_no_open(
             child: None,
             request: None,
             previous_binary_sha256: digest(previous.as_bytes()),
-            previous_version: "0.7.0".into(),
+            previous_version: current.into(),
             generation: String::new(),
             host_ready: false,
             carrier: None,
@@ -4075,7 +4126,7 @@ async fn restart_scenario_with_no_open(
         candidate_process: None,
         candidate_exit: None,
         candidate_phase: None,
-        interrupt_after_ready: None,
+        interrupt_at: None,
     };
     owner
         .controller
@@ -4110,6 +4161,171 @@ async fn restart_scenario_with_no_open(
         request,
         fetch,
         old,
+    }
+}
+
+async fn upgrade_scenario(heavy: &crate::test_support::HeavyTestPermit) -> RestartScenario {
+    versioned_restart_scenario(
+        heavy,
+        |_| format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then printf 'elastos 3.0.0\\n'; exit 0; fi\n{}",
+            fixture_home_exec("RESTART_FIXTURE_ROLE=candidate RESTART_FIXTURE_VERSION=3.0.0 RESTART_FIXTURE_READY_DELAY=5")
+        ),
+        0, Some(Duration::from_secs(3)), false, ("2.0.2", "3.0.0"),
+    ).await
+}
+
+async fn check_restored_home(
+    fixture: &PrivateFixture,
+    controller: &mut Controller,
+    old: &[(PathBuf, Vec<u8>)],
+) {
+    let restored = status(&fixture.data).unwrap().unwrap();
+    assert_eq!(restored.phase, "restored");
+    assert_eq!(restored.current_version, "2.0.2");
+    assert!(controller.host_ready);
+    assert_eq!(
+        restored.host_pid,
+        Some(controller.child.as_ref().unwrap().pid())
+    );
+    controller.stop_child().await.unwrap();
+    for (path, bytes) in old {
+        let actual = fs::read(path).unwrap();
+        assert_eq!(digest(&actual), digest(bytes), "{}", path.display());
+    }
+    assert_no_recovery_files(fixture);
+    assert!(!fixture.directory.join(ACTIVE_REQUEST).exists());
+    assert!(!update_can_roll_back(&fixture.data));
+}
+
+#[tokio::test]
+async fn pre_cutover_apply_restores_202_when_300_misses_readiness() {
+    let heavy = crate::test_support::enter_heavy_test().await;
+    let mut scenario = upgrade_scenario(&heavy).await;
+    let fixture = &scenario.fixture;
+    let (endpoint, serving) =
+        serve_restart_update(fixture, &scenario.request, &scenario.fetch).await;
+    // The local source fixture installs its loopback ticket before the update.
+    let sources = crate::sources::trusted_sources_path(&fixture.data);
+    let old = &mut scenario.old;
+    old.iter_mut().find(|(path, _)| path == &sources).unwrap().1 = fs::read(&sources).unwrap();
+    let mut controller = scenario.owner.controller;
+    let result = crate::update::on_heap(|| controller.apply()).await;
+    endpoint.close().await;
+    serving.await.unwrap();
+    controller.publish_apply_result(&result).unwrap();
+    let error = format!("{:#}", result.unwrap_err());
+    assert!(
+        error.contains("Home did not become ready within 3 seconds"),
+        "{error}"
+    );
+    assert_eq!(
+        fs::read(fixture.data.join("candidate-starts")).unwrap(),
+        b"start\n"
+    );
+    assert!(!fixture.data.join("candidate-ready").exists());
+    controller.finish_request().unwrap();
+    check_restored_home(fixture, &mut controller, old).await;
+}
+
+#[tokio::test]
+async fn pre_cutover_controller_loss_recovers_202_or_retains_an_unreceipted_claim() {
+    use crate::update::RestartOwner;
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Crash {
+        Staging,
+        Prepared,
+        Committing,
+        Pending,
+        Claimed,
+        Running,
+        Restoring,
+    }
+    use Crash::*;
+    let heavy = crate::test_support::enter_heavy_test().await;
+    for crash in [
+        Staging, Prepared, Committing, Pending, Claimed, Running, Restoring,
+    ] {
+        let scenario = upgrade_scenario(&heavy).await;
+        let fixture = &scenario.fixture;
+        let data = &fixture.data;
+        let mut owner = scenario.owner;
+        owner.interrupt_at = Some(RestartPhase::CandidatePending);
+        let head = scenario.request.head_cid;
+        let error = crate::update::run_restarting_update(data, &scenario.fetch, head, &mut owner)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "fixture stopped before activation");
+        let tx = InstallTransaction::acquire(data, &fixture.binary).unwrap();
+        assert_eq!(
+            tx.restart_record().unwrap().phase,
+            RestartPhase::CandidatePending
+        );
+        assert!(update_can_roll_back(data));
+        match crash {
+            Staging | Prepared => tx.interrupt_before_restart_plan(crash == Staging),
+            Committing => {
+                tx.interrupt_activation();
+                assert_ne!(
+                    fs::read(&fixture.binary).unwrap(),
+                    fs::read(fixture.controller()).unwrap()
+                );
+            }
+            Pending | Claimed | Running | Restoring => {
+                tx.commit_checked(|| Ok(())).unwrap();
+                crate::update::verify_restart_support(&tx).unwrap();
+                assert_eq!(
+                    fs::read(data.join("bin/fixture-provider")).unwrap(),
+                    b"new support"
+                );
+                if crash == Restoring {
+                    tx.interrupt_restoration();
+                } else if matches!(crash, Claimed | Running) {
+                    let claim = tx.claim_start(false).unwrap();
+                    assert!(update_can_roll_back(data));
+                    if crash == Running {
+                        // Hold the real child at its readiness barrier until the controller dies.
+                        owner.controller.test_readiness = None;
+                        tokio::select! {
+                            result = owner.controller.start(&tx, claim) => panic!("unexpected readiness result: {result:?}"),
+                            _ = wait_for_fixture("candidate start", || data.join("candidate-starts").exists()) => {}
+                        }
+                        let running = tx.restart_record().unwrap();
+                        assert_eq!(running.phase, RestartPhase::CandidateRunning);
+                        let child = owner.controller.child.take().unwrap();
+                        let pid = child.pid();
+                        assert_eq!(running.pid, Some(pid));
+                        assert!(!data.join("candidate-ready").exists());
+                        assert!(update_can_roll_back(data));
+                        // OwnedChild kills its group and reaps the child on controller loss.
+                        drop(child);
+                        let birth = running.process_start.unwrap();
+                        assert!(child::generation_gone(pid, &birth).unwrap());
+                    }
+                }
+            }
+        }
+        drop(tx);
+        drop(owner);
+        assert!(update_can_roll_back(data), "{crash:?}");
+        let mut controller = retained_controller(fixture);
+        if crash == Claimed {
+            let before = fixture.snapshot();
+            let error = controller.reconcile_pending().await.unwrap_err();
+            assert!(error
+                .to_string()
+                .contains("claimed without a process receipt"));
+            assert_eq!(fixture.snapshot(), before);
+            assert!(controller.child.is_none());
+            continue;
+        }
+        controller.reconcile_pending().await.unwrap();
+        controller.complete_reconciliation().await.unwrap();
+        check_restored_home(fixture, &mut controller, &scenario.old).await;
+        assert_eq!(
+            fs::read(data.join("owner-data")).unwrap(),
+            b"new owner data"
+        );
     }
 }
 
@@ -4357,20 +4573,11 @@ async fn real_controller_accepts_a_new_home_ready_after_45_seconds() {
     owner.controller.stop_child().await.unwrap();
 }
 
-#[tokio::test]
-async fn stalled_apply_carrier_close_keeps_completed_update_successful() {
-    let _heavy = crate::test_support::enter_heavy_test().await;
-    let RestartScenario {
-        fixture,
-        owner,
-        request,
-        fetch,
-        ..
-    } = restart_scenario(&_heavy,
-        |_| format!("#!/bin/sh\nif [ \"$1\" = --version ]; then printf 'elastos 0.7.1\\n'; exit 0; fi\n{}",
-            fixture_home_exec("RESTART_FIXTURE_ROLE=candidate RESTART_FIXTURE_VERSION=0.7.1")),
-        0, None,
-    ).await;
+async fn serve_restart_update(
+    fixture: &PrivateFixture,
+    request: &UpdateRequest,
+    fetch: &crate::update::FetchFn,
+) -> (iroh::Endpoint, tokio::task::JoinHandle<Vec<String>>) {
     let mut items = std::collections::HashMap::new();
     for cid in [&request.head_cid, &request.release_cid] {
         items.insert(cid.clone(), fetch(cid.clone()).await.unwrap());
@@ -4387,6 +4594,24 @@ async fn stalled_apply_carrier_close_keeps_completed_update_successful() {
     let source = installed_source(&fixture.data).unwrap();
     let (_, endpoint, serving) =
         crate::setup::tests::carrier_cid_source(&fixture.data, &source, items).await;
+    (endpoint, serving)
+}
+
+#[tokio::test]
+async fn stalled_apply_carrier_close_keeps_completed_update_successful() {
+    let _heavy = crate::test_support::enter_heavy_test().await;
+    let RestartScenario {
+        fixture,
+        owner,
+        request,
+        fetch,
+        ..
+    } = restart_scenario(&_heavy,
+        |_| format!("#!/bin/sh\nif [ \"$1\" = --version ]; then printf 'elastos 0.7.1\\n'; exit 0; fi\n{}",
+            fixture_home_exec("RESTART_FIXTURE_ROLE=candidate RESTART_FIXTURE_VERSION=0.7.1")),
+        0, None,
+    ).await;
+    let (endpoint, serving) = serve_restart_update(&fixture, &request, &fetch).await;
     let mut controller = owner.controller;
     controller.finish_request().unwrap();
     controller.request = None;
@@ -4531,7 +4756,7 @@ async fn quiet_ready_recovery_fixture(
     } else {
         RestartPhase::CandidateReady
     };
-    owner.interrupt_after_ready = Some(ready_phase);
+    owner.interrupt_at = Some(ready_phase);
     let data = fixture.data.clone();
     let stopped = tokio::spawn(async move {
         let _ =
@@ -4584,7 +4809,9 @@ async fn home_browser_no_open_ready_recovery_initial_start_keeps_choice() {
     for previous in [false, true] {
         let fixture = quiet_ready_recovery_fixture(&_heavy, previous).await;
         let mut recovered = retained_controller(&fixture);
+        assert!(update_can_roll_back(&fixture.data));
         recovered.reconcile_pending().await.unwrap();
+        assert!(!update_can_roll_back(&fixture.data));
         assert!(recovered.child.is_none());
         assert_no_recovery_files(&fixture);
         // Ready-phase reconciliation retires the journal, then takes start_initial.
@@ -8066,7 +8293,7 @@ async fn linked_start_controller_fixture() {
                 candidate_process: None,
                 candidate_exit: None,
                 candidate_phase: None,
-                interrupt_after_ready: Some(RestartPhase::CandidateReady),
+                interrupt_at: Some(RestartPhase::CandidateReady),
             };
             let stopped = tokio::spawn(async move {
                 crate::update::on_heap(|| {
