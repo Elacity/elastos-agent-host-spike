@@ -1,0 +1,144 @@
+//! A vault entry becomes visible only after the on-disk key round-trips.
+use crate::auth::{
+    b64_url_decode, decrypt_aes256_gcm_bytes_with_aad as decrypt,
+    encrypt_aes256_gcm_bytes_with_aad as encrypt,
+};
+use crate::auth_state_files::{home_key, home_mutex, HomeMutexes};
+use anyhow::{anyhow, ensure, Result};
+use argon2::{Algorithm, Argon2, Block, Params, Version};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::io::Read;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex, OnceLock};
+use zeroize::{Zeroize, Zeroizing};
+
+pub(crate) type Key = Zeroizing<[u8; 32]>;
+const SCHEMA: &str = "elastos.home.wrapped-key/v1";
+const KDF: &str = "argon2id:v=19,m=19456,t=2,p=1,len=32";
+pub enum PlatformKekAvailability {
+    Unavailable,
+}
+pub fn probe_platform_kek() -> PlatformKekAvailability {
+    PlatformKekAvailability::Unavailable
+}
+
+pub trait HomeKekBackend {
+    fn derive_passphrase_kek(self, salt: &[u8; 16]) -> Result<Key>;
+}
+impl HomeKekBackend for Zeroizing<String> {
+    fn derive_passphrase_kek(self, salt: &[u8; 16]) -> Result<Key> {
+        ensure!(self.chars().count() >= 12, "use at least 12 characters");
+        let mut key = Key::default();
+        let params = Params::new(19456, 2, 1, Some(32)).expect("fixed v1 parameters");
+        let mut memory = vec![Block::default(); params.block_count()];
+        let kdf = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+        let result =
+            kdf.hash_password_into_with_memory(self.as_bytes(), salt, &mut *key, &mut memory);
+        memory.iter_mut().for_each(|block| block.as_mut().zeroize());
+        result.map_err(|_| anyhow!("Home key derivation failed"))?;
+        Ok(key)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WrappedHomeKeyEnvelopeV1 {
+    schema: String,
+    key_purpose: String,
+    kek_backend: String,
+    kdf_params: Option<String>,
+    pub(crate) salt: [u8; 16],
+    nonce: [u8; 12],
+    ciphertext: String,
+    key_fingerprint: String,
+}
+
+impl WrappedHomeKeyEnvelopeV1 {
+    pub(crate) fn read(path: &Path, purpose: &str) -> Result<Self> {
+        let file = crate::auth_state_files::open_secret_key(path, false)?;
+        let m = file.metadata()?;
+        ensure!(m.mode() & 0o7777 == 0o600 && m.len() <= 8192);
+        let mut bytes = Vec::new();
+        file.take(8193).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() <= 8192);
+        let e: Self = serde_json::from_slice(&bytes).map_err(|_| anyhow!("invalid wrapped key"))?;
+        ensure!(e.schema == SCHEMA && e.key_purpose == purpose);
+        ensure!(e.kek_backend == "passphrase" && e.kdf_params.as_deref() == Some(KDF));
+        Ok(e)
+    }
+
+    fn aad(&self, did: &str) -> Result<Vec<u8>> {
+        let binding = (SCHEMA, &self.key_purpose, did, self.salt);
+        Ok(serde_json::to_vec(&binding)?)
+    }
+    pub(crate) fn wrap(id: (&str, &str), salt: [u8; 16], kek: &Key, key: &Key) -> Result<Self> {
+        let (purpose, did) = id;
+        let mut e = Self {
+            schema: SCHEMA.into(),
+            key_purpose: purpose.into(),
+            kek_backend: "passphrase".into(),
+            kdf_params: Some(KDF.into()),
+            salt,
+            nonce: rand::random(),
+            ciphertext: String::new(),
+            key_fingerprint: hex::encode(Sha256::digest(&key[..])),
+        };
+        e.ciphertext = encrypt(&kek[..], &e.nonce, &key[..], &e.aad(did)?)?;
+        Ok(e)
+    }
+
+    pub(crate) fn open(&self, did: &str, kek: &Key) -> Result<Key> {
+        let bytes = b64_url_decode(&self.ciphertext)?;
+        ensure!(bytes.len() == 48);
+        let raw = Zeroizing::new(decrypt(&kek[..], &self.nonce, &bytes, &self.aad(did)?)?);
+        ensure!(self.key_fingerprint == hex::encode(Sha256::digest(&raw[..])));
+        let mut key = Key::default();
+        key.copy_from_slice(&raw);
+        Ok(key)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct HomeLockedError;
+impl std::error::Error for HomeLockedError {}
+impl std::fmt::Display for HomeLockedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("home_locked")
+    }
+}
+
+pub struct HomeKeyVault {
+    pub(crate) _kek: Key,
+    pub(crate) archive: Key,
+}
+static LOCKS: HomeMutexes = OnceLock::new();
+static VAULTS: LazyLock<Mutex<HashMap<PathBuf, Box<HomeKeyVault>>>> = LazyLock::new(Mutex::default);
+
+impl HomeKeyVault {
+    pub fn unlock_with_kek(dir: &Path, backend: impl HomeKekBackend) -> Result<()> {
+        let dir = dir.canonicalize()?;
+        let _guard = home_mutex(&LOCKS, &dir).lock().unwrap();
+        VAULTS.lock().unwrap().remove(&dir);
+        let vault = crate::auth::recovery_archive_custody::unlock(&dir, backend)?;
+        VAULTS.lock().unwrap().insert(dir, Box::new(vault));
+        Ok(())
+    }
+
+    pub fn lock(dir: &Path) {
+        let _guard = home_mutex(&LOCKS, dir).lock().unwrap();
+        VAULTS.lock().unwrap().remove(&home_key(dir));
+    }
+
+    pub fn is_unlocked(dir: &Path) -> bool {
+        VAULTS.lock().unwrap().contains_key(&home_key(dir))
+    }
+
+    pub(crate) fn archive_key(dir: &Path) -> Result<Key> {
+        let vaults = VAULTS.lock().unwrap();
+        let vault = vaults.get(&home_key(dir)).ok_or(HomeLockedError)?;
+        Ok(vault.archive.clone())
+    }
+}

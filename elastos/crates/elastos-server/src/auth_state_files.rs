@@ -446,6 +446,39 @@ fn object_helper_device_key_miss(path: &Path, err: &std::io::Error) -> bool {
 }
 
 #[cfg(unix)]
+pub(crate) fn open_secret_key(path: &Path, write: bool) -> anyhow::Result<File> {
+    use std::os::unix::fs::MetadataExt;
+    let mut options = OpenOptions::new();
+    options.read(true).write(write);
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = options.open(path).context("failed to read secret key")?;
+    let m = file.metadata()?;
+    anyhow::ensure!(m.is_file() && m.nlink() == 1);
+    Ok(file)
+}
+
+#[cfg(unix)]
+pub(crate) fn wipe_and_unlink_secret_file(path: &Path, expected: &[u8; 32]) -> anyhow::Result<()> {
+    use nix::unistd::{unlinkat, UnlinkatFlags};
+    use std::os::unix::fs::FileExt;
+    use subtle::ConstantTimeEq;
+    let parent = File::open(path.parent().context("missing key directory")?)?;
+    let mut file = open_secret_key(path, true)?;
+    let m = nix::sys::stat::fstat(&file)?;
+    anyhow::ensure!(m.st_size == 32);
+    let mut bytes = zeroize::Zeroizing::new([0; 32]);
+    file.read_exact(&mut *bytes)?;
+    anyhow::ensure!(bool::from(expected.ct_eq(&*bytes)), "archive keys differ");
+    file.write_all_at(&[0; 32], 0)?;
+    file.sync_all()?;
+    let name = path.file_name().context("missing key name")?;
+    let entry = nix::sys::stat::fstatat(&parent, name, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW)?;
+    anyhow::ensure!(entry.st_dev == m.st_dev && entry.st_ino == m.st_ino);
+    unlinkat(&parent, name, UnlinkatFlags::NoRemoveDir)?;
+    sync_parent_directory(path)
+}
+
+#[cfg(unix)]
 pub(crate) fn sync_parent_directory(path: &Path) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         File::open(parent)?.sync_all()?;
