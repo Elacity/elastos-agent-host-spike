@@ -130,7 +130,7 @@ pub(crate) mod principal_object_io {
 }
 
 pub(crate) mod reads;
-mod setup_lifecycle;
+pub(crate) mod setup_lifecycle;
 pub(crate) mod wallet_signin;
 // The frozen rc.1 wallet sign-in fixture is reached through a test-only child
 // module: a `#[path]` leaving this folder here would make the trusted-code
@@ -1923,9 +1923,9 @@ fn require_owner_recovery(
 /// Wrong codes allowed before the armed code is burned.
 const MAX_OWNER_RECOVERY_FAILURES: u8 = 5;
 
-/// Cheap gate run before any passkey or Kit work. An unarmed or expired Home
-/// refuses without writing; a wrong code is counted, and the fifth wrong code
-/// burns the armed code so the operator must arm a new one.
+/// Cheap gate run before any passkey or Kit work. An unarmed Home refuses
+/// without writing. An expired code is removed and then refused. A wrong code
+/// is counted, and the fifth wrong code burns the armed code.
 pub(crate) fn check_owner_recovery_code(
     data_dir: &Path,
     client: &OwnerRecoveryClient<'_>,
@@ -1934,7 +1934,7 @@ pub(crate) fn check_owner_recovery_code(
     let state = load_auth_state(data_dir)?;
     let armed = state.owner_recovery.as_ref().ok_or(OwnerEnrollmentDenied)?;
     if armed.expires_at <= now {
-        return enrollment_denied();
+        return setup_lifecycle::scrub_expired_owner_recovery(data_dir);
     }
     if require_owner_recovery(&state, client, now).is_ok() {
         return Ok(());
@@ -3486,9 +3486,7 @@ mod owner_recovery_tests {
                 );
             }
 
-            let auth = load_auth_state(home.root.path()).unwrap();
-            assert!(case == "expired" || auth_bytes(&home) == before, "{case}");
-            assert_eq!(auth.owner_recovery.is_none(), case == "expired", "{case}");
+            setup_lifecycle::assert_saved_recovery_for_test(home.root.path(), &before, case);
             home.identity.reload_credentials().unwrap();
             assert_eq!(home.identity.credentials().len(), credentials, "{case}");
             if case == "agent-admin" {
@@ -3563,10 +3561,7 @@ mod owner_recovery_tests {
             Ok(())
         })
         .unwrap();
-        let before = auth_bytes(&home);
-        assert!(check(&home, &code).is_err());
-        assert!(check(&home, &random_secret_hex()).is_err());
-        assert_eq!(auth_bytes(&home), before, "expired");
+        setup_lifecycle::assert_expired_recovery_scrubbed_for_test(home.root.path(), &code);
     }
 
     #[cfg(unix)]
@@ -4194,7 +4189,7 @@ mod owner_enrollment_tests {
                 .map(|worker| worker.join().unwrap())
                 .collect::<Vec<_>>()
         });
-        assert_eq!(grants.iter().filter(|result| result.is_ok()).count(), 1);
+        setup_lifecycle::assert_one_owner_grant_for_test(&grants);
         assert_eq!(grants.iter().filter(|result| result.is_err()).count(), 1);
         let auth = load_auth_state(root.path()).unwrap();
         assert!(auth.owner_enrollment.is_none());
@@ -4209,6 +4204,7 @@ mod owner_enrollment_tests {
                 .len(),
             1
         );
+        setup_lifecycle::assert_setup_key_absent_for_test(root.path(), &secret);
     }
 
     #[cfg(unix)]
