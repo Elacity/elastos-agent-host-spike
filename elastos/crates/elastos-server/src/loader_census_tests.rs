@@ -1848,10 +1848,11 @@ fn binds() -> Vec<Bind> {
                 "verify_installed_release_capsule("
             } else if row.function == "run_admitted_wasm_folder" {
                 "FolderLaunchPolicy::ServeWasm("
+            } else if row.function == "run_local_admitted_mode" {
+                "verify_capsule_signature("
             } else if matches!(
                 row.function,
                 "run_signed_folder"
-                    | "run_local_admitted_mode"
                     | "run_local_with_signer"
                     | "start_local_with_signer"
                     | "run_signer"

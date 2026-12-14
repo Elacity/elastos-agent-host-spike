@@ -71,27 +71,107 @@ pub async fn run_staged_folder_expected(
     args: Vec<String>,
     expected_cid: Option<&LabCid>,
 ) -> Result<(CapsuleHandle, AcceptedSignature), BundleRefusal> {
-    let cid = bundle_cid(folder)?;
-    if let Some(asked) = expected_cid {
-        let asked_text = asked.to_string();
-        // Publication prints the directory CID of these files plus
-        // `_elastos_object.json`. Materialization keeps the manifest and
-        // the entrypoint, so that printed CID is not this walk. The staged
-        // slot is still the walk CID.
-        if cid != asked_text && !publication_names_this_component(folder, asked) {
-            return Err(BundleRefusal::CidMismatch {
-                asked: asked_text,
-                computed: cid,
-            });
-        }
-    }
+    let cid = match expected_cid {
+        Some(asked) => bundle_named_by_asked(folder, asked)?.to_string(),
+        None => bundle_cid(folder)?,
+    };
     runtime.run_by_bundle(data_dir, &cid, args, None).await
 }
 
-fn publication_names_this_component(folder: &Path, asked: &LabCid) -> bool {
-    crate::content::component_publication_cid(folder)
+enum NamedFolder {
+    /// `asked` names the files now in the folder. The transport manifest, if
+    /// it was set aside, stays out so the admitting walk is this CID.
+    Payload(LabCid),
+    /// `asked` does not name the files with the transport manifest removed.
+    /// Put that file back and name the folder as it was written.
+    SameFolder,
+}
+
+/// The CID a start may use for `folder` when the caller asked for `asked`.
+///
+/// Publication prints the directory CID of the signed files plus
+/// `_elastos_object.json`. The signature and the staged slot name the signed
+/// files alone. This sets that transport file aside when `asked` is either
+/// name, and puts it back when `asked` is neither. The caller then walks the
+/// folder once. A staging-budget refusal is left to that walk.
+pub(crate) fn bundle_named_by_asked(
+    folder: &Path,
+    asked: &LabCid,
+) -> Result<LabCid, BundleRefusal> {
+    let saved = take_transport_manifest(folder)?;
+    match name_without_transport(folder, asked) {
+        Ok(NamedFolder::Payload(cid)) => Ok(cid),
+        Ok(NamedFolder::SameFolder) => {
+            if let Some(bytes) = saved {
+                restore_transport_manifest(folder, &bytes)?;
+            }
+            name_folder_as_written(folder, asked)
+        }
+        Err(error) => {
+            if let Some(bytes) = saved {
+                restore_transport_manifest(folder, &bytes)?;
+            }
+            Err(error)
+        }
+    }
+}
+
+fn name_without_transport(folder: &Path, asked: &LabCid) -> Result<NamedFolder, BundleRefusal> {
+    let payload = bundle_cid(folder)?;
+    let payload_cid = parse_named_cid(&payload)?;
+    if payload_cid == *asked {
+        return Ok(NamedFolder::Payload(payload_cid));
+    }
+    if crate::content::component_publication_cid(folder)
         .ok()
         .is_some_and(|published| published == *asked)
+    {
+        return Ok(NamedFolder::Payload(payload_cid));
+    }
+    Ok(NamedFolder::SameFolder)
+}
+
+fn name_folder_as_written(folder: &Path, asked: &LabCid) -> Result<LabCid, BundleRefusal> {
+    let full = bundle_cid(folder)?;
+    let full_cid = parse_named_cid(&full)?;
+    if full_cid == *asked {
+        return Ok(full_cid);
+    }
+    Err(BundleRefusal::CidMismatch {
+        asked: asked.to_string(),
+        computed: full,
+    })
+}
+
+fn parse_named_cid(text: &str) -> Result<LabCid, BundleRefusal> {
+    text.parse::<LabCid>()
+        .map_err(|error: elastos_bundle_identity::Refusal| {
+            BundleRefusal::CidFormInvalid(error.to_string())
+        })
+}
+
+fn transport_manifest_path(folder: &Path) -> std::path::PathBuf {
+    folder.join(crate::content::CONTENT_OBJECT_MANIFEST_PATH)
+}
+
+fn take_transport_manifest(folder: &Path) -> Result<Option<Vec<u8>>, BundleRefusal> {
+    let path = transport_manifest_path(folder);
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(BundleRefusal::Store(error.to_string())),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Ok(None);
+    }
+    let bytes = fs::read(&path).map_err(|error| BundleRefusal::Store(error.to_string()))?;
+    fs::remove_file(&path).map_err(|error| BundleRefusal::Store(error.to_string()))?;
+    Ok(Some(bytes))
+}
+
+fn restore_transport_manifest(folder: &Path, bytes: &[u8]) -> Result<(), BundleRefusal> {
+    fs::write(transport_manifest_path(folder), bytes)
+        .map_err(|error| BundleRefusal::Store(error.to_string()))
 }
 
 /// Stage the bundle in `folder`, signed by the file at `signature`, into the

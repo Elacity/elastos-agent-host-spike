@@ -914,13 +914,29 @@ pub(crate) async fn admit_capsule(
                     "standalone admission requires a folder".into(),
                 ));
             };
+            let named = match expected_cid {
+                Some(asked) => match crate::stage_cmd::bundle_named_by_asked(folder, asked) {
+                    Ok(cid) => Some(cid),
+                    Err(BundleRefusal::Walk { .. } | BundleRefusal::WalkOverTotalBytes { .. }) => {
+                        None
+                    }
+                    Err(error) => return Err(error),
+                },
+                None => None,
+            };
             let walked = walk_folder(folder, budget)?;
             let cid = walked.bundle.cid();
-            if let Some(asked) = expected_cid.filter(|asked| **asked != cid) {
-                return Err(BundleRefusal::CidMismatch {
-                    asked: asked.to_string(),
-                    computed: cid.to_string(),
-                });
+            if let Some(asked) = expected_cid {
+                let accept = match named {
+                    Some(named) => named == cid,
+                    None => *asked == cid,
+                };
+                if !accept {
+                    return Err(BundleRefusal::CidMismatch {
+                        asked: asked.to_string(),
+                        computed: cid.to_string(),
+                    });
+                }
             }
             let signature =
                 check_bundle_signature(&bundle_signature_path(store, &cid), &cid, trust)?;

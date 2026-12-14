@@ -618,6 +618,140 @@ async fn published_component_cid_starts_the_materialized_folder() {
     assert_eq!(refusal.code(), "bundle_cid_mismatch");
 }
 
+/// Copy `source` and add a transport `_elastos_object.json`, the file a
+/// published tree has and the signed folder does not.
+fn with_transport_manifest(source: &Path, dest: &Path) {
+    fs::create_dir_all(dest).unwrap();
+    for entry in fs::read_dir(source).unwrap() {
+        let entry = entry.unwrap();
+        if entry.path().is_file() {
+            fs::copy(entry.path(), dest.join(entry.file_name())).unwrap();
+        }
+    }
+    fs::write(
+        dest.join(crate::content::CONTENT_OBJECT_MANIFEST_PATH),
+        b"{\"schema\":\"transport-only\"}\n",
+    )
+    .unwrap();
+}
+
+/// A published component with a file besides the manifest and the entrypoint
+/// runs (`run --cid`), is admitted (`serve --cid`), and selects its staged
+/// slot by the CID publication prints. Web serve admits twice: once for the
+/// launch, then again for the folder it serves.
+#[tokio::test]
+async fn published_multi_file_component_runs_serves_and_stages_by_its_published_cid() {
+    let publisher = key(117);
+    let home = Home::trusting(&[&publisher]).await;
+    let folder = home.bundle("multi", &manifest("multi"), &quiet_component());
+    fs::write(folder.join("notes.txt"), b"published extra\n").unwrap();
+    let payload = home.stage(&folder, &publisher).await;
+    let signature = home.dir.path().join(format!("{payload}.by-hand.sig.json"));
+    stage_bundle(&home.runtime, home.dir.path(), &folder, &signature)
+        .await
+        .unwrap();
+    let published = crate::content::component_publication_cid(&folder).unwrap();
+    assert_ne!(published.to_string(), payload);
+
+    let parent = folder.parent().unwrap();
+    let materialized = parent.join("materialized-multi");
+    with_transport_manifest(&folder, &materialized);
+    let (handle, _) = crate::stage_cmd::run_staged_folder_expected(
+        &home.runtime,
+        &home.data(),
+        &materialized,
+        Vec::new(),
+        Some(&published),
+    )
+    .await
+    .unwrap();
+    assert_eq!(handle.manifest.name, "multi");
+
+    let served = parent.join("served-multi");
+    with_transport_manifest(&folder, &served);
+    let first = home
+        .runtime
+        .admit_folder_with_signer(&served, Some(&published))
+        .await
+        .unwrap();
+    assert_eq!(first.cid(), payload);
+    let second = home
+        .runtime
+        .admit_folder_with_signer(&served, Some(&published))
+        .await
+        .unwrap();
+    assert_eq!(second.cid(), first.cid());
+
+    let tampered = parent.join("tampered-multi");
+    with_transport_manifest(&folder, &tampered);
+    let mut notes = fs::read(tampered.join("notes.txt")).unwrap();
+    notes[0] ^= 0xff;
+    fs::write(tampered.join("notes.txt"), notes).unwrap();
+    let refusal = crate::stage_cmd::run_staged_folder_expected(
+        &home.runtime,
+        &home.data(),
+        &tampered,
+        Vec::new(),
+        Some(&published),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refusal.code(), "bundle_cid_mismatch");
+    let refused = home
+        .runtime
+        .admit_folder_with_signer(&tampered, Some(&published))
+        .await
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("bundle_cid_mismatch"),
+        "{refused}"
+    );
+}
+
+/// `run --cid` and `serve --cid` of a data bundle both admit the folder.
+/// The CID publication prints is the one those paths are given.
+#[tokio::test]
+async fn published_data_bundle_admits_by_its_published_cid() {
+    let publisher = key(118);
+    let home = Home::trusting(&[&publisher]).await;
+    let folder = home.dir.path().join("source").join("notes");
+    fs::create_dir_all(&folder).unwrap();
+    let manifest = serde_json::json!({
+        "schema": "elastos.capsule/v1",
+        "version": "0.1.0",
+        "name": "notes",
+        "role": "content",
+        "type": "data",
+        "entrypoint": "index.html",
+    })
+    .to_string();
+    fs::write(folder.join("capsule.json"), &manifest).unwrap();
+    fs::write(folder.join("index.html"), b"<p>notes</p>").unwrap();
+    fs::write(folder.join("extra.txt"), b"more\n").unwrap();
+    let payload = home.stage(&folder, &publisher).await;
+    let signature = home.dir.path().join(format!("{payload}.by-hand.sig.json"));
+    stage_bundle(&home.runtime, home.dir.path(), &folder, &signature)
+        .await
+        .unwrap();
+    let published = crate::content::component_publication_cid(&folder).unwrap();
+    assert_ne!(published.to_string(), payload);
+
+    let served = folder.parent().unwrap().join("served-notes");
+    with_transport_manifest(&folder, &served);
+    let first = home
+        .runtime
+        .admit_folder_with_signer(&served, Some(&published))
+        .await
+        .unwrap();
+    assert_eq!(first.cid(), payload);
+    let second = home
+        .runtime
+        .admit_folder_with_signer(&served, Some(&published))
+        .await
+        .unwrap();
+    assert_eq!(second.cid(), payload);
+}
+
 /// The bus fixture component: it calls the bridge once when it runs for
 /// `PERSON`, and ends in an error when that call is refused.
 fn calling_component() -> Vec<u8> {

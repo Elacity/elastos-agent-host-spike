@@ -3620,9 +3620,8 @@ pub async fn materialize_capsule_for_preview(
                 .await?;
         }
         _ => {
-            let entrypoint_bytes =
-                fetch_bytes_via_provider(registry, cid, Some(&manifest.entrypoint)).await?;
-            write_materialized_file(&capsule_dir, &manifest.entrypoint, &entrypoint_bytes).await?;
+            materialize_component_capsule(registry, cid, &manifest, &manifest_bytes, &capsule_dir)
+                .await?;
         }
     }
 
@@ -11013,9 +11012,57 @@ async fn materialize_data_capsule(
                     "published data capsule {cid} is missing {OBJECT_MANIFEST_PATH}; republish it through content availability: {err}"
                 )
             })?;
-    let object_manifest = parse_content_object_manifest(cid, &object_manifest_bytes)?;
+    write_published_files(
+        registry,
+        cid,
+        manifest,
+        manifest_bytes,
+        capsule_dir,
+        &object_manifest_bytes,
+    )
+    .await
+}
 
-    write_materialized_file(capsule_dir, OBJECT_MANIFEST_PATH, &object_manifest_bytes).await?;
+/// A component published through content availability lists every file in
+/// `_elastos_object.json`. Fetch and check that list. A component with no
+/// object manifest keeps the entrypoint-only materialization.
+async fn materialize_component_capsule(
+    registry: &ProviderRegistry,
+    cid: &str,
+    manifest: &elastos_common::CapsuleManifest,
+    manifest_bytes: &[u8],
+    capsule_dir: &Path,
+) -> anyhow::Result<()> {
+    let listed = match fetch_bytes_via_provider(registry, cid, Some(OBJECT_MANIFEST_PATH)).await {
+        Ok(bytes) if parse_content_object_manifest(cid, &bytes).is_ok() => Some(bytes),
+        _ => None,
+    };
+    if let Some(object_manifest_bytes) = listed {
+        return write_published_files(
+            registry,
+            cid,
+            manifest,
+            manifest_bytes,
+            capsule_dir,
+            &object_manifest_bytes,
+        )
+        .await;
+    }
+    let entrypoint_bytes =
+        fetch_bytes_via_provider(registry, cid, Some(&manifest.entrypoint)).await?;
+    write_materialized_file(capsule_dir, &manifest.entrypoint, &entrypoint_bytes).await
+}
+
+async fn write_published_files(
+    registry: &ProviderRegistry,
+    cid: &str,
+    manifest: &elastos_common::CapsuleManifest,
+    manifest_bytes: &[u8],
+    capsule_dir: &Path,
+    object_manifest_bytes: &[u8],
+) -> anyhow::Result<()> {
+    let object_manifest = parse_content_object_manifest(cid, object_manifest_bytes)?;
+    write_materialized_file(capsule_dir, OBJECT_MANIFEST_PATH, object_manifest_bytes).await?;
 
     let mut saw_capsule_manifest = false;
     for file in &object_manifest.files {
@@ -11035,13 +11082,25 @@ async fn materialize_data_capsule(
     }
 
     if !saw_capsule_manifest {
-        anyhow::bail!("published data capsule {cid} object manifest is missing capsule.json");
+        let label = if manifest.capsule_type == elastos_common::CapsuleType::Data {
+            "published data capsule"
+        } else {
+            "published component"
+        };
+        anyhow::bail!("{label} {cid} object manifest is missing capsule.json");
     }
 
     let entrypoint_path = capsule_dir.join(&manifest.entrypoint);
     if !entrypoint_path.is_file() {
+        if manifest.capsule_type == elastos_common::CapsuleType::Data {
+            anyhow::bail!(
+                "Data capsule entrypoint '{}' missing after content materialization from CID {}",
+                manifest.entrypoint,
+                cid
+            );
+        }
         anyhow::bail!(
-            "Data capsule entrypoint '{}' missing after content materialization from CID {}",
+            "Component entrypoint '{}' missing after content materialization from CID {}",
             manifest.entrypoint,
             cid
         );
@@ -17319,6 +17378,98 @@ mod tests {
         assert!(err
             .to_string()
             .contains("content object file hash mismatch"));
+    }
+
+    #[tokio::test]
+    async fn content_prepare_component_materializes_every_listed_file() {
+        use crate::runtime::tests::{component_manifest_json, quiet_component};
+        let (_data_dir, registry, ipfs, _content) = registry_with_content_and_ipfs().await;
+        let capsule_bytes = component_manifest_json("multi").into_bytes();
+        let wasm = quiet_component();
+        let extra = b"published extra\n".to_vec();
+        let object_manifest = ContentObjectManifest {
+            schema: OBJECT_MANIFEST_SCHEMA.to_string(),
+            kind: "capsule".to_string(),
+            content_digest: "sha256:test".to_string(),
+            files: vec![
+                object_file("capsule.json", &capsule_bytes),
+                object_file("app.component.wasm", &wasm),
+                object_file("notes.txt", &extra),
+            ],
+            links: Vec::new(),
+            object_did: None,
+            publisher_did: None,
+        };
+        let object_manifest_bytes = serde_json::to_vec(&object_manifest).unwrap();
+        {
+            let mut cat_files = ipfs.cat_files.lock().await;
+            cat_files.insert("capsule.json".to_string(), capsule_bytes.clone());
+            cat_files.insert(OBJECT_MANIFEST_PATH.to_string(), object_manifest_bytes);
+            cat_files.insert("app.component.wasm".to_string(), wasm.clone());
+            cat_files.insert("notes.txt".to_string(), extra.clone());
+        }
+
+        let capsule_dir = prepare_capsule_from_content_provider(&registry, TEST_CID)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(capsule_dir.join("notes.txt")).unwrap(), extra);
+        assert_eq!(
+            std::fs::read(capsule_dir.join("app.component.wasm")).unwrap(),
+            wasm
+        );
+        assert!(capsule_dir.join(OBJECT_MANIFEST_PATH).is_file());
+        let source = tempfile::tempdir().unwrap();
+        std::fs::write(source.path().join("capsule.json"), &capsule_bytes).unwrap();
+        std::fs::write(source.path().join("app.component.wasm"), &wasm).unwrap();
+        std::fs::write(source.path().join("notes.txt"), &extra).unwrap();
+        let published = component_publication_cid(source.path()).unwrap();
+        let payload = crate::stage_cmd::bundle_cid(source.path()).unwrap();
+        let named = crate::stage_cmd::bundle_named_by_asked(&capsule_dir, &published).unwrap();
+        assert_eq!(named.to_string(), payload);
+        assert!(!capsule_dir.join(OBJECT_MANIFEST_PATH).exists());
+        std::fs::remove_dir_all(capsule_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn content_prepare_component_rejects_a_substituted_listed_file() {
+        use crate::runtime::tests::{component_manifest_json, quiet_component};
+        let (_data_dir, registry, ipfs, _content) = registry_with_content_and_ipfs().await;
+        let capsule_bytes = component_manifest_json("multi").into_bytes();
+        let wasm = quiet_component();
+        let listed = b"published extra\n".to_vec();
+        let substituted = b"substuted extra\n".to_vec();
+        let object_manifest = ContentObjectManifest {
+            schema: OBJECT_MANIFEST_SCHEMA.to_string(),
+            kind: "capsule".to_string(),
+            content_digest: "sha256:test".to_string(),
+            files: vec![
+                object_file("capsule.json", &capsule_bytes),
+                object_file("app.component.wasm", &wasm),
+                object_file("notes.txt", &listed),
+            ],
+            links: Vec::new(),
+            object_did: None,
+            publisher_did: None,
+        };
+        {
+            let mut cat_files = ipfs.cat_files.lock().await;
+            cat_files.insert("capsule.json".to_string(), capsule_bytes);
+            cat_files.insert(
+                OBJECT_MANIFEST_PATH.to_string(),
+                serde_json::to_vec(&object_manifest).unwrap(),
+            );
+            cat_files.insert("app.component.wasm".to_string(), wasm);
+            cat_files.insert("notes.txt".to_string(), substituted);
+        }
+
+        let err = prepare_capsule_from_content_provider(&registry, TEST_CID)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("content object file hash mismatch"),
+            "{err}"
+        );
     }
 
     #[tokio::test]

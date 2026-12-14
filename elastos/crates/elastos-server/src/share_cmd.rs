@@ -74,6 +74,12 @@ async fn publish_share(
 
     let data_dir = publisher_key_data_dir()?;
     let preview_cid: LabCid = elastos_server::stage_cmd::bundle_cid(bundle.path())?.parse()?;
+    let signature = bundle_signature_path(&data_dir, &preview_cid);
+    let signed = sign_bundle(&data_dir, bundle.path(), Some(&signature))?;
+    anyhow::ensure!(
+        signed.cid == preview_cid.to_string(),
+        "Share changed during signing"
+    );
     println!("Sharing '{}'...", path.display());
     let cid = elastos_server::content::publish_directory_via_provider_with_kind(
         content_registry,
@@ -118,13 +124,6 @@ async fn publish_share(
         )
         .await
     };
-
-    let signature = bundle_signature_path(&data_dir, &preview_cid);
-    let signed = sign_bundle(&data_dir, bundle.path(), Some(&signature))?;
-    anyhow::ensure!(
-        signed.cid == preview_cid.to_string(),
-        "Share changed during signing"
-    );
 
     let channel_entry = catalog
         .channels
@@ -175,11 +174,20 @@ pub async fn run_open(uri: String, browser: bool, port: Option<u16>) -> anyhow::
 
     let cid = parse_share_uri(&uri)?;
     let content_registry = crate::get_content_registry().await?;
+    open_fetched_share(&content_registry, &cid, browser, port).await
+}
+
+async fn open_fetched_share(
+    content_registry: &ProviderRegistry,
+    cid: &str,
+    browser: bool,
+    port: Option<u16>,
+) -> anyhow::Result<()> {
     if let Ok(object_manifest_bytes) =
-        fetch_bytes_via_provider(&content_registry, &cid, Some(CONTENT_OBJECT_MANIFEST_PATH)).await
+        fetch_bytes_via_provider(content_registry, cid, Some(CONTENT_OBJECT_MANIFEST_PATH)).await
     {
-        let object_manifest = parse_content_object_manifest(&cid, &object_manifest_bytes)?;
-        if open_release_object_if_applicable(&content_registry, &cid, &object_manifest, browser)
+        let object_manifest = parse_content_object_manifest(cid, &object_manifest_bytes)?;
+        if open_release_object_if_applicable(content_registry, cid, &object_manifest, browser)
             .await?
         {
             return Ok(());
@@ -187,22 +195,24 @@ pub async fn run_open(uri: String, browser: bool, port: Option<u16>) -> anyhow::
     }
 
     let catalog = load_share_catalog()?;
+    let listed = catalog_preview_cid(&catalog, cid)?;
+    share_preview_identity(cid, listed.as_ref())?;
 
     let share_meta = elastos_server::content::fetch_bytes_via_provider(
-        &content_registry,
-        &cid,
+        content_registry,
+        cid,
         Some("_share.json"),
     )
     .await
     .ok()
     .and_then(|bytes| serde_json::from_slice::<ShareMeta>(&bytes).ok());
     if let Some(meta) = share_meta.as_ref() {
-        crate::print_share_open_warnings(&content_registry, &catalog, &cid, meta).await;
+        crate::print_share_open_warnings(content_registry, &catalog, cid, meta).await;
     }
 
     let (capsule_dir, preview_cid) =
-        materialize_admitted_share_preview(&content_registry, &catalog, &cid).await?;
-    let expected_cid = share_preview_identity(&cid, preview_cid.as_ref())?;
+        materialize_admitted_share_preview(content_registry, &catalog, cid).await?;
+    let expected_cid = share_preview_identity(cid, preview_cid.as_ref())?;
     let addr = crate::choose_local_open_addr(port)?;
     open_capsule_dir(
         capsule_dir.path().to_path_buf(),
@@ -450,6 +460,10 @@ mod tests {
                         )
                     }
                     "publish" => {
+                        assert!(
+                            publisher_signature_exists(),
+                            "publish_share signs the folder before it publishes"
+                        );
                         assert_eq!(request["object_kind"], "share");
                         for entry in request["files"].as_array().unwrap() {
                             files.insert(
@@ -569,6 +583,89 @@ mod tests {
                     .unwrap()
                     .to_string()
                     .contains("bundle_cid_mismatch")
+            );
+        }
+
+        fn publisher_signature_exists() -> bool {
+            let Ok(data) = elastos_server::publisher_key::publisher_key_data_dir() else {
+                return false;
+            };
+            let mut pending = vec![data];
+            while let Some(dir) = pending.pop() {
+                let Ok(entries) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        pending.push(path);
+                        continue;
+                    }
+                    let name = path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("");
+                    if name.ends_with(".sig.json") {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+
+        struct ShareJsonProbe(Arc<std::sync::atomic::AtomicBool>);
+
+        #[async_trait::async_trait]
+        impl Provider for ShareJsonProbe {
+            async fn handle(&self, _: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+                Err(ProviderError::Provider(
+                    "share open uses the raw content protocol".into(),
+                ))
+            }
+
+            fn schemes(&self) -> Vec<&'static str> {
+                Vec::new()
+            }
+
+            fn name(&self) -> &'static str {
+                "share-json-probe"
+            }
+
+            async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
+                let path = request
+                    .get("path")
+                    .and_then(|path| path.as_str())
+                    .unwrap_or("");
+                if path == "_share.json" {
+                    self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                Err(ProviderError::NotFound(
+                    "share json probe has no content".into(),
+                ))
+            }
+        }
+
+        #[tokio::test]
+        async fn a_foreign_open_refuses_before_share_json_is_fetched() {
+            use super::super::*;
+            let _guard = HOME_CMD_ENV_LOCK.lock().await;
+            let temp = tempfile::tempdir().unwrap();
+            let home = temp.path().join("home");
+            let _home = ScopedEnvVar::set("HOME", home.clone());
+            let _xdg = ScopedEnvVar::set("XDG_DATA_HOME", home.join(".local/share"));
+            let saw_share = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let registry = ProviderRegistry::new();
+            registry
+                .register_sub_provider("content", Arc::new(ShareJsonProbe(Arc::clone(&saw_share))))
+                .await
+                .unwrap();
+            let error = open_fetched_share(&registry, CID, false, None)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("bundle_cid_invalid"), "{error}");
+            assert!(
+                !saw_share.load(std::sync::atomic::Ordering::SeqCst),
+                "_share.json was fetched for a foreign CID"
             );
         }
     }
