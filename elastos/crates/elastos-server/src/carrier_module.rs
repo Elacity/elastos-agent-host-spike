@@ -1,5 +1,5 @@
 //! The Runtime admits a Carrier the owner selects and keeps that choice.
-use crate::{bundle_admission as admission, config_file, runtime::Runtime, stage_cmd::Stage};
+use crate::{bundle_admission as admission, config_file, runtime::Runtime};
 use anyhow::{ensure, Context};
 use elastos_runtime::provider::CheckedExecutable;
 use sha2::{Digest, Sha256};
@@ -25,11 +25,8 @@ async fn admission_runtime(data: &Path) -> anyhow::Result<(Runtime, tempfile::Te
         .await?;
     Ok((runtime, scratch))
 }
-async fn admit(
-    runtime: &Runtime,
-    data: &Path,
-    cid: &str,
-) -> anyhow::Result<(CheckedExecutable, elastos_common::ProviderAuthority)> {
+type CarrierAdmit = (CheckedExecutable, elastos_common::ProviderAuthority);
+async fn admit(runtime: &Runtime, data: &Path, cid: &str) -> anyhow::Result<CarrierAdmit> {
     let cid = cid.parse()?;
     let budget = admission::BUNDLE_WALK_BUDGET;
     let (slot, walked) = admission::walk_provider_slot(data, &cid, budget)?;
@@ -37,22 +34,16 @@ async fn admit(
     let (_, provider) = runtime
         .admit_staged_bundle(&signature, &walked.bundle, &walked.report, budget, data)
         .await?;
-    let provider = provider.context("expected a native Carrier provider")?;
-    ensure!(
-        provider.surface.provider_scheme()? == "carrier",
-        "expected elastos://carrier"
-    );
-    let authority = provider
-        .surface
-        .authority
-        .context("missing Carrier authority")?;
+    let mut provider = provider.context("expected a native Carrier provider")?;
+    let scheme = provider.surface.provider_scheme()?;
+    ensure!(scheme == "carrier", "expected elastos://carrier");
+    let held = &mut provider.surface.authority;
+    let authority = held.take().context("missing Carrier authority")?;
     #[cfg(unix)]
     elastos_runtime::provider::admit_carrier_rights(&authority).map_err(anyhow::Error::msg)?;
     let entry = provider.manifest.entrypoint;
-    let bytes = walked
-        .bundle
-        .entry(&entry)
-        .context("missing Carrier entrypoint")?;
+    let bundle = &walked.bundle;
+    let bytes = bundle.entry(&entry).context("missing Carrier entrypoint")?;
     let pin = format!("sha256:{}", hex::encode(Sha256::digest(bytes)));
     let executable = CheckedExecutable::pinned(&slot.join(entry), &pin)
         .map_err(anyhow::Error::msg)?
@@ -82,22 +73,24 @@ pub async fn select(data: &Path, command: CarrierCommand) -> anyhow::Result<Stri
         CarrierCommand::Install { dir } => {
             let sig = signature_beside(&dir)?;
             let (runtime, _scratch) = admission_runtime(data).await?;
-            Stage::Carrier
-                .stage_selected(&runtime, data, &dir, &sig)
+            crate::stage_cmd::stage_selected(&runtime, data, &dir, &sig)
                 .await?
                 .cid
         }
         CarrierCommand::Use { cid } => cid,
     };
-    let _lock = crate::provider_install::lock_lifecycle(data).await?;
-    let (runtime, _scratch) = admission_runtime(data).await?;
-    admit(&runtime, data, &cid).await.map_err(|error| {
+    use crate::provider_install::lock_lifecycle;
+    use elastos_runtime::provider::ProviderError;
+    let refuse = |error: anyhow::Error| -> anyhow::Error {
         if !owner_use {
             return error;
         }
-        elastos_runtime::provider::ProviderError::Unavailable(format!("Carrier module: {error}"))
-            .into()
-    })?;
+        let message = format!("Carrier module: {error}");
+        anyhow::Error::from(ProviderError::Unavailable(message.clone())).context(message)
+    };
+    let _lock = lock_lifecycle(data).await.map_err(&refuse)?;
+    let (runtime, _scratch) = admission_runtime(data).await.map_err(&refuse)?;
+    admit(&runtime, data, &cid).await.map_err(&refuse)?;
     config_file::update(data, |table| {
         table.insert("carrier_module".into(), toml::Value::String(cid.clone()));
         Ok(())

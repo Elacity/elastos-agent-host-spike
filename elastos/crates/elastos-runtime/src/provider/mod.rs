@@ -91,8 +91,13 @@ pub fn admit_carrier_rights(authority: &elastos_common::ProviderAuthority) -> Re
         rights_table::RuntimeProviderId::Carrier,
         authority,
         rights_table::RIGHTS,
-    )
-    .map(|_| ())
+    )?;
+    for id in ["carrier-network", "bound-executable"] {
+        if !authority.rights.iter().any(|right| right.id == id) {
+            return Err(format!("carrier provider requires explicit {id} authority"));
+        }
+    }
+    Ok(())
 }
 pub use registry::STAGED_CONTENT_PUBLISH_OP;
 pub use registry::{

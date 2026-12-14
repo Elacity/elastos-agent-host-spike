@@ -5305,9 +5305,20 @@ fn carrier_manifest() -> serde_json::Value {
     manifest["authority"]["reason"] = serde_json::json!("Serve the Carrier");
     manifest["authority"]["capabilities"][0]["resource"] = serde_json::json!("elastos://carrier/*");
     manifest["authority"]["audit_events"][0] = serde_json::json!("carrier.read");
-    manifest["authority"]["rights"] = serde_json::json!([{
-        "id": "bound-executable", "rules": [r#"(allow process-exec (literal (param "PROVIDER_EXECUTABLE")))"#]
-    }]);
+    manifest["authority"]["rights"] = serde_json::json!([
+        {"id": "storage", "rules": [
+            r#"(allow file-read* (literal (param "STORAGE_PARENT")))"#,
+            r#"(allow file-read* file-write* (subpath (param "STORAGE_ROOT")))"#,
+        ]},
+        {"id": "bound-executable", "rules": [
+            r#"(allow process-exec (literal (param "PROVIDER_EXECUTABLE")))"#,
+        ]},
+        {"id": "carrier-network", "rules": [
+            "(allow network-outbound (remote ip))",
+            "(allow network-bind (local ip))",
+            "(allow network-inbound (local ip))",
+        ]},
+    ]);
     manifest
 }
 
@@ -9019,16 +9030,15 @@ async fn carrier_use_preserves_config_until_readmission() -> anyhow::Result<()> 
         select,
         CarrierCommand::{Install, Use},
     };
+    use crate::provider_install::start_approved_provider_bundle as start_bundle;
     use elastos_runtime::provider::ProviderError;
     let publisher = key(219);
     let home = Home::trusting(&[&publisher]).await;
     let data = home.data();
     fs::create_dir_all(&data)?;
     let config = data.join("config.toml");
-    let trusted = format!(
-        "trusted_keys = [\"{}\"]\n# preserve bytes on refusal\n",
-        hex::encode(publisher.verifying_key().to_bytes())
-    );
+    let hex_key = hex::encode(publisher.verifying_key().to_bytes());
+    let trusted = format!("trusted_keys = [\"{hex_key}\"]\n# preserve bytes on refusal\n");
     fs::write(&config, &trusted)?;
     let binary = b"carrier";
     let dir = write_bundle(&home, "ordinary", &provider_manifest(), binary, None);
@@ -9041,20 +9051,28 @@ async fn carrier_use_preserves_config_until_readmission() -> anyhow::Result<()> 
     assert!(!bundle_signature_path(&data, &other.parse()?).exists());
     assert!(!data.join("storage").exists());
     assert_eq!(fs::read(&config)?, trusted.as_bytes());
-    let record = module_record(
-        "carrier",
-        &did(&publisher.verifying_key()),
-        &sha256_hex(binary),
-    );
-    let mut bare = carrier_manifest();
-    bare["authority"]["rights"] = serde_json::json!([]);
-    let dir = write_bundle(&home, "empty", &bare, binary, Some(&record));
-    let cid = bundle_cid(&dir)?;
-    fs::write(dir.with_extension("sig.json"), signed(&cid, &publisher))?;
-    let error = select(&data, Install { dir }).await.unwrap_err();
-    assert!(error.to_string().contains("explicit rights"), "{error}");
-    assert_eq!(fs::read(&config)?, trusted.as_bytes());
-    let dir = write_bundle(&home, "carrier", &carrier_manifest(), binary, Some(&record));
+    let id = &did(&publisher.verifying_key());
+    let record = module_record("carrier", id, &sha256_hex(binary));
+    let full = carrier_manifest();
+    let rights = &full["authority"]["rights"];
+    for (name, alone, needle) in [
+        ("empty", None, "explicit rights"),
+        ("storage", Some(0), "carrier-network"),
+        ("network", Some(2), "bound-executable"),
+    ] {
+        let mut partial = full.clone();
+        partial["authority"]["rights"] = match alone {
+            Some(index) => serde_json::json!([rights[index].clone()]),
+            None => serde_json::json!([]),
+        };
+        let dir = write_bundle(&home, name, &partial, binary, Some(&record));
+        let cid = bundle_cid(&dir)?;
+        fs::write(dir.with_extension("sig.json"), signed(&cid, &publisher))?;
+        let error = select(&data, Install { dir }).await.unwrap_err();
+        assert!(error.to_string().contains(needle), "{name}: {error}");
+        assert_eq!(fs::read(&config)?, trusted.as_bytes());
+    }
+    let dir = write_bundle(&home, "carrier", &full, binary, Some(&record));
     let cid = bundle_cid(&dir)?;
     fs::write(dir.with_extension("sig.json"), signed(&cid, &publisher))?;
     assert_eq!(select(&data, Install { dir }).await?, cid);
@@ -9066,26 +9084,28 @@ async fn carrier_use_preserves_config_until_readmission() -> anyhow::Result<()> 
     assert!(matches!(
         select(&data, Use { cid: cid.clone() }).await,
         Err(refused) if matches!(refused.downcast_ref(), Some(ProviderError::Unavailable(_)))
+            && !refused.to_string().contains("peer unavailable")
     ));
     assert_eq!(fs::read(&config)?, trusted.as_bytes());
+    let bad = "trusted_keys = [\"zz\"]\n";
+    fs::write(&config, bad)?;
+    let bad_use = select(&data, Use { cid: cid.clone() }).await.unwrap_err();
+    assert!(
+        matches!(bad_use.downcast_ref(), Some(ProviderError::Unavailable(_)))
+            && !bad_use.to_string().contains("peer unavailable"),
+        "{bad_use}"
+    );
+    assert_eq!(fs::read(&config)?, bad.as_bytes());
+    fs::write(&config, &trusted)?;
     fs::write(signature, signed(&cid, &publisher))?;
     select(&data, Use { cid: cid.clone() }).await?;
     assert_eq!(crate::carrier_module::configured(&data)?, Some(cid.clone()));
     let registry = Arc::new(ProviderRegistry::new());
-    let error = crate::provider_install::start_approved_provider_bundle(
-        &home.runtime,
-        &registry,
-        &data,
-        &cid,
-    )
-    .await
-    .unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("carrier is not a bundle provider"),
-        "{error}"
-    );
+    let error = start_bundle(&home.runtime, &registry, &data, &cid)
+        .await
+        .unwrap_err();
+    let text = error.to_string();
+    assert!(text.contains("carrier is not a bundle provider"), "{text}");
     assert!(registry.schemes().await.is_empty());
     assert!(!elastos_runtime::provider::provider_scheme_interned(
         "carrier"
