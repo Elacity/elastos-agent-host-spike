@@ -236,10 +236,29 @@ fn manifests() -> BTreeMap<String, BTreeSet<String>> {
     let mut paths = Vec::new();
     collect_manifest_paths(&root, &mut paths);
     paths.sort();
+    let worker = root.join("capsules/elastos-component-worker/capsule.json");
+    assert!(paths.contains(&worker), "missing {}", worker.display());
     let mut result: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut used = Vec::new();
     for path in &paths {
         let manifest: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        if path == &worker {
+            // Home loads bytes over private stdio. The local resource declares
+            // the worker's authority without registering a Bus scheme.
+            assert_eq!(manifest["name"], "elastos-component-worker");
+            assert_eq!(manifest["author"], "elastos");
+            assert_eq!(manifest["role"], "provider");
+            assert_eq!(manifest["provides"], "localhost://worker/*");
+            assert_eq!(
+                manifest["authority"]["capabilities"],
+                serde_json::json!([{
+                    "resource": "localhost://worker/*",
+                    "actions": ["write"],
+                    "operations": ["load"]
+                }])
+            );
+            continue;
+        }
         if manifest["role"] != "provider" || manifest["author"] != "elastos" {
             continue;
         }
@@ -258,9 +277,6 @@ fn manifests() -> BTreeMap<String, BTreeSet<String>> {
             "webspace".to_owned()
         } else if provides == "localhost://*" {
             "localhost".to_owned()
-        } else if provides == "localhost://worker/*" {
-            // Home owns this scheme. The worker is a native stdio process.
-            "worker".to_owned()
         } else {
             panic!("unknown first-party provider scheme in {}", path.display());
         };
@@ -825,15 +841,19 @@ fn bus_v2_doc_lists_no_open_addressing_decision() {
 
 /// OPEN (P2-3 and P2-10): report both directions of manifest/action drift.
 /// The manifest scan walks the repository (see `manifests`); today it finds
-/// 16 first-party provider manifests (v2.0.2 deleted the four legacy
-/// decrypt, drm, key and rights provider manifests; the component worker
-/// is the sixteenth), including
+/// 15 first-party Bus provider manifests, including
 /// `elastos/capsules/localhost-provider/capsule.json` with its seven
 /// localhost operations.
 #[test]
 fn declared_versus_mapped_open() {
     let declared = pairs(&manifests());
-    let mapped = pairs(&mapped_pairs());
+    // Check Home's internal action separately from provider declarations.
+    let mut mapped = mapped_pairs();
+    assert_eq!(
+        mapped.remove("worker"),
+        Some(BTreeSet::from(["load".to_owned()]))
+    );
+    let mapped = pairs(&mapped);
     let declared_only: Vec<_> = declared.difference(&mapped).collect();
     let mapped_only: Vec<_> = mapped.difference(&declared).collect();
     println!(
@@ -893,9 +913,10 @@ fn file_operations_first() {
 fn third_party_operation_open() {
     let map = mapped_pairs();
     let first_party = manifests();
+    assert!(!first_party.contains_key("worker"));
     // Mapped schemes with no first-party manifest. `localhost` has one
     // (elastos/capsules/localhost-provider), found by the repository walk.
-    let internal = ["launch", "content", "inspect", "peer"];
+    let internal = ["launch", "content", "inspect", "peer", "worker"];
     for scheme in map.keys() {
         assert!(
             first_party.contains_key(scheme) || internal.contains(&scheme.as_str()),

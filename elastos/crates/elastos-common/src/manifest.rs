@@ -2399,6 +2399,13 @@ mod tests {
                     // frames over stdio in `worker_load_home::load`.
                     if manifest.name == "elastos-component-worker" {
                         assert_eq!(
+                            path,
+                            root.join("capsules/elastos-component-worker/capsule.json")
+                        );
+                        let authority = manifest.authority.as_ref().unwrap();
+                        assert!(authority.rights.is_empty(), "{}", path.display());
+                        assert!(authority.engine_rights.is_empty(), "{}", path.display());
+                        assert_eq!(
                             manifest.capsule_type,
                             CapsuleType::NativeProvider,
                             "{}",
