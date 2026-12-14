@@ -1277,10 +1277,9 @@ fn current_release_row(
     bundle: &CheckedBundle,
 ) -> anyhow::Result<bool> {
     let name = bundle.manifest_name();
-    if pins.component(name).is_none() {
+    let Ok(row) = pins.resolve(name, false) else {
         return Ok(false);
-    }
-    let row = pins.resolve(name, false)?;
+    };
     let record = pins.record(&row)?;
     Ok(record.name == name && record.bundle_cid == bundle.cid().to_string())
 }

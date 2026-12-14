@@ -5961,29 +5961,33 @@ async fn stored_stage_refuses_a_deeper_explicit_cid() {
         .is_empty());
 }
 
-#[tokio::test]
-async fn stored_stage_registers_a_named_provider() {
-    let manifest = serde_json::json!({
+fn stage_provider_manifest(name: &str, scheme: &str) -> serde_json::Value {
+    serde_json::json!({
         "schema": "elastos.capsule/v1",
-        "name": "edge",
+        "name": name,
         "version": "0.1.0",
         "role": "provider",
         "type": "native-provider",
         "execution": "native-provider",
         "runtime_abi": "elastos.provider-stdio/v1",
         "entrypoint": "payload.bin",
-        "provides": "elastos://example/*",
-        "asks": [{"resource": "elastos://example/probe", "actions": ["read"]}],
+        "provides": format!("elastos://{scheme}/*"),
+        "asks": [{"resource": format!("elastos://{scheme}/probe"), "actions": ["read"]}],
         "authority": {
             "reason": "Serve the example fixture",
             "capabilities": [{
-                "resource": "elastos://example/*",
+                "resource": format!("elastos://{scheme}/*"),
                 "actions": ["read"],
                 "operations": ["get"]
             }],
             "audit_events": ["example.read"]
         }
-    });
+    })
+}
+
+#[tokio::test]
+async fn stored_stage_registers_a_named_provider() {
+    let manifest = stage_provider_manifest("edge", "example");
     let edge = pack_manifest(&manifest, &[("payload.bin", b"provider")]);
     let (home, admission, _) =
         signed_closure_with_seed(&[("edge".into(), edge.clone())], &[], &[], Some([71; 32]));
@@ -6024,6 +6028,59 @@ async fn stored_stage_registers_a_named_provider() {
     assert_eq!(pending[0].bundle_cid, cid);
     assert_eq!(pending[0].publisher_did, record.signer_did);
     assert_eq!(pending[0].scheme, "example");
+}
+
+#[tokio::test]
+async fn stored_stage_accepts_another_provider_when_a_grant_has_no_platform_row() {
+    use crate::bundle_admission::{admit_bundle_manifest, walk_folder, BUNDLE_WALK_BUDGET};
+    use crate::provider_install as install;
+
+    let prior = stage_provider_manifest("stranger", "prior");
+    let edge = stage_provider_manifest("edge", "example");
+    let archives = [
+        (
+            "stranger".into(),
+            pack_manifest(&prior, &[("payload.bin", b"old")]),
+        ),
+        (
+            "edge".into(),
+            pack_manifest(&edge, &[("payload.bin", b"new")]),
+        ),
+    ];
+    let (home, admission, _) = signed_closure_with_seed(&archives, &[], &[], Some([71; 32]));
+    let pins = admission.pins.as_ref().unwrap();
+    assert!(pins.component("stranger").is_some());
+    assert!(pins.resolve("stranger", false).is_err());
+
+    // The stored grant predates the release that dropped this platform.
+    let key = fixture_key(&home.data);
+    let publisher = crate::crypto::encode_signing_key_did(&key);
+    let old = tempfile::tempdir().unwrap();
+    fs::write(old.path().join("capsule.json"), prior.to_string()).unwrap();
+    fs::write(old.path().join("payload.bin"), b"old").unwrap();
+    let old_cid = sign_slot(&home.data, old.path(), &key);
+    let walked = walk_folder(old.path(), BUNDLE_WALK_BUDGET).unwrap();
+    let admitted = admit_bundle_manifest(&walked.bundle).unwrap();
+    install::record_staged_provider(&home.data, &old_cid, &publisher, &admitted.surface).unwrap();
+    crate::api::gateway::approve_bundle_for_start_test(&home.data, &old_cid).await;
+
+    let row = install_row(&home, &admission, "edge", &archives[1].1, true).await;
+    let source = home.data.join(row.info().install_path.as_ref().unwrap());
+    let cid = &pins.record(&row).unwrap().bundle_cid;
+    let signature = sign_outside(&home.data, "edge.sig.json", cid, &key);
+    let (runtime, _hold) = runtime_on(&home.data, &[]).await;
+    let staged = crate::stage_cmd::stage_bundle(&runtime, &home.data, &source, &signature)
+        .await
+        .unwrap();
+    assert!(staged.files_written);
+    assert_eq!(staged.signer_did, publisher);
+    install::with_store(&home.data, false, |store| {
+        assert_eq!(store.grants[&old_cid].request.publisher_did, publisher);
+        assert_eq!(store.pending[cid].publisher_did, publisher);
+        assert!(store.replacements.is_empty());
+        Ok(((), false))
+    })
+    .unwrap();
 }
 
 #[cfg(target_os = "linux")]
