@@ -3181,6 +3181,18 @@ class CliFixtureTests(unittest.TestCase):
                 with patch.dict(proof[stage], {field: value}):
                     refused((stage, field))
 
+    def test_check_result_rejects_a_staged_prefix_that_is_not_an_inventory_file(self):
+        result = self.hop_result()
+        home = result["paths"]["m1-install"]["checks"]["initial-home"]
+        for staged in ("bin/wallet-provider-missing", "capsules/library/"):
+            with self.subTest(staged=staged):
+                home["interruption"]["staged"] = staged
+                with self.assertRaisesRegex(ValueError, "support staging"):
+                    observer.cli_check_result(result, "x86_64-linux")
+        for staged in ("bin/wallet-provider", "capsules/library/browser/index.html"):
+            home["interruption"]["staged"] = staged
+            self.assertEqual(observer.cli_check_result(result, "x86_64-linux")["status"], "passed")
+
     def test_v202_controller_can_stage_candidate_provider_metadata(self):
         root, manifest = self.assert_generated_signed_fixture(target_version="3.0.0")
         for release in ("old", "new"):
@@ -3214,7 +3226,7 @@ const offer = (changes, current_version = "3.0.0", new_version = "3.0.1") =>
   ({ shown: true, can_apply: true, offer: true, changes: "Fixture " + changes, current_version, new_version });
 const updated = installed_version => ({ shown: true, installed_version, status: `Updated to ${installed_version}. Reload Home to finish.` });
 const kept = { shown: true, same_window: true, can_apply: true, installed_version: "3.0.0", current_version: "3.0.0" };
-let states, doc, appearance, reads, writes, corrupt, rows;
+let states, doc, appearance, reads, writes, corrupt, rows, recoveryExports;
 const readSystemUpdateState = () => states.shift();
 const capsuleFrameForTarget = () => ({locator: () => ({evaluate: async () => {}}),
   evaluate: fn => fn === readSystemUpdateState ? fn() : null});
@@ -3223,14 +3235,24 @@ const files = {}, writeFileSync = (name, text) => { files[name] = text; };
 const renameSync = (tmp, name) => { if (name.startsWith("data-")) rows[name.slice(5,-5)] = JSON.parse(files[tmp]); };
 function browserApi(_, token, path, opts) {
   if (opts) appearance = {theme: opts.body.theme, revision: (appearance?.revision ?? 0) + 1};
+  // The export restores Profile coverage, as the Recovery Kit hand-off does.
+  // A status read after that export no longer shows the planted loss.
+  const lostProfile = corrupt === "profile_coverage" && rows.before && recoveryExports < 2;
+  const actions = lostProfile ? ["download_recovery_kit_with_profile"] : [];
   return {ok: true, body: opts ? appearance : {appearance, principal_id: "owner", localhost_root: root,
     protection_configured: true, root_encrypted: !(corrupt === "encryption" && rows.before),
-    recovery_configured: true, recovery_download_available: true}};
+    recovery_configured: true, recovery_download_available: true, required_actions: actions}};
 }
 async function checkSystemRecoveryExport(_, frame, user, bind) {
+  recoveryExports += 1;
   const expected = {principal_id: user.principal_id, localhost_root: root};
+  let recoveryPhrase = "phrase-kept-in-memory";
+  if (rows.before && corrupt === "phrase") recoveryPhrase = undefined;
+  if (rows.before && corrupt === "phrase_changed") recoveryPhrase = "phrase-removed";
   const bundle = {...expected, schema: "elastos.full-recovery-bundle/v1", included: {data_kit: true, people_identity: true},
-    data_kit: {...expected, schema: "elastos.recovery-kit/v1", data_key_id: "key"},
+    data_kit: {...expected, schema: "elastos.recovery-kit/v1", data_key_id: "key",
+      protector_id: "protector:recovery:owner", recovery_phrase: recoveryPhrase,
+      wrapped_data_key: "wrapped-key-kept-in-memory"},
     people_identity: {schema: "elastos.people.recovery-identity/v1", profile_authority_bundle: {
       schema: "elastos.profile-authority-bundle/v1", profile_signing_seed_hex: "a".repeat(64),
       signed_profile: {payload: {profile_did: corrupt === "profile" && reads === 2 ? "did:key:zother" : "did:key:zowner"}}}}};
@@ -3247,11 +3269,12 @@ async function fetch(path, options) {
   return new Response(++reads === corrupt ? "changed" : doc);
 }
 const failures = {profile: /authority changed/, proof_binding_id: /changed account/, principal_id: /changed account/,
-  encryption: /lost protected storage/};
+  encryption: /lost protected storage/, profile_coverage: /Profile coverage/, phrase: /recovery phrase/,
+  phrase_changed: /authority changed/};
 for (corrupt of [null, 0, 2, 3, 4, 5, ...Object.keys(failures)]) {
   const retry = corrupt !== null;
   process.env.HOME_VIRTUAL_AUTH_UPDATE_ROLLBACK = retry ? "1" : "0";
-  [reads, writes, rows, appearance, doc] = [0, 0, {}, null, null];
+  [reads, writes, rows, appearance, doc, recoveryExports] = [0, 0, {}, null, null, 0];
   const first = offer("new", "2.0.2", "3.0.0");
   states = [{shown:true, installed_version:"2.0.2", status:"Home is up to date."}, first, first, updated("3.0.0"),
     offer("tampered-binary"), {...kept, status:"refused"}, offer("unknown-kind"), {...kept, status:"install"},
@@ -3266,8 +3289,13 @@ for (corrupt of [null, 0, 2, 3, 4, 5, ...Object.keys(failures)]) {
   }
 }
 """
-        rows = json.loads(subprocess.check_output(
-            ["node", "--input-type=module"], input=functions + script, text=True, timeout=10))
+        raw = subprocess.check_output(
+            ["node", "--input-type=module"], input=functions + script, text=True, timeout=10)
+        self.assertNotIn("phrase-kept-in-memory", raw)
+        self.assertNotIn("phrase-removed", raw)
+        self.assertNotIn("wrapped-key-kept-in-memory", raw)
+        self.assertNotIn("protector:recovery:owner", raw)
+        rows = json.loads(raw)
         self.assertIn("rollback", rows)
         home = self.hop_result()["paths"]["m1-install"]["checks"]["initial-home"]
         proof = {k: dict(v, sentinels_match=True) for k, v in rows.items()} | {"localhost_file_sha256_matches": True}

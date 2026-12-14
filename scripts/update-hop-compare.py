@@ -4459,6 +4459,25 @@ def cli_run(config, output, local_rehearsal=None):
     return run_exit(result, result["status"] == "passed")
 
 
+def cli_staged_inventory_file(path):
+    """One downloaded candidate support file.
+
+    Native support matches an exact bin name. A capsule file sits strictly
+    inside its inventoried directory. A shared prefix is not that file.
+    """
+    if type(path) is not str or not path or path.endswith("/"):
+        return False
+    if any(part in ("", ".", "..") for part in Path(path).parts):
+        return False
+    for entry in CLI_RELEASE_SUPPORT:
+        if entry.endswith("/"):
+            if path.startswith(entry) and len(path) > len(entry):
+                return True
+        elif path == entry:
+            return True
+    return False
+
+
 def cli_check_result(result, platform):
     """The CI verdict on a run's result.json, which the job summary shows: the journey passed
     along the supported path from the pinned published release (its System installed the
@@ -4494,7 +4513,7 @@ def cli_check_result(result, platform):
     stages, next_version = home["system"]["stages"], cli_advance_version(target)
     interruption = home.get("interruption", {})
     need(interruption.get("phase") in ("downloading", "verifying") and interruption.get("cleaned") is True
-         and str(interruption.get("staged")).startswith(CLI_RELEASE_SUPPORT), "missing support staging and recovery proof")
+         and cli_staged_inventory_file(interruption.get("staged")), "missing support staging and recovery proof")
     retry = stages.get("retry-offer", {})
     need(retry.get("current_version") == previous["version"] and retry.get("new_version") == target,
          "the recovered Home did not offer the same upgrade")

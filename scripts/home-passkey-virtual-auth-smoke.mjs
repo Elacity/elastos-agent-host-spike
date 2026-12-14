@@ -4509,19 +4509,24 @@ async function checkSystemUpdate(page, passkey) {
     const appearance = summary.body?.appearance;
     assert(summary.ok && appearance?.theme === preference.theme && appearance.revision === preference.revision,
       `Home lost the saved preference at ${name}`);
-    // Check protection before another export can create or repair it.
+    // Check protection and Profile coverage before another export can repair them.
     const protectedRoot = async () => {
       const { ok, body: info } = await browserApi(page, token, "/api/auth/recovery/status");
       root_encrypted = info?.root_encrypted;
+      const actions = info?.required_actions;
       assert(ok && info?.principal_id === passkey.principal_id && info.localhost_root === root
         && info.protection_configured === true && root_encrypted === true && info.recovery_configured === true
         && info.recovery_download_available === true, `Home lost protected storage at ${name}`);
+      assert(Array.isArray(actions) && !actions.includes("download_recovery_kit_with_profile"),
+        `Home lost Recovery Kit Profile coverage at ${name}`);
     };
     if (!initial) await protectedRoot();
     const system = await openDesktopAppWindow(page, "system");
-    const kit = await checkSystemRecoveryExport(page, system, passkey, (currentRoot, identity) => {
-      if (initial) [root, binding] = [currentRoot, identity];
-      recovery_binding_matches = currentRoot.startsWith("localhost://Users/") && currentRoot === root && identity === binding;
+    const kit = await checkSystemRecoveryExport(page, system, passkey, (currentRoot, material) => {
+      if (initial) [root, binding] = [currentRoot, material];
+      // `binding` keeps the original phrase, wrapped key and protector in memory.
+      recovery_binding_matches = currentRoot.startsWith("localhost://Users/") && currentRoot === root
+        && sameRecoveryMaterial(binding, material);
       assert(recovery_binding_matches, `Recovery Kit authority changed at ${name}`);
     });
     assert(binding && kit.download_deleted && kit.virtual_step_up_checked, "Recovery Kit check incomplete");
@@ -4598,6 +4603,18 @@ async function checkSystemUpdate(page, passkey) {
     next_offer: nextOffer, next_updated: nextUpdated, undone, same_account: true };
 }
 
+function sameRecoveryMaterial(kept, material) {
+  if (!kept || !material) {
+    return false;
+  }
+  return material.data_key_id === kept.data_key_id
+    && material.profile_did === kept.profile_did
+    && material.profile_signing_seed_hex === kept.profile_signing_seed_hex
+    && material.recovery_phrase === kept.recovery_phrase
+    && material.wrapped_data_key === kept.wrapped_data_key
+    && material.protector_id === kept.protector_id;
+}
+
 async function readRecoveryExportDownload(download, expected, checkBinding) {
   // Read only in memory, bound the allocation, and give parse failures a fixed
   // message: JSON syntax errors can otherwise quote recovery key material.
@@ -4634,14 +4651,30 @@ async function readRecoveryExportDownload(download, expected, checkBinding) {
     && typeof profile.signed_profile?.payload?.profile_did === "string"
     && profile.signed_profile.payload.profile_did.startsWith("did:key:z"),
   "Recovery Kit download is missing its Profile authority");
+  const dataKit = bundle.data_kit;
+  const recoveryPhrase = dataKit?.recovery_phrase;
+  const wrappedDataKey = dataKit?.wrapped_data_key;
+  const protectorId = dataKit?.protector_id;
+  assert(typeof recoveryPhrase === "string" && recoveryPhrase.length > 0,
+    "Recovery Kit download is missing its recovery phrase");
+  assert(typeof wrappedDataKey === "string" && wrappedDataKey.length > 0,
+    "Recovery Kit download is missing its wrapped data key");
+  assert(typeof protectorId === "string" && protectorId.length > 0,
+    "Recovery Kit download is missing its protector");
   if (checkBinding) {
-    const key = bundle.data_kit.data_key_id;
+    const key = dataKit.data_key_id;
     assert(typeof key === "string" && key, "Recovery Kit has no data key id");
-    checkBinding(bundle.localhost_root, createHash("sha256").update(JSON.stringify([
-      key, profile.signed_profile.payload.profile_did, profile.profile_signing_seed_hex,
-    ])).digest("hex"));
+    checkBinding(bundle.localhost_root, {
+      data_key_id: key,
+      profile_did: profile.signed_profile.payload.profile_did,
+      profile_signing_seed_hex: profile.profile_signing_seed_hex,
+      recovery_phrase: recoveryPhrase,
+      wrapped_data_key: wrappedDataKey,
+      protector_id: protectorId,
+    });
   }
-  // Keep the bundle, key material, and download path out of the report.
+  // The phrase, wrapped key and protector stay in the caller's memory. This
+  // result, and every report built from it, leaves them out.
   return { bytes, profile_included: true, principal_binding_checked: true };
 }
 // #endregion system-update-journey
