@@ -780,6 +780,12 @@ fn matching_marker_cannot_repair_missing_roots_or_bypass_auth() {
     }
     let (next, _home) = request_startup(root, &did);
     let prepared = next.prepare("fixture").unwrap();
+    // With prototype agents, the spend audit can create Auth during prepare.
+    // Start the second check with both Local and Auth absent.
+    let auth_dir = root.join("ElastOS/System/Auth");
+    if cfg!(feature = "prototype-agents") && auth_dir.try_exists().unwrap() {
+        fs::rename(&auth_dir, runtime.path().join("prepared-auth")).unwrap();
+    }
     fs::remove_dir(root.join("Local")).unwrap();
     assert!(prepared.serve_identity().is_err());
     assert!(!root.join("Local").try_exists().unwrap());

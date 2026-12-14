@@ -2000,11 +2000,21 @@ pub(crate) enum StartupMarker {
 
 #[cfg(all(test, unix))]
 fn startup_marker(data_dir: &Path, device_key: &[u8; 32]) -> anyhow::Result<MarkerPlan> {
-    let marker = data_dir.join("identity").join(LOCALHOST_MIGRATION_MARKER);
+    let identity = data_dir.join("identity");
+    identity_is_directory_or_absent(&identity)?;
+    let marker = identity.join(LOCALHOST_MIGRATION_MARKER);
     let file_key = zeroize::Zeroizing::new(localhost_file_key(device_key)?);
     let plan = read_marker_plan(&marker, &file_key)?;
     if matches!(plan, MarkerPlan::Mismatch) && !encrypted_roots_absent(data_dir)? {
         return Err(localhost_refused(&marker, "mismatch"));
+    }
+    // Agent recovery can create ElastOS between the two prepares. Confirm
+    // a matching marker under the lock without starting a file walk.
+    if matches!(plan, MarkerPlan::Keep) {
+        let _lock = acquire_migration_lock(data_dir)?;
+        if !matches!(read_marker_plan(&marker, &file_key)?, MarkerPlan::Keep) {
+            return Err(localhost_refused(&marker, "changed"));
+        }
     }
     Ok(plan)
 }
