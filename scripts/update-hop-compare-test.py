@@ -3092,14 +3092,22 @@ class CliFixtureTests(unittest.TestCase):
         installer_status = (f"ElastOS {following} needs the install command once; this Home cannot apply it itself. "
                             "Your current version is unchanged. Run this once: curl -fsSL 'https://publisher.invalid/install.sh' | bash")
         refusals = {case: {"status": "passed"} for case in observer.CLI_REFUSALS}
+        data = {name: {"same_passkey": True, "same_principal": True, "recovery_binding_matches": True,
+                       "root_encrypted": True, "sentinels_match": True, "localhost_file_sha256": hashlib.sha256(
+                           b"My Home upgrade document.\n").hexdigest(), "theme": "auto", "revision": 1}
+                for name in ("before", "cutover", "next", "undo")}
+        data["undo"].update(theme="light", revision=2)
+        data["localhost_file_sha256_matches"] = True
         return {"schema": "elastos.update-hop.result/v1", "status": "passed", "platform": "x86_64-linux",
                 "old": {"version": pinned}, "new": {"version": new},
                 "previous_release": {"version": pinned},
                 "paths": {"m1-install": {"checks": {**refusals, "initial-home": {
+                    "user_data_zero_loss": data,
                     "system": {"did_provider_started": True, "provider_warnings": {"new": []},
                                "published_system": {"phase": "updated", "from": pinned, "to": new},
                                "installer_required": {"phase": "failed", "home_kept": True, "support_unchanged": True},
                                "stages": {"refused": {"current_version": new},
+                                          "post-update-item": {"theme": "light", "revision": 2},
                                           "installer-offer": {"current_version": new, "changes": "Fixture unknown-kind"},
                                           "installer-required": {"current_version": new, "status": installer_status},
                                           "next-updated": {"current_version": following}}},
@@ -3111,6 +3119,133 @@ class CliFixtureTests(unittest.TestCase):
                           "m2-discovery": {"checks": {**json.loads(json.dumps(refusals)), observer.CLI_INSTALLER_CASE: {"status": "passed"},
                                                       observer.CLI_UBUNTU_CASE: {"status": "passed", "home": {"authenticated_health": True},
                                                                                  "update": {"from": new, "to": following}}}}}}
+
+    def test_user_data_sentinels_match_the_original_fixture(self):
+        names = ("config/fixture.json", "state/sentinel", "capsules/sentinel/data")
+        directory = self.root / "home"
+        for name in names:
+            self.manifest["consumer"]["files"][name] = self.add("original/" + name, name.encode())
+            path = directory / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(name)
+        observer.cli_check_sentinels(self.manifest, directory)
+        for name in names:
+            path = directory / name
+            path.write_text("changed")
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                observer.cli_check_sentinels(self.manifest, directory)
+            path.write_text(name)
+
+    def test_check_result_requires_user_data_zero_loss(self):
+        result = self.hop_result(self.v3_start(), "3.0.0", "3.0.1")
+        result["target_version"] = "3.0.0"
+        home = result["paths"]["m1-install"]["checks"]["initial-home"]
+        proof = home.pop("user_data_zero_loss", {})
+        with self.subTest(case="missing"), self.assertRaises(ValueError):
+            observer.cli_check_result(result, "x86_64-linux")
+        home["user_data_zero_loss"] = dict(proof, localhost_file_sha256_matches=False)
+        with self.subTest(case="file changed"), self.assertRaises(ValueError):
+            observer.cli_check_result(result, "x86_64-linux")
+
+        home["user_data_zero_loss"] = proof
+        home["system"]["stages"]["retry-offer"] = {"current_version": result["old"]["version"]}
+        proof["rollback"] = proof["before"].copy()
+        self.assertEqual(observer.cli_check_result(result, "x86_64-linux")["status"], "passed")
+        for stage in ("before", "rollback", "cutover", "next", "undo"):
+            changed = copy.deepcopy(result)
+            del changed["paths"]["m1-install"]["checks"]["initial-home"]["user_data_zero_loss"][stage]
+            with self.subTest(missing=stage), self.assertRaises(ValueError):
+                observer.cli_check_result(changed, "x86_64-linux")
+            for field in proof[stage]:
+                changed = copy.deepcopy(result)
+                row = changed["paths"]["m1-install"]["checks"]["initial-home"]["user_data_zero_loss"][stage]
+                row[field] = {"theme": "dark", "revision": 3,
+                              "localhost_file_sha256": "b" * 64}.get(field, False)
+                with self.subTest(stage=stage, field=field), self.assertRaises(ValueError):
+                    observer.cli_check_result(changed, "x86_64-linux")
+
+    def test_system_reads_the_original_document_after_each_restart(self):
+        # Exercise the smoke functions without loading Playwright or starting a Home.
+        source = Path(__file__).with_name("home-passkey-virtual-auth-smoke.mjs").read_text()
+        self.assertIn("async function checkUpdateDocument(", source)
+        functions = source[source.index("async function checkUpdateDocument("):source.index("async function checkSystemRecoveryExport(")]
+        script = r"""
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+const SYSTEM_UPDATE_CURRENT = "2.0.2", SYSTEM_UPDATE_NEW = "3.0.0", SYSTEM_UPDATE_NEXT = "3.0.1";
+const SYSTEM_UPDATE_DIR = ".", SYSTEM_UPDATE_INSTALL_COMMAND = "install", join = (_, file) => file;
+const passkey = { proof_binding_id: "proof", principal_id: "owner" }, root = "localhost://Users/a";
+const currentPasskey = () => passkey, refreshCurrentHomeToken = () => ({ ok: true, homeToken: "home" });
+const existsSync = () => true, waitForSignedHome = async () => {}, location = {hash: "#home_token=library"};
+const page = { screenshot: async () => {}, reload: async () => {} };
+const offer = (changes, current_version = "3.0.0", new_version = "3.0.1") =>
+  ({ shown: true, can_apply: true, offer: true, changes: "Fixture " + changes, current_version, new_version });
+const updated = installed_version => ({ shown: true, installed_version, status: `Updated to ${installed_version}. Reload Home to finish.` });
+const kept = { shown: true, same_window: true, can_apply: true, installed_version: "3.0.0", current_version: "3.0.0" };
+let states, doc, appearance, reads, writes, corrupt, rows;
+const readSystemUpdateState = () => states.shift();
+const capsuleFrameForTarget = () => ({locator: () => ({evaluate: async () => {}}),
+  evaluate: fn => fn === readSystemUpdateState ? fn() : null});
+const openDesktopAppWindow = async () => ({evaluate: (fn, args) => fn(args)});
+const files = {}, writeFileSync = (name, text) => { files[name] = text; };
+const renameSync = (tmp, name) => { if (name.startsWith("data-")) rows[name.slice(5,-5)] = JSON.parse(files[tmp]); };
+function browserApi(_, token, path, opts) {
+  if (opts) appearance = {theme: opts.body.theme, revision: (appearance?.revision ?? 0) + 1};
+  return {ok: true, body: opts ? appearance : {appearance, principal_id: "owner", localhost_root: root,
+    protection_configured: true, root_encrypted: true, recovery_configured: true, recovery_download_available: true}};
+}
+async function checkSystemRecoveryExport(_, frame, user, bind) {
+  const expected = {principal_id: user.principal_id, localhost_root: root};
+  const bundle = {...expected, schema: "elastos.full-recovery-bundle/v1", included: {data_kit: true, people_identity: true},
+    data_kit: {...expected, schema: "elastos.recovery-kit/v1", data_key_id: "key"},
+    people_identity: {schema: "elastos.people.recovery-identity/v1", profile_authority_bundle: {
+      schema: "elastos.profile-authority-bundle/v1", profile_signing_seed_hex: "a".repeat(64),
+      signed_profile: {payload: {profile_did: corrupt === "profile" && reads === 2 ? "did:key:zother" : "did:key:zowner"}}}}};
+  await readRecoveryExportDownload({createReadStream: () => [Buffer.from(JSON.stringify(bundle))]}, expected, bind);
+  return {download_deleted: true, virtual_step_up_checked: true};
+}
+async function fetch(path, options) {
+  assert.equal(new URL(path, "http://localhost").searchParams.get("uri"), root + "/Documents/upgrade.txt");
+  if (options.method === "PUT") {
+    writes++;
+    doc = options.body;
+    return {ok: true, json: async () => ({status: "ok"})};
+  }
+  assert(path.startsWith("/api/provider/object/download/raw?"));
+  const bytes = ++reads === corrupt ? "changed" : doc;
+  return {ok: true, arrayBuffer: async () => new TextEncoder().encode(bytes).buffer};
+}
+for (corrupt of [null, 0, 2, 3, 4, 5, "profile"]) {
+  const retry = corrupt !== null;
+  process.env.HOME_VIRTUAL_AUTH_UPDATE_ROLLBACK = retry ? "1" : "0";
+  reads = writes = 0;
+  rows = {};
+  appearance = doc = null;
+  const first = offer("new", "2.0.2", "3.0.0");
+  states = [{shown:true, installed_version:"2.0.2", status:"Home is up to date."}, first, first, updated("3.0.0"),
+    offer("tampered-binary"), {...kept, status:"refused"}, offer("unknown-kind"), {...kept, status:"install"},
+    offer("next"), updated("3.0.1")];
+  if (!retry) states.splice(2, 1);
+  const run = checkSystemUpdate(page, passkey);
+  if (corrupt) await assert.rejects(run, corrupt === "profile" ? /authority changed/ : /document changed/);
+  else {
+    await run;
+    assert.equal(reads, retry ? 5 : 4);
+    assert.equal(writes, 1);
+    assert.equal("rollback" in rows, retry);
+    if (retry) console.log(JSON.stringify(rows));
+  }
+}
+"""
+        run = subprocess.run(["node", "--input-type=module"], input=functions + script, text=True,
+                             capture_output=True, timeout=10)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        rows = json.loads(run.stdout)
+        self.assertIn("rollback", rows)
+        for row in rows.values():
+            row["sentinels_match"] = True
+        observer.cli_check_user_data(dict(rows, localhost_file_sha256_matches=True),
+                                     {"retry-offer": {}, "post-update-item": {"theme": "light", "revision": 2}})
 
     def test_v3_target_selects_the_first_hop_and_checks_both_versions(self):
         with patch.dict(observer.os.environ, {"ELASTOS_UPDATE_HOP_TARGET_VERSION": "3.0.0"}):

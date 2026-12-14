@@ -3621,7 +3621,41 @@ def cli_port_released(value):
             need(probe.connect_ex(address) != 0, "initial Home listener survives shutdown")
 
 
-def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None, root=None):
+CLI_DOCUMENT_SHA256 = hashlib.sha256(b"My Home upgrade document.\n").hexdigest()
+
+
+def cli_check_sentinels(manifest, directory):
+    for name in ("config/fixture.json", "state/sentinel", "capsules/sentinel/data"):
+        path = cli_path(directory, name)
+        source = manifest["consumer"]["files"].get(name)
+        need(path.is_file() and source in manifest["files"] and digest(path) == manifest["files"][source]["sha256"],
+             "Home lost or changed " + name)
+
+
+def cli_check_user_data(proof, stages):
+    need(isinstance(proof, dict) and proof.get("localhost_file_sha256_matches") is True,
+         "Home lacks matching user document checksums")
+    required = {"before", "cutover", "next", "undo"}
+    if "retry-offer" in stages:
+        required.add("rollback")
+    need(set(proof) == required | {"localhost_file_sha256_matches"}, "Home user data checks are incomplete")
+    flags = {"same_passkey", "same_principal", "recovery_binding_matches", "root_encrypted", "sentinels_match"}
+    for name in required:
+        row = proof[name]
+        need(isinstance(row, dict) and set(row) == flags | {"localhost_file_sha256", "theme", "revision"}
+             and all(row[key] is True for key in flags) and row["localhost_file_sha256"] == CLI_DOCUMENT_SHA256
+             and row["theme"] == ("light" if name == "undo" else "auto")
+             and type(row["revision"]) is int and row["revision"] > 0,
+             "Home user data changed at " + name)
+    revision = proof["before"]["revision"]
+    written = stages.get("post-update-item")
+    need(all(proof[key]["revision"] == revision for key in required - {"undo"})
+         and proof["undo"]["revision"] > revision and isinstance(written, dict)
+         and written.get("theme") == "light" and type(written.get("revision")) is int
+         and written["revision"] == proof["undo"]["revision"], "Home preference revision changed")
+
+
+def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None, root=None, recover=None):
     """Run the installed entrypoint; Runtime alone admits and owns its child. A real-runtime
     fixture then runs the supported update path through the pages (cli_home_system_journey)
     and undoes it, starting Home again on the first release with signed records."""
@@ -3708,13 +3742,21 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
         write(stages / ("restart-" + name + ".json"), {"version": manifest[release]["version"], "generation": ready["generation"]})
         return ready
 
+    user_data = {}
+
+    def observe_data(name):
+        cli_check_sentinels(manifest, directory)
+        row = cli_private_json(stages / ("data-" + name + ".json"), limit=1024)
+        user_data[name] = {**row, "sentinels_match": True}
+
     def undo(browser):
         """Refuse a plain downgrade, then Undo to the signed release with the same data
         and account. Refuse explicit rollback to the pre-records release while Home runs."""
         written = cli_path(directory, "state/written-after-update")
         written.write_text(os.urandom(16).hex() + "\n")
         written.chmod(0o600)
-        before["preserved"] = cli_home_snapshot(manifest, home_path)["preserved"]
+        # Extend the original snapshot only by the file we just wrote.
+        before["preserved"]["data"]["state"]["written-after-update"] = digest(written)
         need(stop() == 0, "Home did not stop cleanly before Undo")
         released()
         need(cli_home_snapshot(manifest, home_path) == before, "Home stop changed the updated installation or user data")
@@ -3738,6 +3780,7 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
         need(browser.wait(timeout=420) == 0 and (stages / "undone.json").exists(),
              "Home did not reconnect the same account and preference on the previous release"
              + cli_ci_stderr_detail(processes, manifest, "home-system", "System"))
+        observe_data("undo")
         need(cli_home_snapshot(manifest, home_path) == before, "the previous release changed data written after the update")
         publish("old")
         release_before = cli_rollback_release_snapshot(home_path)
@@ -3764,12 +3807,17 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
         proof = start("initial-home-start", "old")
         need(cli_home_snapshot(manifest, home_path) == before, "initial Home changed installed trust, identity or preserved data")
         if manifest["proof_kind"] == "real-runtime":
-            proof["system"], browser = cli_home_system_journey(processes, manifest, home_path, publish, root)
+            proof["system"], browser = cli_home_system_journey(processes, manifest, home_path, publish, root,
+                                                               observe_data, recover)
             identities.extend((proof["system"]["published_system"]["host"], proof["system"]["host"]))
             # The System update replaced the installed release; shutdown must keep exactly that.
             expect(CLI_SYSTEM_PHASE)
             cli_verify_setup_support(root, cli_support_view(manifest, "new"), home_path)
             proof["undo"] = undo(browser)
+            user_data["localhost_file_sha256_matches"] = all(
+                row["localhost_file_sha256"] == CLI_DOCUMENT_SHA256 for row in user_data.values())
+            cli_check_user_data(user_data, proof["system"]["stages"])
+            proof["user_data_zero_loss"] = user_data
     except Exception as error:
         failure = error
         # Before the stop below rewrites controller status: the failed start as it was.
@@ -3805,7 +3853,7 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
     return proof
 
 
-def cli_home_system_journey(processes, manifest, home_path, publish, root):
+def cli_home_system_journey(processes, manifest, home_path, publish, root, observe_data, recover):
     """Through the real pages, the supported update path from the published release:
     create the first account and see Home up to date; the published release's System installs
     this source although its support changed and Home reconnects; this source's System
@@ -3822,6 +3870,7 @@ def cli_home_system_journey(processes, manifest, home_path, publish, root):
                HOME_VIRTUAL_AUTH_PROFILE=str(output / "browser-profile"), HOME_VIRTUAL_AUTH_CLEANUP="0",
                HOME_VIRTUAL_AUTH_SHELL_SWITCH="0", HOME_VIRTUAL_AUTH_UPDATE_DIR=str(output),
                HOME_VIRTUAL_AUTH_UPDATE_VERSIONS=" ".join(manifest[name]["version"] for name in ("old", "new", CLI_SYSTEM_PHASE)),
+               HOME_VIRTUAL_AUTH_UPDATE_ROLLBACK="1" if recover else "0",
                HOME_VIRTUAL_AUTH_UPDATE_INSTALL_COMMAND=CLI_INSTALL_COMMAND)
     browser = processes.spawn([node, str(Path(__file__).with_name("home-passkey-virtual-auth-smoke.mjs"))],
                               env, home_path, "home-system")
@@ -3845,13 +3894,23 @@ def cli_home_system_journey(processes, manifest, home_path, publish, root):
         return digest(binary) == shas[release] and source() == manifest[release]["version"]
 
     reached("up-to-date", 240, "installed Home sign-up or up-to-date System state failed")
+    observe_data("before")
     warnings_before = cli_provider_warnings(home_path)
     runtime_log = home_path / CLI_DATA / "update-controller/runtime.log"
     log_before = runtime_log.read_text(errors="replace")
     # The published release's System installs a release whose support changed (#246): it
     # stages it while Home runs, restarts Home once and the page reconnects the same account.
     publish("new")
+    if recover:
+        recover()
+        need(installed("old"), "pre-cutover recovery did not restore the published release")
+        write(output / "restart-rollback.json", {"version": source()})
+        reached("data-rollback", 420, "the restored Home did not keep user data")
+        observe_data("rollback")
+        reached("retry-offer", 180, "the restored Home did not offer the upgrade")
     reached("updated", 480, "the published release's System did not install the release with changed support and reconnect the same account")
+    reached("data-cutover", 300, "Home lost user data after cutover")
+    observe_data("cutover")
     published = cli_private_json(status_path)
     published_host = cli_process_identity(published["host_pid"]) if published.get("host_pid") else None
     need(published["phase"] == "updated" and published["current_version"] == manifest["new"]["version"]
@@ -3906,6 +3965,7 @@ def cli_home_system_journey(processes, manifest, home_path, publish, root):
     cli_install_gateway(home_path, False)
     publish(CLI_SYSTEM_PHASE)
     reached("post-update-item", 420, "System did not update to the next release, reconnect and store the account preference")
+    observe_data("next")
     status = cli_private_json(status_path)
     host = cli_process_identity(status["host_pid"]) if status.get("host_pid") else None
     need(status["phase"] == "updated" and status["current_version"] == manifest[CLI_SYSTEM_PHASE]["version"]
@@ -3914,6 +3974,8 @@ def cli_home_system_journey(processes, manifest, home_path, publish, root):
     processes.observe_providers(host["pid"])
     stages = ("up-to-date", "new-offer", "updated", "tampered-offer", "refused", "installer-offer", "installer-required",
               "next-offer", "next-updated", "post-update-item")
+    if recover:
+        stages += ("retry-offer",)
     return {"stages": {name: cli_json(output / (name + ".json")) for name in stages}, "host": host,
             "published_system": {"phase": published["phase"], "from": manifest["old"]["version"],
                                  "to": published["current_version"], "host": published_host},
@@ -4395,6 +4457,7 @@ def cli_check_result(result, platform):
          and legacy.get("version") == previous["version"] and legacy.get("boundary") == CLI_PRE_RECORDS_REFUSAL
          and legacy.get("release_files_unchanged") is True and legacy.get("home_kept") is True,
          "the rollback to the pre-records release was not refused with release files and Home unchanged")
+    cli_check_user_data(home.get("user_data_zero_loss"), stages)
     return {"status": "passed", "from": previous["version"], "to": result["new"]["version"], "next": next_version,
             "system_refused": "tampered-binary", "cli_refused": {name: list(CLI_REFUSALS) for name in result["paths"]},
             "cli_installer_required": CLI_INSTALLER_CASE, "system_installer_required": CLI_INSTALLER_CASE,

@@ -7,13 +7,14 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createRequire } from "node:module";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { browserOpenResponseEvidence } from "./lib/browser-open-failure.mjs";
 import { browserJourneyTargetConfig, readBrowserJourneyHealth, readBrowserJourneyReceipt,
   browserJourneyEngineChoice, browserJourneyEngineRoute, browserJourneyFixtureUrl,
@@ -4391,6 +4392,29 @@ async function launchSystem(page, homeToken, passkey) {
   return { ...system, recoveryExport, systemUpdate };
 }
 
+// /api/localhost/ serves public storage. Library owns access to the signed-in
+// person's protected localhost:// Documents, including encryption on write.
+async function checkUpdateDocument(page, root, create) {
+  const frame = await openDesktopAppWindow(page, "library");
+  const content = "My Home upgrade document.\n";
+  const bytes = await frame.evaluate(async ({ uri, content, create }) => {
+    const token = new URLSearchParams(location.hash.slice(1)).get("home_token");
+    if (!token) throw new Error("Library needs a signed launch");
+    const headers = { "x-elastos-home-token": token };
+    const path = (op) => `/api/provider/object/${op}?uri=${encodeURIComponent(uri)}`;
+    if (create) {
+      const saved = await fetch(path("upload"), { method: "PUT", headers, body: content });
+      if (!saved.ok || (await saved.json()).status !== "ok") throw new Error("Library could not save the document");
+    }
+    const read = await fetch(path("download/raw"), { headers, cache: "no-store" });
+    if (!read.ok) throw new Error("Library could not open the document");
+    return Array.from(new Uint8Array(await read.arrayBuffer()));
+  }, { uri: root + "/Documents/upgrade.txt", content, create });
+  const sha = createHash("sha256").update(Buffer.from(bytes)).digest("hex");
+  assert(sha === createHash("sha256").update(content).digest("hex"), "The Home document changed");
+  return sha;
+}
+
 async function checkSystemUpdate(page, passkey) {
   assert(SYSTEM_UPDATE_CURRENT && SYSTEM_UPDATE_NEW && SYSTEM_UPDATE_NEXT && SYSTEM_UPDATE_INSTALL_COMMAND,
     "System update check needs the published, new and next version and the publisher's install command");
@@ -4410,8 +4434,11 @@ async function checkSystemUpdate(page, passkey) {
       return { frame: false, error: String(error.message || error).slice(0, 200) };
     }
   };
-  const record = (name, value) =>
-    writeFileSync(join(SYSTEM_UPDATE_DIR, `${name}.json`), `${JSON.stringify(value)}\n`, { mode: 0o600 });
+  const record = (name, value) => {
+    const path = join(SYSTEM_UPDATE_DIR, `${name}.json`);
+    writeFileSync(path + ".tmp", `${JSON.stringify(value)}\n`, { mode: 0o600 });
+    renameSync(path + ".tmp", path);
+  };
   // System polls every 5 s, Runtime caches a Carrier check for 30 s, and an
   // approved update restarts Home.
   const reach = async (name, predicate, message, seconds = 150) => {
@@ -4447,7 +4474,8 @@ async function checkSystemUpdate(page, passkey) {
     const refreshed = await refreshCurrentHomeToken(page);
     assert(refreshed.ok && refreshed.homeToken, message, { status: refreshed.status });
     const current = await currentPasskey(page, refreshed.homeToken);
-    assert(current?.proof_binding_id === passkey.proof_binding_id, "Home changed account: " + message);
+    assert(current?.proof_binding_id === passkey.proof_binding_id && current.principal_id === passkey.principal_id,
+      "Home changed account: " + message);
     return refreshed.homeToken;
   };
   // The runner stopped Home, changed the installed release and started Home again:
@@ -4464,16 +4492,67 @@ async function checkSystemUpdate(page, passkey) {
     assert(signed, message);
     return sameAccount(message);
   };
+  let binding, root, preference;
+  const storePreference = async (token, theme) => {
+    const stored = await browserApi(page, token, "/api/apps/home/appearance/preferences",
+      { method: "POST", body: { theme } });
+    const revision = stored.body?.revision;
+    assert(stored.ok && stored.body?.theme === theme && Number.isSafeInteger(revision)
+      && revision > (preference?.revision ?? 0), "Home did not save the account preference");
+    preference = { theme, revision };
+  };
+  const checkData = async (name, token) => {
+    const initial = name === "before";
+    if (initial) await storePreference(token, "auto");
+    const summary = await browserApi(page, token, "/api/apps/home/summary");
+    const appearance = summary.body?.appearance;
+    assert(summary.ok && appearance?.theme === preference.theme && appearance.revision === preference.revision,
+      `Home lost the saved preference at ${name}`);
+    // Check protection before another export can create or repair it.
+    const protectedRoot = async () => {
+      const status = await browserApi(page, token, "/api/auth/recovery/status");
+      const info = status.body;
+      assert(status.ok && info?.principal_id === passkey.principal_id && info.localhost_root === root
+        && info.protection_configured === true && info.root_encrypted === true
+        && info.recovery_configured === true && info.recovery_download_available === true,
+      `Home lost protected storage at ${name}`);
+    };
+    if (!initial) await protectedRoot();
+    const system = await openDesktopAppWindow(page, "system");
+    const kit = await checkSystemRecoveryExport(page, system, passkey, (currentRoot, identity) => {
+      if (initial) {
+        root = currentRoot;
+        binding = identity;
+      }
+      assert(currentRoot.startsWith("localhost://Users/") && currentRoot === root && identity === binding,
+        `Recovery Kit authority changed at ${name}`);
+    });
+    assert(binding && kit.download_deleted && kit.virtual_step_up_checked, "Recovery Kit check incomplete");
+    const sha = await checkUpdateDocument(page, root, initial);
+    if (initial) await protectedRoot();
+    await openDesktopAppWindow(page, "system");
+    shownFrame = null;
+    record("data-" + name, { ...preference, localhost_file_sha256: sha, same_passkey: true,
+      same_principal: true, recovery_binding_matches: true, root_encrypted: true });
+  };
+  await checkData("before", await sameAccount("Home lost the new passkey"));
   const upToDateCurrent = await reach("up-to-date", upToDate(SYSTEM_UPDATE_CURRENT), "System did not report Home up to date");
   // The published release's System installs this release although its support changed: it
   // prepares the update while Home runs, restarts Home once and reconnects the same account.
   await reach("new-offer", offered("new", SYSTEM_UPDATE_CURRENT, SYSTEM_UPDATE_NEW),
     "System did not offer the new release");
   await approve();
+  // A pre-cutover recovery runner signals the restored old Home before retrying.
+  if (process.env.HOME_VIRTUAL_AUTH_UPDATE_ROLLBACK === "1") {
+    await checkData("rollback", await reopen("rollback", "Home did not reopen after recovery"));
+    await reach("retry-offer", offered("new", SYSTEM_UPDATE_CURRENT, SYSTEM_UPDATE_NEW),
+      "The recovered Home did not offer the upgrade");
+    await approve();
+  }
   const updated = await reach("updated", updatedTo(SYSTEM_UPDATE_NEW),
     "System did not reconnect on the new release", 300);
   await waitForSignedHome(page, 60_000);
-  await sameAccount("Home session did not survive the System update to the new release");
+  await checkData("cutover", await sameAccount("Home lost the account after cutover"));
   const tampered = await reach("tampered-offer", offered("tampered-binary", SYSTEM_UPDATE_NEW, SYSTEM_UPDATE_NEXT),
     "System did not offer the tampered fixture");
   await approve();
@@ -4501,22 +4580,17 @@ async function checkSystemUpdate(page, passkey) {
   // Home reconnected by itself: no navigation, and the same account is signed in.
   await waitForSignedHome(page, 60_000);
   const token = await sameAccount("Home session did not survive the System update");
-  const stored = await browserApi(page, token, "/api/apps/home/appearance/preferences",
-    { method: "POST", body: { theme: "light" } });
-  assert(stored.ok && stored.body?.theme === "light", "Home did not store the account preference", stored);
-  record("post-update-item", { theme: stored.body.theme, revision: stored.body.revision });
-  // The runner undoes the update with `elastos update --rollback-to` and starts Home on the
-  // first release with signed records. The account and the new preference remain.
-  const after = await browserApi(page, await reopen("undo", "Home did not sign in again after the signed rollback"),
-    "/api/apps/home/summary");
-  assert(after.ok && after.body?.appearance?.theme === "light", "Undo lost the account preference", after);
-  const undone = { theme: after.body.appearance.theme, revision: after.body.appearance.revision, same_account: true };
+  await checkData("next", token);
+  await storePreference(token, "light");
+  record("post-update-item", preference);
+  await checkData("undo", await reopen("undo", "Home did not sign in again after the signed rollback"));
+  const undone = { ...preference, same_account: true };
   record("undone", undone);
   return { up_to_date: upToDateCurrent, updated, tampered, refused, installer_required: installerRequired,
     next_offer: nextOffer, next_updated: nextUpdated, undone, same_account: true };
 }
 
-async function readRecoveryExportDownload(download, expected) {
+async function readRecoveryExportDownload(download, expected, checkBinding) {
   // Read only in memory, bound the allocation, and give parse failures a fixed
   // message: JSON syntax errors can otherwise quote recovery key material.
   const stream = await download.createReadStream();
@@ -4552,11 +4626,18 @@ async function readRecoveryExportDownload(download, expected) {
     && typeof profile.signed_profile?.payload?.profile_did === "string"
     && profile.signed_profile.payload.profile_did.startsWith("did:key:z"),
   "Recovery Kit download is missing its Profile authority");
+  if (checkBinding) {
+    const key = bundle.data_kit.data_key_id;
+    assert(typeof key === "string" && key, "Recovery Kit has no data key id");
+    checkBinding(bundle.localhost_root, createHash("sha256").update(JSON.stringify([
+      key, profile.signed_profile.payload.profile_did, profile.profile_signing_seed_hex,
+    ])).digest("hex"));
+  }
   // Keep the bundle, key material, and download path out of the report.
   return { bytes, profile_included: true, principal_binding_checked: true };
 }
 
-async function checkSystemRecoveryExport(page, systemFrame, passkey) {
+async function checkSystemRecoveryExport(page, systemFrame, passkey, checkBinding) {
   markStage("recovery-export:system-ui");
   assert(passkey?.principal_id, "Recovery Kit export requires the recorded signed-in principal");
   // Static HTML is visible before System binds navigation and loads state.
@@ -4621,7 +4702,7 @@ async function checkSystemRecoveryExport(page, systemFrame, passkey) {
       throw new Error("System Recovery status is not valid JSON");
     }
     assert(expected?.principal_id === passkey.principal_id, "System Recovery status changed the signed-in principal");
-    const result = await readRecoveryExportDownload(download, expected);
+    const result = await readRecoveryExportDownload(download, expected, checkBinding);
     return { ...result, virtual_step_up_checked: true, download_deleted: true };
   } catch (error) {
     const ui = await systemFrame.evaluate(() => ({
@@ -5702,6 +5783,7 @@ async function main() {
       passkey = await currentPasskey(page, homeToken);
     });
     homeToken = created.homeToken;
+    if (SYSTEM_UPDATE_DIR) assert(created.created && created.mode === "admin", "Update needs a new Home owner");
     if (CHECK_BROWSER_CONTROLLED_JOURNEY) markStage("home:passkey-read");
     passkey = await currentPasskey(page, homeToken);
     assert(passkey?.proof_binding_id, "signed virtual passkey was not visible through the passkey list", passkey);
