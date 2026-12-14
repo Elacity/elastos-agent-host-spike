@@ -200,11 +200,7 @@ pub(crate) async fn resident_press(
         return (StatusCode::CONFLICT, "the app has stopped").into_response();
     };
     let Some(app) = resident_app_id(&runtime, &request.app, &principal).await else {
-        return (
-            StatusCode::CONFLICT,
-            "the app has stopped or has multiple activations",
-        )
-            .into_response();
+        return resident_input_refusal(&request.app);
     };
     match provider
         .press_v2_frame(Some(&principal), &app, request.revision, &request.action)
@@ -328,10 +324,13 @@ pub(crate) async fn resident_frame_submit(
     let Some(guests) = runtime.component_guests() else {
         return (StatusCode::CONFLICT, "the app has stopped").into_response();
     };
+    let Some(app) = resident_app_id(&runtime, &submit.app, &principal).await else {
+        return resident_input_refusal(&submit.app);
+    };
     match guests
         .submit_v2_frame(
             Some(&principal),
-            &submit.app,
+            &app,
             submit.revision,
             &submit.action,
             &submit.text,
@@ -382,10 +381,13 @@ pub(crate) async fn resident_frame_change(
     let Some(guests) = runtime.component_guests() else {
         return (StatusCode::CONFLICT, "the app has stopped").into_response();
     };
+    let Some(app) = resident_app_id(&runtime, &change.app, &principal).await else {
+        return resident_input_refusal(&change.app);
+    };
     match guests
         .change_v2_frame(
             Some(&principal),
-            &change.app,
+            &app,
             change.revision,
             &change.action,
             &change.value,
@@ -418,8 +420,11 @@ pub(crate) async fn resident_frame_press(
     let Some(guests) = runtime.component_guests() else {
         return (StatusCode::CONFLICT, "the app has stopped").into_response();
     };
+    let Some(app) = resident_app_id(&runtime, &press.app, &principal).await else {
+        return resident_input_refusal(&press.app);
+    };
     match guests
-        .press_v2_frame(Some(&principal), &press.app, press.revision, &press.action)
+        .press_v2_frame(Some(&principal), &app, press.revision, &press.action)
         .await
     {
         Ok(()) => Json(serde_json::json!({ "pressed": true })).into_response(),
@@ -471,18 +476,34 @@ fn home_app_session_token(token: &str) -> bool {
         == Some("elastos.home.launch-token/v4")
 }
 
-/// The public Documents name selects exactly one live activation owned by this principal.
+fn resident_input_refusal(app: &str) -> axum::response::Response {
+    let reason = if app.starts_with("component-") {
+        "the frame belongs to another principal"
+    } else {
+        "the app has stopped or has multiple activations"
+    };
+    (StatusCode::CONFLICT, reason).into_response()
+}
+
+/// A public name selects one live activation. An exact id still requires ownership.
 async fn resident_app_id(runtime: &Runtime, app: &str, principal: &str) -> Option<String> {
-    if app != "documents" {
-        return Some(app.to_string());
+    let capsules = runtime.list_capsules().await;
+    let live = |c: &crate::runtime::RunningCapsuleInfo| {
+        c.principal.as_deref() == Some(principal)
+            && c.ended_at.is_none()
+            && matches!(c.status.as_str(), "starting" | "running")
+            && !runtime.activation_is_stopping(&c.id)
+    };
+    let mut named = capsules.iter().filter(|c| c.name == app && live(c));
+    if let Some(first) = named.next() {
+        return named.next().is_none().then(|| first.id.clone());
     }
-    let mut owned = runtime.list_capsules().await.into_iter().filter(|capsule| {
-        capsule.name == "documents"
-            && capsule.principal.as_deref() == Some(principal)
-            && matches!(capsule.status.as_str(), "starting" | "running")
-    });
-    let id = owned.next()?.id;
-    owned.next().is_none().then_some(id)
+    if let Some(exact) = capsules.iter().find(|c| c.id == app) {
+        return live(exact).then(|| exact.id.clone());
+    }
+    // A component started directly by the provider has only its bound frame.
+    runtime.host_state().read_v2_frame(Some(principal), app)?;
+    Some(app.to_owned())
 }
 
 async fn resident_frame_body(
@@ -704,6 +725,14 @@ pub async fn launch_capsule(
 
     match started {
         Ok((handle, signer)) => {
+            if let crate::runtime::Signer::Reused(status) = signer {
+                return Ok(Json(LaunchResponse {
+                    id: handle.id.0.clone(),
+                    name: handle.manifest.name,
+                    status,
+                    session_id: handle.id.0,
+                }));
+            }
             let status = if handle.manifest.is_component_capsule() {
                 crate::runtime::CAPSULE_STARTING
             } else {
@@ -1408,6 +1437,51 @@ pub(crate) mod tests {
     use super::*;
     use crate::api::gateway;
     use std::future::Future;
+
+    pub(crate) const PEOPLE_INPUTS: [(&str, &str); 3] = [
+        (
+            "submit",
+            r#"{"app":"people","revision":1,"action":"submit","text":"Kim"}"#,
+        ),
+        ("press", r#"{"app":"people","revision":1,"action":"press"}"#),
+        (
+            "change",
+            r#"{"app":"people","revision":1,"action":"change","value":true}"#,
+        ),
+    ];
+
+    #[tokio::test]
+    async fn people_guest_resolves_only_owned_live_activations() {
+        let (runtime, _dir) = crate::runtime::tests::test_runtime().await;
+        let guest = "person:guest";
+        let resolve = |app| resident_app_id(&runtime, app, guest);
+        let entry = |id: &str, principal: &str, status: &str| crate::runtime::RunningCapsuleInfo {
+            id: id.into(),
+            name: "people".into(),
+            status: status.into(),
+            capsule_type: elastos_common::CapsuleType::Wasm,
+            handle: None,
+            session_id: id.into(),
+            principal: Some(principal.into()),
+            cause: None,
+            ended_at: None,
+        };
+        for row in [
+            entry("foreign", "owner", "running"),
+            entry("ended", guest, "stopped"),
+            entry("mine", guest, "running"),
+        ] {
+            runtime.register_capsule(row).await;
+        }
+        assert_eq!(resolve("people").await.as_deref(), Some("mine"));
+        assert_eq!(resolve("mine").await.as_deref(), Some("mine"));
+        for app in ["foreign", "ended", "unknown"] {
+            assert_eq!(resolve(app).await, None);
+        }
+        let starting = entry("new", guest, "starting");
+        runtime.register_capsule(starting).await;
+        assert_eq!(resolve("people").await, None);
+    }
 
     #[tokio::test]
     async fn documents_public_name_selects_only_one_live_owner_activation() {

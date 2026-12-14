@@ -1435,7 +1435,7 @@ pub(super) async fn home_v2_frame(
         Ok(context) => context,
         Err(err) => return home_error_response(err),
     };
-    // Documents is principal-scoped: a signed-in Guest reads the frame of
+    // A signed-in Guest reads the frame of
     // the principal on this token. The route does not substitute another
     // principal from the query. A proof binding that does not load is refused.
     if let Some(reason) = home_frame_binding_refusal(&state.data_dir, &context) {
@@ -1496,8 +1496,8 @@ async fn forward_frame_input<T: serde::Serialize>(
         Ok(context) => context,
         Err(err) => return home_error_response(err),
     };
-    if home_frame_guest(&state.data_dir, &context) {
-        return (StatusCode::FORBIDDEN, "guest session").into_response();
+    if let Some(reason) = home_frame_binding_refusal(&state.data_dir, &context) {
+        return (StatusCode::FORBIDDEN, reason).into_response();
     }
     let input = match input() {
         Ok(input) => input,
@@ -1548,21 +1548,6 @@ async fn forward_frame_input<T: serde::Serialize>(
         .await;
     }
     (status, frame_bytes(response).await).into_response()
-}
-
-/// A token with no proof binding is the device owner. The launch-token
-/// verifier admits `proof_binding_id == None` only for schema
-/// `elastos.home.launch-token/v4`, and only as the device principal for
-/// `home` and `home-cli`. Every other verified token carries a binding.
-/// A missing binding is therefore the owner, and this function returns false.
-fn home_frame_guest(data_dir: &std::path::Path, context: &HomeLaunchTokenContext) -> bool {
-    let Some(id) = context.proof_binding_id() else {
-        return false;
-    };
-    !matches!(
-        crate::auth::load_principal_for_proof_binding(data_dir, id),
-        Ok(principal) if principal.role != crate::auth::RuntimePrincipalRole::Guest
-    )
 }
 
 /// Home submits a press as its verified principal through an attach shell.
@@ -1628,8 +1613,7 @@ pub(super) async fn home_v2_press(
 }
 
 /// A token with no proof binding is the device owner. Every other verified
-/// token carries a binding. Documents is not owner-only, so a loaded Guest
-/// is admitted. The binding is read from the Home launch auth store. On a
+/// token carries a binding for the same principal in the Home launch auth store. On a
 /// child Runtime that store is the parent named by
 /// `ELASTOS_HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR`. An unreadable binding and a
 /// binding for another principal are different refusals.
@@ -12133,6 +12117,53 @@ mod service_decision_ticket_tests {
 #[cfg(test)]
 mod home_frame_binding_tests {
     use super::{home_frame_binding_refusal, HomeLaunchTokenContext};
+
+    #[tokio::test]
+    async fn people_guest_input_reaches_the_runtime_boundary() {
+        use super::super::*;
+        use axum::{body::Body, http::Request};
+        use elastos_runtime::auth::AuthSessionGrantV1;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let guest = crate::auth::store_test_human_principal(data, "person:guest");
+        assert_eq!(guest.role, crate::auth::RuntimePrincipalRole::Guest);
+        let now = crate::auth::now_ts();
+        let grant = AuthSessionGrantV1 {
+            schema: AuthSessionGrantV1::SCHEMA.into(),
+            grant_id: "grant:guest".into(),
+            session_id: "auth:guest".into(),
+            principal_id: guest.principal_id,
+            proof_binding_id: guest.proof_binding_id,
+            issued_at: now,
+            expires_at: now + 600,
+            apps: vec![HOME_CAPSULE_ID.into()],
+        };
+        crate::auth::store_session_grant(data, grant.clone()).unwrap();
+        let token = issue_home_launch_token_for_auth_grant(data, HOME_CAPSULE_ID, &grant).unwrap();
+        let state = gateway_tests::cs_child_saves::ParentPerson::state_on(data);
+        let origin = "http://localhost:61180";
+        let app = gateway_router_with_api_url(state, origin.into());
+        for (kind, body) in crate::api::routes::tests::PEOPLE_INPUTS {
+            let request = Request::post(format!("/api/apps/home/frame/{kind}"))
+                .header("host", "localhost:61180")
+                .header("origin", origin)
+                .header("sec-fetch-site", "same-origin")
+                .header("referer", format!("{origin}/home/"))
+                .header("x-elastos-home-token", &token)
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 512)
+                .await
+                .unwrap();
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{kind}: {body:?}");
+            assert_eq!(body.as_ref(), b"the app Runtime is unavailable");
+        }
+    }
 
     #[test]
     fn a_principal_load_error_fails_closed_and_an_unbound_owner_is_admitted() {
