@@ -4474,9 +4474,10 @@ async function checkSystemUpdate(page, passkey) {
     const refreshed = await refreshCurrentHomeToken(page);
     assert(refreshed.ok && refreshed.homeToken, message, { status: refreshed.status });
     const current = await currentPasskey(page, refreshed.homeToken);
-    assert(current?.proof_binding_id === passkey.proof_binding_id && current.principal_id === passkey.principal_id,
-      "Home changed account: " + message);
-    return refreshed.homeToken;
+    const same_passkey = Boolean(passkey.proof_binding_id) && current?.proof_binding_id === passkey.proof_binding_id;
+    const same_principal = Boolean(passkey.principal_id) && current?.principal_id === passkey.principal_id;
+    assert(same_passkey && same_principal, "Home changed account: " + message);
+    return { token: refreshed.homeToken, same_passkey, same_principal };
   };
   // The runner stopped Home, changed the installed release and started Home again:
   // open Home again, as a person does, and find the same account.
@@ -4501,8 +4502,9 @@ async function checkSystemUpdate(page, passkey) {
       && revision > (preference?.revision ?? 0), "Home did not save the account preference");
     preference = { theme, revision };
   };
-  const checkData = async (name, token) => {
+  const checkData = async (name, { token, same_passkey, same_principal }) => {
     const initial = name === "before";
+    let root_encrypted, recovery_binding_matches;
     if (initial) await storePreference(token, "auto");
     const summary = await browserApi(page, token, "/api/apps/home/summary");
     const appearance = summary.body?.appearance;
@@ -4512,28 +4514,26 @@ async function checkSystemUpdate(page, passkey) {
     const protectedRoot = async () => {
       const status = await browserApi(page, token, "/api/auth/recovery/status");
       const info = status.body;
+      root_encrypted = info?.root_encrypted;
       assert(status.ok && info?.principal_id === passkey.principal_id && info.localhost_root === root
-        && info.protection_configured === true && info.root_encrypted === true
+        && info.protection_configured === true && root_encrypted === true
         && info.recovery_configured === true && info.recovery_download_available === true,
       `Home lost protected storage at ${name}`);
     };
     if (!initial) await protectedRoot();
     const system = await openDesktopAppWindow(page, "system");
     const kit = await checkSystemRecoveryExport(page, system, passkey, (currentRoot, identity) => {
-      if (initial) {
-        root = currentRoot;
-        binding = identity;
-      }
-      assert(currentRoot.startsWith("localhost://Users/") && currentRoot === root && identity === binding,
-        `Recovery Kit authority changed at ${name}`);
+      if (initial) [root, binding] = [currentRoot, identity];
+      recovery_binding_matches = currentRoot.startsWith("localhost://Users/") && currentRoot === root && identity === binding;
+      assert(recovery_binding_matches, `Recovery Kit authority changed at ${name}`);
     });
     assert(binding && kit.download_deleted && kit.virtual_step_up_checked, "Recovery Kit check incomplete");
     const sha = await checkUpdateDocument(page, root, initial);
     if (initial) await protectedRoot();
     await openDesktopAppWindow(page, "system");
     shownFrame = null;
-    record("data-" + name, { ...preference, localhost_file_sha256: sha, same_passkey: true,
-      same_principal: true, recovery_binding_matches: true, root_encrypted: true });
+    record("data-" + name, { ...preference, localhost_file_sha256: sha, same_passkey,
+      same_principal, recovery_binding_matches, root_encrypted });
   };
   await checkData("before", await sameAccount("Home lost the new passkey"));
   const upToDateCurrent = await reach("up-to-date", upToDate(SYSTEM_UPDATE_CURRENT), "System did not report Home up to date");
@@ -4579,9 +4579,9 @@ async function checkSystemUpdate(page, passkey) {
   const nextUpdated = await reach("next-updated", updatedTo(SYSTEM_UPDATE_NEXT), "System did not reconnect on the next version");
   // Home reconnected by itself: no navigation, and the same account is signed in.
   await waitForSignedHome(page, 60_000);
-  const token = await sameAccount("Home session did not survive the System update");
-  await checkData("next", token);
-  await storePreference(token, "light");
+  const account = await sameAccount("Home session did not survive the System update");
+  await checkData("next", account);
+  await storePreference(account.token, "light");
   record("post-update-item", preference);
   await checkData("undo", await reopen("undo", "Home did not sign in again after the signed rollback"));
   const undone = { ...preference, same_account: true };

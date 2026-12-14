@@ -1388,19 +1388,20 @@ def cli_admit_home_support(root, manifest):
              "initial Home support CID closure differs")
 
 
-CLI_WEB_CAPSULES = ("home", "home-gui", "system")
+CLI_WEB_CAPSULES = ("home", "home-gui", "system", "library")
 # Home-profile providers whose status must match the running Runtime; the update
 # journey compares their startup warnings before and after the update.
 CLI_PROTECTED_PROVIDERS = ("protected-content-protect-provider", "protected-content-decrypt-provider")
 # The installed Home must start its confined DID helper on each release host.
 CLI_DID_SETUP = ("did-provider",)
-CLI_NATIVE_SETUP = ("ipfs-provider", "kubo", "localhost-provider", *CLI_DID_SETUP, *CLI_PROTECTED_PROVIDERS)
-CLI_SETUP_COMPONENTS = ("home", "ipfs-provider", "kubo", "localhost-provider", "home-gui", "system", *CLI_DID_SETUP, *CLI_PROTECTED_PROVIDERS)
+CLI_DATA_PROVIDERS = ("object-provider", "wallet-provider")
+CLI_NATIVE_SETUP = ("ipfs-provider", "kubo", "localhost-provider", *CLI_DATA_PROVIDERS, *CLI_DID_SETUP, *CLI_PROTECTED_PROVIDERS)
+CLI_SETUP_COMPONENTS = (*CLI_WEB_CAPSULES, *CLI_NATIVE_SETUP)
 CLI_SETUP_ARTIFACTS = tuple(name + ".tar.gz" if name in CLI_WEB_CAPSULES else name for name in CLI_SETUP_COMPONENTS)
 CLI_HOME_CACHE = (".elastos-cid", ".elastos-artifact-sha256")
 CLI_LOCALHOST_METADATA = "localhost-provider-capsule-metadata.tar.gz"
 CLI_RELEASE_SUPPORT = (*("bin/" + name for name in CLI_NATIVE_SETUP),
-                       *("capsules/" + name + "/" for name in (*CLI_WEB_CAPSULES, "localhost-provider", *CLI_DID_SETUP)))
+                       *("capsules/" + name + "/" for name in (*CLI_WEB_CAPSULES, "localhost-provider", *CLI_DATA_PROVIDERS, *CLI_DID_SETUP)))
 
 
 def cli_localhost_metadata_info(descriptor, platform_name):
@@ -1472,7 +1473,7 @@ def cli_localhost_metadata_files(raw, selected):
 
 def cli_setup_files(manifest):
     return {target: relative for target, relative in manifest["consumer"]["files"].items()
-            if target.startswith(tuple("capsules/" + name + "/" for name in (*CLI_WEB_CAPSULES, "localhost-provider"))) or target in
+            if target.startswith(tuple("capsules/" + name + "/" for name in (*CLI_WEB_CAPSULES, "localhost-provider", *CLI_DATA_PROVIDERS))) or target in
             tuple("bin/" + name for name in CLI_NATIVE_SETUP)}
 
 
@@ -1549,7 +1550,7 @@ def cli_admit_previous(root, manifest, env):
     # fetch- or install-previous-release checked the archives (Kubo, capsules) by their signed hashes.
     published = cli_json(cli_path(root, previous["published_components"]))
     platform_name = cli_component_platform(manifest["platform"])
-    for name in ("ipfs-provider", "localhost-provider", *CLI_DID_SETUP, *CLI_PROTECTED_PROVIDERS):
+    for name in ("ipfs-provider", "localhost-provider", *CLI_DATA_PROVIDERS, *CLI_DID_SETUP, *CLI_PROTECTED_PROVIDERS):
         if name in CLI_DID_SETUP and name not in published["external"]:
             need("bin/" + name not in previous["support"], "old support has an unpublished DID helper")
             continue
@@ -1585,7 +1586,9 @@ def cli_admit_setup(root, manifest):
         return {}
     has_metadata = "localhost_metadata" in setup
     setup_components = cli_view_setup_components(manifest)
+    providers = CLI_DATA_PROVIDERS if manifest.get("support_of") == "new" else ()
     setup_artifacts = tuple(name + ".tar.gz" if name in CLI_WEB_CAPSULES else name for name in setup_components)
+    setup_artifacts += tuple(name + ".tar.gz" for name in providers)
     need(set(setup) == ({"artifacts", "localhost_metadata"} if has_metadata else {"artifacts"})
          and set(setup["artifacts"]) == set(setup_artifacts) | ({CLI_LOCALHOST_METADATA} if has_metadata else set()),
          "fixed setup artifact closure required")
@@ -1603,15 +1606,17 @@ def cli_admit_setup(root, manifest):
         components = cli_json(cli_path(root, publication["components"]))
         need(components.get("profiles", {}).get("home", {}).get("components") == list(setup_components),
              "fixed nonempty setup Home profile required")
-        for name, artifact in zip(setup_components, setup_artifacts):
+        for name, artifact in zip((*setup_components, *providers), setup_artifacts):
             relative = setup["artifacts"][artifact]
             need(relative in manifest["files"], "setup artifact missing from inventory")
             binding = manifest["files"][relative]
             component = components["external"][name]
-            need(name == "localhost-provider" or "capsule_metadata" not in component,
+            need(name in ("localhost-provider", *providers) or "capsule_metadata" not in component,
                  "setup component has unmodeled capsule metadata")
+            if name in providers and artifact.endswith(".tar.gz"):
+                component = component["capsule_metadata"]
             selected = component["platforms"][platform_name]
-            target = "capsules/" + name if name in CLI_WEB_CAPSULES else "bin/" + name
+            target = ("capsules/" if artifact.endswith(".tar.gz") else "bin/") + name
             need(selected.get("release_path") == artifact and selected.get("install_path") == target
                  and not any(selected.get(key) for key in ("url", "source", "strategy"))
                  and selected.get("cid") == binding.get("cid")
@@ -1619,10 +1624,13 @@ def cli_admit_setup(root, manifest):
                  and selected.get("size") == binding["bytes"], "signed setup artifact binding differs")
             need(manifest["files"].get(manifest["holder"]["content"].get(binding["cid"]), {}).get("sha256") == binding["sha256"],
                  "setup holder artifact is missing")
-            if name in CLI_WEB_CAPSULES:
-                entry = cli_capsule_entries(root, manifest, components)[name]
+            if artifact.endswith(".tar.gz"):
                 need(cli_path(root, relative).read_bytes() == cli_home_archive(root, manifest, mapping, name),
                      "Home setup archive differs from qualified bytes")
+                if name in providers:
+                    need(selected["extract_path"] == name and target + "/capsule.json" in mapping, "provider metadata differs")
+                    continue
+                entry = cli_capsule_entries(root, manifest, components)[name]
                 need(selected.get("extract_path") == name
                      and entry["cid"] == binding["cid"] and entry["sha256"] == "sha256:" + binding["sha256"]
                      and entry["size"] == binding["bytes"], "Home setup package identity differs")
@@ -1678,6 +1686,10 @@ def cli_verify_setup_support(root, manifest, home_path):
         selected = cli_platform_entry(components["external"][name], platform_name)
         return selected["cid"], selected["checksum"]
     caches = [("capsules/" + name, cache_identity(name)) for name in CLI_WEB_CAPSULES]
+    if manifest.get("support_of") == "new":
+        for name in CLI_DATA_PROVIDERS:
+            info = components["external"][name]["capsule_metadata"]["platforms"][platform_name]
+            caches.append(("capsules/" + name, (info["cid"], info["checksum"])))
     if "localhost_metadata" in manifest["setup"]:
         selected = cli_localhost_metadata_info(components["external"]["localhost-provider"], platform_name)
         caches.append(("capsules/localhost-provider", (selected["cid"], selected["checksum"])))
@@ -2087,11 +2099,11 @@ def cli_previous_layout(output, release, component_platform, artifact, executabl
             selected = cli_platform_entry(metadata, component_platform)
             need(selected["release_path"] == CLI_LOCALHOST_METADATA, "previous localhost metadata archive differs")
             os.replace(artifact(selected), output / CLI_LOCALHOST_METADATA)
-    if "did-provider" in previous_components:
+    for name in sorted(set(previous_components) & {*CLI_DID_SETUP, *CLI_DATA_PROVIDERS}):
         # The published binary's capsule manifest comes from its signed source tree.
         previous_manifest = subprocess.check_output(
-            ["git", "show", source["commit"] + ":capsules/did-provider/capsule.json"], cwd=repository)
-        manifest_path = support / "capsules/did-provider/capsule.json"
+            ["git", "show", source["commit"] + f":capsules/{name}/capsule.json"], cwd=repository)
+        manifest_path = support / "capsules" / name / "capsule.json"
         manifest_path.parent.mkdir(mode=0o700, parents=True)
         manifest_path.write_bytes(previous_manifest)
     write(support / "components.json", {"schema": published["schema"], "capsules": capsules, "external": external,
@@ -2417,7 +2429,7 @@ def cli_generate_hop(root, runtime, next_runtime, system_runtime, build_receipt,
             external[name] = {"install_path": "capsules/" + name, "platforms": {component_platform: {
                 "release_path": name + ".tar.gz", "extract_path": name, "install_path": "capsules/" + name,
                 "cid": binding["cid"], "checksum": "sha256:" + binding["sha256"], "size": binding["bytes"]}}}
-        for name in ("ipfs-provider", "kubo", *CLI_DID_SETUP, *CLI_PROTECTED_PROVIDERS):
+        for name in ("ipfs-provider", "kubo", *CLI_DATA_PROVIDERS, *CLI_DID_SETUP, *CLI_PROTECTED_PROVIDERS):
             if name not in native:
                 continue
             relative = native[name]
@@ -2433,6 +2445,21 @@ def cli_generate_hop(root, runtime, next_runtime, system_runtime, build_receipt,
                 "release_path": name}}}
             if "provider_runtime" in descriptor:
                 external[name]["provider_runtime"] = descriptor["provider_runtime"]
+            if not prefix and name in CLI_DATA_PROVIDERS:
+                # The old controller parses these manifests before cutover. Use its signed source schema.
+                folder = "capsules/" + name
+                for file in ("capsule.json", *(f"icons/icon-{size}.png" for size in (32, 64, 128, 256))):
+                    target = folder + "/" + file
+                    base = previous / "support" if file == "capsule.json" else Path(__file__).resolve().parents[1]
+                    mapping[target] = add("home-support/" + target, base / target)
+                    content(mapping[target], raw=True)
+                artifact = name + ".tar.gz"
+                archives[artifact] = add(artifact, cli_home_archive(root, manifest, mapping, name))
+                cid = content(archives[artifact])
+                binding = manifest["files"][archives[artifact]]
+                external[name]["capsule_metadata"] = {"install_path": folder, "platforms": {component_platform: {
+                    "release_path": artifact, "extract_path": name, "install_path": folder, "cid": cid,
+                    "checksum": "sha256:" + binding["sha256"], "size": binding["bytes"]}}}
         # Preserve the qualified source descriptor and add the fixture CID pin.
         localhost = manifest["files"][native["localhost-provider"]]
         external["localhost-provider"] = {**current["localhost"], "platforms": {component_platform: {
@@ -3541,7 +3568,7 @@ def cli_rollback_release_snapshot(home_path):
     return snapshot
 
 
-def cli_observe_initial_home(processes, manifest, home_path, process, status, release="old", *, no_open=False):
+def cli_observe_initial_home(processes, manifest, home_path, process, status, release="old", recovery_id=None, *, no_open=False):
     directory = home_path / CLI_DATA
     expected = manifest["files"][manifest["publications"][release]["binary"]]["sha256"]
     controller = directory / "update-controller/runtime"
@@ -3573,8 +3600,9 @@ def cli_observe_initial_home(processes, manifest, home_path, process, status, re
          and cli_process_executable(host_identity["pid"]) == str(home_path / ".local/bin/elastos"),
          "controller or owned Home child identity differs")
     generation = status["generation"]
-    need(re.fullmatch(r"[0-9a-f]{32}", generation) and status["phase"] == "ready"
-         and status["current_version"] == manifest[release]["version"] and status["id"] is None and status["new_version"] is None,
+    need(re.fullmatch(r"[0-9a-f]{32}", generation) and status["phase"] == ("restored" if recovery_id else "ready")
+         and status["current_version"] == manifest[release]["version"] and status["id"] == recovery_id
+         and status["new_version"] == (manifest["new"]["version"] if recovery_id else None),
          "controller initial readiness status differs")
     coords_path = directory / "gateway-runtime-coords.json"
     coords = cli_private_json(coords_path)
@@ -3635,9 +3663,7 @@ def cli_check_sentinels(manifest, directory):
 def cli_check_user_data(proof, stages):
     need(isinstance(proof, dict) and proof.get("localhost_file_sha256_matches") is True,
          "Home lacks matching user document checksums")
-    required = {"before", "cutover", "next", "undo"}
-    if "retry-offer" in stages:
-        required.add("rollback")
+    required = {"before", "rollback", "cutover", "next", "undo"}
     need(set(proof) == required | {"localhost_file_sha256_matches"}, "Home user data checks are incomplete")
     flags = {"same_passkey", "same_principal", "recovery_binding_matches", "root_encrypted", "sentinels_match"}
     for name in required:
@@ -3653,6 +3679,21 @@ def cli_check_user_data(proof, stages):
          and proof["undo"]["revision"] > revision and isinstance(written, dict)
          and written.get("theme") == "light" and type(written.get("revision")) is int
          and written["revision"] == proof["undo"]["revision"], "Home preference revision changed")
+
+
+def cli_interrupt_update(process, directory, manifest, stop):
+    """Interrupt the approved request during staging, while the old Home still owns its files."""
+    deadline = time.monotonic() + 210
+    while process.poll() is None and time.monotonic() < deadline:
+        status = cli_private_json(directory / "update-controller/status.json")
+        if status["phase"] != "ready":
+            need(status["controller_pid"] == process.pid and status["phase"] in ("staging", "downloading")
+                 and status["current_version"] == manifest["old"]["version"] and status["id"]
+                 and status["new_version"] == manifest["new"]["version"], "missed the approved pre-cutover update")
+            need(stop() == 0, "Home did not stop during staging")
+            return status["id"]
+        time.sleep(.05)
+    raise ValueError("System did not start staging the approved update")
 
 
 def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None, root=None, recover=None):
@@ -3703,7 +3744,7 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
     def command(label, args):
         return processes.command([str(binary), *args], cli_environment(home_path), home_path, label, timeout=300)
 
-    def start(label, release):
+    def start(label, release, recovery_id=None):
         nonlocal process
         process = processes.spawn([str(binary), "home", "--browser"], env, home_path, label)
         deadline = time.monotonic() + 150
@@ -3711,8 +3752,8 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
             status_path = directory / "update-controller/status.json"
             if status_path.exists():
                 status = cli_private_json(status_path)
-                if status.get("phase") == "ready" and status.get("controller_pid") == process.pid:
-                    ready = cli_observe_initial_home(processes, manifest, home_path, process, status, release)
+                if status.get("phase") == ("restored" if recovery_id else "ready") and status.get("controller_pid") == process.pid:
+                    ready = cli_observe_initial_home(processes, manifest, home_path, process, status, release, recovery_id)
                     identities.extend((ready["controller"], ready["host"]))
                     return ready
             time.sleep(.2)
@@ -3743,6 +3784,14 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
         return ready
 
     user_data = {}
+
+    def recover_home():
+        request = recover(process, directory, manifest, stop)
+        released()
+        ready = start("rollback-home-start", "old", request)
+        need(ready["generation"] != proof["generation"] and cli_home_snapshot(manifest, home_path) == before,
+             "pre-cutover recovery changed the installation or data")
+        cli_verify_setup_support(root, cli_support_view(manifest, "old"), home_path)
 
     def observe_data(name):
         cli_check_sentinels(manifest, directory)
@@ -3807,8 +3856,9 @@ def cli_initial_home(processes, manifest, home_path, evidence=None, publish=None
         proof = start("initial-home-start", "old")
         need(cli_home_snapshot(manifest, home_path) == before, "initial Home changed installed trust, identity or preserved data")
         if manifest["proof_kind"] == "real-runtime":
+            need(callable(recover), "installed System journey requires pre-cutover recovery")
             proof["system"], browser = cli_home_system_journey(processes, manifest, home_path, publish, root,
-                                                               observe_data, recover)
+                                                               observe_data, recover_home)
             identities.extend((proof["system"]["published_system"]["host"], proof["system"]["host"]))
             # The System update replaced the installed release; shutdown must keep exactly that.
             expect(CLI_SYSTEM_PHASE)
@@ -3870,7 +3920,7 @@ def cli_home_system_journey(processes, manifest, home_path, publish, root, obser
                HOME_VIRTUAL_AUTH_PROFILE=str(output / "browser-profile"), HOME_VIRTUAL_AUTH_CLEANUP="0",
                HOME_VIRTUAL_AUTH_SHELL_SWITCH="0", HOME_VIRTUAL_AUTH_UPDATE_DIR=str(output),
                HOME_VIRTUAL_AUTH_UPDATE_VERSIONS=" ".join(manifest[name]["version"] for name in ("old", "new", CLI_SYSTEM_PHASE)),
-               HOME_VIRTUAL_AUTH_UPDATE_ROLLBACK="1" if recover else "0",
+               HOME_VIRTUAL_AUTH_UPDATE_ROLLBACK="1",
                HOME_VIRTUAL_AUTH_UPDATE_INSTALL_COMMAND=CLI_INSTALL_COMMAND)
     browser = processes.spawn([node, str(Path(__file__).with_name("home-passkey-virtual-auth-smoke.mjs"))],
                               env, home_path, "home-system")
@@ -3901,13 +3951,13 @@ def cli_home_system_journey(processes, manifest, home_path, publish, root, obser
     # The published release's System installs a release whose support changed (#246): it
     # stages it while Home runs, restarts Home once and the page reconnects the same account.
     publish("new")
-    if recover:
-        recover()
-        need(installed("old"), "pre-cutover recovery did not restore the published release")
-        write(output / "restart-rollback.json", {"version": source()})
-        reached("data-rollback", 420, "the restored Home did not keep user data")
-        observe_data("rollback")
-        reached("retry-offer", 180, "the restored Home did not offer the upgrade")
+    reached("new-offer", 180, "System did not offer the first update")
+    recover()
+    need(installed("old"), "pre-cutover recovery did not restore the published release")
+    write(output / "restart-rollback.json", {"version": source()})
+    reached("data-rollback", 420, "the restored Home did not keep user data")
+    observe_data("rollback")
+    reached("retry-offer", 180, "the restored Home did not offer the upgrade")
     reached("updated", 480, "the published release's System did not install the release with changed support and reconnect the same account")
     reached("data-cutover", 300, "Home lost user data after cutover")
     observe_data("cutover")
@@ -3974,8 +4024,7 @@ def cli_home_system_journey(processes, manifest, home_path, publish, root, obser
     processes.observe_providers(host["pid"])
     stages = ("up-to-date", "new-offer", "updated", "tampered-offer", "refused", "installer-offer", "installer-required",
               "next-offer", "next-updated", "post-update-item")
-    if recover:
-        stages += ("retry-offer",)
+    stages += ("retry-offer",)
     return {"stages": {name: cli_json(output / (name + ".json")) for name in stages}, "host": host,
             "published_system": {"phase": published["phase"], "from": manifest["old"]["version"],
                                  "to": published["current_version"], "host": published_host},
@@ -4280,7 +4329,8 @@ def cli_run(config, output, local_rehearsal=None):
             result["paths"]["m1-install"]["checks"]["initial-home"] = {
                 "status": "failed", "proof_scope": "installed-initial-home", "support_scope": "frozen-source-home"}
             result["paths"]["m1-install"]["checks"]["initial-home"] = cli_initial_home(
-                processes, manifest, initial, result["paths"]["m1-install"]["checks"]["initial-home"], phase, root)
+                processes, manifest, initial, result["paths"]["m1-install"]["checks"]["initial-home"], phase, root,
+                recover=cli_interrupt_update)
         result["paths"]["m2-discovery"] = {"status": "failed", "checks": {}}
         if result["proof_scope"] in ("production-positive", "ci-rehearsal", "local-rehearsal"):
             phase("new")
@@ -4428,6 +4478,9 @@ def cli_check_result(result, platform):
          and published.get("to") == result["new"]["version"],
          "the published release's System did not install the release with changed support")
     stages, next_version = home["system"]["stages"], cli_advance_version(target)
+    retry = stages.get("retry-offer", {})
+    need(retry.get("current_version") == previous["version"] and retry.get("new_version") == target,
+         "the recovered Home did not offer the same upgrade")
     need(stages["refused"]["current_version"] == result["new"]["version"]
          and stages["next-updated"]["current_version"] == next_version,
          "System did not refuse the tampered offer and then apply " + next_version)
