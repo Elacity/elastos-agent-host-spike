@@ -7321,7 +7321,8 @@ class SourceHomeShardTests(unittest.TestCase):
             status, names, stderr = run_installed_summary(shard_environment("source-home-linux", "ubuntu-24.04", shard))
             # Empty evidence: every shard fails rather than passing vacuously.
             self.assertEqual(status, 1, stderr)
-            self.assertIn("installed journey acceptance is incomplete", stderr)
+            self.assertIn("journeys did not run: setup failed", stderr)
+            self.assertNotIn("acceptance is incomplete", stderr)
             shards[shard] = names
         self.assertEqual(shards["core"] | shards["two-home"], before)
         self.assertFalse(shards["core"] & shards["two-home"])

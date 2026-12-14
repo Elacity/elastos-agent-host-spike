@@ -291,6 +291,7 @@ class TwoHomeReceiptTests(unittest.TestCase):
     def test_missing_matrix_summary_reports_the_journey_failure(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            (root/'source-home-journeys/two-home-messages').mkdir(parents=True)
             env = {**os.environ, 'RUNNER_TEMP':str(root), 'CI_SOURCE_HOME':str(root/'home'),
                    'GITHUB_STEP_SUMMARY':str(root/'summary.md'), 'CI_TWO_HOME_MESSAGES':'true',
                    'CI_TWO_HOME_NETWORK_MATRIX':'true'}
