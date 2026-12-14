@@ -902,10 +902,7 @@ impl InstallTransaction {
         #[cfg(unix)]
         for (relative, source) in paths {
             if support::is_capsule_folder(relative, source) {
-                if let Err(error) = elastos_bundle_identity::checked_bundle_within(
-                    source,
-                    crate::bundle_admission::BUNDLE_WALK_BUDGET,
-                ) {
+                if let Err(error) = crate::setup::walk_install_bundle(source) {
                     support::verify_archive(source, admission, error.into())?;
                 }
             }

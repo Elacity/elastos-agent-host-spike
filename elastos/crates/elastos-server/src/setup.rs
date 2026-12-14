@@ -3369,9 +3369,16 @@ pub(crate) fn write_install_cid(data_dir: &Path, walked: &Path, dir: &Path) -> a
 }
 
 #[cfg(unix)]
-pub(crate) fn write_install_record(walked: &Path, dir: &Path) -> anyhow::Result<String> {
+pub(crate) fn walk_install_bundle(
+    folder: &Path,
+) -> Result<elastos_bundle_identity::CheckedBundle, elastos_bundle_identity::Refusal> {
     use crate::bundle_admission::BUNDLE_WALK_BUDGET;
-    let bundle = elastos_bundle_identity::checked_bundle_within(walked, BUNDLE_WALK_BUDGET)?;
+    elastos_bundle_identity::checked_bundle_within(folder, BUNDLE_WALK_BUDGET)
+}
+
+#[cfg(unix)]
+pub(crate) fn write_install_record(walked: &Path, dir: &Path) -> anyhow::Result<String> {
+    let bundle = walk_install_bundle(walked)?;
     let record = install_cid_record(dir)?;
     let parent = record
         .parent()
