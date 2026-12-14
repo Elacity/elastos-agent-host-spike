@@ -530,6 +530,8 @@ jobs:
       # The binary filter covers server_infra. The agent-launch row is a
       # integration test and runs only with the agents feature; exactly one pass
       # is required, so a missing row cannot pass.
+      # The enclave key refusal is a library test under this cfg. Exactly one
+      # pass is required, so a missing test cannot pass.
       - name: unsupported operating system arm
         working-directory: elastos
         run: |
@@ -537,6 +539,8 @@ jobs:
           RUSTFLAGS="$RUSTFLAGS --cfg elastos_unsupported_os_check" cargo test -p elastos-server --bin elastos --target-dir target-unsupported -- os_refusal 2>&1 | tee unsupported-os-refusal.log
           # The refusal tests live in the elastos binary (server_infra); a filter that matches nothing must fail.
           grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' unsupported-os-refusal.log
+          RUSTFLAGS="$RUSTFLAGS --cfg elastos_unsupported_os_check" cargo test -p elastos-server --lib --target-dir target-unsupported enclave::key::imp::unsupported_platform_refuses_key_creation -- --exact 2>&1 | tee unsupported-os-enclave-key.log
+          grep -Eq '^test result: ok\. 1 passed; 0 failed;' unsupported-os-enclave-key.log
           RUSTFLAGS="$RUSTFLAGS --cfg elastos_unsupported_os_check" cargo test -p elastos-server --test os_launch_refusal --features prototype-agents --target-dir target-unsupported an_agent_launch_with_requirements_is_an_os_refusal -- --exact 2>&1 | tee unsupported-os-agent-launch.log
           grep -Eq '^test result: ok\. 1 passed; 0 failed;' unsupported-os-agent-launch.log
       - name: Rust compile cache statistics

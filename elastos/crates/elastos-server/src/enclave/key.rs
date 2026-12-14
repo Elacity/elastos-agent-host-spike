@@ -1,4 +1,11 @@
 //! Locked, RAM-only 256-bit enclave key (`mmap` + `mlock` + `zeroize`).
+//!
+//! The key's only long-lived storage is the locked page, which `Drop` wipes.
+//! One SHA-256 computation of the key id can leave transient copies in the
+//! `sha2` crate's internal compression buffer on the stack and in CPU
+//! registers. No library-level hash can rule those copies out. That residual
+//! risk is accepted: this module does not rewrite SHA-256 and does not zero
+//! the stack.
 
 use super::EnclaveError;
 
@@ -240,11 +247,17 @@ mod imp {
         // pointer is aligned for that struct. `key` is that struct's first 32
         // bytes. `hasher_slot` names the hasher field and does not borrow `key`;
         // the const asserts above keep the two from overlapping. The prefix and
-        // the key fit in one SHA-256 block, so `update` copies the key into that
-        // field's block buffer and not into a stack hasher. `assume_init_mut`
-        // is borrowed only in the inner block. That borrow ends before
-        // `wipe_hasher`. `Sha256` has no destructor, so ending the borrow
-        // without `Drop` leaks nothing.
+        // the key fit in one SHA-256 block, so `update` copies them into that
+        // field's block buffer in the locked page. `finalize_reset` still runs
+        // `sha2` compression, which can hold the block in its internal stack
+        // buffer and in CPU registers. No library-level hash can rule those
+        // copies out. They are an accepted residual risk: the key's only
+        // long-lived storage is this locked page, which `wipe_hasher` and
+        // `Drop` wipe. This function does not rewrite SHA-256 and does not
+        // zero the stack.
+        // `assume_init_mut` is borrowed only in the inner block. That borrow
+        // ends before `wipe_hasher`. `Sha256` has no destructor, so ending the
+        // borrow without `Drop` leaks nothing.
         unsafe {
             let slot = &mut *hasher_slot(page);
             slot.write(Sha256::new());
@@ -615,6 +628,27 @@ mod imp {
             assert_eq!(b.key_id(), id_b);
             drop(b);
             assert_eq!(vmlck(), before);
+        }
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn key_page_lock_round_trip_succeeds() {
+            let _g = lock();
+            // `gen` returns only after the first `mlock` succeeds.
+            let key = gen();
+            let ptr = key.ptr.as_ptr() as *const libc::c_void;
+            let len = key.page_size;
+            // SAFETY: `ptr` and `len` name this key's live page. macOS nests
+            // `mlock`, so this second lock and one unlock leave the original
+            // lock in place for `Drop`. Neither call reads key bytes.
+            let locked = unsafe { libc::mlock(ptr, len) };
+            assert_eq!(
+                locked,
+                0,
+                "second mlock: {}",
+                std::io::Error::last_os_error()
+            );
+            let unlocked = unsafe { libc::munlock(ptr, len) };
+            assert_eq!(unlocked, 0, "munlock: {}", std::io::Error::last_os_error());
         }
     }
 }
