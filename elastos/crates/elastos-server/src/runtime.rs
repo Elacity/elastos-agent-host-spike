@@ -423,6 +423,39 @@ pub(crate) enum Signer {
     Reused(String),
 }
 
+/// Navigation data only. An externally tagged enum admits exactly one key.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum LaunchSelector {
+    ConversationId(String),
+    Did(String),
+    NotificationId(String),
+}
+
+impl LaunchSelector {
+    pub(crate) fn valid_for(&self, name: &str) -> bool {
+        match (name, self) {
+            ("chat-room", Self::ConversationId(id)) => {
+                crate::collaboration_protocol::validate_id(id, "conversation_id").is_ok()
+            }
+            ("people", Self::Did(did)) => crate::crypto::decode_did_key(did).is_ok(),
+            ("inbox", Self::NotificationId(id)) => {
+                !id.is_empty()
+                    && id.len() <= 256
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-:".contains(&b))
+            }
+            _ => false,
+        }
+    }
+}
+
+pub(crate) enum LaunchInput {
+    Document(String),
+    Selector(LaunchSelector),
+}
+
 /// Whether a start waits for the activation to end.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LaunchMode {
@@ -3121,12 +3154,12 @@ impl Runtime {
         args: Vec<String>,
         principal_id: Option<crate::resource_bridge::BridgePrincipal>,
         grant_name: Option<&str>,
-        document_uri: Option<String>,
+        input: Option<LaunchInput>,
     ) -> Result<(CapsuleHandle, Signer)> {
         self.run_signer(
             path,
             args,
-            (principal_id, grant_name, document_uri),
+            (principal_id, grant_name, input),
             None,
             LaunchMode::Detached,
             (|_| {}, |_| {}),
@@ -4400,7 +4433,7 @@ impl Runtime {
         &self,
         path: &Path,
         args: Vec<String>,
-        launch: (Option<BridgePrincipal>, Option<&str>, Option<String>),
+        launch: (Option<BridgePrincipal>, Option<&str>, Option<LaunchInput>),
         admitted: Option<AdmittedComponentStart>,
         mode: LaunchMode,
         walk_hooks: (
@@ -4408,7 +4441,7 @@ impl Runtime {
             impl FnOnce(&CheckedBundle) + Send,
         ),
     ) -> Result<(CapsuleHandle, Signer)> {
-        let (principal_id, grant_name, document_uri) = launch;
+        let (principal_id, grant_name, input) = launch;
         let (before_folder_walk, after_folder_walk) = walk_hooks;
         let admitted_launch = admitted.is_some();
         if !admitted_launch {
@@ -4487,6 +4520,25 @@ impl Runtime {
             manifest = start.manifest.clone();
             manifest_bytes = start.manifest_bytes.clone();
         }
+        let (document_uri, selector) = match input {
+            None => (None, None),
+            Some(LaunchInput::Document(uri)) => (Some(uri), None),
+            Some(LaunchInput::Selector(selector)) => {
+                if principal_id.is_none()
+                    || !manifest.is_component_capsule()
+                    || manifest.agent.is_some()
+                    || manifest.bus_contract.as_deref()
+                        != Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
+                    || !selector.valid_for(&manifest.name)
+                {
+                    return Err(ElastosError::InvalidManifest(
+                        "invalid launch selector".into(),
+                    ));
+                }
+                let message = serde_json::to_vec(&selector).expect("string selector");
+                (None, Some(message))
+            }
+        };
         if document_uri.is_some()
             && (manifest.name != "documents"
                 || manifest.bus_contract.as_deref()
@@ -4719,6 +4771,14 @@ impl Runtime {
             _single_turn = turn.lock_owned().await;
             if let Some(info) = self.reuse_single_resident(&manifest.name, launcher).await? {
                 if let Some(handle) = info.handle {
+                    if let Some(message) = selector {
+                        let component = self.component_guests().ok_or_else(|| {
+                            ElastosError::Compute("missing component provider".into())
+                        })?;
+                        component
+                            .deliver_launch_selector(&handle.id, message)
+                            .await?;
+                    }
                     return Ok((handle, Signer::Reused(info.status)));
                 }
             }
@@ -4755,6 +4815,10 @@ impl Runtime {
             .await?;
             if let (Some(uri), Some(component)) = (document_uri, &self.component_provider) {
                 component.set_launch_document(&handle.id, uri).await?;
+            } else if let (Some(message), Some(component)) = (selector, &self.component_provider) {
+                component
+                    .deliver_launch_selector(&handle.id, message)
+                    .await?;
             }
         }
         self.start_loaded(

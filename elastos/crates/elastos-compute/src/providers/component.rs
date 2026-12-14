@@ -197,6 +197,7 @@ struct ComponentActivation {
     #[cfg(any(test, feature = "test-hooks"))]
     v1_cleanup_hold: Option<tokio::sync::oneshot::Receiver<()>>,
     events: Option<mpsc::UnboundedSender<v2::elastos::bus::types::Event>>,
+    pending_selectors: Vec<Vec<u8>>,
     cancel_requested: Arc<AtomicBool>,
     task: Option<tokio::task::AbortHandle>,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -1112,6 +1113,32 @@ impl ComponentProvider {
         Ok(())
     }
 
+    /// Navigation does not enter the launch document or its read grant.
+    pub async fn deliver_launch_selector(&self, id: &CapsuleId, message: Vec<u8>) -> Result<()> {
+        let mut entries = self.instances.write().await;
+        let instance = entries
+            .get_mut(id)
+            .ok_or_else(|| ElastosError::CapsuleNotFound(id.0.clone()))?;
+        let closed = || ElastosError::Compute("launch selector unavailable".into());
+        if instance.manifest.bus_contract.as_deref() != Some(ELASTOS_BUS_V2_CONTRACT)
+            || instance.stop_requested.load(Ordering::Acquire)
+            || instance.cancel_requested.load(Ordering::Acquire)
+            || instance.grants.lock().expect("grant book").closed
+        {
+            return Err(closed());
+        }
+        if instance.status == CapsuleStatus::Loading && instance.pending_selectors.len() < 8 {
+            instance.pending_selectors.push(message);
+            return Ok(());
+        }
+        instance
+            .events
+            .as_ref()
+            .ok_or_else(closed)?
+            .send(v2::elastos::bus::types::Event::Message(message))
+            .map_err(|_| closed())
+    }
+
     /// Runtime supplies only the document selected by its verified launch grant.
     pub async fn set_launch_document(&self, id: &CapsuleId, uri: String) -> Result<()> {
         let mut entries = self.instances.write().await;
@@ -1464,6 +1491,7 @@ impl ComponentProvider {
                 #[cfg(any(test, feature = "test-hooks"))]
                 v1_cleanup_hold: None,
                 events: None,
+                pending_selectors: Vec::new(),
                 cancel_requested: Arc::new(AtomicBool::new(false)),
                 task: None,
                 worker: None,
@@ -1550,6 +1578,11 @@ impl ComponentProvider {
                 .send(v2::elastos::bus::types::Event::Message(
                     uri.as_bytes().to_vec(),
                 ))
+                .expect("resident event receiver");
+        }
+        for message in instance.pending_selectors.drain(..) {
+            sender
+                .send(v2::elastos::bus::types::Event::Message(message))
                 .expect("resident event receiver");
         }
         let reads = self.read_budget.clone();
@@ -1778,6 +1811,10 @@ impl ComponentProvider {
             instance.task = Some(abort);
             instance.starting = false;
             instance.status = CapsuleStatus::Running;
+            // An open can reuse the activation while its worker starts.
+            for message in instance.pending_selectors.drain(..) {
+                let _ = sender.send(v2::elastos::bus::types::Event::Message(message));
+            }
             instance.events = Some(sender);
         }
 

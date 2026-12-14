@@ -1,4 +1,5 @@
 use super::*;
+use crate::runtime::LaunchSelector;
 
 const HOME_LAUNCH_ALIASES: &[(&str, &str)] = &[("home-agent", "assistant")];
 
@@ -156,6 +157,23 @@ pub(super) async fn home_launch(
             Json(serde_json::json!({ "error": "Home target not found" })),
         ));
     };
+    let input = if target_summary.attach_kind == "component"
+        && target != "documents"
+        && !req.query.is_empty()
+    {
+        let selector = serde_json::from_value::<LaunchSelector>(serde_json::json!(req.query))
+            .ok()
+            .filter(|selector| selector.valid_for(target))
+            .ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({"error": "invalid launch selector"})),
+                )
+            })?;
+        HomeLaunchInput::Selector(selector)
+    } else {
+        HomeLaunchInput::Document(document.as_ref().filter(|_| target == "documents"))
+    };
     // Check a signed viewer before minting the launch token for it.
     if let Some(viewer) = target_summary.viewer.clone() {
         let required =
@@ -221,7 +239,7 @@ pub(super) async fn home_launch(
         &state.data_dir,
         target_summary.target.as_str(),
         &context,
-        document.as_ref(),
+        input,
     )
     .await;
     let executable_actor = target_summary
@@ -257,17 +275,18 @@ pub(super) async fn home_launch(
             )
         })?
     };
-    let capsule_id =
-        if target_summary.target == "documents" && target_summary.attach_kind == "component" {
-            launch
-                .as_ref()
-                .and_then(|summary| summary.capsule_id.as_ref())
-                .map(|_| "documents".to_string())
+    let capsule_id = launch.as_ref().and_then(|summary| {
+        let id = summary.capsule_id.as_ref()?;
+        let single =
+            target_summary.window_policy == Some(elastos_common::CapsuleWindowPolicy::Single);
+        if target_summary.attach_kind == "component"
+            && (single || target_summary.target == "documents")
+        {
+            Some(target_summary.target.clone())
         } else {
-            launch
-                .as_ref()
-                .and_then(|summary| summary.capsule_id.clone())
-        };
+            Some(id.clone())
+        }
+    });
 
     Ok(Json(HomeLaunchResponse {
         expires_at,
@@ -601,11 +620,22 @@ pub(super) fn apply_room_access(
     summary.browser_access_block_reason = access.block_reason;
 }
 
-pub(super) async fn launch_runtime_backed_home_target(
+pub(super) enum HomeLaunchInput<'a> {
+    Document(Option<&'a crate::documents::AuthorizedDocumentLaunch>),
+    Selector(LaunchSelector),
+}
+
+impl<'a> From<Option<&'a crate::documents::AuthorizedDocumentLaunch>> for HomeLaunchInput<'a> {
+    fn from(document: Option<&'a crate::documents::AuthorizedDocumentLaunch>) -> Self {
+        Self::Document(document)
+    }
+}
+
+pub(super) async fn launch_runtime_backed_home_target<'a>(
     data_dir: &FsPath,
     target: &str,
     context: &HomeLaunchTokenContext,
-    document_uri: Option<&crate::documents::AuthorizedDocumentLaunch>,
+    input: impl Into<HomeLaunchInput<'a>>,
 ) -> Option<GatewayRuntimeLaunchOutcome> {
     if let Err(err) = ensure_home_target_package(data_dir, target, false).await {
         return Some(GatewayRuntimeLaunchOutcome {
@@ -675,7 +705,7 @@ pub(super) async fn launch_runtime_backed_home_target(
             &runtime_capsule_dir,
             &manifest.name,
             context,
-            document_uri.filter(|_| target == "documents"),
+            input,
             |request| send_runtime_capsule_launch(data_dir, request),
         )
         .await
@@ -714,18 +744,25 @@ fn materialize_source_wasm_capsule_for_runtime(
 
 /// Check and sign the Gateway launch request, then deliver it through the
 /// caller's transport. The HTTP caller and the in-process journey use this entry.
-pub(super) async fn launch_runtime_capsule<F, Fut>(
+pub(super) async fn launch_runtime_capsule<'a, F, Fut>(
     data_dir: &FsPath,
     capsule_dir: &FsPath,
     capsule_name: &str,
     context: &HomeLaunchTokenContext,
-    document_uri: Option<&crate::documents::AuthorizedDocumentLaunch>,
+    input: impl Into<HomeLaunchInput<'a>>,
     send: F,
 ) -> anyhow::Result<GatewayRuntimeLaunchOutcome>
 where
     F: FnOnce(serde_json::Value) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<GatewayRuntimeLaunchOutcome>>,
 {
+    let (document_uri, selector) = match input.into() {
+        HomeLaunchInput::Document(document) => (document, None),
+        HomeLaunchInput::Selector(selector) if selector.valid_for(capsule_name) => {
+            (None, Some(selector))
+        }
+        HomeLaunchInput::Selector(_) => anyhow::bail!("invalid launch selector"),
+    };
     if document_uri.is_some() && capsule_name != "documents" {
         anyhow::bail!("document_launch_actor_mismatch");
     }
@@ -734,7 +771,7 @@ where
     let document_uri = document_uri
         .map(|document| document.grant_uri(data_dir, context.principal_id()))
         .transpose()?;
-    let request = serde_json::json!({
+    let mut request = serde_json::json!({
         "path": capsule_dir.display().to_string(),
         "launch_grant": issue_home_projection_launch_token_with_context(
             data_dir,
@@ -743,6 +780,9 @@ where
             context,
         )?,
     });
+    if let Some(selector) = selector {
+        request["launch_selector"] = serde_json::json!(selector);
+    }
     send(request).await
 }
 
@@ -3017,6 +3057,110 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn people_launch_selectors_reach_one_guest_in_order() {
+        use crate::api::routes::launch_capsule;
+        use crate::runtime::tests::{people_runtime, wait_v2_status};
+        use elastos_runtime::{primitives::audit::AuditLog, signature::SigningKey};
+        let (runtime, dir) = people_runtime().await;
+        let runtime = Arc::new(runtime);
+        let data = dir.path();
+        let folder = data.join("people");
+        // Return the concatenated Message bodies on the second delivery.
+        let wat = include_str!("../../../../tests/fixtures/components/v2-resident.wat")
+            .replace(
+                "    ;; A blocked async read",
+                r#"
+    (global $out (mut i32) (i32.const 4096))
+    (func $observe (result i32)
+      i32.const 128 i32.load8_u i32.const 2 i32.ne if unreachable end
+      global.get $out i32.const 132 i32.load i32.const 136 i32.load memory.copy
+      global.get $out i32.const 4096 i32.ne
+      global.get $out i32.const 136 i32.load i32.add global.set $out
+      if
+        i32.const 1 i32.const 0 i32.const 4096
+        global.get $out i32.const 4096 i32.sub call $done
+        i32.const 1 return
+      end
+      i32.const 0)
+    ;; A blocked async read"#,
+            )
+            .replace("br_if $again)", "if OBSERVE br $again end)")
+            .replace("call $next return", "OBSERVE call $next return")
+            .replace("OBSERVE", "call $observe if i32.const 0 return end");
+        let wasm = wat::parse_str(wat).unwrap();
+        std::fs::write(folder.join("app.component.wasm"), wasm).unwrap();
+        let context = bind_device_session_grant(data, &[HOME_CAPSULE_ID, "people"]).unwrap();
+        let mut expected = String::new();
+        let mut ids = Vec::new();
+        for seed in [1, 2] {
+            let did = crate::crypto::encode_signing_key_did(&SigningKey::from_bytes(&[seed; 32]));
+            expected.push_str(&serde_json::json!({"did": did}).to_string());
+            let input = HomeLaunchInput::Selector(LaunchSelector::Did(did));
+            let send = |request| async {
+                let Json(reply) = launch_capsule(
+                    Extension(runtime.clone()),
+                    Extension(Arc::new(AuditLog::new())),
+                    Extension(Some(data.to_owned())),
+                    None,
+                    Json(serde_json::from_value(request)?),
+                )
+                .await
+                .unwrap();
+                let id = serde_json::json!(reply)["id"].as_str().unwrap().to_string();
+                Ok(GatewayRuntimeLaunchOutcome {
+                    status: "launched".into(),
+                    capsule_id: Some(id),
+                    detail: None,
+                })
+            };
+            let result = launch_runtime_capsule(data, &folder, "people", &context, input, send)
+                .await
+                .unwrap();
+            ids.push(result.capsule_id.unwrap());
+            if seed == 1 {
+                let running = wait_v2_status(&runtime, &ids[0], true).await;
+                assert_eq!(running.status, "running");
+                let component = runtime.component_guests().unwrap();
+                let id = elastos_common::CapsuleId::new(&ids[0]);
+                assert_eq!(component.launch_document(&id).await, None);
+            }
+        }
+        assert_eq!(ids[0], ids[1]);
+        let ended = wait_v2_status(&runtime, &ids[0], false).await;
+        let report = ended.cause.unwrap();
+        assert!(report.contains(&format!("{expected:?}")), "{report}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_wasm_capsule_includes_people_icons() {
+        let dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new("bash")
+            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../.."))
+            .args(["-ec", r#"
+                source scripts/publish-release.sh
+                cd "$1"
+                unset RELEASE_PREPARE_SOURCE_COMMIT
+                ensure_rust_target_installed() { :; }
+                mkdir -p scripts capsules/people/icons
+                printf '#!/bin/sh\nexit 0\n' > scripts/build-component-capsule.sh
+                chmod +x scripts/build-component-capsule.sh
+                echo '{"type":"wasm","runtime_abi":"elastos.component/v1","execution":"component","entrypoint":"people.component.wasm","icon":"icons"}' > capsules/people/capsule.json
+                touch capsules/people/people.component.wasm
+                printf icon > capsules/people/icons/icon-32.png
+                stage_wasm_capsule people capsules/people stage
+            "#, "stage-test"])
+            .arg(dir.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(dir.path().join("stage/people.component.wasm").is_file());
+        let icon = std::fs::read(dir.path().join("stage/icons/icon-32.png"));
+        assert_eq!(icon.ok().as_deref(), Some(b"icon".as_slice()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn home_launch_reports_typed_frame_for_a_component_target() {
         use axum::body::Body;
         use axum::http::Request;
@@ -3225,6 +3369,16 @@ mod tests {
         let (status, web) = launch_target("web-app").await;
         assert_eq!(status, StatusCode::OK, "{web}");
         assert_eq!(web["attach_kind"], "iframe");
+
+        let manifest = typed_dir.join("capsule.json");
+        let mut single: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+        single["window_policy"] = json!("single");
+        std::fs::write(manifest, serde_json::to_vec(&single).unwrap()).unwrap();
+        let (status, single) = launch_target("typed-docs").await;
+        assert_eq!(status, StatusCode::OK, "{single}");
+        assert_eq!(single["launch_status"], "launched");
+        assert_eq!(single["capsule_id"], "typed-docs");
 
         runtime_task.abort();
     }

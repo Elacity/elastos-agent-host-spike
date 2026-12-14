@@ -727,7 +727,7 @@ stage_wasm_capsule() {
         mkdir -p "${dest}/browser" || return
         copy_clean_capsule_tree "${capsule_dir}/browser" "${dest}/browser" || return
     fi
-    if [[ "$capsule_name" == "documents" && "$runtime_abi" == "elastos.component/v1" ]]; then
+    if [[ "$runtime_abi" == "elastos.component/v1" && -d "${capsule_dir}/icons" ]]; then
         copy_clean_capsule_tree "${capsule_dir}/icons" "${dest}/icons" || return
     fi
     if [[ "$capsule_name" == wallet-walletconnect && -d "${capsule_dir}/vendor" ]]; then
