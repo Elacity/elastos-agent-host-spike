@@ -10,6 +10,8 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+#[cfg(feature = "test-hooks")]
+pub use component::worker::STOP_GRACE_MARKER;
 pub use component::worker::{run_v1, run_v2_guest, WorkerStop};
 #[cfg(test)]
 pub use component::TestGate;
