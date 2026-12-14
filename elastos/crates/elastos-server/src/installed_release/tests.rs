@@ -466,6 +466,31 @@ fn installed_native_provider_refuses_foreign_bundle_signature() {
 }
 
 #[test]
+fn installed_host_only_shell_refuses_a_capsule_path_through_a_home_alias() {
+    let (fixture, binary, _) = start_fixture();
+    // Like /var and /private/var on macOS, only an ancestor is a symlink.
+    let parent = fixture.data.join("parent-alias");
+    symlink(fixture.data.parent().unwrap(), &parent).unwrap();
+    let alias = parent.join(fixture.data.file_name().unwrap());
+    let folder = fixture.data.join("capsules/shell");
+    fs::create_dir_all(&folder).unwrap();
+    fs::copy(binary, folder.join("shell")).unwrap();
+    for (home, path) in [
+        (&alias, folder.join("shell")),
+        (&fixture.data, alias.join("capsules/shell/shell")),
+    ] {
+        let error =
+            crate::setup::admit_installed_native_component(home, "shell", &path, None).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("signed release capsule destinations"),
+            "{error:#}"
+        );
+    }
+}
+
+#[test]
 fn installed_host_only_shell_refuses_a_capsule_folder_symlink() {
     let (fixture, binary, marker) = start_fixture();
     let capsules = fixture.data.join("capsules");

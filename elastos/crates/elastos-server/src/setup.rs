@@ -6671,9 +6671,12 @@ pub(crate) fn admit_installed_native_component(
             return futures_lite::future::block_on(judge_installed_closure(store, &row, &pins))
                 .map(Some);
         }
-        // An executable inside a capsule needs a signed capsule destination.
+        // Check both the supplied path and its destination through aliases such as /var on macOS.
+        use crate::capsule_record::canonical_install_path;
         anyhow::ensure!(
-            !path.starts_with(&folder) && !folder_link,
+            !folder_link
+                && !path.starts_with(&folder)
+                && !canonical_install_path(path)?.starts_with(canonical_install_path(&folder)?),
             "{name} is not in the signed release capsule destinations"
         );
         pins.resolve(name, true)?;
