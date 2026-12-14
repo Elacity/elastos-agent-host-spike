@@ -1,4 +1,4 @@
-//! Verified Auth snapshots for readiness, principals and audit-chain reads.
+//! Verified Auth snapshots for readiness, principals, sessions, owner setup and audit reads.
 
 use std::path::Path;
 
@@ -58,7 +58,7 @@ impl PrincipalView {
             .find(|p| p.proof_binding_id == id)
     }
 
-    fn into_principals(self) -> Vec<PrincipalRecord> {
+    pub(crate) fn into_principals(self) -> Vec<PrincipalRecord> {
         self.verified.state.principals
     }
 
@@ -106,6 +106,147 @@ pub fn load_principal_for_proof_binding(
         .ok_or_else(|| anyhow!("proof binding not found"))?;
     refuse_named_quarantine(view.verified.state(), &principal.principal_id)?;
     Ok(principal.clone())
+}
+
+/// A session decision requires both stores. Keep wallet grants separate from
+/// the verified Auth snapshot and look up its own grants first.
+struct SessionGrantView {
+    verified: VerifiedAuth,
+    wallet_sessions: Vec<StoredAuthSession>,
+}
+
+impl SessionGrantView {
+    fn read(data_dir: &Path) -> anyhow::Result<Self> {
+        let verified = verify_ready(data_dir)?;
+        let wallet_sessions = wallet_signin::sessions(data_dir, verified.state())
+            .context("failed to read the wallet sign-in store")?;
+        Ok(Self {
+            verified,
+            wallet_sessions,
+        })
+    }
+
+    fn sessions(&self) -> impl Iterator<Item = &StoredAuthSession> {
+        self.verified
+            .state
+            .sessions
+            .iter()
+            .chain(&self.wallet_sessions)
+    }
+}
+
+pub fn load_active_session_grant(
+    data_dir: &Path,
+    session_id: &str,
+    now: u64,
+) -> anyhow::Result<AuthSessionGrantV1> {
+    let view = SessionGrantView::read(data_dir)?;
+    let stored = view
+        .sessions()
+        .find(|stored| stored.grant.session_id == session_id)
+        .ok_or_else(|| anyhow!("auth session not found"))?;
+    if stored.revoked_at.is_some() || stored.grant.expires_at <= now {
+        anyhow::bail!("auth session is not active");
+    }
+    refuse_named_quarantine(view.verified.state(), &stored.grant.principal_id)?;
+    if stored
+        .grant
+        .proof_binding_id
+        .starts_with("proof:signin-wallet:")
+    {
+        let owner = wallet_signin::principal(data_dir, &stored.grant.proof_binding_id)?;
+        if owner.principal_id != stored.grant.principal_id {
+            anyhow::bail!("wallet session account changed");
+        }
+    }
+    Ok(stored.grant.clone())
+}
+
+pub fn is_auth_session_active(data_dir: &Path, session_id: &str, now: u64) -> anyhow::Result<bool> {
+    let view = SessionGrantView::read(data_dir)?;
+    let active = view.sessions().any(|stored| {
+        stored.grant.session_id == session_id
+            && stored.revoked_at.is_none()
+            && stored.grant.expires_at > now
+            && quarantine_reason(view.verified.state(), &stored.grant.principal_id).is_none()
+            && (!stored
+                .grant
+                .proof_binding_id
+                .starts_with("proof:signin-wallet:")
+                || wallet_signin::principal(data_dir, &stored.grant.proof_binding_id)
+                    .is_ok_and(|p| p.principal_id == stored.grant.principal_id))
+    });
+    Ok(active)
+}
+
+/// Owner enrollment and recovery depend only on the verified Auth record.
+pub(super) struct OwnerSetupView {
+    verified: VerifiedAuth,
+}
+
+impl OwnerSetupView {
+    pub(super) fn read(data_dir: &Path) -> anyhow::Result<Self> {
+        Ok(Self {
+            verified: verify_ready(data_dir)?,
+        })
+    }
+
+    /// Only a wrong code for a live record counts toward the failure limit.
+    pub(super) fn refused_digest(
+        &self,
+        client: &OwnerRecoveryClient<'_>,
+        now: u64,
+    ) -> anyhow::Result<Option<[u8; 32]>> {
+        let state = self.verified.state();
+        let armed = state.owner_recovery.as_ref().ok_or(OwnerEnrollmentDenied)?;
+        if armed.expires_at <= now {
+            return enrollment_denied();
+        }
+        if require_owner_recovery(state, client, now).is_ok() {
+            return Ok(None);
+        }
+        Ok(Some(armed.secret_digest))
+    }
+
+    fn pending(&self) -> bool {
+        self.verified
+            .state
+            .owner_enrollment
+            .as_ref()
+            .is_some_and(|record| matches!(record.phase, OwnerEnrollmentPhase::Verified { .. }))
+    }
+}
+
+pub(crate) fn owner_setup_pending(data_dir: &Path) -> anyhow::Result<bool> {
+    Ok(OwnerSetupView::read(data_dir)?.pending())
+}
+
+pub(crate) fn confirmed_initial_profile_name(
+    data_dir: &Path,
+    grant: &AuthSessionGrantV1,
+) -> anyhow::Result<Option<String>> {
+    let view = SessionGrantView::read(data_dir)?;
+    if !view.sessions().any(|s| {
+        s.grant.grant_id == grant.grant_id
+            && s.grant.session_id == grant.session_id
+            && s.grant.principal_id == grant.principal_id
+            && s.grant.proof_binding_id == grant.proof_binding_id
+            && s.revoked_at.is_none()
+            && s.grant.expires_at > now_ts()
+    }) {
+        return enrollment_denied();
+    }
+    let state = view.verified.state();
+    let principal = state
+        .principals
+        .iter()
+        .find(|p| {
+            p.principal_id == grant.principal_id && p.proof_binding_id == grant.proof_binding_id
+        })
+        .ok_or(OwnerEnrollmentDenied)?;
+    refuse_named_quarantine(state, &grant.principal_id)?;
+    ensure_proof_binding_not_revoked(principal)?;
+    Ok(principal.initial_profile_display_name.clone())
 }
 
 /// Root decisions use the verified principal store. A child Runtime can read
