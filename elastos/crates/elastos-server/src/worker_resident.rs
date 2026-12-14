@@ -19,11 +19,16 @@ macro_rules! cfg_host_test {
 }
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    sync::{oneshot, watch},
+    sync::{oneshot, watch, SemaphorePermit},
     time::{sleep_until, timeout_at, Instant},
 };
 
 mod bus;
+
+#[cfg(test)]
+pub(crate) fn bus_permits_available() -> usize {
+    bus::permits_available()
+}
 
 pub(crate) struct Resident {
     pub bus: Option<bus::Endpoint>,
@@ -84,10 +89,12 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
     loaded: Loaded,
     mut request: Resident,
     reap_bound: &AtomicBool,
+    reservation: &mut Option<SemaphorePermit<'static>>,
 ) -> Result<Outcome> {
     let v2 = request.manifest.bus_contract.as_deref() == Some(ELASTOS_BUS_V2_CONTRACT);
     let start = Instant::now() + 30 * SECOND;
     let mut pump = bus::Pump::new(loaded, &mut request)?;
+    *reservation = pump.take_budget();
     // Cooperate is the ordinary Stop. LoseWorker and Stall are read below on a supported host.
     #[cfg(test)]
     let _mode = request.mode;
@@ -118,6 +125,7 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
                 #[cfg(test)]
                 crate::runtime::note_bus_budget(1, 0, bus::permits_available());
                 let expired = pump.until.is_some_and(|until| Some(until) == wake);
+                pump.close();
                 let bound = Instant::now() + 2 * SECOND;
                 let joined = input.unsplit(output);
                 reap_for(joined, &signal_kill, exit, &request.order, bound).await?;

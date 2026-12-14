@@ -1012,3 +1012,58 @@ async fn bus_stop_overtakes_held_reply() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test(start_paused = true)]
+async fn bus_reservation_lasts_until_reap_on_return_and_error() -> Result<()> {
+    if !crate::binaries::run_isolated(
+        "runtime::worker_load_home::tests::bus_reservation_lasts_until_reap_on_return_and_error",
+    ) {
+        return Ok(());
+    }
+    use elastos_common::worker_load::bus::MAX_PAYLOAD;
+    use elastos_common::worker_load::Event::{Ended, GuestReady};
+    for case in ["returned", "fault"] {
+        note_bus_budget(2, 0, 0);
+        let (io, mut peer) = duplex(4096);
+        let (sender, exit) = watch::channel(None);
+        let (done, result) = oneshot::channel();
+        let json = crate::runtime::tests::component_manifest_json("app");
+        let _calls = arm_bus(false);
+        let (run, start, _control) = request(json.as_bytes(), TestStop::Cooperate)?;
+        let task = tokio::spawn(super::exchange_load(
+            io,
+            exit,
+            vec![42],
+            Some(run),
+            done,
+            |_| {},
+        ));
+        let ask = ack(receive(&mut peer).await);
+        let receipt = Loaded::decode(&serde_json::to_vec(&ask)?)?;
+        peer.write_all(&frame(ask)).await?;
+        let _run = control_frame(&mut peer).await;
+        if case == "fault" {
+            peer.write_all(&[0xff, 0, 0, 0]).await?;
+            let error = result.await?.unwrap_err();
+            assert_eq!(error.to_string(), "invalid worker length");
+            sender.send_replace(Some(0));
+        } else {
+            let mut bytes = Vec::new();
+            receipt.write_event(&mut bytes, 2, GuestReady)?;
+            receipt.write_event(&mut bytes, 3, Ended(Outcome::Returned))?;
+            peer.write_all(&bytes).await?;
+            start.await?;
+            peer.shutdown().await?;
+            sender.send_replace(Some(0));
+            assert!(matches!(result.await??, Either::Right(Outcome::Returned)));
+        }
+        task.await?;
+        assert_bus_reservation_held();
+        assert_eq!(
+            crate::worker_resident::bus_permits_available(),
+            32 * MAX_PAYLOAD,
+            "reservation released after reap"
+        );
+    }
+    Ok(())
+}

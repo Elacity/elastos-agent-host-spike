@@ -144,6 +144,9 @@ async fn exchange_load<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     }
     let order = resident.as_ref().map(|r| r.order.clone());
     let reap_bound = AtomicBool::new(false);
+    // Outlives drive, including a dropped caller. Drops after the exit word
+    // and the channel drop, so a returned or failed worker keeps its 8 MiB.
+    let mut reservation = None;
     let exchange = async {
         let end = Instant::now() + EXCHANGE;
         if let Some(mut request) = resident {
@@ -159,6 +162,7 @@ async fn exchange_load<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 receipt,
                 request,
                 &reap_bound,
+                &mut reservation,
             )
             .await?;
             Ok(Either::Right(outcome))
@@ -190,6 +194,11 @@ async fn exchange_load<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         let _ = exit.wait_for(Option::is_some).await;
     }
     let _ = cleanup.await;
+    #[cfg(test)]
+    if reservation.is_some() {
+        note_bus_budget(1, 0, crate::worker_resident::bus_permits_available());
+    }
+    drop(reservation);
 }
 
 async fn transfer(

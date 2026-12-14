@@ -18,6 +18,7 @@ pub(crate) type Endpoint = Arc<dyn Fn(Call) -> BoxFuture<'static, Result<Reply>>
 pub(super) fn permits_available() -> usize {
     BYTES.available_permits()
 }
+
 type Answer = (u64, Reply);
 static BYTES: Semaphore = Semaphore::const_new(32 * MAX_PAYLOAD);
 
@@ -108,7 +109,11 @@ impl Pump {
     }
 
     pub fn holds_budget(&self) -> bool {
-        self._space.is_some()
+        matches!(self.wire, Either::Right(_))
+    }
+
+    pub(super) fn take_budget(&mut self) -> Option<SemaphorePermit<'static>> {
+        self._space.take()
     }
 
     pub fn take_pipe_closed(&mut self) -> bool {
@@ -296,8 +301,18 @@ mod tests {
             })),
         );
         let reap = AtomicBool::new(false);
+        let mut budget = None;
         let task = tokio::spawn(async move {
-            super::super::drive(&mut io, |_| {}, &mut exit, loaded(), resident, &reap).await
+            super::super::drive(
+                &mut io,
+                |_| {},
+                &mut exit,
+                loaded(),
+                resident,
+                &reap,
+                &mut budget,
+            )
+            .await
         });
         let size = worker_in.read_u32().await.unwrap();
         let mut run = vec![0; size as usize];
