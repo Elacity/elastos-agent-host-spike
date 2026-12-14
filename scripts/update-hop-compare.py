@@ -2099,11 +2099,11 @@ def cli_previous_layout(output, release, component_platform, artifact, executabl
             selected = cli_platform_entry(metadata, component_platform)
             need(selected["release_path"] == CLI_LOCALHOST_METADATA, "previous localhost metadata archive differs")
             os.replace(artifact(selected), output / CLI_LOCALHOST_METADATA)
-    for name in sorted(set(previous_components) & {*CLI_DID_SETUP, *CLI_DATA_PROVIDERS}):
+    if "did-provider" in previous_components:
         # The published binary's capsule manifest comes from its signed source tree.
         previous_manifest = subprocess.check_output(
-            ["git", "show", source["commit"] + f":capsules/{name}/capsule.json"], cwd=repository)
-        manifest_path = support / "capsules" / name / "capsule.json"
+            ["git", "show", source["commit"] + ":capsules/did-provider/capsule.json"], cwd=repository)
+        manifest_path = support / "capsules/did-provider/capsule.json"
         manifest_path.parent.mkdir(mode=0o700, parents=True)
         manifest_path.write_bytes(previous_manifest)
     write(support / "components.json", {"schema": published["schema"], "capsules": capsules, "external": external,
@@ -2446,12 +2446,10 @@ def cli_generate_hop(root, runtime, next_runtime, system_runtime, build_receipt,
             if "provider_runtime" in descriptor:
                 external[name]["provider_runtime"] = descriptor["provider_runtime"]
             if not prefix and name in CLI_DATA_PROVIDERS:
-                # The old controller parses these manifests before cutover. Use its signed source schema.
                 folder = "capsules/" + name
                 for file in ("capsule.json", *(f"icons/icon-{size}.png" for size in (32, 64, 128, 256))):
                     target = folder + "/" + file
-                    base = previous / "support" if file == "capsule.json" else Path(__file__).resolve().parents[1]
-                    mapping[target] = add("home-support/" + target, base / target)
+                    mapping[target] = add("home-support/" + target, Path(__file__).resolve().parents[1] / target)
                     content(mapping[target], raw=True)
                 artifact = name + ".tar.gz"
                 archives[artifact] = add(artifact, cli_home_archive(root, manifest, mapping, name))
@@ -3687,7 +3685,7 @@ def cli_interrupt_update(process, directory, manifest, stop):
     while process.poll() is None and time.monotonic() < deadline:
         status = cli_private_json(directory / "update-controller/status.json")
         if status["phase"] != "ready":
-            need(status["controller_pid"] == process.pid and status["phase"] in ("staging", "downloading")
+            need(status["controller_pid"] == process.pid and status["phase"] in ("staging", "downloading", "verifying")
                  and status["current_version"] == manifest["old"]["version"] and status["id"]
                  and status["new_version"] == manifest["new"]["version"], "missed the approved pre-cutover update")
             need(stop() == 0, "Home did not stop during staging")
@@ -3945,11 +3943,6 @@ def cli_home_system_journey(processes, manifest, home_path, publish, root, obser
 
     reached("up-to-date", 240, "installed Home sign-up or up-to-date System state failed")
     observe_data("before")
-    warnings_before = cli_provider_warnings(home_path)
-    runtime_log = home_path / CLI_DATA / "update-controller/runtime.log"
-    log_before = runtime_log.read_text(errors="replace")
-    # The published release's System installs a release whose support changed (#246): it
-    # stages it while Home runs, restarts Home once and the page reconnects the same account.
     publish("new")
     reached("new-offer", 180, "System did not offer the first update")
     recover()
@@ -3958,6 +3951,12 @@ def cli_home_system_journey(processes, manifest, home_path, publish, root, obser
     reached("data-rollback", 420, "the restored Home did not keep user data")
     observe_data("rollback")
     reached("retry-offer", 180, "the restored Home did not offer the upgrade")
+    runtime_log = home_path / CLI_DATA / "update-controller/runtime.log"
+    log_before = runtime_log.read_text(errors="replace")
+    warnings_before = cli_provider_warnings_text(log_before)
+    # The published release's System installs a release whose support changed (#246): it
+    # stages it while Home runs, restarts Home once and the page reconnects the same account.
+    write(output / "retry-ready.json", {"version": source()})
     reached("updated", 480, "the published release's System did not install the release with changed support and reconnect the same account")
     reached("data-cutover", 300, "Home lost user data after cutover")
     observe_data("cutover")

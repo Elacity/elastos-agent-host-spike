@@ -1500,9 +1500,6 @@ class CliFixtureTests(unittest.TestCase):
         """A maintainer-signed published release laid out as fetch-previous-release writes it."""
         previous = self.root / "previous"
         support = self.qualified_home_support(previous / "support", b"published ")
-        for name in ("object-provider", "wallet-provider"):
-            (support / "capsules" / name).mkdir()
-            shutil.copy(Path(observer.__file__).parents[1] / "capsules" / name / "capsule.json", support / "capsules" / name)
         (previous / "elastos").write_bytes(runtime.read_bytes())
         (previous / "elastos").chmod(0o755)
         observer.write(previous / "components.json", {"schema": "elastos.components/v1", "external": {
@@ -2042,13 +2039,14 @@ class CliFixtureTests(unittest.TestCase):
              patch.object(observer, "cli_process_executable", side_effect=executables.get), \
              patch.object(observer, "cli_home_response", side_effect=response), patch.object(observer, "lock_state", return_value="held"):
             proof = observer.cli_observe_initial_home(manager, self.manifest, home, process, status)
-            staging = dict(status, phase="staging", id="approved", new_version=self.manifest["new"]["version"])
-            with patch.object(observer, "cli_private_json", side_effect=[status, staging]):
-                request = observer.cli_interrupt_update(process, directory, self.manifest, lambda: 0)
-            restored = dict(staging, phase="restored")
+            approved = dict(status, id="approved", new_version=self.manifest["new"]["version"])
+            for phase in ("staging", "downloading", "verifying"):
+                with patch.object(observer, "cli_private_json", side_effect=[status, dict(approved, phase=phase)]):
+                    self.assertEqual(observer.cli_interrupt_update(process, directory, self.manifest, lambda: 0), approved["id"])
+            restored = dict(approved, phase="restored")
             with self.assertRaises(ValueError):
                 observer.cli_observe_initial_home(manager, self.manifest, home, process, restored)
-            observer.cli_observe_initial_home(manager, self.manifest, home, process, restored, recovery_id=request)
+            observer.cli_observe_initial_home(manager, self.manifest, home, process, restored, recovery_id=approved["id"])
         self.assertTrue(proof["authenticated_health"])
         self.assertEqual(proof["home_url"], "http://[::1]:8090/home/")
         self.assertEqual(proof["host"], identities[45002])
@@ -3179,9 +3177,12 @@ class CliFixtureTests(unittest.TestCase):
                                  set(registry["profiles"]["home"]["components"]) & registry["external"].keys())
         for name in ("object-provider", "wallet-provider"):
             self.assertIn("capsule_metadata", registry["external"][name])
+            info = registry["external"][name]["capsule_metadata"]["platforms"]["darwin-arm64"]
+            with observer.tarfile.open(root / manifest["setup"]["artifacts"][info["release_path"]]) as archive:
+                self.assertEqual(archive.extractfile(name + "/capsule.json").read(),
+                                 (Path(__file__).resolve().parents[1] / "capsules" / name / "capsule.json").read_bytes())
         source = Path(__file__).with_name("home-passkey-virtual-auth-smoke.mjs").read_text()
-        self.assertIn("async function checkUpdateDocument(", source)
-        functions = source[source.index("async function checkUpdateDocument("):source.index("async function checkSystemRecoveryExport(")]
+        functions, = re.findall(r"// #region system-update-journey(.*?)// #endregion system-update-journey", source, re.S)
         script = r"""
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";

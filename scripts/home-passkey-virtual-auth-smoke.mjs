@@ -4392,6 +4392,7 @@ async function launchSystem(page, homeToken, passkey) {
   return { ...system, recoveryExport, systemUpdate };
 }
 
+// #region system-update-journey
 // /api/localhost/ serves public storage. Library owns access to the signed-in
 // person's protected localhost:// Documents, including encryption on write.
 async function checkUpdateDocument(page, root, create) {
@@ -4547,6 +4548,10 @@ async function checkSystemUpdate(page, passkey) {
     await checkData("rollback", await reopen("rollback", "Home did not reopen after recovery"));
     await reach("retry-offer", offered("new", SYSTEM_UPDATE_CURRENT, SYSTEM_UPDATE_NEW),
       "The recovered Home did not offer the upgrade");
+    const ready = join(SYSTEM_UPDATE_DIR, "retry-ready.json");
+    const deadline = Date.now() + 60_000;
+    while (!existsSync(ready) && Date.now() < deadline) await delay(100);
+    assert(existsSync(ready), "The runner did not capture the recovered Home log");
     await approve();
   }
   const updated = await reach("updated", updatedTo(SYSTEM_UPDATE_NEW),
@@ -4636,6 +4641,7 @@ async function readRecoveryExportDownload(download, expected, checkBinding) {
   // Keep the bundle, key material, and download path out of the report.
   return { bytes, profile_included: true, principal_binding_checked: true };
 }
+// #endregion system-update-journey
 
 async function checkSystemRecoveryExport(page, systemFrame, passkey, checkBinding) {
   markStage("recovery-export:system-ui");
