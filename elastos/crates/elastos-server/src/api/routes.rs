@@ -502,11 +502,11 @@ async fn resolve_app(runtime: &Runtime, app: &str, caller: &str) -> Result<Strin
         return Ok(first.id.clone());
     }
     if let Some(exact) = capsules.iter().find(|c| c.id == app) {
-        if !live(exact) {
-            return Err("the app is not running");
-        }
         if exact.principal.as_deref() != Some(caller) {
             return Err("the frame belongs to another principal");
+        }
+        if !live(exact) {
+            return Err("the app is not running");
         }
         return Ok(exact.id.clone());
     }
@@ -1478,6 +1478,7 @@ pub(crate) mod tests {
         };
         for row in [
             entry("foreign", "owner", "running"),
+            entry("foreign-ended", "owner", "stopped"),
             entry("ended", guest, "stopped"),
             entry("mine", guest, "running"),
         ] {
@@ -1488,6 +1489,10 @@ pub(crate) mod tests {
         for app in ["foreign", "ended", "unknown"] {
             assert_eq!(resolve(app).await, None);
         }
+        assert_eq!(
+            resolve_app(&runtime, "foreign-ended", guest).await,
+            Err("the frame belongs to another principal")
+        );
         let starting = entry("new", guest, "starting");
         runtime.register_capsule(starting).await;
         assert_eq!(resolve("people").await, None);

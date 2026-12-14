@@ -12117,17 +12117,14 @@ mod service_decision_ticket_tests {
 #[cfg(test)]
 mod home_frame_binding_tests {
     use super::{home_frame_binding_refusal, HomeLaunchTokenContext};
+    #[cfg(unix)]
+    use axum::http::StatusCode;
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn people_guest_input_reaches_the_runtime_boundary() {
+    fn guest_token(data: &std::path::Path) -> String {
         use super::super::*;
-        use axum::{body::Body, http::Request};
         use elastos_runtime::auth::AuthSessionGrantV1;
-        use tower::ServiceExt;
 
-        let dir = tempfile::tempdir().unwrap();
-        let data = dir.path();
         let guest = crate::auth::store_test_human_principal(data, "person:guest");
         assert_eq!(guest.role, crate::auth::RuntimePrincipalRole::Guest);
         let now = crate::auth::now_ts();
@@ -12142,7 +12139,20 @@ mod home_frame_binding_tests {
             apps: vec![HOME_CAPSULE_ID.into()],
         };
         crate::auth::store_session_grant(data, grant.clone()).unwrap();
-        let token = issue_home_launch_token_for_auth_grant(data, HOME_CAPSULE_ID, &grant).unwrap();
+        issue_home_launch_token_for_auth_grant(data, HOME_CAPSULE_ID, &grant).unwrap()
+    }
+
+    #[cfg(unix)]
+    async fn assert_guest_inputs(
+        data: &std::path::Path,
+        token: &str,
+        expected: StatusCode,
+        reason: &str,
+    ) {
+        use super::super::*;
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
         let state = gateway_tests::cs_child_saves::ParentPerson::state_on(data);
         let origin = "http://localhost:61180";
         let app = gateway_router_with_api_url(state, origin.into());
@@ -12152,7 +12162,7 @@ mod home_frame_binding_tests {
                 .header("origin", origin)
                 .header("sec-fetch-site", "same-origin")
                 .header("referer", format!("{origin}/home/"))
-                .header("x-elastos-home-token", &token)
+                .header("x-elastos-home-token", token)
                 .header("content-type", "application/json")
                 .body(Body::from(body))
                 .unwrap();
@@ -12161,9 +12171,50 @@ mod home_frame_binding_tests {
             let body = axum::body::to_bytes(response.into_body(), 512)
                 .await
                 .unwrap();
-            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{kind}: {body:?}");
-            assert_eq!(body.as_ref(), b"the app Runtime is unavailable");
+            assert_eq!(status, expected, "{kind}: {body:?}");
+            assert_eq!(body, reason, "{kind}");
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn people_guest_input_reaches_the_runtime_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        assert_guest_inputs(
+            data,
+            &guest_token(data),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the app Runtime is unavailable",
+        )
+        .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn people_guest_input_refuses_missing_and_mismatched_bindings() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let token = guest_token(data);
+        let refused = |reason| assert_guest_inputs(data, &token, StatusCode::FORBIDDEN, reason);
+
+        // Keep the issued grant active while its binding changes hands.
+        let mut binding = "test-binding:replacement".to_string();
+        crate::auth::mutate_auth_state_for_test(data, |state| {
+            std::mem::swap(&mut state.principals[0].proof_binding_id, &mut binding);
+        });
+        refused("unreadable proof binding").await;
+
+        let other = crate::auth::store_test_human_principal(data, "person:other");
+        crate::auth::mutate_auth_state_for_test(data, |state| {
+            let record = state
+                .principals
+                .iter_mut()
+                .find(|p| p.principal_id == other.principal_id)
+                .unwrap();
+            record.proof_binding_id = binding;
+        });
+        refused("mismatched proof binding").await;
     }
 
     #[test]

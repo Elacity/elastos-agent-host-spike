@@ -11997,6 +11997,12 @@ pub(crate) mod tests {
     }
 
     pub(crate) async fn people_runtime() -> (Runtime, tempfile::TempDir) {
+        people_runtime_with_policy(Some(elastos_common::CapsuleWindowPolicy::Single)).await
+    }
+
+    async fn people_runtime_with_policy(
+        policy: Option<elastos_common::CapsuleWindowPolicy>,
+    ) -> (Runtime, tempfile::TempDir) {
         let (runtime, dir) = component_runtime().await;
         runtime
             .configure_capsule_admission(dir.path(), &[], true)
@@ -12008,11 +12014,36 @@ pub(crate) mod tests {
             serde_json::from_str(&component_manifest_json("people")).unwrap();
         manifest.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
         manifest.wit_world_sha256 = Some(elastos_bus_v2_wit_sha256());
-        manifest.window_policy = Some(elastos_common::CapsuleWindowPolicy::Single);
+        manifest.window_policy = policy;
         let bytes = serde_json::to_vec(&manifest).unwrap();
         std::fs::write(folder.join("capsule.json"), bytes).unwrap();
         std::fs::write(folder.join(&manifest.entrypoint), v2_home_bytes("stay")).unwrap();
         (runtime, dir)
+    }
+
+    #[tokio::test]
+    async fn people_guest_without_single_policy_opens_a_new_window() {
+        use elastos_common::CapsuleWindowPolicy::{Hybrid, Multiple};
+
+        for policy in [None, Some(Multiple), Some(Hybrid)] {
+            let (runtime, dir) = people_runtime_with_policy(policy).await;
+            let folder = dir.path().join("people");
+            let open = || {
+                let launcher = Some(BridgePrincipal::for_test("guest"));
+                runtime.start_local_with_signer(&folder, vec![], launcher, Some("people"), None)
+            };
+            let first = open().await.unwrap().0.id;
+            let second = open().await.unwrap().0.id;
+            assert_ne!(first, second, "{policy:?}");
+            for id in [&first, &second] {
+                assert_eq!(
+                    wait_v2_status(&runtime, id.as_str(), true).await.status,
+                    CAPSULE_RUNNING
+                );
+            }
+            runtime.stop_capsule_by_id(second.as_str()).await.unwrap();
+            runtime.stop_capsule_by_id(first.as_str()).await.unwrap();
+        }
     }
 
     #[tokio::test]
