@@ -2338,7 +2338,8 @@ fn trust_column_counts_and_chokepoint_queue() {
     // Terminal adds two exec rows and checks the existing command/spawn rows.
     // All four are checked at each start; the existing two leave the gate queue.
     // Resident bundle starts add one staged-cid component.load_admitted row.
-    // Slice 4 pins the VM helper executables.
+    // Slice 4 pins the VM helper executables. The numbers below are the merged
+    // columns() list: main's rows plus this PR's signed helper rows.
     // Windows moves the ten signed-start rows
     // (three own-command, two managed-runtime, five update-runtime) from
     // release-signature and at-every-start to trust root none. Only the five
