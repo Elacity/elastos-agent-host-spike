@@ -15,13 +15,15 @@ pub use imp::EnclaveKey;
 
 #[cfg(all(
     not(elastos_unsupported_os_check),
+    any(target_arch = "x86_64", target_arch = "aarch64"),
     any(target_os = "linux", target_os = "macos")
 ))]
 pub(super) mod imp {
     use aes_gcm::{Aes256Gcm, KeyInit};
     use std::fmt;
-    use std::mem::{size_of, MaybeUninit};
+    use std::mem::MaybeUninit;
     use std::ptr::{null_mut, NonNull};
+    use std::sync::atomic::AtomicU64;
 
     use libc::{c_void, MAP_ANON, MAP_FAILED, MAP_PRIVATE, PROT_READ, PROT_WRITE};
     use sha2::{Digest as _, Sha256};
@@ -30,6 +32,7 @@ pub(super) mod imp {
 
     use super::{EnclaveError, EnclaveKeyId, ENCLAVE_KEY_BYTES};
 
+    const STACK: usize = 128 * 1024;
     const KEY_ID_BYTES: usize = 16;
     const KEY_ID_PREFIX: &[u8] = b"elastos.enclave.key-id.v1\0";
     #[cfg(target_os = "macos")]
@@ -39,14 +42,16 @@ pub(super) mod imp {
         fn minherit(addr: *mut c_void, len: libc::size_t, inherit: libc::c_int) -> libc::c_int;
     }
 
-    /// Ephemeral 256-bit key pinned in one dedicated `mlock`ed page and wiped on drop.
+    /// Ephemeral key and guarded cipher stack in one private, locked mapping.
     pub struct EnclaveKey {
         ptr: NonNull<u8>,
-        page_size: usize,
+        mapping_len: usize,
+        stack_lock: std::sync::Mutex<()>,
+        pub(in crate::enclave) writes: AtomicU64,
     }
-    // SAFETY: Uniquely owns its private anonymous mapping. The hasher slot is zeroized in place.
+    // SAFETY: Uniquely owns its private anonymous mapping. The stack is wiped before reuse.
     unsafe impl Send for EnclaveKey {}
-    // SAFETY: The key is read-only. Separate locks serialize the disjoint hash and cipher slots.
+    // SAFETY: After generation the key is read-only. on_stack serializes all scratch use.
     unsafe impl Sync for EnclaveKey {}
 
     impl EnclaveKey {
@@ -54,32 +59,70 @@ pub(super) mod imp {
             Self::generate_with_locker(os_mlock, fill_os_entropy)
         }
         pub fn key_id(&self) -> EnclaveKeyId {
-            assert_eq!(self.with_key_bytes(|bytes| bytes.len()), ENCLAVE_KEY_BYTES);
-            EnclaveKeyId(hex::encode(commitment(self.ptr.as_ptr(), self.page_size)))
+            self.with_key_bytes(|bytes| {
+                assert_eq!(bytes.len(), ENCLAVE_KEY_BYTES);
+                let digest = Sha256::new()
+                    .chain_update(KEY_ID_PREFIX)
+                    .chain_update(bytes)
+                    .finalize();
+                EnclaveKeyId(hex::encode(&digest[..KEY_ID_BYTES]))
+            })
         }
         pub fn locked_bytes(&self) -> usize {
-            self.page_size
+            self.mapping_len
         }
         pub(crate) fn with_key_bytes<R>(&self, f: impl FnOnce(&[u8; 32]) -> R) -> R {
-            // SAFETY: `self.ptr` is a live page of `self.page_size >= ENCLAVE_KEY_BYTES`.
-            f(unsafe { &*self.ptr.as_ptr().cast::<[u8; 32]>() })
+            // SAFETY: The first page holds the initialized key, disjoint from the stack.
+            self.on_stack(|| f(unsafe { &*self.ptr.as_ptr().cast::<[u8; 32]>() }))
+        }
+        // Layout: key | inaccessible guard | locked stack including cipher.
+        // Enter before reading any key bytes. Even spills in RustCrypto stay in the mapping.
+        fn on_stack<R>(&self, f: impl FnOnce() -> R) -> R {
+            let _guard = self.stack_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let base = self.ptr.as_ptr().wrapping_add(self.mapping_len - STACK);
+            let top = base.wrapping_add(STACK);
+            let (mut job, mut result) = (Some(f), None);
+            use std::panic::{catch_unwind, AssertUnwindSafe};
+            let mut invoke = || result = Some(catch_unwind(AssertUnwindSafe(job.take().unwrap())));
+            extern "C" fn run(job: &mut &mut dyn FnMut()) {
+                job()
+            }
+            let mut call: &mut dyn FnMut() = &mut invoke;
+            // SAFETY: The private stack is locked, guarded below and 16-byte aligned.
+            // Save SP in a callee-saved register, pass only a live job pointer, and
+            // restore SP before returning. run catches unwinds inside its C boundary.
+            unsafe {
+                #[cfg(target_arch = "aarch64")]
+                std::arch::asm!("mov x20, sp", "mov sp, x1", "blr x2", "mov sp, x20",
+                    in("x0") &mut call, in("x1") top, in("x2") run as *const (), out("x20") _, clobber_abi("C"));
+                #[cfg(target_arch = "x86_64")]
+                std::arch::asm!("mov r12, rsp", "mov rsp, rsi", "call rdx", "mov rsp, r12",
+                    in("rdi") &mut call, in("rsi") top, in("rdx") run as *const (), out("r12") _, clobber_abi("C"));
+                std::slice::from_raw_parts_mut(base.cast::<MaybeUninit<u8>>(), STACK).zeroize();
+            }
+            result
+                .unwrap()
+                .unwrap_or_else(|p| std::panic::resume_unwind(p))
         }
         pub(crate) fn with_cipher<R>(&self, use_cipher: impl FnOnce(&Aes256Gcm) -> R) -> R {
-            static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-            let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let page = self.ptr.as_ptr();
-            // SAFETY: the lock protects this aligned page suffix reserved after the hash slot.
-            let slot = unsafe { page.add(self.page_size).cast::<Aes256Gcm>().sub(1) };
             self.with_key_bytes(|bytes| {
-                let source: &aes_gcm::Key<Aes256Gcm> = bytes.into();
-                // SAFETY: the writable slot is disjoint from source and initially vacant.
-                unsafe { slot.write(Aes256Gcm::new(source)) };
-                let _wipe = SlotWipe(slot);
+                let cipher = Aes256Gcm::new(bytes.into());
                 #[cfg(test)]
-                CIPHER.with(|c| c.set((source.as_ptr(), page, slot.cast())));
-                // SAFETY: initialized above, borrowed only until the guarded call ends.
-                use_cipher(unsafe { &*slot })
+                CIPHER.with(|c| c.set((bytes.as_ptr(), std::ptr::addr_of!(cipher) as usize)));
+                use_cipher(&cipher)
             })
+        }
+        #[cfg(test)]
+        pub(crate) fn check_wipe(&mut self) {
+            let (src, at) = CIPHER.with(|c| c.take());
+            let end = self.ptr.as_ptr().wrapping_add(self.mapping_len);
+            let start = end.wrapping_sub(STACK);
+            assert_eq!(src, self.ptr.as_ptr().cast_const());
+            assert!((start as usize..=end as usize - size_of::<Aes256Gcm>()).contains(&at));
+            // SAFETY: the mapping is exclusively held. on_stack initialized every byte,
+            // including any padding, after the last use and before resuming a panic.
+            let stack = unsafe { std::slice::from_raw_parts(start, STACK) };
+            assert!(stack.iter().all(|&b| b == 0));
         }
         fn generate_with_locker(
             locker: impl FnOnce(*const c_void, usize) -> std::io::Result<()>,
@@ -87,50 +130,61 @@ pub(super) mod imp {
         ) -> Result<Self, EnclaveError> {
             // SAFETY: `sysconf(_SC_PAGESIZE)` takes no pointers and is thread-safe.
             let raw_sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-            let min = HASHER_OFF + size_of::<Sha256>() + size_of::<Aes256Gcm>();
-            let page_size = usize::try_from(raw_sz)
+            let guard = usize::try_from(raw_sz)
                 .ok()
-                .filter(|&n| n >= min && n.is_power_of_two())
+                .filter(|&n| n >= ENCLAVE_KEY_BYTES && n.is_power_of_two())
                 .ok_or_else(|| EnclaveError::OsCallFailed("sysconf", os_err()))?;
+            let mapping_len = guard * 2 + STACK;
             let (prot, flags) = (PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON);
             // SAFETY: Private anonymous mmap with null hint and fd -1 touches no caller memory.
-            let raw = unsafe { libc::mmap(null_mut(), page_size, prot, flags, -1, 0) };
+            let raw = unsafe { libc::mmap(null_mut(), mapping_len, prot, flags, -1, 0) };
             let ptr = NonNull::new(raw.cast::<u8>())
                 .filter(|_| raw != MAP_FAILED)
                 .ok_or_else(|| EnclaveError::OsCallFailed("mmap", os_err()))?;
             let raw_ptr = ptr.as_ptr().cast::<c_void>();
-            remember_mapping(raw_ptr, page_size);
-            if let Err(err) = locker(raw_ptr, page_size) {
+            remember_mapping(raw_ptr, mapping_len);
+            if let Err(err) = locker(raw_ptr, mapping_len) {
                 let detail = err.to_string();
-                // SAFETY: `raw_ptr` and `page_size` match the `mmap` call above.
-                if unsafe { libc::munmap(raw_ptr, page_size) } != 0 {
+                // SAFETY: `raw_ptr` and `mapping_len` match the `mmap` call above.
+                if unsafe { libc::munmap(raw_ptr, mapping_len) } != 0 {
                     return Err(EnclaveError::OsCallFailed("munmap", os_err()));
                 }
+                #[cfg(test)]
+                RELEASED.with(|cell| cell.set(Some((raw_ptr as usize, mapping_len))));
                 return Err(EnclaveError::MemoryLockFailed { detail });
             }
-            let key = Self { ptr, page_size };
+            let key = Self {
+                ptr,
+                mapping_len,
+                stack_lock: std::sync::Mutex::new(()),
+                writes: AtomicU64::new(0),
+            };
             #[cfg(target_os = "linux")]
             for (adv, op) in [
                 (libc::MADV_DONTFORK, "madvise(MADV_DONTFORK)"),
                 (libc::MADV_DONTDUMP, "madvise(MADV_DONTDUMP)"),
                 (libc::MADV_WIPEONFORK, "madvise(MADV_WIPEONFORK)"),
             ] {
-                // SAFETY: `raw_ptr` is a live page-aligned anonymous mapping of `page_size` bytes.
-                if unsafe { libc::madvise(raw_ptr, page_size, adv) } != 0 {
+                // SAFETY: `raw_ptr` is a live page-aligned anonymous mapping of `mapping_len` bytes.
+                if unsafe { libc::madvise(raw_ptr, mapping_len, adv) } != 0 {
                     return Err(EnclaveError::OsCallFailed(op, os_err()));
                 }
             }
             #[cfg(target_os = "macos")]
             {
-                // SAFETY: `raw_ptr` is a live page-aligned anonymous mapping of `page_size` bytes.
-                if unsafe { minherit(raw_ptr, page_size, VM_INHERIT_NONE) } != 0 {
+                // SAFETY: `raw_ptr` is a live page-aligned anonymous mapping of `mapping_len` bytes.
+                if unsafe { minherit(raw_ptr, mapping_len, VM_INHERIT_NONE) } != 0 {
                     return Err(EnclaveError::OsCallFailed(
                         "minherit(VM_INHERIT_NONE)",
                         os_err(),
                     ));
                 }
             }
-            fill(key.ptr.as_ptr())?;
+            // SAFETY: reserve the second page between the key and the downward-growing stack.
+            if unsafe { libc::mprotect(raw_ptr.add(guard), guard, libc::PROT_NONE) } != 0 {
+                return Err(EnclaveError::OsCallFailed("stack guard", os_err()));
+            }
+            key.on_stack(|| fill(key.ptr.as_ptr()))?;
             Ok(key)
         }
     }
@@ -149,21 +203,26 @@ pub(super) mod imp {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             f.debug_struct("EnclaveKey")
                 .field("key_id", &self.key_id())
-                .field("locked_bytes", &self.page_size)
+                .field("locked_bytes", &self.mapping_len)
                 .finish()
         }
     }
     impl Drop for EnclaveKey {
         fn drop(&mut self) {
             let p = self.ptr.as_ptr();
-            // SAFETY: `p` is a live writable page of `self.page_size` bytes until munmap.
-            unsafe { std::slice::from_raw_parts_mut(p, self.page_size) }.zeroize();
+            let guard = (self.mapping_len - STACK) / 2;
+            // SAFETY: the key page and scratch suffix are writable. Skip the untouched guard.
+            unsafe {
+                std::slice::from_raw_parts_mut(p.cast::<MaybeUninit<u8>>(), guard).zeroize();
+                std::slice::from_raw_parts_mut(p.add(2 * guard).cast::<MaybeUninit<u8>>(), STACK)
+                    .zeroize();
+            }
             std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
             observe_pre_unmap(p);
-            // SAFETY: Every `EnclaveKey` owns a dedicated `mlock`ed `mmap` page; no refs survive.
+            // SAFETY: Every `EnclaveKey` owns a dedicated `mlock`ed mapping; no refs survive.
             unsafe {
-                let _ = libc::munlock(p.cast(), self.page_size);
-                let _ = libc::munmap(p.cast(), self.page_size);
+                let _ = libc::munlock(p.cast(), self.mapping_len);
+                let _ = libc::munmap(p.cast(), self.mapping_len);
             }
         }
     }
@@ -182,43 +241,10 @@ pub(super) mod imp {
             .then_some(())
             .ok_or_else(std::io::Error::last_os_error)
     }
-    const HASHER_OFF: usize = (ENCLAVE_KEY_BYTES + std::mem::align_of::<Sha256>() - 1)
-        & !(std::mem::align_of::<Sha256>() - 1);
-    struct SlotWipe<T>(*mut T);
-    impl<T> Drop for SlotWipe<T> {
-        fn drop(&mut self) {
-            // SAFETY: exclusively held until unlock. Wipe even uninitialized padding after drop.
-            unsafe {
-                self.0.drop_in_place();
-                std::slice::from_raw_parts_mut(self.0.cast::<MaybeUninit<T>>(), 1).zeroize();
-            }
-        }
-    }
-    fn commitment(page: *mut u8, page_size: usize) -> [u8; KEY_ID_BYTES] {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = LOCK.lock().unwrap_or_else(|err| err.into_inner());
-        assert!(page_size >= HASHER_OFF + std::mem::size_of::<Sha256>());
-        // SAFETY: the slot is aligned, starts after the key, and `SlotWipe` zeroes it.
-        let slot = unsafe { page.add(HASHER_OFF).cast::<Sha256>() };
-        // SAFETY: `slot` is that aligned address. `Sha256::new` copies the IV, not the key.
-        unsafe { std::ptr::write(slot, Sha256::new()) };
-        let _wipe = SlotWipe(slot);
-        // SAFETY: the key is the first 32 bytes of `page` and does not overlap `slot`.
-        unsafe {
-            let hasher = &mut *slot;
-            hasher.update(KEY_ID_PREFIX);
-            hasher.update(std::slice::from_raw_parts(page, ENCLAVE_KEY_BYTES));
-        }
-        // SAFETY: earlier borrows have ended. `slot` still holds the hasher.
-        let digest = unsafe { (&mut *slot).finalize_reset() };
-        let mut id = [0u8; KEY_ID_BYTES];
-        id.copy_from_slice(&digest[..KEY_ID_BYTES]);
-        id
-    }
     #[cfg(test)]
     thread_local! {
-        pub(crate) static CIPHER: std::cell::Cell<(*const u8, *const u8, *const u8)> =
-            const { std::cell::Cell::new((null_mut(), null_mut(), null_mut())) };
+        static CIPHER: std::cell::Cell<(*const u8, usize)> = const { std::cell::Cell::new((null_mut(), 0)) };
+        static RELEASED: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
         static LAST_PRE_UNMAP_ZERO: std::cell::Cell<Option<bool>> =
             const { std::cell::Cell::new(None) };
         static LAST_MAPPING: std::cell::Cell<Option<(usize, usize)>> =
@@ -274,6 +300,7 @@ pub(super) mod imp {
         fn mlock_failure_refuses_key_creation() {
             let _g = KEY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             LAST_MAPPING.with(|cell| cell.set(None));
+            RELEASED.with(|cell| cell.set(None));
             let fail = |_, _| Err(std::io::Error::from_raw_os_error(libc::ENOMEM));
             let mut filled = false;
             let err = EnclaveKey::generate_with_locker(fail, |_| {
@@ -283,10 +310,8 @@ pub(super) mod imp {
             .unwrap_err();
             assert!(!filled, "key bytes were written without a locked page");
             let (addr, len) = LAST_MAPPING.with(|cell| cell.get()).expect("mmap recorded");
-            assert!(
-                released(addr, len),
-                "failed lock did not release the mapping"
-            );
+            // Verify munmap directly. Another thread can already have reused this address.
+            assert_eq!(RELEASED.with(|cell| cell.take()), Some((addr, len)));
             assert!(matches!(err, EnclaveError::MemoryLockFailed { .. }));
             let msg = err.to_string();
             assert!(msg.contains("memory-lock limit") && msg.contains("RLIMIT_MEMLOCK"));
@@ -353,7 +378,7 @@ pub(super) mod imp {
             let pid = unsafe { libc::fork() };
             if pid == 0 {
                 // SAFETY: _exit takes only the status. Probe via the OS without dereferencing.
-                unsafe { libc::_exit(i32::from(!released(addr, key.page_size))) }
+                unsafe { libc::_exit(i32::from(!released(addr, key.mapping_len))) }
             }
             assert!(pid > 0);
             let mut status = 0;
@@ -391,6 +416,7 @@ pub(super) mod imp {
 
 #[cfg(any(
     elastos_unsupported_os_check,
+    not(any(target_arch = "x86_64", target_arch = "aarch64")),
     not(any(target_os = "linux", target_os = "macos"))
 ))]
 mod imp {

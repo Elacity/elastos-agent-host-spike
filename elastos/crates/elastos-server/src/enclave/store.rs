@@ -34,6 +34,7 @@ use zeroize::Zeroizing;
 type Res<T> = Result<T, E>;
 #[cfg(all(
     not(elastos_unsupported_os_check),
+    any(target_arch = "x86_64", target_arch = "aarch64"),
     any(target_os = "linux", target_os = "macos")
 ))]
 mod imp {
@@ -43,7 +44,7 @@ mod imp {
     use nix::fcntl::{openat, renameat, AtFlags, OFlag as F, AT_FDCWD};
     use nix::sys::stat::{fstat, fstatat, mkdirat, FileStat, Mode};
     use nix::unistd::{fsync, geteuid, unlinkat, UnlinkatFlags::NoRemoveDir};
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::atomic::Ordering::Relaxed;
     use std::{fs::File, io::Read, io::Write, os::fd::OwnedFd};
     use E::{AuthenticationFailed as Auth, LimitExceeded as Limit};
     const MAGIC: &[u8; 9] = b"ELENCF01\x01";
@@ -51,7 +52,13 @@ mod imp {
     const OVERHEAD: usize = HEADER + 16;
     const MAX_ENV: u64 = (MAX_ENCLAVE_FILE_BYTES + OVERHEAD) as u64;
     const SAFE: F = F::O_NOFOLLOW.union(F::O_CLOEXEC);
-    type Files = std::collections::BTreeMap<Rel, u64>;
+    // Include hidden temporary files and directory metadata in peak usage.
+    const DIR_BYTES: u64 = 4096;
+    type Files = std::collections::BTreeMap<String, u64>;
+    fn slot_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
     impl From<Errno> for E {
         fn from(e: Errno) -> E {
             match e {
@@ -84,14 +91,22 @@ mod imp {
         for entry in nix::dir::Dir::from_fd(directory(dir, ".".as_ref())?)? {
             let entry = entry?;
             let name = entry.file_name().to_str().map_err(|_| E::InvalidPath)?;
-            if matches!(name, "." | ".." | ENCLAVE_LOCK_FILE_NAME) || name.starts_with(".tmp-") {
+            if matches!(name, "." | ".." | ENCLAVE_LOCK_FILE_NAME) {
                 continue;
             }
             let stat = fstatat(dir, name, AtFlags::AT_SYMLINK_NOFOLLOW)?;
-            let path = Rel::parse(&format!("{prefix}{name}"))?;
-            match stat.st_mode & libc::S_IFMT {
+            let path = format!("{prefix}{name}");
+            let kind = stat.st_mode & libc::S_IFMT;
+            if kind == libc::S_IFDIR || !name.starts_with(TEMP_PREFIX) {
+                Rel::parse(&path)?;
+            }
+            match kind {
                 libc::S_IFLNK => continue,
-                libc::S_IFDIR => walk(&directory(dir, name.as_ref())?, &(path.0 + "/"), files)?,
+                libc::S_IFDIR => {
+                    let sub = path + "/";
+                    files.insert(sub.clone(), DIR_BYTES.max(stat.st_size as u64));
+                    walk(&directory(dir, name.as_ref())?, &sub, files)?;
+                }
                 _ => {
                     files.insert(path, size(stat)?);
                 }
@@ -104,16 +119,15 @@ mod imp {
     pub struct EnclaveStore {
         id: EnclaveId,
         fd: OwnedFd,
-        nonce: ([u8; 4], AtomicU64),
+        salt: [u8; 4],
         cap: (usize, u64),
     }
     impl EnclaveStore {
         pub fn open(id: EnclaveId, path: &Path) -> Res<Self> {
             let (fd, mut salt) = (directory(AT_FDCWD, path)?, [0; 4]);
             getrandom::getrandom(&mut salt).map_err(|e| E::OsCallFailed("salt", e.to_string()))?;
-            let nonce = (salt, AtomicU64::new(0));
             let cap = (MAX_ENCLAVE_FILES, MAX_ENCLAVE_TOTAL_BYTES);
-            Ok(Self { id, fd, nonce, cap })
+            Ok(Self { id, fd, salt, cap })
         }
         fn parent<'a>(&self, path: &'a Rel, create: bool) -> Res<(OwnedFd, &'a str)> {
             let mut dir = directory(&self.fd, ".".as_ref())?;
@@ -121,18 +135,26 @@ mod imp {
             let leaf = parts.next_back().ok_or(E::InvalidPath)?;
             for name in parts {
                 if create {
-                    let _ = mkdirat(&dir, name, Mode::S_IRWXU);
+                    match mkdirat(&dir, name, Mode::S_IRWXU) {
+                        Ok(()) | Err(Errno::EEXIST) => (),
+                        Err(e) => return Err(E::OsCallFailed("mkdirat", e.to_string())),
+                    }
                 }
                 dir = directory(&dir, name.as_ref())?;
             }
             Ok((dir, leaf))
         }
         pub fn list_files(&self) -> Res<Vec<Rel>> {
+            let _guard = slot_lock();
             let mut files = Files::new();
             walk(&self.fd, "", &mut files)?;
-            Ok(files.into_keys().collect())
+            Ok(files
+                .into_keys()
+                .filter_map(|p| Rel::parse(&p).ok())
+                .collect())
         }
         pub fn remove_file(&self, path: &Rel) -> Res<()> {
+            let _guard = slot_lock();
             let (dir, leaf) = self.parent(path, false)?;
             size(fstatat(&dir, leaf, AtFlags::AT_SYMLINK_NOFOLLOW)?)?;
             unlinkat(&dir, leaf, NoRemoveDir)?;
@@ -143,6 +165,7 @@ mod imp {
             format!("elastos.enclave.file.v1\0{id}\0{}\0{name}", kid.as_str())
         }
         pub fn read_file(&self, key: &Key, path: &Rel) -> Res<Zeroizing<Vec<u8>>> {
+            let _guard = slot_lock();
             let (dir, leaf) = self.parent(path, false)?;
             let fd = openat(dir, leaf, SAFE | F::O_NONBLOCK, Mode::empty())?;
             let len = size(fstat(&fd)?)?;
@@ -159,9 +182,7 @@ mod imp {
             key.with_cipher(open).map(Zeroizing::new).or(Err(Auth))
         }
         pub fn write_file(&self, key: &Key, path: &Rel, data: &[u8]) -> Res<()> {
-            // Hold the quota check through publication, including across handles.
-            static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
-            let _guard = WRITES.lock().unwrap_or_else(|e| e.into_inner());
+            let _guard = slot_lock();
             let v = nix::sys::statvfs::fstatvfs(&self.fd)?;
             let free = u128::from(v.blocks_available()) * u128::from(v.fragment_size());
             self.write_at(key, path, data, free)
@@ -169,18 +190,23 @@ mod imp {
         fn write_at(&self, key: &Key, path: &Rel, msg: &[u8], free: u128) -> Res<()> {
             check(msg.len() <= MAX_ENCLAVE_FILE_BYTES, "file size")?;
             let needed = (msg.len() + OVERHEAD) as u64;
-            elastos_common::require_free_space(free, needed.into())
-                .map_err(|e| Limit(e.to_string()))?;
             let mut files = Files::new();
             walk(&self.fd, "", &mut files)?;
-            files.insert(path.clone(), needed);
-            check(files.len() <= self.cap.0, "file count")?;
-            let total = files.values().copied().fold(0, u64::saturating_add);
+            let existing = files.len();
+            for (i, _) in path.0.match_indices('/') {
+                files.entry(path.0[..=i].into()).or_insert(DIR_BYTES);
+            }
+            let extra = needed + (files.len() - existing) as u64 * DIR_BYTES;
+            elastos_common::require_free_space(free, extra.into())
+                .map_err(|e| Limit(e.to_string()))?;
+            // The new temp coexists with the old destination until rename.
+            check(files.len() < self.cap.0, "file count")?;
+            let total = files.values().copied().fold(needed, u64::saturating_add);
             check(total <= self.cap.1, "total bytes")?;
             let next = |n| (n < MAX_ENCLAVE_WRITES).then(|| n + 1);
-            let seq = self.nonce.1.fetch_update(Relaxed, Relaxed, next);
+            let seq = key.writes.fetch_update(Relaxed, Relaxed, next);
             let seq = seq.map_err(|_| Limit("write count".into()))?;
-            let nonce = [&self.nonce.0[..], &seq.to_be_bytes()].concat();
+            let nonce = [&self.salt[..], &seq.to_be_bytes()].concat();
             let aad = self.aad(key, path);
             let (n, aad) = (nonce.as_slice().into(), aad.as_bytes());
             let seal = |c: &aes_gcm::Aes256Gcm| c.encrypt(n, Payload { msg, aad });
@@ -192,25 +218,28 @@ mod imp {
                 Err(e) => return Err(e.into()),
             };
             let tmp: &str = &format!("{TEMP_PREFIX}{}", hex::encode(&nonce));
+            Self::publish(dir, tmp, leaf, &[&MAGIC[..], &nonce, &ct].concat())
+        }
+        fn publish(dir: OwnedFd, tmp: &str, leaf: &str, env: &[u8]) -> Res<()> {
             let flags = SAFE | F::O_WRONLY | F::O_CREAT | F::O_EXCL;
             let mode = Mode::S_IRUSR | Mode::S_IWUSR;
             let mut f = File::from(openat(&dir, tmp, flags, mode)?);
-            let env = [&MAGIC[..], &nonce, &ct].concat();
-            let write = f.write_all(&env).and_then(|_| f.sync_all()).map_err(io);
+            let write = f.write_all(env).and_then(|_| f.sync_all()).map_err(io);
             let result = write.and_then(|_| Ok(renameat(&dir, tmp, &dir, leaf)?));
-            result.inspect_err(|_| {
-                let _ = unlinkat(&dir, tmp, NoRemoveDir);
-            })?;
+            if let Err(e) = result {
+                unlinkat(&dir, tmp, NoRemoveDir)?;
+                fsync(dir)?;
+                return Err(e);
+            }
             Ok(fsync(dir)?)
         }
     }
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::enclave::key::imp::{tests::KEY_TEST_LOCK, CIPHER};
+        use crate::enclave::key::imp::tests::KEY_TEST_LOCK;
         use std::fs;
         use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
-        const SIZE: usize = size_of::<aes_gcm::Aes256Gcm>();
         fn slot(dir: &Path, name: &str) -> anyhow::Result<EnclaveStore> {
             let path = dir.join(name);
             fs::DirBuilder::new().mode(0o700).create(&path)?;
@@ -246,6 +275,50 @@ mod imp {
             assert_eq!(&*s.read_file(&k, &a)?, msg);
             assert!(s.read_file(&k, &p)?.is_empty());
         }}
+        slot_test! { handles_share_nonce_sequence_and_slot_access |root, s, k, p| {
+            let dir = root.join("a");
+            s.write_file(&k, &p, b"x")?;
+            let first = fs::read(dir.join("x"))?;
+            let mut other = EnclaveStore::open(s.id.clone(), &dir)?;
+            other.salt = s.salt; // Force a salt collision across handles.
+            other.write_file(&k, &p, b"x")?;
+            assert_ne!(first[MAGIC.len()..HEADER], fs::read(dir.join("x"))?[MAGIC.len()..HEADER]);
+            let y = Rel::parse("y")?;
+            std::thread::scope(|scope| -> Res<()> {
+                let writer = scope.spawn(|| -> Res<()> {
+                    for _ in 0..32 {
+                        other.write_file(&k, &p, b"x")?;
+                        other.write_file(&k, &y, b"")?;
+                        other.remove_file(&y)?;
+                    }
+                    Ok(())
+                });
+                for _ in 0..64 {
+                    assert_eq!(&*s.read_file(&k, &p)?, b"x");
+                    assert!(s.list_files()?.contains(&p));
+                }
+                writer.join().unwrap()
+            })?;
+        }}
+        slot_test! { directories_and_temps_consume_both_quotas |root, mut s, k, p| {
+            let dir = root.join("a");
+            s.cap.0 = 2;
+            assert_eq!(s.write_file(&k, &Rel::parse("d/e/x")?, b""), Err(Limit("file count".into())));
+            assert!(!dir.join("d").exists());
+            let nested = Rel::parse("d/x")?;
+            s.write_file(&k, &nested, b"")?;
+            s.remove_file(&nested)?;
+            assert!(EnclaveStore::publish(s.fd.try_clone()?, ".tmp-failed", "d", b"test").is_err());
+            assert!(!dir.join(".tmp-failed").exists());
+            fs::write(dir.join(".tmp-old"), [1])?;
+            assert!(s.list_files()?.is_empty());
+            assert_eq!(s.write_file(&k, &p, b""), Err(Limit("file count".into())));
+            s.cap = (3, DIR_BYTES + OVERHEAD as u64);
+            assert_eq!(s.write_file(&k, &p, b""), Err(Limit("total bytes".into())));
+            fs::remove_file(dir.join(".tmp-old"))?;
+            s.cap.1 -= 1;
+            assert_eq!(s.write_file(&k, &p, b""), Err(Limit("total bytes".into())));
+        }}
         slot_test! { ciphertext_transplanted_to_other_path_or_enclave_fails_closed |root, a, k, p| {
             let (b, other, y) = (slot(root, "b")?, Key::generate()?, Rel::parse("y")?);
             a.write_file(&k, &p, b"secret")?;
@@ -269,9 +342,14 @@ mod imp {
             let free = elastos_common::FREE_SPACE_RESERVE_BYTES.into();
             assert!(s.write_at(&k, &p, b"x", free).unwrap_err().to_string().contains("not enough free space"));
             assert_eq!(s.write_file(&k, &p, &vec![0; MAX_ENCLAVE_FILE_BYTES + 1]), Err(Limit("file size".into())));
-            s.nonce.1.store(MAX_ENCLAVE_WRITES, Relaxed);
+            k.writes.store(MAX_ENCLAVE_WRITES, Relaxed);
             assert_eq!(s.write_file(&k, &p, b"a"), Err(Limit("write count".into())));
             let dir = root.join("a"); assert_eq!(fs::read_dir(&dir)?.count(), 0);
+            let file = dir.join("x");
+            File::create(&file)?.set_len(MAX_ENV + 1)?;
+            assert_eq!(s.read_file(&k, &p).unwrap_err(), Limit("file size".into()));
+            fs::hard_link(file, dir.join("link"))?;
+            assert!(matches!(s.read_file(&k, &p), Err(E::UnsafeSlot(_))));
             fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))?;
             assert!(matches!(EnclaveStore::open(s.id, &dir), Err(E::UnsafeSlot(_))));
         }}
@@ -279,28 +357,25 @@ mod imp {
             let a = Rel::parse("z/a")?;
             assert_eq!(s.cap, (MAX_ENCLAVE_FILES, MAX_ENCLAVE_TOTAL_BYTES));
             s.write_file(&k, &a, b"aaa")?;
-            let (src, base, at) = CIPHER.with(|c| c.take());
-            assert!(src == base && at > base && at.wrapping_add(SIZE) == base.wrapping_add(k.locked_bytes()));
+            let mut k = k; k.check_wipe();
             s.write_file(&k, &p, b"bbb")?;
             assert_eq!(s.list_files()?, [p.clone(), a.clone()]);
             s.remove_file(&a)?;
             assert_eq!(s.read_file(&k, &a).unwrap_err(), E::NotFound);
             s.cap.0 = 1; assert_eq!(s.write_file(&k, &a, b"z"), Err(Limit("file count".into())));
-            s.cap.1 = 1; assert_eq!(s.write_file(&k, &p, b"more"), Err(Limit("total bytes".into())));
+            s.cap.0 = MAX_ENCLAVE_FILES; s.cap.1 = 1; assert_eq!(s.write_file(&k, &p, b"more"), Err(Limit("total bytes".into())));
             assert_eq!(&*s.read_file(&k, &p)?, b"bbb");
         }}
         slot_test! { cipher_slot_is_wiped_when_use_unwinds |_root, s, k, p| {
             assert!(std::panic::catch_unwind(|| k.with_cipher(|_| panic!("in use"))).is_err());
-            let at = CIPHER.with(|c| c.take().2);
-            assert!(!at.is_null());
-            // SAFETY: the key is live and unshared. SlotWipe wrote every byte including padding.
-            assert!(unsafe { std::slice::from_raw_parts(at, SIZE) } == [0; SIZE]);
+            let mut k = k; k.check_wipe();
             s.write_file(&k, &p, b"after")?; assert_eq!(&*s.read_file(&k, &p)?, b"after");
         }}
     }
 }
 #[cfg(any(
     elastos_unsupported_os_check,
+    not(any(target_arch = "x86_64", target_arch = "aarch64")),
     not(any(target_os = "linux", target_os = "macos"))
 ))]
 mod imp {
@@ -324,6 +399,7 @@ mod imp {
             match self.0 {}
         }
     }
+    #[cfg(test)]
     #[test]
     fn unsupported_platform_refuses_store_open() {
         let err = EnclaveStore::open(EnclaveId::parse("x").unwrap(), Path::new("x")).unwrap_err();
@@ -331,6 +407,7 @@ mod imp {
         assert!(err.to_string().contains("unsupported OS"));
     }
 }
+#[cfg(test)]
 #[test]
 fn rel_path_accepts_valid_and_refuses_unsafe_inputs() {
     let ok = "a/b/c/d/e/f/g/h/file.bin";
