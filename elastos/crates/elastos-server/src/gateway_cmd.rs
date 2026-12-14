@@ -294,6 +294,7 @@ where
                 &sup,
                 supervisor::SupervisorRequest::LaunchCapsule {
                     name: cap.clone(),
+                    admitted_cid: None,
                     guest_payload: serde_json::json!({}),
                     interactive: false,
                     capsule_args: Vec::new(),

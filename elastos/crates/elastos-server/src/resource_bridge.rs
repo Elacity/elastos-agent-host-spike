@@ -7653,6 +7653,7 @@ pub(crate) mod tests {
         assert_eq!(
             fields,
             [
+                "admitted_cid",
                 "capsule_args",
                 "guest_payload",
                 "interactive",

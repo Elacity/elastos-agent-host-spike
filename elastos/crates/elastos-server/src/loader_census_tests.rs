@@ -1904,7 +1904,7 @@ fn binds() -> Vec<Bind> {
         });
     }
     for (file, function, needle) in [
-        ("run_cmd.rs", "run_capsule", ".admit_folder("),
+        ("run_cmd.rs", "run_capsule", ".admit_folder_with_signer("),
         ("share_cmd.rs", "open_capsule_dir", "admitted_web_folders("),
         ("run_cmd.rs", "run_capsule", "admitted_web_folders("),
         (
