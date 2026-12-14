@@ -24,7 +24,8 @@ pub fn run(dir: PathBuf) -> anyhow::Result<()> {
     let dir = dir.canonicalize()?;
     let (manifest, _) = checked_entry(&dir)?;
     let entry = Path::new(&manifest.entrypoint);
-    let component = build_component(&dir, entry)?;
+    contained_output(&dir, entry)?;
+    let component = build_component(&dir)?;
     let out = write_component(&dir, entry, &component)?;
     println!(
         "{}  {}",
@@ -43,7 +44,9 @@ pub fn run_with_options(options: BuildOptions) -> anyhow::Result<()> {
     let (manifest, bytes) = checked_entry(&dir)?;
     // Check before Cargo and again at assembly in case the path changed.
     checked_bundle_path(&dir, &out)?;
-    let component = build_component(&dir, Path::new(&manifest.entrypoint))?;
+    // The entrypoint is relative to the fresh bundle, not the source tree.
+    entry_parts(Path::new(&manifest.entrypoint))?;
+    let component = build_component(&dir)?;
     let cid = assemble_clean_bundle(&dir, &manifest, &bytes, &component, &out)?;
     if options.json {
         let receipt = serde_json::json!({
@@ -58,8 +61,7 @@ pub fn run_with_options(options: BuildOptions) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn build_component(dir: &Path, entry: &Path) -> anyhow::Result<Vec<u8>> {
-    contained_output(dir, entry)?;
+fn build_component(dir: &Path) -> anyhow::Result<Vec<u8>> {
     // One byte past the embedded contract is enough to tell a longer file
     // from a match, and the read stops there.
     // A missing file is a contract mismatch. Permission errors and other I/O
@@ -143,13 +145,52 @@ fn bundle_file(root: &Path, path: &Path, create: bool) -> anyhow::Result<std::fs
 
 #[cfg(not(unix))]
 fn bundle_file(root: &Path, path: &Path, create: bool) -> anyhow::Result<std::fs::File> {
-    let file = contained_output(root, path)?;
     if create {
+        let file = contained_output(root, path)?;
         create_missing_parents(root, path, "bundle file")?;
-        Ok(open_created(&file)?)
-    } else {
-        Ok(std::fs::File::open(file)?)
+        return Ok(open_created(&file)?);
     }
+
+    #[cfg(windows)]
+    {
+        use elastos_bundle_identity::{entry_kind, EntryKind};
+        use std::os::windows::fs::OpenOptionsExt;
+
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_SHARE_READ: u32 = 1;
+
+        // Keep directories open without write/delete sharing until the icon is open.
+        // Inspect each handle itself, including any reparse point at the leaf.
+        let mut parts = entry_parts(path)?;
+        let leaf = parts.pop().expect("entry_parts requires a file name");
+        let mut cursor = root.to_owned();
+        let mut parents = Vec::new();
+        let mut options = std::fs::OpenOptions::new();
+        options
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
+        for part in parts {
+            cursor.push(part);
+            let parent = options.open(&cursor)?;
+            anyhow::ensure!(
+                entry_kind(&parent.metadata()?) == EntryKind::Directory,
+                "invalid icon directory {}",
+                cursor.display()
+            );
+            parents.push(parent);
+        }
+        let icon = options.open(cursor.join(leaf))?;
+        anyhow::ensure!(
+            entry_kind(&icon.metadata()?) == EntryKind::RegularFile,
+            "{} is not a regular file",
+            path.display()
+        );
+        Ok(icon)
+    }
+    #[cfg(not(windows))]
+    anyhow::bail!("this platform cannot open icons without following links")
 }
 
 /// Check the original traversal before resolving aliases or creating parents.
@@ -908,6 +949,74 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn capsule_build_cli_prints_the_selected_bundle_receipt() {
+        use clap::Parser;
+        use sha2::{Digest, Sha256};
+
+        const CHILD: &str = "ELASTOS_TEST_BUNDLE_CLI_ARGS";
+        if let Ok(args) = std::env::var(CHILD) {
+            let args: Vec<String> = serde_json::from_str(&args).unwrap();
+            println!(); // Separate the receipt from the test harness prefix.
+            crate::run_cli(crate::Cli::try_parse_from(args).unwrap())
+                .await
+                .unwrap();
+            return;
+        }
+
+        for (custom, json) in [(false, false), (true, false), (false, true), (true, true)] {
+            with_fake_cargo(&bus_v2_core(), |project| {
+                let dir = project.canonicalize().unwrap();
+                let stray = dir.join("hello.component.wasm");
+                std::os::unix::fs::symlink("capsule.json", &stray).unwrap();
+                let mut args = vec!["elastos", "capsule", "build", dir.to_str().unwrap()];
+                let out = if custom {
+                    dir.with_file_name("out")
+                } else {
+                    dir.join("dist/bundle")
+                };
+                if custom {
+                    args.extend(["--out", out.to_str().unwrap()]);
+                }
+                if json {
+                    args.push("--json");
+                }
+                let result = Command::new(std::env::current_exe().unwrap())
+                    .arg("build_cmd::tests::capsule_build_cli_prints_the_selected_bundle_receipt")
+                    .args(["--exact", "--nocapture"])
+                    .env(CHILD, serde_json::to_string(&args).unwrap())
+                    .output()
+                    .unwrap();
+                assert!(result.status.success(), "{args:?}: {result:?}");
+                assert!(stray.is_symlink());
+                let cid = elastos_server::stage_cmd::bundle_cid(&out).unwrap();
+                let stdout = String::from_utf8(result.stdout).unwrap();
+                if json {
+                    let receipt: serde_json::Value = stdout
+                        .lines()
+                        .find_map(|line| serde_json::from_str(line).ok())
+                        .expect("JSON receipt");
+                    assert_eq!(receipt["bundle_cid"], cid);
+                    assert_eq!(receipt["bundle_dir"], out.to_str().unwrap());
+                    let component = std::fs::read(out.join("hello.component.wasm")).unwrap();
+                    assert_eq!(
+                        receipt["component_sha256"],
+                        hex::encode(Sha256::digest(component))
+                    );
+                } else {
+                    assert!(
+                        stdout.contains(&format!(
+                            "bundle_cid: {cid}\nbundle_dir: {}\n",
+                            out.display()
+                        )),
+                        "{stdout}"
+                    );
+                }
+            });
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn capsule_build_assembles_clean_bundle_and_prints_stage_bundle_cid() {
         use sha2::{Digest, Sha256};
@@ -1014,7 +1123,10 @@ mod tests {
             assert!(build().unwrap_err().to_string().contains("byte budget"));
             assert!(!out.exists());
             fs::write(first, b"32").unwrap();
+            let stray = dir.join("nested/hello.component.wasm");
+            fs::create_dir(&stray).unwrap();
             build().unwrap();
+            assert!(stray.is_dir());
             assert!(out.join("nested/hello.component.wasm").is_file());
             let copied = out.join("nested/icons");
             assert_eq!(fs::read_dir(&copied).unwrap().count(), 4);

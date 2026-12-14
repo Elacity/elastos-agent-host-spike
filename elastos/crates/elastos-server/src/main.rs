@@ -1488,7 +1488,10 @@ async fn run() -> anyhow::Result<()> {
         }
     }
 
-    let cli = Cli::parse();
+    run_cli(Cli::parse()).await
+}
+
+async fn run_cli(cli: Cli) -> anyhow::Result<()> {
     let command = cli.command.unwrap_or(Commands::Home {
         browser: false,
         no_open: false,
@@ -2716,6 +2719,34 @@ mod tests {
         assert!(parsed(&["elastos", "capsule"]).is_err());
         assert!(parsed(&["elastos", "capsule", "chat", "build"]).is_err());
         assert!(parsed(&["elastos", "capsule", "build", "--hermetic"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn capsule_build_cli_routes_directory_and_options_to_builder() {
+        // All four forms now reach the supplied manifest before starting Cargo.
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("capsule.json"),
+            r#"{"schema":"elastos.capsule/v1","version":"0.1.0","name":"hello",
+                "role":"app","type":"wasm","entrypoint":"hello.component.wasm"}"#,
+        )
+        .unwrap();
+        for flags in [
+            &[][..],
+            &["--out", "bundle"],
+            &["--json"],
+            &["--out", "bundle", "--json"],
+        ] {
+            let args = ["elastos", "capsule", "build", dir.path().to_str().unwrap()];
+            let cli =
+                super::Cli::try_parse_from(args.into_iter().chain(flags.iter().copied())).unwrap();
+            let error = super::run_cli(cli).await.unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "manifest runtime_abi must be elastos.component/v1",
+                "{flags:?}"
+            );
+        }
     }
 
     /// G2 (r2/r3): the `run` and `capsule` parsers take no principal
