@@ -99,8 +99,14 @@ pub const V2_FRAME_ROUTE_DEADLINE: Duration = Duration::from_secs(2);
 const V2_APPROVAL_DEADLINE: Duration = Duration::from_secs(30);
 #[cfg(not(test))]
 const V2_EPOCH_TICKS: u64 = 1_000;
-#[cfg(test)]
+/// Tick cap for compute tests and for the worker binary's test build.
+/// `test-hooks` is off in a normal build, which keeps the 1_000 tick cap.
+#[cfg(any(test, feature = "test-hooks"))]
 const V2_TEST_EPOCH_TICKS: u64 = 30;
+/// Fuel for that same test build. One yield slice ends a spin without the
+/// production bucket, and a short guest still finishes.
+#[cfg(any(test, feature = "test-hooks"))]
+const V2_TEST_FUEL: u64 = V2_FUEL_SLICE;
 /// The named ending of a run that the deadline stopped.
 const ENDING_EPOCH_DEADLINE: &str = "epoch-deadline";
 /// The named ending of a run whose spent fuel added up to the tick budget.
@@ -9394,7 +9400,7 @@ mod tests {
         stop.request_stop().unwrap();
         gate.open();
         assert_eq!(
-            thread.join().unwrap(),
+            thread.join().unwrap().unwrap(),
             elastos_common::worker_load::Outcome::Stopped
         );
     }
