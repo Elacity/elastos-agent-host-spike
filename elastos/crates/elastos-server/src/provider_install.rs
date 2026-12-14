@@ -334,7 +334,6 @@ pub(crate) fn pending_cards(data: &Path) -> anyhow::Result<Vec<PendingCard>> {
 
 #[rustfmt::skip]
 pub(crate) fn stage_provider<T>(data: &Path, cid: &str, publisher: &str, surface: &BundleAuthoritySurface, name: Option<&str>, persist: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
-    // Carrier selection belongs to the owner command, outside the generic Inbox.
     if surface.provider_scheme()? == "carrier" {
         return persist();
     }

@@ -5305,6 +5305,9 @@ fn carrier_manifest() -> serde_json::Value {
     manifest["authority"]["reason"] = serde_json::json!("Serve the Carrier");
     manifest["authority"]["capabilities"][0]["resource"] = serde_json::json!("elastos://carrier/*");
     manifest["authority"]["audit_events"][0] = serde_json::json!("carrier.read");
+    manifest["authority"]["rights"] = serde_json::json!([{
+        "id": "bound-executable", "rules": [r#"(allow process-exec (literal (param "PROVIDER_EXECUTABLE")))"#]
+    }]);
     manifest
 }
 
@@ -9016,6 +9019,7 @@ async fn carrier_use_preserves_config_until_readmission() -> anyhow::Result<()> 
         select,
         CarrierCommand::{Install, Use},
     };
+    use elastos_runtime::provider::ProviderError;
     let publisher = key(219);
     let home = Home::trusting(&[&publisher]).await;
     let data = home.data();
@@ -9042,6 +9046,14 @@ async fn carrier_use_preserves_config_until_readmission() -> anyhow::Result<()> 
         &did(&publisher.verifying_key()),
         &sha256_hex(binary),
     );
+    let mut bare = carrier_manifest();
+    bare["authority"]["rights"] = serde_json::json!([]);
+    let dir = write_bundle(&home, "empty", &bare, binary, Some(&record));
+    let cid = bundle_cid(&dir)?;
+    fs::write(dir.with_extension("sig.json"), signed(&cid, &publisher))?;
+    let error = select(&data, Install { dir }).await.unwrap_err();
+    assert!(error.to_string().contains("explicit rights"), "{error}");
+    assert_eq!(fs::read(&config)?, trusted.as_bytes());
     let dir = write_bundle(&home, "carrier", &carrier_manifest(), binary, Some(&record));
     let cid = bundle_cid(&dir)?;
     fs::write(dir.with_extension("sig.json"), signed(&cid, &publisher))?;
@@ -9053,7 +9065,7 @@ async fn carrier_use_preserves_config_until_readmission() -> anyhow::Result<()> 
     fs::write(&config, &trusted)?;
     assert!(matches!(
         select(&data, Use { cid: cid.clone() }).await,
-        Err(refused) if !refused.to_string().contains("peer unavailable")
+        Err(refused) if matches!(refused.downcast_ref(), Some(ProviderError::Unavailable(_)))
     ));
     assert_eq!(fs::read(&config)?, trusted.as_bytes());
     fs::write(signature, signed(&cid, &publisher))?;

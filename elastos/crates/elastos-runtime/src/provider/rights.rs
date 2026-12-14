@@ -9,9 +9,8 @@
 //!
 //! `check_rights_against_runtime_templates` is the spawn gate. Empty declared
 //! rights resolve to the Runtime grant for that Runtime provider id, read from
-//! `rights_table::RIGHTS`. An empty Carrier list is refused. A non-empty list
-//! must be that grant or a subset of it. Each declared right's rules must
-//! equal the template, and the dictionary
+//! `rights_table::RIGHTS`. A non-empty list must be that grant or a subset of
+//! it. Each declared right's rules must equal the template, and the dictionary
 //! row must equal that same template in rule text and `linux_syscalls`. The
 //! value returned is `AdmittedRights`: its rows are the Runtime table's rows,
 //! and only this module can construct it. `os_entry::start_provider` is the

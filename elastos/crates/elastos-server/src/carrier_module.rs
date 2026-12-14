@@ -14,13 +14,9 @@ pub fn configured(data: &Path) -> anyhow::Result<Option<String>> {
         .map(toml::Value::try_into)
         .transpose()?)
 }
-
-// Use Home's trust set even when the gateway has no Runtime. Read the config
-// without creating a default file on a refused owner command.
 async fn admission_runtime(data: &Path) -> anyhow::Result<(Runtime, tempfile::TempDir)> {
     let config: elastos_runtime::bootstrap::ConfigFile =
         toml::Value::Table(config_file::read(data)?).try_into()?;
-    // Admission needs a Runtime, but uses only the signed bundle store.
     let scratch = tempfile::tempdir()?;
     let storage = elastos_storage::providers::LocalFSProvider::new(scratch.path()).await?;
     let runtime = Runtime::with_providers_and_component(Arc::new(storage), vec![], None);
@@ -29,7 +25,6 @@ async fn admission_runtime(data: &Path) -> anyhow::Result<(Runtime, tempfile::Te
         .await?;
     Ok((runtime, scratch))
 }
-
 async fn admit(
     runtime: &Runtime,
     data: &Path,
@@ -51,6 +46,8 @@ async fn admit(
         .surface
         .authority
         .context("missing Carrier authority")?;
+    #[cfg(unix)]
+    elastos_runtime::provider::admit_carrier_rights(&authority).map_err(anyhow::Error::msg)?;
     let entry = provider.manifest.entrypoint;
     let bytes = walked
         .bundle
@@ -64,12 +61,10 @@ async fn admit(
     let executable = executable.require_private_copy();
     Ok((executable, authority))
 }
-
 fn signature_beside(dir: &Path) -> anyhow::Result<PathBuf> {
     crate::publisher_key::default_signature_path(dir)
         .map_err(|error| anyhow::Error::msg(error.to_string().replace(", so pass --out", "")))
 }
-
 #[derive(clap::Subcommand)]
 pub enum CarrierCommand {
     /// Stage a signed Carrier folder with its adjacent <folder>.sig.json file.
@@ -77,12 +72,12 @@ pub enum CarrierCommand {
     /// Save a staged Carrier as the owner's choice.
     Use { cid: String },
 }
-
 pub async fn select(data: &Path, command: CarrierCommand) -> anyhow::Result<String> {
     ensure!(
         cfg!(unix),
         "Carrier modules require Unix. Keep the built-in Carrier on this system."
     );
+    let owner_use = matches!(command, CarrierCommand::Use { .. });
     let cid = match command {
         CarrierCommand::Install { dir } => {
             let sig = signature_beside(&dir)?;
@@ -96,7 +91,13 @@ pub async fn select(data: &Path, command: CarrierCommand) -> anyhow::Result<Stri
     };
     let _lock = crate::provider_install::lock_lifecycle(data).await?;
     let (runtime, _scratch) = admission_runtime(data).await?;
-    admit(&runtime, data, &cid).await?;
+    admit(&runtime, data, &cid).await.map_err(|error| {
+        if !owner_use {
+            return error;
+        }
+        elastos_runtime::provider::ProviderError::Unavailable(format!("Carrier module: {error}"))
+            .into()
+    })?;
     config_file::update(data, |table| {
         table.insert("carrier_module".into(), toml::Value::String(cid.clone()));
         Ok(())
@@ -110,13 +111,13 @@ pub(crate) async fn prove_staged_slot_private_copy(data: &Path, cid: &str) -> an
     let _lock = crate::provider_install::lock_lifecycle(data).await?;
     let (runtime, _scratch) = admission_runtime(data).await?;
     let (executable, _) = admit(&runtime, data, cid).await?;
+    let staged = std::fs::metadata(executable.path())?;
     let prepared = executable.verify_at_spawn().map_err(anyhow::Error::msg)?;
-    let path = prepared.exec_path();
-    anyhow::ensure!(
-        !path.starts_with("/proc/self/fd/"),
-        "read-only staged Carrier must run from a private copy"
-    );
-    let mode = std::fs::metadata(path)?.permissions().mode() & 0o777;
-    anyhow::ensure!(mode == 0o500, "private copy mode is {mode:o}");
+    let linked = std::fs::read_link(prepared.exec_path())?;
+    let copy = std::fs::metadata(&linked)?;
+    let ino = std::os::unix::fs::MetadataExt::ino;
+    anyhow::ensure!(linked.starts_with(std::fs::canonicalize(data)?.join("provider-copies")));
+    anyhow::ensure!(ino(&copy) != ino(&staged) && copy.permissions().mode() & 0o777 == 0o500);
+    anyhow::ensure!(staged.permissions().mode() & 0o222 == 0);
     Ok(())
 }

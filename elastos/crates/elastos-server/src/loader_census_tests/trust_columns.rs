@@ -2141,8 +2141,6 @@ fn trust_column_counts_and_chokepoint_queue() {
     // from none/never to release-signature/at-every-start on both platforms.
     // The two VM rows stay class n/a, so the gate queue is unchanged.
     // ModuleCarrierBridge adds one caller-pinned confined start.
-    // Carrier selection stages through stage_selected, the same signed
-    // publisher check as stage_bundle, so one n/a column joins that root.
     assert_eq!(roots.get("caller-pinned-checksum"), Some(&3));
     assert_eq!(columns.len(), 140);
     assert_eq!(roots.get("fixed-os-tool"), Some(&6));
