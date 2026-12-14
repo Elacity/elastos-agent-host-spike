@@ -401,6 +401,10 @@ fn authorize(caller: &PreparationCaller<'_>, operation: &str) -> anyhow::Result<
 }
 
 fn now() -> anyhow::Result<u64> {
+    #[cfg(test)]
+    if let Some(value) = crate::test_clock::next() {
+        return Ok(value);
+    }
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
 }
 
@@ -14982,38 +14986,42 @@ server.serve_forever()
     /// then may it make room under the record cap.
     #[test]
     fn model_preparation_record_cap_keeps_an_hour_of_finished_attempts() {
+        use crate::test_clock::{arm_steps, set_next, Reading::At};
+
         let (root, cid) = fixture();
         let context = context();
         let (use_method, cancel_method, status_method) =
             (method("use"), method("cancel"), method("status"));
-        let t0 = now().unwrap();
+        // Give each attempt its own second, including the failure settled by now().
+        let t0 = 1_700_000_000;
+        let _clock = arm_steps(&[At(t0)]);
         let mut ids = Vec::new();
         // 63 cancelled attempts and one that just failed fill the cap.
         for cycle in 0..MAX_RECORDS {
-            let attempt = reserve_at(
+            set_next(t0 + cycle as u64);
+            let attempt = reserve(
                 root.path(),
                 &caller(&context, &use_method),
                 &format!("retry-{cycle}"),
                 &cid,
-                t0,
             )
             .unwrap();
             if cycle + 1 < MAX_RECORDS {
                 let caller = caller(&context, &cancel_method);
-                manage(root.path(), &caller, &attempt.operation_id, true, t0).unwrap();
+                cancel(root.path(), &caller, &attempt.operation_id).unwrap();
             } else {
                 settle_failure(root.path(), &attempt.operation_id, true, false).unwrap();
             }
             ids.push(attempt.operation_id);
         }
         let late = |seconds: u64| t0 + TERMINAL_HISTORY_SECONDS + seconds;
+        set_next(late(0) - 1);
         assert!(
-            reserve_at(
+            reserve(
                 root.path(),
                 &caller(&context, &use_method),
                 "too-soon",
                 &cid,
-                late(0) - 120,
             )
             .is_err(),
             "nothing settled an hour ago, so the cap refuses as before"
@@ -15021,16 +15029,17 @@ server.serve_forever()
         let just_failed = ids.last().unwrap();
         let polled = status(root.path(), &caller(&context, &status_method), just_failed).unwrap();
         assert_eq!(polled.state, PreparationState::Failed);
+        assert_eq!(polled.settled_at, Some(t0 + MAX_RECORDS as u64 - 1));
         let state_path = root.path().join("model-preparation/state.json");
         let before_prune = std::fs::read(&state_path).unwrap();
         let transaction = root.path().join("model-preparation/state.next");
         std::fs::create_dir(&transaction).unwrap();
-        assert!(reserve_at(
+        set_next(late(60));
+        assert!(reserve(
             root.path(),
             &caller(&context, &use_method),
             "blocked-floor-publication",
             &cid,
-            late(60)
         )
         .is_err());
         assert_eq!(
@@ -15039,13 +15048,12 @@ server.serve_forever()
             "a failed floor transaction preserves every old binding before deletion"
         );
         std::fs::remove_dir(transaction).unwrap();
-        // An hour later the longest-settled attempt makes room.
-        let next = reserve_at(
+        // Several attempts are eligible. Only the longest-settled one makes room.
+        let next = reserve(
             root.path(),
             &caller(&context, &use_method),
             "after-an-hour",
             &cid,
-            late(60),
         )
         .unwrap();
         assert_eq!(next.state, PreparationState::Reserved);
@@ -15056,23 +15064,11 @@ server.serve_forever()
         );
         // A replay of the pruned request cannot create another reservation.
         let caller_cancel = caller(&context, &cancel_method);
-        manage(
-            root.path(),
-            &caller_cancel,
-            &next.operation_id,
-            true,
-            late(60),
-        )
-        .unwrap();
+        cancel(root.path(), &caller_cancel, &next.operation_id).unwrap();
         let saved = std::fs::read(root.path().join("model-preparation/state.json")).unwrap();
-        let replay = reserve_at(
-            root.path(),
-            &caller(&context, &use_method),
-            "retry-0",
-            &cid,
-            late(120),
-        )
-        .unwrap_err();
+        set_next(late(120));
+        let replay =
+            reserve(root.path(), &caller(&context, &use_method), "retry-0", &cid).unwrap_err();
         assert!(replay.is::<PreparationRequestExpired>());
         assert_eq!(
             std::fs::read(root.path().join("model-preparation/state.json")).unwrap(),
@@ -15080,14 +15076,9 @@ server.serve_forever()
         );
         // Reopening after a clock rollback preserves the floor. The old ID is
         // refused even when its timestamp is fresh again.
-        let replay = reserve_at(
-            root.path(),
-            &caller(&context, &use_method),
-            "retry-0",
-            &cid,
-            t0,
-        )
-        .unwrap_err();
+        set_next(t0);
+        let replay =
+            reserve(root.path(), &caller(&context, &use_method), "retry-0", &cid).unwrap_err();
         assert!(replay.is::<PreparationRequestExpired>());
         assert_eq!(
             std::fs::read(root.path().join("model-preparation/state.json")).unwrap(),
