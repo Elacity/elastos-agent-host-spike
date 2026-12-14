@@ -12086,6 +12086,34 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn launch_selector_requires_a_person_and_matching_v2_app() {
+        let (runtime, dir) = people_runtime().await;
+        let folder = dir.path().join("people");
+        let path = folder.join("capsule.json");
+        let person = || Some(BridgePrincipal::for_test("guest"));
+        let key = elastos_runtime::signature::SigningKey::from_bytes(&[1; 32]);
+        let did = || LaunchSelector::Did(crate::crypto::encode_signing_key_did(&key));
+        let refuse = async |principal, selector| {
+            let input = Some(LaunchInput::Selector(selector));
+            let result = runtime
+                .start_local_with_signer(&folder, vec![], principal, Some("people"), input)
+                .await;
+            assert!(
+                matches!(result, Err(ElastosError::InvalidManifest(reason)) if reason == "invalid launch selector")
+            );
+        };
+        refuse(None, did()).await;
+        refuse(person(), LaunchSelector::NotificationId("42".into())).await;
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        manifest["agent"] = serde_json::json!({"kind": "agent"});
+        std::fs::write(&path, manifest.to_string()).unwrap();
+        refuse(person(), did()).await;
+        std::fs::write(path, component_manifest_json("people")).unwrap();
+        refuse(person(), did()).await;
+    }
+
+    #[tokio::test]
     async fn people_guest_without_single_policy_opens_a_new_window() {
         use elastos_common::CapsuleWindowPolicy::{Hybrid, Multiple};
 

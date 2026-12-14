@@ -60,7 +60,7 @@ fn home_launch_package_refusal(error: String) -> (StatusCode, Json<serde_json::V
 pub(super) async fn home_launch(
     State(state): State<GatewayState>,
     headers: HeaderMap,
-    Json(req): Json<HomeLaunchRequest>,
+    Json(mut req): Json<HomeLaunchRequest>,
     platform: &str,
 ) -> Result<Json<HomeLaunchResponse>, (StatusCode, Json<serde_json::Value>)> {
     let context =
@@ -157,20 +157,13 @@ pub(super) async fn home_launch(
             Json(serde_json::json!({ "error": "Home target not found" })),
         ));
     };
-    let input = if target_summary.attach_kind == "component"
-        && target != "documents"
-        && !req.query.is_empty()
-    {
-        let selector = serde_json::from_value::<LaunchSelector>(serde_json::json!(req.query))
-            .ok()
-            .filter(|selector| selector.valid_for(target))
-            .ok_or_else(|| {
-                (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({"error": "invalid launch selector"})),
-                )
-            })?;
-        HomeLaunchInput::Selector(selector)
+    let input = if target_summary.attach_kind == "component" && target != "documents" {
+        component_input(target, &mut req.query).ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "invalid launch selector"})),
+            )
+        })?
     } else {
         HomeLaunchInput::Document(document.as_ref().filter(|_| target == "documents"))
     };
@@ -623,6 +616,20 @@ pub(super) fn apply_room_access(
 pub(super) enum HomeLaunchInput<'a> {
     Document(Option<&'a crate::documents::AuthorizedDocumentLaunch>),
     Selector(LaunchSelector),
+}
+
+fn component_input(
+    target: &str,
+    query: &mut BTreeMap<String, String>,
+) -> Option<HomeLaunchInput<'static>> {
+    query.remove("home_origin");
+    if query.is_empty() {
+        return Some(HomeLaunchInput::Document(None));
+    }
+    serde_json::from_value::<LaunchSelector>(serde_json::json!(query))
+        .ok()
+        .filter(|selector| selector.valid_for(target))
+        .map(HomeLaunchInput::Selector)
 }
 
 impl<'a> From<Option<&'a crate::documents::AuthorizedDocumentLaunch>> for HomeLaunchInput<'a> {
@@ -3092,10 +3099,14 @@ mod tests {
         let context = bind_device_session_grant(data, &[HOME_CAPSULE_ID, "people"]).unwrap();
         let mut expected = String::new();
         let mut ids = Vec::new();
+        let origin = ("home_origin".into(), "http://localhost:61180".into());
+        let plain = component_input("people", &mut BTreeMap::from([origin.clone()]));
+        assert!(matches!(plain, Some(HomeLaunchInput::Document(None))));
         for seed in [1, 2] {
             let did = crate::crypto::encode_signing_key_did(&SigningKey::from_bytes(&[seed; 32]));
             expected.push_str(&serde_json::json!({"did": did}).to_string());
-            let input = HomeLaunchInput::Selector(LaunchSelector::Did(did));
+            let mut query = BTreeMap::from([origin.clone(), ("did".into(), did)]);
+            let input = component_input("people", &mut query).unwrap();
             let send = |request| async {
                 let Json(reply) = launch_capsule(
                     Extension(runtime.clone()),
@@ -3286,7 +3297,7 @@ mod tests {
         };
         let app = gateway_router_with_api_url(state, "http://localhost:61180".to_string());
 
-        let launch_target = |target: &'static str| {
+        let post_launch = |body: serde_json::Value| {
             let app = app.clone();
             let home_token = home_token.clone();
             async move {
@@ -3301,7 +3312,7 @@ mod tests {
                             .header("referer", "http://localhost:61180/home/")
                             .header("x-elastos-home-token", home_token)
                             .header(CONTENT_TYPE, "application/json")
-                            .body(Body::from(json!({ "target": target }).to_string()))
+                            .body(Body::from(body.to_string()))
                             .unwrap(),
                     )
                     .await
@@ -3314,6 +3325,13 @@ mod tests {
                 (status, body)
             }
         };
+
+        let launch_target = |target: &str| post_launch(json!({"target": target}));
+        let query = json!({"home_origin": "http://localhost:61180"});
+        let wrong = json!({"home_origin": "http://localhost:61180", "notification_id": "42"});
+        let (status, body) = post_launch(json!({"target": "typed-docs", "query": wrong})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"], "invalid launch selector");
 
         // Reject an installed Preview 1 capsule before package materialization
         // or Runtime connection, even when its catalogue has no platform row.
@@ -3331,7 +3349,8 @@ mod tests {
             )
             .route(
                 "/api/capsules",
-                post(|| async {
+                post(|Json(body): Json<serde_json::Value>| async move {
+                    assert!(body.get("launch_selector").is_none());
                     Json(json!({
                         "id": "wasm-typed-docs-instance",
                         "name": "typed-docs",
@@ -3359,6 +3378,10 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&coords_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let (status, body) = post_launch(json!({"target": "typed-docs", "query": query})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["launch_status"], "launched", "{body}");
 
         let (status, typed) = launch_target("typed-docs").await;
         assert_eq!(status, StatusCode::OK, "{typed}");

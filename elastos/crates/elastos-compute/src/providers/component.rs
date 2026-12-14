@@ -4,7 +4,6 @@ use async_trait::async_trait;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::pin::Pin;
-#[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc as thread_mpsc;
 use std::sync::{
@@ -198,6 +197,7 @@ struct ComponentActivation {
     v1_cleanup_hold: Option<tokio::sync::oneshot::Receiver<()>>,
     events: Option<mpsc::UnboundedSender<v2::elastos::bus::types::Event>>,
     pending_selectors: Vec<Vec<u8>>,
+    queued_selectors: Arc<AtomicUsize>,
     cancel_requested: Arc<AtomicBool>,
     task: Option<tokio::task::AbortHandle>,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -474,6 +474,7 @@ struct ComponentState {
     /// See [`ComponentActivation::host_deadline_tail_ms`].
     #[cfg(test)]
     host_deadline_tail_ms: Arc<std::sync::atomic::AtomicU64>,
+    queued_selectors: Arc<AtomicUsize>,
     /// The guest's event stream, weakly: the first stored frame says
     /// `opened`. It does not keep the stream open after stop drops it.
     ui_events: Option<mpsc::WeakUnboundedSender<v2::elastos::bus::types::Event>>,
@@ -1127,16 +1128,24 @@ impl ComponentProvider {
         {
             return Err(closed());
         }
-        if instance.status == CapsuleStatus::Loading && instance.pending_selectors.len() < 8 {
+        // The instances lock serializes producers. Keep the slot until the guest reads it.
+        let queued = &instance.queued_selectors;
+        if queued.load(Ordering::Relaxed) >= 8 {
+            return Err(closed());
+        }
+        if instance.status == CapsuleStatus::Loading {
+            queued.fetch_add(1, Ordering::Relaxed);
             instance.pending_selectors.push(message);
             return Ok(());
         }
-        instance
-            .events
-            .as_ref()
-            .ok_or_else(closed)?
+        let sender = instance.events.as_ref().ok_or_else(closed)?;
+        queued.fetch_add(1, Ordering::Relaxed);
+        sender
             .send(v2::elastos::bus::types::Event::Message(message))
-            .map_err(|_| closed())
+            .map_err(|_| {
+                queued.fetch_sub(1, Ordering::Relaxed);
+                closed()
+            })
     }
 
     /// Runtime supplies only the document selected by its verified launch grant.
@@ -1492,6 +1501,7 @@ impl ComponentProvider {
                 v1_cleanup_hold: None,
                 events: None,
                 pending_selectors: Vec::new(),
+                queued_selectors: Arc::default(),
                 cancel_requested: Arc::new(AtomicBool::new(false)),
                 task: None,
                 worker: None,
@@ -1611,6 +1621,7 @@ impl ComponentProvider {
             present_gate: instance.present_gate.clone(),
             #[cfg(test)]
             host_deadline_tail_ms: instance.host_deadline_tail_ms.clone(),
+            queued_selectors: instance.queued_selectors.clone(),
             ui_events: Some(sender.downgrade()),
             ..ComponentState::new(hostcall, handle.id.0.clone(), principal_id)
         };
@@ -1813,7 +1824,11 @@ impl ComponentProvider {
             instance.status = CapsuleStatus::Running;
             // An open can reuse the activation while its worker starts.
             for message in instance.pending_selectors.drain(..) {
-                let _ = sender.send(v2::elastos::bus::types::Event::Message(message));
+                let event = v2::elastos::bus::types::Event::Message(message);
+                if sender.send(event).is_err() {
+                    instance.queued_selectors.fetch_sub(1, Ordering::Relaxed);
+                    tracing::warn!(capsule_id = %handle.id, "guest closed before selector delivery");
+                }
             }
             instance.events = Some(sender);
         }
@@ -2157,14 +2172,14 @@ struct V2EventFeed(
     #[cfg(feature = "test-fixtures")] Option<mpsc::UnboundedSender<ObservedInput>>,
 );
 
-impl<D> StreamProducer<D> for V2EventFeed {
+impl StreamProducer<ComponentState> for V2EventFeed {
     type Item = v2::elastos::bus::types::Event;
     type Buffer = Option<Self::Item>;
 
     fn poll_produce<'a>(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-        mut store: StoreContextMut<'a, D>,
+        mut store: StoreContextMut<'a, ComponentState>,
         mut destination: Destination<'a, Self::Item, Self::Buffer>,
         finish: bool,
     ) -> Poll<wasmtime::Result<StreamResult>> {
@@ -2180,6 +2195,12 @@ impl<D> StreamProducer<D> for V2EventFeed {
                 close_wait_loan(&self.4, &mut store);
                 // Epochs that passed while the guest was parked are not ticks.
                 store.set_epoch_deadline(1);
+                if matches!(event, Self::Item::Message(_)) {
+                    let queued = &store.data().queued_selectors;
+                    if queued.load(Ordering::Relaxed) > 0 {
+                        queued.fetch_sub(1, Ordering::Relaxed);
+                    }
+                }
                 note_delivered_event(&self.1, &self.2, &self.3, &event);
                 #[cfg(feature = "test-fixtures")]
                 if let Some(observed) = {
@@ -3346,6 +3367,7 @@ impl ComponentState {
             present_gate: None,
             #[cfg(test)]
             host_deadline_tail_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            queued_selectors: Arc::default(),
             ui_events: None,
         }
     }
@@ -5000,6 +5022,19 @@ mod tests {
             }
             provider.stop(&first).await.unwrap();
             provider.stop(&second).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn v2_launch_selectors_are_bounded_for_a_stalled_guest() {
+        let (provider, state, _rx) = press_fixture().await;
+        let id = CapsuleId::new(&state.capsule_id);
+        let mut entries = provider.instances.write().await;
+        entries.get_mut(&id).unwrap().status = CapsuleStatus::Running;
+        drop(entries);
+        for i in 0..9 {
+            let result = provider.deliver_launch_selector(&id, vec![i]).await;
+            assert_eq!(result.is_ok(), i < 8);
         }
     }
 
@@ -11314,6 +11349,12 @@ mod tests {
             assert!(instance.starting);
             assert!(instance.join.is_some());
         }
+        let id = &handle.id;
+        let mut accepted = [false; 9];
+        for (slot, byte) in accepted.iter_mut().zip(b'0'..=b'8') {
+            let result = provider.deliver_launch_selector(id, vec![byte]).await;
+            *slot = result.is_ok();
+        }
         gate.open();
         starting.await.expect("start task").expect("start");
         {
@@ -11325,6 +11366,16 @@ mod tests {
             assert!(instance.join.is_some());
             assert_eq!(instance.status, CapsuleStatus::Running);
         }
+        assert_eq!(accepted[..8], [true; 8]);
+        assert!(!accepted[8]);
+        let queued = provider.instances.read().await[id].queued_selectors.clone();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while queued.load(Ordering::Relaxed) != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("guest reads all eight selectors");
         provider.stop(&handle).await.expect("stop");
     }
 

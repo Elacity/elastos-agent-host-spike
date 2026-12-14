@@ -551,6 +551,7 @@ pub struct LaunchRequest {
     principal_id: Option<String>,
     #[serde(default)]
     launch_grant: Option<String>,
+    #[serde(default)]
     launch_selector: Option<crate::runtime::LaunchSelector>,
     /// A stored agent of the launch grant's person. The id is a request field,
     /// never a manifest field: the manifest decides only whether this capsule
@@ -1803,6 +1804,27 @@ pub(crate) mod tests {
         );
     }
 
+    async fn refuse_selector(
+        rt: Arc<Runtime>,
+        data: &std::path::Path,
+        mut body: serde_json::Value,
+    ) {
+        body["launch_selector"] = serde_json::json!({"notification_id": "42"});
+        let request = serde_json::from_value(body);
+        assert!(request.is_ok(), "{request:?}");
+        let result = launch_capsule(
+            Extension(rt),
+            Extension(Arc::new(AuditLog::new())),
+            Extension(Some(data.to_owned())),
+            None,
+            Json(request.unwrap()),
+        )
+        .await;
+        let (status, reason) = result.err().expect("selector refused");
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(reason, "invalid launch selector");
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn people_launch_route_reuses_the_running_session_and_audits_once() {
@@ -1814,7 +1836,14 @@ pub(crate) mod tests {
         let runtime = Arc::new(runtime);
         let audit = Arc::new(AuditLog::new());
         let data = dir.path();
-        let context = gateway::bind_device_session_grant(data, &["people"]).unwrap();
+        let context = gateway::bind_device_session_grant(data, &["people", "documents"]).unwrap();
+        let grantless = serde_json::json!({"path": data.join("people")});
+        refuse_selector(runtime.clone(), data, grantless).await;
+        let docs = write_test_capsule(data, "documents");
+        let grant =
+            gateway::issue_home_launch_token_with_context(data, "documents", &context).unwrap();
+        let body = serde_json::json!({"path": docs, "launch_grant": grant});
+        refuse_selector(runtime.clone(), data, body).await;
         let app = axum::Router::new()
             .route("/api/capsules", post(launch_capsule))
             .layer(Extension(Some(data.to_owned())))
@@ -9936,6 +9965,10 @@ pub(crate) mod tests {
             )
             .unwrap()
         };
+        let body = serde_json::json!({
+            "path": home.capsule_dir, "agent_id": a, "launch_grant": bound(a)
+        });
+        refuse_selector(home.runtime.clone(), &home.data_dir, body).await;
         let other_agent = bound(b);
         let host_only = gateway::issue_home_launch_token_with_context(
             &home.data_dir,
