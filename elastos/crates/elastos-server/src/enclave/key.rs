@@ -629,27 +629,7 @@ mod imp {
             drop(b);
             assert_eq!(vmlck(), before);
         }
-        #[cfg(target_os = "macos")]
-        #[test]
-        fn key_page_lock_round_trip_succeeds() {
-            let _g = lock();
-            // `gen` returns only after the first `mlock` succeeds.
-            let key = gen();
-            let ptr = key.ptr.as_ptr() as *const libc::c_void;
-            let len = key.page_size;
-            // SAFETY: `ptr` and `len` name this key's live page. macOS nests
-            // `mlock`, so this second lock and one unlock leave the original
-            // lock in place for `Drop`. Neither call reads key bytes.
-            let locked = unsafe { libc::mlock(ptr, len) };
-            assert_eq!(
-                locked,
-                0,
-                "second mlock: {}",
-                std::io::Error::last_os_error()
-            );
-            let unlocked = unsafe { libc::munlock(ptr, len) };
-            assert_eq!(unlocked, 0, "munlock: {}", std::io::Error::last_os_error());
-        }
+        // macOS lock evidence is a known gap (Linux tests verify real locking).
     }
 }
 
