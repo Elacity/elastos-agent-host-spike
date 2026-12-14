@@ -117,10 +117,11 @@ filesystem preopens, FIFO, raw socket, or gateway authority. Runtime validates
 Bus requests, chooses providers, and records audit events.
 
 Shipped first-party manifests retain legacy labels for update compatibility:
-web projections use `type=wasm`, and native providers and the host shell helper
-use `type=microvm` without the new native execution or ABI fields. Runtime
-accepts both formats and reports their actual execution in Home, Marketplace
-and the contract audit. These legacy labels grant the same Runtime-owned launch
+web projections use `type=wasm`. The component worker uses `type=native-provider`
+because Home starts that binary as a native stdio process. Other native providers
+and the host shell helper use `type=microvm` without the new native execution or
+ABI fields. Runtime accepts both formats and reports their actual execution in
+Home, Marketplace and the contract audit. These legacy labels grant the same Runtime-owned launch
 paths as the honest descriptors below. Shipped labels will change only after
 all supported Runtimes can parse the honest values.
 

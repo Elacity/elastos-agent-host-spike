@@ -100,8 +100,14 @@ pub const V2_FRAME_ROUTE_DEADLINE: Duration = Duration::from_secs(2);
 const V2_APPROVAL_DEADLINE: Duration = Duration::from_secs(30);
 #[cfg(not(test))]
 const V2_EPOCH_TICKS: u64 = 1_000;
-#[cfg(test)]
+/// Tick cap for compute tests and for the worker binary's test build.
+/// `test-hooks` is off in a normal build, which keeps the 1_000 tick cap.
+#[cfg(any(test, feature = "test-hooks"))]
 const V2_TEST_EPOCH_TICKS: u64 = 30;
+/// Fuel for that same test build. One yield slice ends a spin without the
+/// production bucket, and a short guest still finishes.
+#[cfg(any(test, feature = "test-hooks"))]
+const V2_TEST_FUEL: u64 = V2_FUEL_SLICE;
 /// The named ending of a run that the deadline stopped.
 const ENDING_EPOCH_DEADLINE: &str = "epoch-deadline";
 /// The named ending of a run whose spent fuel added up to the tick budget.
@@ -197,10 +203,28 @@ impl Execution {
 
 type StopTime = oneshot::Receiver<tokio::time::Instant>;
 type WorkerClaim = (Arc<ActivationOrder>, oneshot::Sender<()>);
+
+/// One worker result. A guest trap is a clean reap. A driver failure is a
+/// lost child or an abnormal exit, and Stop reports only that failure.
+#[derive(Clone)]
+enum WorkerFinish {
+    Guest(ActivationOutcome),
+    Driver(String),
+}
+
+impl WorkerFinish {
+    fn activation(&self) -> ActivationOutcome {
+        match self {
+            Self::Guest(outcome) => outcome.clone(),
+            Self::Driver(message) => ActivationOutcome::Trapped(message.clone()),
+        }
+    }
+}
+
 struct Endpoint {
     start: Option<oneshot::Sender<WorkerClaim>>,
     stop: Arc<ProcessStop>,
-    outcome: watch::Receiver<Option<ActivationOutcome>>,
+    outcome: watch::Receiver<Option<WorkerFinish>>,
 }
 
 struct ProcessStop {
@@ -442,7 +466,12 @@ impl std::fmt::Display for ActivationOutcome {
 /// thread; dropping this handle does not end it.
 pub struct ResidentActivation {
     pub handle: CapsuleHandle,
-    outcome: tokio::sync::watch::Receiver<Option<ActivationOutcome>>,
+    outcome: ResidentWatch,
+}
+
+enum ResidentWatch {
+    Local(tokio::sync::watch::Receiver<Option<ActivationOutcome>>),
+    Worker(tokio::sync::watch::Receiver<Option<WorkerFinish>>),
 }
 
 impl ResidentActivation {
@@ -451,28 +480,69 @@ impl ResidentActivation {
         handle: CapsuleHandle,
         outcome: tokio::sync::watch::Receiver<Option<ActivationOutcome>>,
     ) -> Self {
-        Self { handle, outcome }
+        Self {
+            handle,
+            outcome: ResidentWatch::Local(outcome),
+        }
+    }
+
+    fn worker(
+        handle: CapsuleHandle,
+        outcome: tokio::sync::watch::Receiver<Option<WorkerFinish>>,
+    ) -> Self {
+        Self {
+            handle,
+            outcome: ResidentWatch::Worker(outcome),
+        }
+    }
+
+    fn missing_outcome() -> ActivationOutcome {
+        ActivationOutcome::Trapped("Component run ended without publishing an outcome".into())
+    }
+
+    /// A reaped guest trap. A driver failure stays a trap Stop must report.
+    fn clean_guest_trap(&self) -> bool {
+        match &self.outcome {
+            ResidentWatch::Worker(outcome) => matches!(
+                outcome.borrow().as_ref(),
+                Some(WorkerFinish::Guest(ActivationOutcome::Trapped(_)))
+            ),
+            ResidentWatch::Local(_) => false,
+        }
     }
 
     /// Waits for the worker to publish this activation's outcome.
     pub async fn ended(&mut self) -> ActivationOutcome {
-        loop {
-            if let Some(outcome) = self.outcome.borrow_and_update().clone() {
-                return outcome;
-            }
-            if self.outcome.changed().await.is_err() {
-                // The worker is gone without an outcome (a panic or a dropped
-                // store); report it as a trap rather than waiting for ever.
-                return ActivationOutcome::Trapped(
-                    "Component run ended without publishing an outcome".into(),
-                );
-            }
+        match &mut self.outcome {
+            ResidentWatch::Local(outcome) => loop {
+                if let Some(outcome) = outcome.borrow_and_update().clone() {
+                    return outcome;
+                }
+                if outcome.changed().await.is_err() {
+                    // The worker is gone without an outcome (a panic or a dropped
+                    // store); report it as a trap rather than waiting for ever.
+                    return Self::missing_outcome();
+                }
+            },
+            ResidentWatch::Worker(outcome) => loop {
+                if let Some(end) = outcome.borrow_and_update().clone() {
+                    return end.activation();
+                }
+                if outcome.changed().await.is_err() {
+                    return Self::missing_outcome();
+                }
+            },
         }
     }
 
     /// The outcome if the worker has already published it.
     pub fn outcome(&self) -> Option<ActivationOutcome> {
-        self.outcome.borrow().clone()
+        match &self.outcome {
+            ResidentWatch::Local(outcome) => outcome.borrow().clone(),
+            ResidentWatch::Worker(outcome) => {
+                outcome.borrow().as_ref().map(WorkerFinish::activation)
+            }
+        }
     }
 }
 
@@ -1504,14 +1574,21 @@ impl ComponentProvider {
             };
             let result = run.await;
             let end = match result {
-                Ok(Outcome::Returned) => ActivationOutcome::Returned,
-                Ok(Outcome::Trapped) => ActivationOutcome::Trapped("worker guest trapped".into()),
-                Ok(Outcome::Limited) => ActivationOutcome::Limited("worker execution limit".into()),
-                Ok(Outcome::Stopped) => ActivationOutcome::Stopped,
-                Ok(Outcome::StopDeadline) => ActivationOutcome::InterruptedAtStopDeadline,
-                Err(e) => ActivationOutcome::Trapped(e.to_string()),
+                Ok(Outcome::Returned) => WorkerFinish::Guest(ActivationOutcome::Returned),
+                Ok(Outcome::Trapped) => {
+                    WorkerFinish::Guest(ActivationOutcome::Trapped("worker guest trapped".into()))
+                }
+                Ok(Outcome::Limited) => {
+                    WorkerFinish::Guest(ActivationOutcome::Limited("worker execution limit".into()))
+                }
+                Ok(Outcome::Stopped) => WorkerFinish::Guest(ActivationOutcome::Stopped),
+                Ok(Outcome::StopDeadline) => {
+                    WorkerFinish::Guest(ActivationOutcome::InterruptedAtStopDeadline)
+                }
+                Err(e) => WorkerFinish::Driver(e.to_string()),
             };
-            order.observe_outcome(Some(&end));
+            let published = end.activation();
+            order.observe_outcome(Some(&published));
             let mut entries = instances.write().await;
             if entries
                 .get(&id)
@@ -2989,7 +3066,7 @@ impl ResidentLifecycle for ComponentProvider {
             entry.starting = true;
             let order = entry.exit_order.clone().unwrap_or_default();
             let mut cancel = CancelStart(Some(worker.stop.clone()));
-            let mut activation = ResidentActivation::new(handle.clone(), worker.outcome.clone());
+            let mut activation = ResidentActivation::worker(handle.clone(), worker.outcome.clone());
             drop(entries);
             let _ = send.send((order, reply));
             let ready = started.await.is_ok();
@@ -3168,12 +3245,15 @@ impl ComputeProvider for ComponentProvider {
                 return Ok(());
             }
             instance.status = CapsuleStatus::Stopping;
-            let mut activation = ResidentActivation::new(handle.clone(), worker.outcome.clone());
+            let mut activation = ResidentActivation::worker(handle.clone(), worker.outcome.clone());
             drop(instances);
-            return match activation.ended().await {
-                ActivationOutcome::Trapped(message) => Err(ElastosError::Compute(message)),
-                _ => Ok(()),
-            };
+            let outcome = activation.ended().await;
+            if let ActivationOutcome::Trapped(message) = outcome {
+                if !activation.clean_guest_trap() {
+                    return Err(ElastosError::Compute(message));
+                }
+            }
+            return Ok(());
         }
         let v2 = instance.manifest.bus_contract.as_deref() == Some(ELASTOS_BUS_V2_CONTRACT);
         if !v2 && instance.status == CapsuleStatus::Running {
@@ -9631,7 +9711,7 @@ mod tests {
         stop.request_stop().unwrap();
         gate.open();
         assert_eq!(
-            thread.join().unwrap(),
+            thread.join().unwrap().unwrap(),
             elastos_common::worker_load::Outcome::Stopped
         );
     }
@@ -9768,6 +9848,51 @@ mod tests {
         );
         finish.send(()).unwrap();
         assert_eq!(active.ended().await, ActivationOutcome::Stopped);
+    }
+
+    #[tokio::test]
+    async fn stop_succeeds_on_a_clean_guest_trap() {
+        let provider = ComponentProvider::new();
+        let (_, manifest) = component_fixture();
+        let handle = provider
+            .register_worker(manifest, |ready, stop, _| async move {
+                ready.send(()).unwrap();
+                let _ = stop.await;
+                Ok(Outcome::Trapped)
+            })
+            .await
+            .unwrap();
+        let mut activation = provider.start_resident(&handle).await.unwrap();
+        provider.stop(&handle).await.unwrap();
+        assert_eq!(
+            activation.ended().await,
+            ActivationOutcome::Trapped("worker guest trapped".into())
+        );
+        assert_eq!(
+            activation.outcome(),
+            Some(ActivationOutcome::Trapped("worker guest trapped".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_reports_a_driver_failure() {
+        let provider = ComponentProvider::new();
+        let (_, manifest) = component_fixture();
+        let handle = provider
+            .register_worker(manifest, |ready, stop, _| async move {
+                ready.send(()).unwrap();
+                let _ = stop.await;
+                Err(ElastosError::Compute("lost child".into()))
+            })
+            .await
+            .unwrap();
+        let mut activation = provider.start_resident(&handle).await.unwrap();
+        let error = provider.stop(&handle).await.unwrap_err();
+        assert!(error.to_string().contains("lost child"), "{error}");
+        assert!(matches!(
+            activation.ended().await,
+            ActivationOutcome::Trapped(message) if message.contains("lost child")
+        ));
     }
 
     #[tokio::test]

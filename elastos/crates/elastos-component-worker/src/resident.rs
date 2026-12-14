@@ -18,14 +18,17 @@ fn read_control(
     // Process an already buffered Stop before releasing compilation. Silence
     // between frames is unbounded, including after the one permitted Stop.
     let mut first = [0];
-    let buffered = match pipe.input.read(&mut first) {
-        Ok(1) => true,
-        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-            let _ = start.send(());
-            pipe.read_exact(&mut first)?;
-            false
+    let buffered = loop {
+        match pipe.input.read(&mut first) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Ok(1) => break true,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let _ = start.send(());
+                pipe.read_exact(&mut first)?;
+                break false;
+            }
+            _ => return Err(io::ErrorKind::BrokenPipe.into()),
         }
-        _ => return Err(io::ErrorKind::BrokenPipe.into()),
     };
     if first[0] != 0 {
         return Err(io::ErrorKind::InvalidData.into());
@@ -75,7 +78,7 @@ pub(super) fn run(custody: Custody, bus: u64, mut output: impl Write) -> io::Res
             if ready().is_err() {
                 std::process::exit(1);
             }
-        }),
+        })?,
         2 => elastos_compute::providers::run_v2_guest(bytes, &stop, ready)?,
         _ => return Err(io::ErrorKind::InvalidData.into()),
     };

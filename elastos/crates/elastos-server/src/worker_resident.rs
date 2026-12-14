@@ -41,6 +41,22 @@ async fn send(io: &mut (impl AsyncWrite + Unpin), frame: &[u8], end: Instant) ->
     Ok(())
 }
 
+/// A Stop write can fail because the guest already closed stdin, or because
+/// the pipe did not accept the frame before grace. Stdout may still hold Ended.
+fn stop_write_lost(err: &anyhow::Error) -> bool {
+    if err.to_string() == "late worker write" {
+        return true;
+    }
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<tokio::time::error::Elapsed>()
+            .is_some()
+            || cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::BrokenPipe)
+    })
+}
+
 pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
     io: &mut T,
     signal_kill: impl Fn(&mut T),
@@ -155,7 +171,13 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
                     // The installed worker waits for the last byte past the grace period.
                     frame.pop();
                 }
-                send(io, &frame, grace.min(end)).await?;
+                // Keep draining stdout when the guest has already closed stdin
+                // or the Stop write does not finish before grace.
+                match send(io, &frame, grace.min(end)).await {
+                    Ok(()) => {}
+                    Err(err) if stop_write_lost(&err) => {}
+                    Err(err) => return Err(err),
+                }
             }
         }
         if !terminal && (status.is_some() || ended.is_some()) {
@@ -165,6 +187,11 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
     }
     if escalated {
         let word = status.context("missing worker status")?;
+        // A clean exit keeps status 0. SIGKILL does not replace that word,
+        // so the Ended frame is the result and grace is not a failed stop.
+        if let (0, None, Some(outcome)) = (word, partial, ended) {
+            return Ok(outcome);
+        }
         ensure!(
             libc::WIFSIGNALED(word) && libc::WTERMSIG(word) == libc::SIGKILL,
             "unconfirmed worker stop"
