@@ -267,6 +267,10 @@ async fn close_worker(
 }
 
 #[cfg(test)]
+#[path = "worker_load_home_reservation_tests.rs"]
+mod reservation_tests;
+
+#[cfg(test)]
 #[path = "worker_load_home_tests.rs"]
 mod tests;
 
@@ -320,7 +324,6 @@ fn install_armed_bus(run: &mut Resident) {
     let Some(tests::BusArm { hold, calls }) = tests::take_bus_arm() else {
         return;
     };
-    tests::BUS_PERMITS.get_or_init(|| crate::worker_resident::bus_permits_available);
     run.bus = Some(std::sync::Arc::new(move |call| {
         let calls = calls.clone();
         async move {

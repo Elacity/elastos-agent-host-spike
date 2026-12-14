@@ -146,19 +146,26 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
             escalated = true;
             continue;
         }
+        // A file-backed pipe can expose Run before flush completes. Keep
+        // polling Stop, exit and the original timers, but hold worker events
+        // until the write is confirmed, even when exit wins the race.
+        let flushing_run = starting && pump.awaiting_flush();
+        let mut send_stop = false;
         tokio::select! {
             biased;
             _ = sleep_until(wake.unwrap_or(start)), if wake.is_some() => continue,
             word = async { exit.wait_for(Option::is_some).await.map(|s| *s) }, if !exited => {
                 status = word?;
                 request.order.observe_process_exit();
-                if force.is_some() && !stop_sent {
+                if !starting && force.is_some() && !stop_sent {
                     stop_sent = pump.settle_stop(&mut output, deadline.unwrap()).await?;
                 }
             }
             stop = &mut request.stop, if !terminal && !controlled => {
                 let at = stop.context("worker owner left")?;
-                if starting { return Ok(Outcome::Stopped); }
+                // poll_output may have written the last byte since select
+                // evaluated its guards. Read the current cursor here.
+                if starting && !pump.awaiting_flush() { return Ok(Outcome::Stopped); }
                 controlled = true;
                 cfg_host_test! {
                 if request.mode == TestStop::LoseWorker {
@@ -173,33 +180,9 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
                 deadline = Some(end);
                 let grace = at + SECOND;
                 force = Some(grace);
-                if !pump.stop()? {
-                    // The reply already occupies the pipe. Kill, then drain
-                    // status and any Ended flushed before the signal.
-                    reap_bound.store(true, Ordering::Relaxed);
-                    #[cfg(test)]
-                    crate::runtime::note_bus_budget(1, 0, bus::permits_available());
-                    pump.close();
-                    request.order.observe_process_exit();
-                    signal_kill(input.unsplit(output));
-                    (input, output) = tokio::io::split(&mut *io);
-                    let word = timeout_at(end, exit.wait_for(Option::is_some)).await;
-                    ensure!(
-                        word.is_ok() && Instant::now() < end,
-                        "unconfirmed worker stop"
-                    );
-                    status = *(word??);
-                    escalated = true;
-                    continue;
-                }
-                cfg_host_test! {
-                if request.mode == TestStop::Stall {
-                    // The installed worker waits for the last byte past the grace period.
-                    pump.frame.pop();
-                }
-                }
+                send_stop = !starting;
             }
-            progress = pump.poll_output(&mut output), if !terminal => {
+            progress = pump.poll_output(&mut output), if !terminal || flushing_run => {
                 progress?;
                 if pump.take_pipe_closed() {
                     pump.close();
@@ -207,15 +190,21 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
                     deadline = Some(deadline.unwrap_or(drain).min(drain));
                     continue;
                 }
-                stop_sent |= force.is_some() && pump.until.is_none();
                 if starting && pump.until.is_none() {
                     starting = false;
                     #[cfg(test)]
                     if let Some(sent) = request.run_sent.take() { let _ = sent.send(()); }
+                    if exited {
+                        pump.close();
+                    } else {
+                        send_stop = force.is_some();
+                    }
+                } else {
+                    stop_sent |= force.is_some() && pump.until.is_none();
                 }
                 pump.complete()?;
             }
-            n = input.read(&mut buf[pos..]), if !eof => {
+            n = input.read(&mut buf[pos..]), if !eof && !flushing_run => {
                 let n = n?;
                 if n == 0 {
                     request.order.observe_exit();
@@ -259,8 +248,38 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
                 }
             }
         }
+        if send_stop {
+            let end = deadline.unwrap();
+            if !pump.stop()? {
+                // The reply already occupies the pipe. Kill, then drain
+                // status and any Ended flushed before the signal.
+                reap_bound.store(true, Ordering::Relaxed);
+                #[cfg(test)]
+                crate::runtime::note_bus_budget(1, 0, bus::permits_available());
+                pump.close();
+                request.order.observe_process_exit();
+                signal_kill(input.unsplit(output));
+                (input, output) = tokio::io::split(&mut *io);
+                let word = timeout_at(end, exit.wait_for(Option::is_some)).await;
+                ensure!(
+                    word.is_ok() && Instant::now() < end,
+                    "unconfirmed worker stop"
+                );
+                status = *(word??);
+                escalated = true;
+                continue;
+            }
+            cfg_host_test! {
+            if request.mode == TestStop::Stall {
+                // The installed worker waits for the last byte past the grace period.
+                pump.frame.pop();
+            }
+            }
+        }
         if !terminal && (status.is_some() || ended.is_some()) {
-            pump.close();
+            if !starting || !pump.awaiting_flush() {
+                pump.close();
+            }
             let drain = Instant::now() + 2 * SECOND;
             deadline = Some(deadline.unwrap_or(drain).min(drain));
         }

@@ -159,13 +159,17 @@ impl Pump {
         Ok(())
     }
 
+    pub fn awaiting_flush(&self) -> bool {
+        self.pos != 0 && self.pos == self.frame.len()
+    }
+
     // A worker can see the whole Stop before the pipe reports flush completion.
     pub async fn settle_stop(
         &mut self,
         io: &mut (impl AsyncWrite + Unpin),
         end: Instant,
     ) -> Result<bool> {
-        if self.pos == 0 || self.pos != self.frame.len() {
+        if !self.awaiting_flush() {
             return Ok(false);
         }
         timeout_at(end, self.poll_output(io)).await??;
@@ -329,14 +333,22 @@ mod tests {
             }
         }
 
-        for exit_first in [true, false] {
+        for case in [
+            "run_ready",
+            "run_exit",
+            "run_stop",
+            "exit",
+            "ended",
+            "broken_exit",
+            "broken_ended",
+        ] {
             let (home, mut worker) = duplex(4096);
             let (read, write) = tokio::io::split(home);
             let (flush, tickets) = mpsc::unbounded_channel();
-            flush.send(())?; // Run
             let mut io = tokio::io::join(read, Writer(write, tickets));
             let (status, mut exit) = watch::channel(None);
-            let (run, ready, stop) = resident(false, Some(hold()));
+            let (run, mut ready, stop) = resident(false, Some(hold()));
+            let order = run.order.clone();
             let task = tokio::spawn(async move {
                 let reap = AtomicBool::new(false);
                 let mut budget = None;
@@ -355,23 +367,65 @@ mod tests {
             worker.read_exact(&mut frame).await?;
             let mut wire = loaded().read_bus_run(&frame, 1)?;
             let event = Outbound::Control(Event::GuestReady);
-            put(&mut worker, &body(&mut wire, event)).await;
-            ready.await?;
-            stop.send(Instant::now()).unwrap();
+            if matches!(case, "run_ready" | "run_exit") {
+                put(&mut worker, &body(&mut wire, event)).await;
+                let end = Outbound::Control(Event::Ended(Outcome::Limited));
+                put(&mut worker, &body(&mut wire, end)).await;
+                worker.shutdown().await?;
+                if case == "run_exit" {
+                    status.send_replace(Some(0));
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                assert!(!task.is_finished(), "Run flush still pending: {case}");
+                assert_eq!(ready.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+                flush.send(())?;
+                ready.await?;
+                status.send_replace(Some(0));
+                assert_eq!(task.await??, Outcome::Limited);
+                assert!(order.ended_by_runtime_limit());
+                continue;
+            }
+            if case == "run_stop" {
+                stop.send(Instant::now()).unwrap();
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                assert!(!task.is_finished(), "Stop skipped the Run flush");
+                flush.send(())?;
+                put(&mut worker, &body(&mut wire, event)).await;
+            } else {
+                flush.send(())?;
+                put(&mut worker, &body(&mut wire, event)).await;
+                ready.await?;
+                stop.send(Instant::now()).unwrap();
+            }
             let mut frame = vec![0; worker.read_u32().await? as usize];
             worker.read_exact(&mut frame).await?;
             assert!(matches!(wire.receive(&frame)?, Some(Message::Stop)));
             let end = Outbound::Control(Event::Ended(Outcome::Stopped));
             put(&mut worker, &body(&mut wire, end)).await;
             worker.shutdown().await?;
-            if exit_first {
+            if matches!(case, "exit" | "broken_exit") {
                 status.send_replace(Some(0));
             }
-            tokio::task::yield_now().await;
+            // Let the driver consume the first terminal observation before
+            // releasing the flush. The test clock advances when it parks.
+            tokio::time::sleep(Duration::from_millis(1)).await;
             assert!(!task.is_finished(), "Stop flush still pending");
-            flush.send(())?;
+            let flush_ok = !case.starts_with("broken");
+            if flush_ok {
+                flush.send(())?;
+            } else {
+                drop(flush); // The pending flush reports BrokenPipe.
+            }
             status.send_replace(Some(0));
-            assert_eq!(task.await??, Outcome::Stopped);
+            let result = task.await?;
+            if flush_ok {
+                assert_eq!(result?, Outcome::Stopped);
+            } else {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "worker acknowledged an unwritten Stop"
+                );
+            }
         }
         Ok(())
     }
