@@ -6266,6 +6266,72 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn normal_owner_refusal_restores_provider_and_capsule() -> anyhow::Result<()> {
+        use crate::setup::release_closure_tests::transport::FILES;
+        use sha2::{Digest, Sha256};
+        use std::fs;
+
+        let (_fixture, data, binary, _) = default_apply_fixture(EMPTY_COMPONENTS);
+        let apply = async |version: &str, provider: &[u8], payload: &[u8]| {
+            let archive = update_capsule_archive("system", payload, serde_json::json!([]));
+            let manifest = serde_json::to_vec(&serde_json::json!({
+                "schema":"elastos.components/v1", "capsules":{},
+                "profiles":{"home":{"components":["system","did-provider"]}},
+                "external":{
+                    "system":update_capsule_component("system", &archive),
+                    "did-provider":{"platforms":{(crate::setup::detect_platform()):{
+                        "release_path":"did-provider", "install_path":"bin/did-provider",
+                        "cid":raw_cid(provider), "size":provider.len(),
+                        "checksum":format!("sha256:{:x}", Sha256::digest(provider))
+                    }}}
+                }
+            }))?;
+            let exe = format!("#!/bin/sh\nprintf 'elastos {version}\\n'\n");
+            let files = [
+                (raw_cid(provider), provider.to_vec()),
+                (raw_cid(&archive), archive),
+            ];
+            let run = apply_signed_fixture_with_version(
+                &data,
+                exe.as_bytes(),
+                &manifest,
+                ApplyMode::Normal,
+                version,
+                false,
+                false,
+            );
+            FILES.scope(files.into(), run).await
+        };
+        apply("2.0.2", b"old provider", b"old support").await?;
+        let before = release_files(&data, &binary);
+        let support = || {
+            ["bin/did-provider", "capsules/system/payload.bin"]
+                .map(|path| fs::read_to_string(data.join(path)).unwrap())
+        };
+        let original = support();
+        let auth = crate::auth::auth_state_path(&data)?;
+        fs::create_dir_all(auth.parent().unwrap())?;
+        fs::write(auth, b"invalid owner state")?;
+        let error = apply("3.0.0", b"new provider", b"new support")
+            .await
+            .unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains("failed to parse auth state"), "{error}");
+        assert!(error.contains("original release files restored"), "{error}");
+        FILES.sync_scope([("offline".into(), vec![])].into(), || {
+            InstallTransaction::acquire(&data, &binary)?.recover()
+        })?;
+        assert_eq!(release_files(&data, &binary), before);
+        assert_eq!(
+            support(),
+            original,
+            "bin/did-provider and capsules/system/payload.bin"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn normal_post_activation_owner_refusal_restores_all_five_original_inputs() {
         let components =
             br#"{"schema":"elastos.components/v1","external":{},"profiles":{},"capsules":{}}"#;
