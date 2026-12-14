@@ -1,4 +1,15 @@
 //! Locked, RAM-only 256-bit enclave key primitive (`mmap` + `mlock` + `zeroize`).
+//!
+//! The key's only long-lived storage is the locked page, which `Drop` wipes.
+//! One SHA-256 computation of the key id can leave transient copies in the
+//! `sha2` crate's internal compression buffer on the stack and in CPU
+//! registers. No library-level hash can rule those copies out. That residual
+//! risk is accepted: this module does not rewrite SHA-256 and does not zero
+//! the stack. One AES-256-GCM operation can leave transient copies on the
+//! ordinary stack, in CPU registers, and in `aes-gcm` library buffers. No
+//! library-level cipher can rule those copies out. That residual risk is
+//! accepted: this module does not rewrite AES-256-GCM and does not zero
+//! the stack.
 
 use super::EnclaveError;
 
@@ -32,7 +43,6 @@ pub(super) mod imp {
 
     use super::{EnclaveError, EnclaveKeyId, ENCLAVE_KEY_BYTES};
 
-    const STACK: usize = 128 * 1024;
     const KEY_ID_BYTES: usize = 16;
     const KEY_ID_PREFIX: &[u8] = b"elastos.enclave.key-id.v1\0";
     #[cfg(target_os = "macos")]
@@ -42,16 +52,15 @@ pub(super) mod imp {
         fn minherit(addr: *mut c_void, len: libc::size_t, inherit: libc::c_int) -> libc::c_int;
     }
 
-    /// Ephemeral key and guarded cipher stack in one private, locked mapping.
+    /// Ephemeral 256-bit key pinned in one dedicated `mlock`ed page and wiped on drop.
     pub struct EnclaveKey {
         ptr: NonNull<u8>,
         mapping_len: usize,
-        stack_lock: std::sync::Mutex<()>,
         pub(in crate::enclave) writes: AtomicU64,
     }
-    // SAFETY: Uniquely owns its private anonymous mapping. The stack is wiped before reuse.
+    // SAFETY: Uniquely owns its private anonymous mapping.
     unsafe impl Send for EnclaveKey {}
-    // SAFETY: After generation the key is read-only. on_stack serializes all scratch use.
+    // SAFETY: After generation the key bytes are read-only. Drop takes `&mut self`.
     unsafe impl Sync for EnclaveKey {}
 
     impl EnclaveKey {
@@ -72,87 +81,14 @@ pub(super) mod imp {
             self.mapping_len
         }
         pub(crate) fn with_key_bytes<R>(&self, f: impl FnOnce(&[u8; 32]) -> R) -> R {
-            // SAFETY: The first page holds the initialized key, disjoint from the stack.
-            self.on_stack(|| f(unsafe { &*self.ptr.as_ptr().cast::<[u8; 32]>() }))
-        }
-        // Layout: key | inaccessible guard | locked stack including cipher.
-        // Enter before reading any key bytes. Even spills in RustCrypto stay in the mapping.
-        fn on_stack<R>(&self, f: impl FnOnce() -> R) -> R {
-            let _guard = self.stack_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let base = self.ptr.as_ptr().wrapping_add(self.mapping_len - STACK);
-            let top = base.wrapping_add(STACK);
-            let (mut job, mut result) = (Some(f), None);
-            use std::panic::{catch_unwind, AssertUnwindSafe};
-            let mut invoke = || result = Some(catch_unwind(AssertUnwindSafe(job.take().unwrap())));
-            // A trait-object reference is not a C type. Pass its address as a thin pointer.
-            extern "C" fn run(job: *mut c_void) {
-                // SAFETY: `job` points at the live `call` fat pointer for this `on_stack`.
-                let call = unsafe { &mut *job.cast::<&mut dyn FnMut()>() };
-                call();
-            }
-            let mut call: &mut dyn FnMut() = &mut invoke;
-            // SAFETY: The private stack is locked, guarded below and 16-byte aligned.
-            // Save SP in a callee-saved register and publish that register as the CFA
-            // while SP points at `top`, so a backtrace unwinds onto this frame instead
-            // of past the mapping. Restore SP and the previous CFA before returning.
-            // run catches unwinds inside its C boundary. The operand borrows `call`
-            // for the whole asm so the pointer stays valid.
-            unsafe {
-                #[cfg(target_arch = "aarch64")]
-                std::arch::asm!(
-                    "mov x20, sp",
-                    ".cfi_remember_state",
-                    ".cfi_def_cfa_register x20",
-                    "mov sp, x1",
-                    "blr x2",
-                    "mov sp, x20",
-                    ".cfi_restore_state",
-                    in("x0") std::ptr::from_mut(&mut call).cast::<c_void>(),
-                    in("x1") top,
-                    in("x2") run as *const (),
-                    out("x20") _,
-                    clobber_abi("C"),
-                );
-                #[cfg(target_arch = "x86_64")]
-                std::arch::asm!(
-                    "mov r12, rsp",
-                    ".cfi_remember_state",
-                    ".cfi_def_cfa_register r12",
-                    "mov rsp, rsi",
-                    "call rdx",
-                    "mov rsp, r12",
-                    ".cfi_restore_state",
-                    in("rdi") std::ptr::from_mut(&mut call).cast::<c_void>(),
-                    in("rsi") top,
-                    in("rdx") run as *const (),
-                    out("r12") _,
-                    clobber_abi("C"),
-                );
-                std::slice::from_raw_parts_mut(base.cast::<MaybeUninit<u8>>(), STACK).zeroize();
-            }
-            result
-                .unwrap()
-                .unwrap_or_else(|p| std::panic::resume_unwind(p))
+            // SAFETY: The first 32 bytes of this locked page are the initialized key.
+            f(unsafe { &*self.ptr.as_ptr().cast::<[u8; 32]>() })
         }
         pub(crate) fn with_cipher<R>(&self, use_cipher: impl FnOnce(&Aes256Gcm) -> R) -> R {
             self.with_key_bytes(|bytes| {
                 let cipher = Aes256Gcm::new(bytes.into());
-                #[cfg(test)]
-                CIPHER.with(|c| c.set((bytes.as_ptr(), std::ptr::addr_of!(cipher) as usize)));
                 use_cipher(&cipher)
             })
-        }
-        #[cfg(test)]
-        pub(crate) fn check_wipe(&mut self) {
-            let (src, at) = CIPHER.with(|c| c.take());
-            let end = self.ptr.as_ptr().wrapping_add(self.mapping_len);
-            let start = end.wrapping_sub(STACK);
-            assert_eq!(src, self.ptr.as_ptr().cast_const());
-            assert!((start as usize..=end as usize - size_of::<Aes256Gcm>()).contains(&at));
-            // SAFETY: the mapping is exclusively held. on_stack initialized every byte,
-            // including any padding, after the last use and before resuming a panic.
-            let stack = unsafe { std::slice::from_raw_parts(start, STACK) };
-            assert!(stack.iter().all(|&b| b == 0));
         }
         fn generate_with_locker(
             locker: impl FnOnce(*const c_void, usize) -> std::io::Result<()>,
@@ -160,11 +96,10 @@ pub(super) mod imp {
         ) -> Result<Self, EnclaveError> {
             // SAFETY: `sysconf(_SC_PAGESIZE)` takes no pointers and is thread-safe.
             let raw_sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-            let guard = usize::try_from(raw_sz)
+            let mapping_len = usize::try_from(raw_sz)
                 .ok()
                 .filter(|&n| n >= ENCLAVE_KEY_BYTES && n.is_power_of_two())
                 .ok_or_else(|| EnclaveError::OsCallFailed("sysconf", os_err()))?;
-            let mapping_len = guard * 2 + STACK;
             let (prot, flags) = (PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON);
             // SAFETY: Private anonymous mmap with null hint and fd -1 touches no caller memory.
             let raw = unsafe { libc::mmap(null_mut(), mapping_len, prot, flags, -1, 0) };
@@ -186,7 +121,6 @@ pub(super) mod imp {
             let key = Self {
                 ptr,
                 mapping_len,
-                stack_lock: std::sync::Mutex::new(()),
                 writes: AtomicU64::new(0),
             };
             #[cfg(target_os = "linux")]
@@ -210,11 +144,8 @@ pub(super) mod imp {
                     ));
                 }
             }
-            // SAFETY: reserve the second page between the key and the downward-growing stack.
-            if unsafe { libc::mprotect(raw_ptr.add(guard), guard, libc::PROT_NONE) } != 0 {
-                return Err(EnclaveError::OsCallFailed("stack guard", os_err()));
-            }
-            key.on_stack(|| fill(key.ptr.as_ptr()))?;
+            let dest = key.ptr.as_ptr();
+            fill(dest)?;
             Ok(key)
         }
     }
@@ -240,11 +171,9 @@ pub(super) mod imp {
     impl Drop for EnclaveKey {
         fn drop(&mut self) {
             let p = self.ptr.as_ptr();
-            let guard = (self.mapping_len - STACK) / 2;
-            // SAFETY: the key page and scratch suffix are writable. Skip the untouched guard.
+            // SAFETY: `p` is the live writable page of `self.mapping_len` bytes this value owns.
             unsafe {
-                std::slice::from_raw_parts_mut(p.cast::<MaybeUninit<u8>>(), guard).zeroize();
-                std::slice::from_raw_parts_mut(p.add(2 * guard).cast::<MaybeUninit<u8>>(), STACK)
+                std::slice::from_raw_parts_mut(p.cast::<MaybeUninit<u8>>(), self.mapping_len)
                     .zeroize();
             }
             std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
@@ -275,7 +204,6 @@ pub(super) mod imp {
     }
     #[cfg(test)]
     thread_local! {
-        static CIPHER: std::cell::Cell<(*const u8, usize)> = const { std::cell::Cell::new((null_mut(), 0)) };
         static RELEASED: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
         static LAST_PRE_UNMAP_ZERO: std::cell::Cell<Option<bool>> =
             const { std::cell::Cell::new(None) };
@@ -384,6 +312,10 @@ pub(super) mod imp {
                 "key bytes were written outside the locked page"
             );
             assert!(filled + ENCLAVE_KEY_BYTES <= mapped + len);
+            // SAFETY: `sysconf(_SC_PAGESIZE)` takes no pointers and is thread-safe.
+            let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+            assert_eq!(len, page, "one key locks one page");
+            assert_eq!(key.locked_bytes(), page);
             key.with_key_bytes(|bytes| {
                 assert_eq!(bytes.as_ptr() as usize, filled);
             });
@@ -440,6 +372,29 @@ pub(super) mod imp {
         #[cfg(target_os = "linux")]
         #[test]
         fn key_page_is_counted_in_vmlck() {
+            fn vm_flags(addr: usize) -> String {
+                let text = std::fs::read_to_string("/proc/self/smaps").unwrap();
+                let mut selected = false;
+                for line in text.lines() {
+                    let range = line.split_whitespace().next().unwrap_or("");
+                    if let Some((start_hex, end_hex)) = range.split_once('-') {
+                        if let (Ok(start), Ok(end)) = (
+                            usize::from_str_radix(start_hex, 16),
+                            usize::from_str_radix(end_hex, 16),
+                        ) {
+                            selected = (start..end).contains(&addr);
+                            continue;
+                        }
+                    }
+                    if !selected {
+                        continue;
+                    }
+                    if let Some(rest) = line.strip_prefix("VmFlags:") {
+                        return rest.to_string();
+                    }
+                }
+                String::new()
+            }
             let vmlck = || -> usize {
                 let s = std::fs::read_to_string("/proc/self/status").unwrap();
                 let l = s.lines().find(|l| l.starts_with("VmLck:")).unwrap();
@@ -450,6 +405,13 @@ pub(super) mod imp {
             let before = vmlck();
             let (a, b) = (gen(), gen());
             let id_b = b.key_id();
+            for key in [&a, &b] {
+                let flags = vm_flags(key.ptr.as_ptr() as usize);
+                assert!(
+                    flags.split_whitespace().any(|flag| flag == "dd"),
+                    "key page missing MADV_DONTDUMP ({flags})"
+                );
+            }
             let kb = a.locked_bytes() / 1024;
             let both = vmlck();
             assert!(both >= before + 2 * kb);

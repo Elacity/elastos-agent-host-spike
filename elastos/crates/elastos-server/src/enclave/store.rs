@@ -407,11 +407,10 @@ mod imp {
             fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))?;
             assert!(matches!(EnclaveStore::open(s.id, &dir), Err(E::UnsafeSlot(_))));
         }}
-        slot_test! { quotas_list_remove_and_locked_cipher_schedule |_root, mut s, k, p| {
+        slot_test! { quotas_list_and_remove |_root, mut s, k, p| {
             let a = Rel::parse("z/a")?;
             assert_eq!(s.cap, (MAX_ENCLAVE_FILES, MAX_ENCLAVE_TOTAL_BYTES));
             s.write_file(&k, &a, b"aaa")?;
-            let mut k = k; k.check_wipe();
             s.write_file(&k, &p, b"bbb")?;
             assert_eq!(s.list_files()?, [p.clone(), a.clone()]);
             s.remove_file(&a)?;
@@ -420,7 +419,7 @@ mod imp {
             s.cap.0 = MAX_ENCLAVE_FILES; s.cap.1 = 1; assert_eq!(s.write_file(&k, &p, b"more"), Err(Limit("total bytes".into())));
             assert_eq!(&*s.read_file(&k, &p)?, b"bbb");
         }}
-        slot_test! { cipher_slot_is_wiped_when_use_unwinds |_root, s, k, p| {
+        slot_test! { cipher_use_unwind_leaves_the_key_usable |_root, s, k, p| {
             let panicked = std::panic::catch_unwind(|| {
                 k.with_cipher(|_| {
                     let _ = std::backtrace::Backtrace::force_capture();
@@ -428,8 +427,8 @@ mod imp {
                 })
             });
             assert!(panicked.is_err());
-            let mut k = k; k.check_wipe();
-            s.write_file(&k, &p, b"after")?; assert_eq!(&*s.read_file(&k, &p)?, b"after");
+            s.write_file(&k, &p, b"after")?;
+            assert_eq!(&*s.read_file(&k, &p)?, b"after");
         }}
         slot_test! { listed_spelling_reads_the_bytes_written_for_that_path |_root, s, k, _p| {
             let upper = Rel::parse("Docs/a")?;
