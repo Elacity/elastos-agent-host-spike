@@ -159,6 +159,20 @@ impl Pump {
         Ok(())
     }
 
+    // A worker can see the whole Stop before the pipe reports flush completion.
+    pub async fn settle_stop(
+        &mut self,
+        io: &mut (impl AsyncWrite + Unpin),
+        end: Instant,
+    ) -> Result<bool> {
+        if self.pos == 0 || self.pos != self.frame.len() {
+            return Ok(false);
+        }
+        timeout_at(end, self.poll_output(io)).await??;
+        ensure!(Instant::now() < end, "late worker write");
+        Ok(self.until.is_none())
+    }
+
     pub async fn poll_output(&mut self, io: &mut (impl AsyncWrite + Unpin)) -> Result<()> {
         tokio::select! {
             biased;
@@ -280,6 +294,86 @@ mod tests {
     async fn put(io: &mut tokio::io::DuplexStream, bytes: &[u8]) {
         io.write_u32(bytes.len() as u32).await.unwrap();
         io.write_all(bytes).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cooperative_stop_waits_for_flush() -> Result<()> {
+        use std::{
+            io,
+            pin::Pin,
+            task::{Context, Poll},
+        };
+        use tokio::io::{duplex, DuplexStream, WriteHalf};
+        use tokio::sync::mpsc;
+
+        // Like a file-backed pipe, expose the bytes before reporting completion.
+        struct Writer(WriteHalf<DuplexStream>, mpsc::UnboundedReceiver<()>);
+        impl AsyncWrite for Writer {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Pin::new(&mut self.0).poll_write(cx, buf)
+            }
+            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                self.1
+                    .poll_recv(cx)
+                    .map(|ticket| ticket.ok_or(io::ErrorKind::BrokenPipe.into()))
+            }
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.0).poll_shutdown(cx)
+            }
+        }
+
+        for exit_first in [true, false] {
+            let (home, mut worker) = duplex(4096);
+            let (read, write) = tokio::io::split(home);
+            let (flush, tickets) = mpsc::unbounded_channel();
+            flush.send(())?; // Run
+            let mut io = tokio::io::join(read, Writer(write, tickets));
+            let (status, mut exit) = watch::channel(None);
+            let (run, ready, stop) = resident(false, Some(hold()));
+            let task = tokio::spawn(async move {
+                let reap = AtomicBool::new(false);
+                let mut budget = None;
+                drive(
+                    &mut io,
+                    |_| panic!("kill"),
+                    &mut exit,
+                    loaded(),
+                    run,
+                    &reap,
+                    &mut budget,
+                )
+                .await
+            });
+            let mut frame = vec![0; worker.read_u32().await? as usize];
+            worker.read_exact(&mut frame).await?;
+            let mut wire = loaded().read_bus_run(&frame, 1)?;
+            let event = Outbound::Control(Event::GuestReady);
+            put(&mut worker, &body(&mut wire, event)).await;
+            ready.await?;
+            stop.send(Instant::now()).unwrap();
+            let mut frame = vec![0; worker.read_u32().await? as usize];
+            worker.read_exact(&mut frame).await?;
+            assert!(matches!(wire.receive(&frame)?, Some(Message::Stop)));
+            let end = Outbound::Control(Event::Ended(Outcome::Stopped));
+            put(&mut worker, &body(&mut wire, end)).await;
+            worker.shutdown().await?;
+            if exit_first {
+                status.send_replace(Some(0));
+            }
+            tokio::task::yield_now().await;
+            assert!(!task.is_finished(), "Stop flush still pending");
+            flush.send(())?;
+            status.send_replace(Some(0));
+            assert_eq!(task.await??, Outcome::Stopped);
+        }
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]

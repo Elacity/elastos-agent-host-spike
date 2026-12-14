@@ -733,6 +733,9 @@ async fn cancelled_worker_writes_one_stop_and_freezes_limit_before_reap() -> Res
     Ok(())
 }
 
+// The calls-enabled fixture supplies the live counter. The same tests compile on 3e.
+pub(super) static BUS_PERMITS: std::sync::OnceLock<fn() -> usize> = std::sync::OnceLock::new();
+
 pub(super) struct BusArm {
     pub(super) hold: bool,
     pub(super) calls: tokio::sync::mpsc::Sender<elastos_common::worker_load::bus::Call>,
@@ -1030,6 +1033,7 @@ async fn bus_reservation_lasts_until_reap_on_return_and_error() -> Result<()> {
         let json = crate::runtime::tests::component_manifest_json("app");
         let _calls = arm_bus(false);
         let (run, start, _control) = request(json.as_bytes(), TestStop::Cooperate)?;
+        let bus_permits_available = BUS_PERMITS.get().expect("missing bus fixture");
         let task = tokio::spawn(super::exchange_load(
             io,
             exit,
@@ -1042,10 +1046,17 @@ async fn bus_reservation_lasts_until_reap_on_return_and_error() -> Result<()> {
         let receipt = Loaded::decode(&serde_json::to_vec(&ask)?)?;
         peer.write_all(&frame(ask)).await?;
         let _run = control_frame(&mut peer).await;
+        let check_pending = || {
+            assert_eq!(bus_permits_available(), 24 * MAX_PAYLOAD, "{case}");
+            assert!(!task.is_finished(), "finished before reap: {case}");
+        };
         if case == "fault" {
             peer.write_all(&[0xff, 0, 0, 0]).await?;
             let error = result.await?.unwrap_err();
             assert_eq!(error.to_string(), "invalid worker length");
+            assert_eq!(peer.read(&mut [0]).await?, 0);
+            tokio::task::yield_now().await;
+            check_pending();
             sender.send_replace(Some(0));
         } else {
             let mut bytes = Vec::new();
@@ -1054,13 +1065,15 @@ async fn bus_reservation_lasts_until_reap_on_return_and_error() -> Result<()> {
             peer.write_all(&bytes).await?;
             start.await?;
             peer.shutdown().await?;
+            tokio::task::yield_now().await;
+            check_pending();
             sender.send_replace(Some(0));
             assert!(matches!(result.await??, Either::Right(Outcome::Returned)));
         }
         task.await?;
         assert_bus_reservation_held();
         assert_eq!(
-            crate::worker_resident::bus_permits_available(),
+            bus_permits_available(),
             32 * MAX_PAYLOAD,
             "reservation released after reap"
         );

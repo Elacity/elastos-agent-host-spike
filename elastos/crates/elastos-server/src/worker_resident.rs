@@ -152,6 +152,9 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
             word = async { exit.wait_for(Option::is_some).await.map(|s| *s) }, if !exited => {
                 status = word?;
                 request.order.observe_process_exit();
+                if force.is_some() && !stop_sent {
+                    stop_sent = pump.settle_stop(&mut output, deadline.unwrap()).await?;
+                }
             }
             stop = &mut request.stop, if !terminal && !controlled => {
                 let at = stop.context("worker owner left")?;
@@ -245,6 +248,9 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
                     Event::GuestReady => {}
                     Event::Ended(result) => {
                         if matches!(result, Outcome::Stopped | Outcome::StopDeadline) {
+                            if force.is_some() && !stop_sent {
+                                stop_sent = pump.settle_stop(&mut output, deadline.unwrap()).await?;
+                            }
                             ensure!(stop_sent, "worker acknowledged an unwritten Stop");
                         }
                         request.order.observe_worker_end(result);
