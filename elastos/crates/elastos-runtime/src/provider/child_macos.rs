@@ -71,6 +71,43 @@ fn wait_readable(fd: i32, timeout: i32) -> Result<(), String> {
     }
 }
 
+const MODEL_TIMING_DIAGNOSTICS: &str = "ELASTOS_MODEL_TIMING_DIAGNOSTICS";
+
+fn model_timing_diagnostics_requested() -> bool {
+    std::env::var_os(MODEL_TIMING_DIAGNOSTICS).as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
+fn is_model_provider(spec: &ChildSpec<'_>) -> bool {
+    spec.engine.is_none() && spec.model.is_some()
+}
+
+fn payload_stderr(timing: bool) -> Stdio {
+    if timing {
+        Stdio::inherit()
+    } else {
+        Stdio::null()
+    }
+}
+
+// The diagnostic is the model provider's clock. An engine, and every other
+// confined child, keeps the cleared environment and a null stderr.
+fn arm_model_timing(command: &mut Command, model_provider: bool) -> Stdio {
+    let timing = model_provider && model_timing_diagnostics_requested();
+    if timing {
+        command.env(MODEL_TIMING_DIAGNOSTICS, "1");
+    }
+    payload_stderr(timing)
+}
+
+fn apply_payload_timing(command: &mut Command) {
+    let timing = model_timing_diagnostics_requested();
+    command.env_clear();
+    if timing {
+        command.env(MODEL_TIMING_DIAGNOSTICS, "1");
+    }
+    command.stderr(payload_stderr(timing));
+}
+
 pub(in crate::provider) fn macos_start(spec: ChildSpec<'_>) -> Result<Started, String> {
     let root = std::fs::OpenOptions::new()
         .read(true)
@@ -139,6 +176,7 @@ pub(in crate::provider) fn macos_start(spec: ChildSpec<'_>) -> Result<Started, S
     // cannot be replaced by the child's distinct admitted profile.
     let mut command = Command::new(&watch_binary);
     command.env_clear();
+    let timing_stderr = arm_model_timing(&mut command, is_model_provider(&spec));
     let engine_args: Vec<_> = engine.get_args().map(|arg| arg.as_bytes()).collect();
     let (owner_read, owner_write) = pipe()?;
     let (report_read, report_write) = pipe()?;
@@ -180,7 +218,7 @@ pub(in crate::provider) fn macos_start(spec: ChildSpec<'_>) -> Result<Started, S
     let mut watcher = command
         .stdin(Stdio::from(owner_read))
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(timing_stderr)
         .process_group(0)
         .spawn()
         .map_err(|error| error.to_string())?;
@@ -550,9 +588,8 @@ pub(super) fn watch() -> Result<(), String> {
         libc::close(report);
         libc::close(input);
     }
-    command
-        .args(args.iter().map(|arg| std::ffi::OsStr::from_bytes(arg)))
-        .env_clear();
+    command.args(args.iter().map(|arg| std::ffi::OsStr::from_bytes(arg)));
+    apply_payload_timing(&mut command);
     let limit = i32::try_from(os_entry::macos_maxfilesperproc()?)
         .ok()
         .filter(|limit| *limit > 4)
@@ -963,5 +1000,407 @@ mod tests {
         assert!(!status.success());
         assert_eq!(reported, 0, "failed fence reported a runnable child");
         assert!(!marker.exists(), "failed fence released the child gate");
+    }
+
+    const TIMING_PROBE_C: &str = r#"
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <sys/stat.h>
+extern char **environ;
+int main(void) {
+    struct stat st;
+    if (fstat(2, &st) != 0) {
+        return 2;
+    }
+    const char *value = getenv("ELASTOS_MODEL_TIMING_DIAGNOSTICS");
+    int count = 0;
+    char **entry = environ;
+    if (entry != 0) {
+        while (*entry != 0) {
+            count += 1;
+            entry += 1;
+        }
+    }
+    printf(
+        "probe var=%s count=%d dev=%lld ino=%llu\n",
+        value != 0 ? value : "-",
+        count,
+        (long long)st.st_dev,
+        (unsigned long long)st.st_ino
+    );
+    entry = environ;
+    if (entry != 0) {
+        while (*entry != 0) {
+            printf("probe-env %s\n", *entry);
+            entry += 1;
+        }
+    }
+    fflush(stdout);
+    return 0;
+}
+"#;
+
+    enum PayloadKind {
+        Model,
+        Engine,
+        Both,
+        Other,
+    }
+
+    fn payload_flags() -> (bool, bool, bool, bool) {
+        let fixture = super::super::tests::Fixture::new();
+        let inputs = super::super::super::model_plan::ModelInputs {
+            roots: [
+                (std::path::PathBuf::from("/model-root"), 1, 1),
+                (std::path::PathBuf::from("/model-journal"), 1, 2),
+            ],
+            sockets: Vec::new(),
+        };
+        let authority = super::super::super::engine_owner::tests::authority();
+        let engine_inputs = super::super::super::engine_plan::EngineInputs {
+            copy: std::path::PathBuf::from("/engine-copy"),
+            lib_dir: std::path::PathBuf::from("/engine-lib"),
+            weight: std::path::PathBuf::from("/engine-weight"),
+            bind_dir: std::path::PathBuf::from("/engine-bind"),
+            netns: Default::default(),
+        };
+        let staged = super::super::super::engine_plan::StagedLibraries {
+            files: Vec::new(),
+            entries: Vec::new(),
+        };
+        let weight = std::fs::File::open("/dev/null").unwrap();
+        let flag = |kind: PayloadKind| {
+            let mut spec = fixture.spec();
+            match kind {
+                PayloadKind::Model => spec.model = Some(&inputs),
+                PayloadKind::Engine => {
+                    spec.engine = Some((
+                        &authority,
+                        &engine_inputs,
+                        &staged,
+                        std::os::fd::AsFd::as_fd(&weight),
+                    ));
+                }
+                PayloadKind::Both => {
+                    spec.model = Some(&inputs);
+                    spec.engine = Some((
+                        &authority,
+                        &engine_inputs,
+                        &staged,
+                        std::os::fd::AsFd::as_fd(&weight),
+                    ));
+                }
+                PayloadKind::Other => {}
+            }
+            is_model_provider(&spec)
+        };
+        (
+            flag(PayloadKind::Model),
+            flag(PayloadKind::Engine),
+            flag(PayloadKind::Both),
+            flag(PayloadKind::Other),
+        )
+    }
+
+    fn macos_start_wires_model_timing() {
+        let source = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/provider/child_macos.rs"
+        ))
+        .unwrap();
+        let start = source
+            .find("pub(in crate::provider) fn macos_start")
+            .unwrap();
+        let end = source.find("fn inherited_sweep_limit").unwrap();
+        let body: String = source[start..end]
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect();
+        let clear = body.find("command.env_clear();").unwrap();
+        let arm = body
+            .find("arm_model_timing(&mutcommand,is_model_provider(&spec))")
+            .unwrap();
+        assert!(clear < arm);
+        assert!(body.contains(".stderr(timing_stderr)"));
+        let watch = source.find("pub(super) fn watch()").unwrap();
+        let watched: String = source[watch..]
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect();
+        assert!(watched.contains("apply_payload_timing(&mutcommand)"));
+    }
+
+    fn identity(fd: i32) -> (i64, u64) {
+        let mut info = std::mem::MaybeUninit::<libc::stat>::uninit();
+        assert_eq!(unsafe { libc::fstat(fd, info.as_mut_ptr()) }, 0);
+        let info = unsafe { info.assume_init() };
+        (info.st_dev as i64, info.st_ino)
+    }
+
+    fn read_fd(fd: i32, deadline: std::time::Instant, one_line: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 512];
+        while std::time::Instant::now() < deadline && out.len() < 65_536 {
+            if one_line && out.contains(&b'\n') {
+                break;
+            }
+            let mut poll = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let left = deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .as_millis()
+                .min(i32::MAX as u128) as i32;
+            let ready = unsafe { libc::poll(&mut poll, 1, left.max(1)) };
+            if ready < 0 {
+                let error = std::io::Error::last_os_error();
+                assert_eq!(error.kind(), std::io::ErrorKind::Interrupted, "{error}");
+                continue;
+            }
+            if ready == 0 {
+                break;
+            }
+            let count = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if count < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if count == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..count as usize]);
+        }
+        out
+    }
+
+    fn confined_probe_text(model_provider: bool, probe: &Path) -> String {
+        let (report_read, report_write) = pipe().unwrap();
+        let (output_read, output_write) = pipe().unwrap();
+        let null_in = std::fs::File::open("/dev/null").unwrap();
+        let input = high_fd(null_in.as_raw_fd()).unwrap();
+        drop(null_in);
+        let report = report_write.as_raw_fd();
+        let input_fd = input.as_raw_fd();
+        let output = output_write.as_raw_fd();
+        let args: Vec<Vec<u8>> = ["-p", "(version 1)(allow default)"]
+            .into_iter()
+            .map(|arg| arg.as_bytes().to_vec())
+            .chain(std::iter::once(probe.as_os_str().as_bytes().to_vec()))
+            .collect();
+        let watch_profile = super::super::super::macos_profile::render_watch_profile(
+            &std::env::current_exe().unwrap(),
+        )
+        .unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.env_clear();
+        let stderr = arm_model_timing(&mut command, model_provider);
+        command.env(
+            "ELASTOS_CHILD_WATCH",
+            serde_json::to_string(&(report, input_fd, output, args, watch_profile)).unwrap(),
+        );
+        configure_test_watch(&mut command);
+        unsafe {
+            command.pre_exec(move || {
+                for fd in [report, input_fd, output] {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+        struct Running {
+            child: std::process::Child,
+            armed: bool,
+        }
+        impl Drop for Running {
+            fn drop(&mut self) {
+                if self.armed {
+                    unsafe {
+                        libc::killpg(self.child.id() as i32, libc::SIGKILL);
+                    }
+                    let _ = self.child.wait();
+                }
+            }
+        }
+        let mut watcher = Running {
+            child: command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(stderr)
+                .process_group(0)
+                .spawn()
+                .unwrap(),
+            armed: true,
+        };
+        drop((report_write, output_write, input));
+        let report = read_fd(
+            report_read.as_raw_fd(),
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+            true,
+        );
+        if let Err(error) = watcher.child.stdin.as_mut().unwrap().write_all(b"1") {
+            let status = watcher.child.try_wait().unwrap();
+            watcher.armed = status.is_none();
+            panic!(
+                "gate write {error}; status {status:?}\nreport {}",
+                String::from_utf8_lossy(&report)
+            );
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let output = read_fd(output_read.as_raw_fd(), deadline, false);
+        let status = loop {
+            if let Some(status) = watcher.child.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() >= deadline {
+                panic!(
+                    "watcher hung\nreport {}\n{}",
+                    String::from_utf8_lossy(&report),
+                    String::from_utf8_lossy(&output)
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        watcher.armed = false;
+        assert!(
+            status.success(),
+            "watcher {status}\nreport {}\n{}",
+            String::from_utf8_lossy(&report),
+            String::from_utf8_lossy(&output)
+        );
+        String::from_utf8_lossy(&output).into_owned()
+    }
+
+    #[test]
+    fn timing_runtime_fixture() {
+        let Some(probe) = std::env::var_os("ELASTOS_TIMING_PROBE") else {
+            return;
+        };
+        if std::env::var_os("ELASTOS_TIMING_RUNTIME_FIXTURE").is_none() {
+            return;
+        }
+        let model_provider = std::env::var_os("ELASTOS_TIMING_MODEL_PROVIDER").as_deref()
+            == Some(std::ffi::OsStr::new("1"));
+        let (parent_dev, parent_ino) = identity(2);
+        let null = std::fs::File::open("/dev/null").unwrap();
+        let (null_dev, null_ino) = identity(null.as_raw_fd());
+        let text = confined_probe_text(model_provider, Path::new(&probe));
+        println!("PARENT dev={parent_dev} ino={parent_ino}");
+        println!("NULL dev={null_dev} ino={null_ino}");
+        print!("{text}");
+    }
+
+    fn field<'a>(line: &'a str, key: &str) -> &'a str {
+        let prefix = format!("{key}=");
+        line.split_whitespace()
+            .find_map(|part| part.strip_prefix(&prefix))
+            .unwrap_or_else(|| panic!("missing {key} in {line}"))
+    }
+
+    fn run_timing_case(value: Option<&str>, model_provider: bool, probe: &Path) -> String {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args([
+            "--exact",
+            "provider::child::macos::tests::timing_runtime_fixture",
+            "--nocapture",
+            "--quiet",
+        ]);
+        command.env("ELASTOS_TIMING_RUNTIME_FIXTURE", "1");
+        command.env("ELASTOS_TIMING_PROBE", probe);
+        command.env(
+            "ELASTOS_TIMING_MODEL_PROVIDER",
+            if model_provider { "1" } else { "0" },
+        );
+        match value {
+            Some(value) => {
+                command.env(MODEL_TIMING_DIAGNOSTICS, value);
+            }
+            None => {
+                command.env_remove(MODEL_TIMING_DIAGNOSTICS);
+            }
+        }
+        let output = command.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "timing fixture failed\n{stdout}\n{stderr}"
+        );
+        stdout.into_owned()
+    }
+
+    fn line_starting<'a>(text: &'a str, prefix: &str) -> &'a str {
+        text.lines()
+            .find(|line| line.starts_with(prefix))
+            .unwrap_or_else(|| panic!("missing {prefix} in {text}"))
+    }
+
+    #[test]
+    fn model_provider_payload_keeps_timing_diagnostics_and_inherited_stderr_only_when_set() {
+        macos_start_wires_model_timing();
+        let (model, engine, both, other) = payload_flags();
+        assert!(model);
+        assert!(!engine);
+        assert!(!both);
+        assert!(!other);
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("timing-probe.c");
+        let probe = temp.path().join("timing-probe");
+        std::fs::write(&source, TIMING_PROBE_C).unwrap();
+        let compiled = Command::new("cc")
+            .arg(&source)
+            .arg("-o")
+            .arg(&probe)
+            .output()
+            .unwrap();
+        assert!(
+            compiled.status.success(),
+            "{}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        let expect = |value: Option<&str>, model_provider: bool, timing: bool| {
+            let text = run_timing_case(value, model_provider, &probe);
+            let probe_line = line_starting(&text, "probe ");
+            let parent = line_starting(&text, "PARENT ");
+            let null = line_starting(&text, "NULL ");
+            assert_eq!(field(probe_line, "var") == "1", timing, "{text}");
+            assert_eq!(
+                field(probe_line, "count"),
+                if timing { "1" } else { "0" },
+                "{text}"
+            );
+            let probe_id = (
+                field(probe_line, "dev").parse::<i64>().unwrap(),
+                field(probe_line, "ino").parse::<u64>().unwrap(),
+            );
+            let parent_id = (
+                field(parent, "dev").parse::<i64>().unwrap(),
+                field(parent, "ino").parse::<u64>().unwrap(),
+            );
+            let null_id = (
+                field(null, "dev").parse::<i64>().unwrap(),
+                field(null, "ino").parse::<u64>().unwrap(),
+            );
+            assert_ne!(
+                parent_id, null_id,
+                "the runtime stderr is /dev/null\n{text}"
+            );
+            if timing {
+                assert_eq!(probe_id, parent_id, "{text}");
+            } else {
+                assert_eq!(probe_id, null_id, "{text}");
+            }
+        };
+        expect(Some("1"), model, true);
+        expect(Some("1"), engine, false);
+        expect(None, model, false);
+        expect(Some("0"), model, false);
     }
 }
