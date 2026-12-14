@@ -196,7 +196,11 @@ async fn main() {
         return;
     }
     init_tracing();
-    if let Err(error) = run(read_open_request, host_supported, preflight_vz_launch).await {
+    if let Err(error) = run(
+        read_open_request, host_supported, preflight_vz_launch,
+        #[cfg(test)]
+        |_| {},
+    ).await {
         emit_stderr_line(&error);
         process::exit(1);
     }
@@ -786,6 +790,7 @@ async fn run(
     read_open_request: impl FnOnce() -> Result<(Value, bool), String>,
     host_supported: fn() -> bool,
     preflight_vz_launch: impl FnOnce(&LaunchPaths, &VzTransportLaunch, bool) -> Result<(), String>,
+    #[cfg(test)] inspect_boot: impl FnOnce(&VmConfig),
 ) -> Result<(), String> {
     trace_stage("read_request", "");
     let (request, request_from_stdin) = read_open_request().map_err(unbound_launch_error)?;
@@ -902,12 +907,34 @@ async fn run(
         #[cfg(not(target_os = "linux"))]
         staged.stage_boot_files(cancelled)
     }).await.unwrap_or_else(|e| Err(e.to_string())));
+    #[cfg(test)]
+    trace_stage("build_vm_config", "");
+    let mut vm_config = VmConfig {
+        vm_id: post_effect_try!(browser_vm_id(&owner.transport)),
+        kernel_path: owner.paths.kernel_path.clone(),
+        boot_args,
+        // Attach the writable rootfs and profile only after their leases are held.
+        rootfs_path: PathBuf::new(),
+        rootfs_readonly: false,
+        mem_size_mib: owner.paths.memory_mib,
+        vcpu_count: owner.paths.vcpu_count,
+        http_port: None,
+        data_disk_path: None,
+        vsock_cid: 3,
+        network: None,
+        network_disabled: true,
+        interactive_stdio: false,
+        carrier_socket_path: None,
+        initramfs_path: owner.paths.initramfs_path.clone(),
+    };
+    #[cfg(test)]
+    inspect_boot(&vm_config);
     post_effect_try!(fs::create_dir_all(&owner.paths.state_dir));
     keep_launch_trace(&owner.paths.state_dir);
     post_effect_try!(prepare_socket_path(&owner.paths.control_socket_path));
     owner.profile_disk = Some(post_effect_try!(prepare_browser_profile_disk(&request)));
     append_browser_profile_boot_arg(
-        &mut boot_args,
+        &mut vm_config.boot_args,
         &owner
             .profile_disk
             .as_ref()
@@ -977,30 +1004,12 @@ async fn run(
     );
     trace_stage("provider_init_done", "");
 
-    #[cfg(test)]
-    trace_stage("build_vm_config", "");
-    let mut vm_config = VmConfig {
-        vm_id: post_effect_try!(browser_vm_id(&owner.transport)),
-        kernel_path: owner.paths.kernel_path.clone(),
-        boot_args,
-        rootfs_path: owner
-            .launch_rootfs
-            .as_ref()
-            .expect("Browser VZ launch rootfs owner")
-            .path
-            .clone(),
-        rootfs_readonly: false,
-        mem_size_mib: owner.paths.memory_mib,
-        vcpu_count: owner.paths.vcpu_count,
-        http_port: None,
-        data_disk_path: None,
-        vsock_cid: 3,
-        network: None,
-        network_disabled: true,
-        interactive_stdio: false,
-        carrier_socket_path: None,
-        initramfs_path: owner.paths.initramfs_path.clone(),
-    };
+    vm_config.rootfs_path = owner
+        .launch_rootfs
+        .as_ref()
+        .expect("Browser VZ launch rootfs owner")
+        .path
+        .clone();
     vm_config.data_disk_path = Some(
         owner
             .profile_disk
@@ -3044,6 +3053,8 @@ fn turn_relay_ports_absent(transport: &VzTransportLaunch) -> bool {
 
 #[derive(Default)]
 struct AcquiredLaunchPaths {
+    #[cfg(any(target_os = "linux", test))]
+    _session_lock: Option<LockFile>,
     socket_directory: bool,
     session_directory: bool,
 }
@@ -3074,9 +3085,22 @@ fn create_owned_launch_paths(
     acquired.socket_directory = true;
     fs::set_permissions(&paths.socket_dir, fs::Permissions::from_mode(0o700))
         .map_err(|err| format!("Browser VZ binding socket permissions failed: {err}"))?;
+    // Exclude a sweep between mkdir and acquiring the session's own lock.
+    #[cfg(any(target_os = "linux", test))]
+    let _creation = {
+        let root = open_session_directory(session_root).map_err(|e| e.to_string())?;
+        root.lock_shared().map_err(|e| e.to_string())?;
+        root
+    };
     fs::create_dir(&paths.session_dir)
         .map_err(|err| format!("Browser VZ session directory creation failed: {err}"))?;
     acquired.session_directory = true;
+    #[cfg(any(target_os = "linux", test))]
+    {
+        let dir = open_session_directory(&paths.session_dir).map_err(|e| e.to_string())?;
+        dir.try_lock().map_err(|e| e.to_string())?;
+        acquired._session_lock = Some(dir);
+    }
     fs::set_permissions(&paths.session_dir, fs::Permissions::from_mode(0o700))
         .map_err(|err| format!("Browser VZ session permissions failed: {err}"))?;
     let owner = json!({
@@ -3497,30 +3521,47 @@ fn prepare_launch_rootfs_overlay(paths: &LaunchPaths) -> Result<PreparedLaunchRo
     Ok(prepared)
 }
 
-/// Removes the overlays that crashed launches left in other session
-/// directories. A live launch holds its overlay's lease; a launch that ended
-/// removed its overlay before releasing the lease.
+#[cfg(any(target_os = "linux", test))]
+fn open_session_directory(path: &Path) -> std::io::Result<LockFile> {
+    OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path).map(LockFile::new)
+}
+
+/// A supervisor owns its session directory. A surviving VM can independently
+/// hold the overlay lease after its supervisor exits.
 #[cfg(any(target_os = "linux", test))]
 fn remove_stale_rootfs_overlays(session_root: &Path) {
+    let Ok(root) = open_session_directory(session_root) else { return };
+    if root.try_lock().is_err() { return; }
     let Ok(entries) = fs::read_dir(session_root) else {
         return;
     };
     for entry in entries.flatten() {
         let is_session = entry.file_name().to_string_lossy().starts_with("vz-")
             && entry.file_type().is_ok_and(|kind| kind.is_dir());
-        let overlay = entry.path().join(ROOTFS_OVERLAY_NAME);
-        if !is_session || fs::symlink_metadata(&overlay).is_err() {
-            continue;
-        }
-        let Ok(lease) = open_lifetime_lock(&disk_lifetime_lock_path(&overlay), false) else {
-            continue;
+        if !is_session { continue; }
+        let dir = entry.path();
+        let Ok(session) = open_session_directory(&dir) else { continue };
+        if session.try_lock().is_err() { continue; }
+        let overlay = dir.join(ROOTFS_OVERLAY_NAME);
+        let sidecar = disk_lifetime_lock_path(&overlay);
+        let absent = |path: &Path| {
+            matches!(path.symlink_metadata(), Err(e) if e.kind() == ErrorKind::NotFound)
         };
-        if try_lock_exclusive(&lease) == Ok(true) && fs::remove_file(&overlay).is_ok() {
-            trace_stage(
-                "stale_rootfs_overlay_removed",
-                overlay.display().to_string(),
-            );
+        if !absent(&sidecar) || !absent(&overlay) {
+            let Ok(lease) = open_lifetime_lock(&sidecar, false) else { continue };
+            if try_lock_exclusive(&lease) != Ok(true) { continue; }
+            match fs::remove_file(&overlay) {
+                Ok(()) => trace_stage("stale_rootfs_overlay_removed", overlay.display().to_string()),
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(_) => continue,
+            }
+            let _ = fs::remove_file(sidecar);
         }
+        for name in ["vmlinux", "initrd"] {
+            let _ = fs::remove_file(dir.join(name));
+        }
+        let _ = fs::remove_dir(dir);
     }
 }
 
@@ -6384,7 +6425,7 @@ mod tests {
                 // with_boot_files runs this launch in its own process.
                 assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
                 Ok(())
-            }));
+            }, |_| {}));
             let report: Value = serde_json::from_str(&result.unwrap_err()).unwrap();
             assert_eq!(report["state"], "did_not_act");
             assert_eq!(report["message"], "Browser VZ startup cancelled");
@@ -6396,11 +6437,72 @@ mod tests {
     }
 
     #[test]
+    fn boot_files_in_run_reach_vm_config_as_session_copies() {
+        with_boot_files(|_, launch| {
+            let session = LaunchPaths::from_env(&launch).unwrap().session_dir;
+            let request = || Ok((json!({"launch_request": launch}), true));
+            let mut inspected = false;
+            let inspect = |config: &VmConfig| {
+                assert_eq!(config.kernel_path, session.join("vmlinux"));
+                assert_eq!(config.initramfs_path, Some(session.join("initrd")));
+                assert_eq!(fs::read(&config.kernel_path).unwrap(), b"kernel");
+                assert_eq!(fs::read(config.initramfs_path.as_ref().unwrap()).unwrap(), b"ram");
+                inspected = true;
+            };
+            // Omit the profile to stop before starting TURN or the VM.
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let result = runtime.block_on(run(request, || true, |_, _, _| Ok(()), inspect));
+            let report: Value = serde_json::from_str(&result.unwrap_err()).unwrap();
+            assert!(inspected, "{report}");
+            assert_eq!(report["message"], "Browser profile descriptor is required");
+            assert!(!session.exists());
+        });
+    }
+
+    #[test]
+    fn boot_files_reclaim_only_abandoned_sessions() {
+        with_boot_files(|root, launch| {
+            let paths = LaunchPaths::from_env(&launch).unwrap();
+            let session = &paths.session_dir;
+            let parent = session.parent().unwrap();
+            let mut owned = AcquiredLaunchPaths::default();
+            create_owned_launch_paths(&paths, &transport_fixture('a'), &mut owned).unwrap();
+            remove_stale_rootfs_overlays(parent);
+            assert!(session.is_dir(), "live session before staging");
+            paths.clone().stage_boot_files(|| false).unwrap();
+            let empty = parent.join("vz-empty");
+            let creating = open_session_directory(parent).unwrap();
+            creating.lock_shared().unwrap();
+            fs::create_dir(&empty).unwrap();
+            remove_stale_rootfs_overlays(parent);
+            assert!(empty.is_dir(), "the creator has not locked the new directory yet");
+            drop(creating);
+            let other = parent.join("vz-partial");
+            fs::create_dir(&other).unwrap();
+            fs::write(other.join("vmlinux"), "partial").unwrap();
+            fs::write(other.join("keep"), "unrelated").unwrap();
+            std::os::unix::fs::symlink(root, parent.join("vz-link")).unwrap();
+            fs::write(root.join("initrd"), "outside").unwrap();
+            remove_stale_rootfs_overlays(parent);
+            assert_eq!(fs::read(session.join("vmlinux")).unwrap(), b"kernel");
+            assert_eq!(fs::read(session.join("initrd")).unwrap(), b"ram");
+            assert!(!empty.exists() && !other.join("vmlinux").exists());
+            assert!(other.join("keep").exists() && root.join("initrd").exists());
+
+            // Simulate supervisor death before overlay creation.
+            drop(owned);
+            remove_stale_rootfs_overlays(parent);
+            assert!(!session.exists());
+        });
+    }
+
+    #[test]
     fn boot_files_linux_reclaims_then_refuses_before_copying() {
         with_boot_files(|_, launch| {
             let paths = LaunchPaths::from_env(&launch).unwrap();
             let session = paths.session_dir.clone();
-            fs::create_dir_all(&session).unwrap();
+            let mut owned = AcquiredLaunchPaths::default();
+            create_owned_launch_paths(&paths, &transport_fixture('a'), &mut owned).unwrap();
             let stale = session.parent().unwrap().join("vz-crashed/rootfs.qcow2");
             drop(LifetimeFileLock::acquire_disk_sidecar(&stale, "crashed overlay").unwrap());
             fs::write(&stale, b"stale").unwrap();
@@ -6442,7 +6544,7 @@ mod tests {
                 let swap = |_: &LaunchPaths, _: &VzTransportLaunch, _|
                     fs::rename(root.join("replacement"), root.join(file)).map_err(|e| e.to_string());
                 let request = || Ok((json!({"launch_request":launch}), true));
-                let result = tokio::runtime::Runtime::new().unwrap().block_on(run(request, || true, swap));
+                let result = tokio::runtime::Runtime::new().unwrap().block_on(run(request, || true, swap, |_| {}));
                 let report: Value = serde_json::from_str(&result.unwrap_err()).unwrap();
                 assert_eq!(report["message"], format!("{field}: digest mismatch"));
                 assert_eq!(report["state"], "terminal_post_effect_cleanup");
@@ -8924,7 +9026,6 @@ mod tests {
         assert!(!overlay.exists());
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn a_crashed_launch_overlay_is_removed_and_a_live_one_kept() {
         let root = tempfile::tempdir().unwrap();
@@ -8944,7 +9045,13 @@ mod tests {
         let other = overlay_in("other");
         fs::write(&other, b"QFI\xfb").unwrap();
 
+        for path in [&crashed, &live, &other] {
+            fs::write(path.with_file_name("initrd"), b"ram").unwrap();
+        }
         remove_stale_rootfs_overlays(root.path());
+        assert!(!crashed.parent().unwrap().exists());
+        assert!(live.with_file_name("initrd").exists());
+        assert!(other.with_file_name("initrd").exists());
         assert!(!crashed.exists());
         assert!(live.exists());
         assert!(other.exists());

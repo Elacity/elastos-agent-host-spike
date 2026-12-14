@@ -45,18 +45,17 @@ mod browser_vm_image;
 #[cfg(windows)]
 #[path = "setup/browser_vm_image_windows.rs"]
 mod browser_vm_image;
+#[cfg(all(test, unix))]
+pub(crate) use browser_vm_image::fixture::install_signed_browser_vm_image_fixture;
 #[cfg(all(
     unix,
-    any(
-        test,
-        all(
-            feature = "browser-vm-joined-launch",
-            target_os = "macos",
-            target_arch = "aarch64"
-        )
-    )
+    feature = "browser-vm-joined-launch",
+    target_os = "macos",
+    target_arch = "aarch64"
 ))]
-pub(crate) use browser_vm_image::fixture::install_signed_browser_vm_image_fixture;
+pub(crate) use browser_vm_image::fixture::{
+    discard_process_admission_cache, install_signed_browser_vm_image_files,
+};
 #[cfg(all(test, windows))]
 pub(crate) use browser_vm_image::install_signed_browser_vm_image_fixture;
 pub(crate) use browser_vm_image::BrowserVmImageInvalid;

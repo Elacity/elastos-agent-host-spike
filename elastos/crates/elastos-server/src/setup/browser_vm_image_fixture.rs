@@ -65,7 +65,13 @@ pub(super) fn archive(files: &[(String, Vec<u8>)]) -> (Vec<u8>, PlatformInfo) {
     (bytes, info)
 }
 
+#[cfg(test)]
 pub(crate) fn install_signed_browser_vm_image_fixture(data: &Path) {
+    let (info, platform) = install_signed_browser_vm_image_files(data);
+    verify_installed(data, &info, &platform).unwrap();
+}
+
+pub(crate) fn install_signed_browser_vm_image_files(data: &Path) -> (PlatformInfo, String) {
     let rootfs = b"signed-image";
     let (archive, mut info) = archive(&fixture(rootfs));
     info.cid = Some(super::super::catalog_head_cid(&archive).unwrap());
@@ -120,5 +126,20 @@ pub(crate) fn install_signed_browser_vm_image_fixture(data: &Path) {
         )),
     );
     install_archive(data, &archive, &info, &platform).unwrap();
-    verify_installed(data, &info, &platform).unwrap();
+    (info, platform)
+}
+
+/// Drops the admission `install_archive` stored in this process.
+///
+/// The joined gateways then admit the installed files themselves.
+#[cfg(all(
+    feature = "browser-vm-joined-launch",
+    target_os = "macos",
+    target_arch = "aarch64"
+))]
+pub(crate) fn discard_process_admission_cache() {
+    super::verified_sets()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .clear();
 }

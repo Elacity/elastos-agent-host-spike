@@ -79,12 +79,38 @@ function runParser(parserBin, dataDir, raw, mode, initramfs) {
   if (!passed) throw new Error(`parser ${mode} failed\n${text}`);
 }
 
+function rejectSwappedInitramfs(supervisorBin, dataDir, raw, swapped) {
+  const result = spawnSync(supervisorBin, [], {
+    input: raw,
+    env: isolatedEnv({
+      ELASTOS_BROWSER_VM_DATA_DIR: dataDir,
+      ELASTOS_BROWSER_VM_ROOT: path.join(dataDir, "sessions"),
+      ELASTOS_BROWSER_VM_SOCKET_ROOT: path.join(dataDir, "sockets"),
+      ELASTOS_BROWSER_VM_INITRAMFS: swapped,
+    }),
+    encoding: "utf8",
+    timeout: 30000,
+  });
+  const text = `${result.stdout || ""}\n${result.stderr || ""}`;
+  const rejected = result.status !== 0
+    && text.includes("initrd_sha256")
+    && text.includes("\"state\":\"did_not_act\"")
+    && !text.includes("load_vm_start")
+    && !text.includes("start_vm_start");
+  if (!rejected) {
+    throw new Error(`production VZ supervisor did not reject the swapped initramfs\n${text}`);
+  }
+}
+
 function runLauncher() {
   const parserBin = process.argv[3];
-  const dataDir = process.argv[4];
-  const capturePath = process.argv[5];
-  if (!parserBin || !dataDir || !capturePath) {
-    throw new Error("launcher mode requires the parser, data directory, and capture path");
+  const supervisorBin = process.argv[4];
+  const dataDir = process.argv[5];
+  const capturePath = process.argv[6];
+  if (!parserBin || !supervisorBin || !dataDir || !capturePath) {
+    throw new Error(
+      "launcher mode requires the parser, VZ supervisor, data directory, and capture path",
+    );
   }
   const raw = fs.readFileSync(0, "utf8");
   fs.writeFileSync(capturePath, raw);
@@ -94,6 +120,7 @@ function runLauncher() {
   const swapped = path.join(dataDir, "initrd-swapped");
   fs.writeFileSync(swapped, "swapped-initrd");
   runParser(parserBin, dataDir, raw, "swapped", swapped);
+  rejectSwappedInitramfs(supervisorBin, dataDir, raw, swapped);
   fs.writeFileSync(`${capturePath}.ok`, "ok");
 }
 
@@ -123,13 +150,20 @@ function readLaunch() {
   return { raw: fs.readFileSync(0, "utf8"), privateStdin: true };
 }
 
-function startControl(socket, parserBin, dataDir, capturePath) {
+function startControl(socket, parserBin, supervisorBin, dataDir, capturePath) {
   const config = {
     schema: "elastos.browser.vm-control-service.config/v1",
     control_socket_path: socket,
     launcher_program: process.execPath,
-    launcher_args: [scriptPath, "--launcher", parserBin, dataDir, capturePath],
-    persistent_launcher: false,
+    launcher_args: [
+      scriptPath,
+      "--launcher",
+      parserBin,
+      supervisorBin,
+      dataDir,
+      capturePath,
+    ],
+    persistent_launcher: true,
     max_active_pages: 1,
     launch_timeout_ms: 70000,
   };
@@ -263,7 +297,7 @@ async function main() {
     fs.mkdirSync(path.join(dataDir, "sockets"), { recursive: true });
     fs.rmSync(capturePath, { force: true });
     fs.rmSync(`${capturePath}.ok`, { force: true });
-    control = startControl(socket, parserBin, dataDir, capturePath);
+    control = startControl(socket, parserBin, supervisorBin, dataDir, capturePath);
     await control.ready;
     supervisor = startSupervisor(socket, dataDir, launch, launch.privateStdin);
     const result = await supervisor.done;

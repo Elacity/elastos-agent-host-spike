@@ -571,7 +571,8 @@ async fn joined_gateway_launch_requests_async() -> super::GatewayState {
     let state = attached_state(&data).await;
     // Sign the image after any capsule rewrite so local_microvm admission
     // still matches the installed release.
-    crate::setup::install_signed_browser_vm_image_fixture(&data);
+    crate::setup::install_signed_browser_vm_image_files(&data);
+    crate::setup::discard_process_admission_cache();
     let registry = state.provider_registry.as_ref().unwrap().clone();
     registry
         .unregister_sub_provider("browser-engine")
