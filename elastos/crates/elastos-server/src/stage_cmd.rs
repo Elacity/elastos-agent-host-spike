@@ -116,6 +116,19 @@ async fn stage_bundle_observed(
     {
         return Err(BundleRefusal::ManifestInvalid("expected elastos://carrier".into()));
     }
+    if carrier {
+        let authority = provider
+            .as_ref()
+            .and_then(|item| item.surface.authority.as_ref())
+            .ok_or_else(|| {
+                BundleRefusal::ManifestInvalid("missing Carrier authority".into())
+            })?;
+        #[cfg(unix)]
+        elastos_runtime::provider::admit_carrier_rights(authority)
+            .map_err(BundleRefusal::ManifestInvalid)?;
+        #[cfg(not(unix))]
+        let _ = authority;
+    }
     let _lifecycle = crate::provider_install::lock_lifecycle(data_dir).await.map_err(|e| BundleRefusal::Store(e.to_string()))?;
     // Hold install custody across preflight and all bundle writes. A refused publisher
     // or unapprovable card leaves the first publisher's slot and signature intact.

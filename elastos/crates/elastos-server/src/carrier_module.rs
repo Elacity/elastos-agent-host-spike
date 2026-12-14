@@ -86,7 +86,7 @@ pub async fn select(data: &Path, command: CarrierCommand) -> anyhow::Result<Stri
             return error;
         }
         let message = format!("Carrier module: {error}");
-        anyhow::Error::from(ProviderError::Unavailable(message.clone())).context(message)
+        anyhow::Error::from(ProviderError::Unavailable(message))
     };
     let _lock = lock_lifecycle(data).await.map_err(&refuse)?;
     let (runtime, _scratch) = admission_runtime(data).await.map_err(&refuse)?;

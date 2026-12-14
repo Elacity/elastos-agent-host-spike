@@ -24,22 +24,19 @@ pub fn update(
     data_dir: &Path,
     change: impl FnOnce(&mut toml::Table) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    write_locked(data_dir, change, crate::auth::atomic_write)
+    write_locked(data_dir, change)
 }
 
-/// Saves a Carrier choice. The parent directory is synced before rename, so a
-/// sync failure leaves `config.toml` byte-identical.
 pub(crate) fn update_carrier_selection(
     data_dir: &Path,
     change: impl FnOnce(&mut toml::Table) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    write_locked(data_dir, change, replace_config_bytes)
+    update(data_dir, change)
 }
 
 fn write_locked(
     data_dir: &Path,
     change: impl FnOnce(&mut toml::Table) -> anyhow::Result<()>,
-    write: fn(&Path, &[u8]) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     std::fs::create_dir_all(data_dir)?;
     let mut options = std::fs::OpenOptions::new();
@@ -60,7 +57,7 @@ fn write_locked(
         text.len() as u64 <= MAX_CONFIG_BYTES,
         "config.toml exceeds size limit"
     );
-    write(&data_dir.join("config.toml"), text.as_bytes())
+    replace_config_bytes(&data_dir.join("config.toml"), text.as_bytes())
 }
 
 fn replace_config_bytes(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
@@ -70,7 +67,12 @@ fn replace_config_bytes(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     }
     #[cfg(not(unix))]
     {
-        crate::auth::atomic_write(path, bytes)
+        let _ = (path, bytes);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "unsupported on this platform",
+        )
+        .into())
     }
 }
 
@@ -97,8 +99,11 @@ fn replace_config_bytes_unix(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        sync_config_parent(path)?;
+        let parent = open_config_parent(path)?;
         std::fs::rename(&temp, path)?;
+        parent.sync_all()?;
+        #[cfg(test)]
+        note_config_parent_sync(path);
         Ok(())
     })();
     if published.is_err() {
@@ -108,12 +113,21 @@ fn replace_config_bytes_unix(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
 }
 
 #[cfg(unix)]
-fn sync_config_parent(path: &Path) -> anyhow::Result<()> {
+fn open_config_parent(path: &Path) -> anyhow::Result<std::fs::File> {
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("config path has no parent"))?;
+    let file = std::fs::File::open(parent)?;
+    anyhow::ensure!(
+        file.metadata()?.is_dir(),
+        "config parent must be a directory"
+    );
     #[cfg(test)]
     if take_config_parent_sync_failure(path) {
         anyhow::bail!("parent directory sync failed");
     }
-    crate::auth_state_files::sync_parent_directory(path)
+    Ok(file)
 }
 
 #[cfg(all(test, unix))]
@@ -133,4 +147,28 @@ fn take_config_parent_sync_failure(path: &Path) -> bool {
         *armed = None;
     }
     failed
+}
+
+#[cfg(all(test, unix))]
+static CONFIG_PARENT_SYNCS: std::sync::Mutex<Vec<(std::path::PathBuf, Vec<u8>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(all(test, unix))]
+fn note_config_parent_sync(path: &Path) {
+    let bytes = std::fs::read(path).unwrap_or_default();
+    CONFIG_PARENT_SYNCS
+        .lock()
+        .unwrap()
+        .push((path.to_path_buf(), bytes));
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn config_parent_syncs(path: &Path) -> Vec<Vec<u8>> {
+    CONFIG_PARENT_SYNCS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(seen, _)| seen.as_path() == path)
+        .map(|(_, bytes)| bytes.clone())
+        .collect()
 }

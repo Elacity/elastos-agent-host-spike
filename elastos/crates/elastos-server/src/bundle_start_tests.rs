@@ -9024,6 +9024,11 @@ async fn provider_install_stage_names_operation_count_limit() {
 }
 
 #[cfg(unix)]
+fn printed_chain(error: &anyhow::Error) -> String {
+    format!("{error:?}\n{error:#}")
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn carrier_use_preserves_config_until_readmission() -> anyhow::Result<()> {
     use crate::carrier_module::{
@@ -9070,6 +9075,11 @@ async fn carrier_use_preserves_config_until_readmission() -> anyhow::Result<()> 
         fs::write(dir.with_extension("sig.json"), signed(&cid, &publisher))?;
         let error = select(&data, Install { dir }).await.unwrap_err();
         assert!(error.to_string().contains(needle), "{name}: {error}");
+        assert!(!bundle_slot(&data, &cid.parse()?).exists(), "{name}");
+        assert!(
+            !bundle_signature_path(&data, &cid.parse()?).exists(),
+            "{name}"
+        );
         assert_eq!(fs::read(&config)?, trusted.as_bytes());
     }
     let dir = write_bundle(&home, "carrier", &full, binary, Some(&record));
@@ -9085,6 +9095,7 @@ async fn carrier_use_preserves_config_until_readmission() -> anyhow::Result<()> 
         select(&data, Use { cid: cid.clone() }).await,
         Err(refused) if matches!(refused.downcast_ref(), Some(ProviderError::Unavailable(_)))
             && !refused.to_string().contains("peer unavailable")
+            && !printed_chain(&refused).contains("peer unavailable")
     ));
     assert_eq!(fs::read(&config)?, trusted.as_bytes());
     fs::write(&signature, signed(&cid, &publisher))?;
@@ -9093,8 +9104,9 @@ async fn carrier_use_preserves_config_until_readmission() -> anyhow::Result<()> 
     let bad_use = select(&data, Use { cid: cid.clone() }).await.unwrap_err();
     assert!(
         matches!(bad_use.downcast_ref(), Some(ProviderError::Unavailable(_)))
-            && !bad_use.to_string().contains("peer unavailable"),
-        "{bad_use}"
+            && !bad_use.to_string().contains("peer unavailable")
+            && !printed_chain(&bad_use).contains("peer unavailable"),
+        "{bad_use:?}"
     );
     assert_eq!(fs::read(&config)?, bad.as_bytes());
     fs::write(&config, &trusted)?;
@@ -9109,8 +9121,9 @@ async fn carrier_use_preserves_config_until_readmission() -> anyhow::Result<()> 
     assert!(
         matches!(busy.downcast_ref(), Some(ProviderError::Unavailable(_)))
             && !busy.to_string().contains("peer unavailable")
+            && !printed_chain(&busy).contains("peer unavailable")
             && busy.to_string().contains("operation would block"),
-        "{busy}"
+        "{busy:?}"
     );
     assert_eq!(fs::read(&config)?, trusted.as_bytes());
     held.unlock()?;
@@ -9123,8 +9136,9 @@ async fn carrier_use_preserves_config_until_readmission() -> anyhow::Result<()> 
         ) && sync_refused
             .to_string()
             .contains("parent directory sync failed")
-            && !sync_refused.to_string().contains("peer unavailable"),
-        "{sync_refused}"
+            && !sync_refused.to_string().contains("peer unavailable")
+            && !printed_chain(&sync_refused).contains("peer unavailable"),
+        "{sync_refused:?}"
     );
     assert_eq!(fs::read(&config)?, trusted.as_bytes());
     let staged_tmp = fs::read_dir(&data)?.flatten().any(|entry| {
@@ -9134,7 +9148,15 @@ async fn carrier_use_preserves_config_until_readmission() -> anyhow::Result<()> 
             .starts_with(".config.toml.")
     });
     assert!(!staged_tmp, "a refused sync left a staged config file");
+    let syncs_before = crate::config_file::config_parent_syncs(&config).len();
     select(&data, Use { cid: cid.clone() }).await?;
+    let syncs = crate::config_file::config_parent_syncs(&config);
+    let saved = fs::read(&config)?;
+    assert!(
+        syncs.len() > syncs_before,
+        "parent sync did not follow rename"
+    );
+    assert_eq!(syncs.last().unwrap(), &saved);
     assert_eq!(crate::carrier_module::configured(&data)?, Some(cid.clone()));
     let registry = Arc::new(ProviderRegistry::new());
     let error = start_bundle(&home.runtime, &registry, &data, &cid)
@@ -9170,7 +9192,9 @@ async fn carrier_install_of_root_does_not_ask_for_out() {
         .await
         .unwrap_err();
     let text = error.to_string();
+    let chain = printed_chain(&error);
     assert!(!text.contains("--out"), "{text}");
     assert!(!text.contains("peer unavailable"), "{text}");
+    assert!(!chain.contains("peer unavailable"), "{chain}");
     assert!(text.contains("parent") || text.contains("name"), "{text}");
 }

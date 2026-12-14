@@ -317,4 +317,5 @@
 # Merged with main (#2023): carrier rows on top of 18197; measured 18197 -> 18205 with python3 scripts/core-size.py.
 # +92 for confined Carrier startup, bounded replies and Carrier-only IP socket rules. python3 scripts/core-size.py measured 18205 -> 18297.
 # +3 empty Carrier rights (18297 -> 18300), +9 admit_carrier_rights (18300 -> 18309), +5 to require carrier-network and bound-executable at selection (18309 -> 18314). python3 scripts/core-size.py measured 18297 -> 18314.
-18314
+# +3: a Carrier owner refusal prints its sentence without a peer-unavailable prefix. python3 scripts/core-size.py measured 18314 -> 18317.
+18317
