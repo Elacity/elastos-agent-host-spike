@@ -105,7 +105,6 @@ fn apply_payload_timing(command: &mut Command) {
     if timing {
         command.env(MODEL_TIMING_DIAGNOSTICS, "1");
     }
-    command.stderr(payload_stderr(timing));
 }
 
 pub(in crate::provider) fn macos_start(spec: ChildSpec<'_>) -> Result<Started, String> {
@@ -1003,12 +1002,23 @@ mod tests {
     }
 
     const TIMING_PROBE_C: &str = r#"
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
 #include <sys/stat.h>
 extern char **environ;
-int main(void) {
+int main(int argc, char **argv) {
+    // Keep the payload alive until macos_start has verified its executable.
+    if (argc == 2) {
+        char start;
+        if (read(0, &start, 1) != 1 || start != '1') return 3;
+        // Both profiles must refuse the fixture file outside provider storage.
+        if (open(argv[1], O_RDONLY) >= 0 || errno != EPERM) return 4;
+        const char sentinel[] = "timing-probe\n";
+        if (write(2, sentinel, sizeof sentinel - 1) != sizeof sentinel - 1) return 5;
+    }
     struct stat st;
     if (fstat(2, &st) != 0) {
         return 2;
@@ -1124,7 +1134,8 @@ int main(void) {
         assert!(clear < arm);
         assert!(body.contains(".stderr(timing_stderr)"));
         let watch = source.find("pub(super) fn watch()").unwrap();
-        let watched: String = source[watch..]
+        let (watch_body, _) = source[watch..].split_once("#[cfg(test)]").unwrap();
+        let watched: String = watch_body
             .chars()
             .filter(|ch| !ch.is_whitespace())
             .collect();
@@ -1179,7 +1190,7 @@ int main(void) {
         out
     }
 
-    fn confined_probe_text(model_provider: bool, probe: &Path) -> String {
+    fn watcher_control(model_provider: bool, probe: &Path, profile: &str) -> String {
         let (report_read, report_write) = pipe().unwrap();
         let (output_read, output_write) = pipe().unwrap();
         let null_in = std::fs::File::open("/dev/null").unwrap();
@@ -1188,7 +1199,7 @@ int main(void) {
         let report = report_write.as_raw_fd();
         let input_fd = input.as_raw_fd();
         let output = output_write.as_raw_fd();
-        let args: Vec<Vec<u8>> = ["-p", "(version 1)(allow default)"]
+        let args: Vec<Vec<u8>> = ["-p", profile]
             .into_iter()
             .map(|arg| arg.as_bytes().to_vec())
             .chain(std::iter::once(probe.as_os_str().as_bytes().to_vec()))
@@ -1278,8 +1289,8 @@ int main(void) {
         String::from_utf8_lossy(&output).into_owned()
     }
 
-    #[test]
-    fn timing_runtime_fixture() {
+    #[tokio::test]
+    async fn timing_runtime_fixture() {
         let Some(probe) = std::env::var_os("ELASTOS_TIMING_PROBE") else {
             return;
         };
@@ -1291,7 +1302,48 @@ int main(void) {
         let (parent_dev, parent_ino) = identity(2);
         let null = std::fs::File::open("/dev/null").unwrap();
         let (null_dev, null_ino) = identity(null.as_raw_fd());
-        let text = confined_probe_text(model_provider, Path::new(&probe));
+        let fixture = super::super::tests::Fixture::new();
+        let mut spec = fixture.spec();
+        let base = spec.root.path.parent().unwrap();
+        let config = super::super::super::bridge::ProviderConfig {
+            base_path: base.to_str().unwrap().into(),
+            extra: serde_json::json!({"journal_dir": base.join("providers/model-provider/journal")}),
+            ..Default::default()
+        };
+        let inputs = super::super::super::model_plan::ModelInputs::new(&config, vec![]).unwrap();
+        if model_provider {
+            spec.model = Some(&inputs);
+            spec.root = inputs.root();
+            spec.provider = RuntimeProviderId::Model;
+            spec.admitted = super::super::super::rights::admit_runtime_grant(spec.provider);
+        }
+        let probe = std::fs::canonicalize(probe).unwrap();
+        let pin = watcher_pin(&mut std::fs::File::open(&probe).unwrap()).unwrap();
+        spec.executable = CheckedExecutable::pinned(&probe, &pin)
+            .unwrap()
+            .with_home_data_dir(base);
+        let outside = base.join("outside");
+        assert_eq!(std::fs::read(&outside).unwrap(), b"outside");
+        spec.args = vec![CString::new(outside.as_os_str().as_bytes()).unwrap()];
+        let Started {
+            launched, owner, ..
+        } = macos_start(spec).unwrap();
+        let mut watcher =
+            ForkChild::start_with_guard(launched.pid, (launched.prepared, owner)).unwrap();
+        std::fs::File::from(launched.to_child)
+            .write_all(b"1")
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let output = read_fd(launched.from_child.as_raw_fd(), deadline, false);
+        let status = tokio::time::timeout_at(deadline.into(), watcher.status_mut())
+            .await
+            .unwrap()
+            .unwrap();
+        watcher.mark_reaped();
+        assert_eq!(status, 0, "probe wait status");
+        let text = String::from_utf8(output).unwrap();
+        let profile = inputs.render(&probe).unwrap();
+        assert_eq!(text, watcher_control(model_provider, &probe, &profile));
         println!("PARENT dev={parent_dev} ino={parent_ino}");
         println!("NULL dev={null_dev} ino={null_ino}");
         print!("{text}");
@@ -1326,12 +1378,23 @@ int main(void) {
                 command.env_remove(MODEL_TIMING_DIAGNOSTICS);
             }
         }
+        let log = tempfile::NamedTempFile::new().unwrap();
+        command.stderr(log.reopen().unwrap());
         let output = command.output().unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = std::fs::read_to_string(log.path()).unwrap();
         assert!(
             output.status.success(),
             "timing fixture failed\n{stdout}\n{stderr}"
+        );
+        let sentinels = stderr
+            .lines()
+            .filter(|line| *line == "timing-probe")
+            .count();
+        assert_eq!(
+            sentinels,
+            usize::from(model_provider && value == Some("1")),
+            "{stderr}"
         );
         stdout.into_owned()
     }
