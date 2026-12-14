@@ -261,6 +261,11 @@ async fn close_worker(
 #[path = "worker_load_home_tests.rs"]
 mod tests;
 
+#[cfg(test)]
+pub(crate) fn note_bus_budget(kind: u8, before: usize, now: usize) {
+    tests::note_bus_budget(kind, before, now);
+}
+
 // The isolated test collects both logs after completion, on another thread.
 cfg_host_test! {
     static REAPED: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());

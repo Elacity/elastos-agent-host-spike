@@ -338,6 +338,8 @@ pub use elastos_common::worker_load::Loaded as LoadReceipt;
 #[cfg(unix)]
 #[path = "worker_load_home.rs"]
 mod worker_load_home;
+#[cfg(all(test, unix))]
+pub(crate) use worker_load_home::note_bus_budget;
 #[cfg(not(unix))]
 mod worker_load_home {
     pub(super) async fn load(_: super::PathBuf, _: Vec<u8>) -> anyhow::Result<super::LoadReceipt> {

@@ -13,6 +13,11 @@ use std::{collections::VecDeque, panic::AssertUnwindSafe, sync::Arc};
 use tokio::sync::{Semaphore, SemaphorePermit};
 
 pub(crate) type Endpoint = Arc<dyn Fn(Call) -> BoxFuture<'static, Result<Reply>> + Send + Sync>;
+
+#[cfg(test)]
+pub(super) fn permits_available() -> usize {
+    BYTES.available_permits()
+}
 type Answer = (u64, Reply);
 static BYTES: Semaphore = Semaphore::const_new(32 * MAX_PAYLOAD);
 
@@ -35,6 +40,8 @@ impl Pump {
         let mut frame = Vec::new();
         // Reserve four call/completion slots, assembly, serialization and
         // two MiB for the framed output. Lifecycle controls need no permits.
+        #[cfg(test)]
+        let budget_before = BYTES.available_permits();
         let mut space = None;
         let wire = if endpoint.is_some() {
             space = Some(BYTES.try_acquire_many((8 * MAX_PAYLOAD) as u32)?);
@@ -42,6 +49,10 @@ impl Pump {
         } else {
             Either::Left(loaded.write_run(&mut frame, chunks, &request.manifest)?)
         };
+        #[cfg(test)]
+        if space.is_some() {
+            crate::runtime::note_bus_budget(0, budget_before, BYTES.available_permits());
+        }
         Ok(Self {
             wire,
             endpoint,

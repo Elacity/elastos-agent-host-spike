@@ -365,15 +365,16 @@ impl crate::runtime::tests::ResidentFixture<'_> {
                     .await
                     .map_err(|e| ElastosError::Compute(e.to_string()))?;
                 child.set(pid).expect("only one child per handle");
-                let run = Resident {
-                    bus: None,
-                    manifest,
-                    ready,
-                    stop,
-                    order,
-                    mode: TestStop::LoseWorker,
-                    run_sent: None,
-                };
+                // request() is the constructor slice 3e already has. The bus
+                // field stays inside that constructor.
+                let encoded = serde_json::to_vec(&manifest)
+                    .map_err(|err| ElastosError::Compute(err.to_string()))?;
+                let (mut run, _, _) = request(&encoded, TestStop::LoseWorker)
+                    .map_err(|err| ElastosError::Compute(err.to_string()))?;
+                run.manifest = manifest;
+                run.ready = ready;
+                run.stop = stop;
+                run.order = order;
                 let (done, result) = oneshot::channel();
                 super::exchange_load(io, fork.exit_watch(), bytes, Some(run), done, move |_| {
                     fork.signal_kill()
@@ -745,6 +746,63 @@ pub(super) fn take_bus_arm() -> Option<BusArm> {
     BUS_ARM.with(|slot| slot.borrow_mut().take())
 }
 
+#[derive(Clone, Copy)]
+struct BusBudget {
+    before: usize,
+    held: usize,
+    reap: usize,
+    seen: u8,
+}
+
+std::thread_local! {
+    static BUS_BUDGET: std::cell::Cell<BusBudget> = const {
+        std::cell::Cell::new(BusBudget {
+            before: 0,
+            held: 0,
+            reap: 0,
+            seen: 0,
+        })
+    };
+}
+
+pub(super) fn note_bus_budget(kind: u8, before: usize, now: usize) {
+    BUS_BUDGET.with(|slot| {
+        let mut note = slot.get();
+        match kind {
+            0 => {
+                note = BusBudget {
+                    before,
+                    held: now,
+                    reap: 0,
+                    seen: 1,
+                }
+            }
+            1 => {
+                note.reap = now;
+                note.seen |= 2;
+            }
+            _ => {
+                note = BusBudget {
+                    before: 0,
+                    held: 0,
+                    reap: 0,
+                    seen: 0,
+                }
+            }
+        }
+        slot.set(note);
+    });
+}
+
+fn assert_bus_reservation_held() {
+    let note = BUS_BUDGET.with(|slot| slot.get());
+    let reserved = 8 * elastos_common::worker_load::bus::MAX_PAYLOAD;
+    assert_eq!(note.seen, 3, "reservation was not observed through reap");
+    assert!(note.before >= note.held, "budget grew during acquire");
+    assert_eq!(note.before - note.held, reserved, "bus reservation");
+    assert_eq!(note.reap, note.held, "reservation dropped before reap");
+}
+
 fn arm_bus(hold: bool) -> tokio::sync::mpsc::Receiver<elastos_common::worker_load::bus::Call> {
     let (calls, rx) = tokio::sync::mpsc::channel(8);
     BUS_ARM.with(|slot| *slot.borrow_mut() = Some(BusArm { hold, calls }));
@@ -753,21 +811,33 @@ fn arm_bus(hold: bool) -> tokio::sync::mpsc::Receiver<elastos_common::worker_loa
 
 #[tokio::test(start_paused = true)]
 async fn bus_stop_overtakes_held_reply() -> Result<()> {
+    if !crate::binaries::run_isolated(
+        "runtime::worker_load_home::tests::bus_stop_overtakes_held_reply",
+    ) {
+        return Ok(());
+    }
     use elastos_common::worker_load::Event::{Ended, GuestReady};
-    let cases = "answer held before unwritten partial timeout exit stream";
+    let cases = "answer held before unwritten partial drained timeout exit stream split";
     for case in cases.split_whitespace() {
+        note_bus_budget(2, 0, 0);
         let before = matches!(case, "before" | "unwritten");
-        let small = before || matches!(case, "partial" | "timeout");
+        let small = before || matches!(case, "partial" | "drained" | "timeout");
         let (io, mut peer) = duplex(if small { 1 } else { 4096 });
         let (sender, exit) = watch::channel(None);
         let (done, mut result) = oneshot::channel();
         let json = crate::runtime::tests::component_manifest_json("app");
         let mut calls = arm_bus(case == "held");
         let (mut run, start, control) = request(json.as_bytes(), TestStop::Cooperate)?;
+        // Slice 3e never takes the arm. Reading it here keeps this file
+        // warning-clean there, and Home then answers no call.
+        if let Some(BusArm { hold, calls: armed }) = take_bus_arm() {
+            let _kept = (hold, armed.is_closed());
+        }
         if case == "stream" {
             run.manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
         }
-        let expect_kill = matches!(case, "partial" | "timeout");
+        let order = run.order.clone();
+        let expect_kill = matches!(case, "partial" | "drained" | "timeout");
         let (signal, mut killed) = tokio::sync::mpsc::unbounded_channel();
         let driver = super::exchange_load(io, exit, vec![42], Some(run), done, move |_| {
             assert!(expect_kill, "kill is only for a partial write");
@@ -792,6 +862,33 @@ async fn bus_stop_overtakes_held_reply() -> Result<()> {
         ask["size"] = json!(payload.len());
         ask["chunk"] = json!(STANDARD.encode(payload));
         let count = if case == "stream" { 32 } else { 1 };
+        if case == "split" {
+            ask["seq"] = json!(3);
+            ask["id"] = json!(1);
+            let framed = frame(ask);
+            peer.write_all(&framed[..2]).await?;
+            tokio::task::yield_now().await;
+            control.send(Instant::now()).unwrap();
+            tokio::task::yield_now().await;
+            peer.write_all(&framed[2..]).await?;
+            tokio::task::yield_now().await;
+            let dispatched = tokio::time::timeout(Duration::from_secs(1), calls.recv()).await;
+            assert!(
+                dispatched
+                    .expect("dispatch stayed open after Stop")
+                    .is_none(),
+                "dispatch after Stop"
+            );
+            receipt.check_stop(&control_frame(&mut peer).await, 1)?;
+            bytes.clear();
+            receipt.write_event(&mut bytes, 4, Ended(Outcome::Stopped))?;
+            peer.write_all(&bytes).await?;
+            peer.shutdown().await?;
+            sender.send_replace(Some(0));
+            assert!(matches!(result.await??, Either::Right(Outcome::Stopped)));
+            task.await?;
+            continue;
+        }
         let stopping = before || case == "held";
         let outcome = if stopping {
             Outcome::Stopped
@@ -820,17 +917,35 @@ async fn bus_stop_overtakes_held_reply() -> Result<()> {
                 calls.recv().await.unwrap();
                 tokio::time::sleep(Duration::from_secs(4)).await;
             }
-            if matches!(case, "partial" | "timeout") {
-                if case == "partial" {
-                    control.send(Instant::now()).unwrap();
-                } else {
+            if matches!(case, "partial" | "drained" | "timeout") {
+                if case == "timeout" {
                     assert_eq!(peer.read_u8().await?, 0);
                     tokio::time::sleep(Duration::from_secs(1)).await;
+                } else {
+                    control.send(Instant::now()).unwrap();
                 }
                 tokio::task::yield_now().await;
                 assert!(killed.try_recv().is_ok());
                 assert!(result.try_recv().is_err());
                 assert!(!task.is_finished());
+                assert_bus_reservation_held();
+                if case == "drained" {
+                    bytes.clear();
+                    receipt.write_event(&mut bytes, 4, Ended(Outcome::Limited))?;
+                    sender.send_replace(Some(libc::SIGKILL));
+                    peer.write_all(&bytes).await?;
+                    peer.shutdown().await?;
+                    assert!(matches!(result.await??, Either::Right(Outcome::Stopped)));
+                    assert!(
+                        order.ended_by_runtime_limit(),
+                        "Limited drained after partial Stop"
+                    );
+                    task.await?;
+                    let mut tail = Vec::new();
+                    peer.read_to_end(&mut tail).await?;
+                    assert_eq!(tail, [0], "spliced Stop");
+                    continue;
+                }
                 let (message, seconds) = if case == "timeout" {
                     sender.send_replace(Some(0));
                     ("expired worker write", 5)

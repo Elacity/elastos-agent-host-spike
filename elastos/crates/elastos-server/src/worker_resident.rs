@@ -115,6 +115,8 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
         if wake.is_some_and(|t| Instant::now() >= t) {
             if pump.holds_budget() && wake != grace {
                 reap_bound.store(true, Ordering::Relaxed);
+                #[cfg(test)]
+                crate::runtime::note_bus_budget(1, 0, bus::permits_available());
                 let expired = pump.until.is_some_and(|until| Some(until) == wake);
                 let bound = Instant::now() + 2 * SECOND;
                 let joined = input.unsplit(output);
@@ -161,10 +163,23 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
                 let grace = at + SECOND;
                 force = Some(grace);
                 if !pump.stop()? {
+                    // The reply already occupies the pipe. Kill, then drain
+                    // status and any Ended flushed before the signal.
                     reap_bound.store(true, Ordering::Relaxed);
-                    let joined = input.unsplit(output);
-                    reap_for(joined, &signal_kill, exit, &request.order, end).await?;
-                    anyhow::bail!("interrupted worker write");
+                    #[cfg(test)]
+                    crate::runtime::note_bus_budget(1, 0, bus::permits_available());
+                    pump.close();
+                    request.order.observe_process_exit();
+                    signal_kill(input.unsplit(output));
+                    (input, output) = tokio::io::split(&mut *io);
+                    let word = timeout_at(end, exit.wait_for(Option::is_some)).await;
+                    ensure!(
+                        word.is_ok() && Instant::now() < end,
+                        "unconfirmed worker stop"
+                    );
+                    status = *(word??);
+                    escalated = true;
+                    continue;
                 }
                 cfg_host_test! {
                 if request.mode == TestStop::Stall {
