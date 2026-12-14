@@ -1084,7 +1084,7 @@ async fn admit_stored_bundle(
         .trust()
         .map_err(|error| release_refusal(name, &error))?;
     close_release(
-        (record.bundle_cid.as_str(), name, &manifest),
+        (&format!("record:{0}", record.bundle_cid), name, &manifest),
         &dependency_trust,
         budget,
         store,
@@ -1170,6 +1170,15 @@ pub(crate) async fn admit_pinned_closure(
         store,
     )
     .await
+}
+
+fn explicit_cid_differs(name: &str, explicit: &str, signed: &str) -> BundleRefusal {
+    BundleRefusal::Walk {
+        code: "bundle_requirement_mismatch",
+        detail: format!(
+            "{name}: the explicit CID {explicit} differs from the signed release CID {signed}"
+        ),
+    }
 }
 
 /// Validate a provider's manifest before judging its pins, preserving the
@@ -1464,6 +1473,8 @@ async fn close_release(
     destination: &Path,
 ) -> Result<(), BundleRefusal> {
     let (root_pin, root_name, manifest) = root;
+    let record_explicit = root_pin.starts_with("record:");
+    let root_pin = root_pin.strip_prefix("record:").unwrap_or(root_pin);
     // A release back-edge names the same archive pin as its root; it must
     // revisit the stored edges, not fetch and walk the root a second time.
     let release_root = match release {
@@ -1523,13 +1534,27 @@ async fn close_release(
                     }
                     return requirement_pins(&manifest, release, true);
                 }
+                if record_explicit {
+                    if let (Some(expected), RequirementRelease::Pins(pins)) =
+                        (closed.bundle_cid.as_deref(), release)
+                    {
+                        let signed = pins
+                            .record(&row)
+                            .map_err(|error| release_refusal(&name, &error))?
+                            .bundle_cid
+                            .clone();
+                        if expected != signed {
+                            return Err(explicit_cid_differs(&name, expected, &signed));
+                        }
+                    }
+                }
                 let walked = session
                     .open(&row, *budget)
                     .await
                     .map_err(|error| release_refusal(&name, &error))?;
                 if let Some(expected) = closed.bundle_cid {
                     let computed = walked.bundle.cid().to_string();
-                    if computed != expected {
+                    if !record_explicit && computed != expected {
                         return Err(BundleRefusal::CidMismatch {
                             asked: expected,
                             computed,
@@ -2281,7 +2306,7 @@ fn manifest_edges(
     match release {
         ManifestRelease::Standalone(_) => Ok(parsed.to_vec()),
         #[cfg(unix)]
-        ManifestRelease::Member(pins) => release_member_edges(manifest, kind, pins),
+        ManifestRelease::Member(pins) => release_member_edges(manifest, kind, parsed, pins),
         #[cfg(unix)]
         ManifestRelease::PriorProvider => Ok(parsed.to_vec()),
     }
@@ -2291,6 +2316,7 @@ fn manifest_edges(
 fn release_member_edges(
     manifest: &CapsuleManifest,
     kind: BundleKind,
+    parsed: &[(String, String)],
     pins: &crate::capsule_record::ReleasePins,
 ) -> Result<Vec<(String, String)>, BundleRefusal> {
     let external = manifest
@@ -2318,6 +2344,15 @@ fn release_member_edges(
         let record = pins
             .record(&row)
             .map_err(|error| release_refusal(&requirement.name, &error))?;
+        if let Some(explicit_cid) = parsed.iter().find_map(|(pin_name, cid)| {
+            (pin_name == &requirement.name && cid != &record.bundle_cid).then_some(cid.as_str())
+        }) {
+            return Err(explicit_cid_differs(
+                &requirement.name,
+                explicit_cid,
+                &record.bundle_cid,
+            ));
+        }
         edges.push((requirement.name.clone(), record.bundle_cid.clone()));
     }
     Ok(edges)

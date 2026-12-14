@@ -1237,21 +1237,24 @@ pub(crate) async fn start_approved_provider_bundle_within(
     let walked = bundle_admission::walk_folder(&slot, budget)?;
     anyhow::ensure!(walked.bundle.cid() == cid, "provider_bundle_cid_mismatch");
     let trust = runtime.signature_verifier().await;
+    // One detached signature. Admission, approval, and the running provider
+    // share this acceptance. A signed release resolves name-only dependencies
+    // from its records. A Home with no release keeps the store's CID pins.
+    let signed = bundle_admission::signed_bundle(
+        &bundle_admission::bundle_signature_path(data_dir, &cid),
+        &walked.bundle,
+        &trust,
+    )?;
     #[cfg(unix)]
-    let (admitted, signer_did) = {
+    let admitted = {
         let pins = crate::setup::installed_launch_release_pins(data_dir)
             .map_err(bundle_admission::stage_release_refusal)?;
-        let signed = bundle_admission::signed_bundle(
-            &bundle_admission::bundle_signature_path(data_dir, &cid),
-            &walked.bundle,
-            &trust,
-        )?;
-        // A signed program is the wrong kind for this start. That refusal
-        // stands before dependency closure, including a pin the store lacks.
-        if walked.bundle.manifest_role() != "provider" {
+        // A release binds the root and signer before reporting its kind.
+        // A standalone program is refused before opening its dependencies.
+        if pins.is_none() && walked.bundle.manifest_role() != "provider" {
             return Err(ProviderBundleKindMismatch.into());
         }
-        let folder = bundle_admission::admit_capsule(
+        bundle_admission::admit_capsule(
             bundle_admission::CapsuleSource::Supplied(&signed),
             bundle_admission::AdmissionPolicy::Store {
                 trust: &trust,
@@ -1260,24 +1263,17 @@ pub(crate) async fn start_approved_provider_bundle_within(
             bundle_admission::budget_after(budget, &walked.report),
             data_dir,
         )
-        .await?;
-        let admitted = folder
-            .provider
-            .filter(|provider| provider.kind == BundleKind::Provider)
-            .ok_or(ProviderBundleKindMismatch)?;
-        (admitted, signed.accepted().signer_did.clone())
+        .await?
+        .provider
+        .ok_or(ProviderBundleKindMismatch)?
     };
     #[cfg(not(unix))]
-    let (admitted, signer_did) = {
-        let accepted = bundle_admission::check_bundle_signature(
-            &bundle_admission::bundle_signature_path(data_dir, &cid),
-            &cid,
-            &trust,
-        )?;
-        let admitted = bundle_admission::admit_bundle_manifest(&walked.bundle)?;
-        if admitted.kind != BundleKind::Provider {
-            return Err(ProviderBundleKindMismatch.into());
-        }
+    let admitted = bundle_admission::admit_bundle_manifest(&walked.bundle)?;
+    if admitted.kind != BundleKind::Provider {
+        return Err(ProviderBundleKindMismatch.into());
+    }
+    #[cfg(not(unix))]
+    {
         let manifest_bytes = walked
             .bundle
             .entry(MANIFEST_FILE)
@@ -1291,11 +1287,11 @@ pub(crate) async fn start_approved_provider_bundle_within(
             data_dir,
         )
         .await?;
-        (admitted, accepted.signer_did)
-    };
+    }
     drop(trust);
     let cid = cid.to_string();
-    let expected = install_request_from_surface(&cid, &signer_did, &admitted.surface)?;
+    let expected =
+        install_request_from_surface(&cid, &signed.accepted().signer_did, &admitted.surface)?;
     let scheme = expected.scheme.clone();
     let authority = admitted
         .surface
@@ -1387,7 +1383,7 @@ pub(crate) async fn start_approved_provider_bundle_within(
         scheme,
         RunningBundleProvider {
             cid,
-            publisher_did: signer_did,
+            publisher_did: signed.accepted().signer_did.clone(),
             launch_id,
             owner,
             bridge,
@@ -2192,6 +2188,12 @@ mod startup_wiring_tests {
             include_str!("provider_install.rs"),
             "pub(crate) async fn start_approved_provider_bundle_within(",
         );
+        let cid = body.find("provider_bundle_cid_mismatch").expect("slot CID");
+        let signed = body.find("signed_bundle(").expect("signature");
+        assert_eq!(body.matches("signed_bundle(").count(), 1);
+        assert!(!body.contains("check_bundle_signature("));
+        let launch = body.find("installed_launch_release_pins(").expect("launch");
+        assert!(!body.contains("installed_stage_release_pins("));
         let kind = body.find("manifest_role()").expect("kind");
         let unix_closure = body.find("admit_capsule(").expect("unix closure");
         let pinned_closure = body
@@ -2206,7 +2208,10 @@ mod startup_wiring_tests {
         let claim = body.find("claim_scheme_before_spawn(").expect("claim");
         let spawn = body.find("spawn_confined(").expect("spawn");
         assert!(
-            kind < unix_closure
+            cid < signed
+                && signed < launch
+                && launch < kind
+                && kind < unix_closure
                 && unix_closure < pinned_closure
                 && pinned_closure < unlock_trust
                 && unlock_trust < digest

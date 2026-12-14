@@ -6,6 +6,11 @@ use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::process::Stdio;
 
+/// Serializes tests that set `ELASTOS_UPDATE_GENERATION`. The variable is
+/// process-wide, and the heavy-test gate runs two tests at once.
+pub(crate) static UPDATE_GENERATION_LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
+
 pub(super) fn signed_closure_fixture(
     archives: &[(String, Vec<u8>)],
     provider_names: &[&str],
@@ -5564,8 +5569,10 @@ async fn stored_stage_refuses_a_foreign_root_and_other_signer() {
 async fn stored_stage_admits_a_passive_explicit_cid() {
     let dep = pack_manifest(&closure_manifest("dep", &[]), &[("payload.bin", b"dep")]);
     let unpacked_dep = bundle_cid_of(&dep);
+    let signed_record = recorded_member_cid("dep", &dep);
+    assert_ne!(signed_record, unpacked_dep);
     let edge = pack_manifest(
-        &explicit_requirement("edge", "dep", &unpacked_dep),
+        &explicit_requirement("edge", "dep", &signed_record),
         &[("payload.bin", b"page")],
     );
     let (home, admission, _) = signed_closure_with_seed(
@@ -5581,7 +5588,7 @@ async fn stored_stage_admits_a_passive_explicit_cid() {
         .unwrap()
         .bundle_cid
         .clone();
-    assert_ne!(signed_dep, unpacked_dep);
+    assert_eq!(signed_dep, signed_record);
     let resolved = pins.resolve("edge", false).unwrap();
     let row = admission.row("edge", resolved.info()).unwrap();
     let record = pins.record(&row).unwrap();
@@ -5606,6 +5613,8 @@ async fn stored_stage_admits_a_passive_explicit_cid() {
 async fn stored_stage_admits_a_provider_explicit_cid() {
     let dep = pack_manifest(&closure_manifest("dep", &[]), &[("payload.bin", b"dep")]);
     let unpacked_dep = bundle_cid_of(&dep);
+    let signed_record = recorded_member_cid("dep", &dep);
+    assert_ne!(signed_record, unpacked_dep);
     let mut manifest = serde_json::json!({
         "schema": "elastos.capsule/v1",
         "name": "edge",
@@ -5630,7 +5639,7 @@ async fn stored_stage_admits_a_provider_explicit_cid() {
     manifest["requires"] = serde_json::json!([{
         "name": "dep",
         "kind": "capsule",
-        "cid": unpacked_dep
+        "cid": signed_record
     }]);
     let edge = pack_manifest(&manifest, &[("payload.bin", b"provider")]);
     let (home, admission, _) = signed_closure_with_seed(
@@ -5646,7 +5655,7 @@ async fn stored_stage_admits_a_provider_explicit_cid() {
         .unwrap()
         .bundle_cid
         .clone();
-    assert_ne!(signed_dep, unpacked_dep);
+    assert_eq!(signed_dep, signed_record);
     let resolved = pins.resolve("edge", false).unwrap();
     let row = admission.row("edge", resolved.info()).unwrap();
     let record = pins.record(&row).unwrap();
@@ -5742,12 +5751,12 @@ async fn stored_stage_refuses_a_different_explicit_cid() {
         crate::stage_cmd::stage_bundle(&runtime, &home.data, source.path(), &signature).await;
     assert!(error.is_err(), "explicit cid staged");
     let error = error.unwrap_err();
-    assert_eq!(error.code(), "bundle_cid_mismatch", "{error}");
+    assert_eq!(error.code(), "bundle_requirement_mismatch", "{error}");
     let text = error.to_string();
-    assert!(text.contains("holds files"), "{text}");
+    assert!(!text.contains("holds files"), "{text}");
     assert!(text.contains(&decoy_cid), "{text}");
-    assert!(text.contains(&unpacked_dep), "{text}");
-    assert!(!text.contains(&signed_dep_cid), "{text}");
+    assert!(text.contains(&signed_dep_cid), "{text}");
+    assert!(!text.contains(&unpacked_dep), "{text}");
     assert!(!text.contains("called"), "{text}");
     assert_eq!(fs::read(slot.join("payload.bin")).unwrap(), before);
     assert!(crate::provider_install::pending(&home.data)
@@ -5812,12 +5821,12 @@ async fn stored_stage_refuses_a_passive_explicit_cid() {
         crate::stage_cmd::stage_bundle(&runtime, &home.data, source.path(), &signature).await;
     assert!(error.is_err(), "passive explicit cid staged");
     let error = error.unwrap_err();
-    assert_eq!(error.code(), "bundle_cid_mismatch", "{error}");
+    assert_eq!(error.code(), "bundle_requirement_mismatch", "{error}");
     let text = error.to_string();
-    assert!(text.contains("holds files"), "{text}");
+    assert!(!text.contains("holds files"), "{text}");
     assert!(text.contains(&decoy_cid), "{text}");
-    assert!(text.contains(&unpacked_dep), "{text}");
-    assert!(!text.contains(&signed_dep), "{text}");
+    assert!(text.contains(&signed_dep), "{text}");
+    assert!(!text.contains(&unpacked_dep), "{text}");
     assert!(!text.contains("called"), "{text}");
     assert_eq!(fs::read(slot.join("payload.bin")).unwrap(), before);
 }
@@ -6113,6 +6122,94 @@ fn compile_stdio_probe(dir: &Path) -> Vec<u8> {
     fs::read(target).unwrap()
 }
 
+fn recorded_member_cid(name: &str, archive: &[u8]) -> String {
+    let (_home, admission, _) = signed_closure_with_seed(
+        &[(name.to_owned(), archive.to_vec())],
+        &[],
+        &[],
+        Some([71; 32]),
+    );
+    let pins = admission.pins.as_ref().unwrap();
+    pins.record(&pins.resolve(name, false).unwrap())
+        .unwrap()
+        .bundle_cid
+        .clone()
+}
+fn sign_slot(data: &Path, dir: &Path, key: &ed25519_dalek::SigningKey) -> String {
+    let cid = crate::stage_cmd::bundle_cid(dir).unwrap();
+    let parsed: elastos_bundle_identity::LabCid = cid.parse().unwrap();
+    copy_dir_recursive(dir, &crate::bundle_admission::bundle_slot(data, &parsed)).unwrap();
+    fs::write(
+        crate::bundle_admission::bundle_signature_path(data, &parsed),
+        crate::bundle_admission::tests::signed(&cid, key),
+    )
+    .unwrap();
+    cid
+}
+async fn start_text(data: &Path, cid: &str, extra: &[&ed25519_dalek::SigningKey]) -> String {
+    if let Some(key) = extra.first() {
+        let path = data.join("config.toml");
+        let encoded = hex::encode(key.verifying_key().to_bytes());
+        let text = fs::read_to_string(&path).unwrap_or_else(|_| "trusted_keys = []\n".into());
+        let text = text.replace(
+            "trusted_keys = [",
+            &format!("trusted_keys = [\"{encoded}\", "),
+        );
+        fs::write(&path, text).unwrap();
+    }
+    let (runtime, _hold) = runtime_on(data, extra).await;
+    let registry = std::sync::Arc::new(elastos_runtime::provider::ProviderRegistry::new());
+    match crate::provider_install::start_approved_provider_bundle(&runtime, &registry, data, cid)
+        .await
+    {
+        Ok(_) => "started".into(),
+        Err(error) => format!("{error:#}"),
+    }
+}
+struct RestoreGeneration(Option<std::ffi::OsString>);
+impl Drop for RestoreGeneration {
+    fn drop(&mut self) {
+        match self.0.take() {
+            Some(value) => std::env::set_var("ELASTOS_UPDATE_GENERATION", value),
+            None => std::env::remove_var("ELASTOS_UPDATE_GENERATION"),
+        }
+    }
+}
+
+fn claim_installed_restart(data: &Path, binary: &Path) -> String {
+    use crate::install_transaction::{InstallTransaction, ReleaseFile, RestartPlan};
+    let read = |path: &Path| fs::read(path).unwrap();
+    let head = elastos_common::localhost::installation_release_head_path(data);
+    let manifest = elastos_common::localhost::installation_release_manifest_path(data);
+    let files = [
+        (ReleaseFile::RuntimeBinary, read(binary)),
+        (ReleaseFile::Components, read(&data.join("components.json"))),
+        (ReleaseFile::Sources, read(&data.join("sources.json"))),
+        (ReleaseFile::ReleaseHead, read(&head)),
+        (ReleaseFile::ReleaseManifest, read(&manifest)),
+    ];
+    let borrowed: Vec<_> = files
+        .iter()
+        .map(|(id, bytes)| (*id, bytes.as_slice()))
+        .collect();
+    let writer = InstallTransaction::acquire(data, binary).unwrap();
+    writer.prepare(&borrowed).unwrap();
+    writer
+        .prepare_restart(RestartPlan {
+            request_id: "c".repeat(32),
+            controller_sha256: "a".repeat(64),
+            launch_plan_sha256: "b".repeat(64),
+            support_sha256: "d".repeat(64),
+            support_paths: Default::default(),
+            previous_version: "0.7.0".into(),
+            candidate_version: "0.7.0".into(),
+            previous_binary_sha256: hex::encode(sha2::Sha256::digest(&files[0].1)),
+        })
+        .unwrap();
+    writer.commit_checked(|| Ok(())).unwrap();
+    writer.claim_start(false).unwrap().generation
+}
+
 /// A signed release provider whose dependency is name-only stages, and the
 /// pending Inbox card starts. Start resolves that dependency from the release
 /// records, the same way staging does.
@@ -6179,24 +6276,169 @@ async fn stored_stage_starts_a_named_provider_from_the_card() {
     assert_eq!(pending[0].bundle_cid, cid);
     assert_eq!(pending[0].scheme, "namedrelease");
     crate::api::gateway::approve_bundle_for_start_test(&home.data, &cid).await;
+    let _host = crate::host_lock::acquire_host_process_lock(&home.data, "serve", "127.0.0.1:9")
+        .expect("host lock");
+    let source = installed_release_source(&home.data).unwrap().unwrap();
+    let generation = claim_installed_restart(&home.data, Path::new(&source.install_path));
+    let _generation_lock = UPDATE_GENERATION_LOCK.lock().await;
+    let _restore = RestoreGeneration(std::env::var_os("ELASTOS_UPDATE_GENERATION"));
+    std::env::set_var("ELASTOS_UPDATE_GENERATION", &generation);
+    assert!(installed_release_pins(&home.data).is_err());
+    assert!(installed_launch_release_pins(&home.data).unwrap().is_some());
+    crate::provider_install::with_store(&home.data, false, |store| {
+        store.replacements.insert(cid.clone(), "predecessor".into());
+        Ok(((), true))
+    })
+    .unwrap();
     let registry = std::sync::Arc::new(elastos_runtime::provider::ProviderRegistry::new());
-    let started = crate::test_support::on_provider_runtime(
-        crate::provider_install::start_approved_provider_bundle(
-            &runtime, &registry, &home.data, &cid,
-        ),
+    crate::test_support::on_provider_runtime(
+        crate::provider_install::start_all_approved_providers(&runtime, &registry, &home.data),
     )
     .await;
-    let running = started.is_ok() && registry.has_provider("namedrelease").await;
-    if started.is_ok() {
+    let kept = crate::provider_install::with_store(&home.data, false, |store| {
+        Ok((store.grants.contains_key(&cid), false))
+    })
+    .unwrap();
+    let running = registry.has_provider("namedrelease").await;
+    if running {
         crate::test_support::on_provider_runtime(
             crate::provider_install::stop_approved_provider_bundle(&runtime, &registry, &cid),
         )
         .await
         .expect("stop the named release provider");
     }
-    let detail = match &started {
-        Ok(_) => "the provider did not register its scheme".to_owned(),
-        Err(error) => format!("{error:#}"),
-    };
-    assert!(running, "{detail}");
+    assert!(kept && running, "grant {kept}, provider {running}");
+}
+
+#[tokio::test]
+async fn stored_start_binds_the_release_record() {
+    let archive = pack_manifest(
+        &closure_manifest("edge", &[]),
+        &[("payload.bin", b"member")],
+    );
+    let (home, admission, _) = signed_closure_with_seed(
+        &[("edge".into(), archive.clone())],
+        &[],
+        &[],
+        Some([71; 32]),
+    );
+    let pins = admission.pins.as_ref().unwrap();
+    let row = admission
+        .row("edge", pins.resolve("edge", false).unwrap().info())
+        .unwrap();
+    let (_hold, extracted) = crate::release_closure::unpack(&archive, &row).unwrap();
+    super::write_recorded_receipts(&row, &extracted, Some(pins)).unwrap();
+    let changed_dir = tempfile::tempdir().unwrap();
+    copy_dir_recursive(&extracted, changed_dir.path()).unwrap();
+    fs::write(changed_dir.path().join("payload.bin"), b"changed-record").unwrap();
+    let fixture = fixture_key(&home.data);
+    let changed = sign_slot(&home.data, changed_dir.path(), &fixture);
+    let other = crate::bundle_admission::tests::key(144);
+    let matching = sign_slot(&home.data, &extracted, &other);
+    let changed_error = start_text(&home.data, &changed, &[]).await;
+    let signer_error = start_text(&home.data, &matching, &[&other]).await;
+    sign_slot(&home.data, &extracted, &fixture);
+    let kind_error = start_text(&home.data, &matching, &[]).await;
+    assert!(
+        changed_error.contains("bundle_not_release_row")
+            && signer_error.contains("bundle_signature_not_accepted")
+            && kind_error.contains("provider_bundle_kind_mismatch"),
+        "{changed_error}\n{signer_error}\n{kind_error}"
+    );
+}
+
+fn open_signature_writer(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+}
+
+fn stop_requested(stop: &std::sync::mpsc::Receiver<()>) -> bool {
+    matches!(
+        stop.try_recv(),
+        Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected)
+    )
+}
+
+fn write_signature_to_waiting_reader(
+    path: &Path,
+    bytes: &[u8],
+    stop: &std::sync::mpsc::Receiver<()>,
+) -> bool {
+    loop {
+        if stop_requested(stop) {
+            return false;
+        }
+        match open_signature_writer(path) {
+            Ok(mut file) => {
+                file.write_all(bytes).unwrap();
+                return true;
+            }
+            Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Err(error) => panic!("open signature fifo: {error}"),
+        }
+    }
+}
+
+/// The first payload is what the first read accepts. The second is what a
+/// later read of the same path would accept. A gap lets the first reader
+/// close before the next open, so the two payloads stay on two reads.
+fn deliver_changed_signature(
+    path: &Path,
+    first: &[u8],
+    second: &[u8],
+    stop: &std::sync::mpsc::Receiver<()>,
+) {
+    if !write_signature_to_waiting_reader(path, first, stop) {
+        return;
+    }
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    if stop_requested(stop) {
+        return;
+    }
+    let _wrote = write_signature_to_waiting_reader(path, second, stop);
+}
+
+#[tokio::test]
+async fn stored_start_reads_one_signature_when_the_file_changes() {
+    let archive = pack_manifest(
+        &closure_manifest("edge", &[]),
+        &[("payload.bin", b"member")],
+    );
+    let (home, admission, _) = signed_closure_with_seed(
+        &[("edge".into(), archive.clone())],
+        &[],
+        &[],
+        Some([71; 32]),
+    );
+    let pins = admission.pins.as_ref().unwrap();
+    let row = admission
+        .row("edge", pins.resolve("edge", false).unwrap().info())
+        .unwrap();
+    let (_hold, extracted) = crate::release_closure::unpack(&archive, &row).unwrap();
+    super::write_recorded_receipts(&row, &extracted, Some(pins)).unwrap();
+    let fixture = fixture_key(&home.data);
+    let cid = sign_slot(&home.data, &extracted, &fixture);
+    let parsed: elastos_bundle_identity::LabCid = cid.parse().unwrap();
+    let path = crate::bundle_admission::bundle_signature_path(&home.data, &parsed);
+    let other = crate::bundle_admission::tests::key(144);
+    let first = crate::bundle_admission::tests::signed(&cid, &other);
+    let second = crate::bundle_admission::tests::signed(&cid, &fixture);
+    fs::remove_file(&path).unwrap();
+    let name = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+    // SAFETY: `name` is a NUL-terminated path in this test's temp directory.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel();
+    let fifo = path.clone();
+    let writer = std::thread::spawn(move || {
+        deliver_changed_signature(&fifo, &first, &second, &stop_rx);
+    });
+    let error = start_text(&home.data, &cid, &[&other]).await;
+    let _ = stop_tx.send(());
+    writer.join().unwrap();
+    assert!(error.contains("bundle_signature_not_accepted"), "{error}");
 }
