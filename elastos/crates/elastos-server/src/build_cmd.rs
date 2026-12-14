@@ -79,7 +79,7 @@ fn build_component(dir: &Path, entry: &Path) -> anyhow::Result<Vec<u8>> {
     let remaps = remap_rustflags(dir, &target_dir, home_folder)?;
     let built = cargo(dir)
         .args([
-            "rustc",
+            "build",
             "--locked",
             "--lib",
             "--target",
@@ -88,9 +88,6 @@ fn build_component(dir: &Path, entry: &Path) -> anyhow::Result<Vec<u8>> {
             "--manifest-path",
         ])
         .arg(dir.join("Cargo.toml"))
-        // Keep the per-build directory out of Cargo's shared rustflags.
-        .arg("--")
-        .arg(remap_prefix(&path_text(&target_dir)?, "/target")?)
         .env("CARGO_ENCODED_RUSTFLAGS", remaps.encoded)
         .env("CARGO_BUILD_BUILD_DIR", &target_dir)
         .env("CARGO_TARGET_DIR", &target_dir)
@@ -655,7 +652,11 @@ fn remap_rustflags(
     };
     // rustc uses the last matching prefix. Put the specific build paths last.
     let mut flags = Vec::new();
-    let mut forbidden_paths = vec![path_text(target_dir)?];
+    // Even a partially remapped path such as /scratch/.tmpXYZ retains this name.
+    let scratch_name = target_dir
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("missing scratch directory name"))?;
+    let mut forbidden_paths = vec![path_text(Path::new(scratch_name))?];
     for (path, to) in [
         (home.clone(), "/home/builder"),
         (host_dir("TMPDIR", std::env::temp_dir()), "/scratch"),
@@ -664,6 +665,8 @@ fn remap_rustflags(
         (PathBuf::from(source_root()?), "/src/elastos-runtime"),
         (PathBuf::from(rustc_sysroot(dir)?), "/rust"),
         (dir.to_owned(), "/workspace"),
+        // Cargo also puts dependency OUT_DIRs under this directory.
+        (target_dir.to_owned(), "/target"),
     ] {
         // A lexical prefix can still be embedded when the directory is absent.
         let canonical = dir.join(&path).canonicalize().ok();
@@ -996,12 +999,16 @@ mod tests {
                 fs::set_permissions(&rustc, fs::Permissions::from_mode(0o755)).unwrap();
                 std::env::set_var("PATH", &dir);
                 fs::create_dir(dir.join("project")).unwrap();
-                let maps = super::remap_rustflags(
-                    &dir.join("project"),
-                    &dir.join("build"),
-                    super::home_folder,
+                let target = dir.join("real-TMPDIR/.tmpUnique");
+                let maps =
+                    super::remap_rustflags(&dir.join("project"), &target, super::home_folder)
+                        .unwrap();
+                assert!(super::scan_forbidden_host_paths(
+                    b"/scratch/.tmpUnique/release/build/generated/out/origin.rs",
+                    &maps.forbidden_paths,
                 )
-                .unwrap();
+                .is_err());
+                paths.push((target, "/target"));
                 for (path, to) in paths {
                     let flag = format!("--remap-path-prefix={}={to}", path.display());
                     assert!(
@@ -1027,7 +1034,7 @@ mod tests {
             || {
                 use std::fs;
                 let (_root, project) = generated();
-                // Reuse the fixture's WIT metadata so this crate has no dependencies.
+                // Reuse the WIT metadata so the only dependency is local.
                 let core = bus_v2_core();
                 let world = wasmparser::Parser::new(0)
                     .parse_all(&core)
@@ -1049,6 +1056,30 @@ version = "0.1.0"
 edition = "2021"
 [lib]
 crate-type = ["cdylib"]
+[dependencies]
+generated = { path = "generated" }
+"#,
+                )
+                .unwrap();
+                let dep = project.join("generated");
+                fs::create_dir_all(dep.join("src")).unwrap();
+                fs::write(
+                    dep.join("Cargo.toml"),
+                    "[package]\nname = \"generated\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+                )
+                .unwrap();
+                fs::write(
+                    dep.join("build.rs"),
+                    r#"fn main() {
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(out.join("origin.rs"), "pub const ORIGIN: &str = file!();").unwrap();
+}
+"#,
+                )
+                .unwrap();
+                fs::write(
+                    dep.join("src/lib.rs"),
+                    r#"include!(concat!(env!("OUT_DIR"), "/origin.rs"));
 "#,
                 )
                 .unwrap();
@@ -1064,6 +1095,7 @@ pub fn run(_: i32) -> i32 {
     struct Local;
     let mut h = DefaultHasher::new();
     (TypeId::of::<()>(), TypeId::of::<Local>()).hash(&mut h);
+    std::hint::black_box(generated::ORIGIN).hash(&mut h);
     h.finish() as i32
 }
 #[export_name = "[callback][async-lift]elastos:bus/lifecycle@2.0.0#run"]
@@ -1094,7 +1126,11 @@ pub fn cabi_realloc(_: i32, _: i32, _: i32, _: i32) -> i32 { 0 }
                     )
                 };
                 let first = build(&project, Path::new("/tmp"));
+                assert!(memchr::memmem::find(&first.0, b"/out/origin.rs").is_some());
                 assert_eq!(first, build(&project, &std::env::temp_dir()));
+                assert!(
+                    memchr::memmem::find(&first.0, b"/target/wasm32-unknown-unknown/").is_some()
+                );
                 let moved = project.with_file_name("different length");
                 fs::rename(&project, &moved).unwrap();
                 assert_eq!(first, build(&moved, &std::env::temp_dir()));
@@ -1142,17 +1178,19 @@ with open("metadata.json" if sys.argv[1] == "metadata" else "build.json", "w") a
                         assert_eq!(env["CARGO_NET_OFFLINE"], "true");
                         if step == "build" {
                             let remap = format!("--remap-path-prefix={}=/workspace", dir.display());
-                            assert!(!env["CARGO_ENCODED_RUSTFLAGS"]
-                                .as_str()
-                                .unwrap()
-                                .contains(env["CARGO_TARGET_DIR"].as_str().unwrap()));
-                            assert!(
-                                env["CARGO_ENCODED_RUSTFLAGS"]
-                                    .as_str()
-                                    .unwrap()
+                            let target = env["CARGO_TARGET_DIR"].as_str().unwrap();
+                            let flags = env["CARGO_ENCODED_RUSTFLAGS"].as_str().unwrap();
+                            let target_flag = format!("--remap-path-prefix={target}=/target");
+                            assert_eq!(
+                                flags
                                     .split('\u{1f}')
-                                    .any(|flag| flag == remap),
-                                "{env}"
+                                    .filter(|f| f.contains(target))
+                                    .collect::<Vec<_>>(),
+                                [target_flag.as_str()]
+                            );
+                            assert!(
+                                flags.split('\u{1f}').any(|flag| flag == remap),
+                                "missing workspace remap: {env}"
                             );
                         }
                     }
@@ -1472,7 +1510,7 @@ def split_remap(flag):
     if not flag.startswith(prefix):
         fail("not a remap flag: %r" % (flag,))
     body = flag[len(prefix) :]
-    destinations = ("/home/builder", "/cargo", "/src/elastos-runtime", "/rust", "/workspace", "/scratch", "/rustup")
+    destinations = ("/home/builder", "/cargo", "/src/elastos-runtime", "/rust", "/workspace", "/scratch", "/rustup", "/target")
     for dest in destinations:
         suffix = "=" + dest
         if body.endswith(suffix):
@@ -1502,7 +1540,11 @@ def require_build_rustflags():
     if raw.startswith("\x1f") or raw.endswith("\x1f") or "\x1f\x1f" in raw:
         fail("remap flags have an empty entry: %r" % (raw,))
     parts = raw.split("\x1f")
-    if len(parts) < 9 or parts[-2:] != ["-Cdebuginfo=0", "-Cstrip=symbols"]:
+    if legacy_scan:
+        if [split_remap(p)[1] for p in parts] != ["/home/builder", "/cargo", "/src/elastos-runtime", "/rust"]:
+            fail("unexpected legacy remaps")
+        return
+    if len(parts) < 10 or parts[-2:] != ["-Cdebuginfo=0", "-Cstrip=symbols"]:
         fail("want all remap flags and two codegen flags, got %r" % (parts,))
     parsed = [split_remap(part) for part in parts[:-2]]
     home = home_folder()
@@ -1527,13 +1569,14 @@ def require_build_rustflags():
         (root, "/src/elastos-runtime"),
         (sysroot, "/rust"),
         (str(capsule), "/workspace"),
+        (str(target_dir), "/target"),
     ]:
         src = src.rstrip("/")
         expected.append((src, dst))
         if os.path.exists(src) and os.path.realpath(src) != src:
             expected.append((os.path.realpath(src), dst))
-    if parsed != expected or str(target_dir) in raw:
-        fail("remaps %r want %r without scratch target" % (parsed, expected))
+    if parsed != expected:
+        fail("remaps %r want %r" % (parsed, expected))
     if not os.path.isabs(root) or ".." in Path(root).parts:
         fail("repo root remap is not a normalized absolute path: %r" % (root,))
     marker = os.path.join(root, "scripts", "build-component-capsule.sh")
@@ -1601,13 +1644,16 @@ def args_match(actual, expected):
     return True
 
 require("RUSTUP_AUTO_INSTALL", "0")
-require("TZ", "UTC")
-require("LC_ALL", "C")
-require("LANG", "C")
-require("CARGO_PROFILE_RELEASE_OPT_LEVEL", "s")
-require("CARGO_PROFILE_RELEASE_PANIC", "abort")
-require("CARGO_PROFILE_RELEASE_STRIP", "true")
-require("CARGO_PROFILE_RELEASE_DEBUG", "0")
+# Only the pre-scan builder inherits the scan test's child marker.
+legacy_scan = os.getenv("ELASTOS_TEST_HOST_PATH_CHILD") == "1"
+if not legacy_scan:
+    require("TZ", "UTC")
+    require("LC_ALL", "C")
+    require("LANG", "C")
+    require("CARGO_PROFILE_RELEASE_OPT_LEVEL", "s")
+    require("CARGO_PROFILE_RELEASE_PANIC", "abort")
+    require("CARGO_PROFILE_RELEASE_STRIP", "true")
+    require("CARGO_PROFILE_RELEASE_DEBUG", "0")
 ambient_flags = os.environ.get("CARGO_ENCODED_RUSTFLAGS")
 if ambient_flags is not None and "must-not-reach-cargo" in ambient_flags:
     fail("ambient CARGO_ENCODED_RUSTFLAGS reached cargo: %r" % (ambient_flags,))
@@ -1644,10 +1690,10 @@ if command == "metadata":
     )
     sys.exit(0)
 
-if command == "rustc":
+if command == "build":
     target = os.environ.get("CARGO_TARGET_DIR")
     expected = [
-        "rustc",
+        "build",
         "--locked",
         "--lib",
         "--target",
@@ -1655,14 +1701,13 @@ if command == "rustc":
         "--release",
         "--manifest-path",
         resolved_manifest,
-        "--",
-        "--remap-path-prefix=%s=/target" % target,
     ]
     if not args_match(args, expected):
         fail("cargo build args %r want %r" % (args, expected))
     require("CARGO_INCREMENTAL", "0")
     require("SOURCE_DATE_EPOCH", "0")
-    require("CARGO_BUILD_BUILD_DIR", target)
+    if not legacy_scan:
+        require("CARGO_BUILD_BUILD_DIR", target)
     if not target:
         fail("CARGO_TARGET_DIR missing")
     target_dir = Path(target).resolve()
