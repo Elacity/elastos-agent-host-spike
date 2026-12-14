@@ -31,8 +31,10 @@ impl WorkerPort {
             let _ = tx.send(reply);
         });
         let unavailable = || Error::Unavailable("worker port unavailable".into());
-        if !self.submit(call, deliver) {
-            return Err(unavailable());
+        match self.submit(call, deliver) {
+            Err(message) => return Err(Error::Invalid(message.into())),
+            Ok(false) => return Err(unavailable()),
+            Ok(true) => {}
         }
         match tokio::time::timeout_at(deadline, rx)
             .await

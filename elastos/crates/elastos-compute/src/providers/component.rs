@@ -4391,6 +4391,15 @@ impl v2::elastos::bus::capabilities::HostWithStore<ComponentState> for HasSelf<C
                 (guard, request)
             });
             let result = port.request_async(request).await;
+            // Stop drops the waiter before cancel is set. Returning that error
+            // resumes the guest, and a guest that returns it is recorded as a
+            // trap. Stay in this call until the grace abort names the stop.
+            let hold = result.is_err()
+                && port.closed()
+                && accessor.with(|mut access| access.get().stop_requested.load(Ordering::Acquire));
+            if hold {
+                std::future::pending::<()>().await;
+            }
             accessor.with(|mut access| release_access(&mut access));
             return result;
         }

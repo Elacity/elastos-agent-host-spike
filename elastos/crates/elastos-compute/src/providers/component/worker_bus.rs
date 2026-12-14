@@ -1,7 +1,7 @@
 //! Synchronous v1 and bounded v2 calls. BusSession owns IDs and checks the reply method.
 use super::elastos::bus::types::{BusError, IdentityContext};
 use super::{bus_error, ComponentState, Instant, Mutex, OnceLock, Ordering, Trap};
-use elastos_common::worker_load::bus::{Call, Code, Reply};
+use elastos_common::worker_load::bus::{Call, Code, Payload, Reply};
 use std::io;
 mod v2;
 
@@ -45,6 +45,10 @@ impl WorkerPort {
         *self.slot.lock().expect("worker port") = Slot::Closed;
     }
 
+    pub(super) fn closed(&self) -> bool {
+        matches!(*self.slot.lock().expect("worker port"), Slot::Closed)
+    }
+
     // The writer binds the staged waiter under the protocol lock before
     // writing any bytes. Only BusSession assigns IDs.
     pub fn bind(&self, id: u64) -> io::Result<()> {
@@ -67,28 +71,51 @@ impl WorkerPort {
         Err(io::ErrorKind::InvalidData.into())
     }
 
-    fn submit(&self, call: Call, waiter: Waiter) -> bool {
+    fn submit(&self, call: Call, waiter: Waiter) -> Result<bool, &'static str> {
+        let call = accepted(call)?;
         {
             let mut slot = self.slot.lock().expect("worker port");
             let Slot::Ready { sending, pending } = &mut *slot else {
-                return false;
+                return Ok(false);
             };
             if sending.is_some() || pending.len() >= 4 {
-                return false;
+                return Ok(false);
             }
             *sending = Some(waiter);
         }
-        (self.send)(call)
+        Ok((self.send)(call))
     }
 
     fn call(&self, call: Call) -> Option<Reply> {
         // Metadata can run inside Tokio. Only the independent reader wakes us.
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let deliver = Box::new(move |reply| drop(tx.send(reply)));
-        if !self.submit(call, deliver) {
-            return None;
+        match self.submit(call, deliver) {
+            Err(message) => {
+                return Some(Reply::Error {
+                    code: Code::Invalid,
+                    message: message.into(),
+                });
+            }
+            Ok(false) => return None,
+            Ok(true) => {}
         }
         rx.recv().ok()
+    }
+}
+
+const BUS_LIMIT: &str = "call exceeds the bus limit";
+
+/// Screen the call before a waiter is staged. An oversize or too-deep record
+/// must come back as Invalid, not as a dead worker.
+fn accepted(call: Call) -> Result<Call, &'static str> {
+    let payload = Payload::Call(call);
+    if payload.parts(1).is_err() {
+        return Err(BUS_LIMIT);
+    }
+    match payload {
+        Payload::Call(call) => Ok(call),
+        Payload::Reply(_) | Payload::Event(_) => Err(BUS_LIMIT),
     }
 }
 
@@ -187,4 +214,69 @@ async fn worker_identity_opens_at_ready_and_reads_once() {
     assert_eq!(view.session, "live");
     assert_eq!(state.context().unwrap().session, "live");
     assert_eq!(state.context().unwrap().capsule, "guest");
+}
+
+#[cfg(test)]
+mod limits {
+    use super::{Call, Code, Reply, WorkerPort, BUS_LIMIT};
+    use elastos_common::worker_load::bus::MAX_PAYLOAD;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    fn nest(depth: usize) -> std::collections::BTreeMap<String, serde_json::Value> {
+        let mut value = serde_json::Value::from(1);
+        for _ in 0..depth {
+            value = serde_json::json!({ "n": value });
+        }
+        let serde_json::Value::Object(map) = value else {
+            panic!("nested object");
+        };
+        map.into_iter().collect()
+    }
+
+    #[tokio::test]
+    async fn oversize_and_deep_calls_are_invalid_before_send() {
+        let sends = Arc::new(AtomicUsize::new(0));
+        let seen = sends.clone();
+        let port = Arc::new(WorkerPort::new(move |_| {
+            seen.fetch_add(1, Ordering::Relaxed);
+            false
+        }));
+        port.open();
+        let over = port
+            .request_async(super::super::elastos::bus::types::CapabilityRequest {
+                resource: "x".repeat(MAX_PAYLOAD + 1),
+                actions: vec!["read".into()],
+                reason: String::new(),
+            })
+            .await;
+        assert!(matches!(
+            over,
+            Err(super::super::V2BusError::Invalid(message)) if message == BUS_LIMIT
+        ));
+        let deep = port.call(Call::Invoke {
+            resource: "localhost://Local/note.txt".into(),
+            operation: "read".into(),
+            grant: "handle".into(),
+            body: nest(40),
+        });
+        assert!(matches!(
+            deep,
+            Some(Reply::Error {
+                code: Code::Invalid,
+                ref message,
+            }) if message == BUS_LIMIT
+        ));
+        assert_eq!(sends.load(Ordering::Relaxed), 0);
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let seen = accepted.clone();
+        let live = Arc::new(WorkerPort::new(move |_| {
+            seen.fetch_add(1, Ordering::Relaxed);
+            true
+        }));
+        live.open();
+        let waiter = Box::new(drop);
+        assert!(matches!(live.submit(Call::Context {}, waiter), Ok(true)));
+        assert_eq!(accepted.load(Ordering::Relaxed), 1);
+    }
 }

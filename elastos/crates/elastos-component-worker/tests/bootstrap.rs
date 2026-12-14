@@ -557,7 +557,10 @@ async fn exchange(
     use std::time::{Duration, Instant};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::time::timeout;
-    if matches!(case, "approval" | "wrong_handle" | "stop_approval") {
+    if matches!(
+        case,
+        "approval" | "wrong_handle" | "stop_approval" | "stop_return"
+    ) {
         return approval(input, output, case).await;
     }
     if case == "offers" {
@@ -1016,6 +1019,7 @@ async fn worker_v2_approval_with_event_pending() {
         "approval",
         "wrong_handle",
         "stop_approval",
+        "stop_return",
         "bus_ignore",
         "bus_wait",
     ] {
@@ -1040,8 +1044,37 @@ async fn approval(
     };
     use serde_json::json;
     use tokio::io::AsyncWriteExt;
-    let source = include_str!("../../../tests/fixtures/components/v2-grant-event.wat");
-    let stop = case == "stop_approval";
+    let raw = include_str!("../../../tests/fixtures/components/v2-grant-event.wat");
+    let stop = matches!(case, "stop_approval" | "stop_return");
+    // A guest that task.returns the approval error must still end as a stop.
+    // The parking guest never takes that return, so it cannot catch the trap.
+    let returned = if case == "stop_return" {
+        let needle = concat!(
+            "local.get $result i32.const 2 i32.ne\n",
+            "        if unreachable end\n",
+            "        call $stay\n",
+            "        return",
+        );
+        let replacement = concat!(
+            "local.get $result i32.const 2 i32.ne\n",
+            "        if unreachable end\n",
+            "        i32.const 1536 i32.load8_u\n",
+            "        i32.eqz\n",
+            "        if\n",
+            "          call $stay\n",
+            "          return\n",
+            "        end\n",
+            "        i32.const 1 i32.const 2 i32.const 208 i32.const 7 call $done\n",
+            "        i32.const 0\n",
+            "        return",
+        );
+        let rewritten = raw.replace(needle, replacement);
+        assert_ne!(rewritten, raw, "approval error must task.return");
+        rewritten
+    } else {
+        raw.to_string()
+    };
+    let source = returned.as_str();
     // Only the Message callback can issue the second ask. Both immediate
     // and deferred completions enter $stay. Inspect both result records.
     let guest = source
