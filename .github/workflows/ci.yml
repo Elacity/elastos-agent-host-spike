@@ -2076,6 +2076,11 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$CARGO_TARGET_DIR" "$CARGO_BUILD_BUILD_DIR"
+          name=api::model_provider_egress::hosted_forward::hosted_broker_timeout_starts_after_the_heavy_permit
+          log="${RUNNER_TEMP}/hosted-broker-timeout.log"
+          cargo test --locked -p elastos-server --lib --features prototype-agents "$name" -- --exact | tee "$log"
+          grep -Eq '^test result: ok\. 1 passed; 0 failed;' "$log" \
+            || { echo "::error::${name} selected no test or failed"; exit 1; }
           log="${RUNNER_TEMP}/hosted-agent-rows.log"
           cargo test --locked -p elastos-server --lib --features prototype-agents hosted_agent_rows:: -- --test-threads=8 | tee "$log"
           grep -Eq '^test result: ok\. 8 passed; 0 failed;' "$log" \
