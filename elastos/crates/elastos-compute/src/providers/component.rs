@@ -1252,6 +1252,13 @@ impl ComponentProvider {
             // scanner does not borrow that stack. 512 KiB is Wasmtime's own
             // default, named here so a later config cannot leave it open.
             .max_wasm_stack(512 * 1024)
+            // A static data segment is copied into guest memory. Wasmtime's
+            // default image calls memfd_create and then fcntl F_ADD_SEALS.
+            // The worker filter returns EACCES for memfd_create. Wasmtime
+            // skips that image only when the call returns ENOSYS, so EACCES
+            // fails instantiation and the guest ends trapped before
+            // GuestReady. The v1 engine keeps the default.
+            .memory_init_cow(false)
             .wasm_features(
                 WasmFeatures::THREADS
                     | WasmFeatures::SHARED_EVERYTHING_THREADS
@@ -6019,6 +6026,17 @@ mod tests {
             "{ending}"
         );
         assert!(provider.instances.read().await.is_empty());
+    }
+
+    #[test]
+    fn v2_engine_copies_static_memory_instead_of_a_linux_memfd() {
+        let mut config = ComponentProvider::v2_config();
+        config.macos_use_mach_ports(false);
+        let engine = Engine::new(&config).expect("v2 engine");
+        assert!(
+            !engine.get_memory_init_cow(),
+            "a data segment must not need memfd_create under the worker filter"
+        );
     }
 
     #[test]
