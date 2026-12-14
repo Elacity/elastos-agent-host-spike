@@ -14,15 +14,6 @@ impl EnclaveKeyId {
 pub use imp::EnclaveKey;
 
 #[cfg(all(
-    test,
-    not(elastos_unsupported_os_check),
-    any(target_os = "linux", target_os = "macos")
-))]
-pub(crate) fn enclave_key_test_guard() -> std::sync::MutexGuard<'static, ()> {
-    imp::enclave_key_test_guard()
-}
-
-#[cfg(all(
     not(elastos_unsupported_os_check),
     any(target_os = "linux", target_os = "macos")
 ))]
@@ -58,7 +49,7 @@ mod imp {
 
     impl EnclaveKey {
         pub fn generate() -> Result<Self, EnclaveError> {
-            Self::generate_with_locker(os_mlock)
+            Self::generate_with_locker(os_mlock, fill_os_entropy)
         }
         pub fn key_id(&self) -> EnclaveKeyId {
             assert_eq!(self.with_key_bytes(|bytes| bytes.len()), ENCLAVE_KEY_BYTES);
@@ -71,22 +62,9 @@ mod imp {
             // SAFETY: `self.ptr` is a live page of `self.page_size >= ENCLAVE_KEY_BYTES`.
             f(unsafe { &*self.ptr.as_ptr().cast::<[u8; 32]>() })
         }
-        pub(crate) fn with_locked_page<R>(
-            &self,
-            f: impl FnOnce(&[u8; 32], *mut u8, usize) -> R,
-        ) -> R {
-            static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-            let _g = LOCK.lock().unwrap_or_else(|err| err.into_inner());
-            let (page, len) = (self.ptr.as_ptr(), self.page_size);
-            // SAFETY: `page` is this key's live locked page of `len` bytes.
-            unsafe { f(&*page.cast(), page, len) }
-        }
-        pub(crate) fn cipher_off() -> usize {
-            let align = std::mem::align_of::<aes_gcm::Aes256Gcm>();
-            (HASHER_OFF + std::mem::size_of::<Sha256>() + align - 1) & !(align - 1)
-        }
         fn generate_with_locker(
             locker: impl FnOnce(*const c_void, usize) -> std::io::Result<()>,
+            fill: impl FnOnce(*mut u8) -> Result<(), EnclaveError>,
         ) -> Result<Self, EnclaveError> {
             // SAFETY: `sysconf(_SC_PAGESIZE)` takes no pointers and is thread-safe.
             let raw_sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
@@ -132,13 +110,20 @@ mod imp {
                     ));
                 }
             }
-            // SAFETY: `key.ptr` is a live writable page of `page_size >= ENCLAVE_KEY_BYTES`.
-            let buf = unsafe { &mut *key.ptr.as_ptr().cast::<[u8; ENCLAVE_KEY_BYTES]>() };
-            getrandom::getrandom(buf)
-                .map_err(|e| EnclaveError::OsCallFailed("getrandom", e.to_string()))?;
-            reject_all_zero(buf)?;
+            fill(key.ptr.as_ptr())?;
             Ok(key)
         }
+    }
+    fn fill_os_entropy(dest: *mut u8) -> Result<(), EnclaveError> {
+        // SAFETY: `generate_with_locker` calls this only after `mlock` (and the
+        // platform advice) has succeeded. `dest` is the first 32 bytes of that
+        // locked page, so the key is born there and nowhere else.
+        let buf = unsafe { &mut *dest.cast::<[u8; ENCLAVE_KEY_BYTES]>() };
+        #[cfg(test)]
+        KEY_FILL_ADDR.with(|cell| cell.set(Some(buf.as_ptr() as usize)));
+        getrandom::getrandom(buf)
+            .map_err(|e| EnclaveError::OsCallFailed("getrandom", e.to_string()))?;
+        reject_all_zero(buf)
     }
     impl fmt::Debug for EnclaveKey {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -213,6 +198,7 @@ mod imp {
             const { std::cell::Cell::new(None) };
         static LAST_MAPPING: std::cell::Cell<Option<(usize, usize)>> =
             const { std::cell::Cell::new(None) };
+        static KEY_FILL_ADDR: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     }
     #[cfg(test)]
     fn remember_mapping(ptr: *mut c_void, len: usize) {
@@ -233,20 +219,12 @@ mod imp {
     fn observe_pre_unmap(_ptr: *const u8) {}
 
     #[cfg(test)]
-    pub(super) fn enclave_key_test_guard() -> std::sync::MutexGuard<'static, ()> {
-        tests::enclave_key_test_guard()
-    }
-
-    #[cfg(test)]
     mod tests {
         use std::sync::Mutex;
 
         use super::*;
 
         static KEY_TEST_LOCK: Mutex<()> = Mutex::new(());
-        pub(super) fn enclave_key_test_guard() -> std::sync::MutexGuard<'static, ()> {
-            KEY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
-        }
         fn gen() -> EnclaveKey {
             EnclaveKey::generate().unwrap()
         }
@@ -271,7 +249,13 @@ mod imp {
             let _g = KEY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             LAST_MAPPING.with(|cell| cell.set(None));
             let fail = |_, _| Err(std::io::Error::from_raw_os_error(libc::ENOMEM));
-            let err = EnclaveKey::generate_with_locker(fail).unwrap_err();
+            let mut filled = false;
+            let err = EnclaveKey::generate_with_locker(fail, |_| {
+                filled = true;
+                Ok(())
+            })
+            .unwrap_err();
+            assert!(!filled, "key bytes were written without a locked page");
             let (addr, len) = LAST_MAPPING.with(|cell| cell.get()).expect("mmap recorded");
             assert!(
                 released(addr, len),
@@ -283,6 +267,54 @@ mod imp {
             assert_eq!(
                 reject_all_zero(&[0; 32]),
                 Err(EnclaveError::KeyEntropyInvalid)
+            );
+        }
+        #[inline(never)]
+        fn stack_contains_key(key: *const u8) -> bool {
+            const N: usize = 48 * 1024;
+            let buf = [const { std::mem::MaybeUninit::<u8>::uninit() }; N];
+            let ptr = buf.as_ptr() as *const u8;
+            for i in 0..=N - ENCLAVE_KEY_BYTES {
+                let mut same = true;
+                for j in 0..ENCLAVE_KEY_BYTES {
+                    // SAFETY: `ptr` is this frame. `key` is the live locked page.
+                    // The reads look for a leftover copy from the call that just returned.
+                    let stack_b = unsafe { ptr.add(i + j).read_volatile() };
+                    let key_b = unsafe { key.add(j).read_volatile() };
+                    if stack_b != key_b {
+                        same = false;
+                        break;
+                    }
+                }
+                if same {
+                    std::hint::black_box(&buf);
+                    return true;
+                }
+            }
+            std::hint::black_box(&buf);
+            false
+        }
+        #[test]
+        fn key_bytes_are_constructed_only_in_the_locked_page() {
+            let _g = KEY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            LAST_MAPPING.with(|cell| cell.set(None));
+            KEY_FILL_ADDR.with(|cell| cell.set(None));
+            let key = gen();
+            let filled = KEY_FILL_ADDR
+                .with(|cell| cell.get())
+                .expect("key was filled");
+            let (mapped, len) = LAST_MAPPING.with(|cell| cell.get()).expect("mmap recorded");
+            assert_eq!(
+                filled, mapped,
+                "key bytes were written outside the locked page"
+            );
+            assert!(filled + ENCLAVE_KEY_BYTES <= mapped + len);
+            key.with_key_bytes(|bytes| {
+                assert_eq!(bytes.as_ptr() as usize, filled);
+            });
+            assert!(
+                !stack_contains_key(key.ptr.as_ptr()),
+                "a temporary copy of the key bytes was left in ordinary memory"
             );
         }
         #[test]
