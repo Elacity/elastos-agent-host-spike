@@ -6663,8 +6663,9 @@ fn unsigned_source_home_records_absent(
 }
 
 /// The closure check both legacy registry unpacks use. A recorded release
-/// resolves every requirement, including an explicit CID. A release without
-/// records still refuses an explicit CID whose store slot is missing.
+/// resolves a first-level explicit CID as that member's unpacked archive and
+/// refuses an explicit CID below that level. A release without records still
+/// refuses an explicit CID whose store slot is missing.
 #[cfg(unix)]
 pub(crate) fn verify_acquired_capsule_closure(
     data_dir: &Path,

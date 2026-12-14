@@ -1227,6 +1227,18 @@ pub(crate) async fn start_approved_provider_bundle_within(
         &cid,
         &trust,
     )?;
+    // A signed release resolves name-only dependencies from its records.
+    // A Home with no release keeps the store's CID pins.
+    #[cfg(unix)]
+    let release_pins = crate::setup::installed_stage_release_pins(data_dir)
+        .map_err(|error| anyhow::anyhow!("{error:#}"))?;
+    #[cfg(unix)]
+    let admitted = match release_pins.as_deref() {
+        Some(pins) => bundle_admission::admit_staged_release_provider(&walked.bundle, pins)?
+            .context("the signed release did not admit this provider")?,
+        None => bundle_admission::admit_bundle_manifest(&walked.bundle)?,
+    };
+    #[cfg(not(unix))]
     let admitted = bundle_admission::admit_bundle_manifest(&walked.bundle)?;
     if admitted.kind != BundleKind::Provider {
         return Err(ProviderBundleKindMismatch.into());
@@ -1235,6 +1247,30 @@ pub(crate) async fn start_approved_provider_bundle_within(
         .bundle
         .entry(MANIFEST_FILE)
         .context("provider manifest missing")?;
+    #[cfg(unix)]
+    if let Some(pins) = release_pins.as_deref() {
+        let dependency_trust = pins.trust().context("release trust")?;
+        bundle_admission::admit_release_member_closure(
+            &admitted.manifest.name,
+            manifest_bytes,
+            &dependency_trust,
+            bundle_admission::budget_after(budget, &walked.report),
+            data_dir,
+            pins,
+        )
+        .await?;
+    } else {
+        bundle_admission::admit_pinned_closure(
+            &cid,
+            &admitted.manifest.name,
+            manifest_bytes,
+            &trust,
+            bundle_admission::budget_after(budget, &walked.report),
+            data_dir,
+        )
+        .await?;
+    }
+    #[cfg(not(unix))]
     bundle_admission::admit_pinned_closure(
         &cid,
         &admitted.manifest.name,
