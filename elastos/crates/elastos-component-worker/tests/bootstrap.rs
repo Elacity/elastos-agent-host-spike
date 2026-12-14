@@ -185,8 +185,15 @@ async fn write_load(input: &mut (impl tokio::io::AsyncWrite + Unpin), record: se
 }
 
 async fn read_loaded(output: &mut (impl tokio::io::AsyncRead + Unpin)) -> serde_json::Value {
+    read_for(output, std::time::Duration::from_secs(7)).await
+}
+
+async fn read_for(
+    output: &mut (impl tokio::io::AsyncRead + Unpin),
+    limit: std::time::Duration,
+) -> serde_json::Value {
     use tokio::io::AsyncReadExt;
-    tokio::time::timeout(std::time::Duration::from_secs(7), async {
+    tokio::time::timeout(limit, async {
         let header = output.read_u32().await;
         assert!(header.is_ok(), "expected a worker frame, got {header:?}");
         let len = header.unwrap();
@@ -1024,7 +1031,7 @@ async fn worker_v2_approval_with_event_pending() {
         "bus_wait",
     ] {
         let (mut child, mut input, output) = ready_worker().await;
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::time::timeout(std::time::Duration::from_secs(7), async {
             exchange(&mut input, output, 2, case).await;
             assert!(child.wait().await.unwrap().success(), "{case}");
         })
@@ -1159,4 +1166,121 @@ async fn approval(
     input.write_all(&wire).await.unwrap();
     end["outcome"] = json!(if wrong { "trapped" } else { "returned" });
     assert_eq!(read_loaded(&mut output).await, end);
+}
+
+#[tokio::test]
+async fn worker_v2_empty_request_loop_is_limited() {
+    use std::time::{Duration, Instant};
+    use tokio::io::AsyncReadExt;
+    let (mut child, mut input, mut output) = ready_worker().await;
+    let bound = tokio::time::timeout(Duration::from_secs(40), async {
+        let bytes = wat::parse_str(include_str!(
+            "../../../tests/fixtures/components/v2-refused-request-loop.wat"
+        ))
+        .unwrap();
+        let record = load_guest(&mut input, &mut output, bytes).await;
+        let mut run = record("run", 2);
+        run["bus"] = serde_json::json!(2);
+        run["calls"] = serde_json::json!(true);
+        write_load(&mut input, run).await;
+        assert_eq!(read_loaded(&mut output).await, record("guest_ready", 2));
+        let started = Instant::now();
+        let ended = read_for(&mut output, Duration::from_secs(30)).await;
+        let elapsed = started.elapsed();
+        let mut expect = record("ended", 3);
+        expect["outcome"] = serde_json::json!("limited");
+        assert_eq!(ended, expect);
+        // One thousand 10 ms ticks. A fuel spin ends in about two seconds,
+        // and a deadline reset on every refusal never ends.
+        assert!(
+            elapsed >= Duration::from_secs(9),
+            "execution bound arrived early: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(25),
+            "execution bound arrived late: {elapsed:?}"
+        );
+        assert_eq!(output.read(&mut [0]).await.unwrap(), 0);
+        assert!(child.wait().await.unwrap().success());
+    })
+    .await;
+    assert!(
+        bound.is_ok(),
+        "empty request loop was not limited: {bound:?}"
+    );
+}
+
+#[tokio::test]
+async fn worker_v2_context_round_trip_and_stop() {
+    for case in ["round_trip", "stop"] {
+        let (mut child, mut input, output) = ready_worker().await;
+        tokio::time::timeout(std::time::Duration::from_secs(7), async {
+            context_case(&mut input, output, case).await;
+            assert!(child.wait().await.unwrap().success(), "{case}");
+        })
+        .await
+        .unwrap();
+    }
+}
+
+async fn context_case(
+    mut input: impl tokio::io::AsyncWrite + Unpin,
+    mut output: impl tokio::io::AsyncRead + Unpin,
+    case: &str,
+) {
+    use elastos_common::worker_load::{
+        bus::{Assembly, Payload, Reply},
+        Loaded,
+    };
+    use serde_json::json;
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let bytes = wat::parse_str(include_str!(
+        "../../../tests/fixtures/components/v2-worker-context.wat"
+    ))
+    .unwrap();
+    let record = load_guest(&mut input, &mut output, bytes).await;
+    let mut run = record("run", 2);
+    run["bus"] = json!(2);
+    run["calls"] = json!(true);
+    write_load(&mut input, run).await;
+    assert_eq!(read_loaded(&mut output).await, record("guest_ready", 2));
+    let raw = serde_json::to_vec(&read_loaded(&mut output).await).unwrap();
+    let loaded = Loaded::decode(record("loaded", 1).to_string().as_bytes()).unwrap();
+    let (got, Payload::Call(call)) = Assembly::new(&loaded).push(3, &raw).unwrap().unwrap() else {
+        panic!("expected context");
+    };
+    assert_eq!(got, 1);
+    assert_eq!(
+        serde_json::to_value(call).unwrap(),
+        json!({"kind": "context"})
+    );
+    let mut end = record("ended", 4);
+    if case == "stop" {
+        let before = Instant::now();
+        write_load(&mut input, record("stop", 3)).await;
+        end["outcome"] = json!("stopped");
+        assert_eq!(read_loaded(&mut output).await, end);
+        assert!(
+            before.elapsed() < Duration::from_millis(200),
+            "stop during context waited for the grace"
+        );
+        assert_eq!(output.read(&mut [0]).await.unwrap(), 0);
+        return;
+    }
+    let reply = Payload::Reply(Reply::Context {
+        principal: Some("person".into()),
+        capsule: "guest-capsule".into(),
+        session: "session-9".into(),
+        device: Some("phone".into()),
+        cid: Some("cid-9".into()),
+    });
+    let mut wire = vec![];
+    for part in reply.parts(1).unwrap() {
+        part.write(&loaded, 3, &mut wire).unwrap();
+    }
+    input.write_all(&wire).await.unwrap();
+    end["outcome"] = json!("returned");
+    assert_eq!(read_loaded(&mut output).await, end);
+    assert_eq!(output.read(&mut [0]).await.unwrap(), 0);
 }

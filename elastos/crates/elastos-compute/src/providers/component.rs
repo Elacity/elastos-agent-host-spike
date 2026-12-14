@@ -4380,17 +4380,44 @@ impl v2::elastos::bus::capabilities::HostWithStore<ComponentState> for HasSelf<C
     ) -> std::result::Result<v2::elastos::bus::types::Grant, v2::elastos::bus::types::BusError>
     {
         if let Some(port) = accessor.with(|mut access| access.get().port.clone()) {
-            let (_guard, request) = accessor.with(|mut access| {
+            let (_guard, bucket) = accessor.with(|mut access| {
                 let opened = charge_access(&mut access);
-                let guard = arm_host_wait(opened, &access.get().fuel_bucket);
-                let request = elastos::bus::types::CapabilityRequest {
-                    resource,
-                    actions,
-                    reason,
-                };
-                (guard, request)
+                let bucket = access.get().fuel_bucket.clone();
+                (arm_host_wait(opened, &bucket), bucket)
             });
-            let result = port.request_async(request).await;
+            let request = elastos::bus::types::CapabilityRequest {
+                resource,
+                actions,
+                reason,
+            };
+            // An immediate refusal is not a wait. Settling the burn leaves the
+            // epoch deadline and the tick window alone, so a refused-call loop
+            // still reaches the execution bound. `release_access` would push
+            // the deadline forward on every call and the bound would not fire.
+            let pending = match port.begin_request(request) {
+                Ok(pending) => pending,
+                Err(_)
+                    if port.closed()
+                        && accessor.with(|mut access| {
+                            access.get().stop_requested.load(Ordering::Acquire)
+                        }) =>
+                {
+                    // Stop closed the port before a waiter was staged. Stay in
+                    // this call until the grace abort names the stop.
+                    std::future::pending::<()>().await;
+                    accessor.with(|mut access| release_access(&mut access));
+                    return Err(V2BusError::Unavailable("worker port unavailable".into()));
+                }
+                Err(err) => {
+                    accessor.with(|mut access| {
+                        if let Some(bucket) = &bucket {
+                            settle_guest_burn(bucket, &mut access);
+                        }
+                    });
+                    return Err(err);
+                }
+            };
+            let result = port.await_request(pending).await;
             // Stop drops the waiter before cancel is set. Returning that error
             // resumes the guest, and a guest that returns it is recorded as a
             // trap. Stay in this call until the grace abort names the stop.

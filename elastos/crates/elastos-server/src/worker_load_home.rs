@@ -132,7 +132,12 @@ async fn exchange_load<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     mut done: oneshot::Sender<Completion>,
     signal_kill: impl Fn(&mut T) + Send,
 ) {
-    #[cfg(test)]
+    #[cfg(all(
+        test,
+        not(elastos_unsupported_os_check),
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     let signal_kill = move |channel: &mut T| {
         use elastos_provider_fence::test_hooks::take_sigkills;
         // Drain the fence's thread-local log on the thread that sends the signal.
@@ -169,7 +174,12 @@ async fn exchange_load<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         }
     }
     let cleanup = tokio::task::spawn_blocking(move || drop(channel));
-    #[cfg(test)]
+    #[cfg(all(
+        test,
+        not(elastos_unsupported_os_check),
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     if let Some(word) = *exit.borrow() {
         REAPED.lock().unwrap().push(word);
     }
@@ -250,12 +260,27 @@ async fn close_worker(
 mod tests;
 
 // The isolated test collects both logs after completion, on another thread.
-#[cfg(test)]
+#[cfg(all(
+    test,
+    not(elastos_unsupported_os_check),
+    any(target_os = "macos", target_os = "linux"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 static REAPED: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
-#[cfg(test)]
+#[cfg(all(
+    test,
+    not(elastos_unsupported_os_check),
+    any(target_os = "macos", target_os = "linux"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 static SIGKILLS: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    not(elastos_unsupported_os_check),
+    any(target_os = "macos", target_os = "linux"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 pub(super) fn take_evidence() -> (Vec<i32>, Vec<i32>) {
     (
         std::mem::take(&mut *REAPED.lock().unwrap()),

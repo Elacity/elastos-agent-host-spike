@@ -6,11 +6,19 @@ use super::super::{
 use super::{Call, Code, Reply, WorkerPort};
 use tokio::sync::oneshot;
 
+pub(in super::super) struct PendingGrant {
+    resource: String,
+    actions: Vec<String>,
+    rx: oneshot::Receiver<Reply>,
+    deadline: tokio::time::Instant,
+}
+
 impl WorkerPort {
-    pub(in super::super) async fn request_async(
+    /// Screen and stage the ask. A refusal here has not waited.
+    pub(in super::super) fn begin_request(
         &self,
         request: CapabilityRequest,
-    ) -> V2Result<Grant> {
+    ) -> V2Result<PendingGrant> {
         let CapabilityRequest {
             resource,
             actions,
@@ -30,12 +38,27 @@ impl WorkerPort {
         let deliver = Box::new(move |reply| {
             let _ = tx.send(reply);
         });
-        let unavailable = || Error::Unavailable("worker port unavailable".into());
         match self.submit(call, deliver) {
             Err(message) => return Err(Error::Invalid(message.into())),
-            Ok(false) => return Err(unavailable()),
+            Ok(false) => return Err(Error::Unavailable("worker port unavailable".into())),
             Ok(true) => {}
         }
+        Ok(PendingGrant {
+            resource,
+            actions,
+            rx,
+            deadline,
+        })
+    }
+
+    pub(in super::super) async fn await_request(&self, pending: PendingGrant) -> V2Result<Grant> {
+        let PendingGrant {
+            resource,
+            actions,
+            rx,
+            deadline,
+        } = pending;
+        let unavailable = || Error::Unavailable("worker port unavailable".into());
         match tokio::time::timeout_at(deadline, rx)
             .await
             .map_err(|_| Error::Timeout("approval timed out".into()))?
@@ -61,6 +84,15 @@ impl WorkerPort {
             }),
             _ => Err(Error::Internal("expected grant".into())),
         }
+    }
+
+    #[cfg(test)]
+    pub(in super::super) async fn request_async(
+        &self,
+        request: CapabilityRequest,
+    ) -> V2Result<Grant> {
+        let pending = self.begin_request(request)?;
+        self.await_request(pending).await
     }
 }
 

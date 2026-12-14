@@ -243,6 +243,18 @@ mod limits {
             false
         }));
         port.open();
+        let empty = port
+            .request_async(super::super::elastos::bus::types::CapabilityRequest {
+                resource: String::new(),
+                actions: Vec::new(),
+                reason: String::new(),
+            })
+            .await;
+        assert!(matches!(
+            empty,
+            Err(super::super::V2BusError::Invalid(message))
+                if message == "expected exactly one action"
+        ));
         let over = port
             .request_async(super::super::elastos::bus::types::CapabilityRequest {
                 resource: "x".repeat(MAX_PAYLOAD + 1),
