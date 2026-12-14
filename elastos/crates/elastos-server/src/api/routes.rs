@@ -1652,7 +1652,7 @@ pub(crate) mod tests {
         store: &std::path::Path,
         folder: &std::path::Path,
         key: &ed25519_dalek::SigningKey,
-    ) {
+    ) -> elastos_bundle_identity::LabCid {
         use crate::bundle_admission::{self, BUNDLE_WALK_BUDGET};
         let cid = bundle_admission::walk_folder(folder, BUNDLE_WALK_BUDGET)
             .unwrap()
@@ -1665,6 +1665,7 @@ pub(crate) mod tests {
             bundle_admission::tests::signed(&cid.to_string(), key),
         )
         .unwrap();
+        cid
     }
 
     /// A launch grant authorizes the caller. The signed folder still needs
@@ -1783,6 +1784,14 @@ pub(crate) mod tests {
         )
         .unwrap();
         std::fs::write(capsule_dir.join(&entrypoint), &wasm).unwrap();
+        // Staging rejects unpinned requirements itself. Give the folder a
+        // signed by-CID slot so this test reaches the launch-time check.
+        #[cfg(unix)]
+        {
+            let cid = sign_folder_fixture(temp.path(), &capsule_dir, &key);
+            let slot = crate::bundle_admission::bundle_slot(temp.path(), &cid);
+            crate::setup::copy_dir_recursive(&capsule_dir, &slot).unwrap();
+        }
         let audit_log = std::sync::Arc::new(AuditLog::new());
         let response = launch_capsule(
             Extension(std::sync::Arc::new(runtime)),
@@ -10071,7 +10080,7 @@ pub(crate) mod tests {
         }
     }
 
-    #[cfg(all(unix, feature = "prototype-agents", not(elastos_unsupported_os_check)))]
+    #[cfg(all(unix, not(elastos_unsupported_os_check)))]
     mod installed_agent_launch {
         use super::*;
         use crate::setup::release_closure_tests::{install_row, signed_closure_with_seed};
@@ -10133,6 +10142,9 @@ pub(crate) mod tests {
 
         #[tokio::test]
         async fn empty_requirements_still_need_a_release_destination() {
+            if !crate::agents::build_allows() {
+                return;
+            }
             let (fixture, admission, _) =
                 signed_closure_with_seed(&[dependency()], &[], &[], Some([0x44; 32]));
             let home = probe(&fixture.data, &["a"]).await;
@@ -10149,6 +10161,9 @@ pub(crate) mod tests {
         #[tokio::test]
         async fn member_checks_its_dependency_and_runs_the_walked_bytes() {
             use elastos_runtime::signature::{hash_content, sign_capsule, SigningKey};
+            if !crate::agents::build_allows() {
+                return;
+            }
             let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../tests/fixtures/components/a5-launch-probe");
             let mut manifest: elastos_common::CapsuleManifest =
@@ -10896,10 +10911,9 @@ pub(crate) mod tests {
         if crate::agents::require_build().is_err() {
             return;
         }
-        let home = ProbeLaunch::new(&["other"]).await;
+        let home = ProbeLaunch::new(&["other", "writer"]).await;
         let other = home.agents[0].clone();
-        let (spin_dir, spin_cid) = home.spin_host();
-        let agent = home.create_agent_for_host("spinning", &spin_cid);
+        let agent = home.agents[1].clone();
         let journal = "localhost://UsersAI/self/.AppData/Agents/agent-host/tasks/t1/journal";
         let notes = "localhost://UsersAI/self/memory/notes.md";
         let journal_suffix = "/.AppData/Agents/agent-host/tasks/t1/journal";
@@ -10907,7 +10921,10 @@ pub(crate) mod tests {
 
         let beside = home.launch(&other).await.unwrap().0;
         home.wait_pending(&beside.id).await;
-        let first = home.launch_from(&spin_dir, &agent).await.unwrap().0;
+        // Hold the guest in its first bridge call so it cannot exhaust its
+        // fuel while the second launch checks the signed host.
+        let first = home.launch(&agent).await.unwrap().0;
+        let pending = home.wait_pending(&first.id).await;
         home.wait_running(&first.id).await;
         assert_eq!(live_of(&home, &agent).await, 1);
         assert_eq!(live_of(&home, &other).await, 1);
@@ -10931,7 +10948,7 @@ pub(crate) mod tests {
             &home.context,
         )
         .unwrap();
-        assert_already_running(launch_grant(&home, &spin_dir, &agent, &grant).await);
+        assert_already_running(launch_grant(&home, &home.capsule_dir, &agent, &grant).await);
         assert_eq!(live_of(&home, &agent).await, 1);
         let next = write_ok_revision(
             &write_in_session(
@@ -10971,13 +10988,20 @@ pub(crate) mod tests {
         assert_eq!(object_bytes(&home, &agent, notes_suffix), b"onetwo");
         assert_eq!(live_of(&home, &other).await, 1);
         assert_eq!(object_bytes(&home, &agent, journal_suffix), b"journal v2");
+        assert!(home
+            .pending_store
+            .list_pending()
+            .await
+            .iter()
+            .any(|request| request.id == pending.id));
 
         let (status, _) = stop_route(&home, &first.id, Some("user")).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(live_of(&home, &agent).await, 0);
-        let again = launch_grant(&home, &spin_dir, &agent, &grant)
+        let again = launch_grant(&home, &home.capsule_dir, &agent, &grant)
             .await
             .expect("stop frees the agent, and the refused grant was not used");
+        home.wait_pending(&again.0.id).await;
         home.wait_running(&again.0.id).await;
         assert_eq!(live_of(&home, &agent).await, 1);
         assert_ne!(again.0.id, first.id);

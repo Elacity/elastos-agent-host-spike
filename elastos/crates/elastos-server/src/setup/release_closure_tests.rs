@@ -3413,6 +3413,38 @@ pub(crate) fn supervisor_carrier_manifest(name: &str) -> serde_json::Value {
     manifest
 }
 
+/// Add one component to an existing Home fixture, keeping its runtime
+/// binary and the other entries in its component list.
+pub(crate) async fn install_recorded_component(
+    home: &mut crate::installed_release::tests::Fixture,
+    name: &str,
+    archive: Vec<u8>,
+) {
+    let path = home.data.join("components.json");
+    let mut components: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let cid = catalog_head_cid(&archive).unwrap();
+    let mut row = serde_json::json!({
+        "release_path": format!("{name}-capsule.tar.gz"),
+        "install_path": format!("capsules/{name}"),
+        "extract_path": "pkg",
+        "checksum": format!("sha256:{:x}", sha2::Sha256::digest(&archive)),
+        "size": archive.len(), "cid": cid,
+    });
+    let served = HashMap::from([(cid.clone(), archive)]);
+    let component = &mut components["external"][name];
+    row["bundle_cid"] = fixture_bundle_cid(name, &row, component, &served).into();
+    component["platforms"][detect_platform()] = row;
+    fs::write(path, serde_json::to_vec(&components).unwrap()).unwrap();
+    home.bind_components_with_records(true);
+    let release = admit_installed_components(&home.data, FirstPartyCarrierContext::Setup)
+        .unwrap()
+        .unwrap();
+    install_row(home, &release.admission, name, &served[&cid], true).await;
+    let folder = home.data.join("capsules").join(name);
+    write_install_cid(&home.data, &folder, &folder).unwrap();
+}
+
 pub(crate) async fn install_row(
     home: &crate::installed_release::tests::Fixture,
     admission: &crate::capsule_record::Admission,
