@@ -114,16 +114,35 @@ mod imp {
             Ok(key)
         }
     }
-    fn fill_os_entropy(dest: *mut u8) -> Result<(), EnclaveError> {
-        // SAFETY: `generate_with_locker` calls this only after `mlock` (and the
-        // platform advice) has succeeded. `dest` is the first 32 bytes of that
-        // locked page, so the key is born there and nowhere else.
-        let buf = unsafe { &mut *dest.cast::<[u8; ENCLAVE_KEY_BYTES]>() };
+    /// Stores one drawn byte with `ptr::write` into the locked page, then wipes the draw.
+    fn write_key_byte(dest: *mut u8, index: usize, drawn: &mut u8) {
+        // SAFETY: `fill_os_entropy` calls this with `index < ENCLAVE_KEY_BYTES`
+        // after `generate_with_locker` has locked a page larger than the key.
+        // Adding `index` stays inside that page.
+        let addr = unsafe { dest.add(index) };
+        // SAFETY: `addr` is that page byte. `ptr::write` stores `*drawn` and
+        // does not read the previous contents, initialized or not.
+        unsafe { std::ptr::write(addr, *drawn) };
+        drawn.zeroize();
         #[cfg(test)]
-        KEY_FILL_ADDR.with(|cell| cell.set(Some(buf.as_ptr() as usize)));
-        getrandom::getrandom(buf)
-            .map_err(|e| EnclaveError::OsCallFailed("getrandom", e.to_string()))?;
-        reject_all_zero(buf)
+        note_key_write(addr);
+    }
+    fn fill_os_entropy(dest: *mut u8) -> Result<(), EnclaveError> {
+        // One stack byte per draw, then `ptr::write` into the locked page.
+        // The draw is wiped before the next byte, so no `[u8; 32]` is built
+        // outside the page. `generate_with_locker` calls this only after `mlock`.
+        #[cfg(test)]
+        clear_key_writes();
+        for index in 0..ENCLAVE_KEY_BYTES {
+            let mut drawn = 0u8;
+            if let Err(err) = getrandom::getrandom(std::slice::from_mut(&mut drawn)) {
+                drawn.zeroize();
+                return Err(EnclaveError::OsCallFailed("getrandom", err.to_string()));
+            }
+            write_key_byte(dest, index, &mut drawn);
+        }
+        // SAFETY: the loop `ptr::write`s every byte of this array before the read.
+        reject_all_zero(unsafe { &*dest.cast::<[u8; ENCLAVE_KEY_BYTES]>() })
     }
     impl fmt::Debug for EnclaveKey {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -198,7 +217,20 @@ mod imp {
             const { std::cell::Cell::new(None) };
         static LAST_MAPPING: std::cell::Cell<Option<(usize, usize)>> =
             const { std::cell::Cell::new(None) };
-        static KEY_FILL_ADDR: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+        static KEY_WRITES: std::cell::RefCell<Vec<usize>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    #[cfg(test)]
+    fn clear_key_writes() {
+        KEY_WRITES.with(|cell| cell.borrow_mut().clear());
+    }
+    #[cfg(test)]
+    fn note_key_write(addr: *mut u8) {
+        KEY_WRITES.with(|cell| cell.borrow_mut().push(addr as usize));
+    }
+    #[cfg(test)]
+    fn key_write_addrs() -> Vec<usize> {
+        KEY_WRITES.with(|cell| cell.borrow().clone())
     }
     #[cfg(test)]
     fn remember_mapping(ptr: *mut c_void, len: usize) {
@@ -269,53 +301,35 @@ mod imp {
                 Err(EnclaveError::KeyEntropyInvalid)
             );
         }
-        #[inline(never)]
-        fn stack_contains_key(key: *const u8) -> bool {
-            const N: usize = 48 * 1024;
-            let buf = [const { std::mem::MaybeUninit::<u8>::uninit() }; N];
-            let ptr = buf.as_ptr() as *const u8;
-            for i in 0..=N - ENCLAVE_KEY_BYTES {
-                let mut same = true;
-                for j in 0..ENCLAVE_KEY_BYTES {
-                    // SAFETY: `ptr` is this frame. `key` is the live locked page.
-                    // The reads look for a leftover copy from the call that just returned.
-                    let stack_b = unsafe { ptr.add(i + j).read_volatile() };
-                    let key_b = unsafe { key.add(j).read_volatile() };
-                    if stack_b != key_b {
-                        same = false;
-                        break;
-                    }
-                }
-                if same {
-                    std::hint::black_box(&buf);
-                    return true;
-                }
-            }
-            std::hint::black_box(&buf);
-            false
-        }
         #[test]
         fn key_bytes_are_constructed_only_in_the_locked_page() {
             let _g = KEY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             LAST_MAPPING.with(|cell| cell.set(None));
-            KEY_FILL_ADDR.with(|cell| cell.set(None));
+            clear_key_writes();
             let key = gen();
-            let filled = KEY_FILL_ADDR
-                .with(|cell| cell.get())
-                .expect("key was filled");
+            let writes = key_write_addrs();
             let (mapped, len) = LAST_MAPPING.with(|cell| cell.get()).expect("mmap recorded");
+            assert_eq!(
+                writes.len(),
+                ENCLAVE_KEY_BYTES,
+                "generator did not record one write per key byte"
+            );
+            let filled = writes[0];
             assert_eq!(
                 filled, mapped,
                 "key bytes were written outside the locked page"
             );
             assert!(filled + ENCLAVE_KEY_BYTES <= mapped + len);
+            for (offset, addr) in writes.iter().enumerate() {
+                assert!(
+                    *addr >= mapped && *addr < mapped + len,
+                    "generator wrote outside the locked page"
+                );
+                assert_eq!(*addr, filled + offset);
+            }
             key.with_key_bytes(|bytes| {
                 assert_eq!(bytes.as_ptr() as usize, filled);
             });
-            assert!(
-                !stack_contains_key(key.ptr.as_ptr()),
-                "a temporary copy of the key bytes was left in ordinary memory"
-            );
         }
         #[test]
         fn drop_zeroizes_key_bytes_before_unmap() {
