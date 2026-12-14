@@ -2656,6 +2656,7 @@ fn prepared_update_hands_off_only_with_a_consumed_request() {
         crate::install_transaction::refuse_pending_home_start(&fixture.data, &fixture.binary)
             .unwrap_err();
     assert!(hint.to_string().contains("elastos update"));
+    assert!(hint.to_string().contains("elastos home --browser"));
     write_private(&fixture.directory.join(ACTIVE_REQUEST), &choice_fixture().1).unwrap();
     assert!(handoff().unwrap().is_some());
 }
@@ -4203,6 +4204,14 @@ async fn pre_cutover_apply_restores_202_when_300_misses_readiness() {
     let heavy = crate::test_support::enter_heavy_test().await;
     let mut scenario = upgrade_scenario(&heavy).await;
     let fixture = &scenario.fixture;
+    fs::create_dir(fixture.data.join("Users")).unwrap();
+    let user_files = [
+        ("owner-data", b"owner data before update\n".as_slice()),
+        ("Users/note.bin", b"\x00\xffsaved note\x00".as_slice()),
+    ];
+    for (name, bytes) in user_files {
+        fixture.file(&fixture.data.join(name), bytes, 0o600);
+    }
     let (endpoint, serving) =
         serve_restart_update(fixture, &scenario.request, &scenario.fetch).await;
     // The local source fixture installs its loopback ticket before the update.
@@ -4226,6 +4235,9 @@ async fn pre_cutover_apply_restores_202_when_300_misses_readiness() {
     assert!(!fixture.data.join("candidate-ready").exists());
     controller.finish_request().unwrap();
     check_restored_home(fixture, &mut controller, old).await;
+    for (name, bytes) in user_files {
+        assert_eq!(fs::read(fixture.data.join(name)).unwrap(), bytes, "{name}");
+    }
 }
 
 #[tokio::test]

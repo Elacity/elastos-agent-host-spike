@@ -2024,6 +2024,10 @@ pub(crate) fn refuse_pending_home_start(data_dir: &Path, binary: &Path) -> anyho
 }
 
 /// Before restart planning, only a consumed request distinguishes Home from the CLI.
+/// Shipped v2.0.2 hands recovery to the controller only once the restart record
+/// exists (CandidatePending onward). Staging and Prepared without that record
+/// get automatic handoff only after this release's controller is installed.
+/// On v2.0.2, run `elastos update` and then `elastos home --browser` instead.
 pub(crate) fn pending_restart_recovery(
     data_dir: &Path,
     binary: &Path,
@@ -2045,7 +2049,7 @@ fn pending_home_recovery_hint(journal: &Journal) -> &'static str {
     {
         "An interrupted installation requires recovery. Run install.sh again before starting Home."
     } else {
-        "An interrupted command-line update requires recovery. Run `elastos update` again before starting Home."
+        "An interrupted command-line update requires recovery. Run `elastos update` again. After it succeeds, run `elastos home --browser`."
     }
 }
 
