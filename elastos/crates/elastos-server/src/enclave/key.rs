@@ -371,52 +371,16 @@ mod imp {
             }
             #[cfg(target_os = "macos")]
             {
-                let _ = len;
-                // SAFETY: flavor 9 is `VM_REGION_BASIC_INFO_64` and the buffer is 9 ints.
-                // The call does not load through `addr`. `mach_task_self_` is this task's port.
+                // SAFETY: Darwin checks the aligned range in the kernel. Only a
+                // hole returns ENOMEM. Read this thread's errno on failure.
                 unsafe {
-                    let mut start = addr as u64;
-                    let mut size = 0u64;
-                    let mut info = [0i32; 9];
-                    let mut count = 9u32;
-                    let mut object = 0u32;
-                    let kr = mach_vm_region(
-                        mach_task_self_,
-                        &mut start,
-                        &mut size,
-                        9,
-                        info.as_mut_ptr(),
-                        &mut count,
-                        &mut object,
-                    );
-                    if kr == libc::KERN_INVALID_ADDRESS {
-                        0
-                    } else if kr != libc::KERN_SUCCESS {
-                        3
-                    } else {
-                        let start = start as usize;
-                        let end = start.saturating_add(size as usize);
-                        if addr >= start && addr < end {
-                            2
-                        } else {
-                            0
-                        }
+                    match libc::msync(addr as *mut c_void, len, libc::MS_ASYNC) {
+                        0 => 2,
+                        -1 if *libc::__error() == libc::ENOMEM => 0,
+                        _ => 3,
                     }
                 }
             }
-        }
-        #[cfg(target_os = "macos")]
-        extern "C" {
-            static mach_task_self_: libc::mach_port_t;
-            fn mach_vm_region(
-                target_task: libc::mach_port_t,
-                address: *mut u64,
-                size: *mut u64,
-                flavor: libc::c_int,
-                info: *mut libc::c_int,
-                info_cnt: *mut libc::mach_msg_type_number_t,
-                object_name: *mut libc::mach_port_t,
-            ) -> libc::kern_return_t;
         }
         #[test]
         fn mlock_failure_refuses_key_creation() {
@@ -549,6 +513,7 @@ mod imp {
             let key = gen();
             let addr = key.ptr.as_ptr() as usize;
             let len = key.page_size;
+            assert_eq!(child_probe(addr, len), 2, "probe missed the parent's page");
             // SAFETY: `fork` copies this thread. The child only queries the map, then `_exit`s.
             let pid = unsafe { libc::fork() };
             if pid == 0 {
