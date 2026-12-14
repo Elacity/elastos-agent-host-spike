@@ -15,7 +15,7 @@ use elastos_bundle_identity::{checked_bundle_within, Budget, CheckedBundle, LabC
 use elastos_common::{AuthorityBound, CapsuleManifest, CapsuleType, ElastosError, Result};
 use elastos_compute::providers::{
     component_bridge_leg, BridgeHostcall, BridgeHostcallAsync, ComponentBridgeLeg,
-    ComponentProvider, STOPPED_BEFORE_RUN, STOPPED_DURING_START,
+    ComponentProvider, RunningPublication, STOPPED_BEFORE_RUN, STOPPED_DURING_START,
 };
 use elastos_compute::{CapsuleHandle, ComputeProvider, ResidentLifecycle};
 use elastos_storage::StorageProvider;
@@ -484,6 +484,19 @@ impl<'a> AdmittedLoadGuard<'a> {
     }
 }
 
+/// Test owner controls for one admitted worker. The driver reads them when
+/// a stop or an interrupt arrives.
+#[cfg(all(
+    test,
+    not(elastos_unsupported_os_check),
+    any(target_os = "macos", target_os = "linux"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+struct WorkerControl {
+    loss: Arc<AtomicBool>,
+    interrupt: Arc<tokio::sync::Notify>,
+}
+
 /// The main ElastOS runtime
 pub struct Runtime {
     // Keep the storage provider alive for runtime/lifecycle ownership even
@@ -578,6 +591,22 @@ pub struct Runtime {
     /// own id so two plants still do not share a gate.
     #[cfg(test)]
     plant_key: std::sync::OnceLock<String>,
+    /// Test-only. Production folder starts stay on the local engine.
+    #[cfg(all(
+        test,
+        not(elastos_unsupported_os_check),
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    worker_starts: AtomicBool,
+    /// One control per admitted worker, in admission order.
+    #[cfg(all(
+        test,
+        not(elastos_unsupported_os_check),
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    worker_controls: StdMutex<Vec<WorkerControl>>,
 }
 
 #[derive(Default)]
@@ -1238,6 +1267,11 @@ impl ActivationStop {
     /// is raised. The watcher may still be writing `ended_at`.
     fn is_stopping(&self) -> bool {
         self.flag.requested.load(Ordering::Acquire) || self.any_open()
+    }
+
+    /// A committed stop. An open ticket that has not finished stays false.
+    fn committed(&self) -> bool {
+        self.flag.requested.load(Ordering::Acquire)
     }
 
     fn withdraw(&self, id: u64) {
@@ -2380,6 +2414,54 @@ struct ComponentBridgeTables {
     plan_book: Arc<StdMutex<PlanBook>>,
 }
 
+#[cfg(test)]
+static RUNNING_PUBLICATIONS: StdMutex<Vec<String>> = StdMutex::new(Vec::new());
+
+#[cfg(test)]
+fn note_running_publication(id: &str) {
+    RUNNING_PUBLICATIONS
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .push(id.to_string());
+}
+
+#[cfg(test)]
+pub(crate) fn running_was_published(id: &str) -> bool {
+    RUNNING_PUBLICATIONS
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .iter()
+        .any(|row| row == id)
+}
+
+fn publish_worker_row(
+    rows: &mut HashMap<String, RunningCapsuleInfo>,
+    id: &str,
+    handle_id: &elastos_common::CapsuleId,
+    publish: &std::sync::Mutex<bool>,
+    committed: bool,
+) -> bool {
+    let suppress = publish.lock().unwrap_or_else(|err| err.into_inner());
+    if *suppress || committed {
+        return false;
+    }
+    let Some(info) = rows.get_mut(id) else {
+        return false;
+    };
+    if info.ended_at.is_some()
+        || info
+            .handle
+            .as_ref()
+            .is_none_or(|item| item.id != *handle_id)
+    {
+        return false;
+    }
+    info.status = CAPSULE_RUNNING.to_string();
+    #[cfg(test)]
+    note_running_publication(id);
+    true
+}
+
 impl Runtime {
     /// Home's shared grant and frame projection, also used by the Supervisor.
     pub fn host_state(&self) -> Arc<elastos_compute::providers::HostState> {
@@ -2422,6 +2504,20 @@ impl Runtime {
             stop_wait_token: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             plant_key: std::sync::OnceLock::new(),
+            #[cfg(all(
+                test,
+                not(elastos_unsupported_os_check),
+                any(target_os = "macos", target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            worker_starts: AtomicBool::new(false),
+            #[cfg(all(
+                test,
+                not(elastos_unsupported_os_check),
+                any(target_os = "macos", target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            worker_controls: StdMutex::new(Vec::new()),
         }
     }
 
@@ -2463,6 +2559,20 @@ impl Runtime {
             stop_wait_token: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             plant_key: std::sync::OnceLock::new(),
+            #[cfg(all(
+                test,
+                not(elastos_unsupported_os_check),
+                any(target_os = "macos", target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            worker_starts: AtomicBool::new(false),
+            #[cfg(all(
+                test,
+                not(elastos_unsupported_os_check),
+                any(target_os = "macos", target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            worker_controls: StdMutex::new(Vec::new()),
         }
     }
 
@@ -3863,6 +3973,49 @@ impl Runtime {
         arm_watch_pause(&self.plant_key(), point)
     }
 
+    /// Folder starts in this test use the installed worker instead of the
+    /// local engine. Production routing does not read this flag.
+    #[cfg(all(
+        test,
+        not(elastos_unsupported_os_check),
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn select_worker_starts_for_test(&self, enabled: bool) {
+        self.worker_starts.store(enabled, Ordering::Release);
+    }
+
+    #[cfg(all(
+        test,
+        not(elastos_unsupported_os_check),
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn worker_control_len_for_test(&self) -> usize {
+        self.worker_controls
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .len()
+    }
+
+    #[cfg(all(
+        test,
+        not(elastos_unsupported_os_check),
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) fn worker_control_for_test(
+        &self,
+        index: usize,
+    ) -> (Arc<AtomicBool>, Arc<tokio::sync::Notify>) {
+        let controls = self
+            .worker_controls
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let item = &controls[index];
+        (Arc::clone(&item.loss), Arc::clone(&item.interrupt))
+    }
+
     #[cfg(all(test, unix))]
     pub(crate) async fn prepare_stop_target_for_test(&self, id: &str) {
         assert!(
@@ -4652,22 +4805,61 @@ impl Runtime {
         // A component is always compiled from the bytes checked above. The
         // provider's own `load(path)` reads the file itself and checks nothing,
         // so it is for capsules that are not components.
-        let mut handle = match (admitted_bytes, &self.component_provider) {
-            (Some(bytes), Some(component)) if dev_unsigned => {
-                self.load_dev_unsigned_component(component, bytes, manifest)
-                    .await?
+        let component_capsule = manifest.is_component_capsule();
+        let mut admitted_bytes = admitted_bytes;
+        let mut manifest = Some(manifest);
+        #[cfg(all(
+            test,
+            not(elastos_unsupported_os_check),
+            any(target_os = "macos", target_os = "linux"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        let worker_handle = if component_capsule
+            && (self.worker_starts.load(Ordering::Acquire)
+                || std::env::var("ELASTOS_TEST_WORKER_STARTS").ok().as_deref() == Some("1"))
+        {
+            Some(
+                self.admit_checked_worker(
+                    admitted_bytes.take(),
+                    manifest.take().expect("manifest"),
+                    &signer,
+                    dev_unsigned,
+                    folder_data_dir.as_deref(),
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        #[cfg(not(all(
+            test,
+            not(elastos_unsupported_os_check),
+            any(target_os = "macos", target_os = "linux"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
+        let worker_handle = None;
+        let _ = component_capsule;
+        let mut handle = if let Some(handle) = worker_handle {
+            handle
+        } else {
+            let manifest = manifest.take().expect("manifest");
+            match (admitted_bytes.take(), &self.component_provider) {
+                (Some(bytes), Some(component)) if dev_unsigned => {
+                    self.load_dev_unsigned_component(component, bytes, manifest)
+                        .await?
+                }
+                (Some(bytes), Some(component)) => {
+                    #[cfg(test)]
+                    self.live_run_await("load").await;
+                    component.load_admitted(bytes, manifest).await?
+                }
+                (Some(_), None) => {
+                    return Err(ElastosError::Compute(
+                        "No component compute provider is configured".to_string(),
+                    ))
+                }
+                (None, _) => provider.load(path, manifest).await?,
             }
-            (Some(bytes), Some(component)) => {
-                #[cfg(test)]
-                self.live_run_await("load").await;
-                component.load_admitted(bytes, manifest).await?
-            }
-            (Some(_), None) => {
-                return Err(ElastosError::Compute(
-                    "No component compute provider is configured".to_string(),
-                ))
-            }
-            (None, _) => provider.load(path, manifest).await?,
         };
         if handle.manifest.bus_contract.as_deref() == Some(elastos_common::ELASTOS_BUS_V2_CONTRACT)
         {
@@ -4692,6 +4884,78 @@ impl Runtime {
         .await?;
 
         Ok(Selected::Started(Box::new((handle, signer))))
+    }
+
+    /// A test-only worker start. The guest bytes do not choose this path.
+    /// Unsigned dev loads and a Home that is not the installed release are
+    /// refused before any local compile. The resident type and `spawn` exist
+    /// only on the Unix worker module.
+    #[cfg(all(
+        test,
+        not(elastos_unsupported_os_check),
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    async fn admit_checked_worker(
+        &self,
+        bytes: Option<Vec<u8>>,
+        manifest: CapsuleManifest,
+        signer: &Signer,
+        dev_unsigned: bool,
+        folder_data_dir: Option<&Path>,
+    ) -> Result<CapsuleHandle> {
+        if *signer == Signer::UnsignedDev || dev_unsigned {
+            return Err(ElastosError::InvalidManifest(
+                "worker requires checked admission".into(),
+            ));
+        }
+        let bytes = bytes.ok_or_else(|| {
+            ElastosError::InvalidManifest(crate::agent_admission::NOT_A_COMPONENT.into())
+        })?;
+        let component = self
+            .component_provider
+            .clone()
+            .ok_or_else(|| ElastosError::Compute("worker requires a component provider".into()))?;
+        let home = match &*self.unsigned_capsules.read().await {
+            UnsignedCapsules::InstalledRelease { capsules, home }
+                if folder_data_dir == Some(capsules.as_path()) =>
+            {
+                home.clone()
+            }
+            _ => {
+                return Err(ElastosError::Compute(
+                    "worker requires an installed Home".into(),
+                ))
+            }
+        };
+        let loss = Arc::new(AtomicBool::new(false));
+        let interrupt = Arc::new(tokio::sync::Notify::new());
+        self.worker_controls
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .push(WorkerControl {
+                loss: Arc::clone(&loss),
+                interrupt: Arc::clone(&interrupt),
+            });
+        let manifest_for_run = manifest.clone();
+        component
+            .register_worker(manifest, move |ready, stop, order, reap| async move {
+                let request = crate::worker_resident::Resident {
+                    manifest: manifest_for_run,
+                    ready,
+                    stop,
+                    order,
+                    mode: crate::worker_resident::TestStop::Cooperate,
+                    loss,
+                    interrupt,
+                    run_sent: None,
+                };
+                match worker_load_home::spawn(home, bytes, Some(request), Some(reap)).await {
+                    Ok(futures_util::future::Either::Right(end)) => Ok(end),
+                    other => Err(ElastosError::Compute(format!("{other:?}"))),
+                }
+            })
+            .await
     }
 
     /// The dev-only component load: no CID, no closure, maybe no signature.
@@ -5914,17 +6178,55 @@ impl Runtime {
                     }
                 }
             }
-            component
+            let provider = Arc::clone(&component);
+            provider
                 .set_activation_order(&handle.id, Arc::clone(&held.stop.order))
                 .await;
-            let component: &dyn ResidentLifecycle = component.as_ref();
+            let component: &dyn ResidentLifecycle = provider.as_ref();
             let outcome = match component.start_resident(&handle).await {
                 Ok(mut activation) => {
                     // Only the compute worker's `started` moves the entry from
-                    // admission's `starting` to `running`.
-                    if let Some(info) = registry.write().await.get_mut(&id.0) {
-                        info.status = CAPSULE_RUNNING.to_string();
+                    // admission's `starting` to `running`. A worker row waits
+                    // until the stop latch says this activation is still live.
+                    match provider.running_publication(&handle.id).await {
+                        RunningPublication::Local => {
+                            if let Some(info) = registry.write().await.get_mut(&id.0) {
+                                info.status = CAPSULE_RUNNING.to_string();
+                                #[cfg(test)]
+                                note_running_publication(&id.0);
+                            }
+                        }
+                        RunningPublication::Ended => {
+                            // Stop can remove the provider entry before this
+                            // match. The row is still starting. A test pauses
+                            // here and checks that Running is not written.
+                            #[cfg(all(test, unix))]
+                            pause_watch(&held.plant_key, "publish").await;
+                        }
+                        RunningPublication::Worker { publish, order } => {
+                            // The pause is before the lock, so a test can record
+                            // an exit and then see that Running is not published.
+                            #[cfg(all(test, unix))]
+                            pause_watch(&held.plant_key, "publish").await;
+                            let mut rows = registry.write().await;
+                            let committed = held.stop.committed();
+                            let mut write_row = || {
+                                publish_worker_row(
+                                    &mut rows, &id.0, &handle.id, &publish, committed,
+                                )
+                            };
+                            if let Some(order) = order.as_ref() {
+                                order.publish_unless_exited(&mut write_row);
+                            } else {
+                                write_row();
+                            }
+                        }
                     }
+                    // After the publication decision, including a decision
+                    // that writes nothing. A test can observe a Running write
+                    // that a later terminal write would hide.
+                    #[cfg(all(test, unix))]
+                    pause_watch(&held.plant_key, "published").await;
                     #[cfg(all(test, unix))]
                     pause_watch(&held.plant_key, "outcome").await;
                     Ok(activation.ended().await)
@@ -6600,6 +6902,19 @@ pub(crate) mod tests {
         Component, ComponentImportSection, ComponentTypeRef as EncodedComponentTypeRef,
         ComponentTypeSection, InstanceType,
     };
+
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    mod worker_red_tests;
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    mod worker_watcher_tests;
 
     pub(super) fn documents_register_should_yield() -> bool {
         DOCUMENTS_REGISTER_YIELD.load(Ordering::SeqCst)
@@ -12860,7 +13175,7 @@ pub(crate) mod tests {
                 provider: &provider,
                 pid: Arc::default(),
             };
-            let handle = fixture.load_admitted(bytes, manifest).await?;
+            let handle = fixture.load_admitted(bytes, manifest, !v2).await?;
             assert!(!live_child(None));
             let mut activation = provider.start_resident(&handle).await?;
             let owned = fixture.pid.get().copied();

@@ -3,6 +3,10 @@ use anyhow::{ensure, Context, Result};
 use elastos_common::worker_load::{body_length, Event, Loaded, Outcome, MAX_CHUNK_BYTES};
 use elastos_common::{CapsuleManifest, ELASTOS_BUS_V2_CONTRACT};
 use elastos_compute::providers::ActivationOrder;
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -16,6 +20,12 @@ pub(crate) struct Resident {
     pub stop: oneshot::Receiver<Instant>,
     #[cfg(test)]
     pub mode: TestStop,
+    /// Set before a stop. The owner then signals through `signal_kill`.
+    #[cfg(test)]
+    pub loss: Arc<AtomicBool>,
+    /// The test notifies this to signal loss before any stop request.
+    #[cfg(test)]
+    pub interrupt: Arc<tokio::sync::Notify>,
     pub order: std::sync::Arc<ActivationOrder>,
     #[cfg(test)]
     pub run_sent: Option<oneshot::Sender<()>>,
@@ -66,6 +76,18 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
     let (mut deadline, mut force) = (Some(start), None);
     let (mut status, mut eof, mut ended) = (None, false, None);
     let mut controlled = false;
+    #[cfg(test)]
+    let interrupt = Arc::clone(&request.interrupt);
+    #[cfg(test)]
+    let mut interrupt_wait = std::pin::pin!(interrupt.notified());
+    #[cfg(not(test))]
+    let mut interrupt_wait = std::pin::pin!(std::future::pending::<()>());
+    // Production has no test interrupt. The arm stays so the select does not
+    // depend on a cfg attribute. It is disabled because `saw_interrupt` starts set.
+    let mut saw_interrupt = !cfg!(test);
+    // 2e: a grace kill continues the read so a buffered Ended can still arrive.
+    // The limit bit is fixed only after that frame, and only a confirmed SIGKILL
+    // may synthesize the stop outcome.
     let mut escalated = false;
 
     // read() is cancellation safe. Keep the cursor and the first-byte timer
@@ -99,6 +121,13 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
             word = async { exit.wait_for(Option::is_some).await.map(|s| *s) }, if !exited => {
                 status = word?;
                 request.order.observe_process_exit();
+            }
+            // A test loss is not left behind bytes the guest already wrote.
+            // Production disables this arm (`saw_interrupt` starts set).
+            _ = &mut interrupt_wait, if !terminal && !saw_interrupt => {
+                saw_interrupt = true;
+                signal_kill(io);
+                deadline = Some(Instant::now() + 2 * SECOND);
             }
             n = io.read(&mut buf[pos..]), if !eof => {
                 let n = n?;
@@ -138,7 +167,9 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
             stop = &mut request.stop, if !terminal && !controlled => {
                 controlled = true;
                 #[cfg(test)]
-                if request.mode == TestStop::LoseWorker {
+                if request.mode == TestStop::LoseWorker
+                    || request.loss.load(Ordering::Acquire)
+                {
                     signal_kill(io);
                     deadline = Some(Instant::now() + 2 * SECOND);
                     continue;

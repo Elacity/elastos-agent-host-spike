@@ -31,6 +31,9 @@ tracing = "0.1"
 test-fixtures = []
 test-hooks = []
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(journey_spin)"] }
+
 [dev-dependencies]
 tokio = { version = "1.0", features = ["full", "test-util"] }
 tempfile = "3.0"

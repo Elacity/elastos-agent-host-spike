@@ -15,6 +15,7 @@ async fn exchange_load(
         None,
         done,
         |_| unreachable!(),
+        None,
     ));
     load_only(rx.await??)
 }
@@ -311,13 +312,15 @@ async fn maximum_load_round_trips_through_the_worker_protocol() {
     any(target_os = "macos", target_os = "linux"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-async fn direct_worker() -> Result<(
+async fn direct_worker(
+    spin: bool,
+) -> Result<(
     tempfile::TempDir,
     u32,
     elastos_provider_fence::ForkChild,
     impl AsyncRead + AsyncWrite + Unpin + Send,
 )> {
-    use crate::runtime::worker_load_installed_tests::worker_binary;
+    use crate::runtime::worker_load_installed_tests::{worker_binary, worker_spin_binary};
     use std::{
         os::unix::process::CommandExt,
         process::{Command, Stdio},
@@ -326,7 +329,12 @@ async fn direct_worker() -> Result<(
 
     let temp = tempfile::tempdir()?;
     let binary = temp.path().join("stop-fixture");
-    crate::test_support::write_from_child(&binary, worker_binary(), 0o700);
+    let worker = if spin {
+        worker_spin_binary()
+    } else {
+        worker_binary()
+    };
+    crate::test_support::write_from_child(&binary, worker, 0o700);
     let mut child = Command::new(binary)
         .env_clear()
         .current_dir(temp.path())
@@ -356,33 +364,46 @@ impl crate::runtime::tests::ResidentFixture<'_> {
         &self,
         bytes: Vec<u8>,
         manifest: elastos_common::CapsuleManifest,
+        spin: bool,
     ) -> elastos_common::Result<elastos_compute::CapsuleHandle> {
         use elastos_common::ElastosError;
         let child = self.pid.clone();
         self.provider
-            .register_worker(manifest.clone(), move |ready, stop, order| async move {
-                let (_temp, pid, fork, io) = direct_worker()
-                    .await
-                    .map_err(|e| ElastosError::Compute(e.to_string()))?;
-                child.set(pid).expect("only one child per handle");
-                let run = Resident {
-                    manifest,
-                    ready,
-                    stop,
-                    order,
-                    mode: TestStop::LoseWorker,
-                    run_sent: None,
-                };
-                let (done, result) = oneshot::channel();
-                super::exchange_load(io, fork.exit_watch(), bytes, Some(run), done, move |_| {
-                    fork.signal_kill()
-                })
-                .await;
-                match result.await.unwrap() {
-                    Ok(Either::Right(outcome)) => Ok(outcome),
-                    other => Err(ElastosError::Compute(format!("{other:?}"))),
-                }
-            })
+            .register_worker(
+                manifest.clone(),
+                move |ready, stop, order, reap| async move {
+                    let reap = reap;
+                    let (_temp, pid, fork, io) = direct_worker(spin)
+                        .await
+                        .map_err(|e| ElastosError::Compute(e.to_string()))?;
+                    child.set(pid).expect("only one child per handle");
+                    let run = Resident {
+                        manifest,
+                        ready,
+                        stop,
+                        order,
+                        mode: TestStop::LoseWorker,
+                        loss: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                        interrupt: std::sync::Arc::new(tokio::sync::Notify::new()),
+                        run_sent: None,
+                    };
+                    let (done, result) = oneshot::channel();
+                    super::exchange_load(
+                        io,
+                        fork.exit_watch(),
+                        bytes,
+                        Some(run),
+                        done,
+                        move |_| fork.signal_kill(),
+                        Some(reap),
+                    )
+                    .await;
+                    match result.await.unwrap() {
+                        Ok(Either::Right(outcome)) => Ok(outcome),
+                        other => Err(ElastosError::Compute(format!("{other:?}"))),
+                    }
+                },
+            )
             .await
     }
 }
@@ -400,7 +421,7 @@ async fn resident_escalation_waits_for_the_worker_signal() -> Result<()> {
     if !crate::binaries::run_isolated(name) {
         return Ok(());
     }
-    let (_temp, pid, fork, io) = direct_worker().await?;
+    let (_temp, pid, fork, io) = direct_worker(false).await?;
     let exit = fork.exit_watch();
     let bytes = wat::parse_str(include_str!(
         "../../../tests/fixtures/components/v2-resident.wat"
@@ -417,6 +438,7 @@ async fn resident_escalation_waits_for_the_worker_signal() -> Result<()> {
         Some(run),
         done,
         move |_| fork.signal_kill(),
+        None,
     ));
     started.await?;
     stop.send(Instant::now()).unwrap();
@@ -425,10 +447,10 @@ async fn resident_escalation_waits_for_the_worker_signal() -> Result<()> {
         Either::Right(Outcome::StopDeadline)
     ));
     assert_eq!(*exit.borrow(), Some(libc::SIGKILL));
+    owner.await?;
     let (reaped, targets) = take_evidence();
     assert_eq!(reaped, [libc::SIGKILL]);
     assert!(targets.contains(&(pid as i32)));
-    owner.await?;
     Ok(())
 }
 
@@ -453,6 +475,7 @@ async fn resident_keeps_stdin_open_for_run() -> Result<()> {
             Some(run),
             done,
             move |_| signal.send(()).unwrap(),
+            None,
         ));
         let ack = ack(receive(&mut peer).await);
         let receipt = Loaded::decode(&serde_json::to_vec(&ack)?)?;
@@ -622,6 +645,7 @@ async fn buffered_limit(force: bool, word: i32) -> Result<()> {
         Some(run),
         done,
         move |_| signal.send(()).unwrap(),
+        None,
     ));
     let ack = ack(receive(&mut peer).await);
     let receipt = Loaded::decode(&serde_json::to_vec(&ack)?)?;
@@ -675,20 +699,29 @@ async fn cancelled_worker_writes_one_stop_and_freezes_limit_before_reap() -> Res
     let (io, mut peer) = duplex(4096);
     let (reap, exit) = watch::channel(None);
     let handle = provider
-        .register_worker(run.manifest.clone(), move |ready, stop, order| async move {
-            run.ready = ready;
-            run.stop = stop;
-            run.order = order;
-            let (done, result) = oneshot::channel();
-            super::exchange_load(io, exit, vec![42], Some(run), done, |_| {
-                panic!("forced stop")
-            })
-            .await;
-            match result.await.unwrap() {
-                Ok(Either::Right(outcome)) => Ok(outcome),
-                other => Err(ElastosError::Compute(format!("{other:?}"))),
-            }
-        })
+        .register_worker(
+            run.manifest.clone(),
+            move |ready, stop, order, reap| async move {
+                run.ready = ready;
+                run.stop = stop;
+                run.order = order;
+                let (done, result) = oneshot::channel();
+                super::exchange_load(
+                    io,
+                    exit,
+                    vec![42],
+                    Some(run),
+                    done,
+                    |_| panic!("forced stop"),
+                    Some(reap),
+                )
+                .await;
+                match result.await.unwrap() {
+                    Ok(Either::Right(outcome)) => Ok(outcome),
+                    other => Err(ElastosError::Compute(format!("{other:?}"))),
+                }
+            },
+        )
         .await?;
     provider
         .set_activation_order(&handle.id, order.clone())

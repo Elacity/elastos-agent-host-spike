@@ -2723,17 +2723,17 @@ const inventory = readdirSync(new URL("../capsules/", import.meta.url)).flatMap(
   const path = new URL(`../capsules/${name}/capsule.json`, import.meta.url);
   return existsSync(path) ? [JSON.parse(readFileSync(path, "utf8"))] : [];
 });
-assert(inventory.length === 39, "Update the exact capsule role/policy inventory when membership changes");
+assert(inventory.length === 40, "Update the exact capsule role/policy inventory when membership changes");
 for (const [policy, count] of [["single", 12], ["hybrid", 6], ["multiple", 2]]) {
   assert(inventory.filter((manifest) => manifest.window_policy === policy).length === count, `${policy} inventory drift`);
 }
-for (const [role, count] of [["provider", 14], ["content", 2], ["shell", 2]]) {
+for (const [role, count] of [["provider", 15], ["content", 2], ["shell", 2]]) {
   const owned = inventory.filter((manifest) => manifest.role === role);
   assert(owned.length === count && owned.every((manifest) => !manifest.window_policy), `${role} must retain its owned non-window role`);
 }
 assert(inventory.filter((manifest) => manifest.role === "app" && !manifest.window_policy).map((manifest) => manifest.name).sort().join(",") === "home",
   "Home alone owns the app host role without a window policy");
-console.log("[home-shell-regression] all39 roles, own menus and selected Player: PASS");
+console.log("[home-shell-regression] all40 roles, own menus and selected Player: PASS");
 
 const navigationFunction = (source, name) => {
   const start = source.search(new RegExp(`(?:async )?function ${name}\\(`));
