@@ -11,6 +11,9 @@ use subtle::ConstantTimeEq;
 
 const PURPOSE: &str = "recovery-archive";
 
+#[cfg(test)]
+mod tests;
+
 fn legacy_or_new(path: &Path, persist: bool) -> Result<Key> {
     let mut key = Key::default();
     if observe_optional_regular_file_identity(path, PURPOSE)?.is_some() {
@@ -18,7 +21,7 @@ fn legacy_or_new(path: &Path, persist: bool) -> Result<Key> {
         ensure!(file.metadata()?.len() == 32, "invalid recovery archive key");
         file.read_exact(&mut *key)?;
         if persist {
-            super::set_secret_file_permissions(path)?;
+            set_open_secret_file_permissions(&file)?;
         }
     } else {
         ensure!(!object_helper_process(), OBJECT_HELPER_RECOVERY_KEY_REFUSAL);
@@ -33,7 +36,7 @@ fn legacy_or_new(path: &Path, persist: bool) -> Result<Key> {
 fn lock_directory(dir: &Path, path: &Path) -> Result<File> {
     let parent = path.parent().context("missing archive directory")?;
     ensure_regular_auth_parent(dir, parent)?;
-    let file = File::open(parent)?;
+    let file = open_auth_directory(parent)?;
     if !object_helper_process() {
         file.lock()?;
     }
@@ -50,12 +53,15 @@ pub fn load_or_create_recovery_archive_key(dir: &Path) -> Result<Key> {
         }
         return HomeKeyVault::archive_key(dir);
     }
-    ensure!(!HomeKeyVault::is_unlocked(dir), "missing envelope");
+    ensure!(
+        !HomeKeyVault::is_unlocked(dir),
+        "the wrapped recovery archive key is missing"
+    );
     legacy_or_new(&path, true)
 }
 
 pub(crate) fn unlock(dir: &Path, backend: impl HomeKekBackend) -> Result<(HomeKeyVault, File)> {
-    ensure!(!object_helper_process());
+    ensure!(!object_helper_process(), "only Runtime can unlock Home");
     let did = elastos_identity::load_existing_did(dir)?.1;
     let path = recovery_archive_key_path(dir)?;
     let guard = lock_directory(dir, &path)?;
@@ -71,7 +77,10 @@ pub(crate) fn unlock(dir: &Path, backend: impl HomeKekBackend) -> Result<(HomeKe
         let key = legacy_or_new(&path, false)?;
         write_secret_json_atomic(&enc, &Envelope::wrap((PURPOSE, &did), salt, &kek, &key)?)?;
         let verified = Envelope::read(&enc, PURPOSE)?.open(&did, &kek)?;
-        ensure!(bool::from(key.ct_eq(&*verified)));
+        ensure!(
+            bool::from(key.ct_eq(&*verified)),
+            "the saved key differs from the recovery archive key"
+        );
         (kek, key)
     };
     if observe_optional_regular_file_identity(&path, PURPOSE)?.is_some() {

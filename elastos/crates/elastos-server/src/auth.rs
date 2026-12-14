@@ -39,9 +39,6 @@ use crate::auth_state_files::{
 };
 use crate::host_lock::FileLock;
 
-#[cfg(any(unix, test))]
-use crate::auth_state_files::set_secret_file_permissions;
-
 pub(crate) mod envelope_bound;
 mod object_adapter;
 pub(crate) use object_adapter::{
@@ -4969,7 +4966,9 @@ fn recovery_archive_key_path(data_dir: &Path) -> anyhow::Result<PathBuf> {
 pub use recovery_archive_custody::load_or_create_recovery_archive_key;
 
 #[cfg(not(unix))]
-pub fn load_or_create_recovery_archive_key(_data_dir: &Path) -> anyhow::Result<[u8; 32]> {
+pub fn load_or_create_recovery_archive_key(
+    _data_dir: &Path,
+) -> anyhow::Result<zeroize::Zeroizing<[u8; 32]>> {
     Err(unsupported_on_this_platform())
 }
 
@@ -5907,7 +5906,7 @@ fn plant_principal_kind(
         record["localhost_root"] = serde_json::json!(root);
     }
     std::fs::write(&path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
-    set_secret_file_permissions(&path).unwrap();
+    crate::auth_state_files::set_secret_file_permissions(&path).unwrap();
     invalidate_verified_auth_state_cache(data_dir);
 }
 
@@ -12686,7 +12685,7 @@ pub(crate) mod valid_agent {
 fn write_auth_state_value(data_dir: &Path, value: &Value) {
     let path = auth_state_path(data_dir).unwrap();
     std::fs::write(&path, serde_json::to_vec_pretty(value).unwrap()).unwrap();
-    set_secret_file_permissions(&path).unwrap();
+    crate::auth_state_files::set_secret_file_permissions(&path).unwrap();
     invalidate_verified_auth_state_cache(data_dir);
 }
 

@@ -10,7 +10,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::Read;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, OnceLock};
 use zeroize::{Zeroize, Zeroizing};
@@ -37,6 +36,7 @@ impl HomeKekBackend for Zeroizing<String> {
         let kdf = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
         let result =
             kdf.hash_password_into_with_memory(self.as_bytes(), salt, &mut *key, &mut memory);
+        // Argon2's internal H0 remains unwiped until we enable its deferred zeroize feature.
         memory.iter_mut().for_each(|block| block.as_mut().zeroize());
         result.map_err(|_| anyhow!("Home key derivation failed"))?;
         Ok(key)
@@ -59,14 +59,22 @@ pub(crate) struct WrappedHomeKeyEnvelopeV1 {
 impl WrappedHomeKeyEnvelopeV1 {
     pub(crate) fn read(path: &Path, purpose: &str) -> Result<Self> {
         let file = crate::auth_state_files::open_secret_key(path)?;
-        let m = file.metadata()?;
-        ensure!(m.mode() & 0o7777 == 0o600 && m.len() <= 8192);
+        ensure!(
+            file.metadata()?.len() <= 8192,
+            "the wrapped key file is too large"
+        );
         let mut bytes = Vec::new();
         file.take(8193).read_to_end(&mut bytes)?;
-        ensure!(bytes.len() <= 8192);
+        ensure!(bytes.len() <= 8192, "the wrapped key file is too large");
         let e: Self = serde_json::from_slice(&bytes).map_err(|_| anyhow!("invalid wrapped key"))?;
-        ensure!(e.schema == SCHEMA && e.key_purpose == purpose);
-        ensure!(e.kek_backend == "passphrase" && e.kdf_params.as_deref() == Some(KDF));
+        ensure!(
+            e.schema == SCHEMA && e.key_purpose == purpose,
+            "wrong wrapped key format or purpose"
+        );
+        ensure!(
+            e.kek_backend == "passphrase" && e.kdf_params.as_deref() == Some(KDF),
+            "unsupported Home passphrase settings"
+        );
         Ok(e)
     }
 
@@ -91,10 +99,17 @@ impl WrappedHomeKeyEnvelopeV1 {
     }
 
     pub(crate) fn open(&self, did: &str, kek: &Key) -> Result<Key> {
-        let bytes = b64_url_decode(&self.ciphertext)?;
-        ensure!(bytes.len() == 48);
-        let raw = Zeroizing::new(decrypt(&kek[..], &self.nonce, &bytes, &self.aad(did)?)?);
-        ensure!(self.key_fingerprint == hex::encode(Sha256::digest(&raw[..])));
+        let bytes = b64_url_decode(&self.ciphertext)
+            .map_err(|_| anyhow!("invalid wrapped key encoding"))?;
+        ensure!(bytes.len() == 48, "invalid wrapped key length");
+        let raw = Zeroizing::new(
+            decrypt(&kek[..], &self.nonce, &bytes, &self.aad(did)?)
+                .map_err(|_| anyhow!("wrong Home passphrase or corrupted wrapped key"))?,
+        );
+        ensure!(
+            self.key_fingerprint == hex::encode(Sha256::digest(&raw[..])),
+            "the key fingerprint does not match"
+        );
         let mut key = Key::default();
         key.copy_from_slice(&raw);
         Ok(key)

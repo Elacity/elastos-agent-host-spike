@@ -247,7 +247,7 @@ fn restrict_open_file_mode(file: &File, mode: u32) -> anyhow::Result<()> {
         .context("failed to restrict secret file permissions")
 }
 
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 #[rustfmt::skip]
 pub(crate) fn set_secret_file_permissions(path: &Path) -> anyhow::Result<()> {
     if elastos_identity::object_helper_process() && path.file_name().is_some_and(|n| n == "recovery-archive.key") { return Ok(()); }
@@ -447,37 +447,66 @@ fn object_helper_device_key_miss(path: &Path, err: &std::io::Error) -> bool {
 }
 
 #[cfg(unix)]
-pub(crate) fn open_secret_key(path: &Path) -> anyhow::Result<File> {
+pub(crate) fn open_auth_directory(path: &Path) -> anyhow::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+        .context("cannot open the authentication directory")
+}
+
+#[cfg(unix)]
+pub(crate) fn check_secret_key_metadata(
+    m: &std::fs::Metadata,
+    uid: libc::uid_t,
+) -> anyhow::Result<()> {
+    use anyhow::ensure;
     use std::os::unix::fs::MetadataExt;
+    ensure!(
+        m.is_file() && m.nlink() == 1,
+        "the key must be a regular file with one link"
+    );
+    ensure!(m.uid() == uid, "another user owns the key file");
+    ensure!(
+        m.mode() & 0o7777 == 0o600,
+        "the key file needs permissions 0600"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn open_secret_key(path: &Path) -> anyhow::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
     options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     let file = options.open(path).context("failed to read secret key")?;
-    let m = file.metadata()?;
-    anyhow::ensure!(m.is_file() && m.nlink() == 1);
+    check_secret_key_metadata(&file.metadata()?, nix::unistd::Uid::effective().as_raw())?;
     Ok(file)
 }
 
 #[cfg(unix)]
 pub(crate) fn verify_retained_archive_key(path: &Path, expected: &[u8; 32]) -> anyhow::Result<()> {
     use subtle::ConstantTimeEq;
-    let parent = File::open(path.parent().context("missing key directory")?)?;
+    let parent = open_auth_directory(path.parent().context("missing key directory")?)?;
     let mut file = open_secret_key(path)?;
     let m = nix::sys::stat::fstat(&file)?;
-    anyhow::ensure!(m.st_size == 32);
+    anyhow::ensure!(m.st_size == 32, "invalid recovery archive key length");
     let mut bytes = zeroize::Zeroizing::new([0; 32]);
     file.read_exact(&mut *bytes)?;
     anyhow::ensure!(bool::from(expected.ct_eq(&*bytes)), "archive keys differ");
     let name = path.file_name().context("missing key name")?;
     let entry = nix::sys::stat::fstatat(&parent, name, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW)?;
-    anyhow::ensure!(entry.st_dev == m.st_dev && entry.st_ino == m.st_ino);
+    anyhow::ensure!(
+        entry.st_dev == m.st_dev && entry.st_ino == m.st_ino,
+        "the recovery archive key file changed during the check"
+    );
     Ok(())
 }
 
 #[cfg(unix)]
 pub(crate) fn sync_parent_directory(path: &Path) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
-        File::open(parent)?.sync_all()?;
+        open_auth_directory(parent)?.sync_all()?;
     }
     Ok(())
 }
