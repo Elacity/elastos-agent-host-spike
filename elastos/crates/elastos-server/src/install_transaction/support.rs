@@ -284,13 +284,19 @@ pub(super) fn require_original(tx: &InstallTransaction, entries: &[Entry]) -> an
     require_installed(tx, entries, true)
 }
 
-/// Each support folder that is a component capsule keeps the Home's record of
-/// the walk CID of the bytes now at its path, so a start reads an accepted
-/// folder. A support path that is not a capsule folder keeps no record.
+// A complete capsules root already contains its ledger and sidecars. Host
+// tools can also contain capsule.json, but their identity is the signed archive.
+pub(super) fn is_capsule_folder(relative: &Path, source: &Path) -> bool {
+    relative.starts_with("capsules")
+        && relative != Path::new("capsules")
+        && !source.as_os_str().is_empty()
+        && source.join("capsule.json").is_file()
+}
+
 fn record_capsule_folders(tx: &InstallTransaction, entries: &[Entry]) -> anyhow::Result<()> {
     for entry in entries {
         let dest = tx.data_dir.join(&entry.path);
-        if dest.join("capsule.json").is_file() {
+        if is_capsule_folder(&entry.path, &dest) {
             crate::setup::write_install_cid(&tx.data_dir, &dest, &dest)?;
         }
     }

@@ -102,6 +102,10 @@ struct Journal {
     restart: Option<RestartRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     support: Vec<support::Entry>,
+    // Older CLI writers deny unknown fields. Keep them from retiring the
+    // journal until a writer that records individual capsule CIDs finishes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pending_capsule_records: bool,
 }
 
 /// A restart controller keeps this record and the verified rollback until Home is ready.
@@ -702,6 +706,7 @@ impl InstallTransaction {
             }
             support::validate_restore(self, &journal.support)?;
             journal.phase = Phase::Recovering;
+            journal.pending_capsule_records = false;
             if let Some(restart) = &mut journal.restart {
                 restart.phase = RestartPhase::Restoring;
                 restart.generation.clear();
@@ -834,6 +839,7 @@ impl InstallTransaction {
             entries,
             restart: None,
             support: Vec::new(),
+            pending_capsule_records: false,
         };
         self.write_journal(&journal)?;
         let result = (|| {
@@ -885,6 +891,17 @@ impl InstallTransaction {
     }
 
     pub(crate) fn prepare_support(&self, paths: &[(PathBuf, PathBuf)]) -> anyhow::Result<()> {
+        // A new root is walked when staging its ledger. Apply the same
+        // admission check to individual folders before allocating scratch.
+        #[cfg(unix)]
+        for (relative, source) in paths {
+            if support::is_capsule_folder(relative, source) {
+                elastos_bundle_identity::checked_bundle_within(
+                    source,
+                    crate::bundle_admission::BUNDLE_WALK_BUDGET,
+                )?;
+            }
+        }
         support::prepare(self, paths)
     }
 
@@ -1258,6 +1275,10 @@ impl InstallTransaction {
             }
             after_activation()?;
             journal.phase = Phase::Committed;
+            journal.pending_capsule_records = journal.restart.is_none()
+                && journal.support.iter().any(|entry| {
+                    support::is_capsule_folder(&entry.path, &self.data_dir.join(&entry.path))
+                });
             self.write_journal(&journal)
         })();
         self.restore_on_error(result)?;

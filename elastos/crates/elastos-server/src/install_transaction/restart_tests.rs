@@ -1355,6 +1355,157 @@ fn stage_test_capsule(stage: &Path, name: &str) -> anyhow::Result<PathBuf> {
 }
 
 #[test]
+fn cli_mixed_root_survives_a_crash_after_recording_capsules() -> anyhow::Result<()> {
+    let fixture = RestartFixture::new();
+    let writer = fixture.writer();
+    let stage = fixture.root.path().join("stage");
+    let root = stage.join("capsules");
+    stage_test_capsule(&root, "probe")?;
+    fs::create_dir(fixture.data.join("libexec"))?;
+    let tool = stage_test_capsule(&stage, "tool")?;
+    prepare_release(&writer);
+    writer.prepare_support(&[("capsules".into(), root), ("libexec/tool".into(), tool)])?;
+    writer.activate_artifacts_for_support()?;
+    let probe = fixture.data.join("capsules/probe");
+    let cid = crate::stage_cmd::bundle_cid(&probe).unwrap();
+    let scratch = fixture.data.join(support::SCRATCH);
+    let retired = scratch.with_added_extension(writer.read_journal()?.unwrap().transaction_id);
+    // Interrupt cleanup after CID recording but before scratch retirement.
+    fs::create_dir(&retired)?;
+    assert!(writer
+        .commit()
+        .unwrap_err()
+        .to_string()
+        .contains("cleanup path occupied"));
+    assert_eq!(writer.read_journal()?.unwrap().phase, Phase::Committed);
+    fs::remove_dir(&retired)?;
+    drop(writer);
+
+    let writer = fixture.writer();
+    writer.recover()?;
+    writer.recover()?;
+    fixture.assert_release(&writer, false);
+    assert_no_transaction_scratch(&writer);
+    assert_eq!(
+        crate::setup::recorded_install_cid(&fixture.data, &probe),
+        Some(cid)
+    );
+    assert!(!fixture.data.join("capsules/.install-cids.lock").exists());
+    assert!(fixture.data.join("libexec/tool/capsule.json").is_file());
+    authorize_host_start(&fixture.data, &fixture.binary)?;
+    Ok(())
+}
+
+#[test]
+fn cli_committed_downgrade_preserves_pending_capsule_records() -> anyhow::Result<()> {
+    // The pre-unit-3 CLI reader (83f019db9) rejects unknown journal fields.
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct OlderJournal {
+        schema: String,
+        transaction_id: String,
+        data_dir: PathBuf,
+        binary_basename: String,
+        phase: Phase,
+        entries: Vec<Entry>,
+        restart: Option<RestartRecord>,
+        support: Vec<support::Entry>,
+    }
+    let fixture = RestartFixture::new();
+    let writer = fixture.writer();
+    let probe = stage_test_capsule(&fixture.data.join("capsules"), "probe")?;
+    crate::setup::write_install_cid(&fixture.data, &probe, &probe)?;
+    let old = crate::setup::recorded_install_cid(&fixture.data, &probe).unwrap();
+    let candidate = stage_test_capsule(&fixture.root.path().join("stage"), "probe")?;
+    fs::write(candidate.join("rootfs.ext4"), b"downgraded")?;
+    prepare_release(&writer);
+    writer.prepare_support(&[("capsules/probe".into(), candidate)])?;
+    writer.activate_artifacts_for_support()?;
+    let expected = crate::stage_cmd::bundle_cid(&probe).unwrap();
+    assert_ne!(old, expected);
+    let before: OlderJournal = serde_json::from_slice(&fs::read(writer.journal_path())?)?;
+    assert_eq!(before.schema, "elastos.install-transaction/v3");
+    assert_eq!(before.transaction_id.len(), 32);
+    assert_eq!(before.data_dir, fixture.data);
+    assert_eq!(before.binary_basename, "runtime");
+    assert_eq!(before.phase, Phase::Committing);
+    assert_eq!(before.entries.len(), ReleaseFile::ALL.len());
+    assert!(before.restart.is_none());
+    assert_eq!(before.support.len(), 1);
+
+    // Stop at the first cleanup check, leaving the committed journal and scratch intact.
+    let stop = fixture.data.join(support::SCRATCH).join("foreign");
+    assert!(writer
+        .commit_checked(|| Ok(fs::write(&stop, b"stop")?))
+        .is_err());
+    fs::remove_file(stop)?;
+    assert_eq!(writer.read_journal()?.unwrap().phase, Phase::Committed);
+    let bytes = fs::read(writer.journal_path())?;
+    drop(writer);
+    let error = serde_json::from_slice::<OlderJournal>(&bytes)
+        .err()
+        .expect("an older CLI could discard the pending CID update");
+    assert!(
+        error.to_string().contains("pending_capsule_records"),
+        "{error}"
+    );
+    assert_eq!(
+        crate::setup::recorded_install_cid(&fixture.data, &probe),
+        Some(old)
+    );
+    let writer = fixture.writer();
+    writer.recover()?;
+    writer.recover()?;
+    fixture.assert_release(&writer, false);
+    assert_no_transaction_scratch(&writer);
+    assert_eq!(
+        crate::setup::recorded_install_cid(&fixture.data, &probe),
+        Some(expected.clone())
+    );
+    assert_eq!(
+        fs::read_to_string(crate::setup::install_cid_record(&probe)?)?.trim(),
+        expected
+    );
+    authorize_host_start(&fixture.data, &fixture.binary)?;
+    Ok(())
+}
+
+#[test]
+fn cli_refuses_an_existing_capsules_folder_over_the_walk_budget() -> anyhow::Result<()> {
+    let fixture = RestartFixture::new();
+    let writer = fixture.writer();
+    let installed = fixture.data.join("capsules/big");
+    fs::create_dir_all(&installed)?;
+    write_new(&installed.join("rootfs.ext4"), b"previous", 0o644)?;
+    let big = stage_test_capsule(&fixture.root.path().join("stage"), "big")?;
+    prepare_release(&writer);
+    let error = writer
+        .prepare_support(&[("capsules/big".into(), big)])
+        .unwrap_err();
+    assert_walk_budget_refusal(&error);
+    assert_eq!(fs::read(installed.join("rootfs.ext4"))?, b"previous");
+    assert!(!installed.join("data").exists());
+    assert!(!fixture.data.join(support::SCRATCH).exists());
+    writer.abort()?;
+    fixture.assert_release(&writer, true);
+    assert_no_transaction_scratch(&writer);
+    Ok(())
+}
+
+fn assert_walk_budget_refusal(error: &anyhow::Error) {
+    assert!(
+        matches!(
+            error.downcast_ref::<elastos_bundle_identity::Refusal>(),
+            Some(elastos_bundle_identity::Refusal::OverBudget {
+                limit: "total bytes",
+                ..
+            })
+        ),
+        "{error:#}"
+    );
+}
+
+#[test]
 fn cli_refuses_a_capsules_root_when_a_child_exceeds_the_walk_budget() -> anyhow::Result<()> {
     let fixture = RestartFixture::new();
     let writer = fixture.writer();
@@ -1365,6 +1516,7 @@ fn cli_refuses_a_capsules_root_when_a_child_exceeds_the_walk_budget() -> anyhow:
         .prepare_support(&[("capsules".into(), stage)])
         .unwrap_err();
     assert!(error.is::<elastos_bundle_identity::Refusal>(), "{error:#}");
+    assert_walk_budget_refusal(&error);
     assert!(!fixture.data.join("capsules").exists());
     writer.abort()?;
     fixture.assert_release(&writer, true);
@@ -1385,10 +1537,15 @@ fn cli_recovers_capsules_after_interrupted_committed_cleanup() -> anyhow::Result
             writer.prepare_support(&[("capsules".into(), stage)])?;
         } else {
             let big = stage_test_capsule(&stage, "big")?;
-            writer.prepare_support(&[
-                ("capsules/probe".into(), probe),
-                ("capsules/big".into(), big),
-            ])?;
+            // Reproduce a stage from a writer that admitted individual
+            // folders over budget. Existing transactions still need cleanup.
+            support::prepare(
+                &writer,
+                &[
+                    ("capsules/probe".into(), probe),
+                    ("capsules/big".into(), big),
+                ],
+            )?;
         }
         let probe = fixture.data.join("capsules/probe");
         writer.activate_artifacts_for_support()?;
@@ -1396,8 +1553,13 @@ fn cli_recovers_capsules_after_interrupted_committed_cleanup() -> anyhow::Result
         let scratch = fixture.data.join(support::SCRATCH);
         let interrupt = || Ok(fs::write(scratch.join("foreign"), b"stop")?);
         assert!(writer.commit_checked(interrupt).is_err());
-        let journal = writer.read_journal()?.unwrap();
+        let mut journal = writer.read_journal()?.unwrap();
         assert_eq!(journal.phase, Phase::Committed);
+        if !whole {
+            // The older committed journal predates the CLI recovery marker.
+            journal.pending_capsule_records = false;
+            writer.write_journal(&journal)?;
+        }
         fs::remove_file(scratch.join("foreign"))?;
         if !whole && !after_cleanup {
             let before = recorded_install_cid(&fixture.data, &probe);

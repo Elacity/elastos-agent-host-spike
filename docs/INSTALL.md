@@ -394,6 +394,8 @@ key if you need to recover across that first update.
 
 If a downgrade stops after it installs the older Runtime, that Runtime may
 be unable to finish cleanup or restore a file that changed during the update.
+An error about an unknown `pending_capsule_records` field means the newer
+Runtime needs to finish recording the installed capsule CIDs.
 If the recovery command stops again, keep Home closed. Leave the installation,
 the recovery journal and all support directories in place, including
 `.elastos.update-support` and any copy with a transaction ID in its name.
