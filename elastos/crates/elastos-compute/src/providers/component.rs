@@ -240,9 +240,9 @@ struct Endpoint {
     /// Set by the driver task when its launch returns. That return is reap.
     /// The supervisor's outcome sender is a different task.
     reaped: watch::Receiver<bool>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     supervisor: Option<tokio::task::AbortHandle>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     driver_task: Arc<Mutex<Option<tokio::task::AbortHandle>>>,
 }
 
@@ -386,18 +386,16 @@ pub enum ActivationOutcome {
 
 /// One sequence orders Runtime stop intents and the worker's observed exit.
 /// The worker records the exit before publishing its result or removing its slot.
+/// Reap confirmation is not stored here. The task that owns the child holds
+/// [`ReapConfirm`], and dropping that value is the confirmation.
 pub struct ActivationOrder {
     sequence: Mutex<ActivationSequence>,
-    /// Kept for the task that owns the child. The driver task's sender can
-    /// close while that owner still holds the child.
-    reap: Mutex<Option<watch::Sender<bool>>>,
 }
 
 impl Default for ActivationOrder {
     fn default() -> Self {
         Self {
             sequence: Mutex::new(ActivationSequence::default()),
-            reap: Mutex::new(None),
         }
     }
 }
@@ -499,18 +497,47 @@ impl ActivationOrder {
         let order = self.sequence.lock().unwrap_or_else(|err| err.into_inner());
         order.boundary().is_none_or(|exit| intent < exit)
     }
+}
 
-    /// Retain a sender for the task that owns the child. The driver task
-    /// holds another sender. Dropping the driver does not close this one.
-    fn install_reap(&self, sender: watch::Sender<bool>) {
-        *self.reap.lock().unwrap_or_else(|err| err.into_inner()) = Some(sender);
+/// Confirms that the child owner has reaped the child.
+///
+/// The sender lives only in this value. [`ActivationOrder`] does not keep a
+/// copy, so a supervisor that holds the order cannot keep the watch open.
+/// Drop releases any compile permit still held here, then publishes reap.
+/// Callers drop the child first, then this value.
+pub struct ReapConfirm {
+    sender: Option<watch::Sender<bool>>,
+    permit: SharedPermit,
+}
+
+type SharedPermit = Arc<Mutex<Option<tokio::sync::OwnedSemaphorePermit>>>;
+
+impl Drop for ReapConfirm {
+    fn drop(&mut self) {
+        drop(
+            self.permit
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .take(),
+        );
+        if let Some(sender) = self.sender.take() {
+            sender.send_replace(true);
+        }
     }
+}
 
-    /// The owner of the child has reaped it. Driver cancellation does not
-    /// call this, and a closed driver sender is not this confirmation.
-    pub fn confirm_reap(&self) {
-        let guard = self.reap.lock().unwrap_or_else(|err| err.into_inner());
-        if let Some(sender) = guard.as_ref() {
+/// Holds the reap sender until the driver takes it.
+///
+/// The future owns this value from the moment it is created, so dropping the
+/// supervisor before its first poll still confirms. No child exists until the
+/// driver has taken the sender, so that confirmation can free the slot.
+struct PendingReap {
+    sender: Option<watch::Sender<bool>>,
+}
+
+impl Drop for PendingReap {
+    fn drop(&mut self) {
+        if let Some(sender) = self.sender.take() {
             sender.send_replace(true);
         }
     }
@@ -988,7 +1015,7 @@ impl ComponentProvider {
     }
 
     /// Drop the supervisor task. The driver task keeps the child.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub async fn testing_abort_worker_supervisor(&self, id: &CapsuleId) {
         let abort = {
             let entries = self.instances.read().await;
@@ -1001,8 +1028,14 @@ impl ComponentProvider {
         abort.abort();
     }
 
+    /// Permits still free on the shared compiler. One is the idle count.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn testing_compile_permits(&self) -> usize {
+        self.compile_slot.available_permits()
+    }
+
     /// Cancel the driver task. The channel owner can still hold the child.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub async fn testing_abort_worker_driver(&self, id: &CapsuleId) {
         let slot = {
             let entries = self.instances.read().await;
@@ -1702,7 +1735,9 @@ impl ComponentProvider {
         launch: D,
     ) -> Result<CapsuleHandle>
     where
-        D: FnOnce(oneshot::Sender<()>, StopTime, Arc<ActivationOrder>) -> F + Send + 'static,
+        D: FnOnce(oneshot::Sender<()>, StopTime, Arc<ActivationOrder>, ReapConfirm) -> F
+            + Send
+            + 'static,
         F: std::future::Future<Output = Result<Outcome>> + Send + 'static,
     {
         Self::require_component_manifest(&manifest)?;
@@ -1712,9 +1747,9 @@ impl ComponentProvider {
         let (done, outcome) = watch::channel(None);
         let (reaped_tx, reaped) = watch::channel(false);
         let reaped_wait = reaped.clone();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let driver_task = Arc::new(Mutex::new(None));
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let driver_slot = Arc::clone(&driver_task);
         let stop = Arc::new(ProcessStop {
             send: Mutex::new(Some(send)),
@@ -1727,9 +1762,9 @@ impl ComponentProvider {
             stop: stop.clone(),
             outcome,
             reaped,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             supervisor: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             driver_task,
         };
         let handle = self
@@ -1737,37 +1772,50 @@ impl ComponentProvider {
             .await?;
         let instances = self.instances.clone();
         let slot = self.compile_slot.clone();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let supervisor_id = id.clone();
+        // Captured by the task before it is polled. Drop confirms when this
+        // supervisor still holds the sender. The driver takes it before a child
+        // can exist.
+        let pending = PendingReap {
+            sender: Some(reaped_tx),
+        };
         let supervisor = tokio::spawn(async move {
             let mut reaped_wait = reaped_wait;
+            let pending = pending;
             let Ok((order, reply)) = claim.await else {
+                // The start never claimed a child. Drop confirms reap.
                 return;
             };
             let driver_started = AtomicBool::new(false);
             let run = async {
+                let mut pending = pending;
                 let permit = tokio::select! {
                     biased;
                     _ = &mut control => {
-                        // Stop won before a child existed. That is reap.
-                        reaped_tx.send_replace(true);
+                        // Stop won before a child existed. Drop confirms reap.
                         return Ok(Outcome::Stopped);
                     }
                     permit = Self::compile_permit(slot) => permit?,
                 };
+                // The driver, and then the child owner, hold this permit.
+                // Dropping this supervisor does not drop the last clone.
+                // Ready releases it only while Stop has not taken the pipe.
+                // Otherwise it stays until the owner drops `ReapConfirm`
+                // after the child is reaped.
+                let permit_slot = Arc::new(Mutex::new(Some(permit)));
                 let (ready, started) = oneshot::channel();
                 let driver_order = order.clone();
-                // The channel owner confirms on `order` after it reaps the
-                // child. This task also confirms when its launch returns.
-                // Cancelling this task drops only this sender.
-                order.install_reap(reaped_tx.clone());
                 driver_started.store(true, Ordering::Release);
-                let driver = tokio::spawn(async move {
-                    let result = launch(ready, control, driver_order).await;
-                    reaped_tx.send_replace(true);
-                    result
-                });
-                #[cfg(test)]
+                let confirm = ReapConfirm {
+                    sender: pending.sender.take(),
+                    permit: Arc::clone(&permit_slot),
+                };
+                let driver =
+                    tokio::spawn(
+                        async move { launch(ready, control, driver_order, confirm).await },
+                    );
+                #[cfg(any(test, feature = "test-hooks"))]
                 {
                     *driver_slot.lock().unwrap_or_else(|err| err.into_inner()) =
                         Some(driver.abort_handle());
@@ -1796,11 +1844,15 @@ impl ComponentProvider {
                         stop_owns_pipe
                     };
                     // Stop already took the pipe. Keep this compile slot until
-                    // the driver returns, which is after reap. Ready still
-                    // completes, so the watcher can wait for the outcome
-                    // without publishing Running.
+                    // the owner reaps the child. Ready still completes, so the
+                    // watcher can wait for the outcome without publishing Running.
                     if !stop_owns_pipe {
-                        drop(permit);
+                        drop(
+                            permit_slot
+                                .lock()
+                                .unwrap_or_else(|err| err.into_inner())
+                                .take(),
+                        );
                     }
                     let _ = reply.send(());
                 }
@@ -1841,7 +1893,7 @@ impl ComponentProvider {
             }
             done.send_replace(Some(end));
         });
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         {
             let abort = supervisor.abort_handle();
             drop(supervisor);
@@ -1851,7 +1903,7 @@ impl ComponentProvider {
                 }
             }
         }
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-hooks")))]
         drop(supervisor);
         Ok(handle)
     }
@@ -2369,7 +2421,6 @@ impl ComponentProvider {
         linker: Linker<ComponentState>,
         ready: impl FnOnce() -> std::result::Result<(), ActivationOutcome>,
     ) -> std::result::Result<(), ActivationOutcome> {
-        note_local_engine();
         // The deadline is armed before instantiation: a start function is guest code.
         state.run_started = Instant::now();
         // One tick at a time: the callback is the only place a stop request is
@@ -2391,6 +2442,8 @@ impl ComponentProvider {
                 )
             })?;
         ready()?;
+        // After instantiation and Ready. This is the run observation.
+        note_local_engine();
         #[cfg(test)]
         tests::V1_START_GATE.with(|slot| assert!(slot.get().is_none(), "unexpected run"));
         bindings
@@ -10026,13 +10079,14 @@ mod tests {
         let handle = provider
             .register_worker(
                 local.manifest.clone(),
-                move |ready, stop, order| async move {
+                move |ready, stop, order, reap| async move {
                     entered.send(()).unwrap();
                     stop.await.unwrap();
                     ready.send(()).unwrap(); // late, while Stop owns the entry
                     order.observe_worker_end(Outcome::Limited);
                     frozen.send(()).unwrap();
                     held.await.unwrap();
+                    drop(reap);
                     Ok(Outcome::Limited)
                 },
             )
@@ -10062,7 +10116,8 @@ mod tests {
         assert_eq!(status, CapsuleStatus::Stopping);
         assert!(v2_slot(&provider.instances.read().await[id]));
         let queued = provider
-            .register_worker(local.manifest.clone(), |_, _, _| async {
+            .register_worker(local.manifest.clone(), |_, _, _, reap| async move {
+                let _held = reap;
                 panic!("a second compile started before reap")
             })
             .await
@@ -10074,10 +10129,11 @@ mod tests {
         }
         let (finish, hold) = oneshot::channel();
         let third = provider
-            .register_worker(local.manifest, |ready, stop, _| async move {
+            .register_worker(local.manifest, |ready, stop, _, reap| async move {
                 ready.send(()).unwrap();
                 stop.await.unwrap();
                 hold.await.unwrap();
+                drop(reap);
                 Ok(Outcome::Stopped)
             })
             .await
@@ -10115,10 +10171,11 @@ mod tests {
         let local = load_v2_fixture(&provider, v2_variant(&[])).await;
         let (release, hold) = oneshot::channel();
         let handle = provider
-            .register_worker(local.manifest, |ready, stop, _| async move {
+            .register_worker(local.manifest, |ready, stop, _, reap| async move {
                 drop(stop);
                 ready.send(()).unwrap();
                 let _ = hold.await;
+                drop(reap);
                 Ok(Outcome::Returned)
             })
             .await
@@ -10146,7 +10203,7 @@ mod tests {
         let beats = Arc::new(AtomicUsize::new(0));
         let pulse = Arc::clone(&beats);
         let handle = provider
-            .register_worker(local.manifest, move |ready, stop, _| async move {
+            .register_worker(local.manifest, move |ready, stop, _, reap| async move {
                 drop(stop);
                 ready.send(()).unwrap();
                 loop {
@@ -10157,6 +10214,7 @@ mod tests {
                         _ = tokio::time::sleep(Duration::from_millis(20)) => {}
                     }
                 }
+                drop(reap);
                 Ok(Outcome::Returned)
             })
             .await
@@ -10211,16 +10269,18 @@ mod tests {
         let local = load_v2_fixture(&provider, v2_variant(&[])).await;
         let (release, hold) = oneshot::channel();
         let handle = provider
-            .register_worker(local.manifest, move |ready, stop, order| async move {
-                drop(stop);
-                let owner = order.clone();
-                tokio::spawn(async move {
-                    let _ = hold.await;
-                    owner.confirm_reap();
-                });
-                ready.send(()).unwrap();
-                std::future::pending::<Result<Outcome>>().await
-            })
+            .register_worker(
+                local.manifest,
+                move |ready, stop, _order, reap| async move {
+                    drop(stop);
+                    tokio::spawn(async move {
+                        let _ = hold.await;
+                        drop(reap);
+                    });
+                    ready.send(()).unwrap();
+                    std::future::pending::<Result<Outcome>>().await
+                },
+            )
             .await
             .unwrap();
         let _activation = provider.start_resident(&handle).await.unwrap();
@@ -10244,6 +10304,272 @@ mod tests {
         })
         .await
         .expect("the channel owner's reap did not free the slot");
+    }
+
+    /// The driver is paused before Ready. Cancelling the supervisor must not
+    /// return the compile permit while that driver still holds reap.
+    #[tokio::test]
+    async fn supervisor_cancel_before_ready_holds_the_compile_permit() {
+        let provider = ComponentProvider::new();
+        let local = load_v2_fixture(&provider, v2_variant(&[])).await;
+        let (release, hold) = oneshot::channel();
+        let (entered, running) = oneshot::channel();
+        let handle = provider
+            .register_worker(
+                local.manifest.clone(),
+                move |ready, stop, _, reap| async move {
+                    drop(stop);
+                    entered.send(()).unwrap();
+                    let _ = hold.await;
+                    drop(reap);
+                    let _ = ready.send(());
+                    Ok(Outcome::Stopped)
+                },
+            )
+            .await
+            .unwrap();
+        let mut start = provider.start_resident(&handle);
+        tokio::select! {
+            biased;
+            _ = &mut start => panic!("ready before the driver paused"),
+            _ = running => {}
+        }
+        assert_eq!(provider.compile_slot.available_permits(), 0);
+        provider.testing_abort_worker_supervisor(&handle.id).await;
+        assert_eq!(
+            provider.compile_slot.available_permits(),
+            0,
+            "cancelling the supervisor released the compile permit before reap"
+        );
+        let queued = provider
+            .register_worker(local.manifest, |_, _, _, reap| async move {
+                let _held = reap;
+                panic!("a second compile started before reap")
+            })
+            .await
+            .unwrap();
+        // Real time stays running for the forget thread after this window.
+        tokio::time::pause();
+        let started =
+            tokio::time::timeout(Duration::from_secs(31), provider.start_resident(&queued))
+                .await
+                .expect("the second start did not stay on the compile permit");
+        let Err(error) = started else {
+            panic!("a second compile finished before reap");
+        };
+        tokio::time::resume();
+        assert!(
+            error
+                .to_string()
+                .contains("Timed out waiting for the component compiler"),
+            "{error}"
+        );
+        release.send(()).unwrap();
+        // The supervisor is gone, so this start cannot publish an outcome.
+        // Drop it. forget removes the entry once the owner confirms reap.
+        drop(start);
+        provider.forget_instance(&handle.id).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if provider.status(&handle).await.is_err()
+                    && provider.compile_slot.available_permits() == 1
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("reap did not free the slot and the compile permit");
+    }
+
+    /// The supervisor still owns the reap sender while it waits for the compiler.
+    /// Cancelling it there is before any driver and before any child. The slot
+    /// must clear, and the resident that holds the compiler must keep it.
+    #[tokio::test]
+    async fn supervisor_cancel_before_the_driver_frees_the_slot() {
+        let provider = ComponentProvider::new();
+        let local = load_v2_fixture(&provider, v2_variant(&[])).await;
+        let (release, hold) = oneshot::channel();
+        let (entered, running) = oneshot::channel();
+        let holder = provider
+            .register_worker(
+                local.manifest.clone(),
+                move |ready, stop, _, reap| async move {
+                    drop(stop);
+                    entered.send(()).unwrap();
+                    let _ = hold.await;
+                    drop(reap);
+                    let _ = ready.send(());
+                    Ok(Outcome::Stopped)
+                },
+            )
+            .await
+            .unwrap();
+        let mut start = provider.start_resident(&holder);
+        tokio::select! {
+            biased;
+            _ = &mut start => panic!("ready before the driver paused"),
+            _ = running => {}
+        }
+        assert_eq!(provider.compile_slot.available_permits(), 0);
+        let started_driver = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&started_driver);
+        let blocked = provider
+            .register_worker(local.manifest, move |_, _, _, reap| async move {
+                flag.store(true, Ordering::Release);
+                drop(reap);
+                Ok(Outcome::Stopped)
+            })
+            .await
+            .unwrap();
+        let mut waiting = provider.start_resident(&blocked);
+        tokio::select! {
+            biased;
+            _ = &mut waiting => panic!("the blocked start finished"),
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+        assert!(
+            !started_driver.load(Ordering::Acquire),
+            "the driver ran before the compile permit was free"
+        );
+        provider.testing_abort_worker_supervisor(&blocked.id).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if provider.testing_worker_outcome_closed(&blocked.id).await {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the supervisor stayed alive");
+        assert_eq!(
+            provider.compile_slot.available_permits(),
+            0,
+            "cancelling the waiting supervisor released the other compile permit"
+        );
+        assert!(
+            provider.status(&blocked).await.is_ok(),
+            "the slot disappeared before forget observed reap"
+        );
+        drop(waiting);
+        provider.forget_instance(&blocked.id).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if provider.status(&blocked).await.is_err()
+                    && provider.compile_slot.available_permits() == 0
+                    && provider.status(&holder).await.is_ok()
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a supervisor cancelled before its driver left the slot taken");
+        assert!(
+            !started_driver.load(Ordering::Acquire),
+            "the driver ran after the supervisor was cancelled"
+        );
+        release.send(()).unwrap();
+        drop(start);
+        provider.forget_instance(&holder.id).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if provider.status(&holder).await.is_err()
+                    && provider.compile_slot.available_permits() == 1
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the holder did not free the compile permit");
+    }
+
+    /// Pre-Ready cancellation. The child owner is a task other than the driver.
+    /// Aborting the driver must leave the compile permit held until that owner
+    /// reaps, and must not leave the resident slot waiting forever.
+    #[tokio::test(start_paused = true)]
+    async fn driver_cancel_before_ready_holds_the_compile_permit_until_reap() {
+        let provider = ComponentProvider::new();
+        let local = load_v2_fixture(&provider, v2_variant(&[])).await;
+        let (release, hold) = oneshot::channel();
+        let (entered, running) = oneshot::channel();
+        let handle = provider
+            .register_worker(
+                local.manifest.clone(),
+                move |_ready, _stop, _, reap| async move {
+                    entered.send(()).unwrap();
+                    tokio::spawn(async move {
+                        let _ = hold.await;
+                        drop(reap);
+                    });
+                    std::future::pending::<Result<Outcome>>().await
+                },
+            )
+            .await
+            .unwrap();
+        let start = provider.start_resident(&handle);
+        tokio::pin!(start);
+        tokio::select! {
+            biased;
+            _ = &mut start => panic!("ready before the owner held reap"),
+            _ = running => {}
+        }
+        assert_eq!(provider.compile_slot.available_permits(), 0);
+        provider.testing_abort_worker_driver(&handle.id).await;
+        assert_eq!(
+            provider.compile_slot.available_permits(),
+            0,
+            "cancelling the driver released the compile permit before reap"
+        );
+        assert!(
+            provider.status(&handle).await.is_ok(),
+            "the slot was freed before the owner reaped"
+        );
+        let queued = provider
+            .register_worker(local.manifest, |_, _, _, reap| async move {
+                let _held = reap;
+                panic!("a second compile started before reap")
+            })
+            .await
+            .unwrap();
+        let started =
+            tokio::time::timeout(Duration::from_secs(31), provider.start_resident(&queued))
+                .await
+                .expect("the second start did not stay on the compile permit");
+        let Err(error) = started else {
+            panic!("a second compile finished before reap");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("Timed out waiting for the component compiler"),
+            "{error}"
+        );
+        release.send(()).unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(2), start)
+            .await
+            .expect("the supervisor kept waiting after reap");
+        assert!(
+            ended.is_err(),
+            "the start became ready after the driver was cancelled"
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if provider.status(&handle).await.is_err()
+                    && provider.compile_slot.available_permits() == 1
+                {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("confirmed reap did not free the slot and the compile permit");
     }
 
     #[tokio::test]

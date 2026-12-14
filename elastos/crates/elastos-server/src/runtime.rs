@@ -486,7 +486,12 @@ impl<'a> AdmittedLoadGuard<'a> {
 
 /// Test owner controls for one admitted worker. The driver reads them when
 /// a stop or an interrupt arrives.
-#[cfg(test)]
+#[cfg(all(
+    test,
+    not(elastos_unsupported_os_check),
+    any(target_os = "macos", target_os = "linux"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 struct WorkerControl {
     loss: Arc<AtomicBool>,
     interrupt: Arc<tokio::sync::Notify>,
@@ -587,10 +592,20 @@ pub struct Runtime {
     #[cfg(test)]
     plant_key: std::sync::OnceLock<String>,
     /// Test-only. Production folder starts stay on the local engine.
-    #[cfg(test)]
+    #[cfg(all(
+        test,
+        not(elastos_unsupported_os_check),
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     worker_starts: AtomicBool,
     /// One control per admitted worker, in admission order.
-    #[cfg(test)]
+    #[cfg(all(
+        test,
+        not(elastos_unsupported_os_check),
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     worker_controls: StdMutex<Vec<WorkerControl>>,
 }
 
@@ -2399,6 +2414,26 @@ struct ComponentBridgeTables {
     plan_book: Arc<StdMutex<PlanBook>>,
 }
 
+#[cfg(test)]
+static RUNNING_PUBLICATIONS: StdMutex<Vec<String>> = StdMutex::new(Vec::new());
+
+#[cfg(test)]
+fn note_running_publication(id: &str) {
+    RUNNING_PUBLICATIONS
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .push(id.to_string());
+}
+
+#[cfg(test)]
+pub(crate) fn running_was_published(id: &str) -> bool {
+    RUNNING_PUBLICATIONS
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .iter()
+        .any(|row| row == id)
+}
+
 fn publish_worker_row(
     rows: &mut HashMap<String, RunningCapsuleInfo>,
     id: &str,
@@ -2422,6 +2457,8 @@ fn publish_worker_row(
         return false;
     }
     info.status = CAPSULE_RUNNING.to_string();
+    #[cfg(test)]
+    note_running_publication(id);
     true
 }
 
@@ -2467,9 +2504,19 @@ impl Runtime {
             stop_wait_token: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             plant_key: std::sync::OnceLock::new(),
-            #[cfg(test)]
+            #[cfg(all(
+                test,
+                not(elastos_unsupported_os_check),
+                any(target_os = "macos", target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
             worker_starts: AtomicBool::new(false),
-            #[cfg(test)]
+            #[cfg(all(
+                test,
+                not(elastos_unsupported_os_check),
+                any(target_os = "macos", target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
             worker_controls: StdMutex::new(Vec::new()),
         }
     }
@@ -2512,9 +2559,19 @@ impl Runtime {
             stop_wait_token: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             plant_key: std::sync::OnceLock::new(),
-            #[cfg(test)]
+            #[cfg(all(
+                test,
+                not(elastos_unsupported_os_check),
+                any(target_os = "macos", target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
             worker_starts: AtomicBool::new(false),
-            #[cfg(test)]
+            #[cfg(all(
+                test,
+                not(elastos_unsupported_os_check),
+                any(target_os = "macos", target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
             worker_controls: StdMutex::new(Vec::new()),
         }
     }
@@ -3918,12 +3975,22 @@ impl Runtime {
 
     /// Folder starts in this test use the installed worker instead of the
     /// local engine. Production routing does not read this flag.
-    #[cfg(test)]
+    #[cfg(all(
+        test,
+        not(elastos_unsupported_os_check),
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     pub(crate) fn select_worker_starts_for_test(&self, enabled: bool) {
         self.worker_starts.store(enabled, Ordering::Release);
     }
 
-    #[cfg(test)]
+    #[cfg(all(
+        test,
+        not(elastos_unsupported_os_check),
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     pub(crate) fn worker_control_len_for_test(&self) -> usize {
         self.worker_controls
             .lock()
@@ -3931,7 +3998,12 @@ impl Runtime {
             .len()
     }
 
-    #[cfg(test)]
+    #[cfg(all(
+        test,
+        not(elastos_unsupported_os_check),
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     pub(crate) fn worker_control_for_test(
         &self,
         index: usize,
@@ -4736,7 +4808,12 @@ impl Runtime {
         let component_capsule = manifest.is_component_capsule();
         let mut admitted_bytes = admitted_bytes;
         let mut manifest = Some(manifest);
-        #[cfg(all(test, unix))]
+        #[cfg(all(
+            test,
+            not(elastos_unsupported_os_check),
+            any(target_os = "macos", target_os = "linux"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
         let worker_handle = if component_capsule
             && (self.worker_starts.load(Ordering::Acquire)
                 || std::env::var("ELASTOS_TEST_WORKER_STARTS").ok().as_deref() == Some("1"))
@@ -4754,7 +4831,12 @@ impl Runtime {
         } else {
             None
         };
-        #[cfg(not(all(test, unix)))]
+        #[cfg(not(all(
+            test,
+            not(elastos_unsupported_os_check),
+            any(target_os = "macos", target_os = "linux"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
         let worker_handle = None;
         let _ = component_capsule;
         let mut handle = if let Some(handle) = worker_handle {
@@ -4808,7 +4890,12 @@ impl Runtime {
     /// Unsigned dev loads and a Home that is not the installed release are
     /// refused before any local compile. The resident type and `spawn` exist
     /// only on the Unix worker module.
-    #[cfg(all(test, unix))]
+    #[cfg(all(
+        test,
+        not(elastos_unsupported_os_check),
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     async fn admit_checked_worker(
         &self,
         bytes: Option<Vec<u8>>,
@@ -4852,7 +4939,7 @@ impl Runtime {
             });
         let manifest_for_run = manifest.clone();
         component
-            .register_worker(manifest, move |ready, stop, order| async move {
+            .register_worker(manifest, move |ready, stop, order, reap| async move {
                 let request = crate::worker_resident::Resident {
                     manifest: manifest_for_run,
                     ready,
@@ -4863,7 +4950,7 @@ impl Runtime {
                     interrupt,
                     run_sent: None,
                 };
-                match worker_load_home::spawn(home, bytes, Some(request)).await {
+                match worker_load_home::spawn(home, bytes, Some(request), Some(reap)).await {
                     Ok(futures_util::future::Either::Right(end)) => Ok(end),
                     other => Err(ElastosError::Compute(format!("{other:?}"))),
                 }
@@ -6105,6 +6192,8 @@ impl Runtime {
                         RunningPublication::Local => {
                             if let Some(info) = registry.write().await.get_mut(&id.0) {
                                 info.status = CAPSULE_RUNNING.to_string();
+                                #[cfg(test)]
+                                note_running_publication(&id.0);
                             }
                         }
                         RunningPublication::Ended => {
@@ -6133,6 +6222,11 @@ impl Runtime {
                             }
                         }
                     }
+                    // After the publication decision, including a decision
+                    // that writes nothing. A test can observe a Running write
+                    // that a later terminal write would hide.
+                    #[cfg(all(test, unix))]
+                    pause_watch(&held.plant_key, "published").await;
                     #[cfg(all(test, unix))]
                     pause_watch(&held.plant_key, "outcome").await;
                     Ok(activation.ended().await)
@@ -13081,7 +13175,7 @@ pub(crate) mod tests {
                 provider: &provider,
                 pid: Arc::default(),
             };
-            let handle = fixture.load_admitted(bytes, manifest).await?;
+            let handle = fixture.load_admitted(bytes, manifest, !v2).await?;
             assert!(!live_child(None));
             let mut activation = provider.start_resident(&handle).await?;
             let owned = fixture.pid.get().copied();

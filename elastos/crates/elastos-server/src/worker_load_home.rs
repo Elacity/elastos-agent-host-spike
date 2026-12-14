@@ -1,9 +1,8 @@
 //! Home owns a single admitted worker from Ready through reaped exit.
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::{path::PathBuf, time::Duration};
 
-use elastos_compute::providers::ActivationOrder;
+use elastos_compute::providers::ReapConfirm;
 
 #[cfg(test)]
 use crate::worker_resident::TestStop;
@@ -24,7 +23,7 @@ use tokio::{
 };
 
 pub(super) async fn load(home: PathBuf, bytes: Vec<u8>) -> Result<Loaded> {
-    load_only(spawn(home, bytes, None).await?)
+    load_only(spawn(home, bytes, None, None).await?)
 }
 
 fn load_only(reply: Either<Loaded, Outcome>) -> Result<Loaded> {
@@ -37,7 +36,12 @@ fn load_only(reply: Either<Loaded, Outcome>) -> Result<Loaded> {
 type Completion = Result<Either<Loaded, Outcome>>;
 type Exit = watch::Receiver<Option<i32>>;
 
-pub(super) async fn spawn(home: PathBuf, bytes: Vec<u8>, resident: Option<Resident>) -> Completion {
+pub(super) async fn spawn(
+    home: PathBuf,
+    bytes: Vec<u8>,
+    resident: Option<Resident>,
+    confirm: Option<ReapConfirm>,
+) -> Completion {
     use crate::{binaries::AdmittedProvider, setup};
     use elastos_runtime::provider::{bridge::WorkerChannel, ProviderBridge};
 
@@ -46,6 +50,13 @@ pub(super) async fn spawn(home: PathBuf, bytes: Vec<u8>, resident: Option<Reside
         (1..=MAX_TOTAL_BYTES).contains(&(bytes.len() as u64)),
         "invalid worker load size"
     );
+    // Declared first so a cancel drops an in-flight spawn before this value.
+    // After the child exists, both live here. Drop reaps the child, then
+    // confirms, so the compile permit stays until that reap.
+    let mut phase = UntilTransfer {
+        child: None,
+        confirm,
+    };
     let (home, worker, executable) = tokio::task::spawn_blocking(move || {
         let pins = setup::installed_launch_release_pins(&home)?
             .context("worker requires a signed release")?;
@@ -85,22 +96,40 @@ pub(super) async fn spawn(home: PathBuf, bytes: Vec<u8>, resident: Option<Reside
         Default::default(),
     )
     .await?;
+    phase.child = Some(confined);
     // `spawn_path_allow` returns after the worker's launcher Ready line.
+    // The child is already in `phase`, so a cancel here reaps before confirm.
     #[cfg(test)]
     pause_load_phase("launcher-ready").await;
-    let exit = confined.bridge().clone_exit_watch().await;
-    let supervised = resident.is_some();
+    let exit = phase
+        .child
+        .as_ref()
+        .expect("worker child")
+        .bridge()
+        .clone_exit_watch()
+        .await;
     if exit.is_none() {
         if let Some(request) = &resident {
             request.order.observe_exit();
         }
     }
+    let child = phase.child.take().expect("worker child");
+    let confirm = phase.confirm.take();
+    // One value, so a drop before the pool runs still reaps and then confirms.
+    let held = UntilTransfer {
+        child: Some(child),
+        confirm,
+    };
     let (done, result) = oneshot::channel();
     // A refused transfer can wait for reap in Drop. Complete it on the blocking
     // pool and hand a successful transfer directly to its independent owner.
+    // Aborting this driver does not cancel the pool: the owner still reaps.
     let cleanup = tokio::task::spawn_blocking(move || {
+        let mut held = held;
         let exit = exit.context("missing worker reaper")?;
+        let confined = held.child.take().expect("worker child");
         let channel = confined.into_worker_channel()?;
+        let confirm = held.confirm.take();
         let owner = tokio::spawn(exchange_load(
             channel,
             exit,
@@ -108,14 +137,36 @@ pub(super) async fn spawn(home: PathBuf, bytes: Vec<u8>, resident: Option<Reside
             resident,
             done,
             WorkerChannel::signal_kill,
+            confirm,
         ));
         Ok::<_, anyhow::Error>(owner)
     })
     .await??;
-    if supervised {
-        cleanup.await?;
-    }
+    cleanup.await?;
     result.await?
+}
+
+/// Child plus reap confirmation. Drop reaps the child on another thread, then
+/// confirms. An empty value is the disarmed state after a successful transfer.
+struct UntilTransfer<C: Send + 'static> {
+    child: Option<C>,
+    confirm: Option<ReapConfirm>,
+}
+
+impl<C: Send + 'static> Drop for UntilTransfer<C> {
+    fn drop(&mut self) {
+        let child = self.child.take();
+        let confirm = self.confirm.take();
+        if child.is_none() && confirm.is_none() {
+            return;
+        }
+        let _ = std::thread::Builder::new()
+            .name("worker-reap".into())
+            .spawn(move || {
+                drop(child);
+                drop(confirm);
+            });
+    }
 }
 
 const FRAME: Duration = Duration::from_secs(5);
@@ -128,30 +179,28 @@ const REAP_STATUS: Duration = Duration::from_secs(15);
 // runs.
 struct ReapThenConfirm<T> {
     channel: Option<T>,
-    order: Option<Arc<ActivationOrder>>,
+    confirm: Option<ReapConfirm>,
 }
 
 impl<T> Drop for ReapThenConfirm<T> {
     fn drop(&mut self) {
         drop(self.channel.take());
-        if let Some(order) = self.order.take() {
-            order.confirm_reap();
-        }
+        drop(self.confirm.take());
     }
 }
 
 struct HeldChild<T: Send + 'static> {
     channel: Option<T>,
-    order: Option<Arc<ActivationOrder>>,
+    confirm: Option<ReapConfirm>,
 }
 
 impl<T: Send + 'static> Drop for HeldChild<T> {
     fn drop(&mut self) {
         let reap = ReapThenConfirm {
             channel: self.channel.take(),
-            order: self.order.take(),
+            confirm: self.confirm.take(),
         };
-        if reap.channel.is_none() && reap.order.is_none() {
+        if reap.channel.is_none() && reap.confirm.is_none() {
             return;
         }
         let _ = std::thread::Builder::new()
@@ -177,6 +226,7 @@ async fn exchange_load<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     resident: Option<Resident>,
     mut done: oneshot::Sender<Completion>,
     signal_kill: impl Fn(&mut T) + Send,
+    confirm: Option<ReapConfirm>,
 ) {
     #[cfg(test)]
     let signal_kill = move |channel: &mut T| {
@@ -190,7 +240,7 @@ async fn exchange_load<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     let order = resident.as_ref().map(|r| r.order.clone());
     let mut held = HeldChild {
         channel: Some(channel),
-        order: order.clone(),
+        confirm,
     };
     let exchange = async {
         let signal_kill = |channel: &mut T| {
@@ -239,9 +289,19 @@ async fn exchange_load<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     // reaper with no second timer. Confirm runs after the channel drop.
     let reap = ReapThenConfirm {
         channel: held.channel.take(),
-        order: held.order.take(),
+        confirm: held.confirm.take(),
     };
     let cleanup = tokio::task::spawn_blocking(move || drop(reap));
+    // A word that is already published is recorded before the caller can
+    // observe the result. The wait below still runs for a word that is not
+    // here yet, and that path records once.
+    #[cfg(test)]
+    let mut recorded = false;
+    #[cfg(test)]
+    if let Some(word) = *exit.borrow() {
+        REAPED.lock().unwrap().push(word);
+        recorded = true;
+    }
     let _ = done.send(result);
     let published = exit.borrow().is_some();
     if !published {
@@ -252,8 +312,10 @@ async fn exchange_load<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         }
     }
     #[cfg(test)]
-    if let Some(word) = *exit.borrow() {
-        REAPED.lock().unwrap().push(word);
+    if !recorded {
+        if let Some(word) = *exit.borrow() {
+            REAPED.lock().unwrap().push(word);
+        }
     }
     let _ = cleanup.await;
 }

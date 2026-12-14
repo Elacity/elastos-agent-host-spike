@@ -74,8 +74,7 @@ pub fn run_v1(bytes: Vec<u8>, stop: &WorkerStop, ready: impl FnOnce()) -> Outcom
     };
     drop(bytes);
     // The Run frame carries no fuel field, so this binary sets its own budget.
-    // Package tests keep `COMPONENT_FUEL` and the 10 s deadline, including a
-    // build that enables the empty `journey-spin` feature. The installed
+    // Package tests keep `COMPONENT_FUEL` and the 10 s deadline. The installed
     // journey binary is a separate `cargo build` with `--cfg journey_spin`.
     #[cfg(journey_spin)]
     let state = {

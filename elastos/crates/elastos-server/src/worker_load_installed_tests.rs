@@ -8,27 +8,43 @@ const WORKER: &str = "elastos-component-worker";
 
 // A server-only test run also needs the worker from this checkout.
 fn built_worker(spin: bool) -> Vec<u8> {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut build = Command::new(env!("CARGO"));
-    build
-        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
-        .args([
-            "build",
-            "--locked",
-            "--offline",
-            "--message-format=json",
-            "-p",
-            WORKER,
-        ]);
+    build.current_dir(&manifest_dir).args([
+        "build",
+        "--locked",
+        "--offline",
+        "--message-format=json",
+        "-p",
+        WORKER,
+    ]);
     if spin {
-        // Isolate the journey budget from package tests. `--features
-        // journey-spin` does not change fuel, so `worker_v1_lifecycle` keeps
-        // the seven-second limited case.
-        let mut flags = std::env::var("RUSTFLAGS").unwrap_or_default();
-        if !flags.is_empty() && !flags.ends_with(' ') {
-            flags.push(' ');
+        // The journey binary and the package-test binary are different
+        // programs. They do not share a target path. Cargo ignores
+        // `RUSTFLAGS` whenever `CARGO_ENCODED_RUSTFLAGS` is present.
+        let target = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| manifest_dir.join("target"));
+        build.arg("--target-dir").arg(target.join("journey-spin"));
+        match std::env::var("CARGO_ENCODED_RUSTFLAGS") {
+            Ok(mut encoded) => {
+                if !encoded.is_empty() {
+                    encoded.push('\u{1f}');
+                }
+                encoded.push_str("--cfg");
+                encoded.push('\u{1f}');
+                encoded.push_str("journey_spin");
+                build.env("CARGO_ENCODED_RUSTFLAGS", encoded);
+            }
+            Err(_) => {
+                let mut flags = std::env::var("RUSTFLAGS").unwrap_or_default();
+                if !flags.is_empty() && !flags.ends_with(' ') {
+                    flags.push(' ');
+                }
+                flags.push_str("--cfg journey_spin");
+                build.env("RUSTFLAGS", flags);
+            }
         }
-        flags.push_str("--cfg journey_spin");
-        build.env("RUSTFLAGS", flags);
     }
     let build = build.output().unwrap();
     assert!(
@@ -47,17 +63,16 @@ fn built_worker(spin: bool) -> Vec<u8> {
 }
 
 pub(super) fn worker_binary() -> &'static [u8] {
+    if std::env::var("ELASTOS_TEST_WORKER_STARTS").ok().as_deref() == Some("1") {
+        return worker_spin_binary();
+    }
     static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
-    BYTES
-        .get_or_init(|| {
-            let spin = std::env::var("ELASTOS_TEST_WORKER_STARTS").ok().as_deref() == Some("1");
-            built_worker(spin)
-        })
-        .as_slice()
+    BYTES.get_or_init(|| built_worker(false)).as_slice()
 }
 
 /// The installed journey binary. `--cfg journey_spin` sets that binary's own
-/// v1 fuel. The worker package tests are not built with it.
+/// v1 fuel. The worker package tests are not built with it, and this binary
+/// is not written into their target path.
 pub(super) fn worker_spin_binary() -> &'static [u8] {
     static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
     BYTES.get_or_init(|| built_worker(true)).as_slice()
@@ -100,6 +115,13 @@ async fn installed() -> (Runtime, tempfile::TempDir, PathBuf, Vec<u8>) {
 }
 
 async fn fixture(parked: bool) -> (Runtime, tempfile::TempDir, PathBuf, Vec<u8>) {
+    fixture_worker(parked, false).await
+}
+
+async fn fixture_worker(
+    parked: bool,
+    spin: bool,
+) -> (Runtime, tempfile::TempDir, PathBuf, Vec<u8>) {
     let (runtime, home) = tests::test_runtime().await;
     let data = home.path().canonicalize().unwrap();
     let key = SigningKey::from_bytes(&rand::random());
@@ -126,7 +148,12 @@ async fn fixture(parked: bool) -> (Runtime, tempfile::TempDir, PathBuf, Vec<u8>)
     )
     .unwrap();
     fs::write(folder.join(manifest.entrypoint), &bytes).unwrap();
-    install_worker(&data, worker_binary(), key);
+    let worker = if spin {
+        worker_spin_binary()
+    } else {
+        worker_binary()
+    };
+    install_worker(&data, worker, key);
     crate::setup::record_install_cid(&data, &folder, &folder);
     runtime
         .configure_capsule_admission(&data, &[], true)
@@ -334,7 +361,7 @@ async fn resident_owns_the_loaded_child() -> anyhow::Result<()> {
     for mode in [Cooperate, LoseWorker, Stall] {
         let json = fs::read(folder.join("capsule.json"))?;
         let (request, started, control) = worker_load_home::request(&json, mode)?;
-        let run = worker_load_home::spawn(home_path.clone(), bytes.clone(), Some(request));
+        let run = worker_load_home::spawn(home_path.clone(), bytes.clone(), Some(request), None);
         let done = tokio::spawn(run);
         started.await?;
         let live: Vec<_> = children().difference(&before).copied().collect();
@@ -370,7 +397,7 @@ async fn installed_provider_owns_the_resident_child() -> anyhow::Result<()> {
     }
     use elastos_common::CapsuleStatus;
     use elastos_compute::providers::ActivationOutcome;
-    let (_, home, folder, parked) = fixture(true).await;
+    let (_, home, folder, parked) = fixture_worker(true, true).await;
     let provider = ComponentProvider::new();
     let before = children();
     let v1: CapsuleManifest = serde_json::from_str(&tests::component_manifest_json("spin"))?;
@@ -385,22 +412,25 @@ async fn installed_provider_owns_the_resident_child() -> anyhow::Result<()> {
         let path = home.path().canonicalize()?;
         let (sent, run) = tokio::sync::oneshot::channel();
         let handle = provider
-            .register_worker(manifest.clone(), move |ready, stop, order| async move {
-                let request = crate::worker_resident::Resident {
-                    manifest,
-                    ready,
-                    stop,
-                    order,
-                    mode: if kill { LoseWorker } else { Cooperate },
-                    loss: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                    interrupt: std::sync::Arc::new(tokio::sync::Notify::new()),
-                    run_sent: Some(sent),
-                };
-                match worker_load_home::spawn(path, bytes, Some(request)).await {
-                    Ok(futures_util::future::Either::Right(end)) => Ok(end),
-                    other => Err(ElastosError::Compute(format!("{other:?}"))),
-                }
-            })
+            .register_worker(
+                manifest.clone(),
+                move |ready, stop, order, reap| async move {
+                    let request = crate::worker_resident::Resident {
+                        manifest,
+                        ready,
+                        stop,
+                        order,
+                        mode: if kill { LoseWorker } else { Cooperate },
+                        loss: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                        interrupt: std::sync::Arc::new(tokio::sync::Notify::new()),
+                        run_sent: Some(sent),
+                    };
+                    match worker_load_home::spawn(path, bytes, Some(request), Some(reap)).await {
+                        Ok(futures_util::future::Either::Right(end)) => Ok(end),
+                        other => Err(ElastosError::Compute(format!("{other:?}"))),
+                    }
+                },
+            )
             .await?;
         assert_eq!(provider.status(&handle).await?, CapsuleStatus::Loading);
         assert!(take_worker_transfers().is_empty());
@@ -437,5 +467,98 @@ async fn installed_provider_owns_the_resident_child() -> anyhow::Result<()> {
         assert_eq!(children(), before);
         assert!(provider.status(&handle).await.is_err());
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_before_transfer_reaps_before_the_compile_permit_returns() -> anyhow::Result<()> {
+    use crate::worker_resident::TestStop::Cooperate;
+    use elastos_common::ElastosError;
+    let name = "runtime::worker_load_installed_tests::cancel_before_transfer_reaps_before_the_compile_permit_returns";
+    if !crate::binaries::run_isolated(name) {
+        return Ok(());
+    }
+    let (_, home, folder, bytes) = fixture(true).await;
+    let provider = ComponentProvider::new();
+    let before = children();
+    let phase = worker_load_home::arm_load_phase("launcher-ready");
+    let path = home.path().canonicalize()?;
+    let manifest: CapsuleManifest =
+        serde_json::from_slice(&fs::read(folder.join("capsule.json"))?)?;
+    let handle = provider
+        .register_worker(
+            manifest.clone(),
+            move |ready, stop, order, reap| async move {
+                let request = crate::worker_resident::Resident {
+                    manifest,
+                    ready,
+                    stop,
+                    order,
+                    mode: Cooperate,
+                    loss: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    interrupt: std::sync::Arc::new(tokio::sync::Notify::new()),
+                    run_sent: None,
+                };
+                match worker_load_home::spawn(path, bytes, Some(request), Some(reap)).await {
+                    Ok(futures_util::future::Either::Right(end)) => Ok(end),
+                    other => Err(ElastosError::Compute(format!("{other:?}"))),
+                }
+            },
+        )
+        .await?;
+    let mut start = provider.start_resident(&handle);
+    tokio::select! {
+        biased;
+        _ = &mut start => panic!("ready before launcher-ready"),
+        _ = phase.entered.notified() => {}
+        _ = tokio::time::sleep(std::time::Duration::from_secs(15)) => {
+            panic!("launcher-ready did not arrive")
+        }
+    }
+    assert_eq!(provider.testing_compile_permits(), 0);
+    let live: Vec<_> = children().difference(&before).copied().collect();
+    assert_eq!(
+        live.len(),
+        1,
+        "the child exists before the channel transfer"
+    );
+    provider.testing_abort_worker_supervisor(&handle.id).await;
+    assert_eq!(
+        provider.testing_compile_permits(),
+        0,
+        "supervisor cancel released the compile permit before reap"
+    );
+    assert_eq!(children().difference(&before).count(), 1);
+    provider.testing_abort_worker_driver(&handle.id).await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let alive = children().difference(&before).next().is_some();
+            let permits = provider.testing_compile_permits();
+            if alive {
+                assert_eq!(
+                    permits, 0,
+                    "the compile permit returned before the child was reaped"
+                );
+            }
+            if !alive && permits == 1 {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("cancel before transfer left the child or the compile permit");
+    drop(start);
+    provider.forget_instance(&handle.id).await;
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if provider.status(&handle).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("confirmed reap left the resident slot");
     Ok(())
 }

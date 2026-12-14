@@ -255,7 +255,14 @@ async fn installed_residents_are_separate_children() {
             faults.push("v1 A left when v1 B started".to_string());
         }
     }
-    let _ = (spin_a, spin_b);
+    runtime
+        .stop_capsule_by_id(spin_a.id.as_str())
+        .await
+        .unwrap();
+    runtime
+        .stop_capsule_by_id(spin_b.id.as_str())
+        .await
+        .unwrap();
     assert!(faults.is_empty(), "{faults:#?}");
 }
 

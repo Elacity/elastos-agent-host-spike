@@ -102,6 +102,12 @@ async fn until_ended(runtime: &Runtime, id: &str, forbid_running: bool) -> Runni
                     panic!("running after the gate: {row:?}");
                 }
                 if row.ended_at.is_some() {
+                    if forbid_running {
+                        assert!(
+                            !super::super::running_was_published(id),
+                            "Running was published for {id}"
+                        );
+                    }
                     return row;
                 }
             }
@@ -266,8 +272,8 @@ async fn worker_owner_reaps_and_publishes_once() {
     let ended = until_ended(&runtime, local.id.as_str(), false).await;
     assert_eq!(ended.status, CAPSULE_STOPPED, "{ended:?}");
     assert!(
-        LOCAL_ENGINE_ENTRIES.load(Ordering::Relaxed) > engine_before,
-        "the local engine did not run"
+        LOCAL_ENGINE_ENTRIES.load(Ordering::Relaxed) >= engine_before + 3,
+        "v1 compile, instantiate and run were not all counted"
     );
     assert!(
         born(&local_before).is_empty(),
@@ -487,6 +493,7 @@ async fn worker_owner_reaps_and_publishes_once() {
         .unwrap();
 
     let publish = runtime.arm_watch_pause_for_test("publish");
+    let published = runtime.arm_watch_pause_for_test("published");
     let gap_before = children();
     let index = runtime.worker_control_len_for_test();
     let gap_folder = place(&data, &key, "gap-loss", &stay, true);
@@ -502,6 +509,11 @@ async fn worker_owner_reaps_and_publishes_once() {
         loop {
             let row = runtime.get_capsule(gap.id.as_str()).await.unwrap();
             assert_ne!(row.status, CAPSULE_RUNNING, "{row:?}");
+            assert!(
+                !super::super::running_was_published(gap.id.as_str()),
+                "Running was published for {}",
+                gap.id
+            );
             if exit_observed(&runtime, gap.id.as_str()) {
                 return;
             }
@@ -511,6 +523,17 @@ async fn worker_owner_reaps_and_publishes_once() {
     .await
     .expect("exit observed before publication");
     publish.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), published.entered.notified())
+        .await
+        .expect("published hold");
+    let row = runtime.get_capsule(gap.id.as_str()).await.unwrap();
+    assert_ne!(row.status, CAPSULE_RUNNING, "{row:?}");
+    assert!(
+        !super::super::running_was_published(gap.id.as_str()),
+        "Running was published for {}",
+        gap.id
+    );
+    published.release.notify_one();
     let ended = until_ended(&runtime, gap.id.as_str(), true).await;
     assert_eq!(ended.status, CAPSULE_FAILED, "{ended:?}");
     gone(&runtime, &gap, gap_pid).await;
@@ -563,9 +586,26 @@ async fn worker_owner_reaps_and_publishes_once() {
     })
     .await
     .expect("publish gate");
+    let published = runtime.arm_watch_pause_for_test("published");
     let row = runtime.get_capsule(ready.0.id.as_str()).await.unwrap();
     assert_ne!(row.status, CAPSULE_RUNNING, "{row:?}");
+    assert!(
+        !super::super::running_was_published(ready.0.id.as_str()),
+        "Running was published for {}",
+        ready.0.id
+    );
     gate.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), published.entered.notified())
+        .await
+        .expect("published hold");
+    let row = runtime.get_capsule(ready.0.id.as_str()).await.unwrap();
+    assert_ne!(row.status, CAPSULE_RUNNING, "{row:?}");
+    assert!(
+        !super::super::running_was_published(ready.0.id.as_str()),
+        "Running was published for {}",
+        ready.0.id
+    );
+    published.release.notify_one();
     stopping.await.unwrap();
     let ended = until_ended(&runtime, ready.0.id.as_str(), true).await;
     assert_eq!(ended.status, CAPSULE_STOPPED, "{ended:?}");

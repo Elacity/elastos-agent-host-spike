@@ -30,10 +30,6 @@ tracing = "0.1"
 [features]
 test-fixtures = []
 test-hooks = []
-# Empty on purpose. Package tests may enable it. It does not change fuel.
-# The installed journey binary is built with `--cfg journey_spin` instead,
-# so `worker_v1_lifecycle`'s limited case keeps its seven-second bound.
-journey-spin = []
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(journey_spin)"] }

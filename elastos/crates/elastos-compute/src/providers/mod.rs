@@ -16,7 +16,7 @@ pub use component::TestGate;
 #[cfg(any(test, feature = "test-hooks"))]
 pub use component::LOCAL_ENGINE_ENTRIES;
 pub use component::{
-    ActivationOrder, ActivationOutcome, ComponentProvider, HostState, LaunchRead,
+    ActivationOrder, ActivationOutcome, ComponentProvider, HostState, LaunchRead, ReapConfirm,
     ResidentActivation, RunningPublication, COMPONENT_MAX_BYTES, SEALED_BRIDGE, STOPPED_BEFORE_RUN,
     STOPPED_DURING_START, V2_FRAME_ROUTE_DEADLINE,
 };
