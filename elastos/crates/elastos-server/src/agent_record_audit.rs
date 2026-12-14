@@ -299,9 +299,8 @@ pub(crate) fn another_live_admin(
 /// `api/gateway_agents.rs`): the principal behind this proof binding is not
 /// quarantined and holds a live passkey.
 fn gate_live_person(data_dir: &Path, principal: &crate::auth::PrincipalRecord) -> bool {
-    crate::auth::load_principal_for_proof_binding(data_dir, &principal.proof_binding_id)
-        .map(|stored| crate::auth::active_passkey(&stored))
-        .unwrap_or(false)
+    crate::auth::reads::load_principal_for_proof_binding(data_dir, &principal.proof_binding_id)
+        .is_ok_and(|stored| crate::auth::active_passkey(&stored))
 }
 
 /// One agent whose latest `agent.stopped` row is `failed`, with the principal

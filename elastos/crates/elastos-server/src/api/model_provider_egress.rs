@@ -1837,6 +1837,16 @@ async fn unavailable(stream: &mut UnixStream) -> io::Result<()> {
         .await
 }
 
+#[cfg(all(test, target_os = "macos"))]
+fn probe_authority() -> elastos_common::ProviderAuthority {
+    let manifest: elastos_common::CapsuleManifest = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../capsules/model-provider/capsule.json"
+    )))
+    .unwrap();
+    manifest.authority.unwrap()
+}
+
 #[cfg(test)]
 #[path = "model_provider_egress_tests/hosted_forward.rs"]
 pub(crate) mod hosted_forward;
@@ -3560,7 +3570,7 @@ mod tests {
         let config = ProviderConfig {
             base_path: base.to_string_lossy().into_owned(),
             extra: json!({"offers":[], "journal_dir":base.join("providers/model-provider/journal"),
-                "runtime_provider_authority": serde_json::from_str::<serde_json::Value>(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../capsules/model-provider/capsule.json"))).unwrap()["authority"]}),
+                "runtime_provider_authority": probe_authority()}),
             ..Default::default()
         };
         let (bridge, _, _, confined_config, hosted_listener) =
@@ -3806,7 +3816,7 @@ mod tests {
         let config = ProviderConfig {
             base_path: base.to_string_lossy().into_owned(),
             extra: json!({"offers":[], "journal_dir":base.join("providers/model-provider/journal"),
-                "runtime_provider_authority": serde_json::from_str::<serde_json::Value>(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../capsules/model-provider/capsule.json"))).unwrap()["authority"]}),
+                "runtime_provider_authority": probe_authority()}),
             ..Default::default()
         };
         let (bridge, _, _, confined_config, hosted_listener) =

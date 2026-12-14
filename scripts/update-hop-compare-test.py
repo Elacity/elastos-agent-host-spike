@@ -2386,11 +2386,33 @@ class CliFixtureTests(unittest.TestCase):
     def test_local_build_receipt_is_refused_by_ci_generation_and_keys_are_removed(self):
         self.assert_generated_signed_fixture(foreign_build=True)
 
+    def v3_start(self):
+        pin = observer.cli_previous_pin()
+        # Once the live pin reaches v3, keep testing the historical jump from a supported fixture.
+        if observer.cli_version_order(pin["version"]) >= observer.cli_version_order("3.0.0"):
+            pin["version"] = observer.CLI_SYSTEM_INSTALLS_CHANGED_SUPPORT
+        path = self.root / "v3-pin.json"
+        observer.write(path, pin)
+        override = patch.object(observer, "CLI_PREVIOUS_PIN", path)
+        override.start()
+        self.addCleanup(override.stop)
+        return pin["version"]
+
     def test_v3_generation_and_admission_bind_the_target_to_the_build(self):
         generated, manifest = self.assert_generated_signed_fixture(target_version="3.0.0")
         self.assertEqual(manifest["target_version"], "3.0.0")
         self.assertEqual(manifest["next"]["version"], "3.0.1")
         config = observer.cli_json(generated / "fixture.json")
+        config["immutable"]["sha256"] = observer.digest(generated / "manifest.json")
+        observer.write(generated / "fixture.json", config)
+        with patch.dict(observer.os.environ, {"ELASTOS_CI_FIXTURE_MANIFEST_SHA256": config["immutable"]["sha256"],
+                                              "ELASTOS_CI_FIXTURE_REFERENCE": ""}):
+            for operation, args in (("inspect", []), ("run", [str(self.root / "unused")])):
+                argv = ["observer", operation, str(generated / "fixture.json"), *args, "--target-version", "3.0.1"]
+                with self.subTest(operation=operation), patch.object(observer.sys, "argv", argv), patch.object(observer.os, "umask"), \
+                        patch.object(observer.signal, "signal"), contextlib.redirect_stderr(io.StringIO()) as error:
+                    self.assertEqual(observer.main(), 2)
+                    self.assertIn("configured hop target version differs", error.getvalue())
         for fault in ("signed head", "missing", "manifest", "build"):
             changed = copy.deepcopy(manifest)
             if fault == "signed head":
@@ -2433,7 +2455,7 @@ class CliFixtureTests(unittest.TestCase):
         system_runtime.write_bytes(native.read_bytes() + b"System-applied version")
         build_receipt = self.root / "build-receipt.json"
         source = {"commit": "a" * 40, "tree": "a" * 40}
-        old, new, following = ("2.0.2", "3.0.0", "3.0.1") if target_version else ("0.7.1", "0.7.2", "0.7.3")
+        old, new, following = (self.v3_start(), target_version, "3.0.1") if target_version else ("0.7.1", "0.7.2", "0.7.3")
         previous, published_source = self.previous_release(native, old)
         observer.write(build_receipt, {"schema": "elastos.update-hop.build/v1", "source": source, "target_version": new,
             "command": ["cargo", "build", "--locked", "--release", "-p", "elastos-server", "--bin", "elastos"],
@@ -2675,6 +2697,18 @@ class CliFixtureTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     observer.cli_admit_previous(generated, changed, {})
 
+        # Retained v1 fixtures predate both target fields.
+        del manifest["target_version"]
+        path = generated / manifest["build"]
+        build = observer.cli_json(path)
+        del build["target_version"]
+        observer.write(path, build)
+        manifest["files"][manifest["build"]].update(sha256=observer.digest(path), bytes=path.stat().st_size)
+        observer.cli_admit_previous(generated, manifest, {})
+        with patch.dict(observer.os.environ, {"ELASTOS_UPDATE_HOP_TARGET_VERSION": manifest["new"]["version"]}), \
+                self.assertRaisesRegex(ValueError, "target version"):
+            observer.cli_admit_previous(generated, manifest, {})
+
     def test_run_names_a_missing_field_on_stderr_and_leaves_no_result(self):
         # A truncated pin used to raise KeyError, so `run` exited 2 with "required fixture field
         # missing" and no field name; check-result then failed on an absent result.json. This is
@@ -2698,18 +2732,19 @@ class CliFixtureTests(unittest.TestCase):
         self.assertEqual(observer.read(pin_path), {key: value for key, value in pin.items() if key != "head_cid"})
 
     def test_hop_target_requires_a_newer_semantic_version(self):
-        for target in ("", "v3.0.0", "3.0", "03.0.0", "3.0.0-rc.01", "2.0.1", "2.0.2-rc.1", "2.0.2", "2.0.2+build"):
+        for target in ("", "v3.0.0", "3.0", "03.0.0", "3.0.0-rc.01", "3.0.0-foo.1",
+                       "3.0.0-rc.1.2", "3.0.0-alpha", "1.2.2", "1.2.3-rc.1", "1.2.3", "1.2.3+build"):
             with self.subTest(target=target), patch.dict(observer.os.environ, {"ELASTOS_UPDATE_HOP_TARGET_VERSION": target}), \
                     self.assertRaises(ValueError):
-                observer.cli_next_version("2.0.2")
-        self.assertEqual(observer.cli_next_version("2.0.2"), "2.0.3")
-        self.assertEqual(observer.cli_next_version("2.0.3"), "2.0.4")
-        self.assertEqual(observer.cli_next_version("2.0.2", "2.0.10"), "2.0.10")
+                observer.cli_next_version("1.2.3")
+        self.assertEqual(observer.cli_next_version("1.2.3"), "1.2.4")
+        self.assertEqual(observer.cli_next_version("1.2.4"), "1.2.5")
+        self.assertEqual(observer.cli_next_version("1.2.3", "1.2.10"), "1.2.10")
         with patch.dict(observer.os.environ, {"ELASTOS_UPDATE_HOP_TARGET_VERSION": "3.0.0"}):
             with self.assertRaisesRegex(ValueError, "configured hop target version differs"):
-                observer.cli_next_version("2.0.2", "2.0.3")
+                observer.cli_next_version("1.2.3", "1.2.4")
 
-    def test_target_version_flag_applies_only_to_build_and_generation(self):
+    def test_target_version_flag_selects_the_hop_and_rejects_unrelated_operations(self):
         common = ["--target-version", "3.0.0", "--runtime", "old", "--previous", "previous"]
         extra = ["--next-runtime", "new", "--system-runtime", "next", "--build-receipt", "build", "--support-home", "home"]
         for operation, function, options in (("build-ci-hop", "cli_build_hop", common),
@@ -2719,7 +2754,7 @@ class CliFixtureTests(unittest.TestCase):
                     patch.object(observer.signal, "signal"), contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(observer.main(), 0)
                 self.assertEqual(call.call_args.args[-1], "3.0.0")
-        with patch.object(observer.sys, "argv", ["observer", "check-result", "file", "--target-version", "3.0.0"]), \
+        with patch.object(observer.sys, "argv", ["observer", "compare", "file", "--target-version", "3.0.0"]), \
                 patch.object(observer.os, "umask"), patch.object(observer.signal, "signal"), contextlib.redirect_stderr(io.StringIO()) as error:
             self.assertEqual(observer.main(), 2)
             self.assertIn("target version applies only", error.getvalue())
@@ -3112,23 +3147,41 @@ class CliFixtureTests(unittest.TestCase):
 
     def test_v3_target_selects_the_first_hop_and_checks_both_versions(self):
         with patch.dict(observer.os.environ, {"ELASTOS_UPDATE_HOP_TARGET_VERSION": "3.0.0"}):
-            self.assertEqual(observer.cli_next_version("2.0.2"), "3.0.0")
-            result = self.hop_result("2.0.2", "3.0.0", "3.0.1")
+            start = self.v3_start()
+            self.assertEqual(observer.cli_next_version(start), "3.0.0")
+            result = self.hop_result(start, "3.0.0", "3.0.1")
             verdict = observer.cli_check_result(result, "x86_64-linux")
+            self.assertEqual(verdict["from"], start)
             self.assertEqual(verdict["to"], "3.0.0")
             self.assertEqual(verdict["next"], "3.0.1")
             with self.assertRaisesRegex(ValueError, "pinned starting version"):
-                observer.cli_check_result(self.hop_result("2.0.1", "3.0.0", "3.0.1"), "x86_64-linux")
+                observer.cli_check_result(self.hop_result(observer.cli_advance_version(start), "3.0.0", "3.0.1"), "x86_64-linux")
             for new, following in (("2.0.3", "2.0.4"), ("3.0.0", "3.0.2")):
                 with self.subTest(new=new, following=following), self.assertRaises(ValueError):
-                    observer.cli_check_result(self.hop_result("2.0.2", new, following), "x86_64-linux")
+                    observer.cli_check_result(self.hop_result(start, new, following), "x86_64-linux")
+
+    def test_legacy_result_requires_the_default_increments(self):
+        result = self.hop_result()
+        result["build"] = {name: {"version": version, "version_environment": version}
+                           for name, version in (("new", "0.8.0-alpha.9"), ("next", "0.8.0-alpha.10"))}
+        self.assertEqual(observer.cli_check_result(result, "x86_64-linux")["next"], "0.8.0-alpha.10")
+        result["build"]["next"]["version_environment"] = "3.0.1"
+        with self.assertRaisesRegex(ValueError, "compiled version"):
+            observer.cli_check_result(result, "x86_64-linux")
 
     def test_result_checks_the_recorded_target_without_the_build_environment(self):
-        result = self.hop_result("2.0.2", "3.0.0", "3.0.1")
+        result = self.hop_result(self.v3_start(), "3.0.0", "3.0.1")
         result["target_version"] = "3.0.0"
         result["build"] = {"target_version": "3.0.0", "new": {"version": "3.0.0", "version_environment": "3.0.0"},
                            "next": {"version": "3.0.1", "version_environment": "3.0.1"}}
         self.assertEqual(observer.cli_check_result(result, "x86_64-linux")["next"], "3.0.1")
+        path = self.root / "result.json"
+        observer.write(path, result)
+        for target, code in (("3.0.0", 0), ("3.0.1", 2)):
+            with patch.object(observer.sys, "argv", ["observer", "check-result", str(path), "--target-version", target]), \
+                    patch.object(observer, "cli_host_platform", return_value="x86_64-linux"), patch.object(observer.os, "umask"), \
+                    patch.object(observer.signal, "signal"), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(observer.main(), code)
         for field in ("target_version", "new", "next"):
             changed = copy.deepcopy(result)
             if field == "target_version":
@@ -3327,7 +3380,7 @@ class CliFixtureTests(unittest.TestCase):
 
     def test_hop_builder_compiles_the_target_then_its_patch(self):
         with patch.dict(observer.os.environ, {"ELASTOS_UPDATE_HOP_TARGET_VERSION": "3.0.0"}):
-            self.assert_hop_builder(versions=("2.0.2", "3.0.0", "3.0.1"))
+            self.assert_hop_builder(versions=(self.v3_start(), "3.0.0", "3.0.1"))
 
     def assert_hop_builder(self, local_rehearsal=None, versions=("0.8.0-alpha.6", "0.8.0-alpha.7", "0.8.0-alpha.8")):
         old, new, following = versions
