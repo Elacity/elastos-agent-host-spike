@@ -92,16 +92,21 @@ pub(super) mod imp {
             }
             let mut call: &mut dyn FnMut() = &mut invoke;
             // SAFETY: The private stack is locked, guarded below and 16-byte aligned.
-            // Save SP in a callee-saved register, pass only a live job pointer, and
-            // restore SP before returning. run catches unwinds inside its C boundary.
-            // The operand borrows `call` for the whole asm so the pointer stays valid.
+            // Save SP in a callee-saved register and publish that register as the CFA
+            // while SP points at `top`, so a backtrace unwinds onto this frame instead
+            // of past the mapping. Restore SP and the previous CFA before returning.
+            // run catches unwinds inside its C boundary. The operand borrows `call`
+            // for the whole asm so the pointer stays valid.
             unsafe {
                 #[cfg(target_arch = "aarch64")]
                 std::arch::asm!(
                     "mov x20, sp",
+                    ".cfi_remember_state",
+                    ".cfi_def_cfa_register x20",
                     "mov sp, x1",
                     "blr x2",
                     "mov sp, x20",
+                    ".cfi_restore_state",
                     in("x0") std::ptr::from_mut(&mut call).cast::<c_void>(),
                     in("x1") top,
                     in("x2") run as *const (),
@@ -111,9 +116,12 @@ pub(super) mod imp {
                 #[cfg(target_arch = "x86_64")]
                 std::arch::asm!(
                     "mov r12, rsp",
+                    ".cfi_remember_state",
+                    ".cfi_def_cfa_register r12",
                     "mov rsp, rsi",
                     "call rdx",
                     "mov rsp, r12",
+                    ".cfi_restore_state",
                     in("rdi") std::ptr::from_mut(&mut call).cast::<c_void>(),
                     in("rsi") top,
                     in("rdx") run as *const (),
@@ -246,6 +254,8 @@ pub(super) mod imp {
                 let _ = libc::munlock(p.cast(), self.mapping_len);
                 let _ = libc::munmap(p.cast(), self.mapping_len);
             }
+            #[cfg(test)]
+            RELEASED.with(|cell| cell.set(Some((p as usize, self.mapping_len))));
         }
     }
     fn reject_all_zero(buf: &[u8; ENCLAVE_KEY_BYTES]) -> Result<(), EnclaveError> {
@@ -337,10 +347,27 @@ pub(super) mod imp {
             assert!(matches!(err, EnclaveError::MemoryLockFailed { .. }));
             let msg = err.to_string();
             assert!(msg.contains("memory-lock limit") && msg.contains("RLIMIT_MEMLOCK"));
-            assert_eq!(
-                reject_all_zero(&[0; 32]),
-                Err(EnclaveError::KeyEntropyInvalid)
-            );
+        }
+        #[test]
+        fn entropy_failure_unmaps_the_locked_page() {
+            let _g = KEY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            LAST_MAPPING.with(|cell| cell.set(None));
+            RELEASED.with(|cell| cell.set(None));
+            LAST_PRE_UNMAP_ZERO.with(|cell| cell.set(None));
+            let err = EnclaveKey::generate_with_locker(
+                |_, _| Ok(()),
+                |dest| {
+                    // SAFETY: `dest` is the key slot in the mapping just locked above.
+                    let buf = unsafe { &mut *dest.cast::<[u8; ENCLAVE_KEY_BYTES]>() };
+                    *buf = [0; ENCLAVE_KEY_BYTES];
+                    reject_all_zero(buf)
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err, EnclaveError::KeyEntropyInvalid);
+            let mapped = LAST_MAPPING.with(|cell| cell.get()).expect("mmap recorded");
+            assert_eq!(RELEASED.with(|cell| cell.take()), Some(mapped));
+            assert_eq!(LAST_PRE_UNMAP_ZERO.with(|cell| cell.take()), Some(true));
         }
         #[test]
         fn key_bytes_are_constructed_only_in_the_locked_page() {

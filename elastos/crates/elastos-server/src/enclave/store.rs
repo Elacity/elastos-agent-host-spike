@@ -120,6 +120,19 @@ mod imp {
         }
         Ok(())
     }
+    fn reject_case_alias(parent: &OwnedFd, name: &str) -> Res<()> {
+        match fstatat(parent, name, AtFlags::AT_SYMLINK_NOFOLLOW) {
+            Err(Errno::ENOENT) => return Ok(()),
+            Err(e) => return Err(e.into()),
+            Ok(_) => {}
+        }
+        for entry in nix::dir::Dir::from_fd(directory(parent, ".".as_ref())?)? {
+            if entry?.file_name().to_str() == Ok(name) {
+                return Ok(());
+            }
+        }
+        Err(E::InvalidPath)
+    }
     #[derive(Debug)]
     pub struct EnclaveStore {
         id: EnclaveId,
@@ -145,9 +158,28 @@ mod imp {
                         Err(e) => return Err(E::OsCallFailed("mkdirat", e.to_string())),
                     }
                 }
-                dir = directory(&dir, name.as_ref())?;
+                let next = directory(&dir, name.as_ref())?;
+                reject_case_alias(&dir, name)?;
+                dir = next;
             }
+            reject_case_alias(&dir, leaf)?;
             Ok((dir, leaf))
+        }
+        fn ensure_spelling(&self, path: &Rel) -> Res<()> {
+            let mut dir = directory(&self.fd, ".".as_ref())?;
+            let mut parts = path.as_str().split('/').peekable();
+            while let Some(name) = parts.next() {
+                reject_case_alias(&dir, name)?;
+                if parts.peek().is_none() {
+                    return Ok(());
+                }
+                match directory(&dir, name.as_ref()) {
+                    Ok(next) => dir = next,
+                    Err(E::NotFound) => return Ok(()),
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(())
         }
         pub fn list_files(&self) -> Res<Vec<Rel>> {
             let _guard = slot_lock();
@@ -194,6 +226,7 @@ mod imp {
         }
         fn write_at(&self, key: &Key, path: &Rel, msg: &[u8], free: u128) -> Res<()> {
             check(msg.len() <= MAX_ENCLAVE_FILE_BYTES, "file size")?;
+            self.ensure_spelling(path)?;
             let needed = (msg.len() + OVERHEAD) as u64;
             let mut files = Files::new();
             walk(&self.fd, "", &mut files)?;
@@ -388,9 +421,40 @@ mod imp {
             assert_eq!(&*s.read_file(&k, &p)?, b"bbb");
         }}
         slot_test! { cipher_slot_is_wiped_when_use_unwinds |_root, s, k, p| {
-            assert!(std::panic::catch_unwind(|| k.with_cipher(|_| panic!("in use"))).is_err());
+            let panicked = std::panic::catch_unwind(|| {
+                k.with_cipher(|_| {
+                    let _ = std::backtrace::Backtrace::force_capture();
+                    panic!("in use");
+                })
+            });
+            assert!(panicked.is_err());
             let mut k = k; k.check_wipe();
             s.write_file(&k, &p, b"after")?; assert_eq!(&*s.read_file(&k, &p)?, b"after");
+        }}
+        slot_test! { listed_spelling_reads_the_bytes_written_for_that_path |_root, s, k, _p| {
+            let upper = Rel::parse("Docs/a")?;
+            let lower = Rel::parse("docs/b")?;
+            s.write_file(&k, &upper, b"A")?;
+            let wrote_lower = s.write_file(&k, &lower, b"B");
+            let listed = s.list_files()?;
+            assert!(listed.iter().any(|p| p.as_str() == "Docs/a"));
+            for path in &listed {
+                let body = s.read_file(&k, path)?;
+                let expect: &[u8] = if path.as_str().ends_with("/a") { b"A" } else { b"B" };
+                assert_eq!(&body[..], expect);
+            }
+            if let Err(err) = wrote_lower {
+                assert_eq!(err, E::InvalidPath);
+                assert!(listed.iter().all(|p| !p.as_str().eq_ignore_ascii_case("docs/b")));
+                let canonical = Rel::parse("Docs/b")?;
+                s.write_file(&k, &canonical, b"B")?;
+                let listed = s.list_files()?;
+                assert!(listed.iter().any(|p| p.as_str() == "Docs/b"));
+                assert_eq!(&*s.read_file(&k, &canonical)?, b"B");
+            } else {
+                assert!(listed.iter().any(|p| p.as_str() == "docs/b"));
+            }
+            assert_eq!(&*s.read_file(&k, &upper)?, b"A");
         }}
     }
 }
