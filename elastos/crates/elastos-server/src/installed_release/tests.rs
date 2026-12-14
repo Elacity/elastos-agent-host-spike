@@ -269,6 +269,30 @@ fn installed_shell_starts_with_its_signed_capsule_folder() {
 }
 
 #[test]
+fn installed_shell_refuses_signed_metadata_without_executable_record() {
+    let (mut fixture, binary, marker) = shell_capsule_fixture();
+    let path = fixture.data.join("components.json");
+    let mut components: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    // Keep the executable checksum and the signed capsule archive.
+    let executable =
+        &mut components["external"]["shell"]["platforms"][crate::setup::detect_platform()];
+    assert!(executable
+        .as_object_mut()
+        .unwrap()
+        .remove("release_path")
+        .is_some());
+    fs::write(path, serde_json::to_vec(&components).unwrap()).unwrap();
+    fixture.bind_native_records();
+
+    let error = start_shell(&fixture, &binary, &marker).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("no signed capsule record for shell"),
+        "{error:#}"
+    );
+    assert!(!marker.exists());
+}
+
+#[test]
 fn installed_shell_refuses_its_tampered_capsule_folder() {
     let (fixture, binary, marker) = shell_capsule_fixture();
     let manifest = fixture.data.join("capsules/shell/capsule.json");

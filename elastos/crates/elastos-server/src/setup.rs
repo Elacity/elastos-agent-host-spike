@@ -6657,6 +6657,10 @@ pub(crate) fn admit_installed_native_component(
         if is_release_capsule_member(component, &detect_platform())
             && !passive_libexec_content(component, &detect_platform())
         {
+            // With separate metadata, the folder and executable have distinct release rows.
+            if component.capsule_metadata.is_some() {
+                pins.resolve(name, true)?;
+            }
             let row = pins.resolve(name, false)?;
             let store = if folder_node.is_none() {
                 crate::runtime_control::managed_native_capsule_owner(data_dir, name)
