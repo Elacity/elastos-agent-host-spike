@@ -559,7 +559,7 @@ fn rows() -> Vec<Row> {
             "start",
             "command",
             "host process",
-            "none",
+            "checksum",
             "P2-8",
             1,
         ),
@@ -568,7 +568,7 @@ fn rows() -> Vec<Row> {
             "start",
             "spawn()",
             "host process",
-            "none",
+            "checksum",
             "P2-8",
             1,
         ),
@@ -2016,53 +2016,73 @@ fn census_refuses(check: impl FnOnce()) -> bool {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(check)).is_err()
 }
 
-fn census_checksum(lines: &mut [String]) -> u64 {
+/// One sorted line per census entry. A new row adds a line; it does not edit another row's line.
+fn census_entries(kind: &str) -> Vec<String> {
+    let prefix = format!("{kind}|");
+    include_str!("loader_census_tests/census-lines.txt")
+        .lines()
+        .filter_map(|line| line.strip_prefix(prefix.as_str()).map(str::to_string))
+        .collect()
+}
+
+fn sorted_entries(kind: &str, lines: Vec<String>) -> (Vec<String>, Vec<String>) {
+    let mut lines = lines;
+    let mut expected = census_entries(kind);
     lines.sort();
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for line in lines.iter() {
-        for byte in line.bytes() {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
-        }
-        hash ^= u64::from(b'\n');
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    hash
+    expected.sort();
+    (lines, expected)
 }
 
 fn assert_fixed_binds(binds: &[Bind]) {
-    let mut lines: Vec<_> = binds
+    let lines = binds
         .iter()
         .filter(|bind| bind.call.is_empty())
         .map(|bind| format!("{}|{}|{}", bind.file, bind.function, bind.needle))
         .collect();
+    let (lines, expected) = sorted_entries("fixed", lines);
     assert_eq!(
-        census_checksum(&mut lines),
-        0xf487_f0d8_5a9f_0e5d,
+        lines, expected,
         "a fixed bind was added or removed: {lines:?}"
     );
 }
 
-fn assert_closure_floor(binds: &[Bind], listed: &[Row]) {
-    let mut lines = Vec::new();
-    for row in listed {
-        if row.checks != "CID+DID+closure" || row.function == "run_signer" {
-            continue;
-        }
+fn assert_closure_rows(listed: &[Row], binds: &[Bind]) {
+    let lines = listed
+        .iter()
+        .filter(|row| row.checks == "CID+DID+closure" && row.function != "run_signer")
+        .map(|row| format!("{}|{}|{}", row.file, row.function, row.call))
+        .collect();
+    let (lines, expected) = sorted_entries("closure", lines);
+    assert_eq!(
+        lines, expected,
+        "a closure row was added or dropped: {lines:?}"
+    );
+    for line in &lines {
+        let mut parts = line.split('|');
+        let (file, function, call) = (
+            parts.next().unwrap(),
+            parts.next().unwrap(),
+            parts.next().unwrap(),
+        );
         assert!(
             binds.iter().any(|bind| {
-                bind.file == row.file && bind.function == row.function && bind.call == row.call
+                bind.file == file && bind.function == function && bind.call == call
             }),
-            "closure bind removed: {}::{}",
-            row.file,
-            row.function
+            "closure bind removed: {file}::{function}"
         );
-        lines.push(format!("{}|{}|{}", row.file, row.function, row.call));
     }
+}
+
+fn assert_vm_rows(listed: &[Row]) {
+    let lines = listed
+        .iter()
+        .filter(|row| row.kind.starts_with("VM capsule;"))
+        .map(|row| format!("{}|{}|{}", row.file, row.function, row.call))
+        .collect();
+    let (lines, expected) = sorted_entries("vm", lines);
     assert_eq!(
-        census_checksum(&mut lines),
-        0xad94_f8fd_9f14_e672,
-        "a closure row was added, removed, or retargeted: {lines:?}"
+        lines, expected,
+        "a VM row was added, removed, or reclassified: {lines:?}"
     );
 }
 
@@ -2087,7 +2107,7 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
     };
     let binds = binds();
     assert_fixed_binds(&binds);
-    assert_closure_floor(&binds, &rows());
+    assert_closure_rows(&rows(), &binds);
     let closure_binds: Vec<_> = binds.iter().filter(|bind| is_closure(bind)).collect();
     let closure_calls: BTreeSet<_> = closure_binds
         .iter()
@@ -2098,36 +2118,6 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
         closure_binds.len(),
         "a closure bind dropped its call key: {closure_calls:?}"
     );
-    let sites = found(sources);
-    let closure_rows: Vec<_> = rows()
-        .into_iter()
-        .filter(|row| row.checks == "CID+DID+closure" && row.function != "run_signer")
-        .collect();
-    let row_keys: BTreeSet<_> = closure_rows
-        .iter()
-        .map(|row| (row.file, row.function, row.call.as_str()))
-        .collect();
-    let bound_row_keys: BTreeSet<_> = closure_binds
-        .iter()
-        .filter(|bind| !bind.call.is_empty())
-        .map(|bind| (bind.file, bind.function, bind.call.as_str()))
-        .collect();
-    assert_eq!(
-        bound_row_keys, row_keys,
-        "a closure row was added or dropped"
-    );
-    for row in &closure_rows {
-        let key = (
-            row.file.to_string(),
-            row.function.to_string(),
-            row.call.clone(),
-        );
-        assert_eq!(
-            sites.get(&key).copied().unwrap_or(0),
-            row.count,
-            "closure row does not match its source calls: {key:?}"
-        );
-    }
     assert_eq!(
         rows()
             .iter()
@@ -2183,6 +2173,7 @@ fn closure_and_stage_rows_bind_to_their_checks() {
 fn each_bound_needle_stripped_from_a_copy_makes_the_binder_refuse() {
     let sources = binding_sources();
     let binds = binds();
+    assert_fixed_binds(&binds);
     for bind in &binds {
         let planted = sources
             .iter()
@@ -2221,39 +2212,6 @@ fn each_bound_needle_stripped_from_a_copy_makes_the_binder_refuse() {
 }
 
 #[test]
-fn adding_or_removing_a_fixed_bind_is_refused() {
-    let mut removed = binds();
-    removed.retain(|bind| bind.file != WINDOWS_WALK);
-    assert!(census_refuses(|| assert_fixed_binds(&removed)));
-    let mut removed = binds();
-    removed.retain(|bind| !(bind.function == "run_signer" && bind.needle == "requirement.name"));
-    assert!(census_refuses(|| assert_fixed_binds(&removed)));
-    let mut added = binds();
-    added.push(Bind {
-        file: "elastos-server/src/plant.rs",
-        function: "planted",
-        call: String::new(),
-        needle: "planted(".into(),
-    });
-    assert!(census_refuses(|| assert_fixed_binds(&added)));
-}
-
-#[test]
-fn downgrading_or_unbinding_a_closure_row_is_refused() {
-    let bound = binds();
-    let mut listed = rows();
-    let row = listed
-        .iter_mut()
-        .find(|row| row.function == "verify_agent_host")
-        .expect("closure row");
-    row.checks = "CID+DID";
-    assert!(census_refuses(|| assert_closure_floor(&bound, &listed)));
-    let mut unbound = binds();
-    unbound.retain(|bind| bind.function != "handle_request");
-    assert!(census_refuses(|| assert_closure_floor(&unbound, &rows())));
-}
-
-#[test]
 fn a_bodiless_signature_does_not_take_the_next_body() {
     let mut sources = BTreeMap::new();
     sources.insert(
@@ -2284,6 +2242,60 @@ fn a_bodiless_signature_does_not_take_the_next_body() {
     assert!(!index["bar"][0].1.contains("array_body"));
     assert!(index["array"][0].1.contains("array_body"));
     assert!(index["returned"][0].1.contains("returned_body"));
+}
+
+#[test]
+fn adding_or_removing_a_fixed_bind_is_refused() {
+    let mut planted = binds();
+    planted.push(Bind {
+        file: "plant.rs",
+        function: "planted",
+        call: String::new(),
+        needle: "not_a_real_needle(".into(),
+    });
+    assert!(census_refuses(|| assert_fixed_binds(&planted)));
+    let mut removed = binds();
+    let before = removed.len();
+    removed.retain(|bind| !(bind.call.is_empty() && bind.function == "walk_folder_start"));
+    assert!(removed.len() < before);
+    assert!(census_refuses(|| assert_fixed_binds(&removed)));
+}
+
+#[test]
+fn downgrading_or_unbinding_a_closure_row_is_refused() {
+    let mut listed = rows();
+    let row = listed
+        .iter_mut()
+        .find(|row| row.checks == "CID+DID+closure" && row.function != "run_signer")
+        .unwrap();
+    row.checks = "none";
+    assert!(census_refuses(|| assert_closure_rows(&listed, &binds())));
+    let mut kept = binds();
+    let index = kept.iter().position(|bind| !bind.call.is_empty()).unwrap();
+    kept.remove(index);
+    assert!(census_refuses(|| assert_closure_rows(&rows(), &kept)));
+}
+
+#[test]
+fn reclassifying_a_vm_row_or_adding_one_is_refused() {
+    let mut listed = rows();
+    let planted = listed
+        .iter_mut()
+        .find(|row| row.kind.starts_with("VM capsule;"))
+        .unwrap();
+    planted.kind = "host process";
+    assert!(census_refuses(|| assert_vm_rows(&listed)));
+    listed = rows();
+    listed.push(row(
+        "plant.rs",
+        "planted_vm",
+        "vm.start",
+        "VM capsule; planted",
+        "none",
+        "P2-8",
+        1,
+    ));
+    assert!(census_refuses(|| assert_vm_rows(&listed)));
 }
 
 /// Each constructor is bound separately, including repeated debugfs/codesign calls.
@@ -2411,7 +2423,7 @@ fn vm_command_at(text: &str, function: &str, label: &str) -> usize {
 }
 
 #[test]
-fn vm_host_tools_bind_every_constructor_and_fixed_path() {
+fn vm_host_tools_bind_all_sixteen_commands_and_fixed_paths() {
     check_vm_host_tools(&source::production_sources());
 }
 

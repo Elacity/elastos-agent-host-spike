@@ -37,7 +37,7 @@ CRATE, BUDGET = "elastos/crates/elastos-runtime", "elastos/CORE-BUDGET"
 DELTA_DIR = "elastos/core-budget.d"
 ELASTOS, FMT_SKIP_BUDGET = "elastos", "elastos/FMT-SKIP-BUDGET"
 DELTA_SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.toml\Z")
-DELTA_LINE = re.compile(r"^delta\s*=\s*([+-]?\d+)\s*(?:#.*)?$")
+DELTA_LINE = re.compile(r"^delta\s*=\s*([+-]?(?:0|[1-9]\d*))\s*(?:#.*)?$")
 REASON_LINE = re.compile(r'^reason\s*=\s*"([^"\\\n]*)"\s*(?:#.*)?$')
 SLACK = 50  # the budget may sit at most this far above the code; further, the check fails
 MODES = ("enforce", "advisory")  # CORE_BUDGET_MODE: whether a failed budget verdict fails --check
@@ -549,13 +549,14 @@ def worktree_deltas(root):
         return []
     if directory.is_symlink() or not directory.is_dir():
         raise Refusal(f"{DELTA_DIR} must be a directory of delta files")
+    listed = git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", DELTA_DIR)
     found = []
-    for path in sorted(directory.iterdir(), key=lambda item: item.name):
-        repo_path = f"{DELTA_DIR}/{path.name}"
-        if path.name.startswith(".") or path.is_symlink() or not path.is_file():
-            raise Refusal(f"{repo_path}: a core budget delta is one toml file")
-        delta_name(repo_path)
-        found.append((repo_path, path.read_text(encoding="utf-8", errors="replace")))
+    for path in sorted(filter(None, listed.split("\0"))):
+        delta_name(path)
+        full = root / path
+        if full.is_symlink() or not full.is_file():
+            raise Refusal(f"{path}: a core budget delta is one toml file")
+        found.append((path, full.read_text(encoding="utf-8", errors="replace")))
     return found
 
 
@@ -681,7 +682,7 @@ def check(root, totals, base):
     status and the failing verdict, or None when every budget passes."""
     code, delta_total, budget = totals["code"], *budget_parts(root)[1:]
     notes, point, old_deltas = [], None, 0
-    base_rose = None
+    base_rose = growth_gap = None
     if base:
         try:
             point = git(root, "merge-base", base, "HEAD").strip()
@@ -707,10 +708,25 @@ def check(root, totals, base):
                          f"Record growth as {DELTA_DIR}/<slug>.toml with a delta and a reason,"
                          " not a higher base.")
             notes.append(base_rose)
+        if code > before:
+            growth = code - before
+            old_paths = {path for path, _text in ref_deltas(root, point)}
+            added_total = delta_sum(
+                (path, text) for path, text in worktree_deltas(root) if path not in old_paths
+            )
+            if added_total < growth:
+                growth_gap = (
+                    f"FAIL: core code grew by {growth} lines ({before} -> {code}) without a new "
+                    f"{DELTA_DIR}/<slug>.toml covering that growth. Deleting or editing an existing "
+                    "delta does not record it, and slack in the old budget does not either."
+                )
+                notes.append(growth_gap)
     where = BUDGET if delta_total == 0 else f"{BUDGET} + {DELTA_DIR}"
     failures = []
     if base_rose:
         failures.append(base_rose)
+    if growth_gap:
+        failures.append(growth_gap)
     if code > budget:
         notes.append(f"FAIL: core code is {code} lines, above the budget of {budget} in {where}. Move code out"
                      f" of the core, or add {DELTA_DIR}/<slug>.toml with the line delta and a reason in this"

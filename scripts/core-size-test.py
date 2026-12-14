@@ -532,6 +532,58 @@ class CheckTest(unittest.TestCase):
         self.assertIn("core code +1 lines (11 -> 12).", output)
         self.assertIn("elastos/core-budget.d: +1 from delta files (1 -> 2).", output)
 
+    def test_editing_an_old_delta_does_not_cover_growth(self):
+        self.write(10, budget=10)
+        self.write_delta("old.toml", 'delta = +0\nreason = "present"\n')
+        self.commit("old delta")
+        self.git("checkout", "-q", "-b", "grow")
+        self.write(11, budget=10)
+        self.write_delta("old.toml", 'delta = +1\nreason = "edited"\n')
+        self.commit("edit the old delta")
+        status, output = self.run_check("--base", "main")
+        self.assertEqual(status, 1, output)
+        self.assertIn("grew by 1 lines", output)
+        self.assertIn("without a new", output)
+
+    def test_deleting_a_delta_does_not_cover_growth(self):
+        self.write(10, budget=11)
+        self.write_delta("cut.toml", 'delta = -1\nreason = "held slack"\n')
+        self.commit("budget holds a negative delta")
+        self.git("checkout", "-q", "-b", "grow")
+        self.write(11, budget=11)
+        (self.root / core_size.DELTA_DIR / "cut.toml").unlink()
+        self.commit("drop the delta and grow")
+        status, output = self.run_check("--base", "main")
+        self.assertEqual(status, 1, output)
+        self.assertIn("grew by 1 lines", output)
+        self.assertIn("without a new", output)
+
+    def test_growth_inside_old_slack_needs_a_new_delta(self):
+        self.write(10, budget=16)
+        self.commit("slack")
+        self.git("checkout", "-q", "-b", "grow")
+        self.write(11, budget=16)
+        self.commit("one line inside slack")
+        status, output = self.run_check("--base", "main")
+        self.assertEqual(status, 1, output)
+        self.assertIn("grew by 1 lines", output)
+        self.assertIn("without a new", output)
+        self.write_delta("grow.toml", 'delta = +1\nreason = "one line"\n')
+        self.commit("record the line")
+        status, output = self.run_check("--base", "main")
+        self.assertEqual(status, 0, output)
+
+    def test_a_gitignored_store_file_is_not_a_delta(self):
+        (self.root / ".gitignore").write_text(".DS_Store\n")
+        self.write_delta(".DS_Store", "junk\n")
+        status, output = self.run_check()
+        self.assertEqual(status, 0, output)
+        (self.root / ".gitignore").unlink()
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            self.assertEqual(self.run_check()[0], 2)
+        self.assertIn("delta file names", errors.getvalue())
+
     def test_a_broken_delta_directory_symlink_is_refused(self):
         parent = self.root / "elastos"
         parent.mkdir(parents=True, exist_ok=True)
@@ -559,6 +611,10 @@ class CheckTest(unittest.TestCase):
             with self.assertRaises(core_size.Refusal) as raised:
                 core_size.read_delta('delta = 4\nreason = "   "\n', "elastos/core-budget.d/a.toml")
             self.assertIn("needs a reason", str(raised.exception))
+            for text in ('delta = 01\nreason = "because"\n', 'delta = +01\nreason = "because"\n'):
+                with self.assertRaises(core_size.Refusal) as raised:
+                    core_size.read_delta(text, "elastos/core-budget.d/a.toml")
+                self.assertIn("holds only delta and reason", str(raised.exception))
 
     def test_fmt_skip_planted_extra_fails_and_excludes_target(self):
         other = self.root / "elastos/crates/other/src/lib.rs"
