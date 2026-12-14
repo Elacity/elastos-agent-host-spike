@@ -1466,6 +1466,17 @@ pub(crate) fn budget_after(mut budget: Budget, report: &WalkReport) -> Budget {
     budget
 }
 
+pub(crate) fn walk_provider_slot(
+    data: &Path,
+    cid: &LabCid,
+    budget: Budget,
+) -> anyhow::Result<(PathBuf, WalkedBundle)> {
+    let slot = bundle_slot(data, cid);
+    let walked = walk_folder(&slot, budget)?;
+    anyhow::ensure!(walked.bundle.cid() == *cid, "provider_bundle_cid_mismatch");
+    Ok((slot, walked))
+}
+
 pub(crate) fn walk_folder(folder: &Path, budget: Budget) -> Result<WalkedBundle, BundleRefusal> {
     let mut report = WalkReport::default();
     let bundle =

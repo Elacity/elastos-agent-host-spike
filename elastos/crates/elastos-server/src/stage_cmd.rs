@@ -73,7 +73,16 @@ pub async fn stage_bundle(
     folder: &Path,
     signature: &Path,
 ) -> Result<Staged, BundleRefusal> {
-    stage_bundle_observed(runtime, data_dir, folder, signature, || {}).await
+    stage_bundle_observed(runtime, data_dir, folder, signature, false, || {}).await
+}
+
+pub(crate) async fn stage_selected(
+    runtime: &Runtime,
+    data: &Path,
+    folder: &Path,
+    signature: &Path,
+) -> Result<Staged, BundleRefusal> {
+    stage_bundle_observed(runtime, data, folder, signature, true, || {}).await
 }
 
 /// [`stage_bundle`], telling `after_walk` when the one walk of `folder` is
@@ -84,6 +93,7 @@ async fn stage_bundle_observed(
     data_dir: &Path,
     folder: &Path,
     signature: &Path,
+    carrier: bool,
     after_walk: impl FnOnce(),
 ) -> Result<Staged, BundleRefusal> {
     // Enforce all walk limits before checking whether a signature exists.
@@ -101,6 +111,24 @@ async fn stage_bundle_observed(
         .admit_staged_bundle(signature, &bundle, &report, STAGING_BUNDLE_WALK_BUDGET, data_dir)
         .await?;
 
+    if carrier
+        && provider.as_ref().and_then(|p| p.surface.provider_scheme().ok()) != Some("carrier")
+    {
+        return Err(BundleRefusal::ManifestInvalid("expected elastos://carrier".into()));
+    }
+    if carrier {
+        let authority = provider
+            .as_ref()
+            .and_then(|item| item.surface.authority.as_ref())
+            .ok_or_else(|| {
+                BundleRefusal::ManifestInvalid("missing Carrier authority".into())
+            })?;
+        #[cfg(unix)]
+        elastos_runtime::provider::admit_carrier_rights(authority)
+            .map_err(BundleRefusal::ManifestInvalid)?;
+        #[cfg(not(unix))]
+        let _ = authority;
+    }
     let _lifecycle = crate::provider_install::lock_lifecycle(data_dir).await.map_err(|e| BundleRefusal::Store(e.to_string()))?;
     // Hold install custody across preflight and all bundle writes. A refused publisher
     // or unapprovable card leaves the first publisher's slot and signature intact.
@@ -414,7 +442,7 @@ mod tests {
         copy_of(&fixture("web-app"), &source);
         let signature = home.write("offered.sig.json", &signed(CID_A, &publisher));
         let data = home.data();
-        stage_bundle_observed(&home.runtime, &data, &source, &signature, || {
+        stage_bundle_observed(&home.runtime, &data, &source, &signature, false, || {
             let mut uninstall = Box::pin(crate::provider_install::uninstall_provider_bundle(
                 &data, CID_A,
             ));
@@ -490,12 +518,12 @@ mod tests {
         let source = home.dir.path().join("source");
         copy_of(&fixture("web-app"), &source);
         let offered = signed(CID_A, &publisher);
-        let signature = home.write("offered.sig.json", &offered);
+        let sig = home.write("offered.sig.json", &offered);
 
         // The source changes right after the walk, as another process could
         // change it. The store must hold what was walked.
         let staged =
-            stage_bundle_observed(&home.runtime, &home.data(), &source, &signature, || {
+            stage_bundle_observed(&home.runtime, &home.data(), &source, &sig, false, || {
                 fs::write(source.join("browser/app.js"), b"changed after the walk").unwrap();
             })
             .await
@@ -974,7 +1002,7 @@ mod tests {
         // and new authority surfaces.
         assert_eq!(walks, 9, "the walks the server makes");
         assert_eq!(of_a_start, 1, "the one walk under what is left");
-        // The same budget binds all nineteen calls: the bundle verifiers,
+        // The same budget binds all twenty calls: the bundle verifiers,
         // folder walks, artifact closure, legacy archive root and acquired
         // capsule checks. Release payload parity streams file digests; an
         // explicit bundle CID still enters the bounded identity walk.
@@ -983,7 +1011,7 @@ mod tests {
         for file in &files {
             closure_walks += closure_calls_under_budget(file, &fs::read_to_string(file).unwrap());
         }
-        assert_eq!(closure_walks, 19, "the closure walks the server makes");
+        assert_eq!(closure_walks, 20, "the closure walks the server makes");
     }
 
     /// One folder walk or closure check. Its span names `BUNDLE_WALK_BUDGET`,

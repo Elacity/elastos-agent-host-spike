@@ -6781,13 +6781,9 @@ int main(void) {
         use super::*;
 
         fn authority() -> ProviderAuthority {
-            ProviderAuthority {
-                reason: "Carrier probe".into(),
-                capabilities: vec![],
-                audit_events: vec![],
-                rights: vec![],
-                engine_rights: vec![],
-            }
+            let mut authority = super::super::super::rights::carrier_explicit_authority();
+            authority.reason = "Carrier probe".into();
+            authority
         }
 
         #[tokio::test]

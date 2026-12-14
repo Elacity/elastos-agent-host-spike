@@ -106,15 +106,37 @@ impl AdmittedRights {
 /// The provider's Runtime grant. Tests that build a plan use this path.
 #[cfg(test)]
 pub(super) fn admit_runtime_grant(provider: RuntimeProviderId) -> AdmittedRights {
-    let authority: ProviderAuthority = serde_json::from_value(serde_json::json!({
+    let authority = if matches!(provider, RuntimeProviderId::Carrier) {
+        carrier_explicit_authority()
+    } else {
+        empty_runtime_authority()
+    };
+    check_rights_against_runtime_templates(provider, &authority, rights_table::RIGHTS)
+        .expect("the Runtime grant admits")
+}
+
+#[cfg(test)]
+fn empty_runtime_authority() -> ProviderAuthority {
+    serde_json::from_value(serde_json::json!({
         "reason": "runtime grant",
         "capabilities": [],
         "audit_events": [],
         "rights": []
     }))
-    .expect("empty authority");
-    check_rights_against_runtime_templates(provider, &authority, rights_table::RIGHTS)
-        .expect("the Runtime grant admits")
+    .expect("empty authority")
+}
+
+#[cfg(test)]
+pub(super) fn carrier_explicit_authority() -> ProviderAuthority {
+    let mut authority = empty_runtime_authority();
+    let rows: Vec<_> = rights_table::RIGHTS
+        .iter()
+        .filter(|row| RuntimeProviderId::Carrier.rights().contains(&row.id))
+        .map(|row| serde_json::json!({ "id": row.id, "rules": row.rules }))
+        .collect();
+    authority.rights =
+        serde_json::from_value(serde_json::Value::Array(rows)).expect("carrier rights");
+    authority
 }
 
 /// `git show <spec>` from the repo root. A missing git binary fails here and names `spec`.
@@ -157,6 +179,9 @@ pub(super) fn check_rights_against_runtime_templates(
             .any(|right| right.id == "bound-executable")
     {
         return Err("bundle provider requires explicit bound-executable authority".into());
+    }
+    if matches!(provider, RuntimeProviderId::Carrier) && authority.rights.is_empty() {
+        return Err("carrier provider requires explicit rights".into());
     }
     if authority.rights.is_empty() {
         return Ok(AdmittedRights::from_table(rights_table::resolve(
@@ -578,6 +603,15 @@ mod tests {
             linux_syscalls: "",
         });
         dictionary
+    }
+
+    #[test]
+    fn carrier_empty_rights_do_not_grant_the_network() {
+        let mut authority = did_authority();
+        authority.rights.clear();
+        let error =
+            row_ids(RuntimeProviderId::Carrier, &authority, rights_table::RIGHTS).unwrap_err();
+        assert!(error.contains("explicit rights"), "{error}");
     }
 
     #[test]

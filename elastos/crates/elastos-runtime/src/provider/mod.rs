@@ -85,6 +85,20 @@ pub use bridge_protocol::{provider_scheme_interned, reserve_provider_scheme};
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 pub use checked_executable::recover_verified_copies;
 pub use checked_executable::{CheckedExecutable, PreparedExecutable};
+#[cfg(unix)]
+pub fn admit_carrier_rights(authority: &elastos_common::ProviderAuthority) -> Result<(), String> {
+    rights::check_rights_against_runtime_templates(
+        rights_table::RuntimeProviderId::Carrier,
+        authority,
+        rights_table::RIGHTS,
+    )?;
+    for id in ["carrier-network", "bound-executable"] {
+        if !authority.rights.iter().any(|right| right.id == id) {
+            return Err(format!("carrier provider requires explicit {id} authority"));
+        }
+    }
+    Ok(())
+}
 pub use registry::STAGED_CONTENT_PUBLISH_OP;
 pub use registry::{
     decode_provider_stream_payload, scheme_is_reserved, EntryType, LocalIpfsCapacityObservation,

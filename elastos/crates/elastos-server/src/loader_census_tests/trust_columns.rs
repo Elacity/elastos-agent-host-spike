@@ -1199,6 +1199,16 @@ fn columns() -> Vec<TrustColumn> {
             os_path: "",
         },
         TrustColumn {
+            file: "elastos-server/src/stage_cmd.rs",
+            function: "stage_selected",
+            call: "signed stage",
+            class: "n/a",
+            trust_root: "publisher-did-signature",
+            verified_when: "at-stage-and-start",
+            evidence: ["stage_bundl", "e_observed("].concat(),
+            os_path: "",
+        },
+        TrustColumn {
             file: "elastos-server/src/supervisor.rs",
             function: "handle_request",
             call: "launch_capsule",
@@ -2132,17 +2142,17 @@ fn trust_column_counts_and_chokepoint_queue() {
     // The two VM rows stay class n/a, so the gate queue is unchanged.
     // ModuleCarrierBridge adds one caller-pinned confined start.
     assert_eq!(roots.get("caller-pinned-checksum"), Some(&3));
-    assert_eq!(columns.len(), 139);
+    assert_eq!(columns.len(), 140);
     assert_eq!(roots.get("fixed-os-tool"), Some(&6));
     assert_eq!(times.get("fixed-absolute-path"), Some(&6));
-    assert_eq!(classes.get("n/a"), Some(&66));
+    assert_eq!(classes.get("n/a"), Some(&67));
     assert_eq!(classes.get("os-tool"), Some(&9));
     assert_eq!(classes.get("other"), Some(&40));
     assert_eq!(classes.get("own-binary"), Some(&5));
     assert_eq!(classes.get("release-component"), Some(&19));
     assert_eq!(roots.get("components-json-in-data-dir"), Some(&12));
     assert_eq!(roots.get("content-cid"), Some(&3));
-    assert_eq!(roots.get("publisher-did-signature"), Some(&13));
+    assert_eq!(roots.get("publisher-did-signature"), Some(&14));
     assert_eq!(
         roots.get("publisher-did-signature+home-device-approval"),
         Some(&1)
@@ -2178,7 +2188,7 @@ fn trust_column_counts_and_chokepoint_queue() {
         assert_eq!(times.get(update_runtime_verified_when()), Some(&5));
     }
     assert_eq!(times.get("at-install-only"), Some(&7));
-    assert_eq!(times.get("at-stage-and-start"), Some(&9));
+    assert_eq!(times.get("at-stage-and-start"), Some(&10));
     assert_eq!(times.get("never"), Some(&36));
     #[cfg(not(windows))]
     assert_eq!(to_gate, 18);

@@ -5305,6 +5305,20 @@ fn carrier_manifest() -> serde_json::Value {
     manifest["authority"]["reason"] = serde_json::json!("Serve the Carrier");
     manifest["authority"]["capabilities"][0]["resource"] = serde_json::json!("elastos://carrier/*");
     manifest["authority"]["audit_events"][0] = serde_json::json!("carrier.read");
+    manifest["authority"]["rights"] = serde_json::json!([
+        {"id": "storage", "rules": [
+            r#"(allow file-read* (literal (param "STORAGE_PARENT")))"#,
+            r#"(allow file-read* file-write* (subpath (param "STORAGE_ROOT")))"#,
+        ]},
+        {"id": "bound-executable", "rules": [
+            r#"(allow process-exec (literal (param "PROVIDER_EXECUTABLE")))"#,
+        ]},
+        {"id": "carrier-network", "rules": [
+            "(allow network-outbound (remote ip))",
+            "(allow network-bind (local ip))",
+            "(allow network-inbound (local ip))",
+        ]},
+    ]);
     manifest
 }
 
@@ -9007,4 +9021,214 @@ async fn provider_install_stage_names_operation_count_limit() {
         .unwrap()
         .is_empty());
     assert!(home.calls().is_empty());
+}
+
+#[cfg(unix)]
+fn printed_chain(error: &anyhow::Error) -> String {
+    format!("{error:?}\n{error:#}")
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn carrier_use_preserves_config_until_readmission() -> anyhow::Result<()> {
+    use crate::carrier_module::{
+        select,
+        CarrierCommand::{Install, Use},
+    };
+    use crate::provider_install::start_approved_provider_bundle as start_bundle;
+    use elastos_runtime::provider::ProviderError;
+    let publisher = key(219);
+    let home = Home::trusting(&[&publisher]).await;
+    let data = home.data();
+    fs::create_dir_all(&data)?;
+    let config = data.join("config.toml");
+    let hex_key = hex::encode(publisher.verifying_key().to_bytes());
+    let trusted = format!("trusted_keys = [\"{hex_key}\"]\n# preserve bytes on refusal\n");
+    fs::write(&config, &trusted)?;
+    let binary = b"carrier";
+    let dir = write_bundle(&home, "ordinary", &provider_manifest(), binary, None);
+    let other = bundle_cid(&dir)?;
+    fs::write(dir.with_extension("sig.json"), signed(&other, &publisher))?;
+    let err = select(&data, Install { dir }).await.unwrap_err();
+    assert!(err.to_string().contains("elastos://carrier"), "{err}");
+    assert!(crate::provider_install::pending(&data)?.is_empty());
+    assert!(!bundle_slot(&data, &other.parse()?).exists());
+    assert!(!bundle_signature_path(&data, &other.parse()?).exists());
+    assert!(!data.join("storage").exists());
+    assert_eq!(fs::read(&config)?, trusted.as_bytes());
+    let id = &did(&publisher.verifying_key());
+    let record = module_record("carrier", id, &sha256_hex(binary));
+    let full = carrier_manifest();
+    let rights = &full["authority"]["rights"];
+    for (name, alone, needle) in [
+        ("empty", None, "explicit rights"),
+        ("storage", Some(0), "carrier-network"),
+        ("network", Some(2), "bound-executable"),
+    ] {
+        let mut partial = full.clone();
+        partial["authority"]["rights"] = match alone {
+            Some(index) => serde_json::json!([rights[index].clone()]),
+            None => serde_json::json!([]),
+        };
+        let dir = write_bundle(&home, name, &partial, binary, Some(&record));
+        let cid = bundle_cid(&dir)?;
+        fs::write(dir.with_extension("sig.json"), signed(&cid, &publisher))?;
+        let error = select(&data, Install { dir }).await.unwrap_err();
+        assert!(error.to_string().contains(needle), "{name}: {error}");
+        assert!(!bundle_slot(&data, &cid.parse()?).exists(), "{name}");
+        assert!(
+            !bundle_signature_path(&data, &cid.parse()?).exists(),
+            "{name}"
+        );
+        assert_eq!(fs::read(&config)?, trusted.as_bytes());
+    }
+    let dir = write_bundle(&home, "carrier", &full, binary, Some(&record));
+    let cid = bundle_cid(&dir)?;
+    fs::write(dir.with_extension("sig.json"), signed(&cid, &publisher))?;
+    assert_eq!(select(&data, Install { dir }).await?, cid);
+    assert!(crate::provider_install::pending(&data)?.is_empty());
+    assert_eq!(crate::carrier_module::configured(&data)?, Some(cid.clone()));
+    let signature = bundle_signature_path(&data, &cid.parse()?);
+    fs::write(&signature, b"invalid")?;
+    fs::write(&config, &trusted)?;
+    assert!(matches!(
+        select(&data, Use { cid: cid.clone() }).await,
+        Err(refused) if matches!(refused.downcast_ref(), Some(ProviderError::Unavailable(_)))
+            && !refused.to_string().contains("peer unavailable")
+            && !printed_chain(&refused).contains("peer unavailable")
+    ));
+    assert_eq!(fs::read(&config)?, trusted.as_bytes());
+    fs::write(&signature, signed(&cid, &publisher))?;
+    let bad = "trusted_keys = [\"zz\"]\n";
+    fs::write(&config, bad)?;
+    let bad_use = select(&data, Use { cid: cid.clone() }).await.unwrap_err();
+    assert!(
+        matches!(bad_use.downcast_ref(), Some(ProviderError::Unavailable(_)))
+            && !bad_use.to_string().contains("peer unavailable")
+            && !printed_chain(&bad_use).contains("peer unavailable"),
+        "{bad_use:?}"
+    );
+    assert_eq!(fs::read(&config)?, bad.as_bytes());
+    fs::write(&config, &trusted)?;
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(data.join(".config.lock"))?;
+    held.lock()?;
+    let busy = select(&data, Use { cid: cid.clone() }).await.unwrap_err();
+    assert!(
+        matches!(busy.downcast_ref(), Some(ProviderError::Unavailable(_)))
+            && !busy.to_string().contains("peer unavailable")
+            && !printed_chain(&busy).contains("peer unavailable")
+            && busy.to_string().contains("operation would block"),
+        "{busy:?}"
+    );
+    assert_eq!(fs::read(&config)?, trusted.as_bytes());
+    held.unlock()?;
+    use crate::config_file::{fail_next_config_parent, ParentStep};
+    let before_failure = crate::config_file::config_parent_syncs(&config).len();
+    fail_next_config_parent(&config, ParentStep::Open);
+    let open = select(&data, Use { cid: cid.clone() }).await.unwrap_err();
+    assert!(matches!(
+        open.downcast_ref(),
+        Some(ProviderError::Unavailable(_))
+    ));
+    assert!(open.to_string().contains("parent directory open failed"));
+    assert!(!printed_chain(&open).contains("peer unavailable"));
+    assert_eq!(fs::read(&config)?, trusted.as_bytes());
+    assert_eq!(
+        crate::config_file::config_parent_syncs(&config).len(),
+        before_failure
+    );
+    fail_next_config_parent(&config, ParentStep::Sync);
+    let sync_refused = select(&data, Use { cid: cid.clone() }).await.unwrap_err();
+    assert!(
+        matches!(
+            sync_refused.downcast_ref(),
+            Some(ProviderError::Unavailable(_))
+        ) && sync_refused
+            .to_string()
+            .contains("parent directory sync failed")
+            && !sync_refused.to_string().contains("peer unavailable")
+            && !printed_chain(&sync_refused).contains("peer unavailable"),
+        "{sync_refused:?}"
+    );
+    assert_eq!(fs::read(&config)?, trusted.as_bytes());
+    let attempts = crate::config_file::config_parent_syncs(&config);
+    assert_eq!(
+        attempts.len(),
+        before_failure + 1,
+        "sync must fail after rename"
+    );
+    let fresh = tempfile::tempdir()?;
+    let missing = fresh.path().join("config.toml");
+    fail_next_config_parent(&missing, ParentStep::Sync);
+    let first = crate::config_file::update(fresh.path(), |_| Ok(())).unwrap_err();
+    assert!(first.to_string().contains("parent directory sync failed"));
+    assert!(!missing.try_exists()?);
+    let staged_tmp = fs::read_dir(&data)?.flatten().any(|entry| {
+        entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".config.toml.")
+    });
+    assert!(!staged_tmp, "a refused sync left a staged config file");
+    let syncs_before = crate::config_file::config_parent_syncs(&config).len();
+    select(&data, Use { cid: cid.clone() }).await?;
+    let syncs = crate::config_file::config_parent_syncs(&config);
+    let saved = fs::read(&config)?;
+    assert!(
+        syncs.len() > syncs_before,
+        "parent sync did not follow rename"
+    );
+    assert_eq!(syncs.last().unwrap(), &saved);
+    assert_eq!(attempts.last().unwrap(), &saved);
+    for entry in fs::read_dir(&data)? {
+        assert!(!entry?
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".config.toml."));
+    }
+    assert_eq!(crate::carrier_module::configured(&data)?, Some(cid.clone()));
+    let registry = Arc::new(ProviderRegistry::new());
+    let error = start_bundle(&home.runtime, &registry, &data, &cid)
+        .await
+        .unwrap_err();
+    let text = error.to_string();
+    assert!(text.contains("carrier is not a bundle provider"), "{text}");
+    assert!(registry.schemes().await.is_empty());
+    assert!(!elastos_runtime::provider::provider_scheme_interned(
+        "carrier"
+    ));
+    #[cfg(target_os = "linux")]
+    crate::carrier_module::prove_staged_slot_private_copy(&data, &cid).await?;
+    Ok(())
+}
+
+#[test]
+fn carrier_select_locks_before_admit_and_copies() {
+    let source = include_str!("carrier_module.rs");
+    let select = source.split("pub async fn select(").nth(1).unwrap();
+    let lock = select.find("lock_lifecycle(").unwrap();
+    let admit = select.find("admit(").unwrap();
+    assert!(select[lock..admit].contains("admission_runtime("));
+    let body = source.split("async fn admit(").nth(1).unwrap();
+    assert!(body.contains("require_private_copy()"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn carrier_install_of_root_does_not_ask_for_out() {
+    use crate::carrier_module::{select, CarrierCommand::Install};
+    let error = select(Path::new("unused"), Install { dir: "/".into() })
+        .await
+        .unwrap_err();
+    let text = error.to_string();
+    let chain = printed_chain(&error);
+    assert!(!text.contains("--out"), "{text}");
+    assert!(!text.contains("peer unavailable"), "{text}");
+    assert!(!chain.contains("peer unavailable"), "{chain}");
+    assert!(text.contains("parent") || text.contains("name"), "{text}");
 }

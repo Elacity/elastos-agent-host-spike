@@ -334,6 +334,9 @@ pub(crate) fn pending_cards(data: &Path) -> anyhow::Result<Vec<PendingCard>> {
 
 #[rustfmt::skip]
 pub(crate) fn stage_provider<T>(data: &Path, cid: &str, publisher: &str, surface: &BundleAuthoritySurface, name: Option<&str>, persist: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+    if surface.provider_scheme()? == "carrier" {
+        return persist();
+    }
     let request = install_request_from_surface(cid, publisher, surface)?;
     let scheme = request.scheme.clone();
     with_store(data, true, |store| {
@@ -470,6 +473,24 @@ mod tests {
         store.replacements.remove("new");
         assert_eq!(approved_start_candidates(&store, false), ["old"]);
         assert!(approved_start_candidates(&store, true).is_empty());
+    }
+
+    #[test]
+    fn approved_start_skips_a_preapproved_carrier_grant() {
+        let mut store = empty();
+        let mut carrier = request();
+        carrier.scheme = "carrier".into();
+        store.grants.insert(
+            "carrier-cid".into(),
+            Grant {
+                request: carrier,
+                granted_by_principal_id: "owner".into(),
+                proof_binding_id: "proof".into(),
+                granted_at: 1,
+                signed_approval: None,
+            },
+        );
+        assert!(approved_start_candidates(&store, false).is_empty());
     }
 
     #[test]
@@ -1248,6 +1269,7 @@ pub(crate) async fn start_approved_provider_bundle_within(
     let cid = cid.to_string();
     let expected = install_request_from_surface(&cid, &accepted.signer_did, &admitted.surface)?;
     let scheme = expected.scheme.clone();
+    anyhow::ensure!(scheme != "carrier", "carrier is not a bundle provider");
     let authority = admitted
         .surface
         .authority
@@ -1572,15 +1594,16 @@ pub async fn begin_stored_bundle(
 fn approved_start_candidates(store: &Store, updates_only: bool) -> Vec<String> {
     store
         .grants
-        .keys()
-        .filter(|cid| {
-            (!updates_only || store.replacements.contains_key(*cid))
+        .iter()
+        .filter(|(cid, grant)| {
+            grant.request.scheme != "carrier"
+                && (!updates_only || store.replacements.contains_key(*cid))
                 && !store
                     .replacements
                     .iter()
                     .any(|(new, old)| old == *cid && store.grants.contains_key(new))
         })
-        .cloned()
+        .map(|(cid, _)| cid.clone())
         .collect()
 }
 /// Start every approved provider while this process holds the Home host lock.

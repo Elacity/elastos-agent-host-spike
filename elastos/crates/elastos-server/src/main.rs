@@ -501,6 +501,12 @@ enum Commands {
         out: Option<PathBuf>,
     },
 
+    /// Verify a signed Carrier and save the owner's choice on Unix
+    Carrier {
+        #[command(subcommand)]
+        command: elastos_server::carrier_module::CarrierCommand,
+    },
+
     /// Put a signed bundle into this Home's store of bundles named by CID
     #[command(name = "stage-bundle", hide = true)]
     StageBundle {
@@ -1649,6 +1655,13 @@ async fn run() -> anyhow::Result<()> {
             trust_cmd::run_sign_bundle(folder, out)?;
         }
 
+        Commands::Carrier { command } => {
+            let cid = elastos_server::carrier_module::select(&default_data_dir(), command).await?;
+            println!(
+                "Carrier {cid} verified and saved as carrier_module. Home keeps the built-in Carrier."
+            );
+        }
+
         Commands::StageBundle {
             folder,
             signature: None,
@@ -2562,6 +2575,14 @@ pub(crate) async fn create_runtime(
 #[cfg(test)]
 mod tests {
     use super::verify_component_binary_with_data_dir;
+
+    #[test]
+    fn carrier_module_owner_commands() {
+        use clap::Parser;
+        for action in ["install", "use"] {
+            super::Cli::try_parse_from(["elastos", "carrier", action, "bundle"]).unwrap();
+        }
+    }
 
     /// `run --bundle <cid>` is its own path: it takes the CID and nothing
     /// else, and cannot be combined with the fetch by `--cid`, with a

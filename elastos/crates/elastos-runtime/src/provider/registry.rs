@@ -721,7 +721,11 @@ impl std::fmt::Display for ProviderError {
             ProviderError::InvalidUri(uri) => write!(f, "invalid URI: {}", uri),
             ProviderError::Provider(msg) => write!(f, "provider error: {}", msg),
             ProviderError::NoProvider(scheme) => write!(f, "no provider for scheme: {}", scheme),
-            ProviderError::Unavailable(msg) => write!(f, "peer unavailable: {}", msg),
+            // The owner sentence already names the Carrier module.
+            ProviderError::Unavailable(msg) if msg.starts_with("Carrier module:") => {
+                f.write_str(msg)
+            }
+            ProviderError::Unavailable(msg) => write!(f, "peer unavailable: {msg}"),
             ProviderError::Io(e) => write!(f, "IO error: {}", e),
             ProviderError::NotEnoughFreeSpace(e) => std::fmt::Display::fmt(e, f),
         }

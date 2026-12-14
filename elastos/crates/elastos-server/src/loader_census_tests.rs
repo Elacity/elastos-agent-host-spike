@@ -1086,6 +1086,15 @@ fn rows() -> Vec<Row> {
             1,
         ),
         row(
+            "elastos-server/src/stage_cmd.rs",
+            "stage_selected",
+            "signed stage",
+            "bundle stage",
+            "CID+DID+closure",
+            "P2-2",
+            1,
+        ),
+        row(
             "elastos-server/src/supervisor.rs",
             "handle_request",
             "launch_capsule",
@@ -1818,7 +1827,7 @@ fn binds() -> Vec<Bind> {
                 || (row.file == "elastos-server/src/carrier_service.rs" && row.function == "spawn")
             {
                 "verify_installed_release_capsule("
-            } else if row.function == "stage_bundle" {
+            } else if row.function == "stage_bundle" || row.function == "stage_selected" {
                 "close_staged_bundle("
             } else if agent_host.contains(&row.function) {
                 "verify_bundle_closure("
@@ -2032,7 +2041,7 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
     };
     let binds = binds();
     let closure = binds.iter().filter(|bind| is_closure(bind)).count();
-    assert_eq!(closure, 27, "a closure row was added or dropped");
+    assert_eq!(closure, 28, "a closure row was added or dropped");
     let closure_calls: BTreeSet<_> = binds
         .iter()
         .filter(|bind| is_closure(bind))
@@ -2040,7 +2049,7 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
         .collect();
     assert_eq!(
         closure_calls.len(),
-        27,
+        28,
         "a closure bind dropped its call key: {closure_calls:?}"
     );
     assert_eq!(
@@ -2100,7 +2109,7 @@ fn each_bound_needle_stripped_from_a_copy_makes_the_binder_refuse() {
     let binds = binds();
     assert_eq!(
         binds.len(),
-        42,
+        43,
         "a bound row or needle was added or dropped"
     );
     for bind in &binds {
