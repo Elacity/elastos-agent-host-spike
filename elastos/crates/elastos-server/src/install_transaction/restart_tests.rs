@@ -1239,49 +1239,59 @@ fn cli_support_checks_migration_commit_and_interrupted_cleanup() -> anyhow::Resu
     for step in ["migration", "commit", "cleanup", "missing", "damaged"] {
         let fixture = RestartFixture::new();
         let writer = fixture.writer();
-        let live = fixture.data.join("bin/provider");
+        let live = fixture.data.join("model-catalog.json");
         let candidate = fixture.root.path().join("candidate");
-        fs::create_dir(live.parent().unwrap())?;
-        write_new(&live, b"old", 0o755)?;
-        write_new(&candidate, b"new", 0o755)?;
+        write_new(&live, b"old", 0o600)?;
+        write_new(&candidate, b"new", 0o600)?;
         prepare_release(&writer);
-        writer.prepare_support(&[("bin/provider".into(), candidate)])?;
+        writer.prepare_support(&[("model-catalog.json".into(), candidate)])?;
         let activation = writer.activate_artifacts_for_support()?;
         let scratch = fixture.data.join(support::SCRATCH);
         let parked = scratch.join("restore-0");
+        let mut journal = writer.read_journal()?.unwrap();
         match step {
-            "migration" => {
-                fs::write(&live, b"changed")?;
-                let result = activation.authorize_principal_root_migration(&fixture.data);
-                assert!(result.is_err());
-                fs::write(&live, b"new")?;
-            }
-            "commit" => {
-                let result = writer.commit_with(|_| Ok(fs::write(&live, b"changed")?), || Ok(()));
+            "migration" | "commit" => {
+                let result = if step == "migration" {
+                    fs::write(&live, b"changed")?;
+                    activation.authorize_principal_root_migration(&fixture.data)
+                } else {
+                    writer.commit_with(|_| Ok(fs::write(&live, b"changed")?), || Ok(()))
+                };
                 assert!(result.is_err());
                 fs::write(&live, b"new")?;
             }
             "cleanup" => {
                 fs::write(parked, b"late write")?;
                 activation.authorize_principal_root_migration(&fixture.data)?;
-                let mut journal = writer.read_journal()?.unwrap();
-                writer.commit_checked(|| Ok(()))?;
+                writer.commit()?;
                 journal.phase = Phase::Committed;
-                writer.write_journal(&journal)?;
             }
             "missing" => fs::remove_file(parked)?,
             _ => {
                 fs::write(parked, b"late write")?;
-                fs::write(scratch.join("rollback-0"), b"damaged")?;
+                let saved = scratch.join("rollback-0");
+                fs::write(&saved, b"damaged")?;
+                let before = fixture.snapshot();
                 assert!(writer.recover().is_err());
-                assert_eq!(fs::read(&live)?, b"new");
-                fs::write(scratch.join("rollback-0"), b"old")?;
+                assert_eq!(fixture.snapshot(), before);
+                fs::write(&saved, b"old")?;
+                support::restore(&writer, &journal.support)?;
+                assert_eq!(fs::read(saved)?, b"old");
             }
         }
+        let committed = step == "cleanup";
+        if !committed {
+            writer.abort()?;
+            journal.phase = Phase::Recovering;
+        }
+        // Replay the crash between scratch removal and journal removal.
+        writer.write_journal(&journal)?;
+        drop(writer);
+        let writer = fixture.writer();
         writer.recover()?;
-        fixture.assert_release(&writer, step != "cleanup");
-        let expected = if step == "cleanup" { b"new" } else { b"old" };
-        assert_eq!(fs::read(live)?, expected);
+        authorize_host_start(&fixture.data, &fixture.binary)?;
+        fixture.assert_release(&writer, !committed);
+        assert_eq!(fs::read(live)?, if committed { b"new" } else { b"old" });
         assert_no_transaction_scratch(&writer);
     }
     Ok(())
@@ -1289,14 +1299,19 @@ fn cli_support_checks_migration_commit_and_interrupted_cleanup() -> anyhow::Resu
 
 #[test]
 fn cli_recovers_capsules_after_interrupted_committed_cleanup() -> anyhow::Result<()> {
+    use crate::setup::recorded_install_cid;
     for (whole, after_cleanup) in [(true, false), (true, true), (false, true)] {
         let fixture = RestartFixture::new();
         let writer = fixture.writer();
         let stage = fixture.root.path().join("stage");
-        fs::create_dir_all(stage.join("probe"))?;
-        let manifest = br#"{"schema":"elastos.capsule/v1","version":"0.1.0","name":"probe","role":"app","type":"wasm","entrypoint":"probe.wasm"}"#;
-        write_new(&stage.join("probe/capsule.json"), manifest, 0o644)?;
-        write_new(&stage.join("probe/probe.wasm"), b"\0asm\x01", 0o644)?;
+        for name in ["probe", "big"] {
+            let dir = stage.join(name);
+            fs::create_dir_all(&dir)?;
+            let manifest = crate::setup::release_closure_tests::supervisor_manifest(name, "app");
+            fs::write(dir.join("capsule.json"), serde_json::to_vec(&manifest)?)?;
+            write_new(&dir.join("rootfs.ext4"), b"rootfs", 0o644)?;
+        }
+        fs::File::create(stage.join("big/data"))?.set_len(65 << 20)?;
         prepare_release(&writer);
         let path = if whole { "capsules" } else { "capsules/probe" };
         let source = if whole { stage } else { stage.join("probe") };
@@ -1320,8 +1335,9 @@ fn cli_recovers_capsules_after_interrupted_committed_cleanup() -> anyhow::Result
         writer.recover()?;
         fixture.assert_release(&writer, false);
         assert_no_transaction_scratch(&writer);
-        let recorded = crate::setup::recorded_install_cid(&fixture.data, &probe);
-        assert_eq!(recorded, Some(cid));
+        let big = fixture.data.join("capsules/big");
+        assert_eq!(recorded_install_cid(&fixture.data, &big), None);
+        assert_eq!(recorded_install_cid(&fixture.data, &probe), Some(cid));
     }
     Ok(())
 }

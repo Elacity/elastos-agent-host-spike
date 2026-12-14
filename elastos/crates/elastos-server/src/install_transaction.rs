@@ -1136,6 +1136,9 @@ impl InstallTransaction {
             )?;
         }
         support::require_installed(self, &journal.support, previous)?;
+        // The release is final here: support verification is done and no
+        // rollback can follow, so each support folder that is a component
+        // capsule keeps this release's walk CID.
         self.cleanup(&journal)
     }
 

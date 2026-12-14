@@ -915,31 +915,6 @@ pub(crate) trait RestartOwner: Send {
     fn stop<'a>(&'a mut self) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>>;
 }
 
-/// The CLI reports downloads on stdout. Only the controller can restart Home.
-struct CliProgress;
-
-impl RestartOwner for CliProgress {
-    fn progress(&self, _: &str, _: &str) -> anyhow::Result<()> {
-        Ok(())
-    }
-    fn download_plan(&self, _: u64, _: Option<u64>) -> anyhow::Result<()> {
-        Ok(())
-    }
-    fn plan(&self, _: String, _: &str, _: &str) -> anyhow::Result<RestartPlan> {
-        anyhow::bail!("A CLI update cannot restart Home.")
-    }
-    fn start<'a>(
-        &'a mut self,
-        _: &'a InstallTransaction,
-        _: RestartRecord,
-    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
-        Box::pin(async { anyhow::bail!("A CLI update cannot start Home.") })
-    }
-    fn stop(&mut self) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + '_>> {
-        Box::pin(async { anyhow::bail!("A CLI update cannot stop Home.") })
-    }
-}
-
 pub(crate) async fn run_restarting_update(
     data_dir: &Path,
     fetch_fn: &FetchFn,
@@ -1748,7 +1723,7 @@ async fn run_upgrade_with_restart(
         )?;
         let data_dir = transaction.data_dir();
         let bin_path = transaction.binary_path().to_path_buf();
-        let old_components = std::fs::read(data_dir.join("components.json"))?;
+        let old_components = std::fs::read(data_dir.join("components.json")).ok();
         let records = crate::capsule_record::UpdateRecords::new(
             &previous.release,
             next_admission.take().context(
@@ -1756,36 +1731,35 @@ async fn run_upgrade_with_restart(
             )?,
             &source.publisher_dids,
         );
-        let mut changed_capsules = changed_capsule_names(Some(&old_components), &comp_data)?;
-        let mut progress = CliProgress;
-        let (stage, mut paths) = on_heap(|| {
+        let mut changed = changed_capsule_names(old_components.as_deref(), &comp_data)?;
+        let (stage, mut paths) = on_heap(|| async {
             crate::setup::stage_update_support(
                 data_dir,
-                &old_components,
+                old_components
+                    .as_deref()
+                    .context("installed components are missing")?,
                 &comp_data,
                 &component_platform,
                 &records,
                 fetch_fn,
-                &mut progress,
+                &mut (),
             )
+            .await
         })
         .await?;
-        // Undo keeps native companions whose capsule metadata stays installed.
+        let planned: std::collections::BTreeSet<_> = paths.iter().map(|(p, _)| p.clone()).collect();
         if explicit_rollback {
-            let planned: std::collections::BTreeSet<_> =
-                paths.iter().map(|(p, _)| p.clone()).collect();
             paths.retain(|(path, staged)| {
-                if !staged.as_os_str().is_empty() || path.parent() != Some(Path::new("bin")) {
-                    return true;
-                }
                 let folder = Path::new("capsules").join(path.file_name().unwrap());
-                planned.contains(&folder) || !data_dir.join(folder).join("capsule.json").is_file()
+                !staged.as_os_str().is_empty()
+                    || path.parent() != Some(Path::new("bin"))
+                    || planned.contains(&folder)
+                    || !data_dir.join(folder).join("capsule.json").is_file()
             });
         }
-        changed_capsules.retain(|name| {
-            let path = Path::new("capsules").join(name);
-            data_dir.join(&path).is_dir() && paths.iter().any(|(root, _)| path.starts_with(root))
-        });
+        let cache = data_dir.join("capsules");
+        changed
+            .retain(|n| cache.join(n).is_dir() && planned.contains(&Path::new("capsules").join(n)));
         // Prepare all five original backups before the first live artifact changes.
         let mut sources = load_trusted_sources(data_dir)?;
         if let Some(stored_source) = sources.source_named_mut(Some(&source.name)) {
@@ -1877,12 +1851,15 @@ async fn run_upgrade_with_restart(
             };
         }
         transaction.commit_checked(|| Ok(()))?;
-        if changed_capsules.is_empty() {
+        if changed.is_empty() {
             println!("  Capsule cache unchanged");
-        } else {
-            let names = changed_capsules.join(", ");
-            let count = changed_capsules.len();
-            println!("  Updated {count} cached capsule(s): {names}");
+        }
+        let (kept, gone): (Vec<_>, _) = changed.into_iter().partition(|n| cache.join(n).is_dir());
+        for (action, names) in [("Updated", kept), ("Removed", gone)] {
+            let count = names.len();
+            if count > 0 {
+                println!("  {action} {count} cached capsule(s): {}", names.join(", "));
+            }
         }
 
         println!();
@@ -3923,6 +3900,7 @@ mod tests {
             .try_with(|files| artifacts.extend(files.clone()));
         artifacts.extend(support);
         let fetch: FetchFn = Box::new(move |cid| {
+            FIXTURE_FETCHES.set(FIXTURE_FETCHES.get() + 1);
             let bytes = artifacts
                 .get(&cid)
                 .cloned()
@@ -4645,6 +4623,7 @@ mod tests {
                 ]),
             )
             .await;
+            let catalog = (catalogue_cid.clone(), catalogue.clone());
             apply_signed_fixture_serving(
                 &data,
                 format!("#!/bin/sh\nprintf 'elastos {version}\\n'\n").as_bytes(),
@@ -4653,10 +4632,7 @@ mod tests {
                 version,
                 false,
                 false,
-                vec![
-                    (catalogue_cid.clone(), catalogue.clone()),
-                    (raw_cid(&bundle), bundle.clone()),
-                ],
+                vec![catalog, (raw_cid(&bundle), bundle.clone())],
             )
             .await
             .unwrap();
@@ -6126,12 +6102,14 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    thread_local! {
+        static FIXTURE_FETCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
     #[tokio::test]
     async fn normal_update_recovers_changed_support_offline() -> anyhow::Result<()> {
         use crate::setup::release_closure_tests::transport::FILES;
         use sha2::{Digest, Sha256};
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::{fs, io::Write, os::unix::fs::MetadataExt};
         let components = |provider: &[u8], archive: &[u8]| {
             serde_json::to_vec(&serde_json::json!({
@@ -6153,38 +6131,18 @@ mod tests {
         let previous = components(b"old provider", &old);
         let next = components(b"new provider", &new);
         let (_fixture, data, binary, _) = default_apply_fixture(EMPTY_COMPONENTS);
-        let mut served = std::collections::HashMap::new();
-        for bytes in [old, new, b"old provider".to_vec(), b"new provider".to_vec()] {
-            served.insert(raw_cid(&bytes), bytes);
-        }
-        let executable = |version: &str| format!("#!/bin/sh\nprintf 'elastos {version}\\n'\n");
-        let mut publish = |version: &str, manifest: &[u8]| {
-            let (_root, dir, bin, mut source) = default_apply_fixture(manifest);
-            source.installed_version = version.into();
-            fs::write(&bin, executable(version)).unwrap();
-            publish_installed_fixture(&dir, &bin, &source, manifest);
-            for (_, bytes) in release_files(&dir, &bin) {
-                served.insert(raw_cid(&bytes), bytes);
-            }
-            raw_cid(&fs::read(installation_release_head_path(&dir)).unwrap())
-        };
-        let installed = publish("2.0.2", &previous);
-        let upgrade = publish("3.0.0", &next);
-        let older = publish("0.7.0", EMPTY_COMPONENTS);
-        let fetches = std::sync::Arc::new(AtomicUsize::new(0));
-        let calls = fetches.clone();
-        let fetch: FetchFn = Box::new(move |cid| {
-            calls.fetch_add(1, Ordering::SeqCst);
-            let bytes = FILES.with(|files| files[&cid].clone());
-            Box::pin(async move { Ok(bytes) })
-        });
-        let apply = |head, undo| {
-            let run = run_update_for_data_dir(
-                &data, &fetch, None, false, head, "0.6.0", true, undo, false,
+        let files = [old, new, b"old provider".to_vec(), b"new provider".to_vec()];
+        let executable = |v| format!("#!/bin/sh\nprintf 'elastos {v}\\n'\n");
+        let apply = async |version: &'static str, manifest: &[u8], undo| {
+            let exe = executable(version).into_bytes();
+            let mode = ApplyMode::Normal;
+            let run = apply_signed_fixture_with_version(
+                &data, &exe, manifest, mode, version, false, undo,
             );
-            FILES.scope(served.clone(), run)
+            let served = files.clone().map(|b| (raw_cid(&b), b));
+            FILES.scope(served.into(), run).await
         };
-        apply(Some(installed), false).await?;
+        apply("2.0.2", &previous, false).await?;
         let provider = data.join("bin/did-provider");
         let bundle = data.join("capsules/system");
         let cid = crate::stage_cmd::bundle_cid(&bundle).unwrap();
@@ -6197,11 +6155,10 @@ mod tests {
         let auth = crate::auth::auth_state_path(&data)?;
         fs::create_dir_all(auth.parent().unwrap())?;
         fs::write(&auth, b"invalid owner state")?;
-        let update = || apply(Some(upgrade.clone()), false);
+        let update = || apply("3.0.0", &next, false);
         let error = format!("{:#}", update().await.unwrap_err());
         assert!(error.contains("original release files restored"), "{error}");
         assert_eq!(snapshot(), before);
-        // Suspend after activation, then drop the update as if its process exited.
         let host = crate::host_lock::acquire_host_process_lock(&data, "fixture", "online")?;
         let original = fs::File::open(&bundle)?;
         let mut held = fs::File::options().write(true).open(&provider)?;
@@ -6218,19 +6175,17 @@ mod tests {
         assert_eq!(fs::read(&provider)?, b"new provider");
         assert_eq!(fs::read(bundle.join("payload.bin"))?, b"new support");
         held.write_all(b"late writer")?;
-        let requests = fetches.load(Ordering::SeqCst);
+        let requests = FIXTURE_FETCHES.get();
         assert!(requests > 0);
-        let offline = std::collections::HashMap::from([("offline".into(), vec![])]);
-        FILES.sync_scope(offline, || {
-            InstallTransaction::acquire(&data, &binary)?.recover()
-        })?;
-        assert_eq!(fetches.load(Ordering::SeqCst), requests);
+        let offline = [("offline".into(), vec![])].into();
+        let recover = || InstallTransaction::acquire(&data, &binary)?.recover();
+        FILES.sync_scope(offline, recover)?;
+        assert_eq!(FIXTURE_FETCHES.get(), requests);
         assert_eq!(snapshot(), before);
         assert_eq!(original.metadata()?.ino(), fs::metadata(&bundle)?.ino());
         assert!(!InstallTransaction::has_pending_recovery(&binary));
-
         fs::remove_file(auth)?;
-        apply(Some(older), true).await?;
+        apply("0.7.0", EMPTY_COMPONENTS, true).await?;
         assert!(!provider.exists() && !bundle.exists());
         Ok(())
     }

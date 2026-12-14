@@ -3353,6 +3353,12 @@ fn record_installed_component_folders(
 /// record.
 #[cfg(unix)]
 pub(crate) fn write_install_cid(data_dir: &Path, walked: &Path, dir: &Path) -> anyhow::Result<()> {
+    let cid = write_install_record(walked, dir)?;
+    write_install_cid_ledger(data_dir, dir, cid.as_deref())
+}
+
+#[cfg(unix)]
+pub(crate) fn write_install_record(walked: &Path, dir: &Path) -> anyhow::Result<Option<String>> {
     use crate::bundle_admission::BUNDLE_WALK_BUDGET;
     let record = install_cid_record(dir)?;
     let bundle = match elastos_bundle_identity::checked_bundle_within(walked, BUNDLE_WALK_BUDGET) {
@@ -3362,7 +3368,7 @@ pub(crate) fn write_install_cid(data_dir: &Path, walked: &Path, dir: &Path) -> a
                 Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
                 _ => {}
             }
-            return write_install_cid_ledger(data_dir, dir, None);
+            return Ok(None);
         }
     };
     let parent = record
@@ -3377,7 +3383,7 @@ pub(crate) fn write_install_cid(data_dir: &Path, walked: &Path, dir: &Path) -> a
     scratch.as_file().sync_all()?;
     scratch.persist(&record).map_err(|err| err.error)?;
     sync_path(parent)?;
-    write_install_cid_ledger(data_dir, dir, Some(&bundle.cid().to_string()))
+    Ok(Some(bundle.cid().to_string()))
 }
 
 #[cfg(windows)]
@@ -4170,7 +4176,7 @@ pub(crate) async fn repair_installed_support(
 /// The target release's catalogue joins its staged support, so Undo restores the
 /// previous file. A target without a pin removes a present file.
 #[cfg(unix)]
-async fn stage_model_catalog(
+pub(crate) async fn stage_model_catalog(
     data_dir: &Path,
     new: &ComponentsManifest,
     stage: &Path,
@@ -5608,6 +5614,20 @@ pub(crate) fn plan_update_support_stage(
     })
 }
 
+pub(crate) trait StageProgress: Send {
+    #[cfg(unix)]
+    fn progress(&self, _: &str, _: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+impl<T: crate::update::RestartOwner + ?Sized> StageProgress for T {
+    #[cfg(unix)]
+    fn progress(&self, phase: &str, message: &str) -> anyhow::Result<()> {
+        crate::update::RestartOwner::progress(self, phase, message)
+    }
+}
+impl StageProgress for () {}
+
 pub(crate) async fn stage_update_support(
     data_dir: &Path,
     old_bytes: &[u8],
@@ -5615,7 +5635,7 @@ pub(crate) async fn stage_update_support(
     platform: &str,
     records: &crate::capsule_record::UpdateRecords,
     fetch: &crate::update::FetchFn,
-    owner: &mut dyn crate::update::RestartOwner,
+    owner: &mut (impl StageProgress + ?Sized),
 ) -> anyhow::Result<(tempfile::TempDir, Vec<(PathBuf, PathBuf)>)> {
     let plan = plan_update_support_stage(data_dir, old_bytes, new_bytes, platform, records)?;
     stage_planned_update_support(data_dir, plan, platform, records, fetch, owner).await
@@ -5629,7 +5649,7 @@ pub(crate) async fn stage_planned_update_support(
     platform: &str,
     records: &crate::capsule_record::UpdateRecords,
     fetch: &crate::update::FetchFn,
-    owner: &mut dyn crate::update::RestartOwner,
+    owner: &mut (impl StageProgress + ?Sized),
 ) -> anyhow::Result<(tempfile::TempDir, Vec<(PathBuf, PathBuf)>)> {
     let stage = tempfile::tempdir_in(data_dir)?;
     let mut paths: std::collections::BTreeMap<_, _> = plan
@@ -5791,7 +5811,7 @@ pub(crate) async fn stage_planned_update_support(
     _platform: &str,
     _records: &crate::capsule_record::UpdateRecords,
     _fetch: &crate::update::FetchFn,
-    _owner: &mut dyn crate::update::RestartOwner,
+    _owner: &mut (impl StageProgress + ?Sized),
 ) -> anyhow::Result<(tempfile::TempDir, Vec<(PathBuf, PathBuf)>)> {
     match plan {}
 }
@@ -5802,7 +5822,7 @@ pub(crate) async fn stage_planned_update_support(
 async fn fetch_admitted_row(
     fetch: &crate::update::FetchFn,
     row: &crate::capsule_record::AdmittedRow,
-    owner: &mut dyn crate::update::RestartOwner,
+    owner: &mut (impl StageProgress + ?Sized),
 ) -> anyhow::Result<Vec<u8>> {
     let (name, asset) = (row.name(), row.info());
     required_release_artifact_checksum(name, asset)?

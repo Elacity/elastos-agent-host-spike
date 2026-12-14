@@ -374,11 +374,12 @@ class EvidenceTests(unittest.TestCase):
 
     def test_cache_stage_requires_complete_updater_line(self):
         for line in ["  Capsule cache unchanged\n", "  Cleared 2 changed cached capsule(s): chat, app-one\n",
-                     "  Updated 1 cached capsule(s): chat\n"]:
+                     "  Updated 1 cached capsule(s): chat\n", "  Removed 1 cached capsule(s): chat\n"]:
             self.assertTrue(self.evidence(host=line)["cache_stage_observed"])
         for line in ["prefix Capsule cache unchanged", "Capsule cache unchanged later",
                      "Cleared 1 changed cached capsule", "Cleared 0 changed cached capsule(s): chat",
-                     "Updated 0 cached capsule(s): chat", "Updated 1 cached capsule(s): "]:
+                     "Updated 0 cached capsule(s): chat", "Updated 1 cached capsule(s): ",
+                     "Removed 0 cached capsule(s): chat", "Removed 1 cached capsule(s): "]:
             self.assertFalse(self.evidence(host=line)["cache_stage_observed"])
 
     def test_response_loss_requires_observed_supersession_exit(self):
