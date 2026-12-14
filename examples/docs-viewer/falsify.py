@@ -14,12 +14,19 @@ any falsifier is not caught or its text is not found exactly once.
 The runner is the capsule kit's (examples/capsule-kit/falsify); this file
 holds the cases and says how to run their tests.
 """
+from contextlib import ExitStack
 import pathlib
+import shutil
 import sys
+import tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "capsule-kit" / "falsify"))
 import falsify_kit as kit  # noqa: E402
+
+MODEL_SRC = HERE / "model/src"
+BLOCKS = "../../../../elastos/crates/elastos-common/src/document_model/mod.rs"
+MODEL = (MODEL_SRC / BLOCKS).resolve().parent
 
 # (name, file, exact old text, new text, [(package, test name)])
 # package "core" is the docs-viewer guest, "model" is docs-model.
@@ -178,21 +185,21 @@ GUEST = [
     # The model: what a block may hold.
     (
         "no cap on blocks",
-        "model/src/lib.rs",
+        MODEL / "mod.rs",
         "    if blocks.len() >= MAX_BLOCKS {",
         "    if false && blocks.len() >= MAX_BLOCKS {",
         [("model", "too_many_blocks_spans_or_items_is_too_long")],
     ),
     (
         "no cap on spans",
-        "model/src/markdown.rs",
+        MODEL / "markdown.rs",
         "        if self.spans.len() >= MAX_SPANS {",
         "        if false && self.spans.len() >= MAX_SPANS {",
         [("model", "too_many_blocks_spans_or_items_is_too_long")],
     ),
     (
         "an image keeps its source",
-        "model/src/markdown.rs",
+        MODEL / "markdown.rs",
         'spans.plain_str(&format!("[image: {label}]"));',
         'spans.plain_str(&format!("[image: {label}]({})", "src"));',
         [("model", "links_and_images_become_text_and_html_stays_text")],
@@ -250,7 +257,7 @@ RUNTIME = [
     ),
     (
         "a closer is found by scanning, not by the index (in the component)",
-        "model/src/markdown.rs",
+        MODEL / "markdown.rs",
         "        let close = Index::at(&self.next_bracket, start + 1);",
         "        let close = (start + 1..self.len).find(|&i| chars[i] == ']').unwrap_or(self.len);",
         ["worst_case_shelves_stay_under_80_percent_of_the_runtime_fuel"],
@@ -295,7 +302,7 @@ BUS2 = [
     (
         "the reader uses the bytes before the trailing future",
         "../capsule-kit/guest/src/v2.rs",
-        "    trailer.await?;",
+        "    trailer.await.map_err(ReadFailure::Trailer)?;",
         "    let _ = trailer;",
         ["nothing_partial_is_shown_when_a_read_fails_at_the_end"],
     ),
@@ -357,11 +364,35 @@ pub fn write_string(bus: &mut dyn Bus, uri: &str, grant: &str, content: &str) ->
 '''
 
 
-def cases(listed):
+def model_case(name, path, old, new, tests, copies):
+    # docs-model imports the shared parser by path. Check both anchors, then
+    # have the kit switch only the example's import to a private mutant and
+    # back. Cargo must recompile docs-model in both directions.
+    lib = MODEL_SRC / "lib.rs"
+    include = f'#[path = "{BLOCKS}"]'
+    original = (name, path, [(old, new)], tests)
+    if copies is None:  # --check stays read-only
+        kit.check([(name, lib, [(include, "")])])
+        return original
+
+    folder = copies.enter_context(tempfile.TemporaryDirectory(dir=MODEL_SRC))
+    copy = shutil.copytree(MODEL, pathlib.Path(folder) / "blocks")
+    source = copy / path.name
+    kit.check([(name, source, [(old, new)])])
+    source.write_text(source.read_text().replace(old, new))
+    mutant = f'#[path = "{copy.relative_to(MODEL_SRC)}/mod.rs"]'
+    return name, lib, [(include, mutant)], tests
+
+
+def cases(listed, copies):
     out = []
     for name, relative, old, new, tests in listed:
+        path = HERE / relative
+        if path.parent == MODEL:
+            out.append(model_case(name, path, old, new, tests, copies))
+            continue
         appends = [(HERE.parent / "capsule-kit/guest/src/bus.rs", WRITE_STRING)] if "write_string" in new else []
-        out.append((name, HERE / relative, [(old, new)], tests, appends))
+        out.append((name, path, [(old, new)], tests, appends))
     return out
 
 
@@ -372,7 +403,8 @@ def build_guest():
 def guest_test_fails(test):
     package, name = test
     crates = {"core": "docs-viewer", "model": "docs-model"}
-    return kit.cargo_test_fails(HERE, ["-p", crates[package], "--lib"], f"tests::{name}")
+    module = "blocks::tests" if package == "model" else "tests"
+    return kit.cargo_test_fails(HERE, ["-p", crates[package], "--lib"], f"{module}::{name}")
 
 
 def build_component():
@@ -405,13 +437,19 @@ def bus2_test_fails(name):
 
 def main():
     args = sys.argv[1:]
+    with ExitStack() as stack:
+        copies = None if "--check" in args else stack
+        run_cases(args, copies)
+
+
+def run_cases(args, copies):
     try:
         kit.main(
             [
-                (cases(GUEST), build_guest, guest_test_fails, None, False),
-                (cases(BUNDLE), None, bundle_test_fails, None, False),
-                (cases(BUS2), build_bus2, bus2_test_fails, None, False),
-                (cases(RUNTIME), build_component, runtime_test_fails, "--runtime", False),
+                (cases(GUEST, copies), build_guest, guest_test_fails, None, False),
+                (cases(BUNDLE, copies), None, bundle_test_fails, None, False),
+                (cases(BUS2, copies), build_bus2, bus2_test_fails, None, False),
+                (cases(RUNTIME, copies), build_component, runtime_test_fails, "--runtime", False),
             ],
             args,
         )
