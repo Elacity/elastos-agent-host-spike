@@ -15059,6 +15059,10 @@ server.serve_forever()
         assert_eq!(next.state, PreparationState::Reserved);
         assert!(load_operation(root.path(), &ids[0]).is_err());
         assert_eq!(
+            load_operation(root.path(), &ids[1]).unwrap().state,
+            PreparationState::Cancelled
+        );
+        assert_eq!(
             load_operation(root.path(), just_failed).unwrap().state,
             PreparationState::Failed
         );
