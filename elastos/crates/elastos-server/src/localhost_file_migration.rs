@@ -2028,14 +2028,33 @@ pub(crate) fn prepare_managed_localhost_files(
 ) -> anyhow::Result<StartupMarker> {
     set_migration_root(data_dir);
     // Existing roots leave the walk to bringup. A deferred walk publishes
-    // only the pending refusal. Neither case reports a completed marker.
-    let result = match encrypted_roots_absent(data_dir) {
-        Ok(false) => return startup_marker(data_dir, device_key).map(StartupMarker::Checked),
-        Ok(true) => migrate_localhost_files_to_file_key(data_dir, device_key),
-        Err(err) => Err(err),
-    };
+    // only the pending refusal. A root that is present does not by itself
+    // report a completed marker.
+    let result = encrypted_roots_absent(data_dir).and_then(|absent| {
+        if absent {
+            return migrate_localhost_files_to_file_key(data_dir, device_key).map(Some);
+        }
+
+        // Agent recovery can create ElastOS between the two prepares. Confirm
+        // a completed marker under the lock, leaving any walk to bringup.
+        let identity = data_dir.join("identity");
+        identity_is_directory_or_absent(&identity)?;
+        let marker = identity.join(LOCALHOST_MIGRATION_MARKER);
+        let file_key = zeroize::Zeroizing::new(localhost_file_key(device_key)?);
+        let check = || plan_for_this_home(data_dir, &marker, &file_key);
+        if !matches!(check()?, MarkerPlan::Keep) {
+            return Ok(None);
+        }
+        let _lock = acquire_migration_lock(data_dir)?;
+        let plan = check()?;
+        if !matches!(plan, MarkerPlan::Keep) {
+            return Err(localhost_refused(&marker, "changed"));
+        }
+        Ok(Some(plan))
+    });
     match result {
-        Ok(plan) => {
+        Ok(None) => startup_marker(data_dir, device_key).map(StartupMarker::Checked),
+        Ok(Some(plan)) => {
             elastos_server::local_apps::set_local_apps_refusal(data_dir, None);
             Ok(match plan {
                 MarkerPlan::Write => StartupMarker::Published,
