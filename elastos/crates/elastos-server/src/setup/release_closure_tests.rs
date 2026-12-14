@@ -6,6 +6,11 @@ use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::process::Stdio;
 
+/// Serializes tests that set `ELASTOS_UPDATE_GENERATION`. The variable is
+/// process-wide, and the heavy-test gate runs two tests at once.
+pub(crate) static UPDATE_GENERATION_LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
+
 pub(super) fn signed_closure_fixture(
     archives: &[(String, Vec<u8>)],
     provider_names: &[&str],
@@ -6275,6 +6280,7 @@ async fn stored_stage_starts_a_named_provider_from_the_card() {
         .expect("host lock");
     let source = installed_release_source(&home.data).unwrap().unwrap();
     let generation = claim_installed_restart(&home.data, Path::new(&source.install_path));
+    let _generation_lock = UPDATE_GENERATION_LOCK.lock().await;
     let _restore = RestoreGeneration(std::env::var_os("ELASTOS_UPDATE_GENERATION"));
     std::env::set_var("ELASTOS_UPDATE_GENERATION", &generation);
     assert!(installed_release_pins(&home.data).is_err());
@@ -6339,4 +6345,100 @@ async fn stored_start_binds_the_release_record() {
             && kind_error.contains("provider_bundle_kind_mismatch"),
         "{changed_error}\n{signer_error}\n{kind_error}"
     );
+}
+
+fn open_signature_writer(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+}
+
+fn stop_requested(stop: &std::sync::mpsc::Receiver<()>) -> bool {
+    matches!(
+        stop.try_recv(),
+        Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected)
+    )
+}
+
+fn write_signature_to_waiting_reader(
+    path: &Path,
+    bytes: &[u8],
+    stop: &std::sync::mpsc::Receiver<()>,
+) -> bool {
+    loop {
+        if stop_requested(stop) {
+            return false;
+        }
+        match open_signature_writer(path) {
+            Ok(mut file) => {
+                file.write_all(bytes).unwrap();
+                return true;
+            }
+            Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Err(error) => panic!("open signature fifo: {error}"),
+        }
+    }
+}
+
+/// The first payload is what the first read accepts. The second is what a
+/// later read of the same path would accept. A gap lets the first reader
+/// close before the next open, so the two payloads stay on two reads.
+fn deliver_changed_signature(
+    path: &Path,
+    first: &[u8],
+    second: &[u8],
+    stop: &std::sync::mpsc::Receiver<()>,
+) {
+    if !write_signature_to_waiting_reader(path, first, stop) {
+        return;
+    }
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    if stop_requested(stop) {
+        return;
+    }
+    let _wrote = write_signature_to_waiting_reader(path, second, stop);
+}
+
+#[tokio::test]
+async fn stored_start_reads_one_signature_when_the_file_changes() {
+    let archive = pack_manifest(
+        &closure_manifest("edge", &[]),
+        &[("payload.bin", b"member")],
+    );
+    let (home, admission, _) = signed_closure_with_seed(
+        &[("edge".into(), archive.clone())],
+        &[],
+        &[],
+        Some([71; 32]),
+    );
+    let pins = admission.pins.as_ref().unwrap();
+    let row = admission
+        .row("edge", pins.resolve("edge", false).unwrap().info())
+        .unwrap();
+    let (_hold, extracted) = crate::release_closure::unpack(&archive, &row).unwrap();
+    super::write_recorded_receipts(&row, &extracted, Some(pins)).unwrap();
+    let fixture = fixture_key(&home.data);
+    let cid = sign_slot(&home.data, &extracted, &fixture);
+    let parsed: elastos_bundle_identity::LabCid = cid.parse().unwrap();
+    let path = crate::bundle_admission::bundle_signature_path(&home.data, &parsed);
+    let other = crate::bundle_admission::tests::key(144);
+    let first = crate::bundle_admission::tests::signed(&cid, &other);
+    let second = crate::bundle_admission::tests::signed(&cid, &fixture);
+    fs::remove_file(&path).unwrap();
+    let name = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+    // SAFETY: `name` is a NUL-terminated path in this test's temp directory.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel();
+    let fifo = path.clone();
+    let writer = std::thread::spawn(move || {
+        deliver_changed_signature(&fifo, &first, &second, &stop_rx);
+    });
+    let error = start_text(&home.data, &cid, &[&other]).await;
+    let _ = stop_tx.send(());
+    writer.join().unwrap();
+    assert!(error.contains("bundle_signature_not_accepted"), "{error}");
 }

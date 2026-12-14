@@ -1222,37 +1222,31 @@ pub(crate) async fn start_approved_provider_bundle_within(
     let walked = bundle_admission::walk_folder(&slot, budget)?;
     anyhow::ensure!(walked.bundle.cid() == cid, "provider_bundle_cid_mismatch");
     let trust = runtime.signature_verifier().await;
-    let accepted = bundle_admission::check_bundle_signature(
+    // One detached signature. Admission, approval, and the running provider
+    // share this acceptance. A signed release resolves name-only dependencies
+    // from its records. A Home with no release keeps the store's CID pins.
+    let signed = bundle_admission::signed_bundle(
         &bundle_admission::bundle_signature_path(data_dir, &cid),
-        &cid,
+        &walked.bundle,
         &trust,
     )?;
-    // A signed release resolves name-only dependencies from its records.
-    // A Home with no release keeps the store's CID pins.
     #[cfg(unix)]
     let release_pins = crate::setup::installed_launch_release_pins(data_dir)
         .map_err(|error| anyhow::anyhow!("{error:#}"))?;
     #[cfg(unix)]
     let admitted = match release_pins.as_deref() {
-        Some(pins) => {
-            let signed = bundle_admission::signed_bundle(
-                &bundle_admission::bundle_signature_path(data_dir, &cid),
-                &walked.bundle,
-                &trust,
-            )?;
-            bundle_admission::admit_capsule(
-                bundle_admission::CapsuleSource::Supplied(&signed),
-                bundle_admission::AdmissionPolicy::Store {
-                    trust: &trust,
-                    pins: Some(pins),
-                },
-                bundle_admission::budget_after(budget, &walked.report),
-                data_dir,
-            )
-            .await?
-            .provider
-            .ok_or(ProviderBundleKindMismatch)?
-        }
+        Some(pins) => bundle_admission::admit_capsule(
+            bundle_admission::CapsuleSource::Supplied(&signed),
+            bundle_admission::AdmissionPolicy::Store {
+                trust: &trust,
+                pins: Some(pins),
+            },
+            bundle_admission::budget_after(budget, &walked.report),
+            data_dir,
+        )
+        .await?
+        .provider
+        .ok_or(ProviderBundleKindMismatch)?,
         None => bundle_admission::admit_bundle_manifest(&walked.bundle)?,
     };
     #[cfg(not(unix))]
@@ -1288,7 +1282,8 @@ pub(crate) async fn start_approved_provider_bundle_within(
     .await?;
     drop(trust);
     let cid = cid.to_string();
-    let expected = install_request_from_surface(&cid, &accepted.signer_did, &admitted.surface)?;
+    let expected =
+        install_request_from_surface(&cid, &signed.accepted().signer_did, &admitted.surface)?;
     let scheme = expected.scheme.clone();
     let authority = admitted
         .surface
@@ -1380,7 +1375,7 @@ pub(crate) async fn start_approved_provider_bundle_within(
         scheme,
         RunningBundleProvider {
             cid,
-            publisher_did: accepted.signer_did,
+            publisher_did: signed.accepted().signer_did.clone(),
             launch_id,
             owner,
             bridge,
