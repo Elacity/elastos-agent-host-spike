@@ -732,6 +732,25 @@ async fn cancelled_worker_writes_one_stop_and_freezes_limit_before_reap() -> Res
     Ok(())
 }
 
+pub(super) struct BusArm {
+    pub(super) hold: bool,
+    pub(super) calls: tokio::sync::mpsc::Sender<elastos_common::worker_load::bus::Call>,
+}
+
+std::thread_local! {
+    static BUS_ARM: std::cell::RefCell<Option<BusArm>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn take_bus_arm() -> Option<BusArm> {
+    BUS_ARM.with(|slot| slot.borrow_mut().take())
+}
+
+fn arm_bus(hold: bool) -> tokio::sync::mpsc::Receiver<elastos_common::worker_load::bus::Call> {
+    let (calls, rx) = tokio::sync::mpsc::channel(8);
+    BUS_ARM.with(|slot| *slot.borrow_mut() = Some(BusArm { hold, calls }));
+    rx
+}
+
 #[tokio::test(start_paused = true)]
 async fn bus_stop_overtakes_held_reply() -> Result<()> {
     use elastos_common::worker_load::Event::{Ended, GuestReady};
@@ -741,28 +760,19 @@ async fn bus_stop_overtakes_held_reply() -> Result<()> {
         let small = before || matches!(case, "partial" | "timeout");
         let (io, mut peer) = duplex(if small { 1 } else { 4096 });
         let (sender, exit) = watch::channel(None);
-        let (done, result) = oneshot::channel();
+        let (done, mut result) = oneshot::channel();
         let json = crate::runtime::tests::component_manifest_json("app");
+        let mut calls = arm_bus(case == "held");
         let (mut run, start, control) = request(json.as_bytes(), TestStop::Cooperate)?;
-        use elastos_common::worker_load::bus::Reply;
         if case == "stream" {
             run.manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
         }
-        let (tx, mut calls) = tokio::sync::mpsc::channel(4);
-        run.bus = Some(std::sync::Arc::new(move |call| {
-            tx.try_send(call).unwrap();
-            Box::pin(async move {
-                if case == "held" {
-                    std::future::pending().await
-                } else {
-                    Ok(Reply::Grant {
-                        handle: "answer".into(),
-                        expires_at_ms: None,
-                    })
-                }
-            })
-        }));
-        let driver = super::exchange_load(io, exit, vec![42], Some(run), done, |_| unreachable!());
+        let expect_kill = matches!(case, "partial" | "timeout");
+        let (signal, mut killed) = tokio::sync::mpsc::unbounded_channel();
+        let driver = super::exchange_load(io, exit, vec![42], Some(run), done, move |_| {
+            assert!(expect_kill, "kill is only for a partial write");
+            let _ = signal.send(());
+        });
         let task = tokio::spawn(driver);
         let mut ask = ack(receive(&mut peer).await);
         let receipt = Loaded::decode(&serde_json::to_vec(&ask)?)?;
@@ -815,16 +825,30 @@ async fn bus_stop_overtakes_held_reply() -> Result<()> {
                     control.send(Instant::now()).unwrap();
                 } else {
                     assert_eq!(peer.read_u8().await?, 0);
+                    tokio::time::sleep(Duration::from_secs(1)).await;
                 }
-                assert!(result.await?.is_err());
-                let seconds = if case == "partial" { 4 } else { 5 };
+                tokio::task::yield_now().await;
+                assert!(killed.try_recv().is_ok());
+                assert!(result.try_recv().is_err());
+                assert!(!task.is_finished());
+                let (message, seconds) = if case == "timeout" {
+                    sender.send_replace(Some(0));
+                    ("expired worker write", 5)
+                } else {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    ("unconfirmed worker stop", 6)
+                };
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                let error = result.try_recv().expect("reap skipped the deadline");
+                assert_eq!(error.unwrap_err().to_string(), message);
                 assert_eq!(at.elapsed().as_secs(), seconds);
+                tokio::time::timeout(Duration::from_secs(2), task)
+                    .await
+                    .unwrap()
+                    .unwrap();
                 let mut tail = Vec::new();
                 peer.read_to_end(&mut tail).await?;
                 assert_eq!(tail, [0], "spliced Stop");
-                assert!(!task.is_finished(), "released before reap");
-                sender.send_replace(Some(0));
-                task.await?;
                 continue;
             }
             if stopping {
@@ -845,12 +869,13 @@ async fn bus_stop_overtakes_held_reply() -> Result<()> {
                 bytes.drain(..2);
             } else {
                 for id in count.saturating_sub(2).max(1)..=count {
-                    let length = peer.read_u32().await;
+                    let length =
+                        tokio::time::timeout(Duration::from_secs(1), peer.read_u32()).await;
                     assert!(
-                        length.is_ok(),
+                        matches!(length, Ok(Ok(_))),
                         "Home closed the pipe instead of answering the call"
                     );
-                    let mut data = vec![0; length? as usize];
+                    let mut data = vec![0; length.unwrap().unwrap() as usize];
                     peer.read_exact(&mut data).await?;
                     let reply: Value = serde_json::from_slice(&data)?;
                     assert_eq!(reply["op"], "reply");

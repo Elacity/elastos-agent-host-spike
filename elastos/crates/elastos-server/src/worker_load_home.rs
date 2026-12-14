@@ -1,4 +1,5 @@
 //! Home owns a single admitted worker from Ready through reaped exit.
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{path::PathBuf, time::Duration};
 
 #[cfg(test)]
@@ -132,7 +133,7 @@ async fn exchange_load<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     mut done: oneshot::Sender<Completion>,
     signal_kill: impl Fn(&mut T) + Send,
 ) {
-    #[cfg(test)]
+    cfg_host_test! {
     let signal_kill = move |channel: &mut T| {
         use elastos_provider_fence::test_hooks::take_sigkills;
         // Drain the fence's thread-local log on the thread that sends the signal.
@@ -140,7 +141,9 @@ async fn exchange_load<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         signal_kill(channel);
         SIGKILLS.lock().unwrap().extend(take_sigkills());
     };
+    }
     let order = resident.as_ref().map(|r| r.order.clone());
+    let reap_bound = AtomicBool::new(false);
     let exchange = async {
         let end = Instant::now() + EXCHANGE;
         if let Some(mut request) = resident {
@@ -149,7 +152,15 @@ async fn exchange_load<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 _ = &mut request.stop => return Ok(Either::Right(Outcome::Stopped)),
                 receipt = transfer(&mut channel, bytes, end) => receipt?,
             };
-            let outcome = drive(&mut channel, signal_kill, &mut exit, receipt, request).await?;
+            let outcome = drive(
+                &mut channel,
+                signal_kill,
+                &mut exit,
+                receipt,
+                request,
+                &reap_bound,
+            )
+            .await?;
             Ok(Either::Right(outcome))
         } else {
             let receipt = transfer(&mut channel, bytes, end).await?;
@@ -169,12 +180,13 @@ async fn exchange_load<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         }
     }
     let cleanup = tokio::task::spawn_blocking(move || drop(channel));
-    #[cfg(test)]
+    cfg_host_test! {
     if let Some(word) = *exit.borrow() {
         REAPED.lock().unwrap().push(word);
     }
+    }
     let _ = done.send(result);
-    if exit.borrow().is_none() {
+    if !reap_bound.load(Ordering::Relaxed) && exit.borrow().is_none() {
         let _ = exit.wait_for(Option::is_some).await;
     }
     let _ = cleanup.await;
@@ -250,17 +262,20 @@ async fn close_worker(
 mod tests;
 
 // The isolated test collects both logs after completion, on another thread.
-#[cfg(test)]
-static REAPED: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
-#[cfg(test)]
-static SIGKILLS: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+cfg_host_test! {
+    static REAPED: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+}
+cfg_host_test! {
+    static SIGKILLS: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+}
 
-#[cfg(test)]
+cfg_host_test! {
 pub(super) fn take_evidence() -> (Vec<i32>, Vec<i32>) {
     (
         std::mem::take(&mut *REAPED.lock().unwrap()),
         std::mem::take(&mut *SIGKILLS.lock().unwrap()),
     )
+}
 }
 
 #[cfg(test)]
@@ -271,7 +286,7 @@ pub(super) fn request(
     let (ready, start) = oneshot::channel();
     let (control, stop) = oneshot::channel();
     let manifest = serde_json::from_slice(json)?;
-    let run = Resident {
+    let mut run = Resident {
         bus: None,
         manifest,
         ready,
@@ -280,5 +295,29 @@ pub(super) fn request(
         order: Default::default(),
         run_sent: None,
     };
+    install_armed_bus(&mut run);
     Ok((run, start, control))
+}
+
+#[cfg(test)]
+fn install_armed_bus(run: &mut Resident) {
+    use elastos_common::worker_load::bus::Reply;
+    use futures_util::FutureExt;
+    let Some(tests::BusArm { hold, calls }) = tests::take_bus_arm() else {
+        return;
+    };
+    run.bus = Some(std::sync::Arc::new(move |call| {
+        let calls = calls.clone();
+        async move {
+            let _ = calls.try_send(call);
+            if hold {
+                std::future::pending::<()>().await;
+            }
+            Ok(Reply::Grant {
+                handle: "answer".into(),
+                expires_at_ms: None,
+            })
+        }
+        .boxed()
+    }));
 }

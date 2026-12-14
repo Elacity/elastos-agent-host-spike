@@ -3,7 +3,20 @@ use anyhow::{ensure, Context, Result};
 use elastos_common::worker_load::{body_length, Event, Loaded, Outcome, MAX_CHUNK_BYTES};
 use elastos_common::{CapsuleManifest, ELASTOS_BUS_V2_CONTRACT};
 use elastos_compute::providers::ActivationOrder;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
+macro_rules! cfg_host_test {
+    ($($tt:tt)*) => {
+        #[cfg(all(
+            test,
+            not(elastos_unsupported_os_check),
+            any(target_os = "macos", target_os = "linux"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        $($tt)*
+    };
+}
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::{oneshot, watch},
@@ -28,21 +41,56 @@ pub(crate) struct Resident {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TestStop {
     Cooperate,
+    #[cfg(all(
+        test,
+        not(elastos_unsupported_os_check),
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     LoseWorker,
+    #[cfg(all(
+        test,
+        not(elastos_unsupported_os_check),
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     Stall,
 }
 
 const SECOND: Duration = Duration::from_secs(1);
+
+async fn reap_for<T: AsyncRead + AsyncWrite + Unpin>(
+    io: &mut T,
+    signal_kill: &impl Fn(&mut T),
+    exit: &mut watch::Receiver<Option<i32>>,
+    order: &std::sync::Arc<ActivationOrder>,
+    end: Instant,
+) -> Result<()> {
+    order.observe_process_exit();
+    signal_kill(io);
+    let word = timeout_at(end, exit.wait_for(Option::is_some)).await;
+    ensure!(
+        word.is_ok() && Instant::now() < end,
+        "unconfirmed worker stop"
+    );
+    let _ = word??;
+    Ok(())
+}
+
 pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
     io: &mut T,
     signal_kill: impl Fn(&mut T),
     exit: &mut watch::Receiver<Option<i32>>,
     loaded: Loaded,
     mut request: Resident,
+    reap_bound: &AtomicBool,
 ) -> Result<Outcome> {
     let v2 = request.manifest.bus_contract.as_deref() == Some(ELASTOS_BUS_V2_CONTRACT);
     let start = Instant::now() + 30 * SECOND;
     let mut pump = bus::Pump::new(loaded, &mut request)?;
+    // Cooperate is the ordinary Stop. LoseWorker and Stall are read below on a supported host.
+    #[cfg(test)]
+    let _mode = request.mode;
     let (mut input, mut output) = tokio::io::split(&mut *io);
     let mut starting = true;
     let mut ready = Some(request.ready);
@@ -65,6 +113,15 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
         let grace = force.filter(|_| !terminal);
         let wake = limit.into_iter().chain(pump.until).chain(grace).min();
         if wake.is_some_and(|t| Instant::now() >= t) {
+            if pump.holds_budget() && wake != grace {
+                reap_bound.store(true, Ordering::Relaxed);
+                let expired = pump.until.is_some_and(|until| Some(until) == wake);
+                let bound = Instant::now() + 2 * SECOND;
+                let joined = input.unsplit(output);
+                reap_for(joined, &signal_kill, exit, &request.order, bound).await?;
+                ensure!(!expired, "expired worker write");
+                anyhow::bail!("worker timeout");
+            }
             ensure!(wake == grace, "worker timeout");
             // Closing stdin here would race SIGKILL with the worker's EOF exit.
             request.order.observe_process_exit();
@@ -90,7 +147,7 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
                 let at = stop.context("worker owner left")?;
                 if starting { return Ok(Outcome::Stopped); }
                 controlled = true;
-                #[cfg(test)]
+                cfg_host_test! {
                 if request.mode == TestStop::LoseWorker {
                     pump.close();
                     signal_kill(input.unsplit(output));
@@ -98,19 +155,32 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
                     deadline = Some(Instant::now() + 2 * SECOND);
                     continue;
                 }
+                }
                 let end = (at + 2 * SECOND).min(limit.unwrap_or(at + 2 * SECOND));
                 deadline = Some(end);
                 let grace = at + SECOND;
                 force = Some(grace);
-                pump.stop()?;
-                #[cfg(test)]
+                if !pump.stop()? {
+                    reap_bound.store(true, Ordering::Relaxed);
+                    let joined = input.unsplit(output);
+                    reap_for(joined, &signal_kill, exit, &request.order, end).await?;
+                    anyhow::bail!("interrupted worker write");
+                }
+                cfg_host_test! {
                 if request.mode == TestStop::Stall {
                     // The installed worker waits for the last byte past the grace period.
                     pump.frame.pop();
                 }
+                }
             }
             progress = pump.poll_output(&mut output), if !terminal => {
                 progress?;
+                if pump.take_pipe_closed() {
+                    pump.close();
+                    let drain = Instant::now() + 2 * SECOND;
+                    deadline = Some(deadline.unwrap_or(drain).min(drain));
+                    continue;
+                }
                 stop_sent |= force.is_some() && pump.until.is_none();
                 if starting && pump.until.is_none() {
                     starting = false;

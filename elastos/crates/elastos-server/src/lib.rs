@@ -126,6 +126,9 @@ pub mod release_publication;
 pub mod resource_bridge;
 pub mod room_service;
 pub mod running_executable;
+#[cfg(unix)]
+#[macro_use]
+mod worker_resident;
 pub mod runtime;
 pub mod runtime_control;
 pub mod setup;
@@ -148,8 +151,6 @@ pub mod update;
 pub mod update_controller;
 #[cfg(unix)]
 pub mod vm_provider;
-#[cfg(unix)]
-mod worker_resident;
 
 pub mod provider_claims;
 

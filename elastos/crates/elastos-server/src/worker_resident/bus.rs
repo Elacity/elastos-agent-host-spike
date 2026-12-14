@@ -22,6 +22,7 @@ pub(super) struct Pump {
     jobs: FuturesUnordered<BoxFuture<'static, Result<Answer>>>,
     answers: VecDeque<Answer>,
     _space: Option<SemaphorePermit<'static>>,
+    pipe_closed: bool,
     pub frame: Vec<u8>,
     pos: usize,
     pub until: Option<Instant>,
@@ -46,6 +47,7 @@ impl Pump {
             endpoint,
             frame,
             _space: space,
+            pipe_closed: false,
             jobs: Default::default(),
             answers: Default::default(),
             pos: 0,
@@ -94,6 +96,14 @@ impl Pump {
         Ok(None)
     }
 
+    pub fn holds_budget(&self) -> bool {
+        self._space.is_some()
+    }
+
+    pub fn take_pipe_closed(&mut self) -> bool {
+        std::mem::take(&mut self.pipe_closed)
+    }
+
     pub fn close(&mut self) {
         self.endpoint = None;
         self.jobs.clear();
@@ -103,8 +113,13 @@ impl Pump {
         self.until = None;
     }
 
-    pub fn stop(&mut self) -> Result<()> {
-        ensure!(self.pos == 0, "interrupted worker write");
+    pub fn stop(&mut self) -> Result<bool> {
+        if self.pos != 0 {
+            self.endpoint = None;
+            self.jobs.clear();
+            self.answers.clear();
+            return Ok(false);
+        }
         self.close();
         match &mut self.wire {
             Either::Left(run) => run.write_stop(&mut self.frame)?,
@@ -113,7 +128,7 @@ impl Pump {
             }
         }
         self.until = Some(Instant::now() + 5 * SECOND);
-        Ok(())
+        Ok(true)
     }
 
     pub fn complete(&mut self) -> Result<()> {
@@ -137,7 +152,13 @@ impl Pump {
             result = async {
                 if self.pos < self.frame.len() {
                     ensure!(Instant::now() < self.until.unwrap(), "expired worker write");
-                    let n = io.write(&self.frame[self.pos..]).await?;
+                    let n = match io.write(&self.frame[self.pos..]).await {
+                        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => {
+                            self.pipe_closed = true;
+                            return Ok(());
+                        }
+                        other => other?,
+                    };
                     ensure!(n > 0, "worker pipe closed");
                     self.pos += n;
                     if self.pos < self.frame.len() {
@@ -145,7 +166,13 @@ impl Pump {
                         return Ok(());
                     }
                 }
-                io.flush().await?;
+                if let Err(err) = io.flush().await {
+                    if err.kind() == std::io::ErrorKind::BrokenPipe {
+                        self.pipe_closed = true;
+                        return Ok(());
+                    }
+                    return Err(err.into());
+                }
                 ensure!(Instant::now() < self.until.unwrap(), "late worker write");
                 if let Either::Right(run) = &mut self.wire {
                     run.reply_sent();
@@ -158,5 +185,259 @@ impl Pump {
             else => std::future::pending().await,
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::Engine;
+    use elastos_common::worker_load::bus::{BusSession, Call, Outbound, Reply};
+    use elastos_common::worker_load::{read_frame, Event, Outcome, MAX_CHUNK_BYTES};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn loaded() -> Loaded {
+        Loaded {
+            activation: "act".into(),
+            generation: 1,
+            total: 1,
+            digest: [9; 32],
+        }
+    }
+
+    fn manifest(v2: bool) -> CapsuleManifest {
+        let raw = crate::runtime::tests::component_manifest_json("app");
+        let mut value: CapsuleManifest = serde_json::from_slice(raw.as_bytes()).unwrap();
+        if v2 {
+            value.bus_contract = Some(ELASTOS_BUS_V2_CONTRACT.into());
+        }
+        value
+    }
+
+    fn pair(v2: bool) -> (BusSession, BusSession) {
+        let mut wire = Vec::new();
+        let home = loaded().write_bus_run(&mut wire, 1, &manifest(v2)).unwrap();
+        let run = read_frame(&mut wire.as_slice()).unwrap().unwrap();
+        (home, loaded().read_bus_run(&run, 1).unwrap())
+    }
+
+    fn body(session: &mut BusSession, msg: Outbound) -> Vec<u8> {
+        let mut wire = Vec::new();
+        session.send(&mut wire, msg).unwrap();
+        read_frame(&mut wire.as_slice()).unwrap().unwrap()
+    }
+
+    fn ask(n: usize) -> Outbound {
+        Outbound::Call(Call::Request {
+            resource: "r".into(),
+            action: "read".into(),
+            reason: "x".repeat(n),
+        })
+    }
+
+    fn hold() -> Endpoint {
+        Arc::new(|_: Call| std::future::pending::<Result<Reply>>().boxed())
+    }
+
+    fn resident(
+        v2: bool,
+        bus: Option<Endpoint>,
+    ) -> (
+        super::super::Resident,
+        oneshot::Receiver<()>,
+        oneshot::Sender<Instant>,
+    ) {
+        let (ready, start) = oneshot::channel();
+        let (control, stop) = oneshot::channel();
+        let run = super::super::Resident {
+            bus,
+            manifest: manifest(v2),
+            ready,
+            stop,
+            mode: super::super::TestStop::Cooperate,
+            order: Default::default(),
+            run_sent: None,
+        };
+        (run, start, control)
+    }
+
+    async fn put(io: &mut tokio::io::DuplexStream, bytes: &[u8]) {
+        io.write_u32(bytes.len() as u32).await.unwrap();
+        io.write_all(bytes).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn broken_pipe_drains_buffered_ended() {
+        let (home_read, mut worker_out) = tokio::io::duplex(8192);
+        let (mut worker_in, home_write) = tokio::io::duplex(8192);
+        let mut io = tokio::io::join(home_read, home_write);
+        let (exit_tx, mut exit) = watch::channel(None);
+        let (resident, start, _hold) = resident(
+            false,
+            Some(Arc::new(|_: Call| {
+                async {
+                    Ok(Reply::Grant {
+                        handle: "h".into(),
+                        expires_at_ms: None,
+                    })
+                }
+                .boxed()
+            })),
+        );
+        let reap = AtomicBool::new(false);
+        let task = tokio::spawn(async move {
+            super::super::drive(&mut io, |_| {}, &mut exit, loaded(), resident, &reap).await
+        });
+        let size = worker_in.read_u32().await.unwrap();
+        let mut run = vec![0; size as usize];
+        worker_in.read_exact(&mut run).await.unwrap();
+        drop(worker_in);
+        let mut speaker = loaded().read_bus_run(&run, 1).unwrap();
+        put(
+            &mut worker_out,
+            &body(&mut speaker, Outbound::Control(Event::GuestReady)),
+        )
+        .await;
+        put(&mut worker_out, &body(&mut speaker, ask(1))).await;
+        let ended = Outbound::Control(Event::Ended(Outcome::Limited));
+        put(&mut worker_out, &body(&mut speaker, ended)).await;
+        worker_out.shutdown().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(!task.is_finished());
+        exit_tx.send_replace(Some(0));
+        let outcome = task.await.unwrap().unwrap();
+        assert_eq!(outcome, Outcome::Limited);
+        drop(start);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bus_guards_keep_budget_and_refusal() {
+        if !crate::binaries::run_isolated(
+            "worker_resident::bus::tests::bus_guards_keep_budget_and_refusal",
+        ) {
+            return;
+        }
+        let full = BYTES.available_permits();
+        assert_eq!(full, 32 * MAX_PAYLOAD);
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            let (mut run, start, _hold) = resident(true, Some(hold()));
+            held.push((Pump::new(loaded(), &mut run).unwrap(), start));
+        }
+        assert_eq!(BYTES.available_permits(), 0);
+        let (mut extra, extra_start, _hold) = resident(true, Some(hold()));
+        assert!(Pump::new(loaded(), &mut extra).is_err());
+        assert_eq!(BYTES.available_permits(), 0);
+        drop((held, extra_start));
+        assert_eq!(BYTES.available_permits(), full);
+        let (mut life, life_start, _hold) = resident(false, None);
+        let life = Pump::new(loaded(), &mut life).unwrap();
+        assert!(!life.holds_budget());
+        assert_eq!(BYTES.available_permits(), full);
+        drop((life, life_start));
+
+        let (mut panicked, panic_start, _hold) = resident(
+            true,
+            Some(Arc::new(|_: Call| async { panic!("bridge") }.boxed())),
+        );
+        let mut panicked = Pump::new(loaded(), &mut panicked).unwrap();
+        let mut sink = tokio::io::sink();
+        panicked.poll_output(&mut sink).await.unwrap();
+        let (_, mut worker) = pair(true);
+        let mut partial = None;
+        panicked
+            .admit(
+                &body(&mut worker, Outbound::Control(Event::GuestReady)),
+                &mut partial,
+            )
+            .unwrap();
+        panicked
+            .admit(&body(&mut worker, ask(1)), &mut partial)
+            .unwrap();
+        let err = panicked.poll_output(&mut sink).await.unwrap_err();
+        assert!(err.to_string().contains("bridge panic"));
+        drop((panicked, panic_start));
+        assert_eq!(BYTES.available_permits(), full);
+
+        let (mut slow, slow_start, _hold) = resident(true, Some(hold()));
+        let mut slow = Pump::new(loaded(), &mut slow).unwrap();
+        slow.poll_output(&mut sink).await.unwrap();
+        let (_, mut worker) = pair(true);
+        let mut partial = None;
+        slow.admit(
+            &body(&mut worker, Outbound::Control(Event::GuestReady)),
+            &mut partial,
+        )
+        .unwrap();
+        slow.admit(&body(&mut worker, ask(1)), &mut partial)
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(31), slow.poll_output(&mut sink))
+            .await
+            .expect("approval timeout missing")
+            .unwrap();
+        slow.complete().unwrap();
+        let reply = read_frame(&mut slow.frame.as_slice()).unwrap().unwrap();
+        let record: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+        let plain = base64::engine::general_purpose::STANDARD
+            .decode(record["chunk"].as_str().unwrap())
+            .unwrap();
+        assert!(std::str::from_utf8(&plain)
+            .unwrap()
+            .contains("approval timed out"));
+        drop((slow, slow_start));
+        assert_eq!(BYTES.available_permits(), full);
+
+        let (mut multi, multi_start, _hold) = resident(true, Some(hold()));
+        let mut multi = Pump::new(loaded(), &mut multi).unwrap();
+        let (_, mut worker) = pair(true);
+        let mark = Instant::now();
+        let mut partial = Some(mark);
+        multi
+            .admit(
+                &body(&mut worker, Outbound::Control(Event::GuestReady)),
+                &mut partial,
+            )
+            .unwrap();
+        assert!(partial.is_none());
+        partial = Some(mark);
+        multi
+            .admit(&body(&mut worker, ask(MAX_CHUNK_BYTES + 1)), &mut partial)
+            .unwrap();
+        assert_eq!(partial, Some(mark));
+        drop((multi, multi_start));
+        assert_eq!(BYTES.available_permits(), full);
+
+        let (mut home, mut worker) = pair(false);
+        home.receive(&body(&mut worker, Outbound::Control(Event::GuestReady)))
+            .unwrap();
+        home.receive(&body(&mut worker, ask(1))).unwrap();
+        let mut staged = Vec::new();
+        let grant = Reply::Grant {
+            handle: "h".into(),
+            expires_at_ms: None,
+        };
+        home.stage_reply(&mut staged, 1, grant).unwrap();
+        let reply = read_frame(&mut staged.as_slice()).unwrap().unwrap();
+        worker.receive(&reply).unwrap();
+        assert!(home.receive(&body(&mut worker, ask(1))).is_err());
+        let (mut home, mut worker) = pair(true);
+        home.receive(&body(&mut worker, Outbound::Control(Event::GuestReady)))
+            .unwrap();
+        let mut last = Vec::new();
+        for _ in 0..4 {
+            last = body(&mut worker, ask(1));
+            assert!(home.receive(&last).unwrap().is_some());
+        }
+        let mut extra: serde_json::Value = serde_json::from_slice(&last).unwrap();
+        extra["id"] = serde_json::json!(5);
+        extra["seq"] = serde_json::json!(7);
+        assert!(home.receive(&serde_json::to_vec(&extra).unwrap()).is_err());
+        let (mut home, mut worker) = pair(true);
+        home.receive(&body(&mut worker, Outbound::Control(Event::GuestReady)))
+            .unwrap();
+        let _ = body(&mut home, Outbound::Stop);
+        assert!(home.receive(&body(&mut worker, ask(1))).unwrap().is_none());
+        assert!(pair(true).0.receive(b"{").is_err());
+        assert_eq!(BYTES.available_permits(), full);
     }
 }
