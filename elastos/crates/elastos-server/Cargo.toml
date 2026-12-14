@@ -194,7 +194,7 @@ elastos-crosvm = { path = "../elastos-crosvm" }
 localhost-provider = { path = "../../capsules/localhost-provider" }
 # Safe process, signal and lock calls (ADV-04); exact pin at the locked version (rust-dkms rule 4).
 # Unix only, like every other nix dependency in the workspace (P2-11 Windows build).
-nix = { version = "=0.31.3", default-features = false, features = ["fs", "signal", "user"] }
+nix = { version = "=0.31.3", default-features = false, features = ["dir", "fs", "signal", "user"] }
 
 [features]
 default = ["product-bundle"]
