@@ -899,6 +899,19 @@ pub(crate) async fn lock_lifecycle(data: &Path) -> anyhow::Result<ProviderLifecy
     Ok((file, hosts))
 }
 
+/// The provider lifecycle lock, held until this value is dropped.
+pub struct ProviderLifecycleLock {
+    _held: ProviderLifecycle,
+}
+
+impl ProviderLifecycleLock {
+    pub async fn acquire(data: &Path) -> anyhow::Result<Self> {
+        Ok(Self {
+            _held: lock_lifecycle(data).await?,
+        })
+    }
+}
+
 async fn stop_hosts(hosts: &[ProviderHost], cids: &[String]) -> anyhow::Result<()> {
     let mut failure = None;
     for (running, registry) in hosts {

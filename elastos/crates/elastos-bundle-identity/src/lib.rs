@@ -780,6 +780,41 @@ impl CheckedBundle {
     pub fn wasm(&self) -> bool {
         self.wasm
     }
+
+    /// The lab CID of these entries with `omit` removed and `extra` added.
+    ///
+    /// This bundle is unchanged, so [`CheckedBundle::cid`] still names
+    /// [`CheckedBundle::entries`]. `None` for `extra` with `omit` absent
+    /// returns that CID. A present `omit` is dropped before `extra` is added,
+    /// which is how one path replaces another.
+    pub fn cid_replacing(
+        &self,
+        omit: &str,
+        extra: Option<(&str, &[u8])>,
+    ) -> Result<LabCid, Refusal> {
+        let present = self.entries.iter().any(|entry| entry.path == omit);
+        if extra.is_none() && !present {
+            return Ok(self.cid);
+        }
+        let mut kept = Vec::new();
+        for entry in &self.entries {
+            if entry.path != omit {
+                kept.push(entry.clone());
+            }
+        }
+        if let Some((path, content)) = extra {
+            if kept.iter().any(|entry| entry.path == path) {
+                return Err(Refusal::DuplicatePath {
+                    path: path.to_owned(),
+                });
+            }
+            kept.push(BundleEntry {
+                path: path.to_owned(),
+                content: content.to_vec(),
+            });
+        }
+        encode_entries(&kept)
+    }
 }
 
 /// The compare both name checks make: a lab CID whose root digest is not the

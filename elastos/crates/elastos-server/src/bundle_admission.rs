@@ -914,28 +914,34 @@ pub(crate) async fn admit_capsule(
                     "standalone admission requires a folder".into(),
                 ));
             };
-            let named = match expected_cid {
-                Some(asked) => match crate::stage_cmd::bundle_named_by_asked(folder, asked) {
-                    Ok(cid) => Some(cid),
-                    Err(BundleRefusal::Walk { .. } | BundleRefusal::WalkOverTotalBytes { .. }) => {
-                        None
-                    }
-                    Err(error) => return Err(error),
+            let walked = walk_folder(
+                folder,
+                match expected_cid {
+                    Some(_) => crate::stage_cmd::transport_room(budget),
+                    None => budget,
                 },
-                None => None,
+            )?;
+            let cid = match expected_cid {
+                Some(asked) => crate::stage_cmd::identity_for_asked(
+                    &walked.bundle,
+                    &walked.report,
+                    asked,
+                    budget,
+                )?,
+                None => walked.bundle.cid(),
             };
-            let walked = walk_folder(folder, budget)?;
-            let cid = walked.bundle.cid();
-            if let Some(asked) = expected_cid {
-                let accept = match named {
-                    Some(named) => named == cid,
-                    None => *asked == cid,
-                };
-                if !accept {
-                    return Err(BundleRefusal::CidMismatch {
-                        asked: asked.to_string(),
-                        computed: cid.to_string(),
-                    });
+            let mut signed_report = WalkReport {
+                entries: walked.report.entries,
+                bytes: walked.report.bytes,
+                empty_folders: Vec::new(),
+            };
+            if cid != walked.bundle.cid() {
+                if let Some(bytes) = walked
+                    .bundle
+                    .entry(crate::content::CONTENT_OBJECT_MANIFEST_PATH)
+                {
+                    signed_report.entries = signed_report.entries.saturating_sub(1);
+                    signed_report.bytes = signed_report.bytes.saturating_sub(bytes.len() as u64);
                 }
             }
             let signature =
@@ -948,7 +954,7 @@ pub(crate) async fn admit_capsule(
             close_release(
                 (&cid.to_string(), walked.bundle.manifest_name(), manifest),
                 trust,
-                budget_after(budget, &walked.report),
+                budget_after(budget, &signed_report),
                 store,
                 RequirementRelease::UnpinnedRefused,
                 None,

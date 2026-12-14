@@ -10641,79 +10641,49 @@ fn with_directory_object_manifest(
 /// The CID `elastos capsule publish` prints for a component folder.
 ///
 /// Publication collects the folder's files and adds `_elastos_object.json`.
-/// The folder on disk is unchanged. The name is the budgeted walk of that set.
+/// The folder on disk is unchanged. The manifest is added in memory, so it
+/// does not consume a staging entry.
+#[cfg(test)]
 pub(crate) fn component_publication_cid(
     folder: &Path,
 ) -> Result<elastos_bundle_identity::LabCid, String> {
-    let mut paths = Vec::new();
-    crate::ipfs::collect_files_for_ipfs(folder, folder, &mut paths)
-        .map_err(|error| error.to_string())?;
-    if paths.is_empty() {
-        return Err(format!("no files found in {}", folder.display()));
+    let bundle = crate::stage_cmd::staged_bundle(folder).map_err(|error| error.to_string())?;
+    if bundle.entry(OBJECT_MANIFEST_PATH).is_some() {
+        return Err(format!(
+            "{OBJECT_MANIFEST_PATH} is reserved for the content object manifest"
+        ));
     }
-    let mut listed = Vec::with_capacity(paths.len());
-    let mut entries = Vec::with_capacity(paths.len().saturating_add(1));
-    for rel in paths {
-        let text = rel.to_string_lossy().replace('\\', "/");
-        if text == OBJECT_MANIFEST_PATH {
-            return Err(format!(
-                "{OBJECT_MANIFEST_PATH} is reserved for the content object manifest"
-            ));
+    publication_cid(&bundle).map_err(|error| error.to_string())
+}
+
+pub(crate) fn publication_cid(
+    bundle: &elastos_bundle_identity::CheckedBundle,
+) -> Result<elastos_bundle_identity::LabCid, crate::bundle_admission::BundleRefusal> {
+    use crate::bundle_admission::{walk_refusal, BundleRefusal};
+    let mut files = Vec::new();
+    for entry in bundle.entries() {
+        if entry.path == OBJECT_MANIFEST_PATH {
+            continue;
         }
-        let content = std::fs::read(folder.join(&rel)).map_err(|error| error.to_string())?;
-        listed.push(json!({
-            "path": text,
-            "data": base64::engine::general_purpose::STANDARD.encode(&content),
-        }));
-        entries.push(elastos_bundle_identity::BundleEntry {
-            path: text,
-            content,
+        validate_content_path(&entry.path).map_err(BundleRefusal::ManifestInvalid)?;
+        files.push(ContentObjectFile {
+            path: entry.path.clone(),
+            sha256: format!("{:x}", sha2::Sha256::digest(&entry.content)),
+            size: entry.content.len() as u64,
         });
     }
-    let published =
-        with_directory_object_manifest(Value::Array(listed), "capsule", None, None, None)
-            .map_err(|error| error.to_string())?;
-    let manifest = published
-        .as_array()
-        .and_then(|files| {
-            files.iter().find(|file| {
-                file.get("path").and_then(|path| path.as_str()) == Some(OBJECT_MANIFEST_PATH)
-            })
-        })
-        .ok_or_else(|| "published directory has no object manifest".to_string())?;
-    let data = manifest
-        .get("data")
-        .and_then(|data| data.as_str())
-        .ok_or_else(|| "object manifest is missing data".to_string())?;
-    let content = base64::engine::general_purpose::STANDARD
-        .decode(data)
-        .map_err(|error| error.to_string())?;
-    entries.push(elastos_bundle_identity::BundleEntry {
-        path: OBJECT_MANIFEST_PATH.to_string(),
-        content,
-    });
-    let scratch = tempfile::tempdir().map_err(|error| error.to_string())?;
-    for entry in &entries {
-        if entry
-            .path
-            .split('/')
-            .any(|part| part.is_empty() || part == "." || part == "..")
-        {
-            return Err(format!(
-                "published file path leaves the folder: {}",
-                entry.path
-            ));
-        }
-        let path = scratch.path().join(&entry.path);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-        }
-        std::fs::write(&path, &entry.content).map_err(|error| error.to_string())?;
+    let manifest = manifest_from_files(files, "capsule".to_string(), None, None, Vec::new());
+    let bytes = serde_json::to_vec_pretty(&manifest).map_err(|error| {
+        BundleRefusal::ManifestInvalid(format!("content object manifest encode failed: {error}"))
+    })?;
+    if bytes.len() as u64 > MAX_LOCAL_OBJECT_MANIFEST_BYTES {
+        return Err(BundleRefusal::ManifestInvalid(
+            "content object manifest exceeds its bound".into(),
+        ));
     }
-    let named = crate::stage_cmd::bundle_cid(scratch.path()).map_err(|error| error.to_string())?;
-    named
-        .parse::<elastos_bundle_identity::LabCid>()
-        .map_err(|error| error.to_string())
+    bundle
+        .cid_replacing(OBJECT_MANIFEST_PATH, Some((OBJECT_MANIFEST_PATH, &bytes)))
+        .map_err(walk_refusal)
 }
 
 fn directory_object_manifest(
@@ -11034,8 +11004,9 @@ async fn materialize_component_capsule(
     capsule_dir: &Path,
 ) -> anyhow::Result<()> {
     let listed = match fetch_bytes_via_provider(registry, cid, Some(OBJECT_MANIFEST_PATH)).await {
-        Ok(bytes) if parse_content_object_manifest(cid, &bytes).is_ok() => Some(bytes),
-        _ => None,
+        Ok(bytes) => Some(parse_content_object_manifest(cid, &bytes).map(|_| bytes)?),
+        Err(error) if error.to_string().contains("resource not found:") => None,
+        Err(error) => return Err(error),
     };
     if let Some(object_manifest_bytes) = listed {
         return write_published_files(
@@ -17424,10 +17395,53 @@ mod tests {
         std::fs::write(source.path().join("notes.txt"), &extra).unwrap();
         let published = component_publication_cid(source.path()).unwrap();
         let payload = crate::stage_cmd::bundle_cid(source.path()).unwrap();
+        let manifest_path = capsule_dir.join(OBJECT_MANIFEST_PATH);
+        let manifest_bytes = std::fs::read(&manifest_path).unwrap();
         let named = crate::stage_cmd::bundle_named_by_asked(&capsule_dir, &published).unwrap();
         assert_eq!(named.to_string(), payload);
-        assert!(!capsule_dir.join(OBJECT_MANIFEST_PATH).exists());
+        assert_eq!(std::fs::read(&manifest_path).unwrap(), manifest_bytes);
         std::fs::remove_dir_all(capsule_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn component_materialization_keeps_a_missing_manifest_and_refuses_a_corrupt_one() {
+        use crate::runtime::tests::{component_manifest_json, quiet_component};
+        let capsule_bytes = component_manifest_json("kept").into_bytes();
+        let wasm = quiet_component();
+        let (_data_dir, registry, ipfs, _content) = registry_with_content_and_ipfs().await;
+        ipfs.missing_paths
+            .lock()
+            .await
+            .push(OBJECT_MANIFEST_PATH.to_string());
+        {
+            let mut cat_files = ipfs.cat_files.lock().await;
+            cat_files.insert("capsule.json".to_string(), capsule_bytes.clone());
+            cat_files.insert("app.component.wasm".to_string(), wasm.clone());
+        }
+        let capsule_dir = prepare_capsule_from_content_provider(&registry, TEST_CID)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(capsule_dir.join("app.component.wasm")).unwrap(),
+            wasm
+        );
+        assert!(!capsule_dir.join(OBJECT_MANIFEST_PATH).exists());
+
+        let (_data_dir, registry, ipfs, _content) = registry_with_content_and_ipfs().await;
+        {
+            let mut cat_files = ipfs.cat_files.lock().await;
+            cat_files.insert("capsule.json".to_string(), capsule_bytes);
+            cat_files.insert(OBJECT_MANIFEST_PATH.to_string(), b"not-json".to_vec());
+            cat_files.insert("app.component.wasm".to_string(), wasm);
+        }
+        let error = prepare_capsule_from_content_provider(&registry, TEST_CID)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("invalid")
+                && !error.to_string().contains("resource not found:"),
+            "{error}"
+        );
     }
 
     #[tokio::test]

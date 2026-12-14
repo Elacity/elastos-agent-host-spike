@@ -620,6 +620,7 @@ async fn published_component_cid_starts_the_materialized_folder() {
 
 /// Copy `source` and add a transport `_elastos_object.json`, the file a
 /// published tree has and the signed folder does not.
+#[cfg(all(unix, not(elastos_unsupported_os_check)))]
 fn with_transport_manifest(source: &Path, dest: &Path) {
     fs::create_dir_all(dest).unwrap();
     for entry in fs::read_dir(source).unwrap() {
@@ -639,6 +640,7 @@ fn with_transport_manifest(source: &Path, dest: &Path) {
 /// runs (`run --cid`), is admitted (`serve --cid`), and selects its staged
 /// slot by the CID publication prints. Web serve admits twice: once for the
 /// launch, then again for the folder it serves.
+#[cfg(all(unix, not(elastos_unsupported_os_check)))]
 #[tokio::test]
 async fn published_multi_file_component_runs_serves_and_stages_by_its_published_cid() {
     let publisher = key(117);
@@ -710,6 +712,7 @@ async fn published_multi_file_component_runs_serves_and_stages_by_its_published_
 
 /// `run --cid` and `serve --cid` of a data bundle both admit the folder.
 /// The CID publication prints is the one those paths are given.
+#[cfg(all(unix, not(elastos_unsupported_os_check)))]
 #[tokio::test]
 async fn published_data_bundle_admits_by_its_published_cid() {
     let publisher = key(118);
@@ -738,11 +741,15 @@ async fn published_data_bundle_admits_by_its_published_cid() {
 
     let served = folder.parent().unwrap().join("served-notes");
     with_transport_manifest(&folder, &served);
-    let first = home
+    let before = tree_bytes(&served);
+    set_tree_mode(&served, true);
+    let admitted = home
         .runtime
         .admit_folder_with_signer(&served, Some(&published))
-        .await
-        .unwrap();
+        .await;
+    set_tree_mode(&served, false);
+    let first = admitted.unwrap();
+    assert_eq!(tree_bytes(&served), before);
     assert_eq!(first.cid(), payload);
     let second = home
         .runtime
@@ -750,6 +757,121 @@ async fn published_data_bundle_admits_by_its_published_cid() {
         .await
         .unwrap();
     assert_eq!(second.cid(), payload);
+}
+
+fn tree_bytes(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    fn walk(root: &Path, dir: &Path, out: &mut std::collections::BTreeMap<String, Vec<u8>>) {
+        let mut paths: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        paths.sort();
+        for path in paths {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            let meta = fs::symlink_metadata(&path).unwrap();
+            if meta.file_type().is_symlink() {
+                let target = fs::read_link(&path).unwrap();
+                out.insert(rel, target.into_os_string().into_encoded_bytes());
+            } else if meta.is_dir() {
+                out.insert(format!("{rel}/"), Vec::new());
+                walk(root, &path, out);
+            } else {
+                out.insert(rel, fs::read(&path).unwrap());
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+#[cfg(all(unix, not(elastos_unsupported_os_check)))]
+fn set_tree_mode(root: &Path, frozen: bool) {
+    let mode = |dir: bool| match (frozen, dir) {
+        (true, true) => 0o555,
+        (true, false) => 0o444,
+        (false, true) => 0o755,
+        (false, false) => 0o644,
+    };
+    fn apply(path: &Path, mode: &impl Fn(bool) -> u32) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = fs::symlink_metadata(path).unwrap().is_dir();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode(dir))).unwrap();
+        if dir {
+            for entry in fs::read_dir(path).unwrap() {
+                apply(&entry.unwrap().path(), mode);
+            }
+        }
+    }
+    apply(root, &mode);
+}
+
+fn data_manifest(name: &str) -> String {
+    format!(
+        r#"{{"schema":"elastos.capsule/v1","version":"0.1.0","name":"{name}","role":"content","type":"data","entrypoint":"index.html"}}"#
+    )
+}
+
+fn listed_entries(root: &Path) -> usize {
+    let mut count = 0;
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            count += 1;
+            if fs::symlink_metadata(&path).unwrap().is_dir() {
+                pending.push(path);
+            }
+        }
+    }
+    count
+}
+
+#[test]
+fn publication_cid_names_4096_payload_entries_without_counting_the_manifest() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source");
+    write_entry_tree(&source, 65);
+    assert_eq!(listed_entries(&source), 4_096);
+    let before = tree_bytes(&source);
+    let published = crate::content::component_publication_cid(&source).unwrap();
+    let payload = bundle_cid(&source).unwrap();
+    assert_ne!(published.to_string(), payload);
+    assert_eq!(tree_bytes(&source), before);
+    let copy = root.path().join("copy");
+    write_entry_tree(&copy, 65);
+    fs::write(
+        copy.join(crate::content::CONTENT_OBJECT_MANIFEST_PATH),
+        b"{\"schema\":\"transport-only\"}\n",
+    )
+    .unwrap();
+    let copy_before = tree_bytes(&copy);
+    let named = crate::stage_cmd::bundle_named_by_asked(&copy, &published).unwrap();
+    assert_eq!(named.to_string(), payload);
+    assert_eq!(tree_bytes(&copy), copy_before);
+    fs::write(source.join("overflow.txt"), b"z").unwrap();
+    assert_eq!(listed_entries(&source), 4_097);
+    let error = crate::content::component_publication_cid(&source).unwrap_err();
+    assert!(error.contains("limit on entries"), "{error}");
+}
+
+fn write_entry_tree(root: &Path, files_per_dir: usize) {
+    fs::create_dir_all(root).unwrap();
+    fs::write(root.join("capsule.json"), data_manifest("budget")).unwrap();
+    fs::write(root.join("index.html"), b"x").unwrap();
+    fs::write(root.join("a.txt"), b"x").unwrap();
+    fs::write(root.join("b.txt"), b"x").unwrap();
+    for dir in 0..62 {
+        let folder = root.join(format!("d{dir:02}"));
+        fs::create_dir(&folder).unwrap();
+        for file in 0..files_per_dir {
+            fs::write(folder.join(format!("f{file:02}")), b"x").unwrap();
+        }
+    }
 }
 
 /// The bus fixture component: it calls the bridge once when it runs for

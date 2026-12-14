@@ -46,10 +46,12 @@ pub struct Staged {
 /// The name a publisher signs: the CID of the bundle in `folder`, from the
 /// same walk under the same limits as staging. It checks no signature and
 /// stages nothing.
+pub(crate) fn staged_bundle(folder: &Path) -> Result<CheckedBundle, BundleRefusal> {
+    checked_bundle_within(folder, STAGING_BUNDLE_WALK_BUDGET).map_err(walk_refusal)
+}
+
 pub fn bundle_cid(folder: &Path) -> Result<String, BundleRefusal> {
-    checked_bundle_within(folder, STAGING_BUNDLE_WALK_BUDGET)
-        .map(|bundle| bundle.cid().to_string())
-        .map_err(walk_refusal)
+    staged_bundle(folder).map(|bundle| bundle.cid().to_string())
 }
 
 /// A legacy Component folder selects a staged bundle by its walked CID.
@@ -78,100 +80,99 @@ pub async fn run_staged_folder_expected(
     runtime.run_by_bundle(data_dir, &cid, args, None).await
 }
 
-enum NamedFolder {
-    /// `asked` names the files now in the folder. The transport manifest, if
-    /// it was set aside, stays out so the admitting walk is this CID.
-    Payload(LabCid),
-    /// `asked` does not name the files with the transport manifest removed.
-    /// Put that file back and name the folder as it was written.
-    SameFolder,
+/// Room for one `_elastos_object.json` beyond `budget`. The signed payload
+/// is still judged against `budget`.
+pub(crate) const fn transport_room(budget: Budget) -> Budget {
+    Budget {
+        max_entries: budget.max_entries.saturating_add(1),
+        max_total_bytes: budget
+            .max_total_bytes
+            .saturating_add(crate::content::MAX_LOCAL_OBJECT_MANIFEST_BYTES),
+        max_depth: budget.max_depth,
+        max_path_bytes: budget.max_path_bytes,
+    }
 }
+
+const NAMING_BUNDLE_WALK_BUDGET: Budget = transport_room(STAGING_BUNDLE_WALK_BUDGET);
 
 /// The CID a start may use for `folder` when the caller asked for `asked`.
 ///
-/// Publication prints the directory CID of the signed files plus
+/// Publication prints the directory CID of the signed files plus a generated
 /// `_elastos_object.json`. The signature and the staged slot name the signed
-/// files alone. This sets that transport file aside when `asked` is either
-/// name, and puts it back when `asked` is neither. The caller then walks the
-/// folder once. A staging-budget refusal is left to that walk.
+/// files alone. The folder is read once and not changed.
 pub(crate) fn bundle_named_by_asked(
     folder: &Path,
     asked: &LabCid,
 ) -> Result<LabCid, BundleRefusal> {
-    let saved = take_transport_manifest(folder)?;
-    match name_without_transport(folder, asked) {
-        Ok(NamedFolder::Payload(cid)) => Ok(cid),
-        Ok(NamedFolder::SameFolder) => {
-            if let Some(bytes) = saved {
-                restore_transport_manifest(folder, &bytes)?;
-            }
-            name_folder_as_written(folder, asked)
-        }
-        Err(error) => {
-            if let Some(bytes) = saved {
-                restore_transport_manifest(folder, &bytes)?;
-            }
-            Err(error)
-        }
-    }
+    let mut report = WalkReport::default();
+    let bundle = checked_bundle_within_reported(folder, NAMING_BUNDLE_WALK_BUDGET, &mut report)
+        .map_err(walk_refusal)?;
+    identity_for_asked(&bundle, &report, asked, STAGING_BUNDLE_WALK_BUDGET)
 }
 
-fn name_without_transport(folder: &Path, asked: &LabCid) -> Result<NamedFolder, BundleRefusal> {
-    let payload = bundle_cid(folder)?;
-    let payload_cid = parse_named_cid(&payload)?;
-    if payload_cid == *asked {
-        return Ok(NamedFolder::Payload(payload_cid));
+pub(crate) fn identity_for_asked(
+    bundle: &CheckedBundle,
+    report: &WalkReport,
+    asked: &LabCid,
+    limit: Budget,
+) -> Result<LabCid, BundleRefusal> {
+    let transport = crate::content::CONTENT_OBJECT_MANIFEST_PATH;
+    let transport_bytes = bundle.entry(transport);
+    let small = transport_bytes
+        .is_none_or(|bytes| bytes.len() as u64 <= crate::content::MAX_LOCAL_OBJECT_MANIFEST_BYTES);
+    let omit = transport_bytes.is_some() && small;
+    let payload_entries = report.entries.saturating_sub(usize::from(omit));
+    let payload_bytes = report.bytes.saturating_sub(match transport_bytes {
+        Some(bytes) if omit => bytes.len() as u64,
+        _ => 0,
+    });
+    let full_fits = report.entries <= limit.max_entries && report.bytes <= limit.max_total_bytes;
+    let payload_fits =
+        payload_entries <= limit.max_entries && payload_bytes <= limit.max_total_bytes;
+    if !full_fits && !payload_fits {
+        return Err(walk_over(report.entries, limit));
     }
-    if crate::content::component_publication_cid(folder)
-        .ok()
-        .is_some_and(|published| published == *asked)
+    let full = bundle.cid();
+    if full_fits && full == *asked {
+        return Ok(full);
+    }
+    let payload = if omit {
+        bundle
+            .cid_replacing(transport, None)
+            .map_err(walk_refusal)?
+    } else {
+        full
+    };
+    if payload_fits && payload == *asked {
+        return Ok(payload);
+    }
+    let staging = STAGING_BUNDLE_WALK_BUDGET;
+    if small
+        && payload_fits
+        && payload_entries <= staging.max_entries
+        && payload_bytes <= staging.max_total_bytes
+        && crate::content::publication_cid(bundle)? == *asked
     {
-        return Ok(NamedFolder::Payload(payload_cid));
+        return Ok(payload);
     }
-    Ok(NamedFolder::SameFolder)
-}
-
-fn name_folder_as_written(folder: &Path, asked: &LabCid) -> Result<LabCid, BundleRefusal> {
-    let full = bundle_cid(folder)?;
-    let full_cid = parse_named_cid(&full)?;
-    if full_cid == *asked {
-        return Ok(full_cid);
+    if !full_fits {
+        return Err(walk_over(report.entries, limit));
     }
     Err(BundleRefusal::CidMismatch {
         asked: asked.to_string(),
-        computed: full,
+        computed: full.to_string(),
     })
 }
 
-fn parse_named_cid(text: &str) -> Result<LabCid, BundleRefusal> {
-    text.parse::<LabCid>()
-        .map_err(|error: elastos_bundle_identity::Refusal| {
-            BundleRefusal::CidFormInvalid(error.to_string())
-        })
-}
-
-fn transport_manifest_path(folder: &Path) -> std::path::PathBuf {
-    folder.join(crate::content::CONTENT_OBJECT_MANIFEST_PATH)
-}
-
-fn take_transport_manifest(folder: &Path) -> Result<Option<Vec<u8>>, BundleRefusal> {
-    let path = transport_manifest_path(folder);
-    let meta = match fs::symlink_metadata(&path) {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(BundleRefusal::Store(error.to_string())),
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Ok(None);
-    }
-    let bytes = fs::read(&path).map_err(|error| BundleRefusal::Store(error.to_string()))?;
-    fs::remove_file(&path).map_err(|error| BundleRefusal::Store(error.to_string()))?;
-    Ok(Some(bytes))
-}
-
-fn restore_transport_manifest(folder: &Path, bytes: &[u8]) -> Result<(), BundleRefusal> {
-    fs::write(transport_manifest_path(folder), bytes)
-        .map_err(|error| BundleRefusal::Store(error.to_string()))
+fn walk_over(entries: usize, limit: Budget) -> BundleRefusal {
+    walk_refusal(elastos_bundle_identity::Refusal::OverBudget {
+        limit: if entries > limit.max_entries {
+            "entries"
+        } else {
+            "total bytes"
+        },
+        path: ".".into(),
+    })
 }
 
 /// Stage the bundle in `folder`, signed by the file at `signature`, into the
@@ -1083,7 +1084,8 @@ mod tests {
         // and new authority surfaces.
         // The CLI share regression fixture also computes the CID to sign.
         // That bounded walk is test setup, not a second walk at launch.
-        assert_eq!(walks, 10, "the walks the server makes");
+        // Publication naming walks once, with room for the transport file.
+        assert_eq!(walks, 11, "the walks the server makes");
         assert_eq!(of_a_start, 1, "the one walk under what is left");
         // The same budget binds all twenty-one calls: the bundle verifiers,
         // folder walks, artifact closure, legacy archive root and acquired
