@@ -21,6 +21,19 @@ fn main() {
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn joined_browser_vm_launch() {
+    // The gateway reads these before the parser and supervisor clear them.
+    for key in [
+        "ELASTOS_BROWSER_ENGINE_ADAPTER_CONFIG",
+        "ELASTOS_BROWSER_VM_ROOTFS",
+        "ELASTOS_BROWSER_VM_ROOTFS_MANIFEST",
+        "ELASTOS_BROWSER_VM_KERNEL",
+        "ELASTOS_BROWSER_VM_INITRD",
+        "ELASTOS_BROWSER_VM_INITRAMFS",
+        "ELASTOS_BROWSER_VM_STATE_DIR",
+        "ELASTOS_BROWSER_VM_BOOT_ARGS",
+    ] {
+        std::env::remove_var(key);
+    }
     let adapter = required_bin("ELASTOS_TEST_ADAPTER_BIN");
     let parser = required_bin("ELASTOS_TEST_VZ_PARSER");
     let supervisor = required_bin("ELASTOS_TEST_VZ_SUPERVISOR");

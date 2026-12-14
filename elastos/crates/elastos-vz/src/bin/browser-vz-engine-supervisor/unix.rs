@@ -2394,8 +2394,10 @@ fn remove_file_if_present(path: &Path) -> Result<(), String> {
 }
 
 // One boot file, kernel or initrd. A larger claim is refused before the hash
-// read, including the preflight pass that copies nothing.
-const MAX_BOOT_ARTIFACT_BYTES: u64 = 512 * 1024 * 1024;
+// read, including the preflight pass that copies nothing. This is the signed
+// image bound, so a file the release signer and the installer accept is
+// accepted here.
+const MAX_BOOT_ARTIFACT_BYTES: u64 = elastos_common::MAX_SIGNED_BROWSER_VM_FILE_BYTES;
 
 // Hash the same stream we copy so a replacement after preflight cannot reach the VM.
 fn check_boot_file(

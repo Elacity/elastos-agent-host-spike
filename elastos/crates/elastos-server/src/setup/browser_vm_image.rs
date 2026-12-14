@@ -21,7 +21,8 @@ const RECEIPT_HASH: &str = ".elastos-image-manifest-sha256";
 const SIGNED_IMAGE: &str = ".elastos-signed-image.json";
 const FILES: [&str; 4] = [RECEIPT, "rootfs.ext4", "vmlinux", "initrd"];
 // An exact stamped size bounds each disk-backed transfer independently of RAM.
-const MAX_ARCHIVE_SIZE: u64 = 64 * 1024 * 1024 * 1024;
+// The release signer and VZ launch use this same signed-image bound.
+const MAX_ARCHIVE_SIZE: u64 = elastos_common::MAX_SIGNED_BROWSER_VM_FILE_BYTES;
 const IO_CHUNK_SIZE: usize = 64 * 1024;
 const STAGING_PREFIX: &str = ".browser-image-stage-";
 // Each image-set directory owns its admission budget across releases/platforms.
@@ -1124,7 +1125,7 @@ fn install_archive_reader(
                     <= if name == RECEIPT {
                         1024 * 1024
                     } else {
-                        64 * 1024 * 1024 * 1024
+                        MAX_ARCHIVE_SIZE
                     },
             "Browser image archive file size is outside the package bound"
         );

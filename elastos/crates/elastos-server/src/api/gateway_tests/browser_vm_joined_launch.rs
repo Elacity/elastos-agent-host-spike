@@ -229,6 +229,19 @@ fn file_sha(path: &std::path::Path) -> String {
     hex::encode(sha2::Sha256::digest(std::fs::read(path).unwrap()))
 }
 
+fn recorded_operations(calls: &[Value]) -> String {
+    let mut counts = std::collections::BTreeMap::<&str, usize>::new();
+    for call in calls {
+        let name = call.get("op").and_then(Value::as_str).unwrap_or("unknown");
+        *counts.entry(name).or_default() += 1;
+    }
+    counts
+        .into_iter()
+        .map(|(name, count)| format!("{name} {count}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn write_adapter_config(data: &std::path::Path) {
     std::fs::create_dir_all(data.join("config")).unwrap();
     std::fs::write(
@@ -595,7 +608,7 @@ async fn joined_gateway_launch_requests_async() -> super::GatewayState {
         "guarantee_level": "mechanism_microvm"
     }))
     .unwrap();
-    let opened = super::gateway_browser::execute_browser_open(
+    let _opened = super::gateway_browser::execute_browser_open(
         &state,
         authority.home_launch_context(),
         authority,
@@ -611,7 +624,7 @@ async fn joined_gateway_launch_requests_async() -> super::GatewayState {
         .filter(|call| call["op"] == "launch")
         .cloned()
         .collect();
-    assert_eq!(launches.len(), 2, "local open {opened:?}\ncalls {calls:?}");
+    assert_eq!(launches.len(), 2, "{}", recorded_operations(&calls));
     let kernel = file_sha(&data.join("bin/vmlinux"));
     let initrd = file_sha(&data.join("bin/initrd"));
     for launch in &launches {
@@ -631,4 +644,24 @@ async fn joined_gateway_launch_requests_async() -> super::GatewayState {
     )
     .unwrap();
     state
+}
+
+#[cfg(test)]
+mod operation_report {
+    use super::recorded_operations;
+    use serde_json::json;
+
+    #[test]
+    fn capture_report_names_operations_and_counts() {
+        let secret = "disposable-transport-credential";
+        let calls = vec![
+            json!({"op": "status", "transport_secret": secret}),
+            json!({"op": "launch", "transport_authority": {"credential": secret}}),
+            json!({"op": "launch"}),
+        ];
+        let report = recorded_operations(&calls);
+        assert_eq!(report, "launch 2, status 1");
+        assert!(!report.contains(secret));
+        assert!(!report.contains("transport"));
+    }
 }

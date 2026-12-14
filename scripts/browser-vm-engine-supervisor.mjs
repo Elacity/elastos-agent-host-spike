@@ -120,7 +120,7 @@ function validateAbsolutePath(value, label) {
   }
 }
 
-export function validateLaunchRequest(request) {
+function validateLaunchRequest(request) {
   if (request.schema !== "elastos.browser.engine.launch-request/v1") {
     fail("unsupported browser engine launch request schema");
   }
@@ -996,7 +996,7 @@ function validateSupervisorResult(result, request) {
   );
 }
 
-export function vmControlOpenRequest(request, platform) {
+function vmControlOpenRequest(request, platform) {
   return {
     schema: "elastos.browser.vm-engine.open/v1",
     launch_request: request,

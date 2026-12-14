@@ -1578,7 +1578,7 @@ function readJsonBody(req, maxBytes = 1024 * 1024) {
   });
 }
 
-export function vmLauncherRequest(body) {
+function vmLauncherRequest(body) {
   return {
     ...body,
     control_plane: {
@@ -1588,7 +1588,7 @@ export function vmLauncherRequest(body) {
   };
 }
 
-export function validateVmOpenRequest(body) {
+function validateVmOpenRequest(body) {
   if (body.schema !== "elastos.browser.vm-engine.open/v1") {
     throw new Error("unsupported Browser VM open request schema");
   }
