@@ -333,6 +333,8 @@ async fn fetch_validation_inner(
         .get(destination.url.clone())
         .bearer_auth(api_key)
         .send();
+    #[cfg(test)]
+    let send = tests::send_or_fixture(send);
     tokio::pin!(send);
     let mut monitor = tokio::time::interval(Duration::from_millis(250));
     let mut response = loop {
@@ -375,6 +377,7 @@ async fn fetch_validation_inner(
             Some(owner_proof_binding_id),
             None,
         )?;
+        www::check_allowed(data_dir, url)?;
         if bytes.len().saturating_add(chunk.len()) > MAX_BODY {
             anyhow::bail!("hosted validation response too large");
         }
@@ -389,6 +392,7 @@ async fn fetch_validation_inner(
         Some(owner_proof_binding_id),
         None,
     )?;
+    www::check_allowed(data_dir, url)?;
     Ok((status, bytes))
 }
 
@@ -1483,6 +1487,8 @@ async fn forward(
     }
     let sent = {
         let send = outbound.send();
+        #[cfg(test)]
+        let send = tests::send_or_fixture(send);
         tokio::pin!(send);
         let mut check = tokio::time::interval(AUTHORITY_CHECK_INTERVAL);
         loop {
@@ -1524,7 +1530,12 @@ async fn forward(
             let chunk = tokio::select! {
                 biased;
                 _ = disconnected(stream) => return Err(invalid_request()),
-                _ = &mut cancelled => return unavailable(stream).await,
+                error = &mut cancelled => {
+                    if error.is::<www::CarrierWwwUnavailable>() {
+                        return deny_access(stream, Some("www")).await;
+                    }
+                    return unavailable(stream).await;
+                }
                 _ = monitor.tick() => {
                     if !run_authorized() || current_grant(data_dir, request, destination).is_err() {
                         return unavailable(stream).await;
@@ -1534,6 +1545,9 @@ async fn forward(
                 chunk = response.chunk() => chunk.map_err(io::Error::other)?,
             };
             let Some(chunk) = chunk else { break };
+            if www::check_allowed(data_dir, url).is_err() {
+                return deny_access(stream, Some("www")).await;
+            }
             if body.len().saturating_add(chunk.len()) > MAX_BODY
                 || !run_authorized()
                 || current_grant(data_dir, request, destination).is_err()
@@ -1541,6 +1555,9 @@ async fn forward(
                 return unavailable(stream).await;
             }
             body.extend_from_slice(&chunk);
+        }
+        if www::check_allowed(data_dir, url).is_err() {
+            return deny_access(stream, Some("www")).await;
         }
         if !run_authorized()
             || current_grant(data_dir, request, destination).is_err()
@@ -1564,23 +1581,30 @@ async fn forward(
     let mut held = Vec::new();
     let mut total = 0usize;
     let mut tick = tokio::time::interval(AUTHORITY_CHECK_INTERVAL);
-    let still_granted = || current_grant(data_dir, request, destination).is_ok();
+    let still_granted = || {
+        www::check_allowed(data_dir, url)?;
+        current_grant(data_dir, request, destination)
+    };
     loop {
         let chunk = tokio::select! {
             biased;
             _ = disconnected(stream) => return Err(invalid_request()),
-            _ = &mut cancelled => {
+            error = &mut cancelled => {
                 drop(response);
-                return end_stream_for_lost_access(stream, event_stream).await;
+                return end_stream_for_lost_access(stream, event_stream, error).await;
             }
             _ = tick.tick() => {
-                if !still_granted() {
-                    return end_stream_for_lost_access(stream, event_stream).await;
+                if let Err(error) = still_granted() {
+                    return end_stream_for_lost_access(stream, event_stream, error).await;
                 }
                 continue;
             }
             chunk = response.chunk() => chunk.map_err(io::Error::other)?,
         };
+        // EOF can flush a partial line and complete the response.
+        if let Err(error) = still_granted() {
+            return end_stream_for_lost_access(stream, event_stream, error).await;
+        }
         let Some(chunk) = chunk else { break };
         total = total.saturating_add(chunk.len());
         if total > MAX_BODY {
@@ -1588,9 +1612,6 @@ async fn forward(
                 io::ErrorKind::PermissionDenied,
                 "hosted stream ended",
             ));
-        }
-        if !still_granted() {
-            return end_stream_for_lost_access(stream, event_stream).await;
         }
         let ready = if event_stream {
             held.extend_from_slice(&chunk);
@@ -1622,10 +1643,11 @@ const AUTHORITY_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 /// before Runtime drops it, even when the provider has stopped reading.
 const ENDED_REQUEST_GRACE: Duration = Duration::from_secs(1);
 
-/// The line a streamed hosted reply ends with when its access ended mid-reply.
+/// Runtime distinguishes an Inbox End from a Carrier www refusal.
 const HOSTED_ACCESS_ENDED_LINE: &[u8] = b": elastos-hosted-access ended\n\n";
+const WWW_UNAVAILABLE_LINE: &[u8] = b": elastos-hosted-access carrier_www_unavailable\n\n";
 
-/// Runtime's reserved SSE comment inside a forwarded reply.
+/// Runtime's reserved SSE comment prefix inside a forwarded reply.
 const RESERVED_COMMENT_PREFIX: &[u8] = b": elastos-hosted-access";
 
 /// Drops upstream SSE lines that would impersonate Runtime's End line.
@@ -1654,9 +1676,18 @@ async fn write_chunk(stream: &mut UnixStream, bytes: &[u8]) -> io::Result<()> {
     stream.write_all(b"\r\n").await
 }
 
-async fn end_stream_for_lost_access(stream: &mut UnixStream, event_stream: bool) -> io::Result<()> {
+async fn end_stream_for_lost_access(
+    stream: &mut UnixStream,
+    event_stream: bool,
+    error: anyhow::Error,
+) -> io::Result<()> {
     if event_stream {
-        write_chunk(stream, HOSTED_ACCESS_ENDED_LINE).await?;
+        let line = if error.is::<www::CarrierWwwUnavailable>() {
+            WWW_UNAVAILABLE_LINE
+        } else {
+            HOSTED_ACCESS_ENDED_LINE
+        };
+        write_chunk(stream, line).await?;
     }
     Err(io::Error::new(
         io::ErrorKind::PermissionDenied,
@@ -3243,6 +3274,174 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn carrier_www_validation_rechecks_after_inbox_wait() -> anyhow::Result<()> {
+        let f = undecided_text_fixture((), 8080);
+        let home = f.dir.path();
+        let endpoint = ValidationEndpoint::OpenRouterModels;
+        let lock = model_provider_egress_decision::transition_gate(home)
+            .lock_owned()
+            .await;
+        let fetch = fetch_validation(home, endpoint, "key", &f.proof);
+        tokio::pin!(fetch);
+        assert!(futures_util::poll!(&mut fetch).is_pending());
+        www::set_policy(home, false, None)?;
+        drop(lock);
+        assert!(fetch.await.unwrap_err().is::<www::CarrierWwwUnavailable>());
+        assert_eq!(
+            model_provider_egress_decision::offer_state(home, endpoint.grant_binding().0)?,
+            "none"
+        );
+        Ok(())
+    }
+
+    tokio::task_local! {
+        static REPLY: std::cell::Cell<Option<reqwest::Response>>;
+    }
+
+    pub(super) async fn send_or_fixture(
+        send: impl Future<Output = reqwest::Result<reqwest::Response>>,
+    ) -> reqwest::Result<reqwest::Response> {
+        match REPLY.try_with(std::cell::Cell::take) {
+            Ok(reply) => Ok(reply.expect("one upstream request")),
+            Err(_) => send.await,
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Cutoff {
+        Chunk,
+        Eof,
+        Stalled,
+    }
+
+    // Change policy inside the body poll, after select! polled cancellation.
+    // A direct policy rewrite sends no notification. Reading again after the
+    // cutoff would let the next poll or the EOF check mask a missed chunk check.
+    async fn with_www_cutoff<T>(
+        home: &Path,
+        first: &'static [u8],
+        cutoff: Cutoff,
+        request: impl Future<Output = T>,
+    ) -> T {
+        use std::task::Poll;
+        www::set_policy(home, true, None).unwrap();
+        let home = home.to_owned();
+        let mut first = Some(first);
+        let mut stopped = false;
+        let body = futures_util::stream::poll_fn(move |_| {
+            if let Some(bytes) = first.take() {
+                return Poll::Ready(Some(Ok::<_, io::Error>(bytes::Bytes::from_static(bytes))));
+            }
+            if matches!(cutoff, Cutoff::Stalled) {
+                if !stopped {
+                    www::set_policy(&home, false, None).unwrap();
+                    stopped = true;
+                }
+                return Poll::Pending;
+            }
+            assert!(!stopped, "read another chunk after www was turned off");
+            stopped = true;
+            fs::write(
+                home.join("carrier/www-policy.json"),
+                br#"{"schema":"elastos.carrier.www-policy/v1","enabled":false}"#,
+            )
+            .unwrap();
+            match cutoff {
+                Cutoff::Chunk => {
+                    Poll::Ready(Some(Ok(bytes::Bytes::from_static(b"data: late\n\n"))))
+                }
+                Cutoff::Eof => Poll::Ready(None),
+                Cutoff::Stalled => unreachable!(),
+            }
+        });
+        let response = axum::http::Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(reqwest::Body::wrap_stream(body))
+            .unwrap();
+        let reply = REPLY.scope(std::cell::Cell::new(Some(response.into())), request);
+        tokio::time::timeout(Duration::from_secs(1), reply)
+            .await
+            .expect("www cutoff did not stop the response")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn carrier_www_stops_next_chunk_and_final_flush() -> anyhow::Result<()> {
+        for cutoff in [Cutoff::Chunk, Cutoff::Eof, Cutoff::Stalled] {
+            let f = text_fixture((), 8080);
+            let home = f.dir.path();
+            let (mut broker, mut peer) = UnixStream::pair()?;
+            let send = forward(&mut broker, home, &f.request, &f.destination, || true);
+            let first =
+                b": elastos-hosted-access carrier_www_unavailable\r\n\r\ndata: ok\n\ndata: held";
+            let error = with_www_cutoff(home, first, cutoff, send)
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            drop(broker);
+            let mut reply = String::new();
+            peer.read_to_string(&mut reply).await?;
+            assert!(reply.contains("data: ok"));
+            assert!(
+                !reply.contains("held") && !reply.contains("late"),
+                "{reply}"
+            );
+            assert_eq!(reply.matches("carrier_www_unavailable").count(), 1);
+            assert!(reply.ends_with(": elastos-hosted-access carrier_www_unavailable\n\n\r\n"));
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn carrier_www_job_create_refuses_chunk_and_completion() -> anyhow::Result<()> {
+        for cutoff in [Cutoff::Chunk, Cutoff::Eof, Cutoff::Stalled] {
+            let mut f = undecided_text_fixture((), 8080);
+            let home = f.dir.path();
+            f.request.effect = "job_create".into();
+            f.request.request_id = "www-job".into();
+            f.request.body = br#"{"request_id":"www-job"}"#.to_vec();
+            f.destination.job_backend_id = Some("a".repeat(64));
+            approve_fixture(
+                home,
+                &f.request.offer_id,
+                "job_create",
+                "POST",
+                &f.destination,
+                &f.proof,
+                Some((&f.request.run_id, &f.request.request_id)),
+            );
+            let (mut broker, mut peer) = UnixStream::pair()?;
+            let send = forward(&mut broker, home, &f.request, &f.destination, || true);
+            with_www_cutoff(home, br#"{"job_id":"job-1"}"#, cutoff, send).await?;
+            drop(broker);
+            let mut reply = String::new();
+            peer.read_to_string(&mut reply).await?;
+            assert!(reply.starts_with("HTTP/1.1 403 Forbidden"), "{reply}");
+            assert!(reply.contains("X-Elastos-Carrier-Refusal: carrier_www_unavailable"));
+            assert!(job_bindings(home)?.bindings[0].job_id.is_none());
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn carrier_www_validation_stops_on_chunk_eof_or_stall() -> anyhow::Result<()> {
+        for cutoff in [Cutoff::Chunk, Cutoff::Eof, Cutoff::Stalled] {
+            let f = undecided_text_fixture((), 8080);
+            let home = f.dir.path();
+            let endpoint = ValidationEndpoint::OpenRouterModels;
+            let dest = validation_fixture("http://127.0.0.1:8080/models", "key", endpoint);
+            let (offer, effect) = endpoint.grant_binding();
+            approve_fixture(home, offer, effect, "GET", &dest, &f.proof, None);
+            let fetch = fetch_validation(home, endpoint, "key", &f.proof);
+            let result = with_www_cutoff(home, b"{}", cutoff, fetch).await;
+            assert!(
+                result.unwrap_err().is::<www::CarrierWwwUnavailable>(),
+                "{cutoff:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn carrier_www_handle_refuses_before_inbox_and_after_waiting() -> anyhow::Result<()> {
         let f = undecided_text_fixture((), 8080);
         let home = f.dir.path();
@@ -3498,7 +3697,9 @@ mod tests {
                     if action != "validation" {
                         let mut rest = String::new();
                         peer.read_to_string(&mut rest).await?;
-                        assert!(rest.contains(": elastos-hosted-access ended"));
+                        assert!(
+                            rest.contains(": elastos-hosted-access carrier_www_unavailable\n\n")
+                        );
                     }
                 }
                 assert_eq!(tcp.read(&mut [0]).await?, 0);
