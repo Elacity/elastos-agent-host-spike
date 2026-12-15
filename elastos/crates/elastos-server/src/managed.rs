@@ -6,6 +6,8 @@ use std::num::NonZeroU64;
 
 #[cfg(unix)]
 pub mod credentials;
+#[cfg(unix)]
+pub mod enrollment;
 pub mod services;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
