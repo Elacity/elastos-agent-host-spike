@@ -3946,11 +3946,8 @@ fn verify_service_identity(
     root: &std::path::Path,
     identity: &AdmittedIdentity,
 ) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        elastos_identity::store::load_optional_existing_did(root)?.as_deref()
-            == Some(identity.did()),
-        "Services identity changed"
-    );
+    let (_, did) = elastos_identity::load_existing_did(root)?;
+    anyhow::ensure!(did == identity.did(), "Services identity changed");
     Ok(())
 }
 
