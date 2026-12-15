@@ -2,12 +2,13 @@
 
 use agent_conformance::build::repository;
 use agent_conformance::harness::ThrowawayHome;
-use agent_conformance::runtime::localhost_provider_under_test;
+use agent_conformance::runtime::{localhost_provider_under_test, runtime_under_test};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::error::Error;
 use std::fs::{self, File};
 use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -44,13 +45,10 @@ pub fn admit_operator_platform() -> &'static str {
     }
 }
 
-/// Prepare a fresh Home only. Exclusive creation refuses existing destinations,
-/// including symlinks, before a copy or manifest write can follow them.
-pub fn write_operator_home(
-    home: &ThrowawayHome,
-    runtime: &Path,
-) -> Result<PathBuf, Box<dyn Error>> {
-    home.guard(home.home(), home.data())?;
+/// Return the exact Runtime and provider paths used to sign this fresh Home.
+/// Exclusive creation refuses existing destinations, including symlinks.
+pub fn write_operator_home(home: &ThrowawayHome) -> Result<(PathBuf, PathBuf), Box<dyn Error>> {
+    let runtime = runtime_under_test()?.operator_executable(home)?;
     let provider = localhost_provider_under_test()?;
     let bytes = fs::read(&provider.binary)?;
     let installed = home.data().join("bin/localhost-provider");
@@ -69,7 +67,7 @@ pub fn write_operator_home(
         .arg("sign-install")
         .arg(home.home())
         .arg(home.data())
-        .arg(runtime)
+        .arg(&runtime)
         .output()?;
     if !signing.status.success() {
         return Err(format!(
@@ -78,7 +76,7 @@ pub fn write_operator_home(
         )
         .into());
     }
-    Ok(installed)
+    Ok((runtime, installed))
 }
 
 /// Copy one repository entry and stamp the installed bytes and claimed hash.
@@ -102,7 +100,9 @@ pub fn write_component_home(
         return Err(format!("repository {component} platform must be an object").into());
     }
 
-    fs::create_dir(home.data().join("bin"))?;
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(home.data().join("bin"))?;
     let mut copy = File::create_new(installed)?;
     copy.write_all(bytes)?;
     #[cfg(unix)]
@@ -115,7 +115,11 @@ pub fn write_component_home(
     info["install_path"] = json!(format!("bin/{component}"));
     let manifest = json!({"external": {component: entry}, "profiles": {}});
     serde_json::to_writer_pretty(
-        File::create_new(home.data().join("components.json"))?,
+        File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(home.data().join("components.json"))?,
         &manifest,
     )?;
     Ok(())

@@ -114,7 +114,7 @@ pub(crate) async fn forward_hosted_text_for_test(
         extra: serde_json::json!({
             "offers": [],
             "journal_dir": journal,
-            "runtime_provider_authority": probe_authority(),
+            "runtime_provider_authority": super::probe_authority(),
         }),
         ..Default::default()
     };
@@ -204,15 +204,6 @@ pub(crate) async fn forward_hosted_text_for_test(
     Ok(reply)
 }
 
-fn probe_authority() -> serde_json::Value {
-    let manifest: serde_json::Value = serde_json::from_str(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../../capsules/model-provider/capsule.json"
-    )))
-    .unwrap();
-    manifest["authority"].clone()
-}
-
 #[tokio::test]
 async fn s3_h_hosted_literal_listener_registry_and_refresh_forward() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -222,7 +213,7 @@ async fn s3_h_hosted_literal_listener_registry_and_refresh_forward() {
     let checked = crate::test_support::fixture_executable(&binary);
     let config = ProviderConfig {
         base_path: base.to_string_lossy().into_owned(),
-        extra: serde_json::json!({"offers": [], "journal_dir": base.join("providers/model-provider/journal"), "runtime_provider_authority": probe_authority()}),
+        extra: serde_json::json!({"offers": [], "journal_dir": base.join("providers/model-provider/journal"), "runtime_provider_authority": super::probe_authority()}),
         ..Default::default()
     };
     let (bridge, sockets, vacant, mut config, listener) =

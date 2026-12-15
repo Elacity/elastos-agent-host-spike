@@ -106,6 +106,62 @@ async fn gateway_home_frame_press_requires_home_authority_and_a_managed_runtime(
     }
 }
 
+#[tokio::test]
+async fn gateway_home_frame_submit_requires_home_authority_and_a_managed_runtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    let app = gateway_router(test_state(dir.path()));
+    for (token, expected) in [
+        ("invalid", StatusCode::FORBIDDEN),
+        (owner.home_token.as_str(), StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                test_browser_request("localhost:61180", "http://localhost:61180")
+                    .method("POST")
+                    .uri("/api/apps/home/frame/submit")
+                    .header("x-elastos-home-token", token)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"app":"notes","revision":1,"action":"save","text":"hello"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+    }
+}
+
+#[tokio::test]
+async fn gateway_home_frame_change_requires_home_authority_and_a_managed_runtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    let app = gateway_router(test_state(dir.path()));
+    for (token, expected) in [
+        ("invalid", StatusCode::FORBIDDEN),
+        (owner.home_token.as_str(), StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                test_browser_request("localhost:61180", "http://localhost:61180")
+                    .method("POST")
+                    .uri("/api/apps/home/frame/change")
+                    .header("x-elastos-home-token", token)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"app":"notes","revision":1,"action":"save","value":true}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+    }
+}
+
 async fn frame_press_guest() -> (
     Arc<elastos_compute::providers::ComponentProvider>,
     elastos_compute::CapsuleHandle,
@@ -126,13 +182,16 @@ async fn frame_press_guest() -> (
 }
 
 #[tokio::test]
-async fn gateway_home_resident_press_delivers_only_the_current_owners_enabled_action() {
-    use elastos_compute::{providers::bus2_ui::Block, ComputeProvider};
+async fn gateway_home_resident_inputs_deliver_only_the_current_owners_enabled_actions() {
+    use elastos_compute::{
+        providers::bus2_ui::{Block, Choice},
+        ComputeProvider,
+    };
     use elastos_runtime::session::{SessionRegistry, SessionType};
 
     let dir = tempfile::tempdir().unwrap();
     let (provider, handle) = frame_press_guest().await;
-    let mut events = provider.testing_observe_presses(&handle.id).await;
+    let mut events = provider.testing_observe_inputs(&handle.id).await;
     provider
         .testing_hold_grant(&handle.id, "expiring", "localhost://photo", "read")
         .await;
@@ -149,11 +208,47 @@ async fn gateway_home_resident_press_delivers_only_the_current_owners_enabled_ac
                 grant: None,
                 disabled: false,
             },
+            Block::Composer {
+                action: "send".into(),
+                spans: Vec::new(),
+                grant: None,
+                disabled: false,
+            },
+            Block::Composer {
+                action: "send-expired".into(),
+                spans: Vec::new(),
+                grant: Some("expiring".into()),
+                disabled: false,
+            },
             Block::Button {
                 action: "expire".into(),
                 spans: Vec::new(),
                 grant: Some("expiring".into()),
                 disabled: false,
+            },
+            Block::Choice {
+                action: "alerts".into(),
+                spans: Vec::new(),
+                grant: None,
+                disabled: false,
+                state: Choice::Toggle(true),
+            },
+            Block::Choice {
+                action: "mode".into(),
+                spans: Vec::new(),
+                grant: None,
+                disabled: false,
+                state: Choice::Select {
+                    options: vec!["quiet".into(), "loud".into()],
+                    selected: "quiet".into(),
+                },
+            },
+            Block::Choice {
+                action: "choice-expired".into(),
+                spans: Vec::new(),
+                grant: Some("expiring".into()),
+                disabled: false,
+                state: Choice::Toggle(false),
             },
         ],
     );
@@ -264,10 +359,241 @@ async fn gateway_home_resident_press_delivers_only_the_current_owners_enabled_ac
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(3), events.recv())
             .await
-            .unwrap()
-            .as_deref(),
-        Some("save")
+            .unwrap(),
+        Some(("save".into(), None))
     );
+    let text = "é".repeat(500); // exactly 1000 UTF-8 bytes
+    let oversized = format!("{text}!");
+    let payload = |revision, action: &str, value: &str| {
+        json!({"app":handle.id.as_str(),"revision":revision,"action":action,"text":value})
+            .to_string()
+            .into_bytes()
+    };
+    let mut invalid = payload(revision, "send", "x");
+    let offset = invalid.iter().rposition(|byte| *byte == b'x').unwrap();
+    invalid[offset] = 0xff;
+    for (token, body, status, why) in [
+        (
+            "unknown",
+            payload(revision, "send", &text),
+            StatusCode::UNAUTHORIZED,
+            "no session",
+        ),
+        (
+            guest.token.as_str(),
+            payload(revision, "send", &text),
+            StatusCode::FORBIDDEN,
+            "guest session",
+        ),
+        (
+            owner.token.as_str(),
+            invalid,
+            StatusCode::BAD_REQUEST,
+            "invalid UTF-8",
+        ),
+        (
+            owner.token.as_str(),
+            payload(revision, "send", &oversized),
+            StatusCode::CONFLICT,
+            "text exceeds 1000 UTF-8 bytes",
+        ),
+        (
+            owner.token.as_str(),
+            payload(revision, "save", &text),
+            StatusCode::CONFLICT,
+            "the frame does not declare this action",
+        ),
+        (
+            owner.token.as_str(),
+            payload(revision + 1, "send", &text),
+            StatusCode::CONFLICT,
+            "the frame revision is stale",
+        ),
+        (
+            other.token.as_str(),
+            payload(revision, "send", &text),
+            StatusCode::CONFLICT,
+            "the frame belongs to another principal",
+        ),
+        (
+            owner.token.as_str(),
+            payload(revision, "send-expired", &text),
+            StatusCode::CONFLICT,
+            "the composer grant has expired",
+        ),
+        (
+            owner.token.as_str(),
+            payload(revision, "send", &text),
+            StatusCode::OK,
+            r#"{"submitted":true}"#,
+        ),
+        (
+            owner.token.as_str(),
+            payload(revision, "send", "another value"),
+            StatusCode::CONFLICT,
+            "the composer already submitted",
+        ),
+    ] {
+        let answer = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/residents/frame/submit")
+                    .header(AUTHORIZATION, format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(answer.status(), status, "{why}");
+        let answer = axum::body::to_bytes(answer.into_body(), 256).await.unwrap();
+        assert_eq!(answer.as_ref(), why.as_bytes());
+    }
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), events.recv())
+            .await
+            .unwrap(),
+        Some(("send".into(), Some(json!(text))))
+    );
+    for (token, revision, action, value, status, why) in [
+        (
+            "unknown",
+            revision,
+            "alerts",
+            json!(false),
+            StatusCode::UNAUTHORIZED,
+            "no session",
+        ),
+        (
+            guest.token.as_str(),
+            revision,
+            "alerts",
+            json!(false),
+            StatusCode::FORBIDDEN,
+            "guest session",
+        ),
+        (
+            other.token.as_str(),
+            revision,
+            "alerts",
+            json!(false),
+            StatusCode::CONFLICT,
+            "the frame belongs to another principal",
+        ),
+        (
+            owner.token.as_str(),
+            revision + 1,
+            "alerts",
+            json!(false),
+            StatusCode::CONFLICT,
+            "the frame revision is stale",
+        ),
+        (
+            owner.token.as_str(),
+            revision,
+            "save",
+            json!(false),
+            StatusCode::CONFLICT,
+            "the frame does not declare this action",
+        ),
+        (
+            owner.token.as_str(),
+            revision,
+            "missing",
+            json!(false),
+            StatusCode::CONFLICT,
+            "the frame does not declare this action",
+        ),
+        (
+            owner.token.as_str(),
+            revision,
+            "alerts",
+            json!("false"),
+            StatusCode::CONFLICT,
+            "a toggle value must be a boolean",
+        ),
+        (
+            owner.token.as_str(),
+            revision,
+            "mode",
+            json!("unknown"),
+            StatusCode::CONFLICT,
+            "the select does not declare this option",
+        ),
+        (
+            owner.token.as_str(),
+            revision,
+            "choice-expired",
+            json!(true),
+            StatusCode::CONFLICT,
+            "the choice grant has expired",
+        ),
+        (
+            owner.token.as_str(),
+            revision,
+            "alerts",
+            json!(false),
+            StatusCode::OK,
+            r#"{"changed":true}"#,
+        ),
+        (
+            owner.token.as_str(),
+            revision,
+            "mode",
+            json!("loud"),
+            StatusCode::OK,
+            r#"{"changed":true}"#,
+        ),
+        (
+            owner.token.as_str(),
+            revision,
+            "alerts",
+            json!(false),
+            StatusCode::CONFLICT,
+            "the choice already changed",
+        ),
+        (
+            owner.token.as_str(),
+            revision,
+            "mode",
+            json!("loud"),
+            StatusCode::CONFLICT,
+            "the choice already changed",
+        ),
+    ] {
+        let answer = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/residents/frame/change")
+                    .header(AUTHORIZATION, format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "app": handle.id.as_str(), "revision": revision,
+                            "action": action, "value": value,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(answer.status(), status, "{action}: {why}");
+        let answer = axum::body::to_bytes(answer.into_body(), 256).await.unwrap();
+        assert_eq!(answer.as_ref(), why.as_bytes());
+    }
+    for (action, value) in [("alerts", json!(false)), ("mode", json!("loud"))] {
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), events.recv())
+                .await
+                .unwrap(),
+            Some((action.into(), Some(value))),
+        );
+    }
     ComputeProvider::stop(provider.as_ref(), &handle)
         .await
         .unwrap();
@@ -276,7 +602,7 @@ async fn gateway_home_resident_press_delivers_only_the_current_owners_enabled_ac
             .await
             .unwrap(),
         None,
-        "only the accepted press reached the guest stream"
+        "only the accepted press and typed submit reached the guest stream"
     );
 }
 
@@ -306,7 +632,7 @@ async fn home_frame_comes_from_the_managed_runtime() {
     provider
         .testing_hold_grant(&handle.id, "grant-expiring", "localhost://photo", "read")
         .await;
-    let mut events = provider.testing_observe_presses(&handle.id).await;
+    let mut events = provider.testing_observe_inputs(&handle.id).await;
     ComputeProvider::start(provider.as_ref(), &handle)
         .await
         .unwrap();
@@ -328,6 +654,12 @@ async fn home_frame_comes_from_the_managed_runtime() {
                 action: "expire".into(),
                 spans: Vec::new(),
                 grant: Some("grant-expiring".into()),
+                disabled: false,
+            },
+            elastos_compute::providers::bus2_ui::Block::Composer {
+                action: "send".into(),
+                spans: Vec::new(),
+                grant: None,
                 disabled: false,
             },
         ],
@@ -377,9 +709,8 @@ async fn home_frame_comes_from_the_managed_runtime() {
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(3), events.recv())
             .await
-            .unwrap()
-            .as_deref(),
-        Some("save")
+            .unwrap(),
+        Some(("save".into(), None))
     );
     provider
         .testing_expire_grant(&handle.id, "grant-expiring")
@@ -419,6 +750,27 @@ async fn home_frame_comes_from_the_managed_runtime() {
         let body = axum::body::to_bytes(answer.into_body(), 256).await.unwrap();
         assert_eq!(body.as_ref(), why.as_bytes());
     }
+    assert_eq!(owner_frame["nodes"][4]["kind"], "composer");
+    let submit = test_browser_request("localhost:61180", "http://localhost:61180")
+        .method("POST")
+        .uri("/api/apps/home/frame/submit")
+        .header("x-elastos-home-token", &owner.home_token)
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({ "app": app_id, "revision": revision, "action": "send", "text": "draft ✓" })
+                .to_string(),
+        ))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(submit).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), events.recv())
+            .await
+            .unwrap(),
+        Some(("send".into(), Some("draft ✓".into())))
+    );
     fn no_grant(value: &serde_json::Value) {
         match value {
             serde_json::Value::Array(items) => {
@@ -615,7 +967,7 @@ async fn home_frame_comes_from_the_managed_runtime() {
             .await
             .expect("the guest stream closed"),
         None,
-        "only one press reached the guest stream"
+        "only one press and one text submit reached the guest stream"
     );
     let (_, stopped) = frame_body(&app, &owner.home_token, &app_query).await;
     assert_eq!(
@@ -1910,7 +2262,14 @@ async fn a_frame_poll_that_gets_401_attaches_once_more() {
 async fn a_thousand_frame_polls_keep_one_shell_and_a_restart_mints_once() {
     let _frame_shells = FRAME_SHELL_TEST_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
-    let owner = passkey_authority(dir.path());
+    // Parallel sign-out tests evict the default principal from the process-wide
+    // frame cache even when their Home data lives in a different directory.
+    let owner = passkey_authority_with_name_role_credential(
+        dir.path(),
+        None,
+        crate::auth::RuntimePrincipalRole::Admin,
+        "thousand-frame-polls",
+    );
     let storage = elastos_storage::providers::LocalFSProvider::new(dir.path().join("storage"));
     let runtime = Arc::new(crate::runtime::Runtime::with_providers_and_component(
         Arc::new(storage.await.unwrap()),

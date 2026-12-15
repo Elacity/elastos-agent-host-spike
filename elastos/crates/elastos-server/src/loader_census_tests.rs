@@ -148,6 +148,7 @@ fn rows() -> Vec<Row> {
             "B3 S10",
             0,
         ),
+        // Keep the former direct launch at zero after the wrapper was removed.
         row(
             "elastos-runtime/src/provider/bridge.rs",
             "spawn_confined_model_with_engine_bundle",
@@ -558,7 +559,7 @@ fn rows() -> Vec<Row> {
             "start",
             "command",
             "host process",
-            "none",
+            "checksum",
             "P2-8",
             1,
         ),
@@ -567,7 +568,7 @@ fn rows() -> Vec<Row> {
             "start",
             "spawn()",
             "host process",
-            "none",
+            "checksum",
             "P2-8",
             1,
         ),
@@ -683,6 +684,15 @@ fn rows() -> Vec<Row> {
             "elastos-server/src/runtime.rs",
             "start_by_bundle",
             "component.load_admitted_sealed",
+            "WASM component",
+            "CID+DID+closure",
+            "P2-8",
+            1,
+        ),
+        row(
+            "elastos-server/src/runtime.rs",
+            "start_resident_by_bundle_observed",
+            "component.load_admitted",
             "WASM component",
             "CID+DID+closure",
             "P2-8",
@@ -2032,7 +2042,7 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
     };
     let binds = binds();
     let closure = binds.iter().filter(|bind| is_closure(bind)).count();
-    assert_eq!(closure, 27, "a closure row was added or dropped");
+    assert_eq!(closure, 28, "a closure row was added or dropped");
     let closure_calls: BTreeSet<_> = binds
         .iter()
         .filter(|bind| is_closure(bind))
@@ -2040,7 +2050,7 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
         .collect();
     assert_eq!(
         closure_calls.len(),
-        27,
+        28,
         "a closure bind dropped its call key: {closure_calls:?}"
     );
     assert_eq!(
@@ -2101,7 +2111,7 @@ fn each_bound_needle_stripped_from_a_copy_makes_the_binder_refuse() {
     let binds = binds();
     assert_eq!(
         binds.len(),
-        42,
+        43,
         "a bound row or needle was added or dropped"
     );
     for bind in &binds {
