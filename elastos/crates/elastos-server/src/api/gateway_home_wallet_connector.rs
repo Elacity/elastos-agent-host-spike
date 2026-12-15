@@ -445,6 +445,7 @@ pub(super) async fn home_wallet_connector_approval_handoff<const CHECK: bool>(
             _ => StatusCode::CONFLICT.into_response(),
         };
     }
+    let mut bridge = state.browser_internet.bridge.lock().await;
     match approve_external_wallet_request(
         &state,
         &state.data_dir,
@@ -479,6 +480,9 @@ pub(super) async fn home_wallet_connector_approval_handoff<const CHECK: bool>(
                     ));
                 }
             };
+            if let Some(tx) = &handoff.transaction {
+                bridge.offer(authority.context, request_id.clone(), &tx.chain_id);
+            }
             Json(json!({
                 "schema": HOME_WALLET_CONNECTOR_RESULT_SCHEMA,
                 "action": "approval_handoff",

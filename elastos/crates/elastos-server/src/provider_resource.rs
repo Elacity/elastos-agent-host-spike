@@ -60,6 +60,8 @@ pub fn build_capability_resource(
                 | "estimate_gas"
                 | "transaction_count"
                 | "gas_price"
+                | "block_by_number"
+                | "max_priority_fee_per_gas"
                 | "fee_history"
                 | "code"
                 | "logs"
@@ -409,6 +411,8 @@ fn chain_op_required_action(op: &str) -> Option<Action> {
         | "estimate_gas"
         | "transaction_count"
         | "gas_price"
+        | "block_by_number"
+        | "max_priority_fee_per_gas"
         | "fee_history"
         | "code"
         | "logs" => Some(Action::Read),

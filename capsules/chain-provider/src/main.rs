@@ -348,6 +348,17 @@ impl ChainProvider {
                 address,
                 block,
             } => self.transaction_count(&network, &address, block.as_deref()),
+            Request::BlockByNumber {
+                network,
+                block,
+                full,
+            } => match normalize_block_tag(Some(&block)) {
+                Ok(tag) => self.evm_read(&network, "eth_getBlockByNumber", json!([tag, full])),
+                Err(e) => Response::error("invalid_block", &e),
+            },
+            Request::MaxPriorityFeePerGas { network } => {
+                self.evm_read(&network, "eth_maxPriorityFeePerGas", json!([]))
+            }
             Request::GasPrice { network } => self.gas_price(&network),
             Request::FeeHistory {
                 network,
@@ -1039,6 +1050,14 @@ impl ChainProvider {
                 Err(err) => Response::error("upstream_invalid_transaction_count", &err),
             },
             Err(response) => response,
+        }
+    }
+
+    fn evm_read(&self, id: &str, method: &str, params: Value) -> Response {
+        let read = |network| self.evm_rpc(network, method, params);
+        match self.evm_network(id).and_then(read) {
+            Ok(result) => Response::ok(json!({"network":id,"result":result})),
+            Err(error) => error,
         }
     }
 

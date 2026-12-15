@@ -114,6 +114,19 @@ pub(in crate::api::gateway) async fn wallet_app_account_delete(
     ) {
         return system_error_response(err);
     }
+    // Serialize unlink with handoff and revoke before committing the removal.
+    let mut bridge = state.browser_internet.bridge.lock().await;
+    let owner = context.principal_id();
+    if bridge.active(&state.data_dir, owner) {
+        let summary = system_wallet_accounts_summary(&state, &authority).await;
+        let unlink = summary.accounts.iter().any(|a| {
+            account_ids.contains(&a.account_id)
+                && a.connector_id.as_deref() == Some(WALLET_METAMASK_CAPSULE_ID)
+        });
+        if !summary.available || unlink && bridge.revoke(&state.data_dir, owner).is_err() {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+    }
     for account_id in account_ids {
         if let Err(err) = runtime_wallet_data(
             &state,

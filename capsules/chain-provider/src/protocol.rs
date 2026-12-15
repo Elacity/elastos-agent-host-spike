@@ -332,6 +332,14 @@ pub(super) enum Request {
         #[serde(default)]
         block: Option<String>,
     },
+    BlockByNumber {
+        network: String,
+        block: String,
+        full: bool,
+    },
+    MaxPriorityFeePerGas {
+        network: String,
+    },
     GasPrice {
         network: String,
     },

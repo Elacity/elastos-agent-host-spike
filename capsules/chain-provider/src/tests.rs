@@ -1847,6 +1847,44 @@ fn proxies_bitcoin_rest_balance_with_typed_method() {
 }
 
 #[test]
+fn bridge_reads_validate_before_upstream() {
+    let mut provider = ChainProvider::new();
+    for (mut fields, expected) in [
+        (
+            json!({"op":"block_by_number","network":"esc-mainnet","block":"bad","full":false}),
+            "invalid_block",
+        ),
+        (
+            json!({"op":"max_priority_fee_per_gas","network":"ela-mainnet"}),
+            "unsupported_network_kind",
+        ),
+    ] {
+        let request = serde_json::from_value(fields.clone()).unwrap();
+        assert_eq!(error_code(provider.handle(request)), expected);
+        fields["rpc_url"] = json!("https://example.invalid");
+        assert!(serde_json::from_value::<Request>(fields).is_err());
+    }
+}
+
+#[test]
+fn bridge_block_and_priority_reads() {
+    let mut provider = provider_with_rpc(spawn_rpc_sequence_server(vec![
+        ("eth_getBlockByNumber", json!({"number":"0x2a"})),
+        ("eth_maxPriorityFeePerGas", json!("0x3")),
+    ]));
+    let mut read = |fields| ok_data(provider.handle(serde_json::from_value(fields).unwrap()));
+    assert_eq!(
+        read(json!({"op":"block_by_number","network":"esc-local","block":"latest","full":false}))
+            ["result"]["number"],
+        "0x2a"
+    );
+    assert_eq!(
+        read(json!({"op":"max_priority_fee_per_gas","network":"esc-local"}))["result"],
+        "0x3"
+    );
+}
+
+#[test]
 fn proxies_block_number_with_typed_evm_method() {
     let rpc_url = spawn_rpc_server("eth_blockNumber", json!("0x2a"));
     let mut provider = provider_with_rpc(rpc_url);

@@ -172,7 +172,9 @@ pub(super) async fn start_gateway_server_with_shutdown(
         }
     }
     let home_url = format!("{gateway_api_url}/home/");
-    let app = gateway_router_with_api_url(state, gateway_api_url);
+    let endpoint = super::gateway_wallet_bridge::Endpoint(gateway_api_url.clone(), None);
+    let acceptor = super::gateway_wallet_bridge::Listener(endpoint.clone(), state.clone());
+    let app = gateway_router_with_api_url(state, gateway_api_url).layer(axum::Extension(endpoint));
     // Publish one complete coordinate identity after Home setup, before children
     // capture its owner generation. A later mutation would change their owner hash.
     let gateway_local_control = match local_control_registry {
@@ -244,6 +246,7 @@ pub(super) async fn start_gateway_server_with_shutdown(
     let update_notice = super::gateway_update_notice::start(data_dir.clone());
     let connections = axum_server::Handle::new();
     let server = axum_server::Server::<SocketAddr>::from_listener(listener)
+        .acceptor(acceptor)
         .handle(connections.clone())
         .serve(app.into_make_service_with_connect_info::<SocketAddr>());
     tokio::pin!(server);
