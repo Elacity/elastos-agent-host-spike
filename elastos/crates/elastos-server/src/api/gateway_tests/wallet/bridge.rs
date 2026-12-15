@@ -1,5 +1,9 @@
 use super::super::*;
 use gateway_wallet_bridge::{router, Endpoint, Listener, STORE};
+
+#[path = "../../../../../../../capsules/chain-provider/src/protocol.rs"]
+mod chain_provider_protocol;
+mod protocol_surface;
 use std::{
     fs,
     os::unix::fs::MetadataExt,
@@ -23,7 +27,7 @@ fn cert(data: &FsPath, host: &str, expired: bool) -> String {
         params.not_after = rcgen::date_time_ymd(2001, 1, 1);
     }
     let leaf = params.signed_by(&leaf_key, &ca, &key).unwrap();
-    let dir = data.join("wallet-bridge-tls");
+    let dir = data.join("wallet-bridge-tls/cert");
     for (name, pem) in [
         ("leaf.pem", leaf.pem()),
         ("leaf.key", leaf_key.serialize_pem()),
@@ -45,7 +49,7 @@ fn verified_leaf_only() {
     assert!(tls().is_err());
     let ca = cert(d, "127.0.0.1", false);
     assert!(tls().is_ok());
-    let dir = d.join("wallet-bridge-tls");
+    let dir = d.join("wallet-bridge-tls/cert");
     use std::os::unix::fs::PermissionsExt;
     let leaf_key = dir.join("leaf.key");
     fs::set_permissions(&leaf_key, fs::Permissions::from_mode(0o644)).unwrap();
@@ -63,6 +67,7 @@ fn verified_leaf_only() {
 #[derive(Default)]
 struct Reads {
     count: AtomicUsize,
+    seen: std::sync::Mutex<Vec<Value>>,
     started: tokio::sync::Notify,
     resume: tokio::sync::Notify,
 }
@@ -78,6 +83,9 @@ impl Provider for Reads {
         unreachable!()
     }
     async fn send_raw(&self, r: &Value) -> Result<Value, ProviderError> {
+        chain_provider_protocol::decode_request_frame(&r.to_string())
+            .unwrap_or_else(|err| panic!("chain-provider rejected bridge read {r}: {err:?}"));
+        self.seen.lock().unwrap().push(r.clone());
         self.count.fetch_add(1, Ordering::SeqCst);
         assert_eq!(r["network"], "esc-mainnet");
         let op = r["op"].as_str().unwrap();
@@ -93,7 +101,10 @@ impl Provider for Reads {
         let field = match op {
             "block_by_number" => {
                 assert_eq!(r["full"], false);
-                assert_eq!(r["block"], "latest");
+                assert!(matches!(
+                    r["block"].as_str(),
+                    Some("latest" | "safe" | "finalized")
+                ));
                 "result"
             }
             "max_priority_fee_per_gas" | "contract_call" => "result",
@@ -171,6 +182,37 @@ impl Fixture {
             serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 8192).await.unwrap())
                 .unwrap(),
         )
+    }
+    async fn denial(&self, v: Value) -> String {
+        let response = self
+            .home
+            .clone()
+            .oneshot(
+                test_browser_request(HOST, "http://127.0.0.1:61180")
+                    .method("POST")
+                    .uri("/api/apps/home/wallet-connector/bridge")
+                    .header("x-elastos-home-token", &self.token)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(v.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+        let text = String::from_utf8(
+            axum::body::to_bytes(response.into_body(), 8192)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(!text.contains("http"), "{text}");
+        assert!(!text.contains('/'), "{text}");
+        let value: Value = serde_json::from_str(&text).unwrap();
+        let code = value["code"].as_str().unwrap().to_string();
+        assert_eq!(value, json!({"code": code}));
+        code
     }
     async fn offer(&self, chain: &str) {
         self.state
@@ -415,7 +457,7 @@ async fn tls_listener_separates_routes() {
         .acceptor(Listener(ep, f.state.clone()))
         .serve(app.into_make_service_with_connect_info::<std::net::SocketAddr>());
     let task = tokio::spawn(server);
-    let ca = fs::read_to_string(dir.path().join("wallet-bridge-tls/ca.pem")).unwrap();
+    let ca = fs::read_to_string(dir.path().join("wallet-bridge-tls/cert/ca.pem")).unwrap();
     let client = crate::tls_provider::reqwest_client_builder_with_ca_pem(&ca)
         .unwrap()
         .no_proxy()
@@ -452,7 +494,8 @@ async fn tls_handshake_and_routing_in_memory() {
     use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
     let (dir, owner) = setup();
     let f = Fixture::new(dir.path(), &owner).await;
-    let ca = CertificateDer::from_pem_file(dir.path().join("wallet-bridge-tls/ca.pem")).unwrap();
+    let ca =
+        CertificateDer::from_pem_file(dir.path().join("wallet-bridge-tls/cert/ca.pem")).unwrap();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(ca).unwrap();
     let config = crate::tls_provider::reqwest_client_config_for(
@@ -579,7 +622,7 @@ async fn no_add_without_listener_certificate_and_supported_pin() {
         gateway_router_with_api_url(f.state.clone(), default.0.clone()).layer(Extension(default));
     assert!(f.add().await.is_none());
     let f = Fixture::new(dir.path(), &owner).await;
-    fs::remove_file(dir.path().join("wallet-bridge-tls/leaf.key")).unwrap();
+    fs::remove_file(dir.path().join("wallet-bridge-tls/cert/leaf.key")).unwrap();
     f.offer("0x14").await;
     assert!(f.add().await.is_none());
 }
@@ -777,7 +820,7 @@ fn wallet_bridge_pem_limit() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let mut pem = cert(d, "127.0.0.1", false).into_bytes();
-    let path = d.join("wallet-bridge-tls/ca.pem");
+    let path = d.join("wallet-bridge-tls/cert/ca.pem");
     pem.resize(65536, b'\n');
     fs::write(&path, &pem).unwrap();
     assert!(endpoint().tls(d).is_ok());
@@ -850,4 +893,333 @@ async fn wallet_bridge_control_requires_configured_home_origin_and_home_token() 
     }
     assert!(f.control(json!({"action":"revoke"})).await.is_some());
     assert!(f.read(&url, "eth_chainId").await.is_none());
+}
+
+#[tokio::test]
+async fn wallet_bridge_reads_match_chain_provider_requests() {
+    let (dir, owner) = setup();
+    let f = Fixture::new(dir.path(), &owner).await;
+    let url = f.register().await;
+    let address = format!("0x{}", "ab".repeat(20));
+    let started = f.reads.count.load(Ordering::SeqCst);
+    let input = "0x1234";
+    assert_eq!(
+        f.post(
+            &url,
+            PIN,
+            HOST,
+            call("eth_call", json!([{"to": address, "input": input}]))
+        )
+        .await,
+        Some(json!("contract_call"))
+    );
+    let call_request = f.reads.seen.lock().unwrap().last().unwrap().clone();
+    assert_eq!(call_request["op"], "contract_call");
+    assert_eq!(call_request["data"], input);
+    assert!(call_request.get("input").is_none());
+    for data in [json!(1), json!(null), json!({"data": "0x"})] {
+        assert!(
+            f.post(
+                &url,
+                PIN,
+                HOST,
+                call("eth_call", json!([{"to": address, "data": data}]))
+            )
+            .await
+            .is_none(),
+            "{data}"
+        );
+    }
+    assert_eq!(f.reads.count.load(Ordering::SeqCst), started + 1);
+    let bare = json!({"to": address});
+    assert_eq!(
+        f.post(
+            &url,
+            PIN,
+            HOST,
+            call("eth_estimateGas", json!([bare, "latest"]))
+        )
+        .await,
+        Some(json!("estimate_gas"))
+    );
+    let estimate = f.reads.seen.lock().unwrap().last().unwrap().clone();
+    assert_eq!(estimate["op"], "estimate_gas");
+    assert_eq!(estimate["to"], address);
+    assert!(estimate.get("from").is_none());
+    assert!(estimate.get("block").is_none());
+    assert!(f
+        .post(
+            &url,
+            PIN,
+            HOST,
+            call("eth_estimateGas", json!([bare, "pending"]))
+        )
+        .await
+        .is_none());
+    assert_eq!(
+        f.post(
+            &url,
+            PIN,
+            HOST,
+            call("eth_feeHistory", json!([4, "latest", null]))
+        )
+        .await,
+        Some(json!("fee_history"))
+    );
+    let history = f.reads.seen.lock().unwrap().last().unwrap().clone();
+    assert_eq!(history["block_count"], "0x4");
+    assert_eq!(history["newest_block"], "latest");
+    assert_eq!(history["reward_percentiles"], json!([]));
+    for block in ["safe", "finalized"] {
+        assert_eq!(
+            f.post(
+                &url,
+                PIN,
+                HOST,
+                call("eth_getBlockByNumber", json!([block, false]))
+            )
+            .await,
+            Some(json!("block_by_number")),
+            "{block}"
+        );
+        assert_eq!(f.reads.seen.lock().unwrap().last().unwrap()["block"], block);
+    }
+    for request in f.reads.seen.lock().unwrap().iter() {
+        chain_provider_protocol::decode_request_frame(&request.to_string())
+            .unwrap_or_else(|err| panic!("chain-provider rejected {request}: {err:?}"));
+    }
+}
+
+#[tokio::test]
+async fn wallet_bridge_add_refuses_an_unprotected_home() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = passkey_authority(dir.path());
+    cert(dir.path(), "127.0.0.1", false);
+    let f = Fixture::new(dir.path(), &owner).await;
+    f.offer("0x14").await;
+    assert_eq!(
+        f.denial(json!({"action":"add","error":4902,"id":"tx"}))
+            .await,
+        "protection"
+    );
+    let path = rooted_localhost_fs_path(
+        dir.path(),
+        &format!("{}/{STORE}", f.who.root.localhost_root()),
+    )
+    .unwrap();
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn wallet_bridge_control_names_the_refusal() {
+    let (dir, owner) = setup();
+    let f = Fixture::new(dir.path(), &owner).await;
+    fs::remove_file(dir.path().join("wallet-bridge-tls/cert/leaf.key")).unwrap();
+    f.offer("0x14").await;
+    assert_eq!(
+        f.denial(json!({"action":"add","error":4902,"id":"tx"}))
+            .await,
+        "tls"
+    );
+    cert(dir.path(), "127.0.0.1", false);
+    fs::write(
+        dir.path().join("wallet-bridge-tls/cert/leaf.pem"),
+        b"not-a-cert",
+    )
+    .unwrap();
+    f.offer("0x14").await;
+    assert_eq!(
+        f.denial(json!({"action":"add","error":4902,"id":"tx"}))
+            .await,
+        "tls"
+    );
+    cert(dir.path(), "127.0.0.1", false);
+    fs::remove_file(dir.path().join("browser-internet.json")).unwrap();
+    f.offer("0x14").await;
+    assert_eq!(
+        f.denial(json!({"action":"add","error":4902,"id":"tx"}))
+            .await,
+        "www"
+    );
+    let (dir, owner) = setup();
+    let f = Fixture::new(dir.path(), &owner).await;
+    f.register().await;
+    let path = rooted_localhost_fs_path(
+        dir.path(),
+        &format!("{}/{STORE}", f.who.root.localhost_root()),
+    )
+    .unwrap();
+    fs::write(&path, b"corrupt").unwrap();
+    f.offer("0x14").await;
+    assert_eq!(
+        f.denial(json!({"action":"add","error":4902,"id":"tx"}))
+            .await,
+        "revoke"
+    );
+    fs::remove_file(&path).unwrap();
+    f.offer("0x14").await;
+    assert_eq!(
+        f.denial(json!({"action":"add","error":4902,"id":"tx"}))
+            .await,
+        "revoke"
+    );
+    assert!(f.control(json!({"action":"revoke"})).await.is_some());
+}
+
+#[tokio::test]
+async fn wallet_bridge_refuses_a_stored_token_whose_digest_does_not_match() {
+    let (dir, owner) = setup();
+    let f = Fixture::new(dir.path(), &owner).await;
+    let token = "A".repeat(43);
+    let rows = json!({ "bridge": [token, vec![0u8; 32]] });
+    f.store(&serde_json::to_vec(&rows).unwrap());
+    f.offer("0x14").await;
+    assert!(f.add().await.is_none());
+}
+
+#[tokio::test]
+async fn wallet_bridge_options_preflight_requires_origin_token_and_www() {
+    let (dir, owner) = setup();
+    let f = Fixture::new(dir.path(), &owner).await;
+    let url = f.register().await;
+    let preflight = |path: &str, origin: Option<&str>| {
+        let mut request = Request::builder()
+            .method("OPTIONS")
+            .uri(path)
+            .header("host", HOST);
+        if let Some(origin) = origin {
+            request = request.header("origin", origin);
+        }
+        request.body(Body::empty()).unwrap()
+    };
+    let response = f
+        .rpc
+        .clone()
+        .oneshot(preflight(&url, Some(PIN)))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_eq!(response.headers()["access-control-allow-origin"], PIN);
+    assert_eq!(response.headers()["access-control-allow-methods"], "POST");
+    assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+    for (path, origin) in [
+        (url.as_str(), None),
+        (url.as_str(), Some("chrome-extension://other")),
+        ("/chain/esc/not-the-token", Some(PIN)),
+    ] {
+        assert_eq!(
+            f.rpc
+                .clone()
+                .oneshot(preflight(path, origin))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN,
+            "{path} {origin:?}"
+        );
+    }
+    fs::remove_file(dir.path().join("browser-internet.json")).unwrap();
+    assert_eq!(
+        f.rpc
+            .clone()
+            .oneshot(preflight(&url, Some(PIN)))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn wallet_bridge_refuses_query_authority_and_bad_jsonrpc() {
+    let (dir, owner) = setup();
+    let f = Fixture::new(dir.path(), &owner).await;
+    let url = f.register().await;
+    let body = call("eth_chainId", json!([])).to_string();
+    let posted = |uri: String| {
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("host", HOST)
+            .header("origin", PIN)
+            .body(Body::from(body.clone()))
+            .unwrap()
+    };
+    for uri in [format!("{url}?x=1"), format!("https://{HOST}{url}")] {
+        assert_eq!(
+            f.rpc.clone().oneshot(posted(uri)).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    let mut bad = call("eth_chainId", json!([]));
+    bad["jsonrpc"] = json!("1.0");
+    assert!(f.post(&url, PIN, HOST, bad.clone()).await.is_none());
+    bad["jsonrpc"] = json!("2.0");
+    bad["id"] = json!(null);
+    assert!(f.post(&url, PIN, HOST, bad.clone()).await.is_none());
+    bad["id"] = json!([7]);
+    assert!(f.post(&url, PIN, HOST, bad).await.is_none());
+    let response = f
+        .rpc
+        .clone()
+        .oneshot(
+            Request::post(&url)
+                .header("host", HOST)
+                .header("origin", PIN)
+                .body(Body::from(
+                    json!({"jsonrpc":"2.0","method":"eth_chainId","params":[],"id":"wallet"})
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let value: Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(value["id"], "wallet");
+    assert_eq!(value["result"], "0x14");
+}
+
+#[test]
+fn wallet_bridge_tls_refuses_a_non_loopback_host() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    cert(d, "192.0.2.1", false);
+    let public = Endpoint("http://192.0.2.1:443".into(), Some(PIN));
+    assert!(public.tls(d).is_err());
+    cert(d, "127.0.0.1", false);
+    assert!(endpoint().tls(d).is_ok());
+}
+
+#[test]
+fn wallet_bridge_tls_refuses_an_ancestor_symlink() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    cert(d, "127.0.0.1", false);
+    let issued = d.join("wallet-bridge-tls");
+    let real = d.join("real-tls");
+    fs::rename(&issued, &real).unwrap();
+    std::os::unix::fs::symlink(&real, &issued).unwrap();
+    assert!(endpoint().tls(d).is_err());
+}
+
+#[tokio::test]
+async fn wallet_bridge_refuses_a_symlinked_registration_directory() {
+    let (dir, owner) = setup();
+    let f = Fixture::new(dir.path(), &owner).await;
+    let path = rooted_localhost_fs_path(
+        dir.path(),
+        &format!("{}/{STORE}", f.who.root.localhost_root()),
+    )
+    .unwrap();
+    let parent = path.parent().unwrap();
+    fs::create_dir_all(parent.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(dir.path().join("missing-wallet-bridge"), parent).unwrap();
+    f.offer("0x14").await;
+    assert!(f.add().await.is_none());
 }

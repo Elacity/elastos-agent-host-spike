@@ -23,7 +23,9 @@ impl Endpoint {
         let host = url.host_str().context("host")?;
         ensure!(matches!(host, "127.0.0.1" | "localhost" | "[::1]"));
         let pem = |name: &str| {
-            let path = data.join("wallet-bridge-tls").join(name);
+            // `cert` keeps an ancestor the file reader does not classify: it
+            // only rejects a symlink at the file or its immediate parent.
+            let path = data.join("wallet-bridge-tls").join("cert").join(name);
             auth::ensure_no_symlink_components(data, &path)?;
             #[cfg(unix)]
             if name == "leaf.key" {
@@ -92,6 +94,50 @@ pub(super) const STORE: &str = ".AppData/ElastOS/Runtime/wallet-bridge/registrat
 // The encrypted owner file maps each extension and URL prefix to one token and generation digest.
 type Rows = BTreeMap<String, Secret>;
 type Secret = (String, [u8; 32]);
+
+#[derive(Debug)]
+enum Deny {
+    Tls,
+    Www,
+    Protection,
+    Revoke,
+}
+
+impl Deny {
+    fn code(&self) -> &'static str {
+        match self {
+            Self::Tls => "tls",
+            Self::Www => "www",
+            Self::Protection => "protection",
+            Self::Revoke => "revoke",
+        }
+    }
+}
+
+impl std::fmt::Display for Deny {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.code())
+    }
+}
+
+impl std::error::Error for Deny {}
+
+fn protected_write(err: anyhow::Error) -> anyhow::Error {
+    if format!("{err:#}").contains("active principal-root protection") {
+        Deny::Protection.into()
+    } else {
+        err
+    }
+}
+
+fn require_protection(data: &FsPath, owner: &str) -> anyhow::Result<()> {
+    let root = auth::ResolvedPrincipalRoot::resolve(data, data, owner)?;
+    if auth::load_principal_root_protection(data, owner, root.localhost_root())?.is_none() {
+        return Err(Deny::Protection.into());
+    }
+    Ok(())
+}
+
 // Empty means revoked. A missing file in an existing directory requires explicit revocation.
 fn records(data: &FsPath, owner: &str, replace: Option<&Rows>) -> anyhow::Result<Rows> {
     let root = auth::ResolvedPrincipalRoot::resolve(data, data, owner)?;
@@ -106,12 +152,16 @@ fn records(data: &FsPath, owner: &str, replace: Option<&Rows>) -> anyhow::Result
             return Ok(Rows::new());
         }
         let bytes = serde_json::to_vec(rows)?;
-        auth::write_protected_principal_root_object_resolved(data, &root, &uri, &path, &bytes)?;
+        auth::write_protected_principal_root_object_resolved(data, &root, &uri, &path, &bytes)
+            .map_err(protected_write)?;
     } else if parent.try_exists()? {
-        let bytes = read_bounded(data, owner, local, &uri, &path, 65536)?;
-        let rows: Rows = serde_json::from_slice(&bytes)?;
+        let bytes =
+            read_bounded(data, owner, local, &uri, &path, 65536).map_err(|_| Deny::Revoke)?;
+        let rows: Rows = serde_json::from_slice(&bytes).map_err(|_| Deny::Revoke)?;
         for (token, digest) in rows.values() {
-            ensure!(token.len() == 43 && bool::from(digest.ct_eq(&Sha256::digest(token))));
+            if token.len() != 43 || !bool::from(digest.ct_eq(&Sha256::digest(token))) {
+                return Err(Deny::Revoke.into());
+            }
         }
         return Ok(rows);
     }
@@ -141,7 +191,7 @@ impl Book {
         };
         self.0.insert(owner, attempt);
     }
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn expire(&mut self, owner: &str) {
         self.0.get_mut(owner).unwrap().expires = 0;
     }
@@ -195,8 +245,8 @@ pub(super) async fn control(
         let mut a = book.0.remove(owner).unwrap();
         ensure!(valid);
         let pin = ep.1.context("profile")?;
-        ep.tls(data)?;
-        bridge_internet(&state).await?;
+        ep.tls(data).map_err(|_| Deny::Tls)?;
+        bridge_internet(&state).await.map_err(|_| Deny::Www)?;
         let mut rows = records(data, owner, None)?;
         ensure!(matches!(a.chain.as_str(), "0x14" | "0x2105"));
         let mut descriptor = wallet_connector_evm_chains()[usize::from(a.chain == "0x2105")].take();
@@ -215,6 +265,7 @@ pub(super) async fn control(
             }
             return Ok(json!({}));
         }
+        require_protection(data, owner)?;
         let row = if let Some(row) = live {
             row.clone()
         } else {
@@ -231,8 +282,18 @@ pub(super) async fn control(
         Ok(descriptor)
     }
     .await;
-    let reply = result.map_err(|_| StatusCode::CONFLICT)?;
-    Ok(([(CACHE_CONTROL, "no-store")], Json(reply)).into_response())
+    match result {
+        Ok(reply) => Ok(([(CACHE_CONTROL, "no-store")], Json(reply)).into_response()),
+        Err(err) => match err.downcast_ref::<Deny>() {
+            Some(deny) => Ok((
+                StatusCode::CONFLICT,
+                [(CACHE_CONTROL, "no-store")],
+                Json(json!({"code": deny.code()})),
+            )
+                .into_response()),
+            None => Err(StatusCode::CONFLICT),
+        },
+    }
 }
 
 #[derive(Deserialize)]
@@ -338,41 +399,168 @@ fn chain_request(
     p: &[Value],
 ) -> Option<(BrowserProviderResourceCall, &'static str)> {
     let network = browser_chain_namespace_network(&format!("eip155:{chain}"))?;
-    let history = "block_count newest_block reward_percentiles";
-    let (op, field, names) = match method {
-        "eth_blockNumber" => ("block_number", "block_number_hex", ""),
-        "eth_getBlockByNumber" => ("block_by_number", "result", "block full"),
-        "eth_maxPriorityFeePerGas" => ("max_priority_fee_per_gas", "result", ""),
-        "eth_gasPrice" => ("gas_price", "gas_price", ""),
-        "eth_feeHistory" => ("fee_history", "history", history),
-        "eth_getLogs" => ("logs", "logs", "filter"),
-        "eth_getTransactionByHash" => ("transaction", "transaction", "hash"),
-        "eth_getTransactionReceipt" => ("receipt", "receipt", "hash"),
-        "eth_getBalance" => ("balance", "balance_hex", "address block"),
-        "eth_getCode" => ("code", "code", "address block"),
-        "eth_getTransactionCount" => ("transaction_count", "nonce", "address block"),
-        "eth_estimateGas" => ("estimate_gas", "gas_limit", "tx"),
-        "eth_call" => ("contract_call", "result", "tx block"),
+    let (op, field, mut args) = match method {
+        "eth_blockNumber" if p.is_empty() => ("block_number", "block_number_hex", json!({})),
+        "eth_gasPrice" if p.is_empty() => ("gas_price", "gas_price", json!({})),
+        "eth_maxPriorityFeePerGas" if p.is_empty() => {
+            ("max_priority_fee_per_gas", "result", json!({}))
+        }
+        "eth_getBlockByNumber" => block_by_number(p)?,
+        "eth_feeHistory" => fee_history(p)?,
+        "eth_getLogs" if p.len() == 1 => ("logs", "logs", json!({"filter": p[0]})),
+        "eth_getTransactionByHash" => hash_read(p, "transaction", "transaction")?,
+        "eth_getTransactionReceipt" => hash_read(p, "receipt", "receipt")?,
+        "eth_getBalance" => address_read(p, "balance", "balance_hex")?,
+        "eth_getCode" => address_read(p, "code", "code")?,
+        "eth_getTransactionCount" => address_read(p, "transaction_count", "nonce")?,
+        "eth_estimateGas" => estimate_gas(p)?,
+        "eth_call" => contract_call(p)?,
         _ => return None,
     };
-    let mut args = json!({});
-    let mut fields = names.split_whitespace();
-    for v in p {
-        match fields.next()? {
-            "tx" if op == "estimate_gas" => {
-                args = json!({"to":v["to"],"from":v["from"],"value":v["value"],"data":v["data"]})
-            }
-            "tx" => args = json!({"to":v["to"],"data":v["data"].as_str().unwrap_or("0x")}),
-            key => args[key] = v.clone(),
-        }
-    }
-    if !matches!(fields.next(), None | Some("block" | "reward_percentiles")) {
-        return None;
-    }
     args["network"] = json!(network);
     let uri = format!("elastos://chain/{network}/{op}");
     let call = browser_provider_resource_call("chain", op, uri, args).ok()?;
     Some((call, field))
+}
+
+fn hex_quantity(value: &Value) -> Option<String> {
+    match value {
+        Value::String(value) => {
+            let raw = value.strip_prefix("0x")?;
+            if raw.is_empty() || !raw.chars().all(|ch| ch.is_ascii_hexdigit()) {
+                return None;
+            }
+            Some(value.clone())
+        }
+        Value::Number(value) => value.as_u64().map(|value| format!("0x{value:x}")),
+        _ => None,
+    }
+}
+
+fn tx_text<'a>(tx: &'a Value, key: &str, null_is_absent: bool) -> Option<Option<&'a str>> {
+    match tx.get(key) {
+        None => Some(None),
+        Some(Value::Null) if null_is_absent => Some(None),
+        Some(Value::String(text)) => Some(Some(text)),
+        Some(_) => None,
+    }
+}
+
+fn call_payload(tx: &Value) -> Option<Option<String>> {
+    let data = tx_text(tx, "data", false)?;
+    let input = tx_text(tx, "input", false)?;
+    match (data, input) {
+        (Some(data), Some(input)) if data != input => None,
+        (Some(data), _) => Some(Some(data.to_string())),
+        (None, Some(input)) => Some(Some(input.to_string())),
+        (None, None) => Some(None),
+    }
+}
+
+fn block_by_number(p: &[Value]) -> Option<(&'static str, &'static str, Value)> {
+    if p.len() != 2 {
+        return None;
+    }
+    let block = p[0].as_str()?;
+    let full = p[1].as_bool()?;
+    Some((
+        "block_by_number",
+        "result",
+        json!({"block": block, "full": full}),
+    ))
+}
+
+fn fee_history(p: &[Value]) -> Option<(&'static str, &'static str, Value)> {
+    if p.is_empty() || p.len() > 3 {
+        return None;
+    }
+    let block_count = hex_quantity(&p[0])?;
+    let newest_block = match p.get(1) {
+        None => "latest",
+        Some(Value::String(text)) => text.as_str(),
+        Some(_) => return None,
+    };
+    let reward_percentiles = match p.get(2) {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(values)) => values
+            .iter()
+            .map(|value| value.as_f64().filter(|item| item.is_finite()))
+            .collect::<Option<Vec<_>>>()?,
+        Some(_) => return None,
+    };
+    Some((
+        "fee_history",
+        "history",
+        json!({
+            "block_count": block_count,
+            "newest_block": newest_block,
+            "reward_percentiles": reward_percentiles,
+        }),
+    ))
+}
+
+fn hash_read(
+    p: &[Value],
+    op: &'static str,
+    field: &'static str,
+) -> Option<(&'static str, &'static str, Value)> {
+    if p.len() != 1 {
+        return None;
+    }
+    Some((op, field, json!({"hash": p[0].as_str()?})))
+}
+
+fn address_read(
+    p: &[Value],
+    op: &'static str,
+    field: &'static str,
+) -> Option<(&'static str, &'static str, Value)> {
+    if p.is_empty() || p.len() > 2 {
+        return None;
+    }
+    let mut args = json!({"address": p[0].as_str()?});
+    if let Some(block) = p.get(1) {
+        args["block"] = json!(block.as_str()?);
+    }
+    Some((op, field, args))
+}
+
+fn estimate_gas(p: &[Value]) -> Option<(&'static str, &'static str, Value)> {
+    if p.is_empty() || p.len() > 2 {
+        return None;
+    }
+    // The provider estimates at latest and has no block field. Any other tag
+    // would be dropped, so it is refused here.
+    if let Some(block) = p.get(1) {
+        if block.as_str() != Some("latest") {
+            return None;
+        }
+    }
+    let tx = &p[0];
+    let mut args = json!({"to": tx.get("to")?.as_str()?});
+    if let Some(from) = tx_text(tx, "from", true)? {
+        args["from"] = json!(from);
+    }
+    if let Some(value) = tx_text(tx, "value", true)? {
+        args["value"] = json!(value);
+    }
+    if let Some(data) = call_payload(tx)? {
+        args["data"] = json!(data);
+    }
+    Some(("estimate_gas", "gas_limit", args))
+}
+
+fn contract_call(p: &[Value]) -> Option<(&'static str, &'static str, Value)> {
+    if p.is_empty() || p.len() > 2 {
+        return None;
+    }
+    let tx = &p[0];
+    let data = call_payload(tx)?.unwrap_or_else(|| "0x".to_string());
+    let mut args = json!({"to": tx.get("to")?.as_str()?, "data": data});
+    if let Some(block) = p.get(1) {
+        args["block"] = json!(block.as_str()?);
+    }
+    Some(("contract_call", "result", args))
 }
 
 async fn read_chain(

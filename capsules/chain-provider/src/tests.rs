@@ -1867,6 +1867,60 @@ fn bridge_reads_validate_before_upstream() {
 }
 
 #[test]
+fn bridge_reads_decode_safe_finalized_and_absent_sender() {
+    let rpc = spawn_rpc_sequence_asserting_server(vec![
+        (
+            "eth_getBlockByNumber",
+            json!(["safe", false]),
+            json!({"number": "0x1"}),
+        ),
+        (
+            "eth_getBlockByNumber",
+            json!(["finalized", true]),
+            json!({"number": "0x2"}),
+        ),
+        (
+            "eth_estimateGas",
+            json!([{
+                "to": "0x0000000000000000000000000000000000000002",
+                "value": "0x0",
+                "data": "0x"
+            }]),
+            json!("0x5208"),
+        ),
+    ]);
+    let mut provider = provider_with_rpc(rpc);
+    for (block, full, number) in [("safe", false, "0x1"), ("finalized", true, "0x2")] {
+        let request = decode_request_frame(
+            &json!({
+                "op": "block_by_number",
+                "network": "esc-local",
+                "block": block,
+                "full": full,
+            })
+            .to_string(),
+        )
+        .unwrap_or_else(|err| panic!("{block} did not decode: {err:?}"));
+        assert_eq!(
+            ok_data(provider.handle(request))["result"]["number"],
+            number
+        );
+    }
+    let request = decode_request_frame(
+        &json!({
+            "op": "estimate_gas",
+            "network": "esc-local",
+            "to": "0x0000000000000000000000000000000000000002"
+        })
+        .to_string(),
+    )
+    .expect("absent from must decode");
+    let data = ok_data(provider.handle(request));
+    assert_eq!(data["gas_limit"], "0x5208");
+    assert!(data.get("from").is_none());
+}
+
+#[test]
 fn bridge_block_and_priority_reads() {
     let mut provider = provider_with_rpc(spawn_rpc_sequence_server(vec![
         ("eth_getBlockByNumber", json!({"number":"0x2a"})),
@@ -2050,7 +2104,7 @@ fn proxies_typed_evm_gas_estimate_without_wallet_approval() {
     let mut provider = provider_with_rpc(rpc_url);
     let data = ok_data(provider.handle(Request::EstimateGas {
         network: "esc-local".to_string(),
-        from: "0x0000000000000000000000000000000000000001".to_string(),
+        from: Some("0x0000000000000000000000000000000000000001".to_string()),
         to: "0x0000000000000000000000000000000000000002".to_string(),
         value: Some("0x1".to_string()),
         data: Some("0x1234".to_string()),
