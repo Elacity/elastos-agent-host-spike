@@ -319,4 +319,5 @@
 # WEB-1A A2 round c: a setgid temporary directory is tightened to 0700 on the
 # opened descriptor, and each www-chain socket refusal names the check that
 # failed. scripts/core-size.py measured 18457 -> 18533 (+76).
-18533
+# WEB-1A A3 stores accepted chain routes and checks socket messages. scripts/core-size.py measured 18533 -> 18743 (+210).
+18743

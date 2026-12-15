@@ -279,12 +279,28 @@ struct ChainProvider {
 fn published_routes(networks: &[ChainNetwork]) -> Vec<Value> {
     let mut routes = Vec::new();
     for network in networks {
-        let url = network.rpc_url.trim().trim_end_matches('/');
-        if !url.is_empty() {
-            routes.push(json!({
-                "network_id": network.id, "kind": network.kind,
-                "source": {"kind": "network"}, "index": 0, "url": url
-            }));
+        let mut publish = |source: Value, urls: &[String]| {
+            for (index, url) in urls.iter().enumerate() {
+                let url = url.trim().trim_end_matches('/');
+                if !url.is_empty() {
+                    routes.push(json!({"network_id":network.id, "kind":network.kind,
+                        "source":source, "index":index, "url":url}));
+                }
+            }
+        };
+        publish(
+            json!({"kind":"network"}),
+            std::slice::from_ref(&network.rpc_url),
+        );
+        if let Some(market) = &network.protected_content_market {
+            publish(json!({"kind":"market"}), &market.evidence_rpc_urls);
+        }
+        for method in &network.rights_methods {
+            for policy in &method.protected_content_policies {
+                let source =
+                    json!({"kind":"policy","rights_method":method.id,"action":policy.action});
+                publish(source, &policy.evidence_rpc_urls);
+            }
         }
     }
     routes
