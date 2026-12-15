@@ -1,6 +1,7 @@
 //! Browser Net/Exit stream gateway helpers.
 
 use super::*;
+use crate::carrier::BrowserExitPermit;
 #[cfg(unix)]
 use crate::carrier::{open_browser_carrier_stream_on_endpoint, BrowserCarrierStreamRequest};
 use anyhow::Context as _;
@@ -326,8 +327,22 @@ pub(in crate::api::gateway) async fn browser_reserve_stream_session(
     validate_browser_stream_receipt(receipt).map_err(|err| ("exit", err))
 }
 
+#[cfg(test)]
 pub(in crate::api::gateway) async fn browser_attach_runtime_stream_path(
     data_dir: &FsPath,
+    receipt: serde_json::Value,
+    carrier_endpoint: Option<&iroh::Endpoint>,
+    internet: gateway_browser_internet::BrowserInternetEffect,
+) -> anyhow::Result<serde_json::Value> {
+    let permit = (receipt["byte_transport"] == "adapter_ipc")
+        .then(|| BrowserExitPermit::admit(data_dir))
+        .transpose()?;
+    attach_browser_stream_with_permit(data_dir, permit, receipt, carrier_endpoint, internet).await
+}
+
+pub(super) async fn attach_browser_stream_with_permit(
+    data_dir: &FsPath,
+    local_exit: Option<BrowserExitPermit>,
     mut receipt: serde_json::Value,
     carrier_endpoint: Option<&iroh::Endpoint>,
     internet: gateway_browser_internet::BrowserInternetEffect,
@@ -339,7 +354,9 @@ pub(in crate::api::gateway) async fn browser_attach_runtime_stream_path(
     let target = match byte_transport {
         "adapter_ipc" => {
             let relay = browser_stream_relay(&receipt)?;
-            BrowserRuntimeStreamTarget::LocalRelay(relay)
+            let permit = local_exit.context("Local Browser Exit was not selected")?;
+            permit.check()?;
+            BrowserRuntimeStreamTarget::LocalRelay(relay, permit)
         }
         "carrier_stream"
             if receipt.get("schema").and_then(|value| value.as_str())
@@ -715,7 +732,7 @@ enum BrowserRuntimeStreamTarget {
         stream_id: String,
         endpoint: iroh::Endpoint,
     },
-    LocalRelay(Option<BrowserExitRelay>),
+    LocalRelay(Option<BrowserExitRelay>, BrowserExitPermit),
     Carrier {
         route: BrowserCarrierExitRoute,
         endpoint: iroh::Endpoint,
@@ -1071,6 +1088,7 @@ async fn bridge_browser_runtime_stream_to_local_relay(
     session_path: &FsPath,
     stream: &mut UnixStream,
     relay: Option<BrowserExitRelay>,
+    permit: &BrowserExitPermit,
     internet: &gateway_browser_internet::BrowserInternetEffect,
 ) -> anyhow::Result<()> {
     let Some(relay) = relay else {
@@ -1083,8 +1101,7 @@ async fn bridge_browser_runtime_stream_to_local_relay(
     let (open_line, open_log) = read_browser_relay_open_line(stream).await?;
     validate_browser_runtime_relay_open(&open_log)?;
     let guard = internet.fence.enter().await.map_err(anyhow::Error::msg)?;
-    let mut relay_stream = UnixStream::connect(&relay.path).await?;
-    relay_stream.write_all(&open_line).await?;
+    let mut relay_stream = permit.connect(&relay.path, &open_line).await?;
     drop(guard);
     match copy_bidirectional(stream, &mut relay_stream).await {
         Ok((to_relay, to_engine)) => {
@@ -1314,8 +1331,16 @@ async fn spawn_browser_runtime_stream_listener_with_accept_timeout(
         let mut internet_cancelled = internet.as_ref().map(|internet| internet.cancelled.clone());
         let mut accepted_any = false;
         let mut sessions = tokio::task::JoinSet::new();
+        let exit_off = async {
+            match &target {
+                BrowserRuntimeStreamTarget::LocalRelay(_, permit) => permit.cancelled().await,
+                _ => std::future::pending().await,
+            }
+        };
+        tokio::pin!(exit_off);
         loop {
             tokio::select! {
+                _ = &mut exit_off => break,
                 _ = cancelled.changed() => break,
                 _ = async {
                     match internet_cancelled.as_mut() {
@@ -1346,13 +1371,14 @@ async fn spawn_browser_runtime_stream_listener_with_accept_timeout(
                                     tracing::warn!(%error, "Runtime remote Engine egress closed");
                                 }
                             }
-                            BrowserRuntimeStreamTarget::LocalRelay(relay) => {
-                                if let Err(err) = bridge_browser_runtime_stream_to_local_relay(
+                            BrowserRuntimeStreamTarget::LocalRelay(relay, permit) => {
+                                if let Err(err) = permit.until_off(bridge_browser_runtime_stream_to_local_relay(
                                     &session_path,
                                     &mut stream,
                                     relay,
+                                    &permit,
                                     internet.as_ref().expect("local relay authority"),
-                                )
+                                ))
                                 .await
                                 {
                                     tracing::warn!(
@@ -1897,7 +1923,10 @@ mod tests {
         let relay_listener = UnixListener::bind(&relay_path).unwrap();
         spawn_browser_runtime_stream_listener_with_accept_timeout(
             &runtime_path,
-            BrowserRuntimeStreamTarget::LocalRelay(Some(BrowserExitRelay { path: relay_path })),
+            BrowserRuntimeStreamTarget::LocalRelay(
+                Some(BrowserExitRelay { path: relay_path }),
+                BrowserExitPermit::admit(dir.path()).unwrap(),
+            ),
             Duration::from_millis(100),
             Some(gateway_browser_internet::transport_fixture()),
         )
@@ -1957,7 +1986,10 @@ mod tests {
         let foreign = std::os::unix::net::UnixListener::bind(&first_path).unwrap();
         let error = spawn_browser_runtime_stream_listener(
             &first_path,
-            BrowserRuntimeStreamTarget::LocalRelay(None),
+            BrowserRuntimeStreamTarget::LocalRelay(
+                None,
+                BrowserExitPermit::admit(first.path()).unwrap(),
+            ),
             Some(gateway_browser_internet::transport_fixture()),
         )
         .await
@@ -1967,7 +1999,10 @@ mod tests {
 
         spawn_browser_runtime_stream_listener(
             &second_path,
-            BrowserRuntimeStreamTarget::LocalRelay(None),
+            BrowserRuntimeStreamTarget::LocalRelay(
+                None,
+                BrowserExitPermit::admit(second.path()).unwrap(),
+            ),
             Some(gateway_browser_internet::transport_fixture()),
         )
         .await
@@ -2249,6 +2284,7 @@ mod tests {
             &session_path,
             &mut runtime_side,
             relay,
+            &BrowserExitPermit::admit(dir.path()).unwrap(),
             &gateway_browser_internet::transport_fixture(),
         )
         .await

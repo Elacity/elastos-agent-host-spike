@@ -5123,6 +5123,123 @@ async fn test_home_summary_reports_identity_and_launch_targets() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn browser_exit_off_signals_all_copies_before_cleanup() {
+    use crate::carrier::BrowserExitPermit;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::UnixStream;
+    use tokio::time::{timeout_at, Duration, Instant};
+
+    let root = tempfile::tempdir().unwrap();
+    let app = gateway_router(test_state(root.path()));
+    let admin = passkey_authority_with_name(root.path(), Some("owner"));
+    std::fs::create_dir_all(root.path().join("config")).unwrap();
+    std::fs::write(root.path().join("config/exit-provider.json"), "{}").unwrap();
+    let token = app_token_for_authority(root.path(), SERVICES_CAPSULE_ID, &admin);
+    select_local_browser_exit(&app, &token, true).await;
+    let guest = passkey_authority_with_name_role(
+        root.path(),
+        Some("guest"),
+        crate::auth::RuntimePrincipalRole::Guest,
+    );
+    let guest_token = app_token_for_authority(root.path(), SERVICES_CAPSULE_ID, &guest);
+    select_local_browser_exit(&app, &guest_token, false).await;
+    let other = tempfile::tempdir().unwrap();
+    let independent = BrowserExitPermit::admit(other.path()).unwrap();
+    let mut pages = Vec::new();
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    for request in [b"local", b"guest"] {
+        let (mut client, mut input) = UnixStream::pair().unwrap();
+        let (mut output, mut site) = UnixStream::pair().unwrap();
+        let permit = BrowserExitPermit::admit(root.path()).unwrap();
+        let cleanup = release.clone();
+        let worker = tokio::spawn(async move {
+            let result = permit
+                .until_off(async move {
+                    tokio::io::copy_bidirectional(&mut input, &mut output).await?;
+                    Ok(())
+                })
+                .await;
+            assert_eq!(result.unwrap_err().to_string(), "Browser Exit is off");
+            cleanup.acquire().await.unwrap().forget();
+            assert!(permit.check().is_err());
+        });
+        client.write_all(request).await.unwrap();
+        let mut body = [0; 5];
+        site.read_exact(&mut body).await.unwrap();
+        assert_eq!(&body, request);
+        site.write_all(b"hello").await.unwrap();
+        client.read_exact(&mut body).await.unwrap();
+        assert_eq!(&body, b"hello");
+        pages.push((client, site, worker));
+    }
+    let start = Instant::now();
+    let observe = async {
+        timeout_at(start + Duration::from_millis(1500), async {
+            for (client, site, _) in &mut pages {
+                assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+                assert_eq!(site.read(&mut [0]).await.unwrap(), 0);
+            }
+        })
+        .await
+        .expect("Off must close every socket before accounting");
+        eprintln!("Both socket pairs closed in {:?}", start.elapsed());
+        assert!(BrowserExitPermit::admit(root.path()).is_err());
+        independent.check().unwrap();
+        release.add_permits(2);
+    };
+    tokio::join!(select_local_browser_exit(&app, &token, false), observe);
+    for (_, _, worker) in pages {
+        worker.await.unwrap();
+    }
+    eprintln!("Off cleanup complete in {:?}", start.elapsed());
+    assert!(BrowserExitPermit::admit(root.path()).is_err());
+    select_local_browser_exit(&app, &guest_token, true).await;
+    assert!(BrowserExitPermit::admit(root.path()).is_err());
+    select_local_browser_exit(&app, &token, true).await;
+    BrowserExitPermit::admit(root.path()).unwrap();
+}
+
+#[cfg(unix)]
+async fn select_local_browser_exit(app: &Router, token: &str, selected: bool) {
+    let (status, body) = services_contact_post(
+        app,
+        token,
+        "/api/apps/services/offers",
+        json!({"offer_id":"local:provider:browser-exit","section":"mine","selected":selected}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn browser_exit_off_refuses_local_open_before_provider_dispatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = gateway_router(test_state(dir.path()));
+    std::fs::create_dir_all(dir.path().join("config")).unwrap();
+    std::fs::write(dir.path().join("config/exit-provider.json"), "{}").unwrap();
+    let admin = passkey_authority_with_name(dir.path(), Some("alice"));
+    let token = app_token_for_authority(dir.path(), SERVICES_CAPSULE_ID, &admin);
+    select_local_browser_exit(&app, &token, true).await;
+    select_local_browser_exit(&app, &token, false).await;
+    // The mock returns exit_policy_blocked if a new open reaches the provider.
+    let browser = gateway_router(browser_engine_policy_blocked_test_state(dir.path()).await);
+    let browser_token = app_token_for_authority(dir.path(), BROWSER_CAPSULE_ID, &admin);
+    let (status, body) = services_contact_post(
+        &browser,
+        &browser_token,
+        "/api/apps/browser/open",
+        json!({"url":"https://example.com", "display_mode":"webrtc_remote_display",
+            "guarantee_level":"mechanism_microvm"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let response: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(response["code"], "runtime_error", "{body}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn test_services_summary_requires_services_token_and_reports_browser_exit() {
     let dir = tempfile::tempdir().unwrap();
     let app = gateway_router(test_state(dir.path()));
@@ -6353,7 +6470,19 @@ async fn test_services_exit_activation_waits_for_provider_ack() {
     assert_eq!(*alice.exit_provider.applied.lock().await, prior_config);
 }
 
+#[cfg(unix)]
+#[path = "../../../../../tools/browser-local-exit/src/forward.rs"]
+mod exit_helper;
+
+#[derive(Default)]
+struct HeldExitClose {
+    started: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    completed: tokio::sync::Notify,
+}
+
 struct ServicesCarrierRelayProvider {
+    hold: Option<Arc<HeldExitClose>>,
     path: std::path::PathBuf,
     calls: Arc<std::sync::Mutex<Vec<Value>>>,
 }
@@ -6381,6 +6510,11 @@ impl elastos_runtime::provider::Provider for ServicesCarrierRelayProvider {
     ) -> Result<Value, elastos_runtime::provider::ProviderError> {
         self.calls.lock().unwrap().push(request.clone());
         if request["op"] == "close_stream" {
+            if let Some(hold) = &self.hold {
+                hold.started.notify_one();
+                hold.release.notified().await;
+                hold.completed.notify_one();
+            }
             return Ok(json!({"status":"ok"}));
         }
         assert_eq!(request["op"], "open_stream");
@@ -6442,6 +6576,22 @@ async fn an_admin_with_two_passkeys_serves_a_shared_exit_grant() {
 #[cfg(unix)]
 #[tokio::test]
 async fn test_services_carrier_exit_admission_requires_current_issued_contact_grant() {
+    shared_exit_journey(false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn browser_exit_off_closes_both_helper_pages_before_accounting() {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        shared_exit_journey(true),
+    )
+    .await
+    .expect("shared Exit journey timed out");
+}
+
+#[cfg(unix)]
+async fn shared_exit_journey(turn_off: bool) {
     use crate::api::gateway::gateway_browser::{
         browser_attach_runtime_stream_path, close_browser_runtime_stream_listener,
     };
@@ -6511,6 +6661,7 @@ async fn test_services_carrier_exit_admission_requires_current_issued_contact_gr
     .is_err());
     // Actual Carrier TLS identity + saved provider grant + local relay byte path.
     let relay_path = right.path().join("exit-test.sock");
+    let hold = Arc::new(HeldExitClose::default());
     let listener = tokio::net::UnixListener::bind(&relay_path).unwrap();
     let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
     let registry = Arc::new(elastos_runtime::provider::ProviderRegistry::new());
@@ -6518,7 +6669,8 @@ async fn test_services_carrier_exit_admission_requires_current_issued_contact_gr
         .register_sub_provider(
             "exit",
             Arc::new(ServicesCarrierRelayProvider {
-                path: relay_path,
+                hold: turn_off.then(|| hold.clone()),
+                path: relay_path.clone(),
                 calls: calls.clone(),
             }),
         )
@@ -6612,6 +6764,172 @@ async fn test_services_carrier_exit_admission_requires_current_issued_contact_gr
         .unwrap();
     assert!(!wrong_path.exists());
     anonymous.shutdown().await.unwrap();
+    if turn_off {
+        use tokio::net::{TcpListener, UnixStream};
+        use tokio::time::{timeout, timeout_at, Duration, Instant};
+
+        // Keep the helper accepting through the post-Off attempts. Substitute
+        // a loopback site for the validated public target only in this fixture.
+        let public = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = public.local_addr().unwrap();
+        let (opened, mut opens) = tokio::sync::mpsc::unbounded_channel();
+        let (stop, mut stopping) = tokio::sync::oneshot::channel();
+        let helper = tokio::spawn(async move {
+            let mut workers = tokio::task::JoinSet::new();
+            loop {
+                let (mut ipc, _) = tokio::select! {
+                    biased;
+                    socket = listener.accept() => socket.unwrap(),
+                    _ = &mut stopping => break,
+                };
+                let mut line = String::new();
+                tokio::io::BufReader::new(&mut ipc)
+                    .read_line(&mut line)
+                    .await
+                    .unwrap();
+                opened
+                    .send(serde_json::from_str::<Value>(&line).unwrap())
+                    .unwrap();
+                workers.spawn_blocking(move || {
+                    let ipc = ipc.into_std().unwrap();
+                    ipc.set_nonblocking(false).unwrap();
+                    let dial = exit_helper::dial(&address, Duration::from_secs(1)).unwrap();
+                    exit_helper::forward_pair(ipc, dial, 4096).unwrap();
+                });
+            }
+            while let Some(result) = workers.join_next().await {
+                result.unwrap();
+            }
+        });
+        let local_receipt = json!({"schema":"elastos.exit.stream-session/v1",
+            "byte_transport":"adapter_ipc","stream_id":"local:page",
+            "relay_ipc":{"schema":"elastos.exit.relay-ipc/v1","kind":"unix_socket",
+                "path":relay_path,"stream_id":"local:page"}});
+        let mut pages = Vec::new();
+        for (root, session, incoming) in [
+            (right.path(), local_receipt.clone(), false),
+            (left.path(), receipt, true),
+        ] {
+            let session = browser_attach_runtime_stream_path(
+                root,
+                session,
+                Some(&endpoint),
+                gateway_browser_internet::transport_fixture(),
+            )
+            .await
+            .unwrap();
+            let path = session["adapter_ipc"]["runtime_stream_path"]
+                .as_str()
+                .unwrap();
+            let mut client = UnixStream::connect(path).await.unwrap();
+            let mut line = serde_json::to_vec(&json!({"schema":"elastos.exit.relay-open/v1",
+                "stream_id":session["stream_id"],"target":wire.target}))
+            .unwrap();
+            line.push(b'\n');
+            client.write_all(&line).await.unwrap();
+            let open = opens.recv().await.unwrap();
+            assert_eq!(open["target"], wire.target);
+            assert_eq!(open["public_only"] == true, incoming);
+            assert_eq!(
+                open["stream_id"],
+                if incoming {
+                    "provider:stream:1"
+                } else {
+                    "local:page"
+                }
+            );
+            let (mut site, _) = public.accept().await.unwrap();
+            let get = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+            client.write_all(get).await.unwrap();
+            let mut request = vec![0; get.len()];
+            site.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request, get);
+            let page = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npage";
+            site.write_all(page).await.unwrap();
+            let mut reply = vec![0; page.len()];
+            client.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, page);
+            pages.push((client, site));
+        }
+        let services_token =
+            app_token_for_authority(right.path(), SERVICES_CAPSULE_ID, &bob.authority);
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(1500);
+        let off = select_local_browser_exit(&bob.app, &services_token, false);
+        let observe = async {
+            timeout_at(deadline, async {
+                for (client, site) in &mut pages {
+                    assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+                    assert_eq!(site.read(&mut [0]).await.unwrap(), 0);
+                }
+            })
+            .await
+            .expect("both pages and both destinations must close while accounting waits");
+            eprintln!("Exit sockets closed in {:?}", start.elapsed());
+            timeout_at(deadline, hold.started.notified()).await.unwrap();
+            hold.release.notify_one();
+            timeout(Duration::from_secs(2), hold.completed.notified())
+                .await
+                .unwrap();
+        };
+        tokio::join!(off, observe);
+        assert!(authorize(&request, &source).is_err());
+        let mut fresh = wire.clone();
+        fresh.stream_id = "consumer:stream:after".into();
+        let Err(error) =
+            crate::carrier::open_browser_carrier_stream_on_endpoint(&endpoint, &fresh).await
+        else {
+            panic!("Off admitted a new contact page");
+        };
+        assert_eq!(error.to_string(), "Runtime Exit did not admit the stream");
+        assert!(browser_attach_runtime_stream_path(
+            right.path(),
+            local_receipt,
+            None,
+            gateway_browser_internet::transport_fixture()
+        )
+        .await
+        .is_err());
+        assert!(timeout(Duration::from_millis(100), public.accept())
+            .await
+            .is_err());
+        stop.send(()).unwrap();
+        helper.await.unwrap();
+        assert!(
+            opens.recv().await.is_none(),
+            "unexpected helper open after Off"
+        );
+        assert!(timeout(Duration::from_millis(100), public.accept())
+            .await
+            .is_err());
+        {
+            let calls = calls.lock().unwrap();
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[0]["op"], "open_stream");
+            assert_eq!(calls[1]["op"], "close_stream");
+            assert_eq!(calls[1]["stream_id"], "provider:stream:1");
+            assert_eq!(calls[1]["principal_id"], bob.authority.principal_id);
+        }
+        drop(pages);
+        let local_path = crate::api::gateway::gateway_browser::browser_runtime_stream_socket_path(
+            right.path(),
+            "local:page",
+        )
+        .unwrap();
+        assert!(!local_path.exists(), "Off left the local listener active");
+        close_browser_runtime_stream_listener(left.path(), &wire.stream_id)
+            .await
+            .unwrap();
+        close_browser_runtime_stream_listener(right.path(), "local:page")
+            .await
+            .unwrap();
+        remote.shutdown().await.unwrap();
+        local.shutdown().await.unwrap();
+        eprintln!("Exit cleanup complete in {:?}", start.elapsed());
+        select_local_browser_exit(&bob.app, &services_token, true).await;
+        assert_eq!(authorize(&request, &source).unwrap(), grant);
+        return;
+    }
     let relay_task = tokio::spawn(async move {
         let (socket, _) = listener.accept().await.unwrap();
         let mut socket = tokio::io::BufReader::new(socket);
@@ -6773,6 +7091,7 @@ async fn ticketless_exit_stream_dials_the_peer_and_refuses_a_wrong_key() {
         .register_sub_provider(
             "exit",
             Arc::new(ServicesCarrierRelayProvider {
+                hold: None,
                 path: relay_path,
                 calls: calls.clone(),
             }),

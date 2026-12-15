@@ -1028,6 +1028,20 @@ pub(in crate::api::gateway) async fn execute_browser_open(
         release_browser_launch(&launch_reservation).await;
         return Err(BrowserOpenFailure::runtime(status, message));
     }
+    let local_exit = if remote_exit_id.is_none() {
+        match crate::carrier::BrowserExitPermit::admit(&state.data_dir) {
+            Ok(permit) => Some(permit),
+            Err(error) => {
+                release_browser_launch(&launch_reservation).await;
+                return Err(BrowserOpenFailure::runtime(
+                    StatusCode::FORBIDDEN,
+                    error.to_string(),
+                ));
+            }
+        }
+    } else {
+        None
+    };
     mark_browser_launch_preparing_image(&launch_reservation).await;
     let stream_request = serde_json::json!({
         "op": "stream",
@@ -1062,8 +1076,9 @@ pub(in crate::api::gateway) async fn execute_browser_open(
         }
     };
     let stream_cleanup = browser_stream_cleanup(&stream_session);
-    let stream_session = match browser_attach_runtime_stream_path(
+    let stream_session = match attach_browser_stream_with_permit(
         &state.data_dir,
+        local_exit,
         stream_session,
         state.carrier_endpoint.as_ref(),
         internet.clone(),

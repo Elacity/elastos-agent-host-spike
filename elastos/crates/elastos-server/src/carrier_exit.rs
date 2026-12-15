@@ -6,6 +6,152 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result};
 use serde_json::Value;
 
+// The Home owner controls the exit through its local Services offer.
+// Receivers belong to one On interval. A subsequent On cannot restore them.
+type ExitGate = tokio::sync::RwLock<tokio::sync::watch::Sender<bool>>;
+
+fn exit_gate(data_dir: &std::path::Path) -> Result<Arc<ExitGate>> {
+    static GATES: std::sync::OnceLock<
+        Mutex<BTreeMap<std::path::PathBuf, std::sync::Weak<ExitGate>>>,
+    > = std::sync::OnceLock::new();
+    let key = data_dir.canonicalize()?;
+    let mut gates = GATES
+        .get_or_init(Default::default)
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Browser Exit is unavailable"))?;
+    gates.retain(|_, gate| gate.strong_count() > 0);
+    let entry = gates.entry(key).or_default();
+    if let Some(gate) = entry.upgrade() {
+        return Ok(gate);
+    }
+    let stopped = !browser_exit_enabled(data_dir)?;
+    let gate = Arc::new(ExitGate::new(tokio::sync::watch::channel(stopped).0));
+    *entry = Arc::downgrade(&gate);
+    Ok(gate)
+}
+
+fn browser_exit_enabled(data_dir: &std::path::Path) -> Result<bool> {
+    match std::fs::read(data_dir.join("browser-exit-enabled.json")) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub(crate) struct BrowserExitDrain(tokio::sync::watch::Sender<bool>);
+
+impl BrowserExitDrain {
+    pub(crate) async fn wait(self) -> Result<()> {
+        // The listener joins its copies and removes its socket before releasing
+        // its permit. Incoming streams release theirs after bounded accounting.
+        tokio::time::timeout(std::time::Duration::from_secs(2), self.0.closed())
+            .await
+            .context("Browser Exit is still closing. Try again.")?;
+        Ok(())
+    }
+}
+
+// Called under the Services mutation lock. Drain outside that lock.
+pub(crate) fn commit_browser_exit(
+    data_dir: &std::path::Path,
+    enabled: bool,
+) -> Result<Option<BrowserExitDrain>> {
+    let gate = exit_gate(data_dir)?;
+    // Only the bounded helper handshake holds a read lock. Neither copying
+    // nor grant checks nor provider requests can delay the commit.
+    let mut stopped = gate.blocking_write();
+    let saved = crate::auth::atomic_write(
+        &data_dir.join("browser-exit-enabled.json"),
+        &serde_json::to_vec(&enabled)?,
+    );
+    if enabled {
+        saved?;
+        if *stopped.borrow() {
+            *stopped = tokio::sync::watch::channel(false).0;
+        }
+        return Ok(None);
+    }
+    // A failed directory sync can follow a successful rename. Fail closed.
+    stopped.send_replace(true);
+    saved?;
+    Ok(Some(BrowserExitDrain(stopped.clone())))
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct BrowserExitPermit {
+    gate: Arc<ExitGate>,
+    stopped: tokio::sync::watch::Receiver<bool>,
+}
+
+impl BrowserExitPermit {
+    pub(crate) fn admit(data_dir: &std::path::Path) -> Result<Self> {
+        let gate = exit_gate(data_dir)?;
+        let stopped = gate.try_read()?.subscribe();
+        anyhow::ensure!(!*stopped.borrow(), "Browser Exit is off");
+        Ok(Self { gate, stopped })
+    }
+
+    pub(crate) fn check(&self) -> Result<()> {
+        anyhow::ensure!(!*self.stopped.borrow(), "Browser Exit is off");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn until_off(
+        &self,
+        copy: impl std::future::Future<Output = Result<()>>,
+    ) -> Result<()> {
+        tokio::select! {
+            biased;
+            _ = self.cancelled() => anyhow::bail!("Browser Exit is off"),
+            result = copy => result,
+        }
+    }
+
+    pub(super) async fn run_incoming(
+        &self,
+        send: &mut iroh::endpoint::SendStream,
+        splice: impl AsyncFnOnce(&mut iroh::endpoint::SendStream) -> Result<()>,
+    ) -> Result<()> {
+        // The splice owns the receive half and helper socket. The caller keeps
+        // the send half during accounting. Only Off resets this stream.
+        tokio::select! {
+            biased;
+            () = self.cancelled() => {
+                let _ = send.reset(0u32.into());
+                anyhow::bail!("Browser Exit is off")
+            }
+            result = splice(send) => {
+                if result.is_err() {
+                    let _ = send.finish();
+                }
+                result
+            }
+        }
+    }
+
+    pub(crate) async fn cancelled(&self) {
+        let _ = self.stopped.clone().wait_for(|stopped| *stopped).await;
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn connect(
+        &self,
+        path: &std::path::Path,
+        line: &[u8],
+    ) -> Result<tokio::net::UnixStream> {
+        use tokio::io::AsyncWriteExt as _;
+        let _guard = self.gate.read().await;
+        self.check()?;
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            let mut stream = tokio::net::UnixStream::connect(path).await?;
+            stream.write_all(line).await?;
+            Ok(stream)
+        })
+        .await?
+    }
+}
+
 pub(crate) const EXIT_GRANT_TTL_SECS: u64 = 60 * 60;
 // A page uses parallel website and browser-service connections. Keep admission
 // bounded per approved person and across the host, rather than limiting a page
@@ -243,6 +389,96 @@ impl Drop for BrowserExitReservation {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn browser_exit_off_preserves_fetch_deadline_on_the_same_connection() {
+        use super::super::{
+            tests::wait_for_direct_endpoint_addr, CarrierClient, CARRIER_ALPN,
+            DOWNLOAD_IDLE_TIMEOUT,
+        };
+        use iroh::{endpoint::presets::Minimal, Endpoint};
+        use tokio::time::{timeout, Duration, Instant};
+
+        let host = Endpoint::builder(Minimal)
+            .alpns(vec![CARRIER_ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap();
+        let peer = Endpoint::builder(Minimal).bind().await.unwrap();
+        let address = wait_for_direct_endpoint_addr(&host).await;
+        let (client, connection) = tokio::try_join!(
+            CarrierClient::connect_known_endpoint(&peer, address, 5),
+            async { Ok(host.accept().await.unwrap().await?) }
+        )
+        .unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let permit = BrowserExitPermit::admit(home.path()).unwrap();
+        let exercise = async {
+            // A splice error with Exit still On retains the usual stream finish.
+            let (mut request, mut reply) = client.conn.open_bi().await.unwrap();
+            request.write_all(b"open").await.unwrap();
+            let (mut send, _recv) = connection.accept_bi().await.unwrap();
+            permit
+                .run_incoming(&mut send, async |_| anyhow::bail!("relay unavailable"))
+                .await
+                .unwrap_err();
+            assert_eq!(reply.read(&mut [0]).await.unwrap(), None);
+
+            let (mut request, mut reply) = client.conn.open_bi().await.unwrap();
+            request.write_all(b"open").await.unwrap();
+            let (mut send, mut recv) = connection.accept_bi().await.unwrap();
+            let splice = permit.run_incoming(&mut send, async move |_| {
+                recv.read_to_end(64).await?;
+                anyhow::bail!("Exit request ended before Off")
+            });
+            let downloads = async {
+                let header = Arc::new(tokio::sync::Notify::new());
+                let received = header.clone();
+                let stalled = super::super::with_reply_progress(
+                    Arc::new(move |_, _| received.notify_one()),
+                    client.fetch_file("artifact"),
+                );
+                let serve = async {
+                    let (mut body, _request) = connection.accept_bi().await.unwrap();
+                    body.write_all(&7u64.to_be_bytes()).await.unwrap();
+                    header.notified().await;
+                    let root = home.path().to_owned();
+                    tokio::task::spawn_blocking(move || commit_browser_exit(&root, false))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert!(matches!(
+                        reply.read(&mut [0]).await,
+                        Err(iroh::endpoint::ReadError::Reset(_))
+                    ));
+                    assert!(request.stopped().await.unwrap().is_some());
+                    // Hold the body open until the client ends its own read.
+                    body.stopped().await.unwrap();
+                };
+                let started = Instant::now();
+                let (result, ()) = tokio::join!(stalled, serve);
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "no data for 1 s while downloading artifact"
+                );
+                assert!(started.elapsed() >= DOWNLOAD_IDLE_TIMEOUT);
+
+                let serve = async {
+                    let (mut body, _request) = connection.accept_bi().await.unwrap();
+                    body.write_all(&2u64.to_be_bytes()).await.unwrap();
+                    body.write_all(b"ok").await.unwrap();
+                    body.finish().unwrap();
+                };
+                let (result, ()) = tokio::join!(client.fetch_content("fixture", None), serve);
+                assert_eq!(result.unwrap(), b"ok");
+            };
+            let (result, ()) = tokio::join!(splice, downloads);
+            assert_eq!(result.unwrap_err().to_string(), "Browser Exit is off");
+        };
+        timeout(Duration::from_secs(5), exercise).await.unwrap();
+        peer.close().await;
+        host.close().await;
+    }
 
     fn fixture() -> (BrowserExitGrant, Value) {
         let endpoint = iroh::SecretKey::from_bytes(&[41; 32]).public();
