@@ -1963,6 +1963,7 @@ impl ComponentProvider {
             if let Some(started) = started {
                 let _ = started.send(());
             }
+            Ok(())
         })
     }
 
@@ -1971,7 +1972,7 @@ impl ComponentProvider {
         component: &Component,
         mut state: ComponentState,
         linker: Linker<ComponentState>,
-        ready: impl FnOnce(),
+        ready: impl FnOnce() -> std::result::Result<(), ActivationOutcome>,
     ) -> std::result::Result<(), ActivationOutcome> {
         // The deadline is armed before instantiation: a start function is guest code.
         state.run_started = Instant::now();
@@ -1993,7 +1994,9 @@ impl ComponentProvider {
                     store.data().ended_by_stop,
                 )
             })?;
-        ready();
+        ready()?;
+        #[cfg(test)]
+        tests::V1_START_GATE.with(|slot| assert!(slot.get().is_none(), "unexpected run"));
         bindings
             .elastos_bus_lifecycle()
             .call_run(&mut store)
@@ -3402,6 +3405,12 @@ impl ComponentState {
     /// own running time is used up; otherwise go on for one more tick. Time
     /// this run spent inside Bus calls does not count as its own running.
     fn deadline_update(&mut self) -> UpdateDeadline {
+        #[cfg(test)]
+        tests::V1_START_GATE.with(|slot| {
+            if let Some(gate) = slot.get() {
+                gate.wait();
+            }
+        });
         if self.stop_requested.load(Ordering::Acquire) {
             self.ended_by_stop = true;
             return UpdateDeadline::Interrupt;
@@ -9643,6 +9652,41 @@ mod tests {
             "{error}"
         );
         assert!(provider.instances.read().await.get(&handle.id).is_none());
+    }
+
+    // The synchronous v1 guest stays on this test's disposable thread.
+    std::thread_local! {
+        pub(super) static V1_START_GATE: std::cell::OnceCell<Arc<TestGate>> =
+            const { std::cell::OnceCell::new() };
+    }
+
+    #[test]
+    fn worker_stop_inside_v1_start_skips_ready_and_run() {
+        let gate = TestGate::new();
+        let hold = gate.clone();
+        let stop = Arc::new(worker::WorkerStop::default());
+        let guest = stop.clone();
+        let bytes = lifecycle_component_bytes(true, true);
+        let thread = std::thread::spawn(move || {
+            V1_START_GATE.with(|slot| assert!(slot.set(hold).is_ok()));
+            worker::run_v1(bytes, &guest, || panic!("unexpected Ready"))
+        });
+        // The first epoch check is inside the looping start function.
+        let (entered, _) = gate
+            .enter
+            .wait_timeout_while(
+                gate.entered.lock().unwrap(),
+                Duration::from_secs(5),
+                |entered| !*entered,
+            )
+            .unwrap();
+        assert!(*entered);
+        stop.request_stop().unwrap();
+        gate.open();
+        assert_eq!(
+            thread.join().unwrap().unwrap(),
+            elastos_common::worker_load::Outcome::Stopped
+        );
     }
 
     #[test]

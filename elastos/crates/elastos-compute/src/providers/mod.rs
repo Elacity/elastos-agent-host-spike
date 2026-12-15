@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 #[cfg(feature = "test-hooks")]
 pub use component::worker::STOP_GRACE_MARKER;
-pub use component::worker::{run_v1, run_v2_guest};
+pub use component::worker::{run_v1, run_v2_guest, WorkerStop};
 #[cfg(test)]
 pub use component::TestGate;
 pub use component::{

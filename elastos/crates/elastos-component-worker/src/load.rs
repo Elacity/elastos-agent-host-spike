@@ -84,7 +84,7 @@ pub fn serve(input: StdinLock<'_>, mut output: impl Write) -> io::Result<()> {
         .loaded
         .run_bus(&body, custody.next_index)
         .map_err(wire_error)?;
-    resident::run(custody.bytes, custody.loaded, bus, output)
+    resident::run(custody, bus, output)
 }
 
 fn read_load(input: &mut impl Read) -> io::Result<Option<Load>> {

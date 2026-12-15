@@ -380,6 +380,10 @@ impl Loaded {
         number(&fields, "bus")
     }
 
+    pub fn check_stop(&self, body: &[u8], chunks: u64) -> Result<(), WireError> {
+        self.check(&record(body, "stop")?, chunks.saturating_add(2))
+    }
+
     /// Home consumes the checked acknowledgement once, after the last Load.
     pub fn write_run(
         self,
@@ -622,6 +626,9 @@ mod tests {
         assert!(ack().run_bus(&run, 1).is_err());
         let stop = read_frame(&mut input).unwrap().unwrap();
         assert_eq!(screen_body(&stop).unwrap(), ack().control("stop", 4));
+        ack().check_stop(&stop, 2).unwrap();
+        assert!(ack().check_stop(&run, 2).is_err());
+        assert!(ack().check_stop(&stop, 1).is_err());
         let mut end = ack().control("ended", 2);
         end["outcome"] = json!("stopped");
         let body = serde_json::to_vec(&end).unwrap();

@@ -8,7 +8,7 @@ use elastos_common::ElastosError;
 use std::io;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, Mutex,
 };
 use tokio::sync::{mpsc, oneshot};
 use wasmtime::component::Component;
@@ -25,13 +25,63 @@ std::thread_local! {
 #[cfg(feature = "test-hooks")]
 pub const STOP_GRACE_MARKER: &[u8] = b"elastos-worker-stop-grace";
 
-fn sealed_state() -> ComponentState {
+struct V2Task {
+    abort: tokio::task::AbortHandle,
+    // Installed at the Ready decision, before the guest can enter run.
+    events: Option<mpsc::UnboundedSender<super::v2::elastos::bus::types::Event>>,
+}
+
+#[derive(Default)]
+pub struct WorkerStop {
+    requested: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
+    deadline: Arc<AtomicBool>,
+    wake: Arc<tokio::sync::Notify>,
+    task: Mutex<Option<V2Task>>,
+}
+
+impl WorkerStop {
+    pub fn request_stop(self: &Arc<Self>) -> io::Result<()> {
+        let mut slot = self.task.lock().expect("worker task");
+        super::raise_flag(&self.requested, &self.wake);
+        let Some(task) = slot.take() else {
+            return Ok(()); // compiling or synchronous v1
+        };
+        if task.abort.is_finished() {
+            return Ok(());
+        }
+        let Some(events) = task.events else {
+            super::raise_flag(&self.cancel, &self.wake);
+            task.abort.abort();
+            return Ok(());
+        };
+        let grace = std::time::Instant::now() + super::V2_STOP_GRACE;
+        let _ = events.send(super::v2::elastos::bus::types::Event::Closed);
+        drop(events);
+        // Neither guest execution nor the pipe reader owns the grace wait.
+        let stop = self.clone();
+        std::thread::Builder::new().spawn(move || {
+            std::thread::sleep(grace.saturating_duration_since(std::time::Instant::now()));
+            if !task.abort.is_finished() {
+                stop.deadline.store(true, Ordering::Release);
+                super::raise_flag(&stop.cancel, &stop.wake);
+                task.abort.abort();
+            }
+        })?;
+        Ok(())
+    }
+}
+
+fn sealed_state(stop: &WorkerStop) -> ComponentState {
     let mut state = ComponentState::new(None, String::new(), None);
     state.sealed = true;
+    state.stop_requested = stop.requested.clone();
+    state.cancel_requested = stop.cancel.clone();
+    state.wake = stop.wake.clone();
     state
 }
 
-pub fn run_v1(bytes: Vec<u8>, ready: impl FnOnce()) -> io::Result<Outcome> {
+pub fn run_v1(bytes: Vec<u8>, stop: &WorkerStop, ready: impl FnOnce()) -> io::Result<Outcome> {
     let (engine, component) = match guest_bytes(&bytes, false)? {
         GuestBytes::Compiled(engine, component) => (engine, component),
         GuestBytes::Rejected => {
@@ -50,13 +100,24 @@ pub fn run_v1(bytes: Vec<u8>, ready: impl FnOnce()) -> io::Result<Outcome> {
     {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let state = sealed_state();
+    let state = sealed_state(stop);
     let mut linker = Linker::new(&engine);
     if linker.instance("elastos:bus/types@1.0.0").is_err() {
         return Ok(Outcome::Trapped);
     }
+    if stop.requested.load(Ordering::Acquire) {
+        return Ok(Outcome::Stopped);
+    }
+    let publish = || {
+        if stop.requested.load(Ordering::Acquire) {
+            return Err(ActivationOutcome::Stopped);
+        }
+        ready();
+        Ok(())
+    };
     Ok(
-        match ComponentProvider::run_linked(&engine, &component, state, linker, ready) {
+        match ComponentProvider::run_linked(&engine, &component, state, linker, publish) {
+            Err(ActivationOutcome::Stopped) => Outcome::Stopped,
             Ok(()) => Outcome::Returned,
             Err(ActivationOutcome::Limited(_)) => Outcome::Limited,
             Err(_) => Outcome::Trapped,
@@ -64,11 +125,28 @@ pub fn run_v1(bytes: Vec<u8>, ready: impl FnOnce()) -> io::Result<Outcome> {
     )
 }
 
-pub fn run_v2_guest(bytes: Vec<u8>, ready: impl FnOnce() -> io::Result<()>) -> io::Result<Outcome> {
+pub fn run_v2_guest(
+    bytes: Vec<u8>,
+    stop: &WorkerStop,
+    ready: impl FnOnce() -> io::Result<()>,
+) -> io::Result<Outcome> {
+    #[cfg(not(feature = "test-hooks"))]
+    let fuel_slice = V2_FUEL_SLICE;
     #[cfg(feature = "test-hooks")]
-    let prove_stop_grace = bytes
-        .windows(STOP_GRACE_MARKER.len())
-        .any(|window| window == STOP_GRACE_MARKER);
+    let (prove_stop_grace, fuel_slice, pause_ms) = {
+        let marked = |tag: &[u8]| bytes.windows(tag.len()).any(|window| window == tag);
+        // Pace only the two spins. At 250 ms per yield the 30 ticks outlast
+        // both Home observation windows. At 5 ms the guest keeps spinning
+        // through the 200 ms grace. Both retain the test fuel and tick caps.
+        let (slice, pause) = if marked(b"worker-spin-home_start") {
+            (10_000, 250)
+        } else if marked(b"worker-spin-ignore") {
+            (10_000, 5)
+        } else {
+            (V2_FUEL_SLICE, 0)
+        };
+        (marked(STOP_GRACE_MARKER), slice, pause)
+    };
     let (engine, component) = match guest_bytes(&bytes, true)? {
         GuestBytes::Compiled(engine, component) => (engine, component),
         GuestBytes::Rejected => {
@@ -91,14 +169,14 @@ pub fn run_v2_guest(bytes: Vec<u8>, ready: impl FnOnce() -> io::Result<()>) -> i
     if linker.instance("elastos:bus/types@2.0.0").is_err() {
         return Ok(Outcome::Trapped);
     }
-    let state = sealed_state();
+    let state = sealed_state(stop);
     let limited = Arc::new(AtomicBool::new(false));
     let control = V2RunControl {
         exit_order: None,
         runtime_limit: limited.clone(),
         stop_requested: state.stop_requested.clone(),
         cancel_requested: state.cancel_requested.clone(),
-        stop_deadline_elapsed: Arc::new(AtomicBool::new(false)),
+        stop_deadline_elapsed: stop.deadline.clone(),
         #[cfg(not(any(test, feature = "test-hooks")))]
         max_ticks: super::V2_EPOCH_TICKS,
         #[cfg(any(test, feature = "test-hooks"))]
@@ -107,7 +185,7 @@ pub fn run_v2_guest(bytes: Vec<u8>, ready: impl FnOnce() -> io::Result<()>) -> i
         fuel: crate::providers::fuel_bucket::V2_BUCKET_CAPACITY,
         #[cfg(any(test, feature = "test-hooks"))]
         fuel: super::V2_TEST_FUEL,
-        fuel_slice: V2_FUEL_SLICE,
+        fuel_slice,
         #[cfg(test)]
         pending_read: Arc::new(AtomicBool::new(false)),
         #[cfg(test)]
@@ -117,16 +195,15 @@ pub fn run_v2_guest(bytes: Vec<u8>, ready: impl FnOnce() -> io::Result<()>) -> i
         #[cfg(feature = "test-fixtures")]
         observed_inputs: None,
     };
-    let stop = control.stop_requested.clone();
     let cancel = control.cancel_requested.clone();
     let deadline = control.stop_deadline_elapsed.clone();
     // Dropping the sender would close the stream under a parked guest.
-    let (_events, receiver) = mpsc::unbounded_channel();
+    let (events, receiver) = mpsc::unbounded_channel();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()?;
     let (started, start) = oneshot::channel();
-    let task = rt.spawn(ComponentProvider::run_v2_linked(
+    let guest = ComponentProvider::run_v2_linked(
         engine,
         component,
         state,
@@ -140,11 +217,44 @@ pub fn run_v2_guest(bytes: Vec<u8>, ready: impl FnOnce() -> io::Result<()>) -> i
             started.send(flushed).map_err(|_| closed())?;
             wait.await.map_err(|_| closed())
         },
-    ));
+    );
+    #[cfg(feature = "test-hooks")]
+    let guest = async move {
+        use std::future::{poll_fn, Future};
+        let mut guest = std::pin::pin!(guest);
+        poll_fn(|cx| {
+            let result = guest.as_mut().poll(cx);
+            if pause_ms > 0 && result.is_pending() {
+                std::thread::sleep(std::time::Duration::from_millis(pause_ms));
+            }
+            result
+        })
+        .await
+    };
+    let task = rt.spawn(guest);
+    // A current-thread runtime first polls the guest inside block_on.
+    {
+        let mut slot = stop.task.lock().expect("worker task");
+        if stop.requested.load(Ordering::Acquire) {
+            return Ok(Outcome::Stopped);
+        }
+        *slot = Some(V2Task {
+            abort: task.abort_handle(),
+            events: None,
+        });
+    }
     rt.block_on(async {
         // The caller owns the locked stdout. Keep run suspended until the flush succeeds.
         if let Ok(flushed) = start.await {
-            ready()?;
+            {
+                let mut slot = stop.task.lock().expect("worker task");
+                let Some(task) = slot.as_mut() else {
+                    return Ok(Outcome::Stopped);
+                };
+                // Keep the Ready write and the running Stop path in the same order.
+                ready()?;
+                task.events = Some(events);
+            }
             // GuestReady is already flushed. The first sleep lets the test
             // start its clock. The second sleep is the stop grace, in full.
             #[cfg(feature = "test-hooks")]
@@ -152,10 +262,12 @@ pub fn run_v2_guest(bytes: Vec<u8>, ready: impl FnOnce() -> io::Result<()>) -> i
                 std::thread::sleep(std::time::Duration::from_millis(200));
                 std::thread::sleep(super::V2_STOP_GRACE);
             }
-            flushed.send(()).map_err(|_| io::ErrorKind::BrokenPipe)?;
+            if flushed.send(()).is_err() && !deadline.load(Ordering::Acquire) {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
         }
         let result = task.await;
-        let stop_armed = stop.load(Ordering::Acquire);
+        let stop_armed = stop.requested.load(Ordering::Acquire);
         let cancel_armed = cancel.load(Ordering::Acquire);
         let deadline_armed = deadline.load(Ordering::Acquire);
         match result {
@@ -350,8 +462,10 @@ mod tests {
     #[test]
     fn engine_init_failure_is_not_a_guest_trap() {
         let _hold = HoldEngineRefusal::enter();
-        let v1 = super::run_v1(returning_v1_bytes(), || {});
-        let v2 = super::run_v2_guest(returning_v2_bytes(), || Ok(()));
+        let v1 = super::run_v1(returning_v1_bytes(), &super::WorkerStop::default(), || {});
+        let v2 = super::run_v2_guest(returning_v2_bytes(), &super::WorkerStop::default(), || {
+            Ok(())
+        });
         for (bus, result) in [("v1", v1), ("v2", v2)] {
             let err = result.unwrap_err();
             assert_eq!(
@@ -370,11 +484,11 @@ mod tests {
     fn byte_compile_failure_stays_a_guest_trap() {
         let junk = b"not-a-component".to_vec();
         assert_eq!(
-            super::run_v1(junk.clone(), || {}).unwrap(),
+            super::run_v1(junk.clone(), &super::WorkerStop::default(), || {}).unwrap(),
             Outcome::Trapped
         );
         assert_eq!(
-            super::run_v2_guest(junk, || Ok(())).unwrap(),
+            super::run_v2_guest(junk, &super::WorkerStop::default(), || Ok(())).unwrap(),
             Outcome::Trapped
         );
     }
