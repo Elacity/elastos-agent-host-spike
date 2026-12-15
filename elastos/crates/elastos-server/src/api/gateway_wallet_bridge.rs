@@ -18,6 +18,15 @@ use tokio::{net::TcpStream, time::timeout};
 #[derive(Clone)]
 pub(super) struct Endpoint(pub String, pub Option<&'static str>);
 impl Endpoint {
+    // Only control accepts a second Home name. RPC stays bound to the issued URL.
+    fn accepts_home_origin(&self, origin: &str) -> bool {
+        fn local_port(url: &str) -> Option<&str> {
+            url.strip_prefix("http://localhost:")
+                .or_else(|| url.strip_prefix("http://127.0.0.1:"))
+        }
+        origin == self.0 || local_port(&self.0).is_some_and(|port| local_port(origin) == Some(port))
+    }
+
     pub(super) fn tls(&self, data: &FsPath) -> anyhow::Result<RustlsAcceptor> {
         let url = url::Url::parse(&self.0)?;
         let host = url.host_str().context("host")?;
@@ -44,6 +53,12 @@ impl Endpoint {
         WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
             .build()?
             .verify_server_cert(leaf, rest, &name, &[], UnixTime::now())?;
+        let parsed = rustls::server::ParsedCertificate::try_from(leaf)?;
+        for alias in ["localhost", "127.0.0.1"] {
+            if alias != host {
+                rustls::client::verify_server_name(&parsed, &ServerName::try_from(alias)?)?;
+            }
+        }
         let key = PrivateKeyDer::from_pem_slice(&pem("leaf.key")?)?;
         let config = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()?
@@ -85,7 +100,8 @@ impl Listener {
         let service = MakeService::<_, axum::extract::Request>::make_service(&mut app, peer)
             .await
             .unwrap();
-        let (stream, service) = tls.accept(socket, service).await?;
+        let (stream, service) =
+            timeout(Duration::from_secs(5), tls.accept(socket, service)).await??;
         Ok((Box::new(stream), service))
     }
 }
@@ -229,7 +245,7 @@ pub(super) async fn control(
     let context = authority.home_launch_context();
     let mut book = state.browser_internet.bridge.lock().await;
     let result: anyhow::Result<Value> = async {
-        ensure!(single_header(&headers, "origin") == Some(ep.0.as_str()));
+        ensure!(ep.accepts_home_origin(single_header(&headers, "origin").context("origin")?));
         let owner = context.principal_id();
         book.prune();
         let (id, finish, valid) = match action {

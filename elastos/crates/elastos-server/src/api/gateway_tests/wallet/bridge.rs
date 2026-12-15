@@ -11,18 +11,21 @@ use std::{
 };
 
 const HOST: &str = "127.0.0.1:61180";
+const LOCAL_NAMES: &[&str] = &["localhost", "127.0.0.1"];
 const PIN: &str = "chrome-extension://fixture";
 fn endpoint() -> Endpoint {
     Endpoint(format!("http://{HOST}"), Some(PIN))
 }
-fn cert(data: &FsPath, host: &str, expired: bool) -> String {
+fn cert(data: &FsPath, names: &[&str], expired: bool) -> String {
     use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
     let key = KeyPair::generate().unwrap();
     let mut params = CertificateParams::default();
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let ca = params.self_signed(&key).unwrap();
     let leaf_key = KeyPair::generate().unwrap();
-    let mut params = CertificateParams::new(vec![host.to_string()]).unwrap();
+    let mut params =
+        CertificateParams::new(names.iter().copied().map(String::from).collect::<Vec<_>>())
+            .unwrap();
     if expired {
         params.not_after = rcgen::date_time_ymd(2001, 1, 1);
     }
@@ -43,11 +46,15 @@ fn verified_leaf_only() {
     let d = tmp.path();
     let tls = || endpoint().tls(d);
     assert!(tls().is_err());
-    cert(d, "localhost", false);
+    let dns = Endpoint("http://localhost:61180".into(), Some(PIN));
+    for name in LOCAL_NAMES {
+        cert(d, &[*name], false);
+        assert!(tls().is_err());
+        assert!(dns.tls(d).is_err());
+    }
+    cert(d, LOCAL_NAMES, true);
     assert!(tls().is_err());
-    cert(d, "127.0.0.1", true);
-    assert!(tls().is_err());
-    let ca = cert(d, "127.0.0.1", false);
+    let ca = cert(d, LOCAL_NAMES, false);
     assert!(tls().is_ok());
     let dir = d.join("wallet-bridge-tls/cert");
     use std::os::unix::fs::PermissionsExt;
@@ -56,7 +63,7 @@ fn verified_leaf_only() {
     assert!(tls().is_err());
     fs::set_permissions(&leaf_key, fs::Permissions::from_mode(0o600)).unwrap();
     let key = fs::read(&leaf_key).unwrap();
-    let other = cert(d, "127.0.0.1", false);
+    let other = cert(d, LOCAL_NAMES, false);
     fs::write(dir.join("ca.pem"), ca).unwrap();
     assert!(tls().is_err());
     fs::write(dir.join("ca.pem"), other).unwrap();
@@ -292,7 +299,7 @@ fn call(method: &str, params: Value) -> Value {
 fn setup() -> (tempfile::TempDir, TestPasskeyAuthority) {
     let dir = tempfile::tempdir().unwrap();
     let owner = passkey_authority_with_profile(dir.path(), "Bridge");
-    cert(dir.path(), "127.0.0.1", false);
+    cert(dir.path(), LOCAL_NAMES, false);
     (dir, owner)
 }
 
@@ -444,25 +451,108 @@ async fn exact_reads_and_zero_upstream_on_refusal() {
     assert_eq!(f.reads.count.load(Ordering::SeqCst), 13);
 }
 
-#[tokio::test]
-async fn tls_listener_separates_routes() {
-    let (dir, owner) = setup();
-    let f = Fixture::new(dir.path(), &owner).await;
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+async fn serve_home(
+    f: &Fixture,
+    bind: &str,
+) -> (
+    String,
+    reqwest::Client,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
+    let listener = TcpListener::bind((bind, 0)).await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let ep = Endpoint(format!("http://{addr}"), Some(PIN));
+    let host = format!("{bind}:{}", addr.port());
+    let ep = Endpoint(
+        gateway_server::trusted_gateway_api_url(&host).unwrap(),
+        Some(PIN),
+    );
     let app =
         gateway_router_with_api_url(f.state.clone(), ep.0.clone()).layer(Extension(ep.clone()));
     let server = axum_server::Server::<std::net::SocketAddr>::from_listener(listener)
         .acceptor(Listener(ep, f.state.clone()))
         .serve(app.into_make_service_with_connect_info::<std::net::SocketAddr>());
     let task = tokio::spawn(server);
-    let ca = fs::read_to_string(dir.path().join("wallet-bridge-tls/cert/ca.pem")).unwrap();
+    let ca = fs::read_to_string(f.state.data_dir.join("wallet-bridge-tls/cert/ca.pem")).unwrap();
     let client = crate::tls_provider::reqwest_client_builder_with_ca_pem(&ca)
         .unwrap()
         .no_proxy()
+        .timeout(Duration::from_secs(10))
         .build()
         .unwrap();
+    (host, client, task)
+}
+
+#[tokio::test]
+async fn tls_listener_closes_stalled_handshake() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (dir, owner) = setup();
+    let f = Fixture::new(dir.path(), &owner).await;
+    let (host, _client, task) = serve_home(&f, "127.0.0.1").await;
+    let mut socket = tokio::net::TcpStream::connect(host).await.unwrap();
+    let start = tokio::time::Instant::now();
+    socket.write_all(&[0x16]).await.unwrap();
+    // Allow one second for scheduling around the five-second handshake deadline.
+    let closed = tokio::time::timeout(Duration::from_secs(6), socket.read_u8()).await;
+    task.abort();
+    let _ = task.await;
+    assert_eq!(
+        closed.expect("handshake still open").unwrap_err().kind(),
+        std::io::ErrorKind::UnexpectedEof
+    );
+    assert!(start.elapsed() >= Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn localhost_home_registers_and_reads_over_tls() {
+    let (dir, owner) = setup();
+    let f = Fixture::new(dir.path(), &owner).await;
+    let (host, client, task) = serve_home(&f, "localhost").await;
+    let control = |authority: &str, body: Value| {
+        client
+            .post(format!(
+                "http://{host}/api/apps/home/wallet-connector/bridge"
+            ))
+            .header("host", authority)
+            .header("origin", format!("http://{authority}"))
+            .header("sec-fetch-site", "same-origin")
+            .header("x-elastos-home-token", &owner.home_token)
+            .json(&body)
+            .send()
+    };
+    f.offer("0x14").await;
+    let add = control(&host, json!({"action":"add","id":"tx","error":4902}))
+        .await
+        .unwrap();
+    assert_eq!(add.status(), StatusCode::OK);
+    let descriptor: Value = add.json().await.unwrap();
+    let url = descriptor["rpcUrls"][0].as_str().unwrap();
+    assert!(url.starts_with(&format!("https://{host}/chain/esc/")));
+    let read = |method| {
+        client
+            .post(url)
+            .header("origin", PIN)
+            .json(&call(method, json!([])))
+            .send()
+    };
+    let chain: Value = read("eth_chainId").await.unwrap().json().await.unwrap();
+    assert_eq!(chain["result"], "0x14");
+    // The same listener may be IPv6. Send the IPv4 Home authority over this connection.
+    let ipv4 = host.replace("localhost", "127.0.0.1");
+    let finish = control(&ipv4, json!({"action":"finish","id":"tx","added":true}))
+        .await
+        .unwrap();
+    assert_eq!(finish.status(), StatusCode::OK);
+    let block: Value = read("eth_blockNumber").await.unwrap().json().await.unwrap();
+    assert_eq!(block["result"], "block_number");
+    task.abort();
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn tls_listener_separates_routes() {
+    let (dir, owner) = setup();
+    let f = Fixture::new(dir.path(), &owner).await;
+    let (addr, client, task) = serve_home(&f, "127.0.0.1").await;
     let call = |scheme: &str, path: &str| client.post(format!("{scheme}://{addr}{path}")).send();
     assert_eq!(
         call("https", "/home/").await.unwrap().status(),
@@ -488,12 +578,47 @@ async fn tls_listener_separates_routes() {
     let _ = task.await;
 }
 
-#[tokio::test]
-async fn tls_handshake_and_routing_in_memory() {
-    use rustls::pki_types::{pem::PemObject, CertificateDer, ServerName};
+#[tokio::test(start_paused = true)]
+async fn stalled_handshake_drops_the_stream_at_five_seconds() {
     use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
     let (dir, owner) = setup();
     let f = Fixture::new(dir.path(), &owner).await;
+    let peer = HOST.parse::<std::net::SocketAddr>().unwrap();
+    let home = f
+        .home
+        .into_make_service_with_connect_info::<std::net::SocketAddr>()
+        .oneshot(peer)
+        .await
+        .unwrap();
+    let (mut client, server) = duplex(64);
+    client.write_all(&[0x16]).await.unwrap();
+    let start = tokio::time::Instant::now();
+    let result = Listener(endpoint(), f.state)
+        .select(peer, server, home)
+        .await;
+    assert!(matches!(result, Err(e) if e.kind() == std::io::ErrorKind::TimedOut));
+    assert_eq!(start.elapsed(), Duration::from_secs(5));
+    assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn tls_handshake_and_routing_in_memory() {
+    for host in [HOST, "localhost:61180"] {
+        check_home_bridge(host).await;
+    }
+}
+
+async fn check_home_bridge(host: &str) {
+    use rustls::pki_types::{pem::PemObject, CertificateDer, ServerName};
+    use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
+    let (dir, owner) = setup();
+    let mut f = Fixture::new(dir.path(), &owner).await;
+    let ep = Endpoint(
+        gateway_server::trusted_gateway_api_url(host).unwrap(),
+        Some(PIN),
+    );
+    f.home =
+        gateway_router_with_api_url(f.state.clone(), ep.0.clone()).layer(Extension(ep.clone()));
     let ca =
         CertificateDer::from_pem_file(dir.path().join("wallet-bridge-tls/cert/ca.pem")).unwrap();
     let mut roots = rustls::RootCertStore::empty();
@@ -511,7 +636,7 @@ async fn tls_handshake_and_routing_in_memory() {
         .oneshot(peer)
         .await
         .unwrap();
-    let listener = Listener(endpoint(), f.state.clone());
+    let listener = Listener(ep, f.state.clone());
     let (mut client, server) = duplex(65536);
     client.write_all(&[0x16]).await.unwrap();
     assert!(listener
@@ -530,18 +655,36 @@ async fn tls_handshake_and_routing_in_memory() {
     stream.read_exact(&mut bytes).await.unwrap();
     assert_eq!(&bytes, b"GET");
     f.offer("0x14").await;
-    let path = f.add().await.unwrap();
-    let req = || {
-        Request::post(&path)
-            .header("host", HOST)
+    let add = f
+        .control(json!({"action":"add","id":"tx","error":4902}))
+        .await
+        .unwrap();
+    let path = add["rpcUrls"][0]
+        .as_str()
+        .unwrap()
+        .strip_prefix(&format!("https://{host}"))
+        .unwrap();
+    let req = |method| {
+        Request::post(path)
+            .header("host", host)
             .header("origin", PIN)
-            .body(Body::from(call("eth_chainId", json!([])).to_string()))
+            .body(Body::from(call(method, json!([])).to_string()))
             .unwrap()
     };
-    assert!(!plain.oneshot(req()).await.unwrap().status().is_success());
+    assert!(!plain
+        .oneshot(req("eth_chainId"))
+        .await
+        .unwrap()
+        .status()
+        .is_success());
     let (client, server) = duplex(65536);
     let (client, accepted) = tokio::join!(
-        tls.connect(ServerName::try_from("127.0.0.1").unwrap(), client),
+        tls.connect(
+            ServerName::try_from(host.split_once(':').unwrap().0)
+                .unwrap()
+                .to_owned(),
+            client
+        ),
         listener.select(peer, server, home)
     );
     let mut client = client.unwrap();
@@ -555,10 +698,22 @@ async fn tls_handshake_and_routing_in_memory() {
         StatusCode::NOT_FOUND
     );
     assert_eq!(
-        bridge.oneshot(req()).await.unwrap().status(),
+        bridge
+            .clone()
+            .oneshot(req("eth_chainId"))
+            .await
+            .unwrap()
+            .status(),
         StatusCode::OK
     );
     assert!(f.finish(true).await);
+    let block = bridge.oneshot(req("eth_blockNumber")).await.unwrap();
+    assert_eq!(block.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(block.into_body(), 8192).await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes).unwrap()["result"],
+        "block_number"
+    );
 }
 
 #[tokio::test]
@@ -819,7 +974,7 @@ async fn wallet_bridge_body_limit() {
 fn wallet_bridge_pem_limit() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
-    let mut pem = cert(d, "127.0.0.1", false).into_bytes();
+    let mut pem = cert(d, LOCAL_NAMES, false).into_bytes();
     let path = d.join("wallet-bridge-tls/cert/ca.pem");
     pem.resize(65536, b'\n');
     fs::write(&path, &pem).unwrap();
@@ -871,12 +1026,24 @@ async fn wallet_bridge_control_requires_configured_home_origin_and_home_token() 
     let capsule = app_token_for_authority(dir.path(), WALLET_CAPSULE_ID, &owner);
     for (host, origin, token, status) in [
         (
-            "localhost:61180",
-            "http://localhost:61180",
+            "[::1]:61180",
+            "http://[::1]:61180",
             &owner.home_token,
             StatusCode::CONFLICT,
         ),
+        (
+            "localhost:61181",
+            "http://localhost:61181",
+            &owner.home_token,
+            StatusCode::FORBIDDEN,
+        ),
         (HOST, "null", &capsule, StatusCode::FORBIDDEN),
+        (
+            "localhost:61180",
+            "http://localhost:61180",
+            &owner.home_token,
+            StatusCode::OK,
+        ),
     ] {
         let request = test_browser_request(host, origin)
             .method("POST")
@@ -889,10 +1056,9 @@ async fn wallet_bridge_control_requires_configured_home_origin_and_home_token() 
             f.home.clone().oneshot(request).await.unwrap().status(),
             status
         );
-        assert_eq!(f.read(&url, "eth_chainId").await, Some(json!("0x14")));
+        let expected = (status != StatusCode::OK).then(|| json!("0x14"));
+        assert_eq!(f.read(&url, "eth_chainId").await, expected);
     }
-    assert!(f.control(json!({"action":"revoke"})).await.is_some());
-    assert!(f.read(&url, "eth_chainId").await.is_none());
 }
 
 #[tokio::test]
@@ -994,7 +1160,7 @@ async fn wallet_bridge_reads_match_chain_provider_requests() {
 async fn wallet_bridge_add_refuses_an_unprotected_home() {
     let dir = tempfile::tempdir().unwrap();
     let owner = passkey_authority(dir.path());
-    cert(dir.path(), "127.0.0.1", false);
+    cert(dir.path(), LOCAL_NAMES, false);
     let f = Fixture::new(dir.path(), &owner).await;
     f.offer("0x14").await;
     assert_eq!(
@@ -1021,7 +1187,7 @@ async fn wallet_bridge_control_names_the_refusal() {
             .await,
         "tls"
     );
-    cert(dir.path(), "127.0.0.1", false);
+    cert(dir.path(), LOCAL_NAMES, false);
     fs::write(
         dir.path().join("wallet-bridge-tls/cert/leaf.pem"),
         b"not-a-cert",
@@ -1033,7 +1199,7 @@ async fn wallet_bridge_control_names_the_refusal() {
             .await,
         "tls"
     );
-    cert(dir.path(), "127.0.0.1", false);
+    cert(dir.path(), LOCAL_NAMES, false);
     fs::remove_file(dir.path().join("browser-internet.json")).unwrap();
     f.offer("0x14").await;
     assert_eq!(
@@ -1189,10 +1355,10 @@ async fn wallet_bridge_refuses_query_authority_and_bad_jsonrpc() {
 fn wallet_bridge_tls_refuses_a_non_loopback_host() {
     let tmp = tempfile::tempdir().unwrap();
     let d = tmp.path();
-    cert(d, "192.0.2.1", false);
+    cert(d, &["localhost", "127.0.0.1", "192.0.2.1"], false);
     let public = Endpoint("http://192.0.2.1:443".into(), Some(PIN));
     assert!(public.tls(d).is_err());
-    cert(d, "127.0.0.1", false);
+    cert(d, LOCAL_NAMES, false);
     assert!(endpoint().tls(d).is_ok());
 }
 
@@ -1200,7 +1366,7 @@ fn wallet_bridge_tls_refuses_a_non_loopback_host() {
 fn wallet_bridge_tls_refuses_an_ancestor_symlink() {
     let tmp = tempfile::tempdir().unwrap();
     let d = tmp.path();
-    cert(d, "127.0.0.1", false);
+    cert(d, LOCAL_NAMES, false);
     let issued = d.join("wallet-bridge-tls");
     let real = d.join("real-tls");
     fs::rename(&issued, &real).unwrap();

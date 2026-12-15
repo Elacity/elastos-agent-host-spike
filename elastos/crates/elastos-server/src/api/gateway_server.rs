@@ -299,7 +299,7 @@ pub(super) async fn start_gateway_server_with_shutdown(
     Ok(())
 }
 
-fn trusted_gateway_api_url(addr: &str) -> anyhow::Result<String> {
+pub(super) fn trusted_gateway_api_url(addr: &str) -> anyhow::Result<String> {
     let authority = addr
         .parse::<axum::http::uri::Authority>()
         .map_err(|err| anyhow::anyhow!("invalid Gateway bind address {addr}: {err}"))?;
