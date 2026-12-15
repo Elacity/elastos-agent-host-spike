@@ -513,6 +513,18 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-server/src/api/gateway_home_system.rs",
+        "forward_frame_input",
+        "bearer_auth",
+        1,
+        mark(
+            "home-own",
+            "frame attach shell",
+            "verified principal",
+            "Home holds the shell it minted for this principal; resident frame press and submit admit that shell and refuse a Home launch token",
+        ),
+    ),
+    row(
+        "elastos-server/src/api/gateway_home_system.rs",
         "home_events",
         "require_home_runtime_wallet_authority",
         1,
@@ -531,13 +543,6 @@ fn rows() -> Vec<HeldRow> {
         "load_or_create_did",
         1,
         mark("home-own", "device DID", "Home", "Home services show this device's DID"),
-    ),
-    row(
-        "elastos-server/src/api/gateway_home_system.rs",
-        "home_v2_frame_press",
-        "bearer_auth",
-        1,
-        mark("home-own", "managed Runtime attach shell token", "Home", "Home uses the verified principal's shell token to send the press to the managed Runtime"),
     ),
     row(
         "elastos-server/src/api/gateway_home_system.rs",
@@ -1509,6 +1514,13 @@ fn rows() -> Vec<HeldRow> {
         ),
     ),
     row(
+        "elastos-server/src/server_infra/managed.rs",
+        "admit",
+        "load_existing_device_key",
+        1,
+        mark("runtime-own", "device key", "Home", "Runtime verifies the installed identity before Home starts and returns only its public DID."),
+    ),
+    row(
         "elastos-server/src/server_infra.rs",
         "setup_server_infrastructure_impl",
         "CapabilityManager::load_or_generate",
@@ -1811,6 +1823,7 @@ fn needles() -> Vec<(String, String)> {
         call(&["load_or_", "create_did"]),
         call(&["load_authority_", "did"]),
         call(&["load_existing_", "did"]),
+        call(&["load_existing_", "device_key"]),
         call(&["load_existing_", "device_signing_key"]),
         call(&["load_or_", "create_device_key"]),
         call(&["device_key_", "path"]),
@@ -1841,6 +1854,7 @@ fn device_key_labels() -> BTreeSet<String> {
         ["load_or_", "create_did"].concat(),
         ["load_authority_", "did"].concat(),
         ["load_existing_", "did"].concat(),
+        ["load_existing_", "device_key"].concat(),
         ["load_existing_", "device_signing_key"].concat(),
         ["load_or_", "create_device_key"].concat(),
         ["device_key_", "path"].concat(),

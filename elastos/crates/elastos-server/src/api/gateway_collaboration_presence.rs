@@ -206,14 +206,12 @@ pub(super) fn authenticated_presence_presentation_for_context(
     let proof_binding_id = context
         .proof_binding_id()
         .ok_or(HomePresenceAuthenticationError::Denied)?;
-    let auth_state = crate::auth::load_auth_state(&state.data_dir)
+    let principals = crate::auth::reads::PrincipalView::read(&state.data_dir)
         .map_err(|_| HomePresenceAuthenticationError::Internal)?;
-    let principal = auth_state
-        .principals
-        .into_iter()
-        .find(|principal| principal.proof_binding_id == proof_binding_id)
+    let principal = principals
+        .by_proof_binding(proof_binding_id)
         .ok_or(HomePresenceAuthenticationError::Denied)?;
-    crate::auth::ensure_proof_binding_not_revoked(&principal)
+    crate::auth::ensure_proof_binding_not_revoked(principal)
         .map_err(|_| HomePresenceAuthenticationError::Denied)?;
     if principal.principal_id != context.principal_id() {
         return Err(HomePresenceAuthenticationError::Denied);
@@ -231,7 +229,7 @@ pub(super) fn authenticated_presence_presentation_for_context(
         return Err(HomePresenceAuthenticationError::Internal);
     }
     Ok(AuthenticatedPresencePresentation {
-        principal_id: principal.principal_id,
+        principal_id: principal.principal_id.clone(),
         profile: profile.clone(),
         display_name,
         handle: profile.document().handle.clone(),
