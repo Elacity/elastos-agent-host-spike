@@ -318,4 +318,6 @@
 # and the v2 stop grace can sleep. The worker channel can close stdout while
 # stdin stays open, so that grace and the broken-pipe falsifier run under the
 # real fence. Measured 18208 -> 18230 with python3 scripts/core-size.py.
-18230
+# +1: CORE-3 slice 2b gates WorkerChannel::close_stdout on tests or test-hooks.
+# The counter includes feature gates. Measured 18230 -> 18231 with python3 scripts/core-size.py.
+18231

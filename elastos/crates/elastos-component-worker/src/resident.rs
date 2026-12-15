@@ -18,17 +18,14 @@ fn read_control(
     // Process an already buffered Stop before releasing compilation. Silence
     // between frames is unbounded, including after the one permitted Stop.
     let mut first = [0];
-    let buffered = loop {
-        match pipe.input.read(&mut first) {
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Ok(1) => break true,
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                let _ = start.send(());
-                pipe.read_exact(&mut first)?;
-                break false;
-            }
-            _ => return Err(io::ErrorKind::BrokenPipe.into()),
+    let buffered = match pipe.input.read_exact(&mut first) {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+            let _ = start.send(());
+            pipe.read_exact(&mut first)?;
+            false
         }
+        _ => return Err(io::ErrorKind::BrokenPipe.into()),
     };
     if first[0] != 0 {
         return Err(io::ErrorKind::InvalidData.into());

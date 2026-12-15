@@ -1,7 +1,7 @@
 //! Single-use engine entry for the confined worker.
 use super::{
-    ActivationOutcome, ComponentProvider, ComponentState, Linker, V2End, V2RunControl,
-    V2_FUEL_SLICE,
+    ActivationOutcome, ComponentProvider, ComponentState, EngineProfile, Linker, V2End,
+    V2RunControl, V2_FUEL_SLICE,
 };
 use elastos_common::worker_load::Outcome;
 use elastos_common::ElastosError;
@@ -11,6 +11,13 @@ use std::sync::{
     Arc, Mutex,
 };
 use tokio::sync::{mpsc, oneshot};
+use wasmtime::component::Component;
+use wasmtime::Engine;
+
+#[cfg(test)]
+std::thread_local! {
+    static REFUSE_ENGINE_INIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// Admitted bytes that carry this marker sleep for the v2 stop grace after
 /// GuestReady. The confined worker test measures that wait. A normal build
@@ -75,11 +82,14 @@ fn sealed_state(stop: &WorkerStop) -> ComponentState {
 }
 
 pub fn run_v1(bytes: Vec<u8>, stop: &WorkerStop, ready: impl FnOnce()) -> io::Result<Outcome> {
-    let Ok((engine, component)) = ComponentProvider::compile_component(&bytes, false) else {
-        if exports_lifecycle(&bytes, true, "elastos:bus/lifecycle@2.0.0") {
-            return Err(io::ErrorKind::InvalidData.into());
+    let (engine, component) = match guest_bytes(&bytes, false)? {
+        GuestBytes::Compiled(engine, component) => (engine, component),
+        GuestBytes::Rejected => {
+            if exports_lifecycle(&bytes, true, "elastos:bus/lifecycle@2.0.0")? {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            return Ok(Outcome::Trapped);
         }
-        return Ok(Outcome::Trapped);
     };
     drop(bytes);
     // The other bus's lifecycle export is a protocol mismatch. The process
@@ -137,11 +147,14 @@ pub fn run_v2_guest(
         };
         (marked(STOP_GRACE_MARKER), slice, pause)
     };
-    let Ok((engine, component)) = ComponentProvider::compile_component(&bytes, true) else {
-        if exports_lifecycle(&bytes, false, "elastos:bus/lifecycle@1.0.0") {
-            return Err(io::ErrorKind::InvalidData.into());
+    let (engine, component) = match guest_bytes(&bytes, true)? {
+        GuestBytes::Compiled(engine, component) => (engine, component),
+        GuestBytes::Rejected => {
+            if exports_lifecycle(&bytes, false, "elastos:bus/lifecycle@1.0.0")? {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            return Ok(Outcome::Trapped);
         }
-        return Ok(Outcome::Trapped);
     };
     drop(bytes);
     // The other bus's lifecycle export is a protocol mismatch. The process
@@ -279,13 +292,47 @@ pub fn run_v2_guest(
     })
 }
 
+enum GuestBytes {
+    Compiled(Engine, Component),
+    Rejected,
+}
+
+fn resolve_engine(v2: bool) -> elastos_common::Result<Engine> {
+    #[cfg(test)]
+    if REFUSE_ENGINE_INIT.with(std::cell::Cell::get) {
+        return Err(ElastosError::Compute("component engine init failed".into()));
+    }
+    let profile = if cfg!(target_os = "linux") {
+        EngineProfile::LinuxWorker
+    } else {
+        EngineProfile::Standard
+    };
+    if v2 {
+        ComponentProvider::v2_engine_for(profile)
+    } else {
+        ComponentProvider::engine_for(profile)
+    }
+}
+
+/// Engine setup failure stays an I/O error. Rejected bytes are not a setup failure.
+fn guest_bytes(bytes: &[u8], v2: bool) -> io::Result<GuestBytes> {
+    let engine = resolve_engine(v2).map_err(io::Error::other)?;
+    Ok(match Component::from_binary(&engine, bytes) {
+        Ok(component) => GuestBytes::Compiled(engine, component),
+        Err(_) => GuestBytes::Rejected,
+    })
+}
+
 /// A lifecycle export compiled for the other engine. Used when the requested
 /// engine rejects the bytes, so a mismatch still exits without Ended.
-fn exports_lifecycle(bytes: &[u8], as_v2: bool, export: &str) -> bool {
-    let Ok((_, component)) = ComponentProvider::compile_component(bytes, as_v2) else {
-        return false;
-    };
-    component.get_export_index(None, export).is_some()
+/// Setup failure of that engine is an I/O error, not a missing export.
+fn exports_lifecycle(bytes: &[u8], as_v2: bool, export: &str) -> io::Result<bool> {
+    match guest_bytes(bytes, as_v2)? {
+        GuestBytes::Compiled(_, component) => {
+            Ok(component.get_export_index(None, export).is_some())
+        }
+        GuestBytes::Rejected => Ok(false),
+    }
 }
 
 /// Stop outcomes are reported only when this run armed the matching flag.
@@ -318,6 +365,25 @@ mod tests {
     use elastos_common::worker_load::Outcome;
 
     #[test]
+    fn only_linux_workers_copy_static_memory() {
+        use super::ComponentProvider;
+
+        for (bus, v2, resident) in [
+            ("v1", false, ComponentProvider::engine()),
+            ("v2", true, ComponentProvider::v2_engine()),
+        ] {
+            let worker = super::resolve_engine(v2).expect("worker engine");
+            let resident = resident.expect("resident engine");
+            assert!(resident.get_memory_init_cow(), "{bus} resident");
+            assert_eq!(
+                worker.get_memory_init_cow(),
+                !cfg!(target_os = "linux"),
+                "{bus} worker"
+            );
+        }
+    }
+
+    #[test]
     fn stop_outcomes_require_the_armed_flag() {
         assert_eq!(guest_end(V2End::Returned, false, false), Outcome::Returned);
         assert_eq!(guest_end(V2End::Stopped, false, false), Outcome::Trapped);
@@ -338,5 +404,92 @@ mod tests {
         assert_eq!(cancellation(true, false, true), None);
         assert_eq!(cancellation(true, true, false), Some(Outcome::Stopped));
         assert_eq!(cancellation(true, true, true), Some(Outcome::StopDeadline));
+    }
+
+    struct HoldEngineRefusal;
+
+    impl HoldEngineRefusal {
+        fn enter() -> Self {
+            super::REFUSE_ENGINE_INIT.with(|slot| slot.set(true));
+            Self
+        }
+    }
+
+    impl Drop for HoldEngineRefusal {
+        fn drop(&mut self) {
+            super::REFUSE_ENGINE_INIT.with(|slot| slot.set(false));
+        }
+    }
+
+    fn returning_v1_bytes() -> Vec<u8> {
+        wat::parse_str(
+            r#"(component
+              (import "elastos:bus/types@1.0.0" (instance $types
+                (type $error (variant
+                  (case "denied" string) (case "not-found" string)
+                  (case "invalid" string) (case "unavailable" string)
+                  (case "timeout" string) (case "internal" string)))
+                (export "bus-error" (type (eq $error)))))
+              (alias export $types "bus-error" (type $bus-error))
+              (core module $m
+                (memory (export "memory") 1)
+                (func (export "run") (result i32) (i32.const 0)))
+              (core instance $i (instantiate $m))
+              (func $run (result (result (error $bus-error)))
+                (canon lift (core func $i "run") (memory $i "memory")))
+              (instance $lifecycle (export "run" (func $run)))
+              (export "elastos:bus/lifecycle@1.0.0" (instance $lifecycle)))"#,
+        )
+        .expect("returning v1 guest")
+    }
+
+    fn returning_v2_bytes() -> Vec<u8> {
+        let source = include_str!("../../../../../tests/fixtures/components/v2-resident.wat");
+        let parked = concat!(
+            "local.get $stream global.set $events\n",
+            "      call $new global.set $set\n",
+            "      call $next",
+        );
+        let guest = source.replacen(
+            parked,
+            "i32.const 0 i32.const 0 i32.const 0 i32.const 0 call $done i32.const 0",
+            1,
+        );
+        assert_ne!(guest, source, "the returning edit missed the parked guest");
+        wat::parse_str(guest).expect("returning v2 guest")
+    }
+
+    #[test]
+    fn engine_init_failure_is_not_a_guest_trap() {
+        let _hold = HoldEngineRefusal::enter();
+        let v1 = super::run_v1(returning_v1_bytes(), &super::WorkerStop::default(), || {});
+        let v2 = super::run_v2_guest(returning_v2_bytes(), &super::WorkerStop::default(), || {
+            Ok(())
+        });
+        for (bus, result) in [("v1", v1), ("v2", v2)] {
+            let err = result.unwrap_err();
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::Other,
+                "{bus} engine init must fail the worker, got {err}"
+            );
+            assert!(
+                err.to_string().contains("engine"),
+                "{bus} engine init error must name the engine, got {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn byte_compile_failure_stays_a_guest_trap() {
+        let junk = b"not-a-component".to_vec();
+        assert_eq!(
+            super::run_v1(junk.clone(), &super::WorkerStop::default(), || {}).unwrap(),
+            Outcome::Trapped
+        );
+        assert_eq!(
+            super::run_v2_guest(junk, &super::WorkerStop::default(), || Ok(())).unwrap(),
+            Outcome::Trapped
+        );
     }
 }

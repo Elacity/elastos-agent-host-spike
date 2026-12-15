@@ -18,7 +18,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(elastos_unsupported_os_che
 elastos-compute = { path = "../elastos-compute", features = ["test-hooks"] }
 
 [dev-dependencies]
-elastos-runtime = { path = "../elastos-runtime" }
+elastos-runtime = { path = "../elastos-runtime", features = ["test-hooks"] }
 serde_json = "1.0"
 hex = "0.4"
 tempfile = "3.10"
