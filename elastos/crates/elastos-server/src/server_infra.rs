@@ -65,6 +65,9 @@ const CONTENT_REPAIR_SCHEDULER_DEFAULT_MAX_ATTEMPTS: u64 = 3;
 const CONTENT_REPAIR_SCHEDULER_DEFAULT_FAILURE_BUDGET: u64 = 5;
 const BROWSER_ENGINE_PROVIDER_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 const MODEL_PROVIDER_ID: &str = "model-provider";
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+static MODEL_PROVIDER_SPAWNS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 const MODEL_PROVIDER_PROTOCOL_VERSION: &str = "elastos.model-provider/v1";
 const MODEL_PROVIDER_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(all(test, unix))]
@@ -1010,6 +1013,12 @@ fn startup_data_dir() -> PathBuf {
     }
     default_data_dir()
 }
+
+// Only the fixture supplies a verified endpoint until the installer handoff exists.
+#[cfg(all(test, unix))]
+mod managed;
+#[cfg(all(test, unix))]
+mod managed_tests;
 
 // Each composition exposes a small Send future. The startup implementation,
 // including model refresh settlement, proves Send once at this boundary.
@@ -2012,6 +2021,9 @@ async fn setup_server_infrastructure_impl(
                     };
                     match bridge_result {
                         Ok((bridge, local_sockets, confined_config, hosted_listener)) => {
+                            #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+                            MODEL_PROVIDER_SPAWNS
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             #[cfg(unix)]
                             let projection_changed =
                                 model_config.extra["offers"] != confined_config.extra["offers"];
@@ -16183,7 +16195,7 @@ fn main() {
     }
 
     /// Fix one scratch directory's mode so it does not follow the operator umask.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn set_scratch_mode(directory: &Path, mode: u32) {
         fs::set_permissions(directory, fs::Permissions::from_mode(mode)).unwrap();
     }
@@ -16191,32 +16203,55 @@ fn main() {
     /// Install the probe as the model provider below one scratch data root. The
     /// startup path verifies the binary against that root's manifest and reads
     /// the operator model config below it, so it reaches only scratch files.
-    #[cfg(target_os = "linux")]
-    fn staged_model_probe() -> StagedModelProbe {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn staged_model_probe() -> StagedModelProbe {
         let scratch = TempDir::new().unwrap();
         // Startup refuses an identity root writable by others, so the probe's
         // own scratch roots are 0700 whatever the operator umask is.
         set_scratch_mode(scratch.path(), 0o700);
-        let root = scratch.path().join("data/elastos");
+        let root = second_host_data_dir(scratch.path(), &scratch.path().join("data"));
         let bin = root.join("bin");
         fs::create_dir_all(&bin).unwrap();
-        for directory in [&root, &scratch.path().join("data")] {
+        for directory in root.ancestors().take_while(|path| *path != scratch.path()) {
             set_scratch_mode(directory, 0o700);
         }
         let probe = bin.join("model-provider");
         let source = scratch.path().join("probe.rs");
-        fs::write(
-            &source,
-            include_str!("../../elastos-runtime/tests/fixtures/linux_model_seccomp_probe.rs"),
+        #[cfg(target_os = "linux")]
+        let program =
+            include_str!("../../elastos-runtime/tests/fixtures/linux_model_seccomp_probe.rs");
+        #[cfg(target_os = "macos")]
+        let program = r##"
+            use std::io::{self, BufRead as _, Write as _};
+
+            fn main() {
+                let mut stdout = io::stdout().lock();
+                for line in io::stdin().lock().lines() {
+                    let line = line.unwrap();
+                    writeln!(stdout, "{}", r#"{"status":"ok","data":{"provider":"model-provider","protocol_version":"elastos.model-provider/v1"}}"#).unwrap();
+                    stdout.flush().unwrap();
+                    if line.contains("shutdown") { break; }
+                }
+            }
+        "##;
+        fs::write(&source, program).unwrap();
+        let built = tokio::time::timeout(
+            Duration::from_secs(60),
+            tokio::process::Command::new("rustc")
+                .args(["--edition", "2021", "-o"])
+                .arg(&probe)
+                .arg(&source)
+                .kill_on_drop(true)
+                .output(),
         )
+        .await
+        .expect("model probe build timed out")
         .unwrap();
-        let built = Command::new("rustc")
-            .args(["--edition", "2021", "-o"])
-            .arg(&probe)
-            .arg(&source)
-            .output()
-            .unwrap();
-        assert!(built.status.success(), "probe build failed");
+        assert!(
+            built.status.success(),
+            "probe build failed: {}",
+            String::from_utf8_lossy(&built.stderr)
+        );
         fs::set_permissions(&probe, fs::Permissions::from_mode(0o755)).unwrap();
         use sha2::Digest as _;
         let checksum = format!(
@@ -16277,10 +16312,141 @@ fn main() {
         StagedModelProbe { scratch, root }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     struct StagedModelProbe {
         scratch: TempDir,
         root: PathBuf,
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn managed_child_and_gateway_spawn_exactly_one_model_provider() {
+        use elastos_common::localhost::{
+            publisher_release_head_path, publisher_release_manifest_path,
+        };
+        const PROBE: &str = "ELASTOS_TEST_MODEL_GATEWAY";
+
+        // Run each startup in a fresh process so the Home, role and spawn count are private.
+        async fn run(home: &Path, gateway: &Path, subordinate: bool) {
+            let xdg = home.join(if subordinate { ".local/share" } else { "data" });
+            let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(PROBE, gateway)
+                .kill_on_drop(true);
+            if subordinate {
+                crate::runtime_control::configure_subordinate_runtime(
+                    command.as_std_mut(),
+                    gateway,
+                    home,
+                );
+            } else {
+                command
+                    .env_remove("ELASTOS_ALLOW_SUBORDINATE_RUNTIME_HOST")
+                    .env("HOME", home)
+                    .env("XDG_DATA_HOME", &xdg)
+                    .env("ELASTOS_CAPSULE_BIN_DIR", gateway.join("bin"));
+            }
+            let limit = Duration::from_secs(if subordinate { 15 } else { 30 });
+            let result = tokio::time::timeout(limit, command.output())
+                .await
+                .expect("model startup timed out")
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let count = second_host_data_dir(home, &xdg).join(".model-spawns");
+            assert_eq!(
+                fs::read_to_string(count).unwrap(),
+                if subordinate { "0" } else { "1" },
+                "unexpected model-provider spawn count for {home:?}"
+            );
+        }
+
+        let Some(gateway) = std::env::var_os(PROBE).map(PathBuf::from) else {
+            // The probe replaces the serve arguments. Keep its environment writer
+            // tied to the command that ensure_managed_runtime actually starts.
+            let writer = include_str!("runtime_control.rs")
+                .split_once("async fn ensure_managed_runtime(")
+                .unwrap()
+                .1
+                .split_once("prepared.attach_std(&mut child")
+                .unwrap()
+                .0;
+            assert!(writer.contains("configure_subordinate_runtime(&mut child,"));
+            let _heavy = crate::test_support::enter_heavy_test().await;
+            let probe = staged_model_probe().await;
+            run(probe.scratch.path(), &probe.root, false).await;
+            return;
+        };
+        let data = default_data_dir();
+        let home = gateway.join("managed-runtimes/home/home");
+        let child = second_host_data_dir(&home, &home.join(".local/share"));
+        let owner = data == gateway;
+        assert!(owner || data == child);
+        assert!(binaries::AdmittedProvider::admit(&data, MODEL_PROVIDER_ID)
+            .unwrap()
+            .is_some());
+        elastos_server::tls_provider::install_process_provider().unwrap();
+        // Both profiles run the same model startup without the unrelated localhost helper.
+        let mut infra = if owner {
+            setup_gateway_infrastructure()
+        } else {
+            setup_control_plane_infrastructure()
+        }
+        .await
+        .unwrap();
+        let route = infra
+            .provider_registry
+            .registration_for_uri("elastos://model/offers")
+            .await
+            .map(|registration| registration.route);
+        if owner {
+            // Project the signed release and operator offer, sharing the gateway's bin/.
+            for source in [
+                gateway.join("components.json"),
+                gateway.join("sources.json"),
+                publisher_release_head_path(&gateway),
+                publisher_release_manifest_path(&gateway),
+                gateway.join("capsules/model-provider/capsule.json"),
+                model_provider_config_path(&gateway),
+            ] {
+                let destination = child.join(source.strip_prefix(&gateway).unwrap());
+                owner_only_test_dir(destination.parent().unwrap());
+                fs::copy(source, destination).unwrap();
+            }
+            owner_only_test_dir(&child.join("providers"));
+            run(&home, &gateway, true).await;
+        }
+        if route.is_some() {
+            infra
+                .provider_registry
+                .unregister_sub_provider("model")
+                .await
+                .unwrap();
+        }
+        if let Some(carrier) = infra.carrier_service.as_mut() {
+            carrier.shutdown().await.unwrap();
+        }
+        let spawns = MODEL_PROVIDER_SPAWNS.load(std::sync::atomic::Ordering::Relaxed);
+        fs::write(data.join(".model-spawns"), spawns.to_string()).unwrap();
+        if owner {
+            assert_eq!(route.as_deref(), Some("model"), "gateway model route");
+        } else {
+            assert!(
+                route.is_none(),
+                "the managed child registered the model route"
+            );
+            assert!(
+                binaries::resolve_verified_native_provider_binary(MODEL_PROVIDER_ID)
+                    .unwrap()
+                    .is_none(),
+                "the managed child selected a second model provider"
+            );
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -16315,7 +16481,7 @@ fn main() {
     #[tokio::test]
     async fn linux_model_startup_starts_provider_through_the_egress_filtered_spawn() {
         let _heavy = crate::test_support::enter_heavy_test().await;
-        let probe = staged_model_probe();
+        let probe = staged_model_probe().await;
         let root = probe.root.clone();
         let Output {
             status,

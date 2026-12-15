@@ -239,19 +239,20 @@ fn places() -> Vec<Place> {
             1,
             "Carrier network router; outside capsule start",
         ),
+        // Releases keep shell host-only until older updaters accept its capsule metadata.
         place(
             "elastos-server/src/main.rs",
             "serve_web_capsule",
             "spawn()".to_string(),
             1,
-            "CID+DID+closure for the signed shell capsule",
+            "CID+DID for the signed host-only shell executable",
         ),
         place(
             "elastos-server/src/serve_cmd.rs",
             "run_serve",
             "spawn()".to_string(),
             1,
-            "CID+DID+closure for the signed shell capsule",
+            "CID+DID for the signed host-only shell executable",
         ),
         place(
             "elastos-server/src/setup/browser_linux.rs",
@@ -925,6 +926,8 @@ pub(super) fn production_sources() -> BTreeMap<String, String> {
     let mut queue = vec![
         crates.join("elastos-server/src/lib.rs"),
         crates.join("elastos-server/src/main.rs"),
+        // Count the staged Runtime composition even before the installer can select it.
+        crates.join("elastos-server/src/server_infra/managed.rs"),
         crates.join("elastos-runtime/src/lib.rs"),
         crates.join("elastos-vz/src/lib.rs"),
         crates.join("elastos-vz/src/bin/browser-vz-engine-supervisor.rs"),

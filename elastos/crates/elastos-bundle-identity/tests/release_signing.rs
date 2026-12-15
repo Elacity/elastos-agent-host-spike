@@ -174,6 +174,7 @@ else:
         ("release-fixture-records-test.py", &[
             "FixtureRecordsTests.test_cargo_helper_is_staged_before_trusted_binding",
             "FixtureRecordsTests.test_installed_source_capsules_become_signed_cached_release_members",
+            "FixtureRecordsTests.test_source_kubo_executable_and_capsule_share_the_signed_archive",
         ]),
     ];
     // Explicit methods bypass unittest's module load_tests hook. Full release

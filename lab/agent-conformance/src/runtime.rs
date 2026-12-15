@@ -11,6 +11,36 @@ use std::time::Instant;
 pub struct BinaryUnderTest {
     pub binary: PathBuf,
     pub sha256: String,
+    given: bool,
+}
+
+impl BinaryUnderTest {
+    /// Sign and serve the same executable. Cargo can hard-link its output to
+    /// deps/ on Linux, but installed release admission requires one link.
+    /// A named Runtime is always tested in place, including its file metadata.
+    pub fn operator_executable(
+        &self,
+        home: &crate::harness::ThrowawayHome,
+    ) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        home.guard(home.home(), home.data())?;
+        if self.given {
+            return Ok(self.binary.clone());
+        }
+        let path = home.root().join("elastos");
+        let mut copy = File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?;
+        std::io::copy(&mut File::open(&self.binary)?, &mut copy)?;
+        if sha256_file(&path)? != self.sha256 {
+            return Err("operator executable differs from the checkout build".into());
+        }
+        copy.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+        Ok(path)
+    }
 }
 
 /// Names a Runtime binary for the suite to launch instead of building one.
@@ -193,7 +223,11 @@ fn build_native(package: &str, name: &str) -> Result<BinaryUnderTest, String> {
         path: None,
     }
     .emit();
-    Ok(BinaryUnderTest { binary, sha256 })
+    Ok(BinaryUnderTest {
+        binary,
+        sha256,
+        given: false,
+    })
 }
 
 /// True when `program` and `given` name one file after resolving symlinks.
@@ -219,6 +253,7 @@ fn given_native(binary: &Path, name: &str) -> Result<BinaryUnderTest, String> {
     Ok(BinaryUnderTest {
         binary: binary.to_path_buf(),
         sha256,
+        given: true,
     })
 }
 
@@ -361,12 +396,52 @@ mod tests {
     }
 
     #[test]
+    fn operator_uses_one_link_even_when_cargo_outputs_two() {
+        use std::fs;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let build = tempfile::tempdir().unwrap();
+        let binary = build.path().join("elastos");
+        let bytes = b"checkout runtime";
+        fs::write(&binary, bytes).unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o775)).unwrap();
+        fs::hard_link(&binary, build.path().join("deps-elastos")).unwrap();
+        let runtime = super::BinaryUnderTest {
+            binary,
+            sha256: sha256(bytes),
+            given: false,
+        };
+        let home = ThrowawayHome::new().unwrap();
+        let installed = runtime.operator_executable(&home).unwrap();
+        let metadata = fs::symlink_metadata(&installed).unwrap();
+        assert_eq!(fs::metadata(home.root()).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(metadata.nlink(), 1);
+        assert!(metadata.is_file() && installed.starts_with(home.root()));
+        assert_eq!(metadata.mode() & 0o7777, 0o700);
+        assert_eq!(fs::read(&installed).unwrap(), bytes);
+        let original = fs::metadata(&runtime.binary).unwrap();
+        assert_eq!(original.nlink(), 2);
+        assert_eq!(original.mode() & 0o7777, 0o775);
+        assert!(runtime.operator_executable(&home).is_err());
+        home.finish().unwrap();
+
+        let home = ThrowawayHome::new().unwrap();
+        fs::write(&runtime.binary, b"changed after build").unwrap();
+        let error = runtime.operator_executable(&home).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("differs from the checkout build"));
+        home.finish().unwrap();
+    }
+
+    #[test]
     fn given_runtime_is_identified_where_it_is() {
         let home = ThrowawayHome::new().unwrap();
         let binary = home.root().join("given-elastos");
         std::fs::write(&binary, b"given runtime").unwrap();
         let given = given_native(&binary, "elastos").unwrap();
         assert_eq!(given.binary, binary);
+        assert_eq!(given.operator_executable(&home).unwrap(), binary);
         assert_eq!(given.sha256, crate::identity::sha256(b"given runtime"));
         assert_eq!(
             given_native(std::path::Path::new("given-elastos"), "elastos").unwrap_err(),

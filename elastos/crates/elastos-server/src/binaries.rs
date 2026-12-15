@@ -330,6 +330,11 @@ fn resolve_verified_native_row_with_bin_dir(
 pub fn resolve_verified_native_provider_binary(
     name: &str,
 ) -> anyhow::Result<Option<CheckedExecutable>> {
+    // The gateway owns the model journal and the warm engine across Stop and
+    // Get. Its managed children share bin/ but must leave that provider to it.
+    if name == "model-provider" && crate::host_lock::is_subordinate_managed_runtime() {
+        return Ok(None);
+    }
     let data_dir = default_data_dir();
     Ok(
         resolve_verified_native_provider_binary_with_data_dir(&data_dir, name)?
