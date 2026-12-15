@@ -318,18 +318,49 @@ pub(super) async fn home_wallet_connector_bitcoin_link_verify(
 }
 
 // A pending challenge becomes None only after explicit confirmation.
-type Consents = std::collections::HashMap<(PathBuf, String), (u64, String, Option<String>)>;
+type ConsentKey = (PathBuf, String, String);
+type Consents = std::collections::HashMap<ConsentKey, (u64, String, Option<String>)>;
 fn consents() -> std::sync::MutexGuard<'static, Consents> {
     static MAP: OnceLock<std::sync::Mutex<Consents>> = OnceLock::new();
     let lock = MAP.get_or_init(Default::default);
     let mut map = lock.lock().unwrap_or_else(|e| e.into_inner());
-    map.retain(|_, (expires, ..)| *expires > now_ts());
+    let now = now_ts();
+    map.retain(|_, (expires, ..)| *expires > now);
     map
 }
 
-pub(super) fn take_tx_consent(dir: &FsPath, id: &str) -> Option<String> {
-    let (_, binding, challenge) = consents().remove(&(dir.into(), id.into()))?;
-    challenge.is_none().then_some(binding)
+pub(super) fn consent_key(dir: &FsPath, auth: &RuntimeWalletAuthority, id: &str) -> ConsentKey {
+    let owner = auth.verified_context().principal_id();
+    (dir.into(), owner.into(), id.into())
+}
+
+fn consent_full(map: &Consents, key: &ConsentKey) -> bool {
+    !map.contains_key(key) && map.keys().filter(|k| k.0 == key.0 && k.1 == key.1).count() >= 64
+}
+
+#[test]
+fn consent_limit_is_per_person_and_allows_confirmation_at_capacity() {
+    let key = |owner: &str, n: u32| (PathBuf::new(), owner.to_owned(), n.to_string());
+    let mut map = Consents::new();
+    for n in 0..64 {
+        map.insert(key("a", n), (u64::MAX, String::new(), None));
+    }
+    assert!(consent_full(&map, &key("a", 64)));
+    assert!(!consent_full(&map, &key("a", 0)));
+    assert!(!consent_full(&map, &key("b", 64)));
+}
+
+pub(super) fn clear_tx_consent(dir: &FsPath, auth: &RuntimeWalletAuthority, id: &str) {
+    consents().remove(&consent_key(dir, auth, id));
+}
+
+pub(super) fn take_tx_consent(key: ConsentKey, binding: &str) -> bool {
+    let mut map = consents();
+    if !matches!(map.get(&key), Some((_, saved, None)) if saved == binding) {
+        return false;
+    }
+    map.remove(&key);
+    true
 }
 
 fn private_review(view: Value) -> Response {
@@ -366,20 +397,20 @@ pub(super) async fn home_tx_review<const CONFIRM: bool>(
     let auth =
         require_paired_wallet_authority(&state, &headers, WALLET_CAPSULE_ID, &input.wallet_token)
             .map_err(|_| StatusCode::FORBIDDEN)?;
-    let key = (state.data_dir.clone(), id.clone());
-    let review = checked_tx_review(&state, &auth.wallet, &id, None).await;
+    let (view, binding) = checked_tx_review(&state, &auth.wallet, &id, None)
+        .await
+        .map_err(|_| StatusCode::CONFLICT)?;
+    let key = consent_key(&state.data_dir, &auth.wallet, &id);
     let mut map = consents();
-    let old = map.remove(&key);
-    let (view, binding) = review.map_err(|_| StatusCode::CONFLICT)?;
-    if view["payload_hash"] != input.payload_hash || map.len() >= 64 {
+    let expires = view["expires_at"].as_u64().ok_or(StatusCode::CONFLICT)?;
+    let expected = (expires, binding.clone(), input.review_id);
+    if view["payload_hash"] != input.payload_hash
+        || CONFIRM && (expected.2.is_none() || map.get(&key) != Some(&expected))
+        || consent_full(&map, &key)
+    {
         return Err(StatusCode::CONFLICT);
     }
     let challenge = (!CONFIRM).then(gateway_home_token::uuid_like_token);
-    let expires = view["expires_at"].as_u64().ok_or(StatusCode::CONFLICT)?;
-    let expected = (expires, binding.clone(), input.review_id);
-    if CONFIRM && (expected.2.is_none() || old != Some(expected)) {
-        return Err(StatusCode::CONFLICT);
-    }
     map.insert(key, (expires, binding, challenge.clone()));
     Ok(private_review(json!({"review":view,"review_id":challenge})))
 }

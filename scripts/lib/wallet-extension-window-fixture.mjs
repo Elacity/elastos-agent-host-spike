@@ -130,6 +130,7 @@ window.runtimeFetch=async(url,init)=>{
  if(url.endsWith('/check'))return {intent:state.requests.find(r=>r.request_id===requestId)?.intent};
  if(url.endsWith('/handoff')){
    const pending=state.requests.find(request=>request.request_id===requestId && request.status==='pending');
+   if(state.mode==='unconfirmed')throw Error('request failed: 409 Conflict Confirm in Home first');
    if(!pending)throw Error('wallet approval request not found');
    pending.status='approved';
    if(state.accountDuringHandoff){state.walletAddress=state.accountDuringHandoff;state.accountDuringHandoff=null;}

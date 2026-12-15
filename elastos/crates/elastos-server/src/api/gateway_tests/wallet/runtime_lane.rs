@@ -374,6 +374,10 @@ async fn n7_browser_site_projection_all_surfaces_transactions() {
             let base = format!("/api/apps/home/wallet-connector/approvals/{id}");
             let req = if action.is_empty() {
                 test_browser_request("localhost:61180", "null").uri(&url)
+            } else if action == "reject" {
+                test_browser_request("localhost:61180", "null")
+                    .method("POST")
+                    .uri(url.replace("/review", "/reject"))
             } else {
                 test_browser_request("localhost:61180", "http://localhost:61180")
                     .method("POST")
@@ -386,40 +390,97 @@ async fn n7_browser_site_projection_all_surfaces_transactions() {
                 .unwrap();
             let r = app.clone().oneshot(req).await.unwrap();
             if !r.status().is_success() {
-                return Value::Null;
+                return Err(r.status());
             }
             let bytes = axum::body::to_bytes(r.into_body(), 65536).await.unwrap();
-            serde_json::from_slice(&bytes).unwrap()
+            Ok(serde_json::from_slice::<Value>(&bytes).unwrap())
         };
-        let denied = async |token: &str| assert!(call(token, "", Value::Null).await.is_null());
-        let stale = app_token_for_authority(dir.path(), "wallet", &authority);
-        denied(&inbox).await;
-        denied(&stale).await;
+        let denied = async |token: &str| assert!(call(token, "", Value::Null).await.is_err());
+        let stale = passkey_authority(dir.path());
+        let other = passkey_authority_with_name_role_credential(
+            dir.path(),
+            None,
+            crate::auth::RuntimePrincipalRole::Admin,
+            "other-wallet",
+        );
+        assert_eq!(authority.principal_id, stale.principal_id);
+        assert_ne!(authority.session_id, stale.session_id);
+        assert_ne!(authority.principal_id, other.principal_id);
         let post = |action, value| call(&authority.home_token, action, value);
         let token = projection_launch_token_for_authority_context(dir.path(), actor, &authority);
         let args = json!({"schema":"elastos.home.wallet-connector.effect.request/v1",
             "connector_id":actor,"connector_token":token});
         let handoff = async || post("handoff", args.clone()).await;
         let input = json!({"wallet_token":wallet,"payload_hash":view["payload_hash"]});
-        let confirm = async || {
-            let r = post("review", input.clone()).await;
+        let challenge = async || {
+            let r = post("review", input.clone()).await.unwrap();
             assert_eq!(r["review"], view);
             let mut body = input.clone();
             body["review_id"] = r["review_id"].clone();
-            assert_eq!(post("confirm", body.clone()).await["review"], view);
             body
         };
-        assert!(handoff().await.is_null());
-        let changes = json!({"/payload/value":"0x2","/payload_hash":"0x00","/status":"rejected","/expires_at":1});
+        let confirm = async || {
+            let body = challenge().await;
+            assert_eq!(post("confirm", body.clone()).await.unwrap()["review"], view);
+            body
+        };
+        assert!(handoff().await.is_err());
+        assert_eq!(
+            post("check", args.clone()).await.unwrap()["intent"],
+            "transaction_intent"
+        );
+        let body = challenge().await;
+        assert!(
+            handoff().await.is_err(),
+            "review alone cannot authorize a send"
+        );
+        let mut wrong = body.clone();
+        wrong["payload_hash"] = json!(format!("0x{}", "0".repeat(64)));
+        for step in ["review", "confirm"] {
+            assert_eq!(
+                post(step, wrong.clone()).await,
+                Err(StatusCode::CONFLICT),
+                "{step}"
+            );
+        }
+        assert!(handoff().await.is_err());
+        let refuse_launches = async |app, field: &str, mut attempt: Value, steps: [&str; 2]| {
+            let launch = |who| projection_launch_token_for_authority_context(dir.path(), app, who);
+            for bad in [inbox.clone(), launch(&stale), launch(&other)] {
+                if app == "wallet" {
+                    denied(&bad).await;
+                }
+                attempt[field] = json!(bad);
+                for step in steps {
+                    let result = call(&authority.home_token, step, attempt.clone()).await;
+                    assert_eq!(result, Err(StatusCode::FORBIDDEN), "{step}");
+                }
+            }
+        };
+        refuse_launches(
+            "wallet",
+            "wallet_token",
+            body.clone(),
+            ["review", "confirm"],
+        )
+        .await;
+        assert_eq!(post("confirm", body).await.unwrap()["review"], view);
+        refuse_launches(actor, "connector_token", args.clone(), ["check", "handoff"]).await;
+        call(&wallet, "reject", json!({})).await.unwrap();
+        assert_eq!(provider.approvals.lock().await[0]["status"], "rejected");
+        assert!(handoff().await.is_err());
+        provider.approvals.lock().await[0] = original.clone();
+        assert!(handoff().await.is_err(), "reject must clear consent");
+        let changes = json!({"/payload/value":"0x2","/payload_hash":"0x00","/expires_at":1});
         for (path, value) in changes.as_object().unwrap() {
             let old = confirm().await;
             let mut rows = provider.approvals.lock().await;
             *rows[0].pointer_mut(path).unwrap() = value.clone();
             drop(rows);
-            assert!(handoff().await.is_null());
+            assert!(handoff().await.is_err());
             provider.approvals.lock().await[0] = original.clone();
-            assert!(post("confirm", old).await.is_null());
-            assert!(handoff().await.is_null());
+            assert!(post("confirm", old).await.is_err());
+            assert!(handoff().await.is_err());
         }
         let account = provider.accounts.lock().await.pop().unwrap();
         denied(&wallet).await;
@@ -428,10 +489,13 @@ async fn n7_browser_site_projection_all_surfaces_transactions() {
         denied(&wallet).await;
         provider.approvals.lock().await.pop();
         let old = confirm().await;
+        assert!(post("confirm", old.clone()).await.is_err());
+        assert!(post("review", wrong).await.is_err());
         let (one, two) = tokio::join!(handoff(), handoff());
-        assert_ne!(one["handoff"].is_object(), two["handoff"].is_object());
-        assert!(post("confirm", old).await.is_null());
-        assert!(handoff().await.is_null());
+        assert_ne!(one.is_ok(), two.is_ok());
+        assert!(one.or(two).unwrap()["handoff"].is_object());
+        assert!(post("confirm", old).await.is_err());
+        assert!(handoff().await.is_err());
     }
 }
 

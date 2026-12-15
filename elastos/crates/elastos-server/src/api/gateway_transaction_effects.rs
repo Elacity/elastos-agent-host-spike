@@ -2536,6 +2536,7 @@ pub(super) async fn checked_tx_review(
             && wallet_operation_request_sha256(auth, id, op)? == e.wallet_request_sha256,
         "Transaction changed"
     );
+    let binding = hex::encode(Sha256::digest(serde_json::to_vec(r)?));
     if let Some(reply) = result {
         let approved = &reply["approval_request"];
         validate_approval_snapshot(&e, auth, approved).map_err(error)?;
@@ -2555,7 +2556,13 @@ pub(super) async fn checked_tx_review(
         let list = runtime_wallet_data(state, auth, pending).await?;
         let rows = list["approval_requests"].as_array().context("No list")?;
         let matches = rows.iter().filter(|v| v["request_id"] == id);
-        ensure!(matches.eq([r]), "Approval changed");
+        if !matches.eq([r]) {
+            // Only the connector can retire a verified consent when Wallet changes the record.
+            if c.actor() == WALLET_METAMASK_CAPSULE_ID {
+                take_tx_consent(consent_key(&state.data_dir, auth, id), &binding);
+            }
+            anyhow::bail!("Approval changed");
+        }
     }
     let live = ListAccounts {
         include_revoked: false,
@@ -2595,7 +2602,7 @@ pub(super) async fn checked_tx_review(
     }
     let view = json!({"request_id":id,"payload_hash":hash,"expires_at":e.approval_expires_at,
         "requesting_app":original.actor,"transaction":tx});
-    Ok((view, hex::encode(Sha256::digest(serde_json::to_vec(r)?))))
+    Ok((view, binding))
 }
 
 fn validate_signed_evm_transaction_authority(

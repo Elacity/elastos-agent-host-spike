@@ -2020,7 +2020,9 @@ window.addEventListener("message", (event) => {
     const failed = () => { if (current()) { fields.textContent = "Request unavailable. Cancel and refresh Wallet."; confirm.disabled = true; } };
     if (!current()) return cancel();
     fields.textContent = "Checking transaction…"; confirm.disabled = true;
-    sheet.oncancel = document.querySelector("#transaction-cancel").onclick = cancel;
+    const dismiss = document.querySelector("#transaction-cancel");
+    dismiss.textContent = "Cancel";
+    sheet.oncancel = dismiss.onclick = cancel;
     sheet.showModal();
     return post("review").then(({review:{request_id, payload_hash, requesting_app, transaction:t},review_id}) => {
       if (!current() || request_id !== requestId || payload_hash !== payloadHash || !review_id) return failed();
@@ -2029,10 +2031,17 @@ window.addEventListener("message", (event) => {
       confirm.onclick = e => {
         if (!e.isTrusted || !current() || confirm.disabled) return;
         confirm.disabled = true;
-        post("confirm",review_id).then(() => current() && signinConnectorWindow("metamask")).then(frame => {
-          if (frame && current()) frame.source.postMessage({type:"home:wallet-connector-event",connectorId:"wallet-metamask",event:"select-request",value:requestId},OPAQUE_FRAME_TARGET);
+        post("confirm",review_id).then(async () => {
+          if (!current()) return;
+          const frame = await signinConnectorWindow("metamask");
+          if (!current()) return;
+          frame.source.postMessage({type:"home:wallet-connector-event",connectorId:"wallet-metamask",event:"select-request",value:requestId},OPAQUE_FRAME_TARGET);
           cancel();
-        }).catch(failed);
+        }, failed).catch(() => {
+          if (!current()) return;
+          dismiss.textContent = "Close";
+          fields.textContent = "Home confirmed your request but could not open MetaMask. Open MetaMask to continue.";
+        });
       };
     }).catch(failed);
   }

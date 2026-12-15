@@ -429,6 +429,7 @@ const externalLinkApps = {
 let externalLinkGate = null;
 let externalLinkResult = null;
 
+let failMetaMaskLaunch = false;
 globalThis.fetch = async (url, init = {}) => {
   const body = init.body ? JSON.parse(init.body) : null;
   requests.push({
@@ -607,6 +608,7 @@ globalThis.fetch = async (url, init = {}) => {
       });
     }
     if (body?.target === "wallet-metamask") {
+      if (failMetaMaskLaunch) throw Error("Window unavailable");
       return jsonResponse({
         attach_kind: "iframe",
         route: "/apps/wallet-metamask/?home_origin=http%3A%2F%2Flocalhost%3A61180#home_token=metamask-token",
@@ -707,8 +709,11 @@ globalThis.fetch = async (url, init = {}) => {
     });
   }
   if (String(url).endsWith("/review")) return jsonResponse({review:txReview,review_id:"challenge"});
-  if (String(url).endsWith("/confirm")) { consent = body.review_id==="challenge" && body.payload_hash===payloadHash; return jsonResponse({}); }
-  if (String(url).endsWith("/check")) return jsonResponse({intent:url.includes("transaction")?"transaction_intent":"signature"});
+  if (String(url).endsWith("/confirm")) { consent = body.review_id==="challenge" && body.payload_hash===payloadHash && structuredClone(txReview); return jsonResponse({}); }
+  if (String(url).endsWith("/check")) {
+    if (body.connector_token !== liveToken && url.includes("transaction")) throw Error("stale session");
+    return jsonResponse({intent:url.includes("transaction")?"transaction_intent":"signature"});
+  }
   if (
     String(url).startsWith("/api/apps/home/wallet-connector/approvals/")
     && String(url).endsWith("/handoff")
@@ -723,7 +728,10 @@ globalThis.fetch = async (url, init = {}) => {
     };
     let handoff;
     if (requestId === "approval:transaction") {
-      if (!consent) throw Error("Review required");
+      if (!consent) throw Error("Confirm in Home first");
+      if (rejected) throw Error("rejected");
+      if (consent.payload_hash !== txReview.payload_hash) throw Error("changed hash");
+      if (consent.transaction.value !== txReview.transaction.value) throw Error("changed payload");
       consent = false;
       handoff = {
         ...common,
@@ -1873,14 +1881,14 @@ assert(
   { unisatLinkReply, injectedProviderCalls },
 );
 
-let consent = false;
+let consent = false, rejected = false, liveToken = "metamask-token";
 const txReview={request_id:"approval:transaction",payload_hash:payloadHash,requesting_app:"browser",expires_at:4e9,
   transaction:{chain_id:20,from:metamaskAddress,to:"0x"+"3".repeat(40),value:"0x1",data:"0x",gas_limit:"0x5208",gas_price:"0x3b9aca00",nonce:"0x1"}};
-const refuseTx=async id=>{
+const refuseTx=async (id,error="Confirm in Home first",frame=metamaskFrame,token="metamask-token")=>{
   const before=injectedProviderCalls.length;
-  sendWalletEffect(metamaskFrame,"wallet-metamask","metamask-token",id,{kind:"approve",approvalRequestId:txReview.request_id});
-  await waitForReply(metamaskFrame.replies,id);
-  assert(before===injectedProviderCalls.length,"Unconfirmed transaction contacted wallet");
+  sendWalletEffect(frame,"wallet-metamask",token,id,{kind:"approve",approvalRequestId:txReview.request_id});
+  const {payload}=await waitForReply(frame.replies,id);
+  assert(payload.error===error && before===injectedProviderCalls.length,`Expected ${id} to stop before provider access`,payload);
 };
 await refuseTx("no-confirmation");
 const prompt=elementForSelector("#home-transaction"), approve=elementForSelector("#transaction-confirm");
@@ -1894,8 +1902,19 @@ window.top={postMessage:data=>sendChildMessage("null",walletFrameWindow,data)};
 requestsNode.children[0].children[1].children[0].onclick(); await tick();
 assert(requestsNode.children[0].children[0].children.at(-1).textContent===elementForSelector("#transaction-fields").textContent,"Wallet and Home show the same fields");
 assert(prompt.open && !approve.disabled && !consent,"Home needs explicit confirmation");
+metamaskFrame.source.closed = failMetaMaskLaunch = true;
+approve.onclick({isTrusted:true}); await tick();
+assert(consent && prompt.open && approve.disabled && elementForSelector("#transaction-cancel").textContent==="Close" && /confirmed.*open MetaMask/i.test(elementForSelector("#transaction-fields").textContent),"Home should explain how to continue after confirmation");
+metamaskFrame.source.closed = failMetaMaskLaunch = false;
+elementForSelector("#transaction-cancel").onclick();
+requestsNode.children[0].children[1].children[0].onclick(); await tick();
 approve.onclick({isTrusted:true}); await tick();
 assert(consent && !prompt.open,"Home confirms the displayed hash");
+await refuseTx("foreign-launch","Home denied the wallet request.",unisatFrame,"unisat-token");
+liveToken="renewed-token"; await refuseTx("stale-session","stale session"); liveToken="metamask-token";
+txReview.payload_hash="0x"+"aa".repeat(32); await refuseTx("changed-hash","changed hash"); txReview.payload_hash=payloadHash;
+txReview.transaction.value="0x2"; await refuseTx("changed-payload","changed payload"); txReview.transaction.value="0x1";
+rejected=true; await refuseTx("after-reject","rejected"); rejected=false;
 for (const [requestId, approvalRequestId, expectedMethod, expectedEffect] of [
   ["wallet-approve-personal", "approval:personal", "personal_sign", "signature"],
   ["wallet-approve-typed", "approval:typed", "eth_signTypedData_v4", "signature"],
