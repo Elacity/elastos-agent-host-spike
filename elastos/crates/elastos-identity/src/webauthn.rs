@@ -19,9 +19,9 @@ use crate::store::{IdentityStore, StoredCredential};
 pub mod managed;
 
 /// Challenge expiry duration
-const CHALLENGE_EXPIRY: Duration = Duration::from_secs(300);
+pub const CHALLENGE_EXPIRY: Duration = Duration::from_secs(300);
 const MAX_REGISTRATION_CHALLENGES: usize = 8;
-const MAX_GUIDED_REGISTRATION_CHALLENGES: usize = 8;
+pub const MAX_GUIDED_REGISTRATION_CHALLENGES: usize = 8;
 const MAX_AUTHENTICATION_CHALLENGES: usize = 64;
 
 #[derive(Debug)]

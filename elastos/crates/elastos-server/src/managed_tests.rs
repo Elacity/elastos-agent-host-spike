@@ -79,6 +79,7 @@ fn startup_accepts_only_the_public_identity_operation() {
 mod registration {
     use super::peers;
     use crate::managed::credentials::{self, Client};
+    use crate::managed::enrollment::{Enrollment, Purpose};
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
     use elastos_identity::webauthn::managed::{RegistrationFacts, RegistrationScope};
     use elastos_identity::{IdentityManager, RegistrationResponse};
@@ -268,6 +269,82 @@ mod registration {
             return;
         }
 
+        run_pair("registration_verify_owner");
+    }
+
+    #[tokio::test]
+    async fn guided_candidate_is_one_use() {
+        let Ok(role) = std::env::var(CHILD) else {
+            return run_pair("guided_candidate_is_one_use");
+        };
+        let stream = UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned().unwrap());
+        let (runtime, home) = peers();
+        if role == "runtime" {
+            let root = std::path::Path::new(".");
+            let (_, did) = elastos_identity::load_existing_did(root).unwrap();
+            credentials::serve(root, &did, runtime, home, stream).unwrap();
+            assert!(!root.join("identity/credentials.json").exists());
+            return;
+        }
+        assert_eq!(role, "home");
+        let client = Client::connect(runtime, home, stream).unwrap();
+        assert!(!client.registered().await.unwrap());
+        let request = enrollment(Purpose::FirstOwner);
+        let challenge = client.begin_enrollment(request.clone()).await.unwrap();
+        let bytes = serde_json::to_vec(&response(&challenge, true)).unwrap();
+        let submit =
+            || client.finish_enrollment(request.clone(), serde_json::from_slice(&bytes).unwrap());
+        let first = submit().await.unwrap();
+        assert_eq!(
+            serde_json::to_value(first)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            32
+        );
+        let second = submit().await;
+        assert!(!client.registered().await.unwrap());
+        assert_eq!(
+            1 + usize::from(second.is_ok()),
+            1,
+            "verified candidates before admission"
+        );
+        assert!(second.is_err());
+    }
+
+    fn enrollment(purpose: Purpose) -> Enrollment {
+        Enrollment {
+            scope: scope("guided"),
+            purpose,
+            binding: [7; 32],
+        }
+    }
+
+    #[test]
+    fn legacy_bound_verification_stays_under_auth_control() {
+        let root = tempfile::tempdir().unwrap();
+        let mut manager = IdentityManager::new(root.path().into()).unwrap();
+        let challenge = manager
+            .begin_bound_principal_registration("guided", RP, ORIGIN, [7; 32])
+            .unwrap()
+            .public_key
+            .challenge;
+        let reply = response(&challenge, true);
+        for _ in 0..2 {
+            let candidate = manager
+                .verify_bound_registration("guided", &reply, RP, ORIGIN, [7; 32])
+                .unwrap();
+            assert_eq!(
+                candidate.credential.credential_id,
+                B64.encode(b"synthetic-owner")
+            );
+        }
+        assert!(manager.cancel_challenge("guided"));
+        assert!(!root.path().join("identity/credentials.json").exists());
+    }
+
+    fn run_pair(test: &str) {
         let root = tempfile::tempdir().unwrap();
         let private = tempfile::tempdir().unwrap();
         elastos_identity::load_or_create_did(root.path()).unwrap();
@@ -276,7 +353,7 @@ mod registration {
             std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "managed_tests::registration::registration_verify_owner",
+                    &format!("managed_tests::registration::{test}"),
                     "--nocapture",
                 ])
                 .current_dir(dir)
