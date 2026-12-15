@@ -1585,11 +1585,11 @@ impl ComponentProvider {
                             .is_some();
                         if !reserved {
                             entry.status = CapsuleStatus::Running;
+                            // A live guest runs without the compile slot; a
+                            // reserved exit keeps it until the driver reaps.
+                            drop(permit);
                         }
-                        drop(permit);
-                        if !reserved {
-                            let _ = reply.send(());
-                        }
+                        let _ = reply.send(());
                     }
                 }
                 match driver.await {
@@ -9971,7 +9971,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn start_refuses_ready_when_the_exit_is_already_reserved() {
+    async fn start_refuses_when_the_exit_is_reserved_without_a_ready() {
         let provider = ComponentProvider::new();
         let (_, manifest) = component_fixture();
         let (release, hold) = oneshot::channel();
@@ -9979,9 +9979,9 @@ mod tests {
         let handle = provider
             .register_worker(manifest, |ready, _stop, order| async move {
                 order.observe_process_exit();
-                ready.send(()).unwrap();
                 entered.send(()).unwrap();
                 hold.await.unwrap();
+                drop(ready);
                 Ok(Outcome::Returned)
             })
             .await
@@ -9991,7 +9991,7 @@ mod tests {
         tokio::select! {
             biased;
             result = &mut start => match result {
-                Ok(_) => panic!("Ready with a reserved exit was accepted"),
+                Ok(_) => panic!("a start without a Ready was accepted"),
                 Err(error) => panic!("start failed before the guest returned: {error}"),
             },
             _ = gate => {}
@@ -10006,7 +10006,7 @@ mod tests {
         tokio::select! {
             biased;
             result = &mut start => match result {
-                Ok(_) => panic!("Ready with a reserved exit was accepted"),
+                Ok(_) => panic!("a start without a Ready was accepted"),
                 Err(error) => panic!("start failed before the guest returned: {error}"),
             },
             _ = std::future::ready(()) => {}
@@ -10014,9 +10014,38 @@ mod tests {
         release.send(()).unwrap();
         let error = match start.await {
             Err(error) => error,
-            Ok(_) => panic!("Ready with a reserved exit was accepted"),
+            Ok(_) => panic!("a start without a Ready was accepted"),
         };
         assert!(error.to_string().contains(STOPPED_BEFORE_RUN), "{error}");
+        assert!(provider.status(&handle).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn fast_returning_guest_still_completes_its_start() {
+        let provider = ComponentProvider::new();
+        let (_, manifest) = component_fixture();
+        let (release, hold) = oneshot::channel();
+        let handle = provider
+            .register_worker(manifest, |ready, _stop, order| async move {
+                order.observe_process_exit();
+                ready.send(()).unwrap();
+                hold.await.unwrap();
+                Ok(Outcome::Returned)
+            })
+            .await
+            .unwrap();
+        let mut activation =
+            tokio::time::timeout(Duration::from_secs(2), provider.start_resident(&handle))
+                .await
+                .unwrap_or_else(|_| panic!("a fast-returning guest did not complete its start"))
+                .unwrap();
+        // The exit was reserved before Ready, so the entry is never Running.
+        assert_eq!(
+            provider.status(&handle).await.unwrap(),
+            CapsuleStatus::Loading
+        );
+        release.send(()).unwrap();
+        assert_eq!(activation.ended().await, ActivationOutcome::Returned);
         assert!(provider.status(&handle).await.is_err());
     }
 
