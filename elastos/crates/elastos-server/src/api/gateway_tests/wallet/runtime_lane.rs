@@ -273,6 +273,47 @@ async fn n3_direct_external_approve_refused_existing_routes() {
     }
 }
 
+#[derive(Default)]
+struct HandoffProvider {
+    recorder: RecordingWalletProvider,
+    reply: TokioMutex<Option<Value>>,
+}
+
+#[async_trait::async_trait]
+impl Provider for HandoffProvider {
+    async fn handle(&self, request: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
+        self.recorder.handle(request).await
+    }
+
+    fn schemes(&self) -> Vec<&'static str> {
+        self.recorder.schemes()
+    }
+
+    fn name(&self) -> &'static str {
+        self.recorder.name()
+    }
+
+    async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
+        // Supply one reply at the bus boundary. Any second approval reaches the recorder.
+        if request["op"] == WALLET_BUS_OPERATION {
+            let mut reply = self.reply.lock().await;
+            if reply.is_some() {
+                let req: WalletProviderRequestV2 =
+                    serde_json::from_value(request["request"].clone()).unwrap();
+                if req.operation.kind() == WalletOperationKind::ApproveConnectorHandoff {
+                    let result = WalletResultV2::Ok {
+                        data: reply.take().unwrap(),
+                    };
+                    return Ok(
+                        json!({"status":"ok","data":WalletProviderResponseV2::for_request(&req, result)}),
+                    );
+                }
+            }
+        }
+        self.recorder.send_raw(request).await
+    }
+}
+
 #[tokio::test]
 async fn n7_browser_site_projection_all_surfaces_transactions() {
     for connector in [
@@ -297,21 +338,15 @@ async fn n7_browser_site_projection_all_surfaces_transactions() {
             projection_launch_token_for_authority_context(dir.path(), INBOX_CAPSULE_ID, &authority);
         let address = "0x1111111111111111111111111111111111111111";
         let account_id = format!("wallet:eip155:20:{address}");
-        let provider = Arc::new(MockWalletProvider {
-            challenges: TokioMutex::default(),
-            bitcoin_challenges: TokioMutex::default(),
-            accounts: TokioMutex::new(vec![
-                json!({"account_id":account_id, "principal_id":authority.principal_id,
+        let bus = Arc::new(HandoffProvider::default());
+        let provider = &bus.recorder.provider;
+        provider.accounts.lock().await.push(
+            json!({"account_id":account_id, "principal_id":authority.principal_id,
                 "proof_binding_id":"proof:site-transaction", "chain_namespace":"eip155:20", "address":address,
                 "proof_type":if connector.is_some() { "siwe" } else { "managed_evm" }, "connector_id":connector, "linked_at":now_ts() }),
-            ]),
-            approvals: TokioMutex::default(),
-            defaults: TokioMutex::default(),
-            approvals_unavailable: TokioMutex::default(),
-            reject_behaviour: TokioMutex::default(),
-        });
+        );
         let app = gateway_router(
-            wallet_chain_test_state_with_shared_wallet_provider(dir.path(), provider.clone()).await,
+            wallet_chain_test_state_with_shared_wallet_provider(dir.path(), bus.clone()).await,
         );
         let response = app.clone().oneshot(test_browser_request("localhost:61180", "null").uri("/api/apps/browser/wallet/request-transaction").method("POST")
             .header("x-elastos-home-token", browser).header(CONTENT_TYPE, "application/json")
@@ -370,7 +405,7 @@ async fn n7_browser_site_projection_all_surfaces_transactions() {
         for (key, value) in view["transaction"].as_object().unwrap() {
             assert_eq!(value, &original["payload"][key]);
         }
-        let call = async |token: &str, action: &str, value: Value| {
+        let send = async |token: &str, action: &str, value: Value| {
             let base = format!("/api/apps/home/wallet-connector/approvals/{id}");
             let req = if action.is_empty() {
                 test_browser_request("localhost:61180", "null").uri(&url)
@@ -378,6 +413,10 @@ async fn n7_browser_site_projection_all_surfaces_transactions() {
                 test_browser_request("localhost:61180", "null")
                     .method("POST")
                     .uri(url.replace("/review", "/reject"))
+            } else if action == "inbox-reject" {
+                test_browser_request("localhost:61180", "null")
+                    .method("POST")
+                    .uri("/api/apps/inbox/actions")
             } else {
                 test_browser_request("localhost:61180", "http://localhost:61180")
                     .method("POST")
@@ -389,11 +428,29 @@ async fn n7_browser_site_projection_all_surfaces_transactions() {
                 .body(Body::from(value.to_string()))
                 .unwrap();
             let r = app.clone().oneshot(req).await.unwrap();
-            if !r.status().is_success() {
-                return Err(r.status());
-            }
+            let status = r.status();
             let bytes = axum::body::to_bytes(r.into_body(), 65536).await.unwrap();
+            if !status.is_success() {
+                return Err((status, bytes));
+            }
             Ok(serde_json::from_slice::<Value>(&bytes).unwrap())
+        };
+        let handoff_count = async || {
+            bus.recorder
+                .recorded_v2_operation_kinds()
+                .await
+                .iter()
+                .filter(|&&op| op == WalletOperationKind::ApproveConnectorHandoff)
+                .count()
+        };
+        let call = async |token: &str, action: &str, value: Value| {
+            let r = send(token, action, value).await;
+            assert_eq!(
+                handoff_count().await,
+                0,
+                "unexpected approval during {action}"
+            );
+            r.map_err(|(status, _)| status)
         };
         let denied = async |token: &str| assert!(call(token, "", Value::Null).await.is_err());
         let stale = passkey_authority(dir.path());
@@ -471,6 +528,21 @@ async fn n7_browser_site_projection_all_surfaces_transactions() {
         assert!(handoff().await.is_err());
         provider.approvals.lock().await[0] = original.clone();
         assert!(handoff().await.is_err(), "reject must clear consent");
+        confirm().await;
+        call(
+            &inbox,
+            "inbox-reject",
+            json!({"action_id":format!("wallet-reject-request:{id}")}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(provider.approvals.lock().await[0]["status"], "rejected");
+        // Restore the exact pending row before the first retry to isolate consent removal.
+        provider.approvals.lock().await[0] = original.clone();
+        assert!(
+            handoff().await.is_err(),
+            "Inbox rejection must clear consent"
+        );
         let changes = json!({"/payload/value":"0x2","/payload_hash":"0x00","/expires_at":1});
         for (path, value) in changes.as_object().unwrap() {
             let old = confirm().await;
@@ -491,11 +563,38 @@ async fn n7_browser_site_projection_all_surfaces_transactions() {
         let old = confirm().await;
         assert!(post("confirm", old.clone()).await.is_err());
         assert!(post("review", wrong).await.is_err());
-        let (one, two) = tokio::join!(handoff(), handoff());
+        let request_handoff = async || send(&authority.home_token, "handoff", args.clone()).await;
+        let (one, two) = tokio::join!(request_handoff(), request_handoff());
         assert_ne!(one.is_ok(), two.is_ok());
-        assert!(one.or(two).unwrap()["handoff"].is_object());
+        assert_eq!(handoff_count().await, 1);
+        bus.recorder.clear_requests().await;
+        let success = one.or(two).unwrap();
+        assert!(success["handoff"].is_object());
+        let approved = provider.approvals.lock().await[0].clone();
         assert!(post("confirm", old).await.is_err());
         assert!(handoff().await.is_err());
+
+        // Reuse the accepted reply, varying only the returned value or the pending intent.
+        let refuse_reply = async |reply: Value, error: &str| {
+            *bus.reply.lock().await = Some(reply);
+            let (_, message) = request_handoff().await.unwrap_err();
+            assert!(bus.reply.lock().await.is_none(), "{error}");
+            assert_eq!(handoff_count().await, 0, "{error}");
+            assert_eq!(message, error);
+        };
+        provider.approvals.lock().await[0] = original.clone();
+        confirm().await;
+        let reply = json!({"approval_request":approved, "handoff":success["handoff"]});
+        let mut changed = reply.clone();
+        changed["handoff"]["transaction"]["value"] = json!("0x2");
+        refuse_reply(changed, "Changed value").await;
+
+        assert_eq!(
+            post("check", args.clone()).await.unwrap()["intent"],
+            "transaction_intent"
+        );
+        provider.approvals.lock().await[0]["intent"] = json!("browser_personal_sign");
+        refuse_reply(reply, "Unreviewed transaction").await;
     }
 }
 

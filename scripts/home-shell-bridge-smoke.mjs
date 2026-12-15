@@ -729,7 +729,7 @@ globalThis.fetch = async (url, init = {}) => {
     let handoff;
     if (requestId === "approval:transaction") {
       if (!consent) throw Error("Confirm in Home first");
-      if (rejected) throw Error("rejected");
+      if (handoffError) throw Error(handoffError);
       if (consent.payload_hash !== txReview.payload_hash) throw Error("changed hash");
       if (consent.transaction.value !== txReview.transaction.value) throw Error("changed payload");
       consent = false;
@@ -1881,7 +1881,7 @@ assert(
   { unisatLinkReply, injectedProviderCalls },
 );
 
-let consent = false, rejected = false, liveToken = "metamask-token";
+let consent = false, handoffError = null, liveToken = "metamask-token";
 const txReview={request_id:"approval:transaction",payload_hash:payloadHash,requesting_app:"browser",expires_at:4e9,
   transaction:{chain_id:20,from:metamaskAddress,to:"0x"+"3".repeat(40),value:"0x1",data:"0x",gas_limit:"0x5208",gas_price:"0x3b9aca00",nonce:"0x1"}};
 const refuseTx=async (id,error="Confirm in Home first",frame=metamaskFrame,token="metamask-token")=>{
@@ -1914,7 +1914,15 @@ await refuseTx("foreign-launch","Home denied the wallet request.",unisatFrame,"u
 liveToken="renewed-token"; await refuseTx("stale-session","stale session"); liveToken="metamask-token";
 txReview.payload_hash="0x"+"aa".repeat(32); await refuseTx("changed-hash","changed hash"); txReview.payload_hash=payloadHash;
 txReview.transaction.value="0x2"; await refuseTx("changed-payload","changed payload"); txReview.transaction.value="0x1";
-rejected=true; await refuseTx("after-reject","rejected"); rejected=false;
+for (const [id, error] of [
+  ["after-reject", "rejected"],
+  ["changed-handoff", "Changed value"],
+  ["changed-intent", "Unreviewed transaction"],
+]) {
+  handoffError = error;
+  await refuseTx(id, error);
+  handoffError = null;
+}
 for (const [requestId, approvalRequestId, expectedMethod, expectedEffect] of [
   ["wallet-approve-personal", "approval:personal", "personal_sign", "signature"],
   ["wallet-approve-typed", "approval:typed", "eth_signTypedData_v4", "signature"],
