@@ -3475,6 +3475,11 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertNotEqual(field(steps("core-size", jobs(planted))[-1], "run"), verdict_run)
         self.assertIn(f'.name] != ["{verdict}"]', steps("cancel-on-failure")[0])
 
+    def test_live_update_jobs_bind_the_v3_target_across_steps(self):
+        for job in ("source-home-macos", "update-hop-linux"):
+            with self.subTest(job=job):
+                self.assertEqual(field(JOBS[job].split("    steps:", 1)[0], "ELASTOS_UPDATE_HOP_TARGET_VERSION"), '"3.0.0"')
+
     def test_disposable_refusals_run_on_mac_build_without_operator_inputs(self):
         mac_steps = steps("source-home-macos")
         names = [step.splitlines()[0] for step in mac_steps]
