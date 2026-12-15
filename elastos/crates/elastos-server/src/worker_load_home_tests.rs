@@ -430,6 +430,117 @@ async fn resident_escalation_waits_for_the_worker_signal() -> Result<()> {
 }
 
 #[tokio::test(start_paused = true)]
+async fn resident_stop_during_load_is_a_start_error() -> Result<()> {
+    let json = crate::runtime::tests::component_manifest_json("app");
+    let (run, started, stop) = request(json.as_bytes(), TestStop::Cooperate)?;
+    let (io, mut peer) = duplex(4096);
+    let (sender, exit) = watch::channel(None);
+    let (done, result) = oneshot::channel();
+    let owner = tokio::spawn(super::exchange_load(
+        io,
+        exit,
+        vec![42],
+        Some(run),
+        done,
+        |_| unreachable!(),
+    ));
+    let _load = receive(&mut peer).await;
+    stop.send(Instant::now()).unwrap();
+    let error = result.await?.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        elastos_compute::providers::STOPPED_BEFORE_RUN
+    );
+    assert_eq!(
+        error.downcast_ref::<StartFailure>().unwrap().0,
+        Outcome::Stopped
+    );
+    assert!(started.await.is_err());
+    assert_eq!(peer.read(&mut [0]).await?, 0);
+    assert!(!owner.is_finished());
+    sender.send_replace(Some(0));
+    owner.await?;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn resident_stop_before_run_is_a_start_error() -> Result<()> {
+    let json = crate::runtime::tests::component_manifest_json("app");
+    let (run, started, stop) = request(json.as_bytes(), TestStop::Cooperate)?;
+    let (mut io, mut peer) = duplex(4096);
+    let (_sender, mut exit) = watch::channel(None);
+    let loaded = Loaded {
+        activation: "00".repeat(16),
+        generation: 1,
+        total: 1,
+        digest: Sha256::digest([42]).into(),
+    };
+    stop.send(Instant::now()).unwrap();
+    let error = drive(&mut io, |_| unreachable!(), &mut exit, loaded, run)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        elastos_compute::providers::STOPPED_BEFORE_RUN
+    );
+    assert_eq!(
+        error.downcast_ref::<StartFailure>().unwrap().0,
+        Outcome::Stopped
+    );
+    assert!(started.await.is_err());
+    drop(io);
+    assert_eq!(peer.read(&mut [0]).await?, 0, "Run was written");
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn resident_escalation_before_guest_ready_is_a_start_error() -> Result<()> {
+    use elastos_compute::providers::{STOPPED_BEFORE_RUN, STOPPED_DURING_START};
+
+    for (bus, expected, message) in [
+        (1, Outcome::Stopped, STOPPED_BEFORE_RUN),
+        (2, Outcome::StopDeadline, STOPPED_DURING_START),
+    ] {
+        let json = crate::runtime::tests::component_manifest_json("app");
+        let (mut run, started, stop) = request(json.as_bytes(), TestStop::Cooperate)?;
+        if bus == 2 {
+            run.manifest.bus_contract = Some(elastos_common::ELASTOS_BUS_V2_CONTRACT.into());
+            run.manifest.wit_world_sha256 = Some(elastos_common::elastos_bus_v2_wit_sha256());
+        }
+        let (io, mut peer) = duplex(4096);
+        let (sender, exit) = watch::channel(None);
+        let (done, result) = oneshot::channel();
+        let (signal, mut killed) = tokio::sync::mpsc::unbounded_channel();
+        let owner = tokio::spawn(super::exchange_load(
+            io,
+            exit,
+            vec![42],
+            Some(run),
+            done,
+            move |_| signal.send(()).unwrap(),
+        ));
+        let ack = ack(receive(&mut peer).await);
+        let receipt = Loaded::decode(&serde_json::to_vec(&ack)?)?;
+        peer.write_all(&frame(ack)).await?;
+        assert_eq!(receipt.run_bus(&control_frame(&mut peer).await, 1)?, bus);
+        let at = Instant::now();
+        stop.send(at).unwrap();
+        receipt.check_stop(&control_frame(&mut peer).await, 1)?;
+        assert_eq!(killed.recv().await, Some(()));
+        assert_eq!(at.elapsed(), Duration::from_secs(1));
+        sender.send_replace(Some(libc::SIGKILL));
+        peer.shutdown().await?;
+        let error = result.await?.unwrap_err();
+        assert!(started.await.is_err());
+        assert_eq!(error.to_string(), message);
+        assert_eq!(error.downcast_ref::<StartFailure>().unwrap().0, expected);
+        assert_eq!(super::resident_result(Err(error)), Ok(expected));
+        owner.await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
 async fn resident_ended_before_guest_ready_is_a_start_error() -> Result<()> {
     use crate::worker_resident::StartFailure;
     use elastos_common::worker_load::Event::Ended;

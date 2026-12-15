@@ -23,7 +23,17 @@ pub(crate) struct Resident {
     pub run_sent: Option<oneshot::Sender<()>>,
 }
 
-/// Keep the guest outcome when a clean worker exit precedes GuestReady.
+impl Resident {
+    fn is_v2(&self) -> bool {
+        self.manifest.bus_contract.as_deref() == Some(ELASTOS_BUS_V2_CONTRACT)
+    }
+
+    pub(crate) fn stopped_before_run(&self) -> anyhow::Error {
+        start_failure(Outcome::Stopped, self.is_v2())
+    }
+}
+
+/// Keep the outcome for the provider when startup ends before GuestReady.
 #[derive(Debug)]
 pub(crate) struct StartFailure(pub Outcome);
 
@@ -34,6 +44,15 @@ impl std::fmt::Display for StartFailure {
 }
 
 impl std::error::Error for StartFailure {}
+
+fn start_failure(outcome: Outcome, v2: bool) -> anyhow::Error {
+    let failure = anyhow::Error::new(StartFailure(outcome));
+    match outcome {
+        Outcome::Stopped | Outcome::StopDeadline if v2 => failure.context(STOPPED_DURING_START),
+        Outcome::Stopped => failure.context(STOPPED_BEFORE_RUN),
+        _ => failure,
+    }
+}
 
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -94,14 +113,14 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
     loaded: Loaded,
     mut request: Resident,
 ) -> Result<Outcome> {
-    let v2 = request.manifest.bus_contract.as_deref() == Some(ELASTOS_BUS_V2_CONTRACT);
+    let v2 = request.is_v2();
     let start = Instant::now() + 30 * SECOND;
     let mut frame = Vec::new();
     let chunks = loaded.total.div_ceil(MAX_CHUNK_BYTES as u64);
     let mut run = loaded.write_run(&mut frame, chunks, &request.manifest)?;
     tokio::select! {
         biased;
-        _ = &mut request.stop => return Ok(Outcome::Stopped),
+        _ = &mut request.stop => return Err(request.stopped_before_run()),
         result = send(io, &frame, start) => result?,
     }
     #[cfg(test)]
@@ -239,12 +258,7 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
     }
     let finish = |outcome| {
         if ready.is_some() {
-            let failure = anyhow::Error::new(StartFailure(outcome));
-            return Err(match outcome {
-                Outcome::Stopped if v2 => failure.context(STOPPED_DURING_START),
-                Outcome::Stopped => failure.context(STOPPED_BEFORE_RUN),
-                _ => failure,
-            });
+            return Err(start_failure(outcome, v2));
         }
         Ok(outcome)
     };
@@ -260,7 +274,7 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
             "unconfirmed worker stop"
         );
         ensure!(partial.is_none(), "incomplete worker event");
-        return Ok(if v2 {
+        return finish(if v2 {
             Outcome::StopDeadline
         } else {
             Outcome::Stopped

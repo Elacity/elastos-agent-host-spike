@@ -90,8 +90,8 @@ pub(super) async fn spawn(home: PathBuf, bytes: Vec<u8>, resident: Option<Reside
         Ok::<_, anyhow::Error>((home, worker, executable))
     })
     .await??;
-    if resident.as_ref().is_some_and(|r| !r.stop.is_empty()) {
-        return Ok(Either::Right(Outcome::Stopped));
+    if let Some(request) = resident.as_ref().filter(|r| !r.stop.is_empty()) {
+        return Err(request.stopped_before_run());
     }
     let confined = ProviderBridge::spawn_path_allow(
         WORKER,
@@ -166,7 +166,7 @@ async fn exchange_load<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         if let Some(mut request) = resident {
             let receipt = tokio::select! {
                 biased;
-                _ = &mut request.stop => return Ok(Either::Right(Outcome::Stopped)),
+                _ = &mut request.stop => return Err(request.stopped_before_run()),
                 receipt = transfer(&mut channel, bytes, end) => receipt?,
             };
             let outcome = drive(&mut channel, signal_kill, &mut exit, receipt, request).await?;

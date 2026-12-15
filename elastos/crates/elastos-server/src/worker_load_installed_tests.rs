@@ -113,6 +113,27 @@ async fn fixture(parked: bool) -> (Runtime, tempfile::TempDir, PathBuf, Vec<u8>)
 }
 
 #[tokio::test]
+async fn resident_stop_before_spawn_is_a_start_error() -> anyhow::Result<()> {
+    use crate::worker_resident::{StartFailure, TestStop};
+    use elastos_common::worker_load::Outcome;
+
+    let (_, home, folder, bytes) = fixture(true).await;
+    let json = fs::read(folder.join("capsule.json"))?;
+    let (request, started, stop) = worker_load_home::request(&json, TestStop::Cooperate)?;
+    stop.send(tokio::time::Instant::now()).unwrap();
+    let error = worker_load_home::spawn(home.path().canonicalize()?, bytes, Some(request))
+        .await
+        .unwrap_err();
+    assert!(started.await.is_err());
+    assert_eq!(error.to_string(), STOPPED_DURING_START);
+    assert_eq!(
+        error.downcast_ref::<StartFailure>().unwrap().0,
+        Outcome::Stopped
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn installed_worker_loads_only_checked_bytes() {
     let (runtime, _home, folder, bytes) = installed().await;
     let mut previous = String::new();
