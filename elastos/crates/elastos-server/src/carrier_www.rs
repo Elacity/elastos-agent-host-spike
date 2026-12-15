@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::Duration;
 
-use anyhow::ensure;
+use anyhow::{ensure, Context};
 use nix::fcntl::{open, openat, OFlag};
 use nix::sys::stat::Mode;
 use tokio::sync::watch;
@@ -16,10 +16,40 @@ use url::Url;
 
 const SCHEMA: &str = "elastos.carrier.www-policy/v1";
 const FILE: &str = "www-policy.json";
-const LIMIT: u64 = 64 * 1024;
+pub(crate) const LIMIT: u64 = 64 * 1024;
 
 #[derive(Debug)]
-pub(crate) struct CarrierWwwUnavailable;
+pub(crate) struct InvalidPolicy;
+
+impl std::fmt::Display for InvalidPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("invalid www policy")
+    }
+}
+
+pub(crate) type CarrierWwwUnavailable = WwwRefusal;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WwwRefusal {
+    WwwOff,
+    HostNotAllowed,
+    PolicyUnavailable,
+}
+use WwwRefusal::*;
+
+type Refusals = Vec<(String, WwwRefusal, u64)>;
+static RECENT: LazyLock<Mutex<HashMap<PathBuf, Refusals>>> = LazyLock::new(Mutex::default);
+
+pub(crate) fn recent_refusals(home: &Path) -> Refusals {
+    let key = crate::auth_state_files::home_key(home);
+    RECENT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+        .unwrap_or_default()
+}
+
 impl std::fmt::Display for CarrierWwwUnavailable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("carrier_www_unavailable")
@@ -29,10 +59,11 @@ impl std::error::Error for CarrierWwwUnavailable {}
 
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
-struct Policy {
+pub(crate) struct Policy {
     schema: String,
-    enabled: bool,
-    allowed_hosts: Option<Vec<String>>,
+    pub enabled: bool,
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
+    pub allowed_hosts: Option<Vec<String>>,
 }
 
 impl Policy {
@@ -49,6 +80,10 @@ impl Policy {
                 let valid = |b: u8| b.is_ascii_alphanumeric() || b == b'-';
                 ensure!(label.bytes().all(valid));
             }
+        }
+        if let Some(hosts) = &mut self.allowed_hosts {
+            hosts.sort_unstable();
+            hosts.dedup();
         }
         Ok(())
     }
@@ -81,18 +116,42 @@ fn read_policy(dir: &Path) -> anyhow::Result<Option<Policy>> {
     Ok(Some(policy))
 }
 
+pub(crate) fn get_policy(home: &Path) -> anyhow::Result<Policy> {
+    let current = read_policy(&home.join("carrier"))?;
+    Ok(current.unwrap_or_else(|| Policy {
+        schema: SCHEMA.into(),
+        enabled: true,
+        allowed_hosts: None,
+    }))
+}
+
+// All validation, send and cancellation checks pass here. Keep only the host.
 pub(crate) fn check_allowed(home: &Path, url: &Url) -> Result<(), CarrierWwwUnavailable> {
-    if let Some(policy) = read_policy(&home.join("carrier")).map_err(|_| CarrierWwwUnavailable)? {
-        let host = url.host_str().ok_or(CarrierWwwUnavailable)?;
-        if !policy.enabled
-            || policy
-                .allowed_hosts
-                .is_some_and(|list| !list.iter().any(|h| h == host))
+    let host = url.host_str().filter(|h| {
+        h.len() <= 253
+            && h.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b))
+    });
+    let reason = match (get_policy(home), host) {
+        (Err(_), _) => PolicyUnavailable,
+        (Ok(p), _) if !p.enabled => WwwOff,
+        (Ok(p), Some(h))
+            if p.allowed_hosts
+                .as_ref()
+                .is_none_or(|list| list.iter().any(|s| s == h)) =>
         {
-            return Err(CarrierWwwUnavailable);
+            return Ok(())
         }
-    }
-    Ok(())
+        _ => HostNotAllowed,
+    };
+    let host = host.unwrap_or("unknown");
+    let key = crate::auth_state_files::home_key(home);
+    let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+    let rows = recent.entry(key).or_default();
+    rows.retain(|(h, r, _)| h != host || *r != reason);
+    rows.insert(0, (host.into(), reason, crate::auth::now_ts()));
+    rows.truncate(32);
+    Err(reason)
 }
 
 type Signal = watch::Sender<u64>;
@@ -115,12 +174,28 @@ pub fn set_policy(
     enabled: bool,
     allowed_hosts: Option<Vec<String>>,
 ) -> anyhow::Result<()> {
+    set_policy_if(home, enabled, allowed_hosts, || true).map(|_| ())
+}
+
+pub(crate) fn set_policy_if(
+    home: &Path,
+    enabled: bool,
+    allowed_hosts: Option<Vec<String>>,
+    approve: impl FnOnce() -> bool,
+) -> anyhow::Result<Option<Policy>> {
+    static LOCKS: crate::auth_state_files::HomeMutexes = std::sync::OnceLock::new();
+    let _guard = crate::auth_state_files::home_mutex(&LOCKS, home)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let mut policy = Policy {
         schema: SCHEMA.into(),
         enabled,
         allowed_hosts,
     };
-    policy.normalize()?;
+    policy.normalize().context(InvalidPolicy)?;
+    if !approve() {
+        return Ok(None);
+    }
     let dir = home.join("carrier");
     match fs::DirBuilder::new().mode(0o700).create(&dir) {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
@@ -131,7 +206,7 @@ pub fn set_policy(
     private(&folder)?;
     crate::auth::atomic_write(&dir.join(FILE), &serde_json::to_vec(&policy)?)?;
     signal(home).send_modify(|epoch| *epoch = epoch.wrapping_add(1));
-    Ok(())
+    Ok(Some(policy))
 }
 
 pub(crate) async fn cancelled(
@@ -224,6 +299,15 @@ mod tests {
     use std::os::unix::fs::{symlink, PermissionsExt};
 
     #[test]
+    fn invalid_policy_leaves_approval_unused() {
+        let home = tempfile::tempdir().unwrap();
+        let result = set_policy_if(home.path(), true, Some(vec!["bad..org".into()]), || {
+            panic!("invalid hosts must be rejected before approval")
+        });
+        assert!(result.is_err());
+    }
+
+    #[test]
     fn host_limits_and_labels() -> anyhow::Result<()> {
         let normalize = |hosts| {
             Policy {
@@ -258,8 +342,9 @@ mod tests {
         set_policy(home.path(), true, None)?;
         let file = home.path().join("carrier").join(FILE);
         for policy in [
-            serde_json::json!({"schema": SCHEMA, "enabled": true, "unknown": true}),
-            serde_json::json!({"schema": "elastos.carrier.www-policy/v2", "enabled": true}),
+            serde_json::json!({"schema": SCHEMA, "enabled": true}),
+            serde_json::json!({"schema": SCHEMA, "enabled": true, "allowed_hosts": null, "unknown": true}),
+            serde_json::json!({"schema": "elastos.carrier.www-policy/v2", "enabled": true, "allowed_hosts": null}),
         ] {
             fs::write(&file, policy.to_string())?;
             assert!(check_allowed(home.path(), &url).is_err(), "{policy}");
@@ -326,13 +411,16 @@ mod tests {
         assert!(futures_util::poll!(&mut stop).is_pending());
         fs::write(
             home.path().join("carrier").join(FILE),
-            serde_json::json!({"schema": SCHEMA, "enabled": false}).to_string(),
+            serde_json::json!({"schema": SCHEMA, "enabled": false, "allowed_hosts": null})
+                .to_string(),
         )?;
         tokio::time::advance(Duration::from_millis(249)).await;
         assert!(futures_util::poll!(&mut stop).is_pending());
         tokio::time::advance(Duration::from_millis(1)).await;
-        let error = futures_util::poll!(stop).map(|e| e.is::<CarrierWwwUnavailable>());
-        assert_eq!(error, std::task::Poll::Ready(true));
+        let std::task::Poll::Ready(error) = futures_util::poll!(stop) else {
+            panic!("the next poll must cancel the stream");
+        };
+        assert_eq!(error.downcast_ref::<WwwRefusal>(), Some(&WwwOff));
         assert_eq!(server.read(&mut [0]).await?, 0);
         Ok(())
     }

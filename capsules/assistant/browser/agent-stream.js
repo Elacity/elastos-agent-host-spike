@@ -758,6 +758,15 @@ export function formatStreamError(err) {
   if (code === "approval_denied") {
     return "This hosted connection was denied in Inbox. Your prompt is saved here; choose another model to send it.";
   }
+  if (code === "carrier_www_unavailable") {
+    return "www blocked this request before it was sent. Open System > Models > Web access.";
+  }
+  if (code === "carrier_www_off_during_reply") {
+    return "www was turned off during this reply. Open System > Models > Web access.";
+  }
+  if (code === "carrier_www_unavailable_during_reply") {
+    return "www became unavailable during this reply. Open System > Models > Web access.";
+  }
   if (code === "hosted_access_ended_during_reply") {
     return "Hosted access ended during this reply. Approve the new request in Inbox to use it again.";
   }

@@ -69,6 +69,7 @@ const freshOperations = [
   ['capsules/wallet/browser/wallet-create-account-flow.js', [['"wallet.recovery-key.import"','body']]],
   ['capsules/wallet/browser/wallet-preferences.js', [['"wallet.account.delete"','body']]],
   ['capsules/wallet/browser/wallet-requests.js', [['"wallet.approve"','body']]],
+  ['capsules/system/browser/www-section.js', [['"system.www.set"','body']]],
   ['capsules/system/browser/system.js', [
     ['"auth.account.guest-registration"','header'],
     ['"community.presence.grant"','header'],
@@ -79,11 +80,15 @@ const freshOperations = [
   ]],
   ['capsules/inbox/browser/inbox.js', [
     ['"inbox.approve"','fields'],
+    ['"creator.public_ipfs.enable"','inbox-action'],
     ['`${service}.internet.grant`','inbox-action'], // walletconnect and browser
     ['"walletconnect.internet.revoke"','inbox-action'],
     ['"browser.internet.revoke"','inbox-action'],
+    ['"provider.install.approve"','inbox-action'],
     ['"wallet.approve"','inbox-action'],
+    ['"custody.node_request.approve"','inbox-action'],
     ['"inspect.approve"','inbox-action'],
+    ['"agent_plan.approve"','inbox-action'],
   ]],
 ];
 for (const [path, operations] of freshOperations) {
@@ -106,4 +111,4 @@ for (const [path, operations] of freshOperations) {
 }
 const system = source('capsules/system/browser/system.js');
 for(const operation of ['auth.account.promote','auth.account.demote','auth.account.remove','auth.passkey.remove'])assert(system.includes(`"${operation}"`),operation);
-console.log('[home-passkey-step-up] PASS (all 6 System and 6 Inbox calls enumerated)');
+console.log('[home-passkey-step-up] PASS (all 7 System and 10 Inbox calls enumerated)');

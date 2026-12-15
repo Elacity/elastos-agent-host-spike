@@ -73,11 +73,18 @@ const HOSTED_CONNECTION_NETWORK_FAILED: &str =
 
 #[cfg(any(test, target_os = "macos"))]
 fn hosted_transport_error(err: anyhow::Error) -> anyhow::Error {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if let Some(reason) = err.downcast_ref::<crate::carrier_www::WwwRefusal>() {
+        use crate::carrier_www::WwwRefusal::*;
+        return ai_provider_request_error(match reason {
+            WwwOff => "www is off. Open System > Models > Web access.",
+            HostNotAllowed => "This host is not allowed. Open System > Models > Web access.",
+            PolicyUnavailable => {
+                "The www policy is unavailable. Open System > Models > Web access."
+            }
+        });
+    }
     let message = match err.to_string().as_str() {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        _ if err.is::<crate::carrier_www::CarrierWwwUnavailable>() => {
-            "Carrier www access is unavailable for this host. Ask the Home owner to check the www policy."
-        }
         "hosted egress requires an Inbox decision" => HOSTED_CONNECTION_PENDING,
         "hosted connection request was denied" => HOSTED_CONNECTION_DENIED,
         "hosted egress request was denied or ended" => HOSTED_ACCESS_CLOSED,
@@ -249,7 +256,7 @@ fn require_system_admin(
     Ok(context)
 }
 
-fn require_system_passkey_admin(
+pub(super) fn require_system_passkey_admin(
     data_dir: &std::path::Path,
     headers: &HeaderMap,
 ) -> anyhow::Result<HomeLaunchTokenContext> {
@@ -1104,12 +1111,12 @@ mod parse_tests {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn carrier_www_refusal_names_the_owner_action() {
-        let error = anyhow::Error::new(crate::carrier_www::CarrierWwwUnavailable)
+        let error = anyhow::Error::new(crate::carrier_www::WwwRefusal::WwwOff)
             .context("hosted validation failed");
         let mapped = super::hosted_transport_error(error);
         assert_eq!(
             super::ai_provider_request_message(&mapped),
-            Some("Carrier www access is unavailable for this host. Ask the Home owner to check the www policy.")
+            Some("www is off. Open System > Models > Web access.")
         );
     }
 

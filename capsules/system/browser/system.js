@@ -9,6 +9,7 @@ import {
 } from "./esp-projections.mjs";
 import { createHomeClipboardClient } from "/apps/home/home-clipboard-client.js?v=home-20261111a";
 import { createHomeBackgroundImage } from "/apps/home/home-background-image.js?v=home-20261101d";
+import { bindWebAccess } from "./www-section.js";
 import { bindAgents } from "./agents-section.js";
 
 const errorNode = document.querySelector(".system-error");
@@ -195,7 +196,7 @@ const SETTINGS_SEARCH_KEYWORDS = Object.freeze({
   personalization: ["appearance", "theme", "accent", "background", "wallpaper", "dock", "sound"],
   shell: ["shell", "desktop", "terminal", "home gui", "home cli"],
   security: ["security", "recovery", "access", "guest", "inspection", "technical"],
-  models: ["models", "use", "keep", "preparation", "provider", "openrouter", "venice", "key", "ai provider"],
+  models: ["models", "www", "web access", "allowed hosts", "use", "keep", "preparation", "provider", "openrouter", "venice", "key", "ai provider"],
   agents: ["agent", "agents", "create"],
   about: ["about", "device", "version", "source", "channel", "network", "did", "update", "publisher", "changes"],
 });
@@ -216,6 +217,7 @@ const backgroundImage = createHomeBackgroundImage({
   onError: () => showBackgroundStatus("Home could not load the image. Close System and open it to retry.", "error"),
 });
 
+const loadWebAccess = bindWebAccess(document, fetchJson, shellHeaders, requestPasskeyStepUp);
 let loadAgents = () => {};
 configureUpdateNotice();
 boot().catch((error) => {
@@ -231,7 +233,7 @@ async function boot() {
   }
   configureSettingsTabs();
   configureSettingsSearch();
-  activateSettingsTab(requestedSettingsTab || "account");
+  activateSettingsTab(requestedSettingsTab || "account", readQueryParam("focus"));
   loadAgents = bindAgents(document, (path, init = {}) => fetchJson(path, {
     ...init,
     headers: shellHeaders(init.body ? { "content-type": "application/json" } : {}),
@@ -329,7 +331,7 @@ function configureHomeRecoverySave() {
           && normalizedRequestedSettingsTab(query.settings) === query.settings
           && query.settings !== ""
           && (query.recovery === undefined || (query.recovery === "import" && query.settings === "security"))) {
-          activateSettingsTab(query.settings);
+          activateSettingsTab(query.settings, query.focus);
           focusUpdateRequested = false;
           if (query.focus === "update" && query.settings === "about") focusUpdateCard();
           if (query.settings === "security") {
@@ -370,7 +372,7 @@ function configureSettingsTabs() {
   });
 }
 
-function activateSettingsTab(settings) {
+function activateSettingsTab(settings, focus) {
   const tab = readText(settings);
   if (!tab) {
     return;
@@ -386,6 +388,7 @@ function activateSettingsTab(settings) {
   if (container) {
     container.scrollTop = 0;
   }
+  if (tab === "models") loadWebAccess(focus === "www");
   if (tab === "agents") loadAgents();
   syncSearchHit(tab);
 }
@@ -4807,6 +4810,9 @@ const HOSTED_KEY_CHECK_PENDING = "Approve this connection in Inbox, then check t
 const HOSTED_KEY_REJECTED = "The provider rejected this key.";
 const HOSTED_KEY_CHECK_OUTCOMES = [
   // Runtime copy: api/gateway_home_system_ai_provider.rs and gateway.rs system_error_response.
+  [/www is off\./, "www is off. Open System > Models > Web access."],
+  [/This host is not allowed\./, "This host is not allowed. Open System > Models > Web access."],
+  [/The www policy is unavailable\./, "The www policy is unavailable. Open System > Models > Web access."],
   [/Approve this hosted connection in Inbox/, HOSTED_KEY_CHECK_PENDING],
   [/The hosted connection request was denied\./, "This connection was denied in Inbox. Try again later."],
   [/Hosted access was denied or ended\./, "This connection was denied or ended. Review Inbox."],
