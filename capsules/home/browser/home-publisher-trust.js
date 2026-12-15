@@ -134,7 +134,7 @@ export function createPublisherTrustPrompt({
     try {
       const data = await post("waiting", {});
       if (current !== generation || (busy && !duringAction)) return;
-      if (shown.startsWith("error:")) message("");
+      if (!duringAction && shown.startsWith("error:")) message("");
       const requests = data.requests || [];
       const trusted = data.trusted_publishers || [];
       trustedCount = trusted.length;

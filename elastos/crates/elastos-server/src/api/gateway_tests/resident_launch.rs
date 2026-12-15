@@ -1045,7 +1045,7 @@ async fn home_owner_panel_trust_launch_and_frame_passes_real_gateway_owner_gate(
     .await
     .expect("owner reads resident paragraph through gateway");
 
-    // Guest cannot read the owner's resident frame.
+    // The Guest reads their own empty frame for the same app.
     let guest_frame = app
         .clone()
         .oneshot(
@@ -1057,7 +1057,13 @@ async fn home_owner_panel_trust_launch_and_frame_passes_real_gateway_owner_gate(
         )
         .await
         .unwrap();
-    assert_eq!(guest_frame.status(), StatusCode::FORBIDDEN);
+    assert_eq!(guest_frame.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(guest_frame.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["nodes"], json!([]));
+    assert!(!body.to_string().contains("v2-resident!"));
 
     // Reserved-name policy returns 403 resident_name_reserved while leaving the owner signed in.
     let (status, text) = post_home_json(

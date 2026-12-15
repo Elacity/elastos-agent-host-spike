@@ -36,6 +36,7 @@ use elastos_identity::{AuthenticationResponse, CredentialDescriptor, RequestOpti
 use sha2::{Digest, Sha256};
 
 use super::*;
+use crate::api::viewer_gateway::{loopback_launch_client, resident_launch_body};
 
 const REQUEST_SCHEMA: &str = "elastos.home.cli-mint.request/v1";
 const BEGIN_SCHEMA: &str = "elastos.home.cli-mint.begin/v1";
@@ -1486,11 +1487,7 @@ pub async fn launch_home_cli_resident(
 ) -> anyhow::Result<serde_json::Value> {
     let base = crate::local_http::LoopbackHttpBaseUrl::parse(api_url.trim())?;
     let grant = request_and_wait_for_exported_home_cli_grant(base.as_str()).await?;
-    let client = crate::tls_provider::reqwest_client_builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .timeout(Duration::from_secs(75))
-        .build()?;
+    let client = loopback_launch_client(Duration::from_secs(75))?;
     let response = client
         .post(base.join("/api/apps/home/launch/resident")?)
         .header("x-elastos-home-token", grant)
@@ -1499,8 +1496,9 @@ pub async fn launch_home_cli_resident(
         .await?;
     // Keep authority and untrusted response bodies out of terminal errors.
     let status = response.status();
+    let bytes = resident_launch_body(response).await?;
     if !status.is_success() {
-        let body = response.text().await?;
+        let body = String::from_utf8_lossy(&bytes);
         let reason = match body.split(':').next() {
             Some("bundle_trust_set_empty") => "bundle_trust_set_empty",
             Some("bundle_signature_not_accepted") => "bundle_signature_not_accepted",
@@ -1508,7 +1506,7 @@ pub async fn launch_home_cli_resident(
         };
         anyhow::bail!("Resident launch failed (HTTP {status}): {reason}");
     }
-    let result: serde_json::Value = response.json().await?;
+    let result: serde_json::Value = serde_json::from_slice(&bytes)?;
     let id = result["id"]
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("Resident launch response has no id"))?;

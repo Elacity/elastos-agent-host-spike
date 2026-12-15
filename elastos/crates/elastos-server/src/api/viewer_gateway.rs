@@ -903,6 +903,16 @@ async fn viewer_launch_read(
     }
 }
 
+pub(super) fn loopback_launch_client(
+    timeout: std::time::Duration,
+) -> reqwest::Result<reqwest::Client> {
+    crate::tls_provider::reqwest_client_builder()
+        .no_proxy()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+}
+
 /// The Runtime's answer to a read of a kept launch, asked as the shell with
 /// the page's own token: the bytes, or `None` for any other answer.
 pub(super) async fn kept_launch_from_runtime(
@@ -915,11 +925,7 @@ pub(super) async fn kept_launch_from_runtime(
     let coords = load_live_runtime_coords(data_dir).await?;
     // No redirect is followed: an answer elsewhere would carry the page's
     // token there. Any answer but 200, a 3xx among them, is `None`.
-    let client = crate::tls_provider::reqwest_client_builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .ok()?;
+    let client = loopback_launch_client(std::time::Duration::from_secs(10)).ok()?;
     let shell =
         gateway_attach_runtime_token(&client, &coords.api_url, &coords.attach_secret, "shell")
             .await
@@ -947,6 +953,11 @@ pub(super) async fn kept_launch_from_runtime(
 #[serde(deny_unknown_fields)]
 pub struct HomeLaunchContentRequest {
     cid: String,
+}
+
+pub(super) async fn resident_launch_body(response: reqwest::Response) -> anyhow::Result<Bytes> {
+    let body = axum::body::Body::new(reqwest::Body::from(response));
+    Ok(axum::body::to_bytes(body, 64 * 1024).await?)
 }
 
 /// Start one staged resident for the human Home owner.
@@ -979,10 +990,7 @@ pub async fn home_launch_resident(
         let coords = load_live_runtime_coords(&state.data_dir)
             .await
             .ok_or_else(|| anyhow::anyhow!("local runtime is not running"))?;
-        let client = crate::tls_provider::reqwest_client_builder()
-            .timeout(std::time::Duration::from_secs(70))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
+        let client = loopback_launch_client(std::time::Duration::from_secs(70))?;
         let shell =
             gateway_attach_runtime_token(&client, &coords.api_url, &coords.attach_secret, "shell")
                 .await?;
@@ -995,7 +1003,7 @@ pub async fn home_launch_resident(
             .await?;
         let status = answer.status();
         let content_type = answer.headers().get("content-type").cloned();
-        let bytes = answer.bytes().await?;
+        let bytes = resident_launch_body(answer).await?;
         let mut response = (status, bytes).into_response();
         if let Some(content_type) = content_type {
             response.headers_mut().insert("content-type", content_type);
@@ -1078,10 +1086,7 @@ async fn open_at_runtime(
     let coords = load_live_runtime_coords(data_dir)
         .await
         .ok_or_else(|| unavailable("local runtime is not running"))?;
-    let client = crate::tls_provider::reqwest_client_builder()
-        .timeout(std::time::Duration::from_secs(70))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
+    let client = loopback_launch_client(std::time::Duration::from_secs(70))
         .map_err(|_| unavailable("runtime client unavailable"))?;
     let shell =
         gateway_attach_runtime_token(&client, &coords.api_url, &coords.attach_secret, "shell")
@@ -1182,6 +1187,16 @@ mod r4_root_tests {
     use crate::auth::r4_fixture::{store, AGENT_ID, AGENT_ROOT, HUMAN_ROOT, ID};
     #[cfg(unix)]
     use crate::auth::PrincipalKind;
+
+    #[test]
+    fn loopback_launch_client_disables_system_proxies() {
+        // reqwest includes the system proxy matcher in the built client's
+        // debug fields even when the test host has no proxy configured.
+        let default_client = crate::tls_provider::reqwest_client();
+        assert!(format!("{default_client:?}").contains("proxies:"));
+        let client = loopback_launch_client(std::time::Duration::from_secs(70)).unwrap();
+        assert!(!format!("{client:?}").contains("proxies:"));
+    }
 
     fn active_viewer(data_dir: &FsPath) {
         let capsule = data_dir.join("capsules/archive-manager");
