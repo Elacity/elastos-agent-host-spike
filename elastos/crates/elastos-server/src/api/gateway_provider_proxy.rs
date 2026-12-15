@@ -898,15 +898,10 @@ pub(crate) fn bus_model_provider_request(
     }
     let root = crate::auth::ResolvedPrincipalRoot::resolve(data_dir, data_dir, principal_id)
         .map_err(|err| refused(err.to_string()))?;
-    let proof_binding_id = crate::auth::load_auth_state(data_dir)
-        .ok()
-        .and_then(|state| {
-            state
-                .principals
-                .into_iter()
-                .find(|principal| principal.principal_id == principal_id)
-        })
-        .map(|principal| principal.proof_binding_id);
+    let proof_binding_id = crate::auth::reads::PrincipalView::read(data_dir)
+        .map_err(|err| refused(err.to_string()))?
+        .by_id(principal_id)
+        .map(|principal| principal.proof_binding_id.clone());
     let context = HomeLaunchTokenContext::resolved(
         root,
         session_id.to_string(),

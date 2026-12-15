@@ -135,6 +135,13 @@ fn places() -> Vec<Place> {
         ),
         place(
             "elastos-server/src/runtime.rs",
+            "start_resident_by_bundle_observed",
+            label_of("component", &admitted),
+            1,
+            "resident start by CID: verified v2 bundle CID and closure",
+        ),
+        place(
+            "elastos-server/src/runtime.rs",
             "start_loaded",
             label_of("provider", &start),
             1,
@@ -919,6 +926,8 @@ pub(super) fn production_sources() -> BTreeMap<String, String> {
     let mut queue = vec![
         crates.join("elastos-server/src/lib.rs"),
         crates.join("elastos-server/src/main.rs"),
+        // Count the staged Runtime composition even before the installer can select it.
+        crates.join("elastos-server/src/server_infra/managed.rs"),
         crates.join("elastos-runtime/src/lib.rs"),
         crates.join("elastos-vz/src/lib.rs"),
         crates.join("elastos-vz/src/bin/browser-vz-engine-supervisor.rs"),
