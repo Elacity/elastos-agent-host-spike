@@ -2239,11 +2239,14 @@ mod startup_wiring_tests {
         let text = include_str!("bundle_admission.rs");
         let body = source_fn(text, "pub(crate) async fn close_staged_bundle(");
         let gate = body
-            .find("non_unix_installed_release_blocks(store, \"staging\")")
+            .find("non_unix_installed_release_blocks_stage(")
             .expect("release guard");
         let plain = body.find("staged_without_release(").expect("plain stage");
         assert!(gate < plain, "a signed release is staged before it is seen");
-        let guard = source_fn(text, "pub(crate) fn non_unix_installed_release_blocks(");
+        let guard = source_fn(
+            text,
+            "pub(crate) fn non_unix_installed_release_blocks_stage(",
+        );
         let source = guard
             .find("installed_release_source(")
             .expect("release source");
@@ -2252,8 +2255,7 @@ mod startup_wiring_tests {
         assert!(arm.contains("Ok(Some(_))"));
         assert!(arm.contains("Err(error)"));
         assert!(arm.contains("BundleRefusal::Store"));
-        assert!(arm.contains("Signed capsule {operation} is unavailable on this platform"));
-        assert!(!arm.contains("Signed capsule staging is unavailable"));
+        assert!(arm.contains("Signed capsule staging is unavailable"));
     }
 
     #[test]

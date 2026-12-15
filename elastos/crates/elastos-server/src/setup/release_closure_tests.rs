@@ -5426,7 +5426,7 @@ async fn non_unix_stage_refuses_an_installed_signed_release() {
     let arm_at = body.find("#[cfg(not(unix))]");
     assert!(arm_at.is_some(), "close_staged_bundle has no non-unix arm");
     let arm = &body[arm_at.unwrap()..];
-    let gate = arm.find("non_unix_installed_release_blocks(store, \"staging\")");
+    let gate = arm.find("non_unix_installed_release_blocks_stage(");
     let fallback = arm.find("staged_without_release(");
     assert!(
         gate.is_some() && fallback.is_some() && gate.unwrap() < fallback.unwrap(),
@@ -5440,7 +5440,7 @@ async fn non_unix_stage_refuses_an_installed_signed_release() {
 async fn non_unix_installed_release_stage_error_names_the_platform() {
     let member = stored_member().await;
     let refused =
-        crate::bundle_admission::non_unix_installed_release_blocks(&member.home.data, "staging")
+        crate::bundle_admission::non_unix_installed_release_blocks_stage(&member.home.data)
             .expect_err("an installed release was admitted");
     assert_eq!(refused.code(), "bundle_store_io", "{refused}");
     let text = refused.to_string();
@@ -5449,43 +5449,50 @@ async fn non_unix_installed_release_stage_error_names_the_platform() {
         "{text}"
     );
     let empty = tempfile::tempdir().unwrap();
-    crate::bundle_admission::non_unix_installed_release_blocks(empty.path(), "staging")
+    crate::bundle_admission::non_unix_installed_release_blocks_stage(empty.path())
         .expect("a Home with no signed release");
 }
 
-/// A by-CID launch on a non-Unix Home names launch, not staging.
+/// A signed install path of `""` is not a destination. The refusal names that
+/// fact. A requirement mismatch would mean the bundle carries another name.
 #[tokio::test]
-async fn non_unix_by_cid_launch_names_launch() {
-    let member = stored_member().await;
-    let refused =
-        crate::bundle_admission::non_unix_installed_release_blocks(&member.home.data, "launch")
-            .expect_err("an installed release was launched");
-    assert_eq!(refused.code(), "bundle_store_io", "{refused}");
+async fn an_empty_signed_destination_names_that_fact() {
+    let archive = pack_manifest(&closure_manifest("dep", &[]), &[("payload.bin", b"dep")]);
+    let (home, admission, _) = signed_closure_with_paths(
+        &[("dep".into(), archive)],
+        &[],
+        &[],
+        Some([71; 32]),
+        &[("dep", "")],
+        &[],
+        ClosureExtras::default(),
+    );
+    let pins = admission.pins.as_deref().expect("pins");
+    let outcome = crate::bundle_admission::verify_release_child(
+        pins,
+        "dep",
+        crate::bundle_admission::BUNDLE_WALK_BUDGET,
+        &home.data,
+    )
+    .await;
+    let Err(refused) = outcome else {
+        panic!("an empty destination was walked");
+    };
+    assert_eq!(refused.code(), "bundle_release_bytes", "{refused}");
+    assert_ne!(refused.code(), "bundle_requirement_mismatch");
     let text = refused.to_string();
     assert!(
-        text.contains("Signed capsule launch is unavailable"),
+        text.contains("the signed row names no destination"),
         "{text}"
     );
-    assert!(!text.contains("staging"), "{text}");
-    let empty = tempfile::tempdir().unwrap();
-    crate::bundle_admission::non_unix_installed_release_blocks(empty.path(), "launch")
-        .expect("a Home with no signed release");
-
-    let runtime = include_str!("../runtime.rs");
-    let marker = "async fn admit_bundle_closure(";
-    let start = runtime.find(marker).expect("admit_bundle_closure");
-    let body = &runtime[start..];
-    let end = body.find("\n    async fn ").expect("next function");
+    let source = include_str!("../bundle_admission.rs");
+    let marker = "pub(crate) async fn verify_release_child(";
+    let start = source.find(marker).expect("verify_release_child");
+    let body = &source[start..];
+    let end = body.find("\n/// A release folder").expect("next item");
     let body = &body[..end];
-    let arm_at = body.find("#[cfg(not(unix))]").expect("non-unix launch arm");
-    let arm = &body[arm_at..];
-    let arm_end = arm.find("let mut left = budget;").expect("walk budget");
-    let arm = &arm[..arm_end];
-    assert!(
-        arm.contains("non_unix_installed_release_blocks(data_dir, \"launch\")"),
-        "{arm}"
-    );
-    assert!(!arm.contains("staging"), "{arm}");
+    assert!(!body.contains("RequirementMismatch"), "{body}");
+    assert_eq!(body.matches("no_signed_destination(").count(), 2);
 }
 
 /// An installed release that predates signed capsule records cannot stage.

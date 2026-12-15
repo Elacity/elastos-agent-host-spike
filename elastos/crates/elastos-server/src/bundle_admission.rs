@@ -874,6 +874,42 @@ impl VerifiedReleaseChild {
     }
 }
 
+fn no_signed_destination(name: &str) -> BundleRefusal {
+    release_refusal(
+        name,
+        &anyhow::anyhow!("the signed row names no destination"),
+    )
+}
+
+/// A non-external row whose signed install path is missing or blank. A row
+/// this platform does not have stays false, so that refusal keeps its own text.
+fn signed_row_names_no_destination(pins: &crate::capsule_record::ReleasePins, name: &str) -> bool {
+    let Some(component) = pins.component(name) else {
+        return false;
+    };
+    let platform = crate::setup::detect_platform();
+    let info = if let Some(metadata) = component.capsule_metadata.as_ref() {
+        metadata
+            .platforms
+            .get(&platform)
+            .or_else(|| metadata.platforms.get("*"))
+    } else {
+        crate::setup::resolve_platform_info(component, &platform)
+    };
+    let Some(info) = info else {
+        return false;
+    };
+    let path = info.install_path.as_deref().or_else(|| {
+        component
+            .capsule_metadata
+            .as_ref()
+            .and_then(|metadata| metadata.install_path.as_deref())
+    });
+    path.or(component.install_path.as_deref())
+        .unwrap_or("")
+        .is_empty()
+}
+
 pub(crate) async fn verify_release_child(
     pins: &crate::capsule_record::ReleasePins,
     name: &str,
@@ -881,10 +917,16 @@ pub(crate) async fn verify_release_child(
     store: &Path,
 ) -> Result<VerifiedReleaseChild, BundleRefusal> {
     let refused = |error| release_refusal(name, &error);
-    let row = pins.resolve(name, false).map_err(refused)?;
+    let row = match pins.resolve(name, false) {
+        Ok(row) => row,
+        Err(_) if signed_row_names_no_destination(pins, name) => {
+            return Err(no_signed_destination(name));
+        }
+        Err(error) => return Err(refused(error)),
+    };
     let path = row.info().install_path.as_deref().unwrap_or_default();
     if path.is_empty() {
-        return Err(BundleRefusal::RequirementMismatch(name.into()));
+        return Err(no_signed_destination(name));
     }
     let walked = walk_folder(&store.join(path), budget)?;
     let child = VerifiedReleaseChild { row, walked };
@@ -1485,24 +1527,21 @@ pub(crate) async fn close_staged_bundle(
         // An installed signed release has no release admission on this host.
         // Admitting the bundle as an ordinary store object would stage bytes
         // the release check is supposed to refuse.
-        non_unix_installed_release_blocks(store, "staging")?;
+        non_unix_installed_release_blocks_stage(store)?;
         staged_without_release(signed, trust, budget_after(budget, report), store).await
     }
 }
 
-/// A non-Unix Home that already has a signed release cannot carry out
-/// `operation`. Release admission is Unix-only, so the caller names that
-/// operation and this refuses instead of continuing without the check.
+/// A non-Unix Home that already has a signed release cannot stage a bundle.
+/// The release admission path is Unix-only, so staging refuses instead of
+/// storing the bundle without that check.
 #[cfg(any(test, not(unix)))]
-pub(crate) fn non_unix_installed_release_blocks(
-    store: &Path,
-    operation: &str,
-) -> Result<(), BundleRefusal> {
+pub(crate) fn non_unix_installed_release_blocks_stage(store: &Path) -> Result<(), BundleRefusal> {
     match crate::setup::installed_release_source(store) {
         Ok(None) => Ok(()),
-        Ok(Some(_)) => Err(BundleRefusal::Store(format!(
-            "Signed capsule {operation} is unavailable on this platform"
-        ))),
+        Ok(Some(_)) => Err(BundleRefusal::Store(
+            "Signed capsule staging is unavailable on this platform".into(),
+        )),
         Err(error) => Err(BundleRefusal::Store(format!("{error:#}"))),
     }
 }

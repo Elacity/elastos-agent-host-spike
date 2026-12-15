@@ -5020,10 +5020,7 @@ impl Runtime {
         let release = crate::setup::installed_launch_release_pins(data_dir)
             .map_err(bundle_admission::stage_release_refusal)?;
         #[cfg(not(unix))]
-        let release: Option<Arc<ReleasePins>> = {
-            bundle_admission::non_unix_installed_release_blocks(data_dir, "launch")?;
-            None
-        };
+        let release: Option<Arc<ReleasePins>> = None;
         // One start spends one budget over its whole closure. Every listed
         // entry, a file or a folder, and the file bytes come off what the
         // next bundle may take.

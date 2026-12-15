@@ -1859,6 +1859,10 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
     let launch = "installed_launch_release_pins(data_dir)";
     assert_eq!(closure.matches(launch).count(), 1);
     assert!(closure.find(launch) < closure.find(reading));
+    assert!(
+        !closure.contains("non_unix_installed_release_blocks"),
+        "a by-CID start adds no non-Unix release refusal"
+    );
     assert!(closure.contains("let ctx = (&*trust, release.as_deref());"));
     assert!(closure.contains("let mut walk = (&mut left, &mut after_walk);"));
     for call in ["&asked, None", "&pinned, Some(name)"] {
