@@ -61,6 +61,9 @@ export function runtimeOpenOutcome(error) {
 }
 
 export function friendlyOpenError(error) {
+  if (error?.payload?.code === "browser_exit_off") {
+    return "Browser Exit is off. Open Inbox and select Allow for Browser.";
+  }
   if (error?.payload?.code === "browser_internet_grant_required") {
     return "Internet access is off for Browser. Open Inbox to change it.";
   }

@@ -5147,6 +5147,7 @@ async fn browser_exit_off_signals_all_copies_before_cleanup() {
     let guest_token = app_token_for_authority(root.path(), SERVICES_CAPSULE_ID, &guest);
     select_local_browser_exit(&app, &guest_token, false).await;
     let other = tempfile::tempdir().unwrap();
+    std::fs::write(other.path().join("browser-exit-enabled.json"), b"true").unwrap();
     let independent = BrowserExitPermit::admit(other.path()).unwrap();
     let mut pages = Vec::new();
     let release = Arc::new(tokio::sync::Semaphore::new(0));
@@ -5291,7 +5292,9 @@ async fn browser_exit_off_refuses_local_open_before_provider_dispatch() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     let response: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(response["code"], "runtime_error", "{body}");
+    assert_eq!(response["code"], "browser_exit_off", "{body}");
+    let ui = gateway_browser_route_tests::browser_open_response_consumers(status, body.as_bytes());
+    assert_eq!(ui["message"], response["message"]);
     assert_eq!(
         response["message"],
         "Browser Exit is off. Open Inbox and select Allow for Browser."
@@ -6536,6 +6539,7 @@ mod exit_helper;
 
 #[derive(Default)]
 struct HeldExitClose {
+    opening: tokio::sync::Notify,
     started: tokio::sync::Notify,
     release: tokio::sync::Notify,
     completed: tokio::sync::Notify,
@@ -6568,6 +6572,10 @@ impl elastos_runtime::provider::Provider for ServicesCarrierRelayProvider {
         &self,
         request: &Value,
     ) -> Result<Value, elastos_runtime::provider::ProviderError> {
+        if request["stream_nonce"] == "consumer:stream:pending" {
+            self.hold.as_ref().unwrap().opening.notify_one();
+            return std::future::pending().await;
+        }
         self.calls.lock().unwrap().push(request.clone());
         if request["op"] == "close_stream" {
             if let Some(hold) = &self.hold {
@@ -6597,6 +6605,7 @@ async fn an_admin_with_two_passkeys_serves_a_shared_exit_grant() {
     let network = configured_discovery_network_profile_for_test(&trusted_key, "services-contacts");
     let alice = services_contact_fixture(left.path(), "Alice", bus.clone(), network.clone()).await;
     let bob = services_contact_fixture(right.path(), "Bob", bus.clone(), network.clone()).await;
+    let _consent = granted_browser_internet(right.path());
     accept_services_contact_pair(&alice, &bob);
     let action = services_contact_pending_request(left.path(), right.path(), &alice, &bob).await;
     let request_id = action.strip_prefix("service-approve-request:").unwrap();
@@ -6664,6 +6673,8 @@ async fn shared_exit_journey(turn_off: bool) {
     let network = configured_discovery_network_profile_for_test(&trusted_key, "services-contacts");
     let alice = services_contact_fixture(left.path(), "Alice", bus.clone(), network.clone()).await;
     let bob = services_contact_fixture(right.path(), "Bob", bus.clone(), network.clone()).await;
+    let mut state = test_state(right.path());
+    state.browser_internet = granted_browser_internet(right.path());
     accept_services_contact_pair(&alice, &bob);
     let action = services_contact_pending_request(left.path(), right.path(), &alice, &bob).await;
     let request_id = action.strip_prefix("service-approve-request:").unwrap();
@@ -6911,10 +6922,17 @@ async fn shared_exit_journey(turn_off: bool) {
             assert_eq!(&reply, page);
             pages.push((client, site));
         }
-        let mut state = test_state(right.path());
-        state.browser_internet = granted_browser_internet(right.path());
         let home = gateway_router(state);
         let inbox = app_token_for_authority(right.path(), INBOX_CAPSULE_ID, &bob.authority);
+        // A third page is still waiting for the provider to accept its open.
+        let mut pending = wire.clone();
+        pending.stream_id = "consumer:stream:pending".into();
+        let opening = crate::carrier::open_browser_carrier_stream_on_endpoint(&endpoint, &pending);
+        tokio::pin!(opening);
+        tokio::select! {
+            _ = &mut opening => panic!("the open should still be pending"),
+            () = hold.opening.notified() => {}
+        }
         let start = Instant::now();
         let deadline = start + Duration::from_millis(1500);
         let off = gateway_browser_route_tests::internet_stop(&home, right.path(), &inbox);
@@ -6928,6 +6946,10 @@ async fn shared_exit_journey(turn_off: bool) {
             .await
             .expect("both pages and both destinations must close while accounting waits");
             eprintln!("Exit sockets closed in {:?}", start.elapsed());
+            assert!(timeout_at(deadline, opening)
+                .await
+                .expect("Off must cancel admission")
+                .is_err());
             timeout_at(deadline, hold.started.notified()).await.unwrap();
             hold.release.notify_one();
             timeout(Duration::from_secs(2), hold.completed.notified())
@@ -7131,6 +7153,7 @@ async fn ticketless_exit_stream_dials_the_peer_and_refuses_a_wrong_key() {
     let network = configured_discovery_network_profile_for_test(&trusted_key, "services-contacts");
     let alice = services_contact_fixture(left.path(), "Alice", bus.clone(), network.clone()).await;
     let bob = services_contact_fixture(right.path(), "Bob", bus.clone(), network.clone()).await;
+    let _consent = granted_browser_internet(right.path());
     accept_services_contact_pair(&alice, &bob);
     let action = services_contact_pending_request(left.path(), right.path(), &alice, &bob).await;
     let request_id = action.strip_prefix("service-approve-request:").unwrap();

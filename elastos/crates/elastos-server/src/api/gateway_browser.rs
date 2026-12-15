@@ -121,6 +121,7 @@ enum BrowserOpenFailureBody {
 enum BrowserOpenFailureCode {
     RequestRejected,
     InternetGrantRequired,
+    ExitOff,
     RuntimeError,
     ProviderError,
     ProfileTransferRequired,
@@ -133,6 +134,7 @@ impl BrowserOpenFailureCode {
     fn as_str(self) -> &'static str {
         match self {
             Self::RequestRejected => "request_rejected",
+            Self::ExitOff => "browser_exit_off",
             Self::InternetGrantRequired => "browser_internet_grant_required",
             Self::RuntimeError => "runtime_error",
             Self::ProviderError => "provider_error",
@@ -251,11 +253,12 @@ impl BrowserOpenFailure {
     }
 
     fn permission(state: &GatewayState, input: &BrowserOpenRequest, error: anyhow::Error) -> Self {
-        // Inbox may have stopped both permissions before the open reached Exit.
-        if input
-            .remote_exit_id
-            .as_deref()
-            .is_none_or(|id| id.trim().is_empty())
+        // An initial permission request still needs the grant prompt.
+        if gateway_browser_internet::revoked(&state.data_dir)
+            && input
+                .remote_exit_id
+                .as_deref()
+                .is_none_or(|id| id.trim().is_empty())
         {
             if let Err(exit) = crate::carrier::BrowserExitPermit::admit(&state.data_dir) {
                 return Self::runtime(StatusCode::FORBIDDEN, exit.to_string());
@@ -274,8 +277,12 @@ impl BrowserOpenFailure {
         // Preserve Runtime admission guidance as fixed public copy. Even an
         // unexpected engine diagnostic here can only select a fixed message.
         let message = match diagnostic.as_str() {
-            "Browser Exit is off" =>
+            "Browser Exit is off" => return Self::message(
+                status,
+                BrowserOpenFailureCode::ExitOff,
                 "Browser Exit is off. Open Inbox and select Allow for Browser.",
+                anyhow::anyhow!(diagnostic),
+            ),
             "Browser lifecycle already owns a different open intent" =>
                 "Browser lifecycle already owns a different open intent",
             "Browser instance already owns an active or in-flight open" =>

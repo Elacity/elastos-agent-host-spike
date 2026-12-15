@@ -92,8 +92,8 @@ pub(crate) use file_transfer::fetch_file_from_trusted_source_to_bound;
 #[path = "carrier_exit.rs"]
 mod browser_exit;
 pub(crate) use browser_exit::{
-    commit_browser_exit, sign_service_message, verify_service_message, BrowserExitGrant,
-    BrowserExitPermit, EXIT_GRANT_MAX_STREAMS, EXIT_GRANT_TTL_SECS,
+    commit_browser_exit, sign_service_message, verify_service_message, BrowserExitDrain,
+    BrowserExitGrant, BrowserExitPermit, EXIT_GRANT_MAX_STREAMS, EXIT_GRANT_TTL_SECS,
 };
 #[path = "carrier_engine.rs"]
 mod browser_engine;
@@ -3088,8 +3088,7 @@ async fn handle_browser_carrier_exit_stream(
         reservations,
     } = admission;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-    let admitted = async {
-        let permit = BrowserExitPermit::admit(data_dir)?;
+    let admitted = BrowserExitPermit::admit_incoming(data_dir, async |permit| {
         let authority = browser_exit::BrowserExitAuthority {
             data_dir: data_dir.to_path_buf(),
             network: network.context("Exit contact authority unavailable")?,
@@ -3105,10 +3104,10 @@ async fn handle_browser_carrier_exit_stream(
                 .context("Exit stream id required")?,
         )?;
         let relay = browser_carrier_exit_relay_path(&registry, data, &grant, &source).await?;
-        Ok::<_, anyhow::Error>((permit, authority, grant, reservation, relay))
-    };
+        Ok((authority, grant, reservation, relay))
+    });
     let admitted = tokio::time::timeout_at(deadline, admitted).await;
-    let (permit, authority, grant, _reservation, (relay_path, relay_stream_id)) = match admitted {
+    let (permit, (authority, grant, _reservation, (relay_path, relay_stream_id))) = match admitted {
         Ok(Ok(admitted)) => admitted,
         failed => {
             match failed {

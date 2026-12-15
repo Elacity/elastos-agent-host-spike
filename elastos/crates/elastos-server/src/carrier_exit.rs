@@ -43,7 +43,9 @@ fn browser_exit_enabled(data_dir: &std::path::Path) -> Result<bool> {
     }
     let file = match options.open(data_dir.join(EXIT_ENABLED)) {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(crate::api::gateway::browser_internet_granted(data_dir));
+        }
         Err(error) => return Err(error.into()),
     };
     let metadata = file.metadata()?;
@@ -63,7 +65,7 @@ fn browser_exit_enabled(data_dir: &std::path::Path) -> Result<bool> {
 pub(crate) struct BrowserExitDrain(tokio::sync::watch::Sender<bool>);
 
 impl BrowserExitDrain {
-    pub(crate) async fn wait(self) -> Result<()> {
+    pub(crate) async fn wait(&self) -> Result<()> {
         // The listener joins its copies and removes its socket before releasing
         // its permit. Incoming streams release theirs after bounded accounting.
         tokio::time::timeout(std::time::Duration::from_secs(2), self.0.closed())
@@ -89,6 +91,11 @@ pub(crate) async fn commit_browser_exit(
         .map_err(|_| anyhow::anyhow!("Browser Exit is unavailable"))?;
     let path = data_dir.join(EXIT_ENABLED);
     if enabled {
+        // A first Allow must not look like a legacy grant if interrupted
+        // between saving consent and opening Exit.
+        if !path.try_exists()? {
+            crate::auth::atomic_write(&path, b"false")?;
+        }
         save_consent()?;
         if let Err(error) = crate::auth::atomic_write(&path, b"true") {
             current
@@ -147,15 +154,23 @@ impl BrowserExitPermit {
         Ok(())
     }
 
-    #[cfg(unix)]
-    pub(crate) async fn until_off(
+    pub(super) async fn admit_incoming<T>(
+        data_dir: &std::path::Path,
+        open: impl AsyncFnOnce(&Self) -> Result<T>,
+    ) -> Result<(Self, T)> {
+        let permit = Self::admit(data_dir)?;
+        let admission = permit.until_off(open(&permit)).await?;
+        Ok((permit, admission))
+    }
+
+    pub(crate) async fn until_off<T>(
         &self,
-        copy: impl std::future::Future<Output = Result<()>>,
-    ) -> Result<()> {
+        operation: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
         tokio::select! {
             biased;
             _ = self.cancelled() => anyhow::bail!("Browser Exit is off"),
-            result = copy => result,
+            result = operation => result,
         }
     }
 
@@ -441,6 +456,71 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn browser_exit_missing_flag_requires_existing_consent() {
+        let home = tempfile::tempdir().unwrap();
+        let data = home.path();
+        let consent = data.join("browser-internet.json");
+        assert!(BrowserExitPermit::admit(data).is_err(), "fresh Home");
+        for record in [
+            json!({"status":"requested","request_id":"req","expires_at":10,"at":1}),
+            json!({"status":"refused","request_id":"req","by_principal_id":"owner","at":1}),
+            json!({"status":"revoked","token_id":"old","by_principal_id":"owner","at":1}),
+            json!({"status":"granted"}),
+        ] {
+            std::fs::write(&consent, record.to_string()).unwrap();
+            assert!(BrowserExitPermit::admit(data).is_err(), "{record}");
+        }
+        let grant = json!({"status":"granted","token_id":"old","at":1,
+            "owner":{"principal_id":"owner","proof_binding_id":"binding"}});
+        std::fs::write(&consent, grant.to_string()).unwrap();
+        BrowserExitPermit::admit(data).unwrap();
+        std::fs::write(data.join(EXIT_ENABLED), b"false").unwrap();
+        assert!(BrowserExitPermit::admit(data).is_err());
+    }
+
+    #[tokio::test]
+    async fn browser_exit_off_drops_pending_admission_before_drain() {
+        let home = tempfile::tempdir().unwrap();
+        let data = home.path();
+        commit_browser_exit(data, true, || Ok(())).await.unwrap();
+        let started = tokio::sync::Notify::new();
+        let admission = BrowserExitPermit::admit_incoming(data, async |_| {
+            started.notify_one();
+            std::future::pending::<Result<()>>().await
+        });
+        tokio::pin!(admission);
+        tokio::select! {
+            _ = &mut admission => panic!("the provider has not answered"),
+            () = started.notified() => {}
+        }
+        let drain = commit_browser_exit(data, false, || Ok(()))
+            .await
+            .unwrap()
+            .unwrap();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), admission)
+            .await
+            .expect("Off must interrupt the provider wait");
+        assert_eq!(result.unwrap_err().to_string(), "Browser Exit is off");
+        drain.wait().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn browser_exit_first_allow_stays_closed_until_both_writes_finish() {
+        let home = tempfile::tempdir().unwrap();
+        let data = home.path();
+        commit_browser_exit(data, true, || {
+            let grant = json!({"status":"granted","token_id":"new","at":1,
+                "owner":{"principal_id":"owner","proof_binding_id":"binding"}});
+            std::fs::write(data.join("browser-internet.json"), grant.to_string())?;
+            assert!(!browser_exit_enabled(data)?);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(browser_exit_enabled(data).unwrap());
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn browser_exit_failed_consent_write_keeps_both_transitions_closed() {
@@ -508,6 +588,7 @@ mod tests {
         )
         .unwrap();
         let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join(EXIT_ENABLED), b"true").unwrap();
         let permit = BrowserExitPermit::admit(home.path()).unwrap();
         let exercise = async {
             // A splice error with Exit still On retains the usual stream finish.

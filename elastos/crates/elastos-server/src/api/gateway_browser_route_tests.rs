@@ -53,7 +53,10 @@ async fn browser_internet_first_open_requires_owner_grant() {
     }
 }
 
-fn browser_open_response_consumers(status: StatusCode, body: &[u8]) -> serde_json::Value {
+pub(super) fn browser_open_response_consumers(
+    status: StatusCode,
+    body: &[u8],
+) -> serde_json::Value {
     use std::io::Write;
     let mut child = std::process::Command::new("node")
         .args([
@@ -11119,12 +11122,22 @@ async fn browser_open_repairs_helpers_after_viewer_load(
 }
 
 fn internet_test_state(dir: &std::path::Path) -> GatewayState {
-    use elastos_runtime::capability::{CapabilityManager, CapabilityStore};
+    internet_test_state_with_store(
+        dir,
+        Arc::new(elastos_runtime::capability::CapabilityStore::new()),
+    )
+}
+
+fn internet_test_state_with_store(
+    dir: &std::path::Path,
+    store: Arc<elastos_runtime::capability::CapabilityStore>,
+) -> GatewayState {
+    use elastos_runtime::capability::CapabilityManager;
     use elastos_runtime::primitives::{audit::AuditLog, metrics::MetricsManager};
     let mut state = test_state(dir);
     state.browser_internet = Arc::new(BrowserInternetService::new(Some(Arc::new(
         CapabilityManager::new(
-            Arc::new(CapabilityStore::new()),
+            store,
             Arc::new(AuditLog::new()),
             Arc::new(MetricsManager::new()),
         ),
@@ -11858,6 +11871,125 @@ async fn browser_internet_guest_cannot_answer_and_ending_one_launch_keeps_home_c
             .await
             .is_ok()
     );
+}
+
+#[tokio::test]
+async fn browser_exit_auto_revocation_drains_active_permits() {
+    use crate::carrier::BrowserExitPermit;
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let owner = passkey_authority(data);
+    let browser = app_token_for_authority(data, BROWSER_CAPSULE_ID, &owner);
+    let inbox = app_token_for_authority(data, INBOX_CAPSULE_ID, &owner);
+    let state = internet_test_state(data);
+    let app = gateway_router(state.clone());
+    internet_allow(&app, data, &browser, &inbox).await;
+    let authority = runtime_wallet_authority_for_app_token(data, BROWSER_CAPSULE_ID, &browser);
+    let active = gateway_browser_internet::effect_for_authority(&state, &authority, false)
+        .await
+        .unwrap();
+    let permit = BrowserExitPermit::admit(data).unwrap();
+    std::fs::remove_file(data.join("browser-internet-token.json")).unwrap();
+    let check = gateway_browser_internet::effect_for_authority(&state, &authority, false);
+    tokio::pin!(check);
+    tokio::select! {
+        _ = &mut check => panic!("returned before the Exit permit drained"),
+        () = permit.cancelled() => {}
+    }
+    assert!(BrowserExitPermit::admit(data).is_err());
+    drop(permit);
+    assert!(check.await.is_err());
+    assert!(*active.cancelled.borrow());
+    assert_eq!(
+        std::fs::read(data.join("browser-exit-enabled.json")).unwrap(),
+        b"false"
+    );
+    assert!(BrowserExitPermit::admit(data).is_err());
+    let (_, summary) = internet_route(&app, &inbox, "/api/apps/browser/internet", None).await;
+    assert_eq!(summary["status"], "revoked");
+    assert_eq!(summary["stop_pending"], false);
+}
+
+#[tokio::test]
+async fn browser_exit_interrupted_stop_without_local_page_keeps_inbox_retry() {
+    use crate::carrier::BrowserExitPermit;
+    use elastos_runtime::capability::{token::TokenId, CapabilityStore};
+    const URL: &str = "/api/apps/browser/internet";
+    for abort in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let owner = passkey_authority(data);
+        let inbox = app_token_for_authority(data, INBOX_CAPSULE_ID, &owner);
+        let browser = app_token_for_authority(data, BROWSER_CAPSULE_ID, &owner);
+        let store = Arc::new(CapabilityStore::new());
+        let app = gateway_router(internet_test_state_with_store(data, store.clone()));
+        internet_allow(&app, data, &browser, &inbox).await;
+        let inbox = app_token_for_authority(data, INBOX_CAPSULE_ID, &owner);
+        let (_, granted) = internet_route(&app, &inbox, URL, None).await;
+        let id = TokenId::from_hex(granted["request"]["grant_id"].as_str().unwrap()).unwrap();
+        assert!(!store.is_token_revoked(&id).await);
+        let step = gateway_passkey_step_up::issue_passkey_step_up_token_for_test(
+            data,
+            &inbox,
+            INBOX_CAPSULE_ID,
+            "browser.internet.revoke",
+            &granted["request"],
+        )
+        .unwrap();
+        let permit = BrowserExitPermit::admit(data).unwrap();
+        let stop = internet_route(
+            &app,
+            &inbox,
+            URL,
+            Some(json!({"action":"revoke","step_up_token":step})),
+        );
+        if abort {
+            tokio::select! {
+                _ = stop => panic!("Stop returned before drain"),
+                () = permit.cancelled() => {}
+            }
+        } else {
+            assert_eq!(stop.await.0, StatusCode::CONFLICT);
+            assert!(store.is_token_revoked(&id).await);
+        }
+        assert!(BrowserExitPermit::admit(data).is_err());
+        let (_, pending) = internet_route(&app, &inbox, URL, None).await;
+        assert_eq!(pending["stop_pending"], true);
+        let (status, _) =
+            internet_route(&app, &browser, URL, Some(json!({"action":"request"}))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (_, summary) = internet_route(&app, &inbox, "/api/apps/inbox/summary", None).await;
+        let action = format!(
+            "browser-internet-turn-off:{}",
+            granted["request"]["grant_id"].as_str().unwrap()
+        );
+        assert!(summary["notifications"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["action_ref"]["action_id"] == action));
+        drop(permit);
+        let (_, pending) = internet_route(&app, &inbox, URL, None).await;
+        assert_eq!(pending["stop_pending"], true, "cleanup still needs a retry");
+        let (status, result) = internet_route(
+            &app,
+            &inbox,
+            "/api/apps/inbox/actions",
+            Some(json!({"action_id":action})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(
+            std::fs::read(data.join("browser-internet-token.json")).unwrap(),
+            b"null"
+        );
+        assert!(store.is_token_revoked(&id).await);
+        let (_, stopped) = internet_route(&app, &inbox, URL, None).await;
+        assert_eq!(stopped["stop_pending"], false);
+        let (_, fresh) =
+            internet_route(&app, &browser, URL, Some(json!({"action":"request"}))).await;
+        assert_eq!(fresh["status"], "requested");
+    }
 }
 
 #[tokio::test]

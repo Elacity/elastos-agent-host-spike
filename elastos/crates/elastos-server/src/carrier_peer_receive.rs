@@ -93,6 +93,9 @@ mod tests {
     #[tokio::test]
     async fn browser_exit_off_leaves_an_in_progress_file_reply_open() {
         let home = tempfile::tempdir().unwrap();
+        commit_browser_exit(home.path(), true, || Ok(()))
+            .await
+            .unwrap();
         let artifacts = publisher_artifacts_path(home.path());
         std::fs::create_dir_all(&artifacts).unwrap();
         let bytes = [42; 128];

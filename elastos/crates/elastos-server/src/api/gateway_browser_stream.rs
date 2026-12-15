@@ -1760,6 +1760,12 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn home_with_exit() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("browser-exit-enabled.json"), b"true").unwrap();
+        dir
+    }
+
     #[tokio::test]
     async fn review559_stream_receipts_require_a_guarded_transport() {
         let dir = tempfile::tempdir().unwrap();
@@ -1831,7 +1837,7 @@ mod tests {
 
     #[tokio::test]
     async fn attach_runtime_stream_path_repairs_adapter_ipc_missing_path() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = home_with_exit();
         let receipt = json!({
             "schema": EXIT_STREAM_SESSION_SCHEMA,
             "byte_transport": "adapter_ipc",
@@ -1917,7 +1923,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn accepted_runtime_stream_listener_survives_multiple_accept_timeouts() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = home_with_exit();
         let runtime_path = dir.path().join("runtime.sock");
         let relay_path = dir.path().join("relay.sock");
         let relay_listener = UnixListener::bind(&relay_path).unwrap();
@@ -1976,8 +1982,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn runtime_stream_socket_ownership_is_data_root_scoped_and_live_safe() {
-        let first = tempfile::tempdir().unwrap();
-        let second = tempfile::tempdir().unwrap();
+        let first = home_with_exit();
+        let second = home_with_exit();
         let stream_id = "stream:two-runtime-roots";
         let first_path = browser_runtime_stream_socket_path(first.path(), stream_id).unwrap();
         let second_path = browser_runtime_stream_socket_path(second.path(), stream_id).unwrap();
@@ -2082,7 +2088,7 @@ mod tests {
 
     #[tokio::test]
     async fn attach_runtime_stream_path_preserves_existing_adapter_ipc_path() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = home_with_exit();
         let existing_path = dir.path().join("adapter.sock");
         let existing_path = existing_path.to_string_lossy().to_string();
         let receipt = json!({
@@ -2268,7 +2274,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn local_runtime_bridge_rejects_raw_http_before_exit_relay() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = home_with_exit();
         let relay = Some(BrowserExitRelay {
             path: dir.path().join("missing-exit.sock"),
         });
