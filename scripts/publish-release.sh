@@ -272,7 +272,14 @@ resolve_support_binary_dir() {
     fi
 }
 
+# Key-free unsigned preparation exception: this coordinator can run before a
+# signed release is installed. It imports public artifacts by CID with an
+# admitted native provider; it receives no signing keys and publishes no head.
+# PublicationProvider::start owns signed publication and checks the installed
+# release digest at every start. This raw helper serves preparation only.
 ipfs_add() {
+    [[ -n "${PREPARE_OUTPUT:-}" && -z "${KEY_PATH:-}" ]] \
+        || die "key-free preparation helper requires unsigned preparation without a signing key"
     local file="$1"
     local absolute
     absolute=$(abs_path "$file")

@@ -184,13 +184,13 @@ async fn exchange_load<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         }
     }
     let cleanup = tokio::task::spawn_blocking(move || drop(channel));
-    #[cfg(test)]
-    if let Some(word) = *exit.borrow() {
-        REAPED.lock().unwrap().push(word);
-    }
     let _ = done.send(result);
     if exit.borrow().is_none() {
         let _ = exit.wait_for(Option::is_some).await;
+    }
+    #[cfg(test)]
+    if let Some(word) = *exit.borrow() {
+        REAPED.lock().unwrap().push(word);
     }
     let _ = cleanup.await;
 }

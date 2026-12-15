@@ -708,6 +708,7 @@ impl AsyncWrite for WorkerChannel {
     }
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
 impl WorkerChannel {
     /// Close the worker's stdout pipe and leave stdin open.
     ///
@@ -6069,12 +6070,7 @@ int main(void) {
         )
         .unwrap();
         let base = temp.path().canonicalize().unwrap();
-        let authority = serde_json::from_str::<serde_json::Value>(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../../capsules/model-provider/capsule.json"
-        )))
-        .unwrap()["authority"]
-            .clone();
+        let authority = serde_json::to_value(committed_authority("model")).unwrap();
         let config = ProviderConfig {
             base_path: base.to_string_lossy().into_owned(),
             extra: serde_json::json!({"offers":[], "journal_dir":base.join("providers/model-provider/journal"), "runtime_provider_authority":authority}),
@@ -6622,12 +6618,7 @@ int main(void) {
         let mut config = fixture.config.clone();
         let base = PathBuf::from(&config.base_path);
         let observed = base.join("providers/model-provider/journal/observed");
-        let authority = serde_json::from_str::<serde_json::Value>(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../../capsules/model-provider/capsule.json"
-        )))
-        .unwrap()["authority"]
-            .clone();
+        let authority = serde_json::to_value(committed_authority("model")).unwrap();
         config.extra["offers"][0]["id"] = serde_json::json!("fixture-local");
         config.extra["runtime_engine_receipts"]["fixture-local"] =
             config.extra["runtime_engine_receipts"]["a"].take();

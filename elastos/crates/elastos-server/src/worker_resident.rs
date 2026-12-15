@@ -2,7 +2,7 @@
 use anyhow::{ensure, Context, Result};
 use elastos_common::worker_load::{body_length, Event, Loaded, Outcome, MAX_CHUNK_BYTES};
 use elastos_common::{CapsuleManifest, ELASTOS_BUS_V2_CONTRACT};
-use elastos_compute::providers::{ActivationOrder, DriverCause};
+use elastos_compute::providers::{ActivationOrder, STOPPED_BEFORE_RUN, STOPPED_DURING_START};
 use std::time::Duration;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -20,6 +20,18 @@ pub(crate) struct Resident {
     #[cfg(test)]
     pub run_sent: Option<oneshot::Sender<()>>,
 }
+
+/// Keep an engine limit distinguishable from a trap when startup fails.
+#[derive(Debug)]
+pub(crate) struct StartFailure(pub Outcome);
+
+impl std::fmt::Display for StartFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "worker ended before GuestReady: {:?}", self.0)
+    }
+}
+
+impl std::error::Error for StartFailure {}
 
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -117,6 +129,12 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
         let grace = force.filter(|_| !terminal);
         let wake = limit.into_iter().chain(grace).min();
         if wake.is_some_and(|t| Instant::now() >= t) {
+            if escalated {
+                // The kill landed and the exit word confirmed the death. A
+                // killed worker closes its stdout, so stop draining at the
+                // Stop deadline instead of timing out on a missing EOF.
+                break;
+            }
             ensure!(wake == grace, "worker timeout");
             // Closing stdin here would race SIGKILL with the worker's EOF exit.
             request.order.observe_process_exit();
@@ -160,11 +178,12 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
                 let event = run.receive(&buf)?;
                 buf.resize(4, 0);
                 match event {
-                    Event::GuestReady if force.is_none() => {
-                        if !terminal { deadline = None; }
-                        ensure!(ready.take().unwrap().send(()).is_ok(), "start caller left");
+                    Event::GuestReady => {
+                        // The worker decides whether Ready won. Keep any Stop or drain deadline.
+                        if !terminal && !controlled { deadline = None; }
+                        let notify = ready.take().context("duplicate GuestReady")?;
+                        ensure!(notify.send(()).is_ok(), "start caller left");
                     }
-                    Event::GuestReady => {}
                     Event::Ended(result) => {
                         request.order.observe_worker_end(result);
                         ended = Some(result);
@@ -183,9 +202,9 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
                 let end = (at + 2 * SECOND).min(limit.unwrap_or(at + 2 * SECOND));
                 deadline = Some(end);
                 let grace = at + SECOND;
-                force = Some(grace);
+                let until = grace.min(end);
                 frame.clear();
-                run.write_stop(&mut frame)?;
+                let pending = run.prepare_stop(&mut frame)?;
                 #[cfg(test)]
                 if request.mode == TestStop::Stall {
                     // The installed worker waits for the last byte past the grace period.
@@ -193,9 +212,18 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
                 }
                 // Keep draining stdout when the guest has already closed stdin
                 // or the Stop write does not finish before grace.
-                match send(io, &frame, grace.min(end)).await {
-                    Ok(()) => {}
-                    Err(err) if stop_write_lost(&err) => {}
+                match send(io, &frame, until).await {
+                    Ok(()) => {
+                        pending.sent();
+                        force = Some(grace);
+                    }
+                    Err(err) if matches!(err.downcast_ref::<StopWriteLost>(), Some(StopWriteLost::Closed)) => {
+                        // The worker may have finished first. Drain its own
+                        // outcome within grace, without treating an unwritten
+                        // Stop as sent and without a grace kill.
+                        deadline = Some(until);
+                    }
+                    Err(err) if stop_write_lost(&err) => force = Some(grace),
                     Err(err) => return Err(err),
                 }
             }
@@ -223,8 +251,14 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
             Outcome::Stopped
         });
     }
-    if status != Some(0) {
-        return Err(DriverCause::AbnormalExit.into());
-    }
-    ended.context("unexpected worker EOF")
+    let cancelled = if v2 {
+        STOPPED_DURING_START
+    } else {
+        STOPPED_BEFORE_RUN
+    };
+    ensure!(status == Some(0), "abnormal worker exit");
+    ensure!(ready.is_none() || force.is_none(), cancelled);
+    let outcome = ended.context("unexpected worker EOF")?;
+    ensure!(ready.is_none(), StartFailure(outcome));
+    Ok(outcome)
 }
