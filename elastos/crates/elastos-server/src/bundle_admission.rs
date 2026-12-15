@@ -856,6 +856,45 @@ pub(crate) struct AdmittedFolder {
     pub(crate) provider: Option<AdmittedBundle>,
 }
 
+#[cfg(unix)]
+impl AdmittedFolder {
+    pub(crate) fn into_bundle(self) -> Option<AdmittedBundle> {
+        self.provider
+    }
+}
+
+pub(crate) struct VerifiedReleaseChild {
+    row: crate::capsule_record::AdmittedRow,
+    walked: WalkedBundle,
+}
+
+impl VerifiedReleaseChild {
+    pub(crate) fn walked(&self) -> &WalkedBundle {
+        &self.walked
+    }
+}
+
+pub(crate) async fn verify_release_child(
+    pins: &crate::capsule_record::ReleasePins,
+    name: &str,
+    budget: Budget,
+    store: &Path,
+) -> Result<VerifiedReleaseChild, BundleRefusal> {
+    let refused = |error| release_refusal(name, &error);
+    let row = pins.resolve(name, false).map_err(refused)?;
+    let path = row.info().install_path.as_deref().unwrap_or_default();
+    if path.is_empty() {
+        return Err(BundleRefusal::RequirementMismatch(name.into()));
+    }
+    let walked = walk_folder(&store.join(path), budget)?;
+    let child = VerifiedReleaseChild { row, walked };
+    crate::release_closure::Session::new(store, None)
+        .open_artifact(&child.row, budget, Some(&child.walked))
+        .await
+        .map_err(refused)?;
+    Ok(child)
+}
+
 /// A release folder is bound by its signed archive. A local slot must carry
 /// a detached signature from the same publisher as the signed release row.
 #[cfg(unix)]
@@ -864,10 +903,12 @@ pub(crate) enum CapsuleSource<'a> {
     Folder(&'a Path),
     LocalSlot(&'a LabCid),
     Supplied(&'a SignedBundle<'a>),
+    ReleaseChild(&'a VerifiedReleaseChild),
 }
 
 #[cfg(unix)]
 pub(crate) enum AdmissionPolicy<'a> {
+    ClosureNode(crate::runtime::ClosureNode<'a>),
     Release {
         pins: &'a crate::capsule_record::ReleasePins,
         row: &'a crate::capsule_record::AdmittedRow,
@@ -901,7 +942,32 @@ pub(crate) async fn admit_capsule(
     budget: Budget,
     store: &Path,
 ) -> Result<AdmittedFolder, BundleRefusal> {
+    let finish_node = |bundle: &CheckedBundle, signer: &str, release| {
+        admit_module_record(bundle, signer)?;
+        let provider = Some(admit_bundle_manifest_in(bundle, release)?);
+        Ok(AdmittedFolder { provider })
+    };
     let (pins, row) = match policy {
+        AdmissionPolicy::ClosureNode(node) => match (&source, node.0) {
+            (CapsuleSource::Supplied(signed), pins) => {
+                let bundle = signed.bundle();
+                let signer = &signed.accepted().signer_did;
+                let name = bundle.manifest_name();
+                let release = if let Some(pins) = pins {
+                    bind_release_member(pins, name, &bundle.cid().to_string(), signer)?
+                        .ok_or_else(|| not_a_release_row(name))?;
+                    ManifestRelease::Member(pins)
+                } else {
+                    ManifestRelease::Standalone(std::marker::PhantomData)
+                };
+                return finish_node(bundle, signer, release);
+            }
+            (CapsuleSource::ReleaseChild(child), Some(pins)) => (pins, &child.row),
+            _ => return Err(BundleRefusal::SignatureNotAccepted),
+        },
+        AdmissionPolicy::Release { .. } if matches!(source, CapsuleSource::ReleaseChild(_)) => {
+            return Err(BundleRefusal::SignatureNotAccepted);
+        }
         AdmissionPolicy::Store { trust, pins } => {
             return admit_stored_bundle(source, trust, pins, budget, store).await;
         }
@@ -943,6 +1009,17 @@ pub(crate) async fn admit_capsule(
         Ok(())
     };
     let (manifest, report) = match source {
+        CapsuleSource::ReleaseChild(child) => {
+            let bundle = &child.walked.bundle;
+            let cid = bundle.cid();
+            compare_cid(&cid.to_string(), "child")?;
+            let file = bundle_signature_path(store, &cid);
+            match std::fs::symlink_metadata(&file) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                _ => check_signature(&file, &cid)?,
+            }
+            return finish_node(bundle, publisher, ManifestRelease::Member(pins));
+        }
         CapsuleSource::ReleaseFolder(folder) => {
             let install_path = row.info().install_path.as_deref().unwrap_or_default();
             if install_path.is_empty() || store.join(install_path) != folder {
@@ -973,7 +1050,7 @@ pub(crate) async fn admit_capsule(
             // archive check for oversized release artifacts.
             let mut session = crate::release_closure::Session::new(store, None);
             let (manifest, entries) =
-                session.open_artifact(row, budget).await.map_err(|error| {
+                session.open_artifact(row, budget, None).await.map_err(|error| {
                     release_refusal(
                         name,
                         &error.context(format!(
@@ -1005,7 +1082,7 @@ pub(crate) async fn admit_capsule(
                     }
                     (slot, Some(cid))
                 }
-                CapsuleSource::ReleaseFolder(_) | CapsuleSource::Supplied(_) => {
+                _ => {
                     return Err(BundleRefusal::Store(
                         "a release admission does not take a supplied stage".into(),
                     ));
@@ -1517,7 +1594,7 @@ async fn close_release(
             let (walked, member_release) = if let Some(row) = closed.row {
                 let Some(expected) = closed.bundle_cid else {
                     let (manifest, entries) = session
-                        .open_artifact(&row, *budget)
+                        .open_artifact(&row, *budget, None)
                         .await
                         .map_err(|error| release_refusal(&name, &error))?;
                     budget.max_entries = budget.max_entries.saturating_sub(entries);

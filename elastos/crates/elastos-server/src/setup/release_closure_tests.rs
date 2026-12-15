@@ -5876,7 +5876,7 @@ async fn stored_stage_refuses_a_passive_explicit_cid() {
 
 /// Place a signed member's archive and installed tree without running its
 /// closure, so a later stage can open that manifest and refuse a bad pin.
-fn plant_release_tree(
+pub(crate) fn plant_release_tree(
     home: &crate::installed_release::tests::Fixture,
     admission: &crate::capsule_record::Admission,
     name: &str,
@@ -6236,7 +6236,7 @@ pub(crate) fn recorded_member_cid(name: &str, archive: &[u8]) -> String {
         .bundle_cid
         .clone()
 }
-fn sign_slot(data: &Path, dir: &Path, key: &ed25519_dalek::SigningKey) -> String {
+pub(crate) fn sign_slot(data: &Path, dir: &Path, key: &ed25519_dalek::SigningKey) -> String {
     let cid = crate::stage_cmd::bundle_cid(dir).unwrap();
     let parsed: elastos_bundle_identity::LabCid = cid.parse().unwrap();
     copy_dir_recursive(dir, &crate::bundle_admission::bundle_slot(data, &parsed)).unwrap();
