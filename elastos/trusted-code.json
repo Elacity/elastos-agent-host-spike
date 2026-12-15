@@ -147,7 +147,9 @@
     "elastos/crates/elastos-server/src/custody_pool_service.rs",
     "elastos/crates/elastos-server/src/custody_pool_setup.rs",
     "elastos/crates/elastos-server/src/custody_release_limits.rs",
-    "elastos/crates/elastos-server/src/host_trust.rs"
+    "elastos/crates/elastos-server/src/host_trust.rs",
+    "elastos/crates/elastos-server/src/enclave/mod.rs",
+    "elastos/crates/elastos-server/src/enclave/key.rs"
   ],
   "absent_candidates": [],
   "libraries": [
