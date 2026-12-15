@@ -541,6 +541,42 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn forced_end_during_stop_flush_drains_ack() -> Result<()> {
+        if !crate::binaries::run_isolated(
+            "worker_resident::bus::tests::forced_end_during_stop_flush_drains_ack",
+        ) {
+            return Ok(());
+        }
+        for (v2, expected) in [(false, Outcome::Stopped), (true, Outcome::StopDeadline)] {
+            let (status, exit) = watch::channel(None);
+            let mut killed = exit.clone();
+            let (run, ready, stop) = resident(v2, Some(hold()));
+            let (mut worker, flush, task) = delayed_pipe(run, exit, move || {
+                status.send_replace(Some(libc::SIGKILL));
+            });
+            let mut wire = loaded().read_bus_run(&read_body(&mut worker).await?, 1)?;
+            flush.send(())?;
+            let event = Outbound::Control(Event::GuestReady);
+            put(&mut worker, &body(&mut wire, event)).await;
+            ready.await?;
+            stop.send(Instant::now()).unwrap();
+            let frame = read_body(&mut worker).await?;
+            assert_eq!(wire.receive(&frame)?, Some(Message::Stop));
+
+            // Buffer the acknowledgement and expire grace before Home can read it.
+            let end = Outbound::Control(Event::Ended(Outcome::Stopped));
+            put(&mut worker, &body(&mut wire, end)).await;
+            worker.shutdown().await?;
+            tokio::time::advance(SECOND).await;
+            killed.changed().await?;
+            let flushed = flush.send(());
+            assert_eq!(task.await??, expected);
+            flushed?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn cooperative_stop_waits_for_flush() -> Result<()> {
         for case in [
             "run_ready",

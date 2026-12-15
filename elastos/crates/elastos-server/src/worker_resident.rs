@@ -148,12 +148,18 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
             if stop_write == StopWrite::Deferred && pump.awaiting_flush() {
                 pump.reply_sent();
             }
-            pump.close();
+            // Keep the Stop cursor until reap so a buffered acknowledgement
+            // can be checked against the completed flush.
+            pump.cancel_calls();
             signal_kill(input.unsplit(output));
             (input, output) = tokio::io::split(&mut *io);
             let end = deadline.unwrap();
             status = *timeout_at(end, exit.wait_for(Option::is_some)).await??;
             ensure!(Instant::now() < end, "unconfirmed worker stop");
+            if stop_write == StopWrite::Writing && pump.settle_stop(&mut output, end).await? {
+                stop_write = StopWrite::Sent;
+            }
+            pump.close();
             // Reuse the frame cursor and the original Stop deadline. Even a
             // killed worker may have flushed Ended before the signal arrived.
             escalated = true;
