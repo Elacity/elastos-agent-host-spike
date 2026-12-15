@@ -3365,7 +3365,9 @@ mod tests {
     // A cancel completion that lands after the settlement deadline must
     // settle the run unknown without issuing the retry: the deadline bounds
     // the whole settlement wait, so the reconcile refuses to poll once it
-    // passes. Pins the deadline semantics the cancel retry tests rely on.
+    // passes. The stalled cancel is released only after the deadline, so the
+    // worker's own completion settles the run. Pins the deadline semantics
+    // the cancel retry tests rely on.
     #[test]
     fn artifact_cancel_completion_after_settlement_deadline_settles_unknown_without_retry() {
         let (stalled, release, started_flag) = stalled_cancel_json_action();
@@ -3374,7 +3376,16 @@ mod tests {
             json_action(json!({"state":"running"})),
             json_action(json!({"state":"running"})),
         ]);
-        let offer = artifact_offer_with_cancel_timeout(&server.base_url, 1_000);
+        // The settlement deadline must stay beyond any scheduling delay (the
+        // cancel worker refuses to send after it, so a deadline the worker can
+        // miss would skip the POST entirely and never enter the stalled
+        // handler below); the test then waits the deadline out before
+        // releasing the stall.
+        let mut offer = artifact_offer_with_cancel_timeout(&server.base_url, 60_000);
+        // The cancel worker's HTTP timeout is this limit; keep it above the
+        // whole stalled hold (the settlement deadline) so the release, not a
+        // client timeout, completes the request.
+        offer.policy.runtime_ms_limit = 120_000;
         let root = temp_root("artifact-cancel-settlement-deadline");
         let input = artifact_input("cancel");
         let binding = create_binding(
@@ -3395,15 +3406,30 @@ mod tests {
         let response = cancel_run(&provider, &run_id, &access_binding(&binding));
         assert_eq!(response["data"]["status"], "reconciling");
         wait_for_one_shot(&started_flag, "stalled cancel response entry");
-        let poll_deadline = Instant::now() + Duration::from_millis(2_000);
-        while Instant::now() < poll_deadline {
-            let _ = get_run(&provider, &run_id, &access_binding(&binding));
+        // Hold the cancel open past its settlement deadline, then release it:
+        // the worker completes after the deadline, so its own result — not a
+        // reconcile poll driven by runs_get — settles the run.
+        let cancel_deadline_ms = load_run(&provider, &run_id)
+            .backend_state
+            .and_then(|state| state["cancel_deadline_ms"].as_u64())
+            .unwrap_or_else(|| panic!("cancel reservation records the settlement deadline"));
+        while crate::journal::now_ms() < cancel_deadline_ms {
             thread::sleep(Duration::from_millis(10));
         }
-        let run = load_run(&provider, &run_id);
-        assert_eq!(run.status, crate::contract::RunStatus::SettlementUnknown);
-        assert_eq!(server.requests.lock().unwrap().len(), 1);
         release.store(true, Ordering::Relaxed);
+        // Passive wait: a runs_get before the settled status is observed
+        // would let the reconcile deadline settle the run and hide a broken
+        // worker-side deadline check.
+        let run = wait_for_run_state(
+            &provider,
+            &run_id,
+            "post-deadline cancel completion settles the run unknown",
+            |run| run.status == crate::contract::RunStatus::SettlementUnknown,
+        );
+        assert_eq!(run.status, crate::contract::RunStatus::SettlementUnknown);
+        let terminal = wait_for_terminal(&provider, &run_id, &access_binding(&binding));
+        assert_eq!(terminal["data"]["status"], "settlement_unknown");
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
         provider.shutdown_on_eof();
     }
     #[test]
