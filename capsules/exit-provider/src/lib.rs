@@ -863,14 +863,14 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn child_case(case: &str, full: bool, expected: &str) {
+    fn child_case(test: &str, case: &str, full: bool, expected: &str) {
         use std::process::{Command, Stdio};
         let (mut reader, writer) = capture_pipe(full);
         let flags = || unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_GETFL) };
         let before = flags();
         let start = Instant::now();
         let mut child = Command::new(std::env::current_exe().unwrap())
-            .arg(std::thread::current().name().unwrap())
+            .arg(test)
             .args(["--exact", "--nocapture"])
             .env("EXIT_WARNING_FIXTURE", case)
             .stdout(Stdio::piped())
@@ -916,10 +916,11 @@ mod tests {
                 assert!(parse_config(config).unwrap_err().contains("unique"));
             }
             _ => {
-                child_case("plain", false, &warnings(""));
-                child_case("extra", false, &warnings(""));
-                child_case("corrected", false, "");
-                child_case("duplicate", false, "");
+                let test = "tests::remote_exit_refusal_names_each_id_and_the_fix";
+                child_case(test, "plain", false, &warnings(""));
+                child_case(test, "extra", false, &warnings(""));
+                child_case(test, "corrected", false, "");
+                child_case(test, "duplicate", false, "");
             }
         }
     }
@@ -952,7 +953,7 @@ mod tests {
     #[cfg(unix)]
     thread_local! {
         static WRITERS: std::cell::RefCell<Writers> = Default::default();
-        static SYSLOG: TestSyslog = TestSyslog::new();
+        static SYSLOG: std::cell::RefCell<TestSyslog> = std::cell::RefCell::new(TestSyslog::new());
     }
 
     #[cfg(unix)]
@@ -985,15 +986,40 @@ mod tests {
         let flags = unsafe { libc::fcntl(sender.as_raw_fd(), libc::F_GETFL) };
         assert!(flags >= 0);
         assert_ne!(flags & libc::O_NONBLOCK, 0);
-        SYSLOG.with(|log| log.0.clone())
+        SYSLOG.with(|log| log.borrow().0.clone())
     }
 
     #[cfg(unix)]
-    fn bind_syslog() -> UnixDatagram {
-        let receiver = SYSLOG.with(|log| UnixDatagram::bind(&log.0)).unwrap();
+    struct SyslogGuard {
+        receiver: UnixDatagram,
+        path: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl Drop for SyslogGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+            WRITERS.with_borrow_mut(|w| w.broken = false);
+            SYSLOG.with(|syslog| *syslog.borrow_mut() = TestSyslog::new());
+        }
+    }
+
+    #[cfg(unix)]
+    impl std::ops::Deref for SyslogGuard {
+        type Target = UnixDatagram;
+
+        fn deref(&self) -> &UnixDatagram {
+            &self.receiver
+        }
+    }
+
+    #[cfg(unix)]
+    fn bind_syslog() -> SyslogGuard {
+        let path = SYSLOG.with(|log| log.borrow().0.clone());
+        let receiver = UnixDatagram::bind(&path).unwrap();
         receiver.set_nonblocking(true).unwrap();
         WRITERS.with_borrow_mut(|w| w.broken = true);
-        receiver
+        SyslogGuard { receiver, path }
     }
 
     #[cfg(unix)]
@@ -1045,10 +1071,10 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn exercise_failure(blocked: bool) {
+    fn exercise_failure(test: &str, blocked: bool) {
         let Ok(case) = std::env::var("EXIT_WARNING_FIXTURE") else {
             for case in ["plain", "extra", "plain-full", "extra-full"] {
-                child_case(case, blocked, "");
+                child_case(test, case, blocked, "");
             }
             return;
         };
@@ -1115,13 +1141,16 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn warning_write_failure_keeps_both_working_exits() {
-        exercise_failure(false);
+        exercise_failure(
+            "tests::warning_write_failure_keeps_both_working_exits",
+            false,
+        );
     }
 
     #[cfg(unix)]
     #[test]
     fn blocked_stderr_keeps_both_working_exits() {
-        exercise_failure(true);
+        exercise_failure("tests::blocked_stderr_keeps_both_working_exits", true);
     }
 
     #[test]
