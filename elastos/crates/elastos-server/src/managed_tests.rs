@@ -76,12 +76,12 @@ fn startup_accepts_only_the_public_identity_operation() {
 }
 
 #[cfg(unix)]
-mod registration {
+pub(crate) mod registration {
     use super::peers;
     use crate::managed::credentials::{self, Client};
     use crate::managed::enrollment::{Enrollment, Purpose};
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
-    use elastos_identity::webauthn::managed::{RegistrationFacts, RegistrationScope};
+    use elastos_identity::webauthn::RegistrationCandidate;
     use elastos_identity::{IdentityManager, RegistrationResponse};
     use sha2::{Digest, Sha256};
     use std::os::fd::{AsFd, OwnedFd};
@@ -122,53 +122,116 @@ mod registration {
         response
     }
 
-    fn scope(ceremony: &str) -> RegistrationScope {
-        RegistrationScope {
-            ceremony: ceremony.into(),
-            rp_id: RP.into(),
-            origin: ORIGIN.into(),
+    pub(crate) struct FixtureScope<'a> {
+        pub(crate) ceremony: &'a str,
+        pub(crate) rp_id: &'a str,
+        pub(crate) origin: &'a str,
+        challenge: &'a str,
+    }
+
+    fn scope<'a, S: From<FixtureScope<'a>>>(ceremony: &'a str, challenge: &'a str) -> S {
+        FixtureScope {
+            ceremony,
+            rp_id: RP,
+            origin: ORIGIN,
+            challenge,
         }
+        .into()
+    }
+
+    // On S16, method lookup reaches this trait. On S17, Client's inherent
+    // methods take precedence and Runtime keeps the challenge. Explicit
+    // trait calls exercise the local control on both revisions.
+    trait LocalRegistration {
+        async fn registration_challenge(&self, scope: FixtureScope<'_>) -> anyhow::Result<String> {
+            assert!(!scope.ceremony.is_empty());
+            Ok(B64.encode(rand::random::<[u8; 32]>()))
+        }
+
+        async fn verify_registration(
+            &self,
+            scope: FixtureScope<'_>,
+            reply: RegistrationResponse,
+        ) -> anyhow::Result<serde_json::Value> {
+            IdentityManager::verify_registration_candidate(
+                &reply,
+                scope.rp_id,
+                scope.origin,
+                scope.challenge,
+            )
+            .map(public_facts)
+        }
+    }
+
+    impl LocalRegistration for Client {}
+
+    fn public_facts(candidate: RegistrationCandidate) -> serde_json::Value {
+        let key = candidate.credential;
+        serde_json::json!({
+            "credential_id": key.credential_id,
+            "rp_id": key.rp_id,
+            "origin": candidate.origin,
+            "user_verified": candidate.user_verified,
+            "sign_count": key.sign_count,
+            "key_digest": Sha256::digest(key.public_key.as_bytes()).to_vec(),
+        })
+    }
+
+    async fn challenge(client: &Client, ceremony: &str) -> String {
+        let scope = scope(ceremony, "");
+        client.registration_challenge(scope).await.unwrap()
+    }
+
+    async fn verify(
+        client: &Client,
+        ceremony: &str,
+        challenge: &str,
+        reply: RegistrationResponse,
+    ) -> anyhow::Result<serde_json::Value> {
+        let scope = scope(ceremony, challenge);
+        Ok(serde_json::to_value(
+            client.verify_registration(scope, reply).await?,
+        )?)
     }
 
     async fn home_check(client: Client, parses: Parses) {
         assert!(!client.registered().await.unwrap());
-        let challenge = client
-            .registration_challenge(scope("control"))
+        let first = challenge(&client, "control").await;
+        let control = LocalRegistration::registration_challenge(&client, scope("legacy", ""))
             .await
             .unwrap();
+        assert_ne!(first, control);
         let local = |valid| {
-            IdentityManager::verify_registration_candidate(
-                &response(&challenge, valid),
-                RP,
-                ORIGIN,
-                &challenge,
+            LocalRegistration::verify_registration(
+                &client,
+                scope("control", &first),
+                response(&first, valid),
             )
         };
-        let expected = RegistrationFacts::from(local(true).unwrap());
+        let expected = local(true).await.unwrap();
         assert!(local(false)
+            .await
             .unwrap_err()
             .to_string()
             .contains("Invalid EC public key"));
-        assert_eq!(parses.0.swap(0, Ordering::SeqCst), 2, "legacy control");
+        let baseline = parses.0.load(Ordering::SeqCst);
+        assert_eq!(baseline, 2, "legacy control");
 
-        let actual = client
-            .verify_registration(scope("control"), response(&challenge, true))
+        let actual = verify(&client, "control", &first, response(&first, true))
             .await
             .unwrap();
         assert_eq!(actual, expected);
-        let second = client
-            .registration_challenge(scope("invalid"))
-            .await
-            .unwrap();
-        assert_ne!(challenge, second);
+        let second = challenge(&client, "invalid").await;
+        assert_ne!(first, second);
         assert_eq!(B64.decode(&second).unwrap().len(), 32);
-        assert!(client
-            .verify_registration(scope("invalid"), response(&second, false))
-            .await
-            .is_err());
+        assert!(
+            verify(&client, "invalid", &second, response(&second, false))
+                .await
+                .is_err()
+        );
         assert!(!client.registered().await.unwrap());
         assert_eq!(
-            parses.0.load(Ordering::SeqCst),
+            parses.0.load(Ordering::SeqCst) - baseline,
             0,
             "Home COSE verifier calls"
         );
@@ -187,8 +250,7 @@ mod registration {
         });
 
         for flags in [0x41, 0x44, 0x45] {
-            let scope = scope("rsa");
-            let challenge = client.registration_challenge(scope.clone()).await.unwrap();
+            let challenge = challenge(&client, "rsa").await;
             let mut reply = response(&challenge, true);
             // A legal clientDataJSON near its limit makes this request larger
             // than the 4 KiB frames used for status, lists and removals.
@@ -225,14 +287,14 @@ mod registration {
             reply.response.attestation_object = B64.encode(attestation);
             let local =
                 IdentityManager::verify_registration_candidate(&reply, RP, ORIGIN, &challenge);
-            let actual = client.verify_registration(scope, reply).await;
+            let actual = verify(&client, "rsa", &challenge, reply).await;
             if flags == 0x45 {
                 let verified = actual.unwrap();
-                assert_eq!(verified.credential_id, B64.encode(b"synthetic-owner"));
-                assert_eq!(verified.origin, ORIGIN);
-                assert_eq!(verified.rp_id, RP);
-                assert!(verified.user_verified);
-                assert_eq!(verified, RegistrationFacts::from(local.unwrap()));
+                assert_eq!(verified["credential_id"], B64.encode(b"synthetic-owner"));
+                assert_eq!(verified["origin"], ORIGIN);
+                assert_eq!(verified["rp_id"], RP);
+                assert_eq!(verified["user_verified"], true);
+                assert_eq!(verified, public_facts(local.unwrap()));
             } else {
                 assert!(local.unwrap_err().to_string().contains("flag not set"));
                 assert!(actual.is_err());
@@ -376,6 +438,8 @@ mod registration {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+        assert!(!root.path().join("identity/credentials.json").exists());
+        assert!(!private.path().join("identity").exists());
         assert!(
             browser.wait().unwrap().success(),
             "Home registration check failed"
@@ -384,7 +448,5 @@ mod registration {
             worker.wait().unwrap().success(),
             "Runtime registration check failed"
         );
-        assert!(!root.path().join("identity/credentials.json").exists());
-        assert!(!private.path().join("identity").exists());
     }
 }
