@@ -99,8 +99,14 @@ pub const V2_FRAME_ROUTE_DEADLINE: Duration = Duration::from_secs(2);
 const V2_APPROVAL_DEADLINE: Duration = Duration::from_secs(30);
 #[cfg(not(test))]
 const V2_EPOCH_TICKS: u64 = 1_000;
-#[cfg(test)]
+/// Tick cap for compute tests and for the worker binary's test build.
+/// `test-hooks` is off in a normal build, which keeps the 1_000 tick cap.
+#[cfg(any(test, feature = "test-hooks"))]
 const V2_TEST_EPOCH_TICKS: u64 = 30;
+/// Fuel for that same test build. One yield slice ends a spin without the
+/// production bucket, and a short guest still finishes.
+#[cfg(any(test, feature = "test-hooks"))]
+const V2_TEST_FUEL: u64 = V2_FUEL_SLICE;
 /// The named ending of a run that the deadline stopped.
 const ENDING_EPOCH_DEADLINE: &str = "epoch-deadline";
 /// The named ending of a run whose spent fuel added up to the tick budget.
@@ -417,6 +423,12 @@ struct V2RunControl {
     observed_inputs: Option<mpsc::UnboundedSender<ObservedInput>>,
 }
 
+enum V2End {
+    Returned,
+    Stopped,
+    StopDeadline,
+}
+
 /// What a sealed component gets for any call to the bridge.
 pub const SEALED_BRIDGE: &str = "this capsule was started with no authority: it has no bridge";
 
@@ -619,6 +631,23 @@ impl HostState {
             crate::providers::bus2_ui::presented_image_grant(&stored.frame.nodes, resource)?;
         book.backs_picture(grant, resource)
             .then(|| grant.to_string())
+    }
+}
+
+type CachedEngine = OnceLock<std::result::Result<Engine, String>>;
+
+enum EngineProfile {
+    Standard,
+    LinuxWorker,
+}
+
+impl EngineProfile {
+    fn configure_memory(&self, config: &mut Config) {
+        if matches!(self, Self::LinuxWorker) {
+            // The Linux worker cannot create a memfd. Copy static data directly
+            // so a component with data segments can instantiate before GuestReady.
+            config.memory_init_cow(false);
+        }
     }
 }
 
@@ -1242,12 +1271,21 @@ impl ComponentProvider {
         Some(release)
     }
 
-    /// The one engine every v1 component in this process compiles and runs on.
+    /// The shared engine for in-process v1 components.
     /// The v1 ABI uses none of these proposals, so they are off here as well as
     /// compiled out of the build (`threads`, `gc`, `stack-switching` in Cargo.toml).
     fn engine() -> Result<Engine> {
-        static ENGINE: OnceLock<std::result::Result<Engine, String>> = OnceLock::new();
-        ENGINE
+        Self::engine_for(EngineProfile::Standard)
+    }
+
+    fn engine_for(profile: EngineProfile) -> Result<Engine> {
+        static STANDARD: CachedEngine = OnceLock::new();
+        static LINUX_WORKER: CachedEngine = OnceLock::new();
+        let cache = match profile {
+            EngineProfile::Standard => &STANDARD,
+            EngineProfile::LinuxWorker => &LINUX_WORKER,
+        };
+        cache
             .get_or_init(|| {
                 let mut config = Config::new();
                 config.wasm_component_model(true);
@@ -1267,6 +1305,7 @@ impl ComponentProvider {
                 // interrupted receive; the Unix signal handler traps on the
                 // faulting thread instead. Signals-based traps stay on.
                 config.macos_use_mach_ports(false);
+                profile.configure_memory(&mut config);
                 let engine = Engine::new(&config).map_err(|err| err.to_string())?;
                 // The one ticker. A store with no deadline set traps at once,
                 // so a run can never be left without one.
@@ -1288,13 +1327,23 @@ impl ComponentProvider {
 
     /// Bus v2 has its own engine so its async ABI cannot change v1 admission.
     pub(crate) fn v2_engine() -> Result<Engine> {
-        static ENGINE: OnceLock<std::result::Result<Engine, String>> = OnceLock::new();
-        ENGINE
+        Self::v2_engine_for(EngineProfile::Standard)
+    }
+
+    fn v2_engine_for(profile: EngineProfile) -> Result<Engine> {
+        static STANDARD: CachedEngine = OnceLock::new();
+        static LINUX_WORKER: CachedEngine = OnceLock::new();
+        let cache = match profile {
+            EngineProfile::Standard => &STANDARD,
+            EngineProfile::LinuxWorker => &LINUX_WORKER,
+        };
+        cache
             .get_or_init(|| {
                 let mut config = Self::v2_config();
                 // The same signal-trap choice as v1: the two engines are in one
                 // process and wasmtime's global trap handler must agree.
                 config.macos_use_mach_ports(false);
+                profile.configure_memory(&mut config);
                 let engine = Engine::new(&config).map_err(|err| err.to_string())?;
                 let ticker = engine.clone();
                 std::thread::Builder::new()
@@ -1965,11 +2014,43 @@ impl ComponentProvider {
     async fn run_v2(
         engine: Engine,
         component: Component,
-        mut state: ComponentState,
+        state: ComponentState,
         receiver: mpsc::UnboundedReceiver<v2::elastos::bus::types::Event>,
         control: V2RunControl,
         ready: tokio::sync::oneshot::Sender<Result<()>>,
     ) -> Result<&'static str> {
+        let mut linker = Linker::new(&engine);
+        v2::ProductCapsuleV2::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
+            .map_err(|err| run_error("Failed to link v2 bus imports", err))?;
+        let end = Self::run_v2_linked(
+            engine,
+            component,
+            state,
+            receiver,
+            control,
+            linker,
+            async move |result| {
+                let _ = ready.send(result);
+                Ok(())
+            },
+        )
+        .await?;
+        Ok(match end {
+            V2End::Returned => "returned",
+            V2End::Stopped => ENDING_STOPPED,
+            V2End::StopDeadline => ENDING_STOP_DEADLINE,
+        })
+    }
+
+    async fn run_v2_linked(
+        engine: Engine,
+        component: Component,
+        mut state: ComponentState,
+        receiver: mpsc::UnboundedReceiver<v2::elastos::bus::types::Event>,
+        control: V2RunControl,
+        linker: Linker<ComponentState>,
+        ready: impl AsyncFnOnce(Result<()>) -> Result<()>,
+    ) -> Result<V2End> {
         let fuel = crate::providers::fuel_bucket::FuelBucket::full(control.fuel, Instant::now());
         #[cfg(test)]
         let fuel = arm_test_wall(fuel, control.wall_clock);
@@ -2031,9 +2112,6 @@ impl ComponentProvider {
                 Ok(UpdateDeadline::Continue(1))
             }
         });
-        let mut linker = Linker::new(&engine);
-        v2::ProductCapsuleV2::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
-            .map_err(|err| run_error("Failed to link v2 bus imports", err))?;
         let bindings =
             match v2::ProductCapsuleV2::instantiate_async(&mut store, &component, &linker).await {
                 Ok(bindings) => bindings,
@@ -2045,7 +2123,7 @@ impl ComponentProvider {
                         .runtime_limit
                         .store(engine_limit(&err), Ordering::Release);
                     let error = run_error("Failed to instantiate v2 component", err);
-                    let _ = ready.send(Err(ElastosError::Compute(error.to_string())));
+                    ready(Err(ElastosError::Compute(error.to_string()))).await?;
                     return Err(error);
                 }
             };
@@ -2066,7 +2144,7 @@ impl ComponentProvider {
             ),
         )
         .map_err(|err| run_error("Failed to open v2 events", err))?;
-        let _ = ready.send(Ok(()));
+        ready(Ok(())).await?;
         let ran = store
             .run_concurrent(async move |accessor| {
                 bindings
@@ -2076,7 +2154,7 @@ impl ComponentProvider {
             })
             .await;
         if store.data().ended_by_stop {
-            return Ok(ENDING_STOP_DEADLINE);
+            return Ok(V2End::StopDeadline);
         }
         let fault = store
             .data()
@@ -2106,9 +2184,9 @@ impl ComponentProvider {
         })?
         .map_err(|err| ElastosError::Compute(format!("V2 lifecycle denied: {err:?}")))?;
         Ok(if control.stop_requested.load(Ordering::Acquire) {
-            ENDING_STOPPED
+            V2End::Stopped
         } else {
-            "returned"
+            V2End::Returned
         })
     }
 }
@@ -6136,6 +6214,25 @@ mod tests {
             "{ending}"
         );
         assert!(provider.instances.read().await.is_empty());
+    }
+
+    #[test]
+    fn v2_engine_copies_static_memory_instead_of_a_linux_memfd() {
+        for (bus, engine) in [
+            (
+                "v1",
+                ComponentProvider::engine_for(EngineProfile::LinuxWorker),
+            ),
+            (
+                "v2",
+                ComponentProvider::v2_engine_for(EngineProfile::LinuxWorker),
+            ),
+        ] {
+            assert!(
+                !engine.expect("Linux worker engine").get_memory_init_cow(),
+                "{bus} data segments must not need memfd_create under the worker filter"
+            );
+        }
     }
 
     #[test]

@@ -344,7 +344,11 @@ fn v1_bytes(case: &str) -> Vec<u8> {
         )
         .to_vec();
     }
-    let (start, run) = match case {
+    let (init, run) = match case {
+        "static_data" => (
+            r#"(data (i32.const 64) "x")"#,
+            "(if (i32.ne (i32.load8_u (i32.const 64)) (i32.const 120)) (then unreachable))",
+        ),
         "run_trap" => ("", "unreachable"),
         "start_trap" => ("(func $fail unreachable) (start $fail)", ""),
         "replay" | "stop" | "limited" => ("", "(loop $again (br $again))"),
@@ -360,7 +364,7 @@ fn v1_bytes(case: &str) -> Vec<u8> {
       (alias export $types "bus-error" (type $bus-error))
       (core module $m
         (memory (export "memory") 1)
-        (func (export "run") (result i32) {run} (i32.const 0)) {start})
+        (func (export "run") (result i32) {run} (i32.const 0)) {init})
       (core instance $i (instantiate $m))
       (func $run (result (result (error $bus-error)))
         (canon lift (core func $i "run") (memory $i "memory")))
@@ -370,15 +374,92 @@ fn v1_bytes(case: &str) -> Vec<u8> {
     .unwrap()
 }
 
-async fn exchange_v1(
+fn v2_bytes(case: &str) -> Vec<u8> {
+    let source = include_str!("../../../tests/fixtures/components/v2-resident.wat");
+    let run =
+        "local.get $stream global.set $events\n      call $new global.set $set\n      call $next";
+    let guest = match case {
+        "returned" => source.replacen(
+            run,
+            "i32.const 0 i32.const 0 i32.const 0 i32.const 0 call $done i32.const 0",
+            1,
+        ),
+        "run_trap" => source.replacen(
+            "call $new global.set $set\n      call $next)",
+            "call $new global.set $set\n      unreachable)",
+            1,
+        ),
+        "limited" => source.replacen(run, "(loop $spin br $spin) i32.const 0", 1),
+        "finite" => source.replacen(
+            run,
+            "(local $i i32)\n      (loop $spin\n        local.get $i\n        i32.const 1\n        i32.add\n        local.tee $i\n        i32.const 2000\n        i32.ne\n        br_if $spin)\n      i32.const 0 i32.const 0 i32.const 0 i32.const 0 call $done\n      i32.const 0",
+            1,
+        ),
+        "grace" => {
+            let guest = source.replacen(
+                run,
+                "i32.const 0 i32.const 0 i32.const 0 i32.const 0 call $done i32.const 0",
+                1,
+            );
+            let marker = std::str::from_utf8(elastos_compute::providers::STOP_GRACE_MARKER)
+                .expect("stop grace marker is utf-8");
+            guest.replacen(
+                "(memory (export \"memory\") 1)",
+                &format!(
+                    "(memory (export \"memory\") 1)\n    (data (i32.const 64) \"{marker}\")"
+                ),
+                1,
+            )
+        }
+        "start_trap" | "start_limit" => {
+            let body = if case == "start_trap" {
+                "unreachable"
+            } else {
+                "(loop $spin br $spin)"
+            };
+            source.replacen(
+                "(global $heap",
+                &format!("(func $start {body}) (start $start)\n    (global $heap"),
+                1,
+            )
+        }
+        // A valid async export with the wrong signature must fail before Ready.
+        "missing_events" => source
+            .replace(r#"(param "events" $events)"#, "")
+            .replace("(param $stream i32)", "")
+            .replace("local.get $stream", "i32.const 0"),
+        // The same callable clock import runs in v2_sleep_past_the_run_deadline_returns.
+        "import" => include_str!("../../../tests/fixtures/components/v2-sleep.wat").to_owned(),
+        "parked" | "broken_pipe" => return wat::parse_str(source).unwrap(),
+        _ => panic!("unknown v2 case {case}"),
+    };
+    assert_ne!(source, guest);
+    wat::parse_str(guest).unwrap()
+}
+
+async fn exchange(
     mut input: impl tokio::io::AsyncWrite + Unpin,
     mut output: impl tokio::io::AsyncRead + Unpin,
+    bus: u64,
     case: &str,
 ) {
     use elastos_common::worker_load::{Admitted, Load};
     use serde_json::json;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let chunk = v1_bytes(case);
+    let chunk = if case == "cross" {
+        v2_bytes("returned")
+    } else if bus == 2 {
+        v2_bytes(case)
+    } else {
+        v1_bytes(case)
+    };
+    if case == "grace" {
+        let marker = elastos_compute::providers::STOP_GRACE_MARKER;
+        assert!(
+            chunk.windows(marker.len()).any(|window| window == marker),
+            "stop grace marker missing from the guest"
+        );
+    }
     let total = chunk.len() as u64;
     let digest = Sha256::digest(&chunk).into();
     let mut frame = Vec::new();
@@ -402,23 +483,64 @@ async fn exchange_v1(
     };
     assert_eq!(read_loaded(&mut output).await, record("loaded", 1));
     let mut run = record("run", 2);
-    run["bus"] = json!(if case == "v2" { 2 } else { 1 });
+    run["bus"] = json!(if case == "v2" {
+        2
+    } else if case == "cross" {
+        1
+    } else {
+        bus
+    });
     if case == "digest" {
         run["digest"] = json!("00".repeat(32));
     }
+    if case == "broken_pipe" {
+        // The unmodified guest would park forever if run followed a failed Ready write.
+        drop(output);
+        write_load(&mut input, run).await;
+        return;
+    }
     write_load(&mut input, run.clone()).await;
-    let ready = !matches!(case, "start_trap" | "import" | "digest" | "v2");
+    let ready = !matches!(
+        case,
+        "start_trap" | "start_limit" | "missing_events" | "import" | "digest" | "v2" | "cross"
+    );
     if ready {
         assert_eq!(read_loaded(&mut output).await, record("guest_ready", 2));
     }
+    if case == "grace" {
+        let slept = std::time::Instant::now();
+        let mut end = record("ended", 3);
+        end["outcome"] = json!("returned");
+        assert_eq!(read_loaded(&mut output).await, end, "{case}");
+        let waited = slept.elapsed();
+        assert!(
+            waited >= std::time::Duration::from_millis(200),
+            "stop grace waited {waited:?}"
+        );
+        assert!(
+            waited < std::time::Duration::from_secs(2),
+            "stop grace waited {waited:?}"
+        );
+    }
     match case {
-        "digest" | "v2" => (),
+        "grace" | "digest" | "v2" | "cross" => (),
         "replay" => write_load(&mut input, run).await,
+        "parked" => {
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(500), output.read_u8())
+                    .await
+                    .is_err()
+            );
+            // Stop is still a protocol refusal in this slice.
+            write_load(&mut input, record("stop", 3)).await;
+        }
         "stop" => write_load(&mut input, record("stop", 3)).await,
         _ => {
             let mut end = record("ended", if ready { 3 } else { 2 });
             end["outcome"] = json!(match case {
-                "returned" | "limited" => case,
+                "returned" | "static_data" | "finite" => "returned",
+                "limited" => "limited",
+                "start_limit" => "limited",
                 _ => "trapped",
             });
             assert_eq!(read_loaded(&mut output).await, end, "{case}");
@@ -429,12 +551,21 @@ async fn exchange_v1(
 
 #[tokio::test]
 async fn confined_v1() {
+    confined_v1_return("returned").await;
+}
+
+#[tokio::test]
+async fn confined_v1_with_static_data() {
+    confined_v1_return("static_data").await;
+}
+
+async fn confined_v1_return(case: &str) {
     let (_data, worker) = confined_worker().await;
     let mut exit = worker.bridge().clone_exit_watch().await.unwrap();
     let mut channel = worker.into_worker_channel().unwrap();
     let (output, input) = tokio::io::split(&mut channel);
     tokio::time::timeout(std::time::Duration::from_secs(7), async {
-        exchange_v1(input, output, "returned").await;
+        exchange(input, output, 1, case).await;
         assert_eq!(*exit.wait_for(Option::is_some).await.unwrap(), Some(0));
     })
     .await
@@ -442,15 +573,147 @@ async fn confined_v1() {
 }
 
 #[tokio::test]
+async fn worker_refuses_the_other_bus_lifecycle_without_ended() {
+    // v1 bytes on bus 2 are the existing "v2" refusal. This is the other
+    // direction: a v2 lifecycle on bus 1 exits without Ended, the same way.
+    let (mut child, mut input, output) = ready_worker().await;
+    tokio::time::timeout(std::time::Duration::from_secs(7), async {
+        exchange(&mut input, output, 1, "cross").await;
+        assert!(!child.wait().await.unwrap().success());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn worker_v1_lifecycle() {
-    let success = ["returned", "run_trap", "start_trap", "import", "limited"];
+    let success = [
+        "returned",
+        "static_data",
+        "run_trap",
+        "start_trap",
+        "import",
+        "limited",
+    ];
     let refusals = ["digest", "replay", "stop", "v2"];
     for case in success.into_iter().chain(refusals) {
         let (mut child, mut input, output) = ready_worker().await;
         tokio::time::timeout(std::time::Duration::from_secs(7), async {
-            exchange_v1(&mut input, output, case).await;
+            exchange(&mut input, output, 1, case).await;
             let status = child.wait().await.unwrap();
             assert_eq!(status.success(), success.contains(&case), "{case}");
+        })
+        .await
+        .unwrap();
+    }
+}
+
+/// Loaded is read, then `close` runs, then Run is written. The confined
+/// broken-pipe case closes stdout in `close` so Ready's write fails.
+async fn loaded_then<C, F>(channel: &mut C, bus: u64, case: &str, close: F)
+where
+    C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    F: FnOnce(&mut C),
+{
+    use elastos_common::worker_load::{Admitted, Load};
+    use serde_json::json;
+    use tokio::io::AsyncWriteExt;
+    let chunk = if bus == 2 {
+        v2_bytes(case)
+    } else {
+        v1_bytes(case)
+    };
+    let total = chunk.len() as u64;
+    let digest = Sha256::digest(&chunk).into();
+    let mut frame = Vec::new();
+    Load {
+        activation: "bootstrap".into(),
+        generation: 1,
+        seq: 1,
+        index: 0,
+        total,
+        chunk,
+        admitted: Some(Admitted { digest }),
+    }
+    .write(&mut frame)
+    .unwrap();
+    channel.write_all(&frame).await.unwrap();
+    channel.flush().await.unwrap();
+    let record = |op: &str, seq: u64| {
+        json!({
+            "v": 1, "op": op, "activation": "bootstrap", "generation": 1,
+            "seq": seq, "total": total, "digest": hex::encode(digest),
+        })
+    };
+    assert_eq!(read_loaded(channel).await, record("loaded", 1));
+    close(channel);
+    let mut run = record("run", 2);
+    run["bus"] = json!(bus);
+    write_load(channel, run).await;
+}
+
+#[tokio::test]
+async fn confined_v2_lifecycle() {
+    for case in [
+        "returned",
+        "run_trap",
+        "finite",
+        "parked",
+        "limited",
+        "start_limit",
+        "broken_pipe",
+        "grace",
+    ] {
+        let (_data, worker) = confined_worker().await;
+        let mut exit = worker.bridge().clone_exit_watch().await.unwrap();
+        let mut channel = worker.into_worker_channel().unwrap();
+        // Splitting the duplex keeps stdout open after the read half is
+        // dropped. Close the real pipe once Loaded is in, then send Run.
+        if case == "broken_pipe" {
+            tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                loaded_then(&mut channel, 2, case, |channel| channel.close_stdout()).await;
+                let status = *exit.wait_for(Option::is_some).await.unwrap();
+                assert_ne!(status, Some(0), "{case} exit {status:?}");
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{case} timed out"));
+            continue;
+        }
+        let (output, input) = tokio::io::split(&mut channel);
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            exchange(input, output, 2, case).await;
+            let status = *exit.wait_for(Option::is_some).await.unwrap();
+            let succeeded = !matches!(case, "parked" | "broken_pipe");
+            assert_eq!(status == Some(0), succeeded, "{case} exit {status:?}");
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{case} timed out"));
+    }
+}
+
+#[tokio::test]
+async fn worker_v2_lifecycle() {
+    for case in [
+        "returned",
+        "finite",
+        "run_trap",
+        "parked",
+        "broken_pipe",
+        "limited",
+        "start_trap",
+        "start_limit",
+        "missing_events",
+        "import",
+        "grace",
+    ] {
+        let (mut child, mut input, output) = ready_worker().await;
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            exchange(&mut input, output, 2, case).await;
+            assert_eq!(
+                child.wait().await.unwrap().success(),
+                !matches!(case, "parked" | "broken_pipe"),
+                "{case}"
+            );
         })
         .await
         .unwrap();
