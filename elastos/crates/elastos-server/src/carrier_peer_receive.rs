@@ -123,10 +123,8 @@ mod tests {
         let read = async {
             let exit = BrowserExitPermit::admit(home.path()).unwrap();
             assert_eq!(client.read_u64().await.unwrap(), bytes.len() as u64);
-            let root = home.path().to_owned();
-            let drain = tokio::task::spawn_blocking(move || commit_browser_exit(&root, false))
+            let drain = commit_browser_exit(home.path(), false, || Ok(()))
                 .await
-                .unwrap()
                 .unwrap()
                 .unwrap();
             assert!(exit.check().is_err());

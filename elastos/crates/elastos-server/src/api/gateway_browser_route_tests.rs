@@ -11155,7 +11155,12 @@ async fn internet_route(
     (status, value)
 }
 
-async fn internet_allow(app: &Router, dir: &std::path::Path, browser: &str, inbox: &str) {
+pub(super) async fn internet_allow(
+    app: &Router,
+    dir: &std::path::Path,
+    browser: &str,
+    inbox: &str,
+) {
     let (status, pending) = internet_route(
         app,
         browser,
@@ -11177,7 +11182,7 @@ async fn internet_allow(app: &Router, dir: &std::path::Path, browser: &str, inbo
     assert_eq!(status, StatusCode::OK, "{result}");
 }
 
-async fn internet_stop(app: &Router, dir: &std::path::Path, inbox: &str) {
+pub(super) async fn internet_stop(app: &Router, dir: &std::path::Path, inbox: &str) {
     let (_, granted) = internet_route(app, inbox, "/api/apps/browser/internet", None).await;
     let step = gateway_passkey_step_up::issue_passkey_step_up_token_for_test(
         dir,
@@ -11853,6 +11858,93 @@ async fn browser_internet_guest_cannot_answer_and_ending_one_launch_keeps_home_c
             .await
             .is_ok()
     );
+}
+
+#[tokio::test]
+async fn browser_exit_failed_off_write_keeps_stop_retryable_and_admission_closed() {
+    use crate::carrier::BrowserExitPermit;
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let owner = passkey_authority(data);
+    let inbox = app_token_for_authority(data, INBOX_CAPSULE_ID, &owner);
+    let mut state = test_state(data);
+    state.browser_internet = granted_browser_internet(data);
+    let app = gateway_router(state);
+    let (_, granted) = internet_route(&app, &inbox, "/api/apps/browser/internet", None).await;
+    let step = gateway_passkey_step_up::issue_passkey_step_up_token_for_test(
+        data,
+        &inbox,
+        INBOX_CAPSULE_ID,
+        "browser.internet.revoke",
+        &granted["request"],
+    )
+    .unwrap();
+    let permit = BrowserExitPermit::admit(data).unwrap();
+    let path = data.join("browser-exit-enabled.json");
+    std::fs::create_dir(&path).unwrap();
+    let (status, result) = internet_route(
+        &app,
+        &inbox,
+        "/api/apps/browser/internet",
+        Some(json!({"action":"revoke","step_up_token":step})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{result}");
+    assert!(permit.check().is_err());
+    drop(permit);
+    std::fs::remove_dir(&path).unwrap();
+    assert!(BrowserExitPermit::admit(data).is_err());
+    let (_, current) = internet_route(&app, &inbox, "/api/apps/browser/internet", None).await;
+    assert_eq!(current, granted);
+    let retry = app_token_for_authority(data, INBOX_CAPSULE_ID, &owner);
+    internet_stop(&app, data, &retry).await;
+    assert_eq!(std::fs::read(&path).unwrap(), b"false");
+}
+
+#[tokio::test]
+async fn browser_exit_failed_allow_write_leaves_exit_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let owner = passkey_authority(data);
+    let inbox = app_token_for_authority(data, INBOX_CAPSULE_ID, &owner);
+    let browser = app_token_for_authority(data, BROWSER_CAPSULE_ID, &owner);
+    let app = gateway_router(internet_test_state(data));
+    let (_, pending) = internet_route(
+        &app,
+        &browser,
+        "/api/apps/browser/internet",
+        Some(json!({"action":"request"})),
+    )
+    .await;
+    let step = gateway_passkey_step_up::issue_passkey_step_up_token_for_test(
+        data,
+        &inbox,
+        INBOX_CAPSULE_ID,
+        "browser.internet.grant",
+        &pending["request"],
+    )
+    .unwrap();
+    let path = data.join("browser-exit-enabled.json");
+    // Fail the second write. Consent can be durable, but Exit must stay closed.
+    std::fs::create_dir(&path).unwrap();
+    let id = pending["request"]["request_id"].as_str().unwrap();
+    let (status, _) = internet_route(
+        &app,
+        &inbox,
+        "/api/apps/inbox/actions",
+        Some(json!({"action_id":format!("browser-internet-allow:{id}"),"step_up_token":step})),
+    )
+    .await;
+    assert_ne!(status, StatusCode::OK);
+    let (_, current) = internet_route(&app, &inbox, "/api/apps/browser/internet", None).await;
+    assert_eq!(current["status"], "granted");
+    std::fs::remove_dir(&path).unwrap();
+    assert!(crate::carrier::BrowserExitPermit::admit(data).is_err());
+    let retry = app_token_for_authority(data, INBOX_CAPSULE_ID, &owner);
+    internet_stop(&app, data, &retry).await;
+    let allow = app_token_for_authority(data, INBOX_CAPSULE_ID, &owner);
+    internet_allow(&app, data, &browser, &allow).await;
+    crate::carrier::BrowserExitPermit::admit(data).unwrap();
 }
 
 #[tokio::test]

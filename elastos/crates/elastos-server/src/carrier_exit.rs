@@ -6,36 +6,58 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result};
 use serde_json::Value;
 
-// The Home owner controls the exit through its local Services offer.
-// Receivers belong to one On interval. A subsequent On cannot restore them.
-type ExitGate = tokio::sync::RwLock<tokio::sync::watch::Sender<bool>>;
+// Inbox controls admission for this Home. Only the helper handshake takes a
+// read barrier. Existing copies own receivers for exactly one On interval.
+#[derive(Debug, Default)]
+struct ExitGate {
+    handshake: tokio::sync::RwLock<()>,
+    stopped: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
+    unsaved_off: std::sync::atomic::AtomicBool,
+}
 
 fn exit_gate(data_dir: &std::path::Path) -> Result<Arc<ExitGate>> {
-    static GATES: std::sync::OnceLock<
-        Mutex<BTreeMap<std::path::PathBuf, std::sync::Weak<ExitGate>>>,
-    > = std::sync::OnceLock::new();
+    static GATES: std::sync::OnceLock<Mutex<BTreeMap<std::path::PathBuf, Arc<ExitGate>>>> =
+        std::sync::OnceLock::new();
     let key = data_dir.canonicalize()?;
     let mut gates = GATES
         .get_or_init(Default::default)
         .lock()
         .map_err(|_| anyhow::anyhow!("Browser Exit is unavailable"))?;
-    gates.retain(|_, gate| gate.strong_count() > 0);
-    let entry = gates.entry(key).or_default();
-    if let Some(gate) = entry.upgrade() {
-        return Ok(gate);
-    }
-    let stopped = !browser_exit_enabled(data_dir)?;
-    let gate = Arc::new(ExitGate::new(tokio::sync::watch::channel(stopped).0));
-    *entry = Arc::downgrade(&gate);
-    Ok(gate)
+    // Keep admission closed after a failed write, even when the last permit drops.
+    gates.retain(|_, gate| {
+        Arc::strong_count(gate) > 1 || gate.unsaved_off.load(std::sync::atomic::Ordering::Acquire)
+    });
+    Ok(gates.entry(key).or_default().clone())
 }
 
+const EXIT_ENABLED: &str = "browser-exit-enabled.json";
+
 fn browser_exit_enabled(data_dir: &std::path::Path) -> Result<bool> {
-    match std::fs::read(data_dir.join("browser-exit-enabled.json")) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
-        Err(error) => Err(error.into()),
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
+    let file = match options.open(data_dir.join(EXIT_ENABLED)) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error.into()),
+    };
+    let metadata = file.metadata()?;
+    anyhow::ensure!(
+        metadata.is_file() && metadata.len() <= 64,
+        "Invalid Browser Exit state"
+    );
+    let mut bytes = Vec::new();
+    file.take(64).read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() as u64 == metadata.len(),
+        "Browser Exit state changed"
+    );
+    Ok(serde_json::from_slice(&bytes)?)
 }
 
 pub(crate) struct BrowserExitDrain(tokio::sync::watch::Sender<bool>);
@@ -51,29 +73,42 @@ impl BrowserExitDrain {
     }
 }
 
-// Called under the Services mutation lock. Drain outside that lock.
-pub(crate) fn commit_browser_exit(
+// Inbox serializes decisions under the Browser generation lock. The durable
+// interval in which Exit can admit streams lies inside the consent interval.
+pub(crate) async fn commit_browser_exit(
     data_dir: &std::path::Path,
     enabled: bool,
+    save_consent: impl FnOnce() -> Result<()>,
 ) -> Result<Option<BrowserExitDrain>> {
+    use std::sync::atomic::Ordering;
     let gate = exit_gate(data_dir)?;
-    // Only the bounded helper handshake holds a read lock. Neither copying
-    // nor grant checks nor provider requests can delay the commit.
-    let mut stopped = gate.blocking_write();
-    let saved = crate::auth::atomic_write(
-        &data_dir.join("browser-exit-enabled.json"),
-        &serde_json::to_vec(&enabled)?,
-    );
+    let _barrier = gate.handshake.write().await;
+    let mut current = gate
+        .stopped
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Browser Exit is unavailable"))?;
+    let path = data_dir.join(EXIT_ENABLED);
     if enabled {
-        saved?;
-        if *stopped.borrow() {
-            *stopped = tokio::sync::watch::channel(false).0;
+        save_consent()?;
+        if let Err(error) = crate::auth::atomic_write(&path, b"true") {
+            current
+                .get_or_insert_with(|| tokio::sync::watch::channel(true).0)
+                .send_replace(true);
+            gate.unsaved_off.store(true, Ordering::Release);
+            return Err(error);
+        }
+        gate.unsaved_off.store(false, Ordering::Release);
+        if current.as_ref().is_none_or(|sender| *sender.borrow()) {
+            *current = Some(tokio::sync::watch::channel(false).0);
         }
         return Ok(None);
     }
-    // A failed directory sync can follow a successful rename. Fail closed.
+    let stopped = current.get_or_insert_with(|| tokio::sync::watch::channel(true).0);
     stopped.send_replace(true);
-    saved?;
+    gate.unsaved_off.store(true, Ordering::Release);
+    crate::auth::atomic_write(&path, b"false")?;
+    gate.unsaved_off.store(false, Ordering::Release);
+    save_consent()?;
     Ok(Some(BrowserExitDrain(stopped.clone())))
 }
 
@@ -86,12 +121,28 @@ pub(crate) struct BrowserExitPermit {
 impl BrowserExitPermit {
     pub(crate) fn admit(data_dir: &std::path::Path) -> Result<Self> {
         let gate = exit_gate(data_dir)?;
-        let stopped = gate.try_read()?.subscribe();
+        let stopped = {
+            let mut current = gate
+                .stopped
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Browser Exit is unavailable"))?;
+            match current.as_ref() {
+                Some(sender) => sender.subscribe(),
+                None => {
+                    let (sender, receiver) =
+                        tokio::sync::watch::channel(!browser_exit_enabled(data_dir)?);
+                    *current = Some(sender);
+                    receiver
+                }
+            }
+        };
         anyhow::ensure!(!*stopped.borrow(), "Browser Exit is off");
         Ok(Self { gate, stopped })
     }
 
     pub(crate) fn check(&self) -> Result<()> {
+        #[cfg(not(unix))]
+        let _keep_alive = &self.gate;
         anyhow::ensure!(!*self.stopped.borrow(), "Browser Exit is off");
         Ok(())
     }
@@ -141,7 +192,7 @@ impl BrowserExitPermit {
         line: &[u8],
     ) -> Result<tokio::net::UnixStream> {
         use tokio::io::AsyncWriteExt as _;
-        let _guard = self.gate.read().await;
+        let _guard = self.gate.handshake.read().await;
         self.check()?;
         tokio::time::timeout(std::time::Duration::from_secs(1), async {
             let mut stream = tokio::net::UnixStream::connect(path).await?;
@@ -390,6 +441,51 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn browser_exit_failed_consent_write_keeps_both_transitions_closed() {
+        for enabled in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let data = home.path();
+            let exit = data.join(EXIT_ENABLED);
+            let consent = data.join("browser-internet.json");
+            std::fs::write(&exit, (!enabled).to_string()).unwrap();
+            std::fs::create_dir(&consent).unwrap();
+            let active = (!enabled).then(|| BrowserExitPermit::admit(data).unwrap());
+            let result = commit_browser_exit(data, enabled, || {
+                // Off is already durable here. Allow has yet to open Exit.
+                assert_eq!(std::fs::read(&exit).unwrap(), b"false");
+                crate::auth::atomic_write(&consent, b"{}")
+            })
+            .await;
+            assert!(result.is_err());
+            if let Some(permit) = active {
+                assert!(permit.check().is_err());
+            }
+            assert_eq!(std::fs::read(&exit).unwrap(), b"false");
+            assert!(BrowserExitPermit::admit(data).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn browser_exit_rejects_symlink() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("other"), b"true").unwrap();
+        std::os::unix::fs::symlink("other", home.path().join("browser-exit-enabled.json")).unwrap();
+        assert!(BrowserExitPermit::admit(home.path()).is_err());
+    }
+
+    #[test]
+    fn browser_exit_rejects_oversized_record() {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join("browser-exit-enabled.json");
+        std::fs::write(&file, format!("{:64}", "true")).unwrap();
+        BrowserExitPermit::admit(home.path()).unwrap();
+        std::fs::write(&file, format!("{:65}", "true")).unwrap();
+        assert!(BrowserExitPermit::admit(home.path()).is_err());
+    }
+
     #[tokio::test]
     async fn browser_exit_off_preserves_fetch_deadline_on_the_same_connection() {
         use super::super::{
@@ -442,10 +538,8 @@ mod tests {
                     let (mut body, _request) = connection.accept_bi().await.unwrap();
                     body.write_all(&7u64.to_be_bytes()).await.unwrap();
                     header.notified().await;
-                    let root = home.path().to_owned();
-                    tokio::task::spawn_blocking(move || commit_browser_exit(&root, false))
+                    commit_browser_exit(home.path(), false, || Ok(()))
                         .await
-                        .unwrap()
                         .unwrap();
                     assert!(matches!(
                         reply.read(&mut [0]).await,

@@ -363,18 +363,17 @@ pub(super) async fn answer(
         &state.data_dir.join(TOKEN),
         &serde_json::to_vec(&capability.to_base64().map_err(anyhow::Error::msg)?)?,
     )?;
-    save(
-        &state.data_dir,
-        &Consent::Granted {
-            request_id: Some(id.into()),
-            token_id: capability.id().to_string(),
-            owner: InternetOwner {
-                principal_id: launch.context.principal_id().to_string(),
-                proof_binding_id,
-            },
-            at: now_ts(),
+    let granted = Consent::Granted {
+        request_id: Some(id.into()),
+        token_id: capability.id().to_string(),
+        owner: InternetOwner {
+            principal_id: launch.context.principal_id().to_string(),
+            proof_binding_id,
         },
-    )?;
+        at: now_ts(),
+    };
+    crate::carrier::commit_browser_exit(&state.data_dir, true, || save(&state.data_dir, &granted))
+        .await?;
     Ok("Browser can open websites. Allowed with your passkey.".into())
 }
 
@@ -804,24 +803,30 @@ async fn revoke(
         Consent::Revoked { token_id, .. } => token_id.clone(),
         _ => anyhow::bail!("Browser internet access is off"),
     };
-    if !matches!(record, Consent::Revoked { .. }) {
-        save(
-            &state.data_dir,
-            &Consent::Revoked {
-                token_id: token_id.clone(),
-                by_principal_id: launch.context.principal_id().to_string(),
-                at: now_ts(),
-            },
-        )?;
-    }
-    anyhow::ensure!(
-        matches!(load(&state.data_dir)?,Some(Consent::Revoked {token_id:ref stored,..}) if *stored==token_id),
-        "Browser internet Stop could not be read back"
-    );
+    let drain = crate::carrier::commit_browser_exit(&state.data_dir, false, || {
+        if !matches!(record, Consent::Revoked { .. }) {
+            save(
+                &state.data_dir,
+                &Consent::Revoked {
+                    token_id: token_id.clone(),
+                    by_principal_id: launch.context.principal_id().to_string(),
+                    at: now_ts(),
+                },
+            )?;
+        }
+        anyhow::ensure!(
+            matches!(load(&state.data_dir)?,Some(Consent::Revoked {token_id:ref stored,..}) if *stored==token_id),
+            "Browser internet Stop could not be read back"
+        );
+        Ok(())
+    }).await?;
     let mut ended: Vec<String> = Vec::new();
     if let Some(generation) = live.as_ref() {
         retire_generation(generation).await?;
         ended.extend(generation.instances.keys().cloned());
+    }
+    if let Some(drain) = drain {
+        drain.wait().await?;
     }
     *live = None;
     let token_retired = crate::auth::atomic_write(&state.data_dir.join(TOKEN), b"null").is_ok();

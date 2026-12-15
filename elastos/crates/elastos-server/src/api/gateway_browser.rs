@@ -250,11 +250,32 @@ impl BrowserOpenFailure {
         )
     }
 
+    fn permission(state: &GatewayState, input: &BrowserOpenRequest, error: anyhow::Error) -> Self {
+        // Inbox may have stopped both permissions before the open reached Exit.
+        if input
+            .remote_exit_id
+            .as_deref()
+            .is_none_or(|id| id.trim().is_empty())
+        {
+            if let Err(exit) = crate::carrier::BrowserExitPermit::admit(&state.data_dir) {
+                return Self::runtime(StatusCode::FORBIDDEN, exit.to_string());
+            }
+        }
+        Self::message(
+            StatusCode::FORBIDDEN,
+            BrowserOpenFailureCode::InternetGrantRequired,
+            "Browser needs permission to use this computer's internet connection. Review the request in Inbox.",
+            error,
+        )
+    }
+
     fn runtime(status: StatusCode, diagnostic: impl Into<String>) -> Self {
         let diagnostic = diagnostic.into();
         // Preserve Runtime admission guidance as fixed public copy. Even an
         // unexpected engine diagnostic here can only select a fixed message.
         let message = match diagnostic.as_str() {
+            "Browser Exit is off" =>
+                "Browser Exit is off. Open Inbox and select Allow for Browser.",
             "Browser lifecycle already owns a different open intent" =>
                 "Browser lifecycle already owns a different open intent",
             "Browser instance already owns an active or in-flight open" =>
@@ -632,7 +653,7 @@ pub(super) async fn browser_app_open(
     if let Err(error) =
         gateway_browser_internet::effect_for_authority(&state, &authority, true).await
     {
-        return gateway_browser_internet::refusal(error);
+        return BrowserOpenFailure::permission(&state, &input, error).into_response();
     }
     let context = authority.home_launch_context();
     let home_token = home_launch_token_header(&headers);
@@ -809,10 +830,9 @@ pub(in crate::api::gateway) async fn execute_browser_open(
     request_origin: Option<String>,
     platform: &str,
 ) -> Result<serde_json::Value, BrowserOpenFailure> {
-    let internet = gateway_browser_internet::effect_for_authority(state, &authority, true).await
-        .map_err(|error| BrowserOpenFailure::message(StatusCode::FORBIDDEN,
-            BrowserOpenFailureCode::InternetGrantRequired,
-            "Browser needs permission to use this computer's internet connection. Review the request in Inbox.", error))?;
+    let internet = gateway_browser_internet::effect_for_authority(state, &authority, true)
+        .await
+        .map_err(|error| BrowserOpenFailure::permission(state, &input, error))?;
     let BrowserOpenRequest {
         url: requested_url,
         reason,

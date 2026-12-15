@@ -3583,29 +3583,12 @@ pub(super) async fn services_offer_update(
         }
         services_state.updated_at = now_ts();
         home_save_services_selection_state(&data_dir, &context, &services_state)?;
-        // Guest selections belong to their principal. Only the owner controls
-        // admission and active connections for the whole Home.
-        let drain = if req.section.trim() == "mine"
-            && offer_id == HOME_BROWSER_EXIT_LOCAL_OFFER_ID
-            && acts_for_host(&data_dir, context.proof_binding_id())
-        {
-            crate::carrier::commit_browser_exit(&data_dir, req.selected)?
-        } else {
-            None
-        };
         apply_home_services_selection(&data_dir, &context, &mut home_state.services)?;
-        Ok::<_, anyhow::Error>((home_state.services, drain))
+        Ok::<_, anyhow::Error>(home_state.services)
     })
     .await
     {
-        Ok(Ok((services, drain))) => {
-            if let Some(drain) = drain {
-                if let Err(err) = drain.wait().await {
-                    return home_error_response(err);
-                }
-            }
-            Json(services).into_response()
-        }
+        Ok(Ok(services)) => Json(services).into_response(),
         Ok(Err(err)) => home_error_response(err),
         Err(err) => home_error_response(anyhow::anyhow!(err)),
     }
@@ -5056,6 +5039,7 @@ pub(crate) fn authorize_home_service_exit(
     request: &serde_json::Value,
     now: u64,
 ) -> anyhow::Result<crate::carrier::BrowserExitGrant> {
+    let _exit = crate::carrier::BrowserExitPermit::admit(data_dir)?;
     let principals = crate::auth::active_passkey_principals(data_dir)?;
     anyhow::ensure!(
         principals.len() <= 64,

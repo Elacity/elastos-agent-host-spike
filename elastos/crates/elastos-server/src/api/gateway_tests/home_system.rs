@@ -5130,8 +5130,11 @@ async fn browser_exit_off_signals_all_copies_before_cleanup() {
     use tokio::time::{timeout_at, Duration, Instant};
 
     let root = tempfile::tempdir().unwrap();
-    let app = gateway_router(test_state(root.path()));
     let admin = passkey_authority_with_name(root.path(), Some("owner"));
+    let mut state = test_state(root.path());
+    state.browser_internet = granted_browser_internet(root.path());
+    let app = gateway_router(state);
+    let inbox = app_token_for_authority(root.path(), INBOX_CAPSULE_ID, &admin);
     std::fs::create_dir_all(root.path().join("config")).unwrap();
     std::fs::write(root.path().join("config/exit-provider.json"), "{}").unwrap();
     let token = app_token_for_authority(root.path(), SERVICES_CAPSULE_ID, &admin);
@@ -5172,6 +5175,16 @@ async fn browser_exit_off_signals_all_copies_before_cleanup() {
         assert_eq!(&body, b"hello");
         pages.push((client, site, worker));
     }
+    // Unsharing changes the contact offer, leaving the local copy and new
+    // local admissions usable. Only the Inbox action stops the Home.
+    select_local_browser_exit(&app, &token, false).await;
+    let (client, site, _) = &mut pages[0];
+    client.write_all(b"still open").await.unwrap();
+    let mut reply = [0; 10];
+    site.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"still open");
+    BrowserExitPermit::admit(root.path()).unwrap();
+    select_local_browser_exit(&app, &token, true).await;
     let start = Instant::now();
     let observe = async {
         timeout_at(start + Duration::from_millis(1500), async {
@@ -5187,7 +5200,10 @@ async fn browser_exit_off_signals_all_copies_before_cleanup() {
         independent.check().unwrap();
         release.add_permits(2);
     };
-    tokio::join!(select_local_browser_exit(&app, &token, false), observe);
+    tokio::join!(
+        gateway_browser_route_tests::internet_stop(&app, root.path(), &inbox),
+        observe
+    );
     for (_, _, worker) in pages {
         worker.await.unwrap();
     }
@@ -5195,7 +5211,12 @@ async fn browser_exit_off_signals_all_copies_before_cleanup() {
     assert!(BrowserExitPermit::admit(root.path()).is_err());
     select_local_browser_exit(&app, &guest_token, true).await;
     assert!(BrowserExitPermit::admit(root.path()).is_err());
+    select_local_browser_exit(&app, &token, false).await;
     select_local_browser_exit(&app, &token, true).await;
+    assert!(BrowserExitPermit::admit(root.path()).is_err());
+    let browser = app_token_for_authority(root.path(), BROWSER_CAPSULE_ID, &admin);
+    let allow = app_token_for_authority(root.path(), INBOX_CAPSULE_ID, &admin);
+    gateway_browser_route_tests::internet_allow(&app, root.path(), &browser, &allow).await;
     BrowserExitPermit::admit(root.path()).unwrap();
 }
 
@@ -5213,17 +5234,52 @@ async fn select_local_browser_exit(app: &Router, token: &str, selected: bool) {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn browser_exit_off_refuses_local_open_before_provider_dispatch() {
+async fn browser_exit_unsharing_keeps_local_browser_working() {
     let dir = tempfile::tempdir().unwrap();
-    let app = gateway_router(test_state(dir.path()));
+    let admin = passkey_authority_with_name(dir.path(), Some("alice"));
+    let app = gateway_router(browser_engine_attached_test_state(dir.path()).await);
     std::fs::create_dir_all(dir.path().join("config")).unwrap();
     std::fs::write(dir.path().join("config/exit-provider.json"), "{}").unwrap();
-    let admin = passkey_authority_with_name(dir.path(), Some("alice"));
     let token = app_token_for_authority(dir.path(), SERVICES_CAPSULE_ID, &admin);
     select_local_browser_exit(&app, &token, true).await;
+    let existing = crate::carrier::BrowserExitPermit::admit(dir.path()).unwrap();
     select_local_browser_exit(&app, &token, false).await;
+    existing.check().unwrap();
+    drop(existing);
+    let browser = app_token_for_authority(dir.path(), BROWSER_CAPSULE_ID, &admin);
+    let (status, body) = services_contact_post(
+        &app,
+        &browser,
+        "/api/apps/browser/open",
+        json!({"url":"https://example.com", "display_mode":"webrtc_remote_display",
+            "guarantee_level":"mechanism_microvm"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let opened: Value = serde_json::from_str(&body).unwrap();
+    let page = opened["engine_page"]["page_id"].as_str().unwrap();
+    let (status, body) = services_contact_post(
+        &app,
+        &browser,
+        &format!("/api/apps/browser/pages/{page}/close"),
+        json!({
+            "schema":"elastos.browser.close-request/v2",
+            "cleanup_id":opened["runtime_cleanup"]["id"]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn browser_exit_off_refuses_local_open_before_provider_dispatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let admin = passkey_authority_with_name(dir.path(), Some("alice"));
+    let inbox = app_token_for_authority(dir.path(), INBOX_CAPSULE_ID, &admin);
     // The mock returns exit_policy_blocked if a new open reaches the provider.
     let browser = gateway_router(browser_engine_policy_blocked_test_state(dir.path()).await);
+    gateway_browser_route_tests::internet_stop(&browser, dir.path(), &inbox).await;
     let browser_token = app_token_for_authority(dir.path(), BROWSER_CAPSULE_ID, &admin);
     let (status, body) = services_contact_post(
         &browser,
@@ -5236,6 +5292,10 @@ async fn browser_exit_off_refuses_local_open_before_provider_dispatch() {
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     let response: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(response["code"], "runtime_error", "{body}");
+    assert_eq!(
+        response["message"],
+        "Browser Exit is off. Open Inbox and select Allow for Browser."
+    );
 }
 
 #[cfg(unix)]
@@ -6851,11 +6911,13 @@ async fn shared_exit_journey(turn_off: bool) {
             assert_eq!(&reply, page);
             pages.push((client, site));
         }
-        let services_token =
-            app_token_for_authority(right.path(), SERVICES_CAPSULE_ID, &bob.authority);
+        let mut state = test_state(right.path());
+        state.browser_internet = granted_browser_internet(right.path());
+        let home = gateway_router(state);
+        let inbox = app_token_for_authority(right.path(), INBOX_CAPSULE_ID, &bob.authority);
         let start = Instant::now();
         let deadline = start + Duration::from_millis(1500);
-        let off = select_local_browser_exit(&bob.app, &services_token, false);
+        let off = gateway_browser_route_tests::internet_stop(&home, right.path(), &inbox);
         let observe = async {
             timeout_at(deadline, async {
                 for (client, site) in &mut pages {
@@ -6926,7 +6988,9 @@ async fn shared_exit_journey(turn_off: bool) {
         remote.shutdown().await.unwrap();
         local.shutdown().await.unwrap();
         eprintln!("Exit cleanup complete in {:?}", start.elapsed());
-        select_local_browser_exit(&bob.app, &services_token, true).await;
+        let browser = app_token_for_authority(right.path(), BROWSER_CAPSULE_ID, &bob.authority);
+        let allow = app_token_for_authority(right.path(), INBOX_CAPSULE_ID, &bob.authority);
+        gateway_browser_route_tests::internet_allow(&home, right.path(), &browser, &allow).await;
         assert_eq!(authorize(&request, &source).unwrap(), grant);
         return;
     }
