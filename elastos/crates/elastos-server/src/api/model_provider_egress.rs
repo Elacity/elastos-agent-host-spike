@@ -302,17 +302,16 @@ async fn fetch_validation_inner(
             gate.ending.load(Ordering::Acquire) == 0,
             "hosted access is ending"
         );
-        Ok(())
+        current_grant_for(
+            data_dir,
+            offer_id,
+            effect,
+            "GET",
+            &destination,
+            Some(owner_proof_binding_id),
+            None,
+        )
     };
-    current_grant_for(
-        data_dir,
-        offer_id,
-        effect,
-        "GET",
-        &destination,
-        Some(owner_proof_binding_id),
-        None,
-    )?;
     let resolve = pinned_client(
         data_dir,
         &destination.url,
@@ -320,15 +319,6 @@ async fn fetch_validation_inner(
         destination.fixture_ca_pem.as_deref(),
     );
     let client = www::client(data_dir, url, admitted, resolve, &mut cancelled).await?;
-    current_grant_for(
-        data_dir,
-        offer_id,
-        effect,
-        "GET",
-        &destination,
-        Some(owner_proof_binding_id),
-        None,
-    )?;
     let send = client
         .get(destination.url.clone())
         .bearer_auth(api_key)
@@ -1495,7 +1485,13 @@ async fn forward(
             tokio::select! {
                 biased;
                 _ = disconnected(stream) => return Err(invalid_request()),
-                _ = &mut cancelled => break None,
+                error = &mut cancelled => {
+                    if error.is::<www::CarrierWwwUnavailable>() {
+                        drop(admission);
+                        return deny_access(stream, Some("www")).await;
+                    }
+                    break None;
+                }
                 result = &mut send => break Some(result),
                 _ = check.tick() => {
                     if !run_authorized() || current_grant(data_dir, request, destination).is_err() {
@@ -3294,15 +3290,74 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn carrier_www_validation_reports_end_before_revoked_grant() -> anyhow::Result<()> {
+        let f = undecided_text_fixture((), 8080);
+        let home = f.dir.path();
+        let endpoint = ValidationEndpoint::OpenRouterModels;
+        let dest = validation_fixture("http://127.0.0.1:8080/models", "key", endpoint);
+        let (offer, effect) = endpoint.grant_binding();
+        approve_fixture(home, offer, effect, "GET", &dest, &f.proof, None);
+
+        // Queue validation first, then start End while validation waits for admission.
+        let gate = admission_gate(home, offer);
+        let hold = gate.lock.write().await;
+        let fetch = fetch_validation(home, endpoint, "key", &f.proof);
+        tokio::pin!(fetch);
+        assert!(futures_util::poll!(&mut fetch).is_pending());
+        assert_eq!(model_provider_egress_decision::end_offer(home, offer)?, 1);
+        let end = begin_hosted_end(home, offer);
+        tokio::pin!(end);
+        assert!(futures_util::poll!(&mut end).is_pending());
+        drop(hold);
+        assert_eq!(
+            fetch.await.unwrap_err().to_string(),
+            "hosted access is ending"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn carrier_www_validation_end_interrupts_header_wait() -> anyhow::Result<()> {
+        let f = undecided_text_fixture((), 8080);
+        let home = f.dir.path();
+        let endpoint = ValidationEndpoint::OpenRouterModels;
+        let dest = validation_fixture("http://127.0.0.1:8080/models", "key", endpoint);
+        let (offer, effect) = endpoint.grant_binding();
+        approve_fixture(home, offer, effect, "GET", &dest, &f.proof, None);
+
+        // Keep the grant valid so only the End notification can stop the send.
+        let (sent, waiting) = tokio::sync::oneshot::channel();
+        let held: FixtureReply = Box::pin(async move {
+            sent.send(()).unwrap();
+            std::future::pending().await
+        });
+        let fetch = fetch_validation(home, endpoint, "key", &f.proof);
+        let fetch = REPLY.scope(std::cell::Cell::new(Some(held)), fetch);
+        let end = async {
+            waiting.await.unwrap();
+            tokio::time::timeout(Duration::from_secs(1), begin_hosted_end(home, offer))
+                .await
+                .expect("End must drain validation while headers are pending")
+        };
+        let (result, _guard) = tokio::join!(fetch, end);
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "hosted access ended during send"
+        );
+        Ok(())
+    }
+
+    type FixtureReply = futures_util::future::BoxFuture<'static, reqwest::Response>;
     tokio::task_local! {
-        static REPLY: std::cell::Cell<Option<reqwest::Response>>;
+        static REPLY: std::cell::Cell<Option<FixtureReply>>;
     }
 
     pub(super) async fn send_or_fixture(
         send: impl Future<Output = reqwest::Result<reqwest::Response>>,
     ) -> reqwest::Result<reqwest::Response> {
         match REPLY.try_with(std::cell::Cell::take) {
-            Ok(reply) => Ok(reply.expect("one upstream request")),
+            Ok(reply) => Ok(reply.expect("one upstream request").await),
             Err(_) => send.await,
         }
     }
@@ -3358,10 +3413,42 @@ mod tests {
             .header("content-type", "text/event-stream")
             .body(reqwest::Body::wrap_stream(body))
             .unwrap();
-        let reply = REPLY.scope(std::cell::Cell::new(Some(response.into())), request);
+        let ready: FixtureReply = Box::pin(std::future::ready(response.into()));
+        let reply = REPLY.scope(std::cell::Cell::new(Some(ready)), request);
         tokio::time::timeout(Duration::from_secs(1), reply)
             .await
             .expect("www cutoff did not stop the response")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn carrier_www_refuses_while_waiting_for_headers() -> anyhow::Result<()> {
+        let f = text_fixture((), 8080);
+        let home = f.dir.path().to_owned();
+        www::set_policy(&home, true, None)?;
+        let (mut broker, mut peer) = UnixStream::pair()?;
+        // Only the first poll of the upstream send can turn www off.
+        let held: FixtureReply = Box::pin(async move {
+            www::set_policy(&home, false, None).unwrap();
+            std::future::pending().await
+        });
+        {
+            let send = forward(
+                &mut broker,
+                f.dir.path(),
+                &f.request,
+                &f.destination,
+                || true,
+            );
+            let send = REPLY.scope(std::cell::Cell::new(Some(held)), send);
+            tokio::time::timeout(Duration::from_secs(1), send).await??;
+        }
+        drop(broker);
+        let mut reply = String::new();
+        peer.read_to_string(&mut reply).await?;
+        assert!(reply.starts_with("HTTP/1.1 403 Forbidden"), "{reply}");
+        assert!(reply.contains("X-Elastos-Hosted-Access: refused"));
+        assert!(reply.contains("X-Elastos-Carrier-Refusal: carrier_www_unavailable"));
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]
