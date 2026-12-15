@@ -1885,7 +1885,20 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
     assert_eq!(production.matches(policy).count(), 1);
     let admission = include_str!("bundle_admission.rs");
     let node = fn_body(admission, "admit_capsule(", "let finish_node =");
+    // The closure closes with `};`. A bare `}` continues into `admit_capsule`.
+    let close = node
+        .find("\n    };\n")
+        .expect("finish_node closes on its own line");
+    let node = &node[..close];
     assert_eq!(node.matches("admit_bundle_manifest_in(").count(), 1);
+    assert!(
+        !node.contains("return finish_node("),
+        "finish_node span overruns admit_capsule"
+    );
+    assert!(
+        !node.contains("admit_stored_bundle"),
+        "finish_node span overruns into admit_stored_bundle"
+    );
     assert_eq!(admission.matches("return finish_node(").count(), 2);
     assert_eq!(
         production.matches("self.signature_verifier.read()").count(),
@@ -10928,6 +10941,41 @@ mod release_by_cid {
         assert_eq!(err.code(), "bundle_signature_not_accepted");
         fs::write(path, signed(&dep, &publisher)).unwrap();
         run().await.unwrap();
+    }
+
+    /// The held walk is compared with the child's signed archive before load.
+    /// A changed installed file refuses with `bundle_release_bytes` and
+    /// starts nothing. Skipping that comparison lets the launch continue.
+    #[tokio::test]
+    async fn a_changed_release_child_is_refused_before_load() {
+        let publisher = key(71);
+        let home = Home::trusting(&[&publisher]).await;
+        let quiet = quiet_component();
+        let member = needs(program("root"), "dep");
+        let fixture = release(&[(member, &quiet), (program("dep"), &quiet)]);
+        let data = &fixture.data;
+        let root = rows::sign_slot(data, &data.join("capsules/root"), &publisher);
+        let dep_file = data.join("capsules/dep").join(ENTRYPOINT);
+        let mut bytes = fs::read(&dep_file).unwrap();
+        assert!(!bytes.is_empty(), "the child entrypoint is empty");
+        bytes[0] ^= 0xff;
+        fs::write(&dep_file, bytes).unwrap();
+        let mut seen = Vec::new();
+        let err = home
+            .runtime
+            .run_by_bundle_observed(data, &root, vec![], None, BUNDLE_WALK_BUDGET, |cid| {
+                seen.push(cid.to_string())
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "bundle_release_bytes", "{err}");
+        let text = err.to_string();
+        assert!(
+            text.contains("installed bytes differ from the signed release archive"),
+            "{text}"
+        );
+        assert_eq!(seen, [root]);
+        assert!(home.runtime.list_capsules().await.is_empty());
     }
 
     #[tokio::test]

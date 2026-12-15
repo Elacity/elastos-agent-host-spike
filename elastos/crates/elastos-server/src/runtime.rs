@@ -5021,7 +5021,7 @@ impl Runtime {
             .map_err(bundle_admission::stage_release_refusal)?;
         #[cfg(not(unix))]
         let release: Option<Arc<ReleasePins>> = {
-            bundle_admission::non_unix_installed_release_blocks_stage(data_dir)?;
+            bundle_admission::non_unix_installed_release_blocks(data_dir, "launch")?;
             None
         };
         // One start spends one budget over its whole closure. Every listed

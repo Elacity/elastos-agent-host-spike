@@ -1485,21 +1485,24 @@ pub(crate) async fn close_staged_bundle(
         // An installed signed release has no release admission on this host.
         // Admitting the bundle as an ordinary store object would stage bytes
         // the release check is supposed to refuse.
-        non_unix_installed_release_blocks_stage(store)?;
+        non_unix_installed_release_blocks(store, "staging")?;
         staged_without_release(signed, trust, budget_after(budget, report), store).await
     }
 }
 
-/// A non-Unix Home that already has a signed release cannot stage a bundle.
-/// The release admission path is Unix-only, so staging refuses instead of
-/// storing the bundle without that check.
+/// A non-Unix Home that already has a signed release cannot carry out
+/// `operation`. Release admission is Unix-only, so the caller names that
+/// operation and this refuses instead of continuing without the check.
 #[cfg(any(test, not(unix)))]
-pub(crate) fn non_unix_installed_release_blocks_stage(store: &Path) -> Result<(), BundleRefusal> {
+pub(crate) fn non_unix_installed_release_blocks(
+    store: &Path,
+    operation: &str,
+) -> Result<(), BundleRefusal> {
     match crate::setup::installed_release_source(store) {
         Ok(None) => Ok(()),
-        Ok(Some(_)) => Err(BundleRefusal::Store(
-            "Signed capsule staging is unavailable on this platform".into(),
-        )),
+        Ok(Some(_)) => Err(BundleRefusal::Store(format!(
+            "Signed capsule {operation} is unavailable on this platform"
+        ))),
         Err(error) => Err(BundleRefusal::Store(format!("{error:#}"))),
     }
 }
