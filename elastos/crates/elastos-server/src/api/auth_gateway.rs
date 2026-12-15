@@ -170,13 +170,13 @@ pub struct PasskeyStatusResponse {
     pub wallet_signin_relay_notice: Option<&'static str>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct PasskeyListResponse {
     pub schema: String,
     pub passkeys: Vec<PasskeyView>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct PasskeyView {
     pub proof_binding_id: String,
     pub principal_id: String,
@@ -437,18 +437,29 @@ pub async fn btc_verify(
 }
 
 pub async fn passkey_status(State(state): State<GatewayState>) -> Response {
+    #[cfg(unix)]
+    if let Some(client) = state.credential_client() {
+        return match client.registered().await {
+            Ok(registered) => passkey_status_response(&state, registered),
+            Err(err) => auth_error_response(err),
+        };
+    }
     let manager = match state.identity_manager() {
         Ok(manager) => manager,
         Err(err) => return auth_error_response(err),
     };
     let manager = manager.lock().await;
+    passkey_status_response(&state, manager.status().registered)
+}
+
+fn passkey_status_response(state: &GatewayState, registered: bool) -> Response {
     let (wallet_signin_available, walletconnect_signin_available, wallet_signin_connectors) =
         crate::auth::wallet_signin::availability(&super::gateway::home_launch_auth_data_dir(
             &state.data_dir,
         ))
         .unwrap_or((false, false, Vec::new()));
     Json(PasskeyStatusResponse {
-        registered: manager.status().registered,
+        registered,
         wallet_signin_available,
         walletconnect_signin_available,
         wallet_signin_connectors,
@@ -1302,28 +1313,58 @@ async fn passkey_list_inner(
     headers: &HeaderMap,
 ) -> anyhow::Result<PasskeyListResponse> {
     let context = require_auth_home_or_system_context(state, headers)?;
-    let current_proof_binding_id = context.proof_binding_id();
+    #[cfg(unix)]
+    if let Some(client) = state.credential_client() {
+        return client.list(context.session_id(), context.grant_id()).await;
+    }
     let actor = require_active_principal_for_context(state, &context)?;
-    let actor_is_admin = crate::auth::is_admin(&actor);
-
     let principals = crate::auth::list_passkey_principals(&state.data_dir)?;
+    let credentials = state.identity_manager()?.lock().await.credentials();
+    passkey_views(context.proof_binding_id(), &actor, &principals, credentials)
+}
+
+#[cfg(unix)]
+pub(crate) fn managed_passkey_list(
+    root: &std::path::Path,
+    store: &mut elastos_identity::webauthn::managed::ManagedCredentials,
+    session: &str,
+    grant_id: &str,
+) -> anyhow::Result<PasskeyListResponse> {
+    let grant = crate::auth::load_active_session_grant(root, session, crate::auth::now_ts())?;
+    anyhow::ensure!(
+        grant.grant_id == grant_id
+            && grant
+                .apps
+                .iter()
+                .any(|id| id == HOME_CAPSULE_ID || id == super::gateway::SYSTEM_CAPSULE_ID),
+        "passkey grant mismatch"
+    );
+    let actor = crate::auth::load_principal_for_proof_binding(root, &grant.proof_binding_id)?;
+    crate::auth::ensure_proof_binding_not_revoked(&actor)?;
+    anyhow::ensure!(
+        actor.principal_id == grant.principal_id && actor.kind == crate::auth::PrincipalKind::Human,
+        "passkey principal mismatch"
+    );
+    let principals = crate::auth::list_passkey_principals(root)?;
+    passkey_views(
+        Some(&grant.proof_binding_id),
+        &actor,
+        &principals,
+        store.credentials()?,
+    )
+}
+
+fn passkey_views(
+    current_proof_binding_id: Option<&str>,
+    actor: &crate::auth::PrincipalRecord,
+    principals: &[crate::auth::PrincipalRecord],
+    credentials: Vec<StoredCredential>,
+) -> anyhow::Result<PasskeyListResponse> {
+    let actor_is_admin = crate::auth::is_admin(actor);
     let principals_by_proof: BTreeMap<_, _> = principals
         .iter()
         .map(|record| (record.proof_binding_id.as_str(), record))
         .collect();
-    let manager = state.identity_manager()?;
-    let manager = manager.lock().await;
-    let credentials = manager
-        .credentials()
-        .into_iter()
-        .filter(|credential| {
-            actor_is_admin
-                || principals_by_proof
-                    .get(passkey_proof_binding_id(credential).as_str())
-                    .is_some_and(|principal| principal.principal_id == actor.principal_id)
-        })
-        .collect::<Vec<_>>();
-    drop(manager);
     let mut passkeys = Vec::with_capacity(credentials.len());
     for credential in credentials {
         let proof_binding_id = passkey_proof_binding_id(&credential);
@@ -1332,6 +1373,9 @@ async fn passkey_list_inner(
         let Some(principal) = principals_by_proof.get(proof_binding_id.as_str()) else {
             continue;
         };
+        if !actor_is_admin && principal.principal_id != actor.principal_id {
+            continue;
+        }
         let passkey = principal
             .proof_binding
             .passkey
@@ -5966,6 +6010,234 @@ mod tests {
             cache_dir: data_dir.to_path_buf(),
             data_dir: data_dir.to_path_buf(),
         }
+    }
+
+    #[cfg(unix)]
+    mod credential_fixture {
+        use super::*;
+        use crate::managed::{credentials, Peer, Role};
+        use std::num::NonZeroU64;
+        use std::os::fd::{AsFd, OwnedFd};
+        use std::os::unix::net::UnixStream;
+        use std::process::{Child, Command};
+        use std::time::{Duration, Instant};
+
+        const RUNTIME: Peer = Peer {
+            install: NonZeroU64::MIN,
+            generation: NonZeroU64::MIN,
+            role: Role::Runtime,
+        };
+        const HOME: Peer = Peer {
+            role: Role::Home,
+            ..RUNTIME
+        };
+        const DID: &str = "ELASTOS_TEST_CREDENTIAL_DID";
+
+        #[test]
+        fn credential_worker() {
+            let Ok(did) = std::env::var(DID) else { return };
+            let stream = UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned().unwrap());
+            credentials::serve(std::path::Path::new("."), &did, RUNTIME, HOME, stream).unwrap();
+        }
+
+        pub(super) struct Worker(Child);
+        impl Drop for Worker {
+            fn drop(&mut self) {
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_secs(10) {
+                    if let Some(status) = self.0.try_wait().unwrap() {
+                        if !std::thread::panicking() {
+                            assert!(status.success());
+                        }
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+                if !std::thread::panicking() {
+                    panic!("credential worker did not exit");
+                }
+            }
+        }
+
+        pub(super) fn gateway(
+            root: &std::path::Path,
+            home: &std::path::Path,
+        ) -> (Worker, GatewayState) {
+            let did = elastos_identity::load_existing_did(root).unwrap().1;
+            let (runtime, client) = UnixStream::pair().unwrap();
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "api::auth_gateway::tests::credential_fixture::credential_worker",
+                ])
+                .env(DID, did)
+                .current_dir(root)
+                .stdin(OwnedFd::from(runtime))
+                .spawn()
+                .unwrap();
+            assert_ne!(child.id(), std::process::id());
+            let state = test_gateway_state(home);
+            let client = credentials::Client::connect(RUNTIME, HOME, client).unwrap();
+            assert!(state
+                .identity_manager
+                .set(crate::api::gateway::GatewayIdentity::Managed(client))
+                .is_ok());
+            (Worker(child), state)
+        }
+
+        #[test]
+        fn runtime_rejects_stale_and_unknown_credential_requests() {
+            use std::io::Write;
+            let root = tempfile::tempdir().unwrap();
+            let (_, did) = elastos_identity::load_or_create_did(root.path()).unwrap();
+            let stale = Peer {
+                generation: NonZeroU64::new(2).unwrap(),
+                ..HOME
+            };
+            for request in [json!([stale, "Status"]), json!([HOME, "Save"])] {
+                let (runtime, mut client) = UnixStream::pair().unwrap();
+                writeln!(client, "{request}").unwrap();
+                client.shutdown(std::net::Shutdown::Write).unwrap();
+                assert!(credentials::serve(root.path(), &did, RUNTIME, HOME, runtime).is_err());
+            }
+            assert!(!root.path().join("identity/credentials.json").exists());
+        }
+
+        #[tokio::test]
+        async fn credential_channel_loss_cannot_start_a_local_manager() {
+            let root = tempfile::tempdir().unwrap();
+            let state = test_gateway_state(root.path());
+            let (peer, stream) = UnixStream::pair().unwrap();
+            let wrong = Peer {
+                generation: NonZeroU64::new(2).unwrap(),
+                ..HOME
+            };
+            for bad in [RUNTIME, wrong] {
+                assert!(
+                    credentials::Client::connect(RUNTIME, bad, stream.try_clone().unwrap())
+                        .is_err()
+                );
+            }
+            let client = credentials::Client::connect(RUNTIME, HOME, stream).unwrap();
+            assert!(state
+                .identity_manager
+                .set(crate::api::gateway::GatewayIdentity::Managed(client))
+                .is_ok());
+            drop(peer);
+            for _ in 0..2 {
+                assert_eq!(
+                    passkey_status(State(state.clone())).await.status(),
+                    StatusCode::INTERNAL_SERVER_ERROR
+                );
+                assert!(state.identity_manager().is_err());
+            }
+            assert!(!root.path().join("identity").exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_passkey_list_rechecks_the_grant_and_reloads_the_store() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = test_gateway_state(root.path());
+        let admin = test_credential();
+        let guest = test_credential_2();
+        let origin = "https://elastos.elacitylabs.com";
+        use crate::auth::RuntimePrincipalRole;
+        for (credential, role) in [
+            (&admin, RuntimePrincipalRole::Admin),
+            (&guest, RuntimePrincipalRole::Guest),
+        ] {
+            seed_test_passkey_principal(&legacy, credential, origin, role);
+            store_test_credential(root.path(), credential.clone());
+        }
+        let grant = issue_passkey_session_grant(
+            &legacy,
+            "identity-test",
+            &guest,
+            origin,
+            true,
+            "test guest passkey grant",
+        )
+        .unwrap();
+        let headers = home_token_headers(&grant.home_token);
+        let (_worker, state) = credential_fixture::gateway(root.path(), root.path());
+        let list = passkey_list_inner(&state, &headers).await.unwrap();
+        assert_eq!(list.passkeys.len(), 1);
+        assert_eq!(list.passkeys[0].proof_binding_id, grant.proof_binding_id);
+        assert!(list.passkeys[0].current);
+        let client = state.credential_client().unwrap();
+        assert!(client.list(&grant.session_id, "different").await.is_err());
+        let mut writer = elastos_identity::IdentityManager::new(root.path().into()).unwrap();
+        writer.revoke_credential(&guest.credential_id).unwrap();
+        assert!(passkey_list_inner(&state, &headers)
+            .await
+            .unwrap()
+            .passkeys
+            .is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn legacy_status_keeps_the_lazy_manager() {
+        let root = tempfile::tempdir().unwrap();
+        store_test_credential(root.path(), test_credential());
+        let state = test_gateway_state(root.path());
+        assert!(registered(&state).await);
+        let mut writer = elastos_identity::IdentityManager::new(root.path().into()).unwrap();
+        writer
+            .revoke_credential(&test_credential().credential_id)
+            .unwrap();
+        assert!(registered(&state).await);
+        assert!(!registered(&test_gateway_state(root.path())).await);
+    }
+
+    #[cfg(unix)]
+    async fn registered(state: &GatewayState) -> bool {
+        let response = passkey_status(State(state.clone())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        serde_json::from_slice::<Value>(&bytes).unwrap()["registered"]
+            .as_bool()
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn status_reloads_store() {
+        let root = tempfile::tempdir().unwrap();
+        store_test_credential(root.path(), test_credential());
+        let home = tempfile::tempdir().unwrap();
+        let (_worker, state) = credential_fixture::gateway(root.path(), home.path());
+        assert!(registered(&state).await);
+
+        let mut writer = elastos_identity::IdentityManager::new(root.path().into()).unwrap();
+        writer
+            .revoke_credential(&test_credential().credential_id)
+            .unwrap();
+        assert!(
+            !registered(&state).await,
+            "gateway still reports the removed passkey"
+        );
+        writer.reload_credentials().unwrap();
+        assert!(writer.has_credential_history());
+        assert!(!writer.status().registered);
+
+        let path = root.path().join("identity/credentials.json");
+        let saved = std::fs::read(&path).unwrap();
+        std::fs::write(&path, b"unreadable").unwrap();
+        assert_eq!(
+            passkey_status(State(state.clone())).await.status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        std::fs::write(&path, saved).unwrap();
+        assert!(!registered(&state).await);
+        assert!(state.identity_manager().is_err());
+        assert!(!home.path().join("identity").exists());
     }
 
     #[cfg(unix)]

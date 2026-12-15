@@ -40,7 +40,7 @@ pub struct ServicePermit<'a> {
     pub identity: &'a AdmittedIdentity,
     pub root: &'a Path,
     pub collaboration: &'a crate::api::gateway::GatewayCollaborationContext,
-    pub registry: &'a elastos_runtime::provider::ProviderRegistry,
+    pub registry: &'a std::sync::Arc<elastos_runtime::provider::ProviderRegistry>,
     pub session_id: &'a str,
     pub grant_id: &'a str,
     pub expected: ServiceIntent,

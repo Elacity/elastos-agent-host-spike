@@ -4,6 +4,8 @@ use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroU64;
 
+#[cfg(unix)]
+pub mod credentials;
 pub mod services;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

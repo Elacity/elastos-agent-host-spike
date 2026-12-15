@@ -16,6 +16,8 @@ use sha2::{Digest, Sha256};
 
 use crate::store::{IdentityStore, StoredCredential};
 
+pub mod managed;
+
 /// Challenge expiry duration
 const CHALLENGE_EXPIRY: Duration = Duration::from_secs(300);
 const MAX_REGISTRATION_CHALLENGES: usize = 8;
@@ -270,7 +272,10 @@ impl IdentityManager {
     /// RP ID and origin are provided per-request (derived from Host header)
     /// so passkeys work from any transport (localhost, LAN, Tailscale, etc.)
     pub fn new(data_dir: PathBuf) -> anyhow::Result<Self> {
-        let mut store = IdentityStore::new(&data_dir)?;
+        Self::from_store(IdentityStore::new(&data_dir)?)
+    }
+
+    fn from_store(mut store: IdentityStore) -> anyhow::Result<Self> {
         store.load()?;
 
         Ok(Self {
@@ -1265,6 +1270,88 @@ mod tests {
                 transports: Vec::new(),
             },
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_store_requires_the_installed_key_and_lock_on_every_operation() {
+        use managed::ManagedCredentials;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert!(ManagedCredentials::open(root, "absent").is_err());
+        assert!(!root.join("identity").exists());
+        let (_, did) = crate::load_or_create_did(root).unwrap();
+        assert!(ManagedCredentials::open(root, "wrong").is_err());
+        let mut store = ManagedCredentials::open(root, &did).unwrap();
+        let key = root.join("identity/device.key");
+        let lock = root.join("identity/identity.lock");
+        let held = root.join("held");
+        for path in [&lock, &key] {
+            std::fs::rename(path, &held).unwrap();
+            assert!(ManagedCredentials::open(root, &did).is_err());
+            assert!(store.status().is_err());
+            assert!(store.credentials().is_err());
+            assert!(!path.exists());
+            std::fs::rename(&held, path).unwrap();
+        }
+        assert!(!store.status().unwrap().registered);
+        std::fs::write(key, [0; 32]).unwrap();
+        assert!(store.status().is_err());
+        assert!(ManagedCredentials::open(root, &did).is_err());
+        assert!(!root.join("identity/credentials.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_first_enrollment_and_competing_saves_keep_the_durable_winner() {
+        use managed::ManagedCredentials;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (_, did) = crate::load_or_create_did(root).unwrap();
+        let open = || ManagedCredentials::open(root, &did).unwrap();
+        let mut first = open();
+        let mut other = open();
+        let initial = first.status().unwrap();
+        assert!(!initial.registered && !initial.has_history);
+        assert!(!root.join("identity/credentials.json").exists());
+        let candidate = |id: &[u8]| {
+            let response =
+                registration_response_with_id("YWJj", "localhost", "http://localhost", id);
+            IdentityManager::verify_registration_candidate(
+                &response,
+                "localhost",
+                "http://localhost",
+                "YWJj",
+            )
+            .unwrap()
+        };
+        let owner = candidate(b"owner");
+        let guest = candidate(b"guest");
+        let saved = first.persist_enrollment_candidate(&owner).unwrap();
+        assert!(other.persist_enrollment_candidate(&guest).is_err());
+        assert_eq!(
+            other.credentials().unwrap(),
+            std::slice::from_ref(&owner.credential)
+        );
+        assert_eq!(other.persist_enrollment_candidate(&owner).unwrap(), saved);
+        let history = first.guest_credential_history().unwrap();
+        other.persist_guest_candidate(&guest, &history).unwrap();
+        assert_eq!(first.credentials().unwrap().len(), 2);
+        let mut writer = IdentityManager::new(root.into()).unwrap();
+        writer
+            .revoke_credential(&guest.credential.credential_id)
+            .unwrap();
+        assert!(first.persist_guest_candidate(&guest, &history).is_err());
+        assert_eq!(
+            first.credentials().unwrap(),
+            std::slice::from_ref(&owner.credential)
+        );
+        writer
+            .revoke_credential(&owner.credential.credential_id)
+            .unwrap();
+        let status = first.status().unwrap();
+        assert!(!status.registered && status.has_history);
+        assert!(first.persist_enrollment_candidate(&owner).is_err());
     }
 
     #[cfg(unix)]
