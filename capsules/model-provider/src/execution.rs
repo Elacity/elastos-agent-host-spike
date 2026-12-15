@@ -3026,7 +3026,12 @@ mod tests {
         let server = start_server(vec![stalled]);
         // A cancel that starts after its settlement deadline settles unknown
         // without sending; keep the deadline beyond any scheduling delay.
-        let offer = artifact_offer_with_cancel_timeout(&server.base_url, 60_000);
+        let mut offer = artifact_offer_with_cancel_timeout(&server.base_url, 60_000);
+        // The cancel worker's HTTP timeout is this limit. It stays above the
+        // hang guard so a blocked runs_get or runs_events fails the guard
+        // before that timeout can answer with a still-reconciling run.
+        offer.policy.runtime_ms_limit = 60_000;
+        assert!(Duration::from_millis(offer.policy.runtime_ms_limit) > FIXTURE_HANG_GUARD);
         let root = temp_root("artifact-cancel-nonblocking");
         let input = artifact_input("cancel");
         let binding = create_binding("request:artifact-cancel-nonblocking", &offer, &input);
@@ -3357,7 +3362,50 @@ mod tests {
 
         provider.shutdown_on_eof();
     }
+    // A cancel completion that lands after the settlement deadline must
+    // settle the run unknown without issuing the retry: the deadline bounds
+    // the whole settlement wait, so the reconcile refuses to poll once it
+    // passes. Pins the deadline semantics the cancel retry tests rely on.
+    #[test]
+    fn artifact_cancel_completion_after_settlement_deadline_settles_unknown_without_retry() {
+        let (stalled, release, started_flag) = stalled_cancel_json_action();
+        let server = start_server(vec![
+            stalled,
+            json_action(json!({"state":"running"})),
+            json_action(json!({"state":"running"})),
+        ]);
+        let offer = artifact_offer_with_cancel_timeout(&server.base_url, 1_000);
+        let root = temp_root("artifact-cancel-settlement-deadline");
+        let input = artifact_input("cancel");
+        let binding = create_binding(
+            "request:artifact-cancel-settlement-deadline",
+            &offer,
+            &input,
+        );
+        let run_id = seed_active_artifact_run_with_next_poll(
+            &root,
+            &offer,
+            &binding,
+            "job-123",
+            crate::journal::now_ms().saturating_add(60_000),
+        );
+        let mut provider = ProviderCoordinatorHandle::start();
+        init_provider(&provider, &root, vec![offer.clone()]);
 
+        let response = cancel_run(&provider, &run_id, &access_binding(&binding));
+        assert_eq!(response["data"]["status"], "reconciling");
+        wait_for_one_shot(&started_flag, "stalled cancel response entry");
+        let poll_deadline = Instant::now() + Duration::from_millis(2_000);
+        while Instant::now() < poll_deadline {
+            let _ = get_run(&provider, &run_id, &access_binding(&binding));
+            thread::sleep(Duration::from_millis(10));
+        }
+        let run = load_run(&provider, &run_id);
+        assert_eq!(run.status, crate::contract::RunStatus::SettlementUnknown);
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+        release.store(true, Ordering::Relaxed);
+        provider.shutdown_on_eof();
+    }
     #[test]
     fn artifact_cancel_oversized_body_preserves_reconciling_and_private_details_stay_hidden() {
         let server = start_server(vec![
@@ -3365,7 +3413,10 @@ mod tests {
             json_action(json!({"state":"running"})),
             json_action(json!({"state":"running"})),
         ]);
-        let offer = artifact_offer_with_cancel_timeout(&server.base_url, 1_000);
+        // A cancel completion delayed past the settlement deadline settles
+        // the run unknown and never issues the retry; keep the deadline
+        // beyond any scheduling delay so the retry is always exercised.
+        let offer = artifact_offer_with_cancel_timeout(&server.base_url, 60_000);
         let root = temp_root("artifact-cancel-oversized");
         let input = artifact_input("cancel");
         let binding = create_binding("request:artifact-cancel-oversized", &offer, &input);
@@ -3411,7 +3462,10 @@ mod tests {
             json_action(json!({"state":"running"})),
             json_action(json!({"state":"running"})),
         ]);
-        let offer = artifact_offer_with_cancel_timeout(&server.base_url, 1_000);
+        // A cancel completion delayed past the settlement deadline settles
+        // the run unknown and never issues the retry; keep the deadline
+        // beyond any scheduling delay so the retry is always exercised.
+        let offer = artifact_offer_with_cancel_timeout(&server.base_url, 60_000);
         let root = temp_root("artifact-cancel-truncated");
         let input = artifact_input("cancel");
         let binding = create_binding("request:artifact-cancel-truncated", &offer, &input);
