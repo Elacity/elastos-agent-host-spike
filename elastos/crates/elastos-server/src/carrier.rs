@@ -3103,7 +3103,8 @@ async fn handle_browser_carrier_exit_stream(
                 .as_str()
                 .context("Exit stream id required")?,
         )?;
-        let relay = browser_carrier_exit_relay_path(&registry, data, &grant, &source).await?;
+        let relay =
+            browser_carrier_exit_relay_path(data_dir, &registry, data, &grant, &source).await?;
         anyhow::ensure!(
             authority.read().await? == grant,
             "Exit authority changed during admission"
@@ -3147,6 +3148,7 @@ async fn handle_browser_carrier_exit_stream(
 }
 
 async fn browser_carrier_exit_relay_path(
+    data_dir: &std::path::Path,
     registry: &ProviderRegistry,
     data: &serde_json::Value,
     grant: &BrowserExitGrant,
@@ -3166,9 +3168,10 @@ async fn browser_carrier_exit_relay_path(
         .get("carrier_service")
         .and_then(|value| value.as_str())
         .unwrap_or_default();
-    if carrier_service != "elastos://exit/open_stream" {
-        anyhow::bail!("browser_exit_stream carrier_service must be elastos://exit/open_stream");
-    }
+    anyhow::ensure!(
+        crate::config_file::browser_exit_binding(data_dir)?.accepts(carrier_service),
+        "browser_exit_stream carrier_service is not bound on this Home"
+    );
     let target = data
         .get("target")
         .and_then(|value| value.as_str())
@@ -18821,6 +18824,7 @@ pub(crate) mod tests {
         });
         assert!(
             browser_carrier_exit_relay_path(
+                tempfile::tempdir().unwrap().path(),
                 &registry,
                 &request,
                 &browser_exit_test_grant(),
@@ -18833,8 +18837,9 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn test_browser_carrier_exit_stream_requires_remote_exit_relay_ipc() {
-        let request = serde_json::json!({
+    async fn numbered_exit_receiver_checks_service_before_relay_ipc() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut request = serde_json::json!({
             "schema": BROWSER_CARRIER_STREAM_SCHEMA,
             "carrier_service": "elastos://exit/open_stream",
             "grant_id": "operator-grant:server-exit:alice",
@@ -18854,7 +18859,23 @@ pub(crate) mod tests {
             )
             .await
             .unwrap();
+        for (config, service, accepted) in crate::config_file::exit_cases() {
+            std::fs::write(dir.path().join("config.toml"), config).unwrap();
+            request["carrier_service"] = serde_json::json!(service);
+            let result = browser_carrier_exit_relay_path(
+                dir.path(),
+                &registry,
+                &request,
+                &browser_exit_test_grant(),
+                &authenticated_test_source_endpoint(),
+            )
+            .await;
+            assert_eq!(result.is_ok(), accepted, "{config} {service}: {result:?}");
+        }
+        std::fs::write(dir.path().join("config.toml"), "").unwrap();
+        request["carrier_service"] = serde_json::json!("elastos://exit/open_stream");
         let relay_path = browser_carrier_exit_relay_path(
+            dir.path(),
             &registry,
             &request,
             &browser_exit_test_grant(),
@@ -18873,6 +18894,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let err = browser_carrier_exit_relay_path(
+            dir.path(),
             &registry,
             &request,
             &browser_exit_test_grant(),

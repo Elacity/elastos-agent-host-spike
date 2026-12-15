@@ -224,6 +224,7 @@ impl Drop for BrowserMediaSessionDiagnostic {
 }
 
 pub(in crate::api::gateway) async fn browser_reserve_stream_session(
+    state: &GatewayState,
     registry: &ProviderRegistry,
     request: &serde_json::Value,
 ) -> Result<serde_json::Value, (&'static str, anyhow::Error)> {
@@ -257,7 +258,8 @@ pub(in crate::api::gateway) async fn browser_reserve_stream_session(
                     anyhow::anyhow!("net provider returned an invalid stream response"),
                 )
             })?;
-            return validate_browser_stream_receipt(receipt).map_err(|err| ("net", err));
+            return validate_browser_stream_receipt(&state.data_dir, receipt)
+                .map_err(|err| ("net", err));
         }
         Some("error")
             if validation.get("code").and_then(|value| value.as_str())
@@ -323,7 +325,14 @@ pub(in crate::api::gateway) async fn browser_reserve_stream_session(
             anyhow::anyhow!("exit provider returned an invalid stream response"),
         )
     })?;
-    validate_browser_stream_receipt(receipt).map_err(|err| ("exit", err))
+    // The owner can rebind between provider refresh and receipt validation.
+    // Release the old reservation so it cannot keep the next refresh busy.
+    let cleanup = browser_stream_cleanup(&receipt);
+    let result = validate_browser_stream_receipt(&state.data_dir, receipt);
+    if result.is_err() {
+        let _ = close_browser_stream_cleanup(state, cleanup).await;
+    }
+    result.map_err(|err| ("exit", err))
 }
 
 pub(in crate::api::gateway) async fn browser_attach_runtime_stream_path(
@@ -346,7 +355,7 @@ pub(in crate::api::gateway) async fn browser_attach_runtime_stream_path(
                 == Some(EXIT_REMOTE_CARRIER_SESSION_SCHEMA) =>
         {
             BrowserRuntimeStreamTarget::Carrier {
-                route: browser_carrier_exit_route(&receipt)?,
+                route: browser_carrier_exit_route(data_dir, &receipt)?,
                 endpoint: carrier_endpoint
                     .context("Browser remote Exit requires the owning Runtime Carrier endpoint")?
                     .clone(),
@@ -985,6 +994,7 @@ fn browser_stream_relay(receipt: &serde_json::Value) -> anyhow::Result<Option<Br
 }
 
 fn browser_carrier_exit_route(
+    data_dir: &FsPath,
     receipt: &serde_json::Value,
 ) -> anyhow::Result<BrowserCarrierExitRoute> {
     let carrier = receipt
@@ -1017,15 +1027,12 @@ fn browser_carrier_exit_route(
             ticket.to_string()
         }
     };
+    let binding = crate::config_file::browser_exit_binding(data_dir)?;
     let carrier_service = carrier
         .get("carrier_service")
         .and_then(|value| value.as_str())
-        .filter(|value| *value == "elastos://exit/open_stream")
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "remote Carrier exit carrier_service must be elastos://exit/open_stream"
-            )
-        })?;
+        .filter(|value| binding.accepts(value))
+        .context("remote Carrier exit carrier_service is not bound on this Home")?;
     let grant_id = carrier
         .get("grant_id")
         .and_then(|value| value.as_str())
@@ -1603,6 +1610,7 @@ fn ensure_private_stream_dir(_path: &FsPath) -> anyhow::Result<()> {
 }
 
 pub(in crate::api::gateway) fn validate_browser_stream_receipt(
+    data_dir: &FsPath,
     receipt: serde_json::Value,
 ) -> anyhow::Result<serde_json::Value> {
     match receipt.get("schema").and_then(|value| value.as_str()) {
@@ -1613,7 +1621,7 @@ pub(in crate::api::gateway) fn validate_browser_stream_receipt(
                 .and_then(|value| value.as_str())
                 == Some("carrier_stream")
             {
-                browser_carrier_exit_route(&receipt)?;
+                browser_carrier_exit_route(data_dir, &receipt)?;
                 return Ok(receipt);
             }
             anyhow::bail!("remote Carrier exit receipt must use carrier_stream byte_transport");
@@ -2085,6 +2093,22 @@ mod tests {
     }
 
     #[test]
+    fn numbered_exit_sender_checks_the_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        for (config, service, accepted) in crate::config_file::exit_cases() {
+            std::fs::write(dir.path().join("config.toml"), config).unwrap();
+            let receipt = json!({
+                "schema": EXIT_REMOTE_CARRIER_SESSION_SCHEMA, "byte_transport":"carrier_stream",
+                "stream_id":"stream-1", "target":"tls://example.com:443",
+                "carrier":{"schema":"elastos.exit.remote-carrier/v1", "transport":"carrier_stream",
+                    "peer_did":"did:key:z6Mkpeer", "carrier_service":service, "grant_id":"grant-1"}
+            });
+            let result = validate_browser_stream_receipt(dir.path(), receipt);
+            assert_eq!(result.is_ok(), accepted, "{config} {service}: {result:?}");
+        }
+    }
+
+    #[test]
     fn carrier_exit_route_dials_by_peer_when_the_ticket_is_absent() {
         let receipt = json!({
             "carrier": {
@@ -2098,15 +2122,16 @@ mod tests {
             "stream_id": "stream-1",
             "target": "tls://example.com:443",
         });
-        let route = browser_carrier_exit_route(&receipt).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let route = browser_carrier_exit_route(dir.path(), &receipt).unwrap();
         assert!(route.connect_ticket.is_empty());
         assert_eq!(route.peer_did.as_deref(), Some("did:key:z6Mkpeer"));
         let mut blank = receipt.clone();
         blank["carrier"]["connect_ticket"] = json!("");
-        assert!(browser_carrier_exit_route(&blank).is_err());
+        assert!(browser_carrier_exit_route(dir.path(), &blank).is_err());
         let mut spaced = receipt;
         spaced["carrier"]["connect_ticket"] = json!(" ticket");
-        assert!(browser_carrier_exit_route(&spaced).is_err());
+        assert!(browser_carrier_exit_route(dir.path(), &spaced).is_err());
     }
 
     #[test]

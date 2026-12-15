@@ -4272,7 +4272,7 @@ fn home_services_send_access_decision(
             "id": home_services_remote_exit_id(&request.service_display_name, &request.request_id),
             "grant_id": home_services_remote_exit_grant_id(&request.request_id),
             "peer_did": &runtime.peer_id,
-            "carrier_service": "elastos://exit/open_stream",
+            "carrier_service": crate::config_file::browser_exit_binding(data_dir)?.service(),
             "allowed_schemes": ["tcp", "tls"],
             "allowed_ports": [80, 443],
             "expires_at": request.grant_expires_at,
@@ -4437,7 +4437,13 @@ fn home_services_sync_access_decisions(
         {
             continue;
         }
-        match home_services_merge_access_decision(context, &mut state, &payload, &runtime.peer_id) {
+        match home_services_merge_access_decision(
+            data_dir,
+            context,
+            &mut state,
+            &payload,
+            &runtime.peer_id,
+        ) {
             Ok(merged) => changed |= merged,
             // Keep going. Returning here would drop decisions already merged
             // in this batch: gossip_recv has advanced, and the save is below.
@@ -4526,6 +4532,7 @@ fn home_services_merge_model_catalog(
 }
 
 fn home_services_merge_access_decision(
+    data_dir: &std::path::Path,
     context: &HomeLaunchTokenContext,
     state: &mut HomeServicesSelectionState,
     payload: &serde_json::Value,
@@ -4614,7 +4621,12 @@ fn home_services_merge_access_decision(
         remote_exit: if decision == "approved"
             && record.service_kind == HOME_REMOTE_EXIT_SERVICE_KIND
         {
-            Some(home_services_remote_exit_grant(context, record, payload)?)
+            Some(home_services_remote_exit_grant(
+                &crate::config_file::browser_exit_binding(data_dir)?,
+                context,
+                record,
+                payload,
+            )?)
         } else {
             None
         },
@@ -4772,11 +4784,12 @@ pub(in crate::api::gateway) fn home_services_refresh_exit_config(
         && tokio::runtime::Handle::current().block_on(
             crate::setup::walletconnect::browser_helper_running(config, platform),
         );
-    let config = crate::setup::walletconnect::exit_config(
+    let config = crate::setup::walletconnect::runtime_exit_config(
+        data_dir,
         config.clone(),
         walletconnect.as_ref().map(|(_, provider)| provider),
         browser_running,
-    );
+    )?;
     let request_id = hex::encode(Sha256::digest(serde_json::to_vec(&config)?));
     let request =
         serde_json::json!({"op":"refresh_config", "request_id":request_id, "config":config});
@@ -5238,6 +5251,7 @@ fn home_services_exit_provider_config_path(data_dir: &std::path::Path) -> std::p
 }
 
 fn home_services_remote_exit_grant(
+    binding: &exit_provider::ExitBinding,
     context: &HomeLaunchTokenContext,
     record: &HomeServicesRemoteOfferRequestRecord,
     payload: &serde_json::Value,
@@ -5252,6 +5266,13 @@ fn home_services_remote_exit_grant(
             anyhow::anyhow!("approved Browser Exit decision did not include a remote Exit grant")
         })?;
     refuse_service_decision_ticket(grant)?;
+    let service = match grant.get("carrier_service") {
+        None => exit_provider::DEFAULT_REMOTE_CARRIER_EXIT_SERVICE,
+        Some(value) => value
+            .as_str()
+            .filter(|service| binding.accepts(service))
+            .ok_or_else(|| anyhow::anyhow!("Browser Exit grant names an unbound service"))?,
+    };
     let provider_peer_id = home_services_payload_text(grant, "peer_did", 256)
         .or_else(|| home_services_payload_text(payload, "provider_peer_id", 256))
         .ok_or_else(|| anyhow::anyhow!("approved Browser Exit grant is missing a provider peer"))?;
@@ -5293,7 +5314,7 @@ fn home_services_remote_exit_grant(
         "id": &id,
         "grant_id": &grant_id,
         "peer_did": provider_peer_id,
-        "carrier_service": "elastos://exit/open_stream",
+        "carrier_service": service,
         "allowed_principals": [context.principal_id()],
         "allowed_hosts": ["*"],
         "allowed_schemes": ["tcp", "tls"],
@@ -12034,6 +12055,7 @@ mod service_decision_ticket_tests {
             });
             exit["connect_ticket"] = ticket.clone();
             let err = home_services_remote_exit_grant(
+                &Default::default(),
                 &context,
                 &record,
                 &serde_json::json!({"created_at": now, "remote_exit_grant": exit}),
@@ -12086,6 +12108,7 @@ mod service_decision_ticket_tests {
         }
 
         let exit = home_services_remote_exit_grant(
+            &Default::default(),
             &context,
             &record,
             &serde_json::json!({"created_at": now, "remote_exit_grant": {

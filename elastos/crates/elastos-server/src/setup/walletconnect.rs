@@ -44,7 +44,12 @@ pub fn merge_exit_config(
     if existing.is_null() {
         existing = serde_json::json!({});
     }
-    let object = existing
+    let config = if existing.get("browser_exit_number").is_some() {
+        &mut existing["exit_config"]
+    } else {
+        &mut existing
+    };
+    let object = config
         .as_object_mut()
         .ok_or_else(|| anyhow::anyhow!("Exit configuration must be an object"))?;
     let backends = object
@@ -72,7 +77,7 @@ pub fn merge_exit_config(
             .unwrap_or(backends.len());
         backends.insert(browser, managed.clone());
     }
-    exit_provider::parse_config(existing.clone()).map_err(anyhow::Error::msg)?;
+    exit_provider::parse_provider_config(existing.clone()).map_err(anyhow::Error::msg)?;
     Ok(existing)
 }
 
@@ -102,6 +107,31 @@ pub async fn browser_helper_running(config: &serde_json::Value, platform: &str) 
         );
     }
     false
+}
+
+/// Startup and refresh use the same in-memory envelope. The provider file
+/// contains only ExitConfig and cannot supply the Home's binding.
+pub fn runtime_exit_config(
+    data_dir: &Path,
+    existing: serde_json::Value,
+    walletconnect: Option<&serde_json::Value>,
+    browser_helper_running: bool,
+) -> anyhow::Result<serde_json::Value> {
+    let binding = crate::config_file::browser_exit_binding(data_dir)?;
+    anyhow::ensure!(
+        existing.get("browser_exit_number").is_none() && existing.get("extra").is_none(),
+        "Set browser_exit_number in config.toml"
+    );
+    let config = if existing.is_null() {
+        serde_json::json!({})
+    } else {
+        existing
+    };
+    Ok(exit_config(
+        binding.envelope(config),
+        walletconnect,
+        browser_helper_running,
+    ))
 }
 
 /// A refused WalletConnect addition leaves the owner's Exit selection intact.

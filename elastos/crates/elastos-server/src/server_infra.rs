@@ -2288,11 +2288,12 @@ async fn setup_server_infrastructure_impl(
         Ok(Some(path)) => {
             let existing_exit =
                 exit_provider_config_from_env(&data_dir).unwrap_or(serde_json::Value::Null);
-            let extra = elastos_server::setup::walletconnect::exit_config(
+            let extra = elastos_server::setup::walletconnect::runtime_exit_config(
+                &data_dir,
                 existing_exit,
                 walletconnect_exit.as_ref().map(|(_, provider)| provider),
                 browser_exit_running,
-            );
+            )?;
             let exit_config = provider::BridgeProviderConfig {
                 extra,
                 ..Default::default()
