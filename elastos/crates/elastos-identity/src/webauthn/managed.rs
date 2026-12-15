@@ -1,7 +1,7 @@
 //! Credential operations for a Runtime that has already admitted an installation.
 use super::{IdentityManager, IdentityStore, RegistrationCandidate, StoredCredential};
 use crate::store::GuestCredentialHistory;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::path::Path;
 
 pub struct ManagedCredentials(IdentityManager);
@@ -16,8 +16,22 @@ impl ManagedCredentials {
         IdentityManager::from_store(IdentityStore::existing(root, did)?).map(Self)
     }
 
+    // Every read and write can observe another writer's removal. Invalidate
+    // challenges when we first see it, even if a status poll gets there first.
+    fn with_store<T>(
+        &mut self,
+        operation: impl FnOnce(&mut IdentityManager) -> Result<T>,
+    ) -> Result<T> {
+        let generation = self.0.store.removal_generation();
+        let result = operation(&mut self.0);
+        if generation != self.0.store.removal_generation() {
+            self.0.challenges.clear();
+        }
+        result
+    }
+
     pub fn status(&mut self) -> Result<CredentialStatus> {
-        self.0.reload_credentials()?;
+        self.with_store(IdentityManager::reload_credentials)?;
         Ok(CredentialStatus {
             registered: self.0.status().registered,
             has_history: self.0.has_credential_history(),
@@ -25,37 +39,14 @@ impl ManagedCredentials {
     }
 
     pub fn credentials(&mut self) -> Result<Vec<StoredCredential>> {
-        self.0.reload_credentials()?;
+        self.with_store(IdentityManager::reload_credentials)?;
         Ok(self.0.credentials())
     }
 
     /// Runtime supplies the exact key from a committed Auth revocation.
     /// The counter can advance independently of the key binding.
     pub fn remove_revoked(&mut self, id: &str, rp_id: &str, public_key: &str) -> Result<()> {
-        let matches_id = |c: &StoredCredential| c.credential_id == id;
-        let was_present = self
-            .0
-            .store
-            .data()
-            .is_some_and(|d| d.credentials.iter().any(matches_id));
-        self.0.reload_credentials()?;
-        let data = self.0.store.data().context("credential history missing")?;
-        let Some(current) = data.credentials.iter().find(|c| matches_id(c)) else {
-            // Invalidate pending work if another writer removed the key.
-            // A repeated acknowledgement leaves newer challenges alone.
-            if was_present {
-                self.0.challenges.clear();
-            }
-            return Ok(());
-        };
-        anyhow::ensure!(
-            current.rp_id == rp_id && current.public_key == public_key,
-            "revoked credential binding changed"
-        );
-        // The existing removal clears challenges and checks the reloaded
-        // digest under the identity lock before replacing the file.
-        self.0.revoke_credential(id)?;
-        Ok(())
+        self.with_store(|manager| manager.store.remove_revoked(id, rp_id, public_key))
     }
 
     // Local to Runtime. Auth owns admission and the saved candidate. The
@@ -64,11 +55,11 @@ impl ManagedCredentials {
         &mut self,
         candidate: &RegistrationCandidate,
     ) -> Result<String> {
-        self.0.persist_enrollment_candidate(candidate)
+        self.with_store(|manager| manager.persist_enrollment_candidate(candidate))
     }
 
     pub fn guest_credential_history(&mut self) -> Result<GuestCredentialHistory> {
-        self.0.reload_credentials()?;
+        self.with_store(IdentityManager::reload_credentials)?;
         self.0.guest_credential_history()
     }
 
@@ -77,7 +68,7 @@ impl ManagedCredentials {
         candidate: &RegistrationCandidate,
         history: &GuestCredentialHistory,
     ) -> Result<StoredCredential> {
-        self.0.persist_guest_candidate(candidate, history)
+        self.with_store(|manager| manager.persist_guest_candidate(candidate, history))
     }
 }
 
@@ -115,4 +106,77 @@ fn managed_removal_invalidates_pending_challenges_once() {
     manager.0.begin_authentication("after", &key.rp_id).unwrap();
     remove(&mut manager).unwrap();
     assert!(manager.0.cancel_challenge("after"));
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn managed_removal_excludes_a_second_writer_between_reload_and_save() {
+    let root = tempfile::tempdir().unwrap();
+    let (_, did) = crate::load_or_create_did(root.path()).unwrap();
+    let mut writer = IdentityStore::new(root.path()).unwrap();
+    writer.add_credential(StoredCredential {
+        credential_id: "target".into(),
+        public_key: "key".into(),
+        rp_id: "localhost".into(),
+        sign_count: 1,
+    });
+    writer.save().unwrap();
+    let mut manager = ManagedCredentials::open(root.path(), &did).unwrap();
+    manager.0.store.before_remove = Some(|path| {
+        let other = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(path.with_file_name("identity.lock"))
+            .unwrap();
+        assert!(
+            matches!(other.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+            "another writer acquired identity.lock after reload"
+        );
+    });
+    manager
+        .remove_revoked("target", "localhost", "key")
+        .unwrap();
+    assert!(manager.0.store.before_remove.is_none());
+    writer.load().unwrap();
+    assert!(!writer.is_registered());
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn managed_removal_observed_by_a_read_invalidates_older_challenges_only() {
+    for status in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let (_, did) = crate::load_or_create_did(root.path()).unwrap();
+        let mut writer = IdentityStore::new(root.path()).unwrap();
+        for id in ["target", "other"] {
+            writer.add_credential(StoredCredential {
+                credential_id: id.into(),
+                public_key: id.into(),
+                rp_id: "localhost".into(),
+                sign_count: 1,
+            });
+        }
+        writer.save().unwrap();
+        let mut manager = ManagedCredentials::open(root.path(), &did).unwrap();
+        manager
+            .0
+            .begin_authentication("before", "localhost")
+            .unwrap();
+        assert!(writer.remove_credential("target"));
+        writer.save().unwrap();
+        if status {
+            assert!(manager.status().unwrap().registered);
+        } else {
+            assert_eq!(manager.credentials().unwrap().len(), 1);
+        }
+        assert!(!manager.0.challenges.contains_key("before"));
+        manager
+            .0
+            .begin_authentication("after", "localhost")
+            .unwrap();
+        manager
+            .remove_revoked("target", "localhost", "target")
+            .unwrap();
+        assert!(manager.0.cancel_challenge("after"));
+    }
 }

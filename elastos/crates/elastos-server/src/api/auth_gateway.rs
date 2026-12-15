@@ -1324,34 +1324,65 @@ async fn passkey_list_inner(
 }
 
 #[cfg(unix)]
+pub(crate) enum CredentialReadError {
+    Denied,
+    Failed(&'static str),
+}
+
+#[cfg(unix)]
 pub(crate) fn managed_passkey_list(
     root: &std::path::Path,
     store: &mut elastos_identity::webauthn::managed::ManagedCredentials,
     session: &str,
     grant_id: &str,
-) -> anyhow::Result<PasskeyListResponse> {
-    let grant = crate::auth::load_active_session_grant(root, session, crate::auth::now_ts())?;
-    anyhow::ensure!(
-        grant.grant_id == grant_id
-            && grant
-                .apps
-                .iter()
-                .any(|id| id == HOME_CAPSULE_ID || id == super::gateway::SYSTEM_CAPSULE_ID),
-        "passkey grant mismatch"
-    );
-    let actor = crate::auth::load_principal_for_proof_binding(root, &grant.proof_binding_id)?;
-    crate::auth::ensure_proof_binding_not_revoked(&actor)?;
-    anyhow::ensure!(
-        actor.principal_id == grant.principal_id && actor.kind == crate::auth::PrincipalKind::Human,
-        "passkey principal mismatch"
-    );
-    let principals = crate::auth::list_passkey_principals(root)?;
+) -> Result<PasskeyListResponse, CredentialReadError> {
+    use CredentialReadError::{Denied, Failed};
+
+    // Auth also returns storage errors from these lookups. Only known
+    // refusals become a denial. Keep the underlying error private.
+    fn lookup_error(error: anyhow::Error) -> CredentialReadError {
+        let reason = error.to_string();
+        if error.is::<crate::auth::wallet_signin::Refused>()
+            || reason.starts_with("quarantined agent record:")
+            || matches!(
+                reason.as_str(),
+                "auth session not found"
+                    | "auth session is not active"
+                    | "wallet session account changed"
+                    | "proof binding not found"
+            )
+        {
+            Denied
+        } else {
+            Failed("authorization lookup")
+        }
+    }
+
+    let grant = crate::auth::load_active_session_grant(root, session, crate::auth::now_ts())
+        .map_err(lookup_error)?;
+    if grant.grant_id != grant_id
+        || !grant
+            .apps
+            .iter()
+            .any(|id| id == HOME_CAPSULE_ID || id == super::gateway::SYSTEM_CAPSULE_ID)
+    {
+        return Err(Denied);
+    }
+    let actor = crate::auth::load_principal_for_proof_binding(root, &grant.proof_binding_id)
+        .map_err(lookup_error)?;
+    crate::auth::ensure_proof_binding_not_revoked(&actor).map_err(|_| Denied)?;
+    if actor.principal_id != grant.principal_id || actor.kind != crate::auth::PrincipalKind::Human {
+        return Err(Denied);
+    }
+    let principals =
+        crate::auth::list_passkey_principals(root).map_err(|_| Failed("principal list"))?;
     passkey_views(
         Some(&grant.proof_binding_id),
         &actor,
         &principals,
-        store.credentials()?,
+        store.credentials().map_err(|_| Failed("credential list"))?,
     )
+    .map_err(|_| Failed("passkey views"))
 }
 
 fn passkey_views(
@@ -1597,14 +1628,21 @@ async fn passkey_revoke_scoped_inner(
     );
     let actor = account_passkey_for_context(state, &context)?;
     let actor_proof_binding_id = actor.proof_binding_id.as_str();
-    // Keep the local manager locked through Auth approval on the legacy path.
-    // Runtime serializes managed credential operations after Auth commits.
-    let manager = match state.identity_manager.get() {
-        #[cfg(unix)]
-        Some(super::gateway::GatewayIdentity::Managed(_)) => None,
-        _ => Some(state.identity_manager()?.lock_owned().await),
+    // Only the legacy manager serializes additions through the Auth commit.
+    #[cfg(unix)]
+    let managed = state.credential_client().is_some();
+    #[cfg(not(unix))]
+    let managed = false;
+    let (manager, local_principals) = if managed {
+        (None, Vec::new())
+    } else {
+        let guard = state.identity_manager()?.lock_owned().await;
+        (
+            Some(guard),
+            crate::auth::list_passkey_principals(&state.data_dir)?,
+        )
     };
-    let removed_credentials: Vec<_> = crate::auth::list_passkey_principals(&state.data_dir)?
+    let removed_credentials: Vec<_> = local_principals
         .into_iter()
         .filter(|p| {
             if request.remove_account {
@@ -1613,11 +1651,7 @@ async fn passkey_revoke_scoped_inner(
                 p.proof_binding_id == proof_binding_id
             }
         })
-        .filter_map(|p| {
-            p.proof_binding
-                .passkey
-                .map(|k| (p.proof_binding_id, k.credential_id))
-        })
+        .filter_map(|p| p.proof_binding.passkey.map(|k| k.credential_id))
         .collect();
     let now = crate::auth::now_ts();
     // An Inbox approval reads the owner's role under this same gate. It is
@@ -1694,22 +1728,26 @@ async fn passkey_revoke_scoped_inner(
         }
         // The credential follows the committed revocation; when an earlier
         // attempt already removed it, there is nothing left to do.
-        match state.identity_manager.get() {
-            #[cfg(unix)]
-            Some(super::gateway::GatewayIdentity::Managed(client)) => {
-                for (proof, _) in &removed_credentials {
-                    client.remove_revoked(proof).await?;
+        if !managed {
+            let manager = state.identity_manager()?;
+            let mut manager = manager.lock().await;
+            for credential in manager.credentials() {
+                if removed_credentials.contains(&credential.credential_id) {
+                    manager.revoke_credential(&credential.credential_id)?;
                 }
             }
-            _ => {
-                let manager = state.identity_manager()?;
-                let mut manager = manager.lock().await;
-                for credential in manager.credentials() {
-                    if removed_credentials
-                        .iter()
-                        .any(|(_, id)| id == &credential.credential_id)
+        }
+        #[cfg(unix)]
+        if let Some(client) = state.credential_client() {
+            client.remove_revoked(&proof_binding_id).await?;
+            if request.remove_account {
+                // Auth also revoked any passkeys added while approval was pending.
+                for p in crate::auth::list_passkey_principals(&state.data_dir)? {
+                    if p.principal_id == account_id
+                        && p.proof_binding_id != proof_binding_id
+                        && !crate::auth::active_passkey(&p)
                     {
-                        manager.revoke_credential(&credential.credential_id)?;
+                        client.remove_revoked(&p.proof_binding_id).await?;
                     }
                 }
             }
@@ -6107,6 +6145,49 @@ mod tests {
         }
 
         #[test]
+        fn stalled_status_requests_leave_a_blocking_thread_free() {
+            use std::io::{BufRead, BufReader, Write};
+
+            let executor = tokio::runtime::Builder::new_current_thread()
+                .max_blocking_threads(2)
+                .enable_time()
+                .build()
+                .unwrap();
+            executor.block_on(async {
+                let (peer, stream) = UnixStream::pair().unwrap();
+                let limit = Duration::from_secs(2);
+                peer.set_read_timeout(Some(limit)).unwrap();
+                let mut peer = BufReader::new(peer);
+                let client = credentials::Client::connect(RUNTIME, HOME, stream).unwrap();
+                let mut first = Box::pin(client.registered());
+                assert!(futures_util::poll!(&mut first).is_pending());
+                let mut request = String::new();
+                peer.read_line(&mut request).unwrap();
+                assert_eq!(
+                    serde_json::from_str::<Value>(&request).unwrap(),
+                    json!([HOME, "Status"])
+                );
+
+                // Poll every waiter before the probe while Runtime holds the first reply.
+                let mut waiters: Vec<_> = (0..64).map(|_| Box::pin(client.registered())).collect();
+                for waiter in &mut waiters {
+                    assert!(futures_util::poll!(waiter).is_pending());
+                }
+                tokio::time::timeout(limit, tokio::task::spawn_blocking(|| ()))
+                    .await
+                    .expect("queued status requests exhausted the blocking pool")
+                    .unwrap();
+
+                // Cancel the queue. Only the first request should reach Runtime.
+                drop(waiters);
+                writeln!(peer.get_mut(), "{}", json!([RUNTIME, {"Status": true}])).unwrap();
+                assert!(first.await.unwrap());
+                drop(client);
+                assert!(peer.fill_buf().unwrap().is_empty());
+            });
+        }
+
+        #[test]
         fn runtime_rejects_stale_and_unknown_credential_requests() {
             use std::io::Write;
             let root = tempfile::tempdir().unwrap();
@@ -6157,6 +6238,105 @@ mod tests {
     }
 
     #[cfg(unix)]
+    async fn assert_runtime_list_denied(
+        change: impl FnOnce(&std::path::Path, &mut AuthSessionGrantV1),
+    ) {
+        use crate::auth::{load_active_session_grant, now_ts, plant_session_grant};
+        let home = tempfile::tempdir().unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        let root = runtime.path();
+        let state = test_gateway_state(home.path());
+        let credential = test_credential();
+        let origin = "https://elastos.elacitylabs.com";
+        seed_test_passkey_principal(
+            &state,
+            &credential,
+            origin,
+            crate::auth::RuntimePrincipalRole::Admin,
+        );
+        let session = issue_passkey_session_grant(
+            &state,
+            "identity-test",
+            &credential,
+            origin,
+            true,
+            "test list grant",
+        )
+        .unwrap();
+        let headers = home_token_headers(&session.home_token);
+        // Home still accepts its token when Runtime rechecks its own copy.
+        copy_test_auth_root(home.path(), root);
+        store_test_credential(root, credential);
+        let (_worker, state) = credential_fixture::gateway(root, home.path());
+        assert_eq!(
+            passkey_list_inner(&state, &headers)
+                .await
+                .unwrap()
+                .passkeys
+                .len(),
+            1
+        );
+
+        let mut grant = load_active_session_grant(root, &session.session_id, now_ts()).unwrap();
+        change(root, &mut grant);
+        let active = grant.expires_at > now_ts();
+        plant_session_grant(root, grant);
+        assert_eq!(
+            crate::auth::is_auth_session_active(root, &session.session_id, now_ts()).unwrap(),
+            active
+        );
+        let response = passkey_list(State(state), headers).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(body, "passkey list not authorized");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_passkey_list_rejects_expired_session() {
+        assert_runtime_list_denied(|_, grant| grant.expires_at = crate::auth::now_ts()).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_passkey_list_rejects_app_only_grant() {
+        assert_runtime_list_denied(|_, grant| grant.apps = vec!["chat-room".into()]).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_passkey_list_rejects_revoked_binding_with_active_session() {
+        assert_runtime_list_denied(|root, _| {
+            crate::auth::mutate_auth_state_for_test(root, |auth| {
+                let binding = &mut auth.principals[0].proof_binding;
+                binding.passkey.as_mut().unwrap().revoked_at = Some(crate::auth::now_ts());
+            });
+        })
+        .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_passkey_list_rejects_mismatched_principal() {
+        assert_runtime_list_denied(|_, grant| grant.principal_id = "person:local:other".into())
+            .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_passkey_list_rejects_agent() {
+        assert_runtime_list_denied(|root, grant| {
+            let agent = crate::auth::valid_agent::plant(root);
+            assert_eq!(agent.kind, crate::auth::PrincipalKind::Agent);
+            grant.principal_id = agent.principal_id;
+            grant.proof_binding_id = agent.proof_binding_id;
+        })
+        .await;
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn managed_passkey_list_rechecks_the_grant_and_reloads_the_store() {
         let root = tempfile::tempdir().unwrap();
@@ -6181,8 +6361,31 @@ mod tests {
             "test guest passkey grant",
         )
         .unwrap();
+        let admin_grant = issue_passkey_session_grant(
+            &legacy,
+            "identity-test",
+            &admin,
+            origin,
+            true,
+            "test admin passkey grant",
+        )
+        .unwrap();
         let headers = home_token_headers(&grant.home_token);
-        let (_worker, state) = credential_fixture::gateway(root.path(), root.path());
+        let home = tempfile::tempdir().unwrap();
+        copy_test_auth_root(root.path(), home.path());
+        let (_worker, state) = credential_fixture::gateway(root.path(), home.path());
+        let all = passkey_list_inner(&state, &home_token_headers(&admin_grant.home_token))
+            .await
+            .unwrap();
+        assert_eq!(all.passkeys.len(), 2);
+        assert!(all
+            .passkeys
+            .iter()
+            .any(|p| p.current && p.proof_binding_id == admin_grant.proof_binding_id));
+        assert!(all
+            .passkeys
+            .iter()
+            .any(|p| !p.current && p.proof_binding_id == grant.proof_binding_id));
         let list = passkey_list_inner(&state, &headers).await.unwrap();
         assert_eq!(list.passkeys.len(), 1);
         assert_eq!(list.passkeys[0].proof_binding_id, grant.proof_binding_id);
@@ -6196,6 +6399,13 @@ mod tests {
             .unwrap()
             .passkeys
             .is_empty());
+        std::fs::write(root.path().join("identity/credentials.json"), b"unreadable").unwrap();
+        let response = passkey_list(State(state), headers).await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(body, "credential list failed");
     }
 
     #[cfg(unix)]
@@ -6297,6 +6507,78 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn managed_removal_includes_passkey_added_before_account_commit() {
+        use crate::auth::RuntimePrincipalRole::Admin;
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path();
+        let owner = passkey_add_account(data, "owner", Admin);
+        let target = passkey_add_account(data, "target", Admin);
+        let proof = records_for(data, &target.principal_id)[0]
+            .proof_binding_id
+            .clone();
+        let writer = test_gateway_state(data);
+        let begin = begin_passkey_add_for(&writer, &target, passkey_add_approval(data, &target))
+            .await
+            .unwrap();
+        let (headers, request) =
+            explicit_account_removal_for_test(data, &owner.host_headers, &proof);
+        let (_worker, state) = credential_fixture::gateway(data, data);
+
+        // Pause the route at its first await, immediately before the Auth write.
+        let gate = super::super::gateway::grant_answer_gate().lock().await;
+        let mut revoke = Box::pin(passkey_revoke_scoped_inner(
+            &state,
+            &headers,
+            proof,
+            serde_json::from_value(request).unwrap(),
+        ));
+        assert!(futures_util::poll!(&mut revoke).is_pending());
+        complete_passkey_add_for(&writer, &target, &begin, b"second-key")
+            .await
+            .unwrap();
+        drop(gate);
+        revoke.await.unwrap();
+        let records = records_for(data, &target.principal_id);
+        assert_eq!(records.len(), 2);
+        assert!(records.iter().all(|p| !crate::auth::active_passkey(p)));
+        let remaining = elastos_identity::IdentityManager::new(data.into())
+            .unwrap()
+            .credentials();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].credential_id, "owner");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_removal_refuses_quarantined_passkey() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path();
+        let account = passkey_add_account(data, "target", crate::auth::RuntimePrincipalRole::Admin);
+        let proof = records_for(data, &account.principal_id)[0]
+            .proof_binding_id
+            .clone();
+        crate::auth::revoke_passkey_binding(data, &proof, crate::auth::now_ts()).unwrap();
+        let path = crate::auth::auth_state_path(data).unwrap();
+        let mut auth: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        auth["principals"][0]["kind"] = json!("agent");
+        std::fs::write(path, serde_json::to_vec(&auth).unwrap()).unwrap();
+        let error = crate::auth::load_principal_for_proof_binding(data, &proof).unwrap_err();
+        assert!(
+            error.to_string().contains("quarantined agent record"),
+            "{error}"
+        );
+        let (_worker, state) = credential_fixture::gateway(data, data);
+        assert!(state
+            .credential_client()
+            .unwrap()
+            .remove_revoked(&proof)
+            .await
+            .is_err());
+        assert!(registered(&state).await);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn managed_removal_requires_the_revoked_key_and_preserves_history() {
         let root = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
@@ -6320,6 +6602,18 @@ mod tests {
         let removed = std::fs::read(&path).unwrap();
         client.remove_revoked(&proof).await.unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), removed);
+        std::fs::remove_file(&path).unwrap();
+        assert!(client.remove_revoked(&proof).await.is_err());
+        assert!(!path.exists());
+        let wrong_rp = StoredCredential {
+            rp_id: "other.example".into(),
+            ..key.clone()
+        };
+        store_test_credential(root.path(), wrong_rp.clone());
+        assert!(client.remove_revoked(&proof).await.is_err());
+        let reader = elastos_identity::IdentityManager::new(root.path().into()).unwrap();
+        assert_eq!(reader.credentials(), [wrong_rp]);
+        std::fs::write(&path, &removed).unwrap();
         let replacement = StoredCredential {
             public_key: "different".into(),
             ..key

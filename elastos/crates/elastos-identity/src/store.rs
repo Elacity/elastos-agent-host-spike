@@ -77,6 +77,8 @@ pub struct IdentityStore {
     loaded_digest: Option<[u8; 32]>,
     #[cfg(test)]
     save_fault: Option<files::SaveFault>,
+    #[cfg(test)]
+    pub(crate) before_remove: Option<fn(&Path)>,
 }
 
 /// Multicodec prefix for Ed25519 public keys.
@@ -617,6 +619,8 @@ impl IdentityStore {
             loaded_digest: None,
             #[cfg(test)]
             save_fault: None,
+            #[cfg(test)]
+            before_remove: None,
         })
     }
 
@@ -703,6 +707,38 @@ impl IdentityStore {
         )?;
         self.loaded_digest = Some(Sha256::digest(&encrypted).into());
         Ok(())
+    }
+
+    pub(crate) fn removal_generation(&self) -> Option<u64> {
+        self.data.as_ref().map(|data| data.removal_generation)
+    }
+
+    /// One identity lock covers the authoritative read, binding check and write.
+    pub(crate) fn remove_revoked(
+        &mut self,
+        id: &str,
+        rp_id: &str,
+        public_key: &str,
+    ) -> anyhow::Result<()> {
+        let files = self.files()?;
+        self.reload_locked(&files)?;
+        let Some(data) = &self.data else {
+            anyhow::bail!("credential history missing");
+        };
+        let Some(key) = data.credentials.iter().find(|key| key.credential_id == id) else {
+            // A previous replacement may have completed before its directory sync.
+            return files.sync();
+        };
+        anyhow::ensure!(
+            key.rp_id == rp_id && key.public_key == public_key,
+            "revoked credential binding changed"
+        );
+        self.remove_credential(id);
+        let result = self.save_locked(&files);
+        if result.is_err() {
+            let _ = self.reload_locked(&files);
+        }
+        result
     }
 
     /// Reconcile only a first-owner candidate bound by Runtime's durable owner.
@@ -862,6 +898,10 @@ impl IdentityStore {
 
     /// Remove a passkey credential by ID.
     pub fn remove_credential(&mut self, credential_id: &str) -> bool {
+        #[cfg(test)]
+        if let Some(probe) = self.before_remove.take() {
+            probe(&self.path);
+        }
         let Some(ref mut data) = self.data else {
             return false;
         };
