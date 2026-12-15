@@ -364,6 +364,7 @@ jobs:
             cat scripts/build/build-llama-server-bundle.sh
             cat scripts/verify-linux-engine.py
             printf '\n%s\n%s\n' "$BUILD_CONTAINER_IMAGE" "$ENGINE_BUILD_TOOLS"
+            sha256sum /var/cache/apt/ci-packages
           } | sha256sum | cut -d ' ' -f 1)
           echo "cache-key=develop-llama-amd64-${recipe_hash}" >> "$GITHUB_OUTPUT"
       - name: restore pinned AMD64 engine
@@ -383,8 +384,10 @@ jobs:
       - name: verify accepted AMD64 engine archive
         run: |
           bash scripts/build/build-llama-server-bundle.sh --platform linux-amd64 --verify-archive "$RUNNER_TEMP/llama-amd64-bundle"
-          archive="$RUNNER_TEMP/llama-amd64-bundle/llama-b10516-bin-ubuntu22.04-amd64-cpu.tar.gz"
-          binary_sha=$(tar -xOf "$archive" llama-b10516/llama-server | sha256sum)
+          archives=("$RUNNER_TEMP"/llama-amd64-bundle/llama-*-bin-*-amd64-cpu.tar.gz)
+          [[ ${#archives[@]} == 1 && -f ${archives[0]} ]]
+          archive_name=${archives[0]##*/}
+          binary_sha=$(tar -xOf "${archives[0]}" "${archive_name%%-bin-*}/llama-server" | sha256sum)
           gcc_version=$(gcc --version)
           gxx_version=$(g++ --version)
           ld_version=$(ld --version)
@@ -392,6 +395,7 @@ jobs:
           binutils_version=$(dpkg-query -W -f='${Version}' binutils)
           cmake_package=$(dpkg-query -W -f='${Version}' cmake)
           printf 'llama-server sha256: %s\n' "${binary_sha%% *}"
+          printf 'Toolchain (this job):\n'
           printf 'gcc: %s\n' "${gcc_version%%$'\n'*}"
           printf 'g++: %s\n' "${gxx_version%%$'\n'*}"
           printf 'binutils: %s\n' "$binutils_version"
