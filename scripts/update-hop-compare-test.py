@@ -3124,6 +3124,7 @@ class CliFixtureTests(unittest.TestCase):
         data["localhost_file_sha256_matches"] = True
         return {"schema": "elastos.update-hop.result/v1", "status": "passed", "platform": "x86_64-linux",
                 "old": {"version": pinned}, "new": {"version": new},
+                "candidate_support": ["bin/wallet-provider", "capsules/library/browser/index.html"],
                 "previous_release": {"version": pinned},
                 "paths": {"m1-install": {"checks": {**refusals, "initial-home": {
                     "user_data_zero_loss": data,
@@ -3184,7 +3185,8 @@ class CliFixtureTests(unittest.TestCase):
     def test_check_result_rejects_a_staged_prefix_that_is_not_an_inventory_file(self):
         result = self.hop_result()
         home = result["paths"]["m1-install"]["checks"]["initial-home"]
-        for staged in ("bin/wallet-provider-missing", "capsules/library/"):
+        for staged in ("bin/wallet-provider-missing", "capsules/library/", "capsules/library/.",
+                       "capsules/library/browser", "capsules/library/nonexistent", "capsules/library/browser/./index.html"):
             with self.subTest(staged=staged):
                 home["interruption"]["staged"] = staged
                 with self.assertRaisesRegex(ValueError, "support staging"):
@@ -3192,6 +3194,9 @@ class CliFixtureTests(unittest.TestCase):
         for staged in ("bin/wallet-provider", "capsules/library/browser/index.html"):
             home["interruption"]["staged"] = staged
             self.assertEqual(observer.cli_check_result(result, "x86_64-linux")["status"], "passed")
+            with patch.dict(result, candidate_support=[name for name in result["candidate_support"] if name != staged]), \
+                    self.assertRaisesRegex(ValueError, "support staging"):
+                observer.cli_check_result(result, "x86_64-linux")
 
     def test_v202_controller_can_stage_candidate_provider_metadata(self):
         root, manifest = self.assert_generated_signed_fixture(target_version="3.0.0")
@@ -3252,10 +3257,20 @@ async function checkSystemRecoveryExport(_, frame, user, bind) {
   const bundle = {...expected, schema: "elastos.full-recovery-bundle/v1", included: {data_kit: true, people_identity: true},
     data_kit: {...expected, schema: "elastos.recovery-kit/v1", data_key_id: "key",
       protector_id: "protector:recovery:owner", recovery_phrase: recoveryPhrase,
+      salt: "s".repeat(43), nonce: "n".repeat(16),
+      encrypted_root_descriptor: "aes-256-gcm:v1:" + "d".repeat(16) + ":" + "c".repeat(64),
       wrapped_data_key: "wrapped-key-kept-in-memory"},
     people_identity: {schema: "elastos.people.recovery-identity/v1", profile_authority_bundle: {
       schema: "elastos.profile-authority-bundle/v1", profile_signing_seed_hex: "a".repeat(64),
-      signed_profile: {payload: {profile_did: corrupt === "profile" && reads === 2 ? "did:key:zother" : "did:key:zowner"}}}}};
+      signed_profile: {signature: "b".repeat(128),
+        payload: {profile_did: corrupt === "profile" && reads === 2 ? "did:key:zother" : "did:key:zowner"}}}}};
+  if (rows.rollback && !rows.cutover) {
+    for (const field of ["salt", "nonce", "encrypted_root_descriptor", "signature"]) {
+      const owner = field === "signature" ? bundle.people_identity.profile_authority_bundle.signed_profile : bundle.data_kit;
+      if (corrupt === field) delete owner[field];
+      if (corrupt === field + "_changed") owner[field] = owner[field].slice(0, -1) + "0";
+    }
+  }
   await readRecoveryExportDownload({createReadStream: () => [Buffer.from(JSON.stringify(bundle))]}, expected, bind);
   return {download_deleted: true, virtual_step_up_checked: true};
 }
@@ -3270,7 +3285,9 @@ async function fetch(path, options) {
 }
 const failures = {profile: /authority changed/, proof_binding_id: /changed account/, principal_id: /changed account/,
   encryption: /lost protected storage/, profile_coverage: /Profile coverage/, phrase: /recovery phrase/,
-  phrase_changed: /authority changed/};
+  phrase_changed: /authority changed/, salt: /salt/, nonce: /nonce/, encrypted_root_descriptor: /root descriptor/,
+  signature: /Profile signature/, salt_changed: /authority changed at cutover/, nonce_changed: /authority changed at cutover/,
+  encrypted_root_descriptor_changed: /authority changed at cutover/, signature_changed: /authority changed at cutover/};
 for (corrupt of [null, 0, 2, 3, 4, 5, ...Object.keys(failures)]) {
   const retry = corrupt !== null;
   process.env.HOME_VIRTUAL_AUTH_UPDATE_ROLLBACK = retry ? "1" : "0";

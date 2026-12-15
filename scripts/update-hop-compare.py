@@ -4140,6 +4140,7 @@ def cli_run(config, output, local_rehearsal=None):
     if "previous" in manifest:
         pin = cli_previous_pin()
         result["target_version"] = manifest["new"]["version"]
+        result["candidate_support"] = sorted(cli_setup_files(manifest))
         result["previous_release"] = {"version": pin["version"], "release_cid": pin["release_cid"], "release_sha256": pin["release_sha256"]}
     holder = output / "homes/holder"
     holder.mkdir(mode=0o700, parents=True)
@@ -4459,15 +4460,11 @@ def cli_run(config, output, local_rehearsal=None):
     return run_exit(result, result["status"] == "passed")
 
 
-def cli_staged_inventory_file(path):
-    """One downloaded candidate support file.
-
-    Native support matches an exact bin name. A capsule file sits strictly
-    inside its inventoried directory. A shared prefix is not that file.
-    """
-    if type(path) is not str or not path or path.endswith("/"):
+def cli_staged_inventory_file(path, inventory):
+    """Match the same candidate file names used by cli_interrupt_update."""
+    if type(path) is not str or not isinstance(inventory, list) or path not in inventory:
         return False
-    if any(part in ("", ".", "..") for part in Path(path).parts):
+    if any(part in ("", ".", "..") for part in path.split("/")):
         return False
     for entry in CLI_RELEASE_SUPPORT:
         if entry.endswith("/"):
@@ -4513,7 +4510,8 @@ def cli_check_result(result, platform):
     stages, next_version = home["system"]["stages"], cli_advance_version(target)
     interruption = home.get("interruption", {})
     need(interruption.get("phase") in ("downloading", "verifying") and interruption.get("cleaned") is True
-         and cli_staged_inventory_file(interruption.get("staged")), "missing support staging and recovery proof")
+         and cli_staged_inventory_file(interruption.get("staged"), result.get("candidate_support")),
+         "missing support staging and recovery proof")
     retry = stages.get("retry-offer", {})
     need(retry.get("current_version") == previous["version"] and retry.get("new_version") == target,
          "the recovered Home did not offer the same upgrade")

@@ -4524,7 +4524,7 @@ async function checkSystemUpdate(page, passkey) {
     const system = await openDesktopAppWindow(page, "system");
     const kit = await checkSystemRecoveryExport(page, system, passkey, (currentRoot, material) => {
       if (initial) [root, binding] = [currentRoot, material];
-      // `binding` keeps the original phrase, wrapped key and protector in memory.
+      // Only this in-memory binding holds the original recovery material.
       recovery_binding_matches = currentRoot.startsWith("localhost://Users/") && currentRoot === root
         && sameRecoveryMaterial(binding, material);
       assert(recovery_binding_matches, `Recovery Kit authority changed at ${name}`);
@@ -4610,7 +4610,11 @@ function sameRecoveryMaterial(kept, material) {
   return material.data_key_id === kept.data_key_id
     && material.profile_did === kept.profile_did
     && material.profile_signing_seed_hex === kept.profile_signing_seed_hex
+    && material.profile_signature === kept.profile_signature
     && material.recovery_phrase === kept.recovery_phrase
+    && material.salt === kept.salt
+    && material.nonce === kept.nonce
+    && material.encrypted_root_descriptor === kept.encrypted_root_descriptor
     && material.wrapped_data_key === kept.wrapped_data_key
     && material.protector_id === kept.protector_id;
 }
@@ -4651,7 +4655,19 @@ async function readRecoveryExportDownload(download, expected, checkBinding) {
     && typeof profile.signed_profile?.payload?.profile_did === "string"
     && profile.signed_profile.payload.profile_did.startsWith("did:key:z"),
   "Recovery Kit download is missing its Profile authority");
+  const signature = profile.signed_profile.signature;
+  assert(typeof signature === "string" && /^[0-9a-f]{128}$/.test(signature),
+    "Recovery Kit download has an invalid Profile signature");
   const dataKit = bundle.data_kit;
+  const { salt, nonce, encrypted_root_descriptor } = dataKit;
+  // The kit encodes a 32-byte salt and 12-byte nonces as unpadded base64url.
+  assert(typeof salt === "string" && /^[A-Za-z0-9_-]{43}$/.test(salt),
+    "Recovery Kit download has an invalid salt");
+  assert(typeof nonce === "string" && /^[A-Za-z0-9_-]{16}$/.test(nonce),
+    "Recovery Kit download has an invalid nonce");
+  assert(typeof encrypted_root_descriptor === "string"
+    && /^aes-256-gcm:v1:[A-Za-z0-9_-]{16}:[A-Za-z0-9_-]+$/.test(encrypted_root_descriptor),
+  "Recovery Kit download has an invalid encrypted root descriptor");
   const recoveryPhrase = dataKit?.recovery_phrase;
   const wrappedDataKey = dataKit?.wrapped_data_key;
   const protectorId = dataKit?.protector_id;
@@ -4668,13 +4684,14 @@ async function readRecoveryExportDownload(download, expected, checkBinding) {
       data_key_id: key,
       profile_did: profile.signed_profile.payload.profile_did,
       profile_signing_seed_hex: profile.profile_signing_seed_hex,
+      profile_signature: signature,
       recovery_phrase: recoveryPhrase,
+      salt, nonce, encrypted_root_descriptor,
       wrapped_data_key: wrappedDataKey,
       protector_id: protectorId,
     });
   }
-  // The phrase, wrapped key and protector stay in the caller's memory. This
-  // result, and every report built from it, leaves them out.
+  // Reports receive only the size and the outcome of the checks.
   return { bytes, profile_included: true, principal_binding_checked: true };
 }
 // #endregion system-update-journey
