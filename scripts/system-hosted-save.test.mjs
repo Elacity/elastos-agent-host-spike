@@ -272,6 +272,10 @@ test("hosted key check names each known Runtime outcome and hides unknown detail
   );
   // Each Runtime response below is copied from elastos-server api/gateway_home_system_ai_provider.rs.
   const outcomes = [
+    ...["www is off.", "This host is not allowed.", "The www policy is unavailable."].map(reason => {
+      const fix = reason + " Open System > Models > Web access.";
+      return ["request failed: 400 " + fix, fix];
+    }),
     ["request failed: 400 Approve this hosted connection in Inbox, then check the key again.",
       "Approve this connection in Inbox, then check the key again."],
     ["request failed: 400 The hosted connection request was denied. Try again after the decision window.",
@@ -1196,7 +1200,7 @@ test("System startup and recovery stay ready while the background Carrier check 
     const top = {};
     const context = vm.createContext({
       hasShellAccess: () => true,
-      requestedSettingsTab: "account", initialRecoveryState: null,
+      requestedSettingsTab: "account", readQueryParam: () => "", initialRecoveryState: null,
       window: { parent: top, top }, homeClipboard: { start: () => false },
       refreshSystemSummary: async () => {
         calls.push(checking ? "summary-checking" : "summary-offline");
