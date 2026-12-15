@@ -174,14 +174,14 @@ pub fn set_policy(
     enabled: bool,
     allowed_hosts: Option<Vec<String>>,
 ) -> anyhow::Result<()> {
-    set_policy_if(home, enabled, allowed_hosts, || true).map(|_| ())
+    set_policy_if(home, enabled, allowed_hosts, || Ok(true)).map(|_| ())
 }
 
 pub(crate) fn set_policy_if(
     home: &Path,
     enabled: bool,
     allowed_hosts: Option<Vec<String>>,
-    approve: impl FnOnce() -> bool,
+    approve: impl FnOnce() -> anyhow::Result<bool>,
 ) -> anyhow::Result<Option<Policy>> {
     static LOCKS: crate::auth_state_files::HomeMutexes = std::sync::OnceLock::new();
     let _guard = crate::auth_state_files::home_mutex(&LOCKS, home)
@@ -193,7 +193,7 @@ pub(crate) fn set_policy_if(
         allowed_hosts,
     };
     policy.normalize().context(InvalidPolicy)?;
-    if !approve() {
+    if !approve()? {
         return Ok(None);
     }
     let dir = home.join("carrier");
@@ -305,6 +305,17 @@ mod tests {
             panic!("invalid hosts must be rejected before approval")
         });
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn refused_approval_leaves_the_policy_unwritten() {
+        let home = tempfile::tempdir().unwrap();
+        let policy = set_policy_if(home.path(), true, Some(vec!["example.org".into()]), || {
+            Ok(false)
+        })
+        .unwrap();
+        assert!(policy.is_none());
+        assert!(!home.path().join("carrier").join(FILE).exists());
     }
 
     #[test]

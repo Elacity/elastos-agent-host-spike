@@ -45,11 +45,18 @@ pub(super) async fn save(
     set_policy_if(home, change.enabled, change.allowed_hosts, || {
         let Ok(launch) = require_home_launch_token_binding(home, &headers, &[SYSTEM_CAPSULE_ID])
         else {
-            return false;
+            return Ok(false);
         };
-        owner(home, &headers).is_ok()
-            && consume_passkey_step_up_token(home, proof, &launch, 180, "system.www.set", &intent)
-                .is_ok()
+        if owner(home, &headers).is_err() {
+            return Ok(false);
+        }
+        match consume_passkey_step_up_token(home, proof, &launch, 180, "system.www.set", &intent) {
+            Ok(()) => Ok(true),
+            // A passkey refusal stays a 403. Only a failure reading or writing
+            // Home records is a storage problem the owner must hear about.
+            Err(error) if error.root_cause().is::<std::io::Error>() => Err(error),
+            Err(_) => Ok(false),
+        }
     })
     .map_err(|error| {
         if error.is::<InvalidPolicy>() {

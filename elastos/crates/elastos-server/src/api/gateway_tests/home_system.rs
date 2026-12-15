@@ -20509,3 +20509,64 @@ async fn carrier_www_full_host_list_round_trip() -> anyhow::Result<()> {
     assert_eq!(saved["allowed_hosts"], json!(hosts));
     Ok(())
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn carrier_www_change_refuses_a_non_owner_with_a_valid_step_up_token() -> anyhow::Result<()> {
+    const PATH: &str = "/api/apps/system/www-policy";
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let app = gateway_router(test_state(home));
+    let _owner = passkey_authority(home);
+    let guest = passkey_authority_with_name_role(
+        home,
+        Some("Guest"),
+        crate::auth::RuntimePrincipalRole::Guest,
+    );
+    let intent = json!({"enabled":false,"allowed_hosts":null});
+    let mut body = intent.clone();
+    body["step_up_token"] = json!(step_up_token_for_app_context(
+        home,
+        "system",
+        &guest.system_token,
+        "system.www.set",
+        &intent
+    ));
+    let (status, _) = ai_provider_raw(&app, "POST", PATH, &guest.system_token, Some(body)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(!home.join("carrier/www-policy.json").exists());
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn carrier_www_save_reports_a_storage_failure_during_approval() -> anyhow::Result<()> {
+    const PATH: &str = "/api/apps/system/www-policy";
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let app = gateway_router(test_state(home));
+    let owner = passkey_authority(home);
+    let token = &owner.system_token;
+    let intent = json!({"enabled":false,"allowed_hosts":null});
+    let mut body = intent.clone();
+    body["step_up_token"] = json!(step_up_token_for_app_context(
+        home,
+        "system",
+        token,
+        "system.www.set",
+        &intent
+    ));
+    use std::os::unix::fs::PermissionsExt;
+    let auth_root = crate::auth::auth_state_path(home)?
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    std::fs::set_permissions(&auth_root, std::fs::Permissions::from_mode(0o500))?;
+    let status = ai_provider_raw(&app, "POST", PATH, token, Some(body))
+        .await
+        .0;
+    std::fs::set_permissions(&auth_root, std::fs::Permissions::from_mode(0o700))?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!home.join("carrier/www-policy.json").exists());
+    Ok(())
+}
