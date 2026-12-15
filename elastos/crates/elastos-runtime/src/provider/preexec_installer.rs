@@ -671,6 +671,35 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn www_chain_install_refuses_inherited_descriptor_collisions() {
+        let data = tempfile::tempdir().unwrap();
+        let (prepared, _) = chain_prepared(data.path());
+        let report = std::fs::File::options()
+            .write(true)
+            .open("/dev/null")
+            .unwrap();
+        let binary = std::fs::File::open(data.path().join("helper-provider")).unwrap();
+        let keep = report.as_raw_fd();
+        let executable = binary.as_raw_fd();
+        assert!(keep >= 3 && executable >= 3);
+
+        // Run even the refusal paths in a child. A missing guard would close other fds.
+        for inherit_fd in [2, keep, executable, prepared.fds[0]] {
+            let pid = unsafe { libc::fork() };
+            assert!(pid >= 0);
+            if pid == 0 {
+                let result = unsafe { install(&prepared, keep, executable, inherit_fd) };
+                let refused = matches!(result, Err(Failure(Step::CloseRange, libc::EINVAL)));
+                unsafe { libc::_exit(i32::from(!refused)) };
+            }
+            let mut status = 0;
+            assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+            assert_eq!(status, 0, "expected EINVAL for inherited fd {inherit_fd}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn a_root_swapped_for_a_symlink_between_render_and_install_is_refused_by_the_installer() {
         assert_eq!(
             root_pin::DIRECTORY_OPEN_FLAGS,

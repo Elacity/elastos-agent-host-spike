@@ -2122,6 +2122,54 @@ mod tests {
     }
 
     #[test]
+    fn www_chain_refuses_standard_and_non_cloexec_descriptors() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+        use std::process::{Command, Stdio};
+
+        // Give only this subprocess a socket on stdin, which start_path_allow consumes.
+        const CHILD: &str = "WWW_CHAIN_STDIN_PROBE";
+        if std::env::var_os(CHILD).is_none() {
+            let (_peer, client) = UnixStream::pair().unwrap();
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD, "1")
+                .stdin(Stdio::from(OwnedFd::from(client)))
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join("fixture");
+        std::fs::write(&bin, b"unused").unwrap();
+        let exe = super::super::CheckedExecutable::for_test(&bin);
+        let (_peer, client) = UnixStream::pair().unwrap();
+        assert!(client.as_raw_fd() >= 3);
+        // Each descriptor violates exactly one condition.
+        let stdin = unsafe { OwnedFd::from_raw_fd(libc::STDIN_FILENO) };
+        for (fd, flags) in [(client.into(), 0), (stdin, libc::FD_CLOEXEC)] {
+            assert_eq!(
+                unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, flags) },
+                0
+            );
+            let result = super::start_path_allow(
+                admit_path_allow("chain-provider", &committed_authority("chain")).unwrap(),
+                &exe,
+                exe.verify_at_spawn().unwrap(),
+                temp.path(),
+                stdio(),
+                Some(fd),
+            );
+            assert_eq!(
+                result.err().as_deref(),
+                Some("invalid www chain descriptor")
+            );
+        }
+    }
+
+    #[test]
     fn www_chain_refused_for_other_providers_closes_the_fd() {
         use std::io::Read;
         let admission =

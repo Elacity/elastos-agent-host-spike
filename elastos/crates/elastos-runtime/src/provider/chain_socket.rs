@@ -11,7 +11,7 @@ pub(super) struct WwwChainListener {
 }
 
 fn runtime_peer(pid: libc::pid_t, expected: u32) -> bool {
-    pid > 1 && pid as u32 == expected
+    pid > 0 && pid as u32 == expected
 }
 
 impl WwwChainListener {
@@ -88,7 +88,8 @@ mod tests {
 
     #[test]
     fn www_chain_requires_a_valid_matching_pid() {
-        assert!(!runtime_peer(1, 1));
+        assert!(!runtime_peer(0, 0));
+        assert!(runtime_peer(1, 1));
         assert!(!runtime_peer(42, 43));
         assert!(runtime_peer(42, 42));
     }
@@ -108,6 +109,64 @@ mod tests {
             unsafe { libc::fcntl(client.as_raw_fd(), libc::F_GETFD) },
             libc::FD_CLOEXEC
         );
+    }
+
+    #[tokio::test]
+    async fn www_chain_skips_foreign_peers_for_at_most_eight_accepts() {
+        use std::io::Write;
+        use std::process::Stdio;
+
+        const PATH: &str = "WWW_CHAIN_QUEUE_PATH";
+        const COUNT: &str = "WWW_CHAIN_QUEUE_COUNT";
+        if let Some(path) = std::env::var_os(PATH) {
+            let count: usize = std::env::var(COUNT).unwrap().parse().unwrap();
+            let mut peers = Vec::new();
+            for _ in 0..count {
+                peers.push(UnixStream::connect(&path).await.unwrap());
+            }
+            // Signal only after every foreign connection is ahead of the Runtime.
+            std::io::stderr().write_all(b"Q").unwrap();
+            for mut peer in peers {
+                assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+            }
+            return;
+        }
+
+        for count in [1, 7, 8] {
+            let socket = WwwChainListener::bind_private().unwrap();
+            let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(PATH, &socket.path)
+                .env(COUNT, count.to_string())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let mut ready = [0];
+                child
+                    .stderr
+                    .as_mut()
+                    .unwrap()
+                    .read_exact(&mut ready)
+                    .await
+                    .unwrap();
+                assert_eq!(ready, *b"Q");
+                let result = socket.connect_verified().await;
+                if count == 8 {
+                    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+                } else {
+                    let (mut server, client) = result.unwrap();
+                    std::os::unix::net::UnixStream::from(client)
+                        .write_all(b"R")
+                        .unwrap();
+                    assert_eq!(server.read_u8().await.unwrap(), b'R');
+                }
+                assert!(child.wait().await.unwrap().success());
+            })
+            .await
+            .unwrap();
+        }
     }
 
     #[tokio::test]

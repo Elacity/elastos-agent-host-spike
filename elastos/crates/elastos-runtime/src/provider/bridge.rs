@@ -3685,21 +3685,26 @@ mod tests {
         let src = temp.path().join("probe.rs");
         let null = fs::File::open("/dev/null").unwrap();
         let fd = unsafe { libc::fcntl(null.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 64) };
-        assert!(fd >= 64);
+        assert!((64..1024).contains(&fd));
         let canary = unsafe { OwnedFd::from_raw_fd(fd) };
         fs::write(
             &src,
             r##"
 use std::{io::{Read, Write}, os::fd::FromRawFd};
-extern "C" { fn read(fd: i32, buf: *mut u8, count: usize) -> isize; }
+extern "C" { fn fcntl(fd: i32, cmd: i32, ...) -> i32; }
 fn main() {
     let mut line = String::new();
     std::io::stdin().read_line(&mut line).unwrap();
-    let mut byte = [0];
-    assert_eq!(unsafe { read(env!("CANARY").parse().unwrap(), byte.as_mut_ptr(), 1) }, -1);
-    assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(9));
     assert!(std::env::var_os("ELASTOS_DATA_DIR").is_some());
     let fd = std::env::var("ELASTOS_WWW_CHAIN_FD").unwrap().parse().unwrap();
+    let getfd = env!("F_GETFD").parse().unwrap();
+    let ebadf = env!("EBADF").parse().unwrap();
+    for other in 3..1024 {
+        if other == fd { continue; }
+        assert_eq!(unsafe { fcntl(other, getfd) }, -1, "unexpected open fd {other}");
+        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(ebadf), "fd {other}");
+    }
+    let mut byte = [0];
     let mut stream = unsafe { std::fs::File::from_raw_fd(fd) };
     let reply = r#"{"status":"ok"}"#;
     println!("{}", reply);
@@ -3713,7 +3718,8 @@ fn main() {
         )
         .unwrap();
         assert!(std::process::Command::new("rustc")
-            .env("CANARY", fd.to_string())
+            .env("F_GETFD", libc::F_GETFD.to_string())
+            .env("EBADF", libc::EBADF.to_string())
             .arg(src)
             .arg("-o")
             .arg(&bin)
