@@ -85,6 +85,9 @@ impl Provider for Reads {
     async fn send_raw(&self, r: &Value) -> Result<Value, ProviderError> {
         chain_provider_protocol::decode_request_frame(&r.to_string())
             .unwrap_or_else(|err| panic!("chain-provider rejected bridge read {r}: {err:?}"));
+        if r["op"] == "prepare_transaction" {
+            return MockChainProvider.send_raw(r).await;
+        }
         self.seen.lock().unwrap().push(r.clone());
         self.count.fetch_add(1, Ordering::SeqCst);
         assert_eq!(r["network"], "esc-mainnet");
@@ -158,21 +161,25 @@ impl Fixture {
             reads,
         }
     }
-    async fn control(&self, v: Value) -> Option<Value> {
-        let r = self
-            .home
+    async fn home_post(&self, path: &str, v: Value) -> Response {
+        self.home
             .clone()
             .oneshot(
                 test_browser_request(HOST, "http://127.0.0.1:61180")
                     .method("POST")
-                    .uri("/api/apps/home/wallet-connector/bridge")
+                    .uri(path)
                     .header("x-elastos-home-token", &self.token)
                     .header(CONTENT_TYPE, "application/json")
                     .body(Body::from(v.to_string()))
                     .unwrap(),
             )
             .await
-            .unwrap();
+            .unwrap()
+    }
+    async fn control(&self, v: Value) -> Option<Value> {
+        let r = self
+            .home_post("/api/apps/home/wallet-connector/bridge", v)
+            .await;
         if !r.status().is_success() {
             assert_eq!(r.status(), StatusCode::CONFLICT);
             return None;
@@ -215,12 +222,13 @@ impl Fixture {
         code
     }
     async fn offer(&self, chain: &str) {
+        let who = self.who.clone();
         self.state
             .browser_internet
             .bridge
             .lock()
             .await
-            .offer(self.who.clone(), "tx".into(), chain);
+            .offer(who, "tx".into(), chain, None);
     }
     async fn add(&self) -> Option<String> {
         let v = self
@@ -638,9 +646,13 @@ async fn handoff_then_unlink(pin: Option<&'static str>) {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let owner = passkey_authority(d);
+    exercise(d, owner, pin, "unlink").await;
+}
+
+async fn exercise(d: &FsPath, owner: TestPasskeyAuthority, pin: Option<&'static str>, case: &str) {
     let launch = |app| projection_launch_token_for_authority_context(d, app, &owner);
     let wallet = launch(WALLET_CAPSULE_ID);
-    let address = format!("0x{}", "11".repeat(20));
+    let address = MOCK_MANAGED_EVM_ADDRESS;
     let account = json!({"account_id":"linked","principal_id":owner.principal_id,
         "proof_binding_id":owner.proof_binding_id,"chain_namespace":"eip155:20","address":address,
         "proof_type":"siwe","connector_id":WALLET_METAMASK_CAPSULE_ID,"linked_at":now_ts()});
@@ -648,7 +660,14 @@ async fn handoff_then_unlink(pin: Option<&'static str>) {
         accounts: TokioMutex::new(vec![account]),
         ..Default::default()
     });
-    let state = wallet_chain_test_state_with_shared_wallet_provider(d, provider.clone()).await;
+    let f = Fixture::new(d, &owner).await;
+    let state = &f.state;
+    let install = async |g: &Fixture| {
+        let registry = g.state.provider_registry.as_ref().unwrap();
+        let result = registry.register_sub_provider("wallet", provider.clone());
+        result.await.unwrap();
+    };
+    install(&f).await;
     let ep = Endpoint(endpoint().0, pin);
     let app = gateway_router_with_api_url(state.clone(), ep.0.clone()).layer(Extension(ep));
     let post = async |path: &str, token: &str, origin, body: Value| {
@@ -691,8 +710,79 @@ async fn handoff_then_unlink(pin: Option<&'static str>) {
         "connector_id":WALLET_METAMASK_CAPSULE_ID,
         "connector_token":launch(WALLET_METAMASK_CAPSULE_ID)
     });
-    let result = home("handoff", connector).await;
-    assert!(result["handoff"]["transaction"].is_object());
+    let result = home("handoff", connector.clone()).await;
+    assert_eq!(result["handoff"]["transaction"].is_object(), pin.is_none());
+    let saved =
+        || transaction_effect_store_for_test(state, &owner.principal_id)["effects"][0].clone();
+    let mode = saved()["external_dispatch"]["mode"].clone();
+    assert_eq!(mode, json!(pin.is_none().then_some("wallet_rpc")));
+    if case != "unlink" {
+        drop(app);
+        let signed = mock_sign_eip155_transaction(&approval["payload"]).unwrap();
+        let hash = signed_evm_transaction_hash_for_test(&signed);
+        let mut connector = connector;
+        connector["payload_hash"] = approval["payload_hash"].clone();
+        connector["signer"] = approval["address"].clone();
+        let complete = async |g: &Fixture, tx: Option<&str>| {
+            let mut body = connector.clone();
+            body["transaction_hash"] = json!(tx);
+            body["declined"] = json!(tx.is_none());
+            let path = format!("/api/apps/home/wallet-connector/approvals/{id}/complete");
+            g.home_post(&path, body).await.status().is_success()
+        };
+        assert!(!complete(&f, Some(&hash)).await);
+        let bridge = &state.browser_internet.bridge;
+        let binding = ExternalBridgeBinding {
+            generation_digest: "ab".repeat(32),
+            extension_origin: PIN.into(),
+            bridge_origin: format!("https://{HOST}"),
+        };
+        let guard = bridge.lock().await;
+        let h = guard.handoff(&owner.principal_id).unwrap();
+        h.release(&f.state, Some(binding.clone())).await.unwrap();
+        assert!(h.release(&f.state, None).await.is_err());
+        drop(guard);
+        assert_eq!(saved()["external_dispatch"]["state"], "released");
+        let send = async || {
+            let book = bridge.lock().await;
+            let h = book.handoff(&owner.principal_id)?;
+            h.sending(&f.state, 20, &signed, &binding).await.ok()
+        };
+        let revoke = json!({"action":"revoke"});
+        if case == "decline" {
+            let (ok, sent) = tokio::join!(biased; complete(&f,None),send());
+            assert!(ok && sent.is_none());
+            return;
+        }
+        if case == "revoke_first" {
+            let (r, sent) = tokio::join!(biased; f.control(revoke), send());
+            assert!(r.is_some() && sent.is_none());
+        } else if case != "restart" {
+            let (a, b) = tokio::join!(send(), send());
+            assert_ne!(a.is_some(), b.is_some());
+            let (network, _) = a.or(b).unwrap();
+            assert!(!complete(&f, Some(&hash)).await);
+            assert!(!complete(&f, None).await);
+            if case == "forwarded" {
+                let receipt = json!({"schema":"elastos.chain.broadcast_receipt/v1",
+                "network":network,"transaction_hash":hash});
+                let book = bridge.lock().await;
+                let h = book.handoff(&owner.principal_id).unwrap();
+                h.forwarded(&f.state, &hash, &receipt).await.unwrap();
+            }
+            f.control(revoke).await.unwrap();
+            assert_eq!(saved()["external_dispatch"]["state"], case);
+        }
+        drop(f);
+        let fresh = Fixture::new(d, &owner).await;
+        install(&fresh).await;
+        fresh.register().await;
+        let wrong = format!("0x{}", "ab".repeat(32));
+        assert!(!complete(&fresh, Some(&wrong)).await);
+        assert_eq!(complete(&fresh, Some(&hash)).await, case == "forwarded");
+        assert!(!complete(&fresh, Some(&hash)).await);
+        return;
+    }
     let active = state
         .browser_internet
         .bridge
@@ -1222,4 +1312,12 @@ async fn wallet_bridge_refuses_a_symlinked_registration_directory() {
     std::os::unix::fs::symlink(dir.path().join("missing-wallet-bridge"), parent).unwrap();
     f.offer("0x14").await;
     assert!(f.add().await.is_none());
+}
+
+#[tokio::test]
+async fn home_dispatch() {
+    for case in ["decline", "revoke_first", "restart", "sending", "forwarded"] {
+        let (dir, owner) = setup();
+        exercise(dir.path(), owner, Some(PIN), case).await;
+    }
 }

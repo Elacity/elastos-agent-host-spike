@@ -175,11 +175,21 @@ struct Attempt {
     chain: String,
     pending: Option<(String, Secret)>,
     validated: bool,
+    handoff: Option<PendingHandoff>,
 }
 #[derive(Default)]
 pub(super) struct Book(BTreeMap<String, Attempt>);
 impl Book {
-    pub(super) fn offer(&mut self, context: HomeLaunchTokenContext, id: String, chain: &str) {
+    pub(super) fn handoff(&self, owner: &str) -> Option<&PendingHandoff> {
+        self.0.get(owner)?.handoff.as_ref()
+    }
+    pub(super) fn offer(
+        &mut self,
+        context: HomeLaunchTokenContext,
+        id: String,
+        chain: &str,
+        handoff: Option<PendingHandoff>,
+    ) {
         let owner = context.principal_id().into();
         let attempt = Attempt {
             context,
@@ -188,6 +198,7 @@ impl Book {
             expires: now_ts() + 120,
             pending: None,
             validated: false,
+            handoff,
         };
         self.0.insert(owner, attempt);
     }
@@ -198,6 +209,11 @@ impl Book {
     fn prune(&mut self) {
         let now = now_ts();
         self.0.retain(|_, a| a.expires > now);
+    }
+    pub(super) fn close(&mut self, owner: &str, id: &str) {
+        if self.handoff(owner).is_some_and(|h| h.id == id) {
+            self.0.remove(owner);
+        }
     }
     pub(super) fn active(&mut self, data: &FsPath, owner: &str) -> bool {
         self.prune();

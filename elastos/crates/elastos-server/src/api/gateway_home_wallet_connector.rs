@@ -67,16 +67,16 @@ pub(super) struct HomeWalletConnectorApprovalCompleteRequest {
     schema: String,
     connector_id: String,
     connector_token: String,
-    payload_hash: String,
+    pub payload_hash: String,
     #[serde(default)]
     signature: Option<String>,
     #[serde(default)]
     signature_type: Option<String>,
     #[serde(default)]
     public_key: Option<String>,
-    signer: String,
+    pub signer: String,
     #[serde(default)]
-    transaction_hash: Option<String>,
+    pub transaction_hash: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -482,15 +482,33 @@ pub(super) async fn home_wallet_connector_approval_handoff<const CHECK: bool>(
                 }
             };
             let pin = endpoint.and_then(|Extension(ep)| ep.1);
-            if let (Some(tx), Some(_)) = (&handoff.transaction, pin) {
-                bridge.offer(authority.context, request_id.clone(), &tx.chain_id);
+            let mut reply = json!(handoff);
+            if let Some(tx) = &handoff.transaction {
+                let Ok(origin) = home_browser_origin(&headers) else {
+                    return StatusCode::FORBIDDEN.into_response();
+                };
+                let chain = tx.chain_id.clone();
+                let pending = PendingHandoff {
+                    wallet: authority.wallet,
+                    id: request_id.clone(),
+                    payload_hash: handoff.payload_hash,
+                    handoff: reply.clone(),
+                    origin,
+                };
+                if pin.is_some() {
+                    reply.as_object_mut().unwrap().remove("transaction");
+                    reply["chain_id"] = json!(chain);
+                    bridge.offer(authority.context, request_id.clone(), &chain, Some(pending));
+                } else if pending.release(&state, None).await.is_err() {
+                    return StatusCode::CONFLICT.into_response();
+                }
             }
             Json(json!({
                 "schema": HOME_WALLET_CONNECTOR_RESULT_SCHEMA,
                 "action": "approval_handoff",
                 "connector_id": input.connector_id,
                 "request_id": request_id,
-                "handoff": handoff,
+                "handoff": reply,
                 "evm_chains": home_add_chain_descriptors(),
             }))
             .into_response()
@@ -535,6 +553,20 @@ pub(super) async fn home_wallet_connector_approval_complete(
         Ok(authority) => authority,
         Err(err) => return home_wallet_connector_authority_error_response(err),
     };
+    if input.connector_id == WALLET_METAMASK_CAPSULE_ID && input.transaction_hash.is_some() {
+        let Ok(origin) = home_browser_origin(&headers) else {
+            return StatusCode::FORBIDDEN.into_response();
+        };
+        let save = complete_dispatch(&state, &authority.wallet, &request_id, &origin, &input);
+        if input.declined
+            || input.signature.is_some()
+            || input.signature_type.is_some()
+            || input.public_key.is_some()
+            || save.await.is_err()
+        {
+            return StatusCode::CONFLICT.into_response();
+        }
+    }
     match complete_external_wallet_approval(
         &state,
         &authority.context,

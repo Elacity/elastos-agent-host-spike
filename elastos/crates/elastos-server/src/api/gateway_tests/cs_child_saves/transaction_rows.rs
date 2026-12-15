@@ -47,6 +47,7 @@ fn small_store(authority: &RuntimeWalletAuthority) -> RuntimeTransactionEffectSt
         network: "esc-mainnet".to_string(),
         intent: json!({"to": ADDRESS, "value": "1000"}),
         state: TransactionEffectState::Prepared,
+        external_dispatch: None,
         approval_snapshot: None,
         signed_transaction: None,
         wallet_binding: None,
