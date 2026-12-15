@@ -534,6 +534,16 @@ mod tests {
         let other = json!({"status":"ok","data":{"routes":[route(BTC,REST,NEW)]}});
         state.accept(&full, &Value::Null, &other).unwrap();
         assert_eq!(state.accepted.len(), 1);
+        let resolve = |network_id: &str, request: Value| {
+            let line = json!({"id":ID,"network_id":network_id,"source":{"kind":"network"},
+                              "index":0,"timeout_ms":15000,"request":request});
+            state
+                .parse_request_line(line.to_string().as_bytes(), &mut BTreeSet::new())
+                .map(|(_, route)| route.url)
+        };
+        let get = json!({"get":{"path":"blocks","accept":"json"}});
+        assert_eq!(resolve(BTC, get), Ok(NEW.into()));
+        assert_eq!(resolve(BASE, json!({"json_rpc":{}})), Err(Unknown));
         assert!(state.accept(&Value::Null, &Value::Null, &ok).is_none());
     }
 
