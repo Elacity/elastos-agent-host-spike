@@ -772,7 +772,7 @@ fn columns() -> Vec<TrustColumn> {
         },
         TrustColumn {
             file: "elastos-server/src/runtime.rs",
-            function: "run_signer",
+            function: "select_component",
             call: "component.load_admitted",
             class: "n/a",
             checks: "CID+DID+closure",
@@ -783,13 +783,24 @@ fn columns() -> Vec<TrustColumn> {
         },
         TrustColumn {
             file: "elastos-server/src/runtime.rs",
-            function: "run_signer",
+            function: "select_component",
             call: "provider.load",
             class: "n/a",
             checks: "none",
             trust_root: "none",
             verified_when: "never",
             evidence: ["provid", "er.load"].concat(),
+            os_path: "",
+        },
+        TrustColumn {
+            file: "elastos-server/src/worker_load_home.rs",
+            function: "load",
+            call: "ProviderBridge::spawn",
+            class: "n/a",
+            checks: "admitted rights+bound executable+OS confinement",
+            trust_root: "release-signature",
+            verified_when: "at-every-start",
+            evidence: ["ProviderBr", "idge::spawn_path_allow("].concat(),
             os_path: "",
         },
         TrustColumn {
@@ -2357,11 +2368,14 @@ fn trust_column_counts_and_chokepoint_queue() {
     // on both operating systems. Length stays 139. other, none, never, and
     // to_gate each drop by two. release-component, release-signature, and
     // at-every-start each gain two.
+    // #2207 adds one worker_load_home::load spawn row on both platforms.
+    // It brings the total to 140 and adds one each to n/a, release-signature,
+    // and at-every-start. The gate queue stays unchanged.
     assert_eq!(roots.get("caller-pinned-checksum"), Some(&2));
-    assert_eq!(columns.len(), 139);
+    assert_eq!(columns.len(), 140);
     assert_eq!(roots.get("fixed-os-tool"), Some(&6));
     assert_eq!(times.get("fixed-absolute-path"), Some(&6));
-    assert_eq!(classes.get("n/a"), Some(&66));
+    assert_eq!(classes.get("n/a"), Some(&67));
     assert_eq!(classes.get("os-tool"), Some(&9));
     assert_eq!(classes.get("other"), Some(&38));
     assert_eq!(classes.get("own-binary"), Some(&5));
@@ -2376,12 +2390,12 @@ fn trust_column_counts_and_chokepoint_queue() {
     #[cfg(not(windows))]
     {
         assert_eq!(roots.get("none"), Some(&34));
-        assert_eq!(roots.get("release-signature"), Some(&51));
+        assert_eq!(roots.get("release-signature"), Some(&52));
     }
     #[cfg(windows)]
     {
         assert_eq!(roots.get("none"), Some(&44));
-        assert_eq!(roots.get("release-signature"), Some(&41));
+        assert_eq!(roots.get("release-signature"), Some(&42));
     }
     assert_eq!(
         roots.get("release-signature or source Home dev-pinned image"),
@@ -2395,10 +2409,10 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     assert_eq!(roots.get("running-runtime-sha256"), None);
     #[cfg(not(windows))]
-    assert_eq!(times.get("at-every-start"), Some(&79));
+    assert_eq!(times.get("at-every-start"), Some(&80));
     #[cfg(windows)]
     {
-        assert_eq!(times.get("at-every-start"), Some(&69));
+        assert_eq!(times.get("at-every-start"), Some(&70));
         assert_eq!(times.get(own_command_verified_when()), Some(&3));
         assert_eq!(times.get(managed_runtime_verified_when()), Some(&2));
         assert_eq!(times.get(update_runtime_verified_when()), Some(&5));

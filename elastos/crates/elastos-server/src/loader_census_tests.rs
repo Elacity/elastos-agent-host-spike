@@ -646,7 +646,7 @@ fn rows() -> Vec<Row> {
         ),
         row(
             "elastos-server/src/runtime.rs",
-            "run_signer",
+            "select_component",
             "component.load_admitted",
             "WASM component; folder closure is the root, requires refused",
             "CID+DID+closure",
@@ -655,10 +655,19 @@ fn rows() -> Vec<Row> {
         ),
         row(
             "elastos-server/src/runtime.rs",
-            "run_signer",
+            "select_component",
             "provider.load",
             "capsule compute",
             "none",
+            "P2-8",
+            1,
+        ),
+        row(
+            "elastos-server/src/worker_load_home.rs",
+            "load",
+            "ProviderBridge::spawn",
+            "installed component worker",
+            "admitted rights+bound executable+OS confinement",
             "P2-8",
             1,
         ),
@@ -1789,7 +1798,7 @@ struct Bind {
 /// Every bound row and the needle its code must still hold. A function name
 /// of `""` is the whole file, which is how the Windows walk is bound. The
 /// bound set is the install and launch paths this slice's checks cover:
-/// closure starts that admit a pin, `run_signer`'s folder walk plus its
+/// closure starts that admit a pin, `select_component`'s folder walk plus its
 /// signature and slot-accept checks, the stage walk, and the Windows walk.
 fn binds() -> Vec<Bind> {
     let mut binds = vec![Bind {
@@ -1799,7 +1808,7 @@ fn binds() -> Vec<Bind> {
         needle: "admit_pinned_closure(".to_owned(),
     }];
     for row in rows() {
-        if row.checks == "CID+DID+closure" && row.function != "run_signer" {
+        if row.checks == "CID+DID+closure" && row.function != "select_component" {
             let agent_host = ["verify_agent_host"];
             let release_artifact = [
                 "ensure_home_target_package",
@@ -1927,7 +1936,7 @@ fn binds() -> Vec<Bind> {
     ] {
         binds.push(Bind {
             file: "elastos-server/src/runtime.rs",
-            function: "run_signer",
+            function: "select_component",
             call: String::new(),
             needle: needle.to_string(),
         });
@@ -2047,7 +2056,7 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
     assert_eq!(
         rows()
             .iter()
-            .filter(|row| row.function == "run_signer" && row.checks == "CID+DID+closure")
+            .filter(|row| row.function == "select_component" && row.checks == "CID+DID+closure")
             .count(),
         1
     );
@@ -2073,15 +2082,16 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
     for bind in &binds {
         check_bind(&index, sources, bind);
     }
-    let signer = choose(&index, "run_signer", "elastos-server/src/runtime.rs").expect("run_signer");
+    let selector = choose(&index, "select_component", "elastos-server/src/runtime.rs")
+        .expect("select_component");
     assert!(
-        !signer.contains("admit_closure_member("),
-        "run_signer now admits a pinned member; bind the row to that call"
+        !selector.contains("admit_closure_member("),
+        "select_component now admits a pinned member; bind the row to that call"
     );
 }
 
 /// The closure rows reach the one pinned walk, and the stage row reaches the
-/// report, the empty-folder name, and the signature check. `run_signer`
+/// report, the empty-folder name, and the signature check. `select_component`
 /// walks the folder, checks the publisher DID, accepts the slot, and names
 /// the loose requirement; it does not admit a pin.
 #[test]

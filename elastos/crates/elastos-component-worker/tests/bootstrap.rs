@@ -196,6 +196,36 @@ async fn read_loaded(output: &mut (impl tokio::io::AsyncRead + Unpin)) -> serde_
     .unwrap()
 }
 
+#[test]
+fn linux_stdin_passes_only_nonblock_to_the_kernel() {
+    // F_GETFL cannot tell us which flags libc added before the kernel saw
+    // F_SETFL. Pin the raw call even on hosts where libc leaves flags alone.
+    let setup = include_str!("../src/load.rs")
+        .split_once("fn set_stdin_nonblocking()")
+        .expect("worker stdin setup")
+        .1
+        .split_once("\n}")
+        .unwrap()
+        .0;
+    let (_, call) = setup.split_once("libc::syscall(").expect("raw Linux fcntl");
+    let (args, _) = call.split_once(')').unwrap();
+    assert_eq!(
+        args.trim()
+            .trim_end_matches(',')
+            .split(',')
+            .map(str::trim)
+            .collect::<Vec<_>>(),
+        [
+            "libc::SYS_fcntl",
+            "libc::STDIN_FILENO as libc::c_long",
+            "libc::F_SETFL as libc::c_long",
+            "libc::O_NONBLOCK as libc::c_long",
+        ]
+    );
+    #[cfg(target_os = "linux")]
+    assert_eq!(libc::O_NONBLOCK as libc::c_long, 0x800);
+}
+
 #[tokio::test]
 async fn checked_worker_exchanges_load_through_the_confined_pipe() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
