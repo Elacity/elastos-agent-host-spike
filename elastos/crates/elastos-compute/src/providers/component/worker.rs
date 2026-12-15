@@ -193,7 +193,7 @@ pub fn run_v2_guest(
         #[cfg(test)]
         delivered_ticks: None,
         #[cfg(feature = "test-fixtures")]
-        observed_presses: None,
+        observed_inputs: None,
     };
     let cancel = control.cancel_requested.clone();
     let deadline = control.stop_deadline_elapsed.clone();
