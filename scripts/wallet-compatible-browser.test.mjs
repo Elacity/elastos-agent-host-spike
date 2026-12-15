@@ -36,7 +36,8 @@ async function hostWithProviders(announcements) {
   const context = vm.createContext({
     window, Event, Set, Map, WeakSet, Number, Object, TextEncoder, crypto, setTimeout, clearTimeout,
   });
-  context.fetchJson = async () => { throw new Error('network'); };
+  context.fetchJson = async url => url.endsWith('/approvals/pending/check')
+    ? {intent: 'browser_personal_sign'} : Promise.reject(new Error('network'));
   const module = new vm.SourceTextModule(source, { context });
   await module.link(async () => {
     const dependency = new vm.SyntheticModule(['fetchJson'], function () {

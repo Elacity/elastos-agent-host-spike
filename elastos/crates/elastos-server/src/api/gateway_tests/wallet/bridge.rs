@@ -106,6 +106,11 @@ impl Provider for Reads {
         self.count.fetch_add(1, Ordering::SeqCst);
         assert_eq!(r["network"], "esc-mainnet");
         let op = r["op"].as_str().unwrap();
+        if op == "broadcast_transaction" {
+            self.started.notify_one();
+            self.resume.notified().await;
+            return MockChainProvider.send_raw(r).await;
+        }
         if op == "code" && r["address"] == "invalid" {
             return Ok(
                 json!({"status":"error","code":"invalid_address","message":"Invalid address"}),
@@ -176,10 +181,20 @@ impl Fixture {
         }
     }
     async fn home_post(&self, path: &str, v: Value) -> Response {
+        self.home_post_from(HOST, "http://127.0.0.1:61180", path, v)
+            .await
+    }
+    async fn home_post_from(
+        &self,
+        host: &'static str,
+        origin: &'static str,
+        path: &str,
+        v: Value,
+    ) -> Response {
         self.home
             .clone()
             .oneshot(
-                test_browser_request(HOST, "http://127.0.0.1:61180")
+                test_browser_request(host, origin)
                     .method("POST")
                     .uri(path)
                     .header("x-elastos-home-token", &self.token)
@@ -713,6 +728,11 @@ async fn exercise(d: &FsPath, owner: TestPasskeyAuthority, pin: Option<&'static 
         accounts: TokioMutex::new(vec![account]),
         ..Default::default()
     });
+    let added = matches!(case, "forwarded" | "failed_add" | "finish");
+    let mut url = String::new();
+    if pin.is_some() && !added && !matches!(case, "unlink" | "overlap" | "cause") {
+        url = Fixture::new(d, &owner).await.register().await;
+    }
     let f = Fixture::new(d, &owner).await;
     let state = &f.state;
     let install = async |g: &Fixture| {
@@ -721,7 +741,14 @@ async fn exercise(d: &FsPath, owner: TestPasskeyAuthority, pin: Option<&'static 
         result.await.unwrap();
     };
     install(&f).await;
-    let ep = Endpoint(endpoint().0, pin);
+    let ep = Endpoint(
+        if case == "wrong_origin" {
+            "http://localhost:61180".into()
+        } else {
+            endpoint().0
+        },
+        pin,
+    );
     let app = gateway_router_with_api_url(state.clone(), ep.0.clone()).layer(Extension(ep));
     let post = async |path: &str, token: &str, origin, body: Value| {
         let req = test_browser_request(HOST, origin)
@@ -739,9 +766,7 @@ async fn exercise(d: &FsPath, owner: TestPasskeyAuthority, pin: Option<&'static 
     let tx =
         json!({"from":address, "to":format!("0x{}", "22".repeat(20)), "value":"0x1", "data":"0x"});
     let browser = launch(BROWSER_CAPSULE_ID);
-    if case == "purchase_poll" {
-        poll_purchase(state, &owner).await;
-    } else {
+    let request_tx = async || {
         post(
             "/api/apps/browser/wallet/request-transaction",
             &browser,
@@ -752,7 +777,12 @@ async fn exercise(d: &FsPath, owner: TestPasskeyAuthority, pin: Option<&'static 
                 "page_url":"https://shop.example/", "origin":"https://shop.example"
             }),
         )
-        .await;
+        .await
+    };
+    if case == "purchase_poll" {
+        poll_purchase(state, &owner).await;
+    } else {
+        request_tx().await;
     }
     let approval = provider.approvals.lock().await[0].clone();
     let id = approval["request_id"].as_str().unwrap();
@@ -781,12 +811,39 @@ async fn exercise(d: &FsPath, owner: TestPasskeyAuthority, pin: Option<&'static 
         assert_eq!(provider.approvals.lock().await[0]["status"], "pending");
         f.control(json!({"action":"revoke"})).await.unwrap();
     }
-    let result = home(id, "handoff", handoff_input.clone()).await;
+    let handoff_path = format!("/api/apps/home/wallet-connector/approvals/{id}/handoff");
+    if case == "wrong_origin" {
+        let r = f
+            .home_post_from(
+                "[::1]:61180",
+                "http://[::1]:61180",
+                &handoff_path,
+                handoff_input.clone(),
+            )
+            .await;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        assert_eq!(provider.approvals.lock().await[0]["status"], "pending");
+        // The original confirmation still works from the IPv4 alias.
+    }
+    let alias_post = async |path: &str, body| {
+        f.home_post_from("localhost:61180", "http://localhost:61180", path, body)
+            .await
+    };
+    let result = if case == "alias" {
+        let r = alias_post(&handoff_path, handoff_input.clone()).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 8192).await.unwrap()).unwrap()
+    } else {
+        home(id, "handoff", handoff_input.clone()).await
+    };
     assert_eq!(result["handoff"]["transaction"].is_object(), pin.is_none());
     let saved =
         || transaction_effect_store_for_test(state, &owner.principal_id)["effects"][0].clone();
     let mode = saved()["external_dispatch"]["mode"].clone();
     assert_eq!(mode, json!(pin.is_none().then_some("wallet_rpc")));
+    if case == "wrong_origin" {
+        return;
+    }
     if case != "unlink" {
         let signed = mock_sign_eip155_transaction(&approval["payload"]).unwrap();
         let hash = signed_evm_transaction_hash_for_test(&signed);
@@ -938,7 +995,6 @@ async fn exercise(d: &FsPath, owner: TestPasskeyAuthority, pin: Option<&'static 
             assert_eq!(reply["request_id"], next_id);
             return;
         }
-        drop(app);
         if case == "cause" {
             let mut body = connector.clone();
             body["transaction_hash"] = json!(hash);
@@ -949,7 +1005,7 @@ async fn exercise(d: &FsPath, owner: TestPasskeyAuthority, pin: Option<&'static 
             assert!(std::str::from_utf8(&bytes).unwrap().contains("transaction"));
             return;
         }
-        if case == "finish" || case == "overlap" {
+        if added || case == "overlap" {
             if case == "overlap" {
                 f.offer("0x2105").await;
             } else {
@@ -963,34 +1019,176 @@ async fn exercise(d: &FsPath, owner: TestPasskeyAuthority, pin: Option<&'static 
                     .strip_prefix(&format!("https://{HOST}"))
                     .unwrap();
                 assert_eq!(f.read(path, "eth_chainId").await, Some(json!("0x14")));
-                f.control(json!({"action":"finish","id":id,"added":true}))
-                    .await
-                    .unwrap();
-                assert!(f.read(path, "eth_blockNumber").await.is_some());
+                url = path.into();
+                let ok = case != "failed_add";
+                let finish = json!({"action":"finish","id":id,"added":ok});
+                assert_eq!(f.control(finish).await.is_some(), ok);
+                if case == "finish" {
+                    assert!(f.read(path, "eth_blockNumber").await.is_some());
+                }
             }
+        }
+        if matches!(case, "finish" | "overlap") {
             let book = state.browser_internet.bridge.lock().await;
             assert_eq!(book.handoff(&owner.principal_id).unwrap().id, id);
             return;
         }
         assert!(!complete(&f, Some(&hash)).await);
-        let bridge = &state.browser_internet.bridge;
-        let binding = ExternalBridgeBinding {
-            generation_digest: "ab".repeat(32),
-            extension_origin: PIN.into(),
-            bridge_origin: format!("https://{HOST}"),
-        };
-        let guard = bridge.lock().await;
-        let h = guard.handoff(&owner.principal_id).unwrap();
-        h.release(&f.state, Some(binding.clone())).await.unwrap();
-        assert!(h.release(&f.state, None).await.is_err());
-        drop(guard);
-        assert_eq!(saved()["external_dispatch"]["state"], "released");
-        let send = async || {
-            let book = bridge.lock().await;
-            let h = book.handoff(&owner.principal_id)?;
-            h.sending(&f.state, 20, &signed, &binding).await.ok()
-        };
+        let control =
+            |action| json!({"action":action,"id":id,"payload_hash":approval["payload_hash"]});
         let revoke = json!({"action":"revoke"});
+        let generation = hex::encode(Sha256::digest(url.rsplit('/').next().unwrap()));
+        let mut release = control("release");
+        release["mode"] = json!("wallet_rpc");
+        let post_raw = async |raw: &str| {
+            let rpc = call("eth_sendRawTransaction", json!([raw]));
+            f.post(&url, PIN, HOST, rpc).await
+        };
+        let send = async || post_raw(&signed).await;
+        if case == "cancel" {
+            f.control(control("cancel")).await.unwrap();
+            assert!(!state
+                .browser_internet
+                .bridge
+                .lock()
+                .await
+                .busy(&owner.principal_id));
+        }
+        if matches!(case, "cancel" | "failed_add") {
+            assert_eq!(provider.approvals.lock().await[0]["status"], "rejected");
+            assert!(f.control(release).await.is_none());
+            return;
+        }
+        let internet = d.join("browser-internet.json");
+        if case == "wallet" {
+            let mut invalid = release.clone();
+            invalid["generation"] = json!(generation);
+            assert!(f.control(invalid).await.is_none());
+            fs::rename(&internet, d.join("off")).unwrap();
+            fs::remove_file(d.join("wallet-bridge-tls/cert/leaf.key")).unwrap();
+            assert!(f.control(release).await.unwrap()["transaction"].is_object());
+            fs::rename(d.join("off"), internet).unwrap();
+            assert!(send().await.is_none());
+            f.control(revoke).await.unwrap();
+            assert!(complete(&f, Some(&hash)).await);
+            return;
+        }
+        if added {
+            assert!(f.control(release.clone()).await.is_none());
+        } else {
+            assert_eq!(result["handoff"]["generation"], generation);
+            assert!(!result.to_string().contains(&url));
+        }
+        release["mode"] = json!("bridge");
+        release["generation"] = json!("00".repeat(32));
+        assert!(f.control(release.clone()).await.is_none());
+        release["generation"] = json!(generation);
+        if case == "alias" {
+            assert!(f.control(release.clone()).await.is_none());
+            let r = alias_post("/api/apps/home/wallet-connector/bridge", release).await;
+            assert_eq!(r.status(), StatusCode::OK);
+            let dispatch = &saved()["external_dispatch"];
+            assert_eq!(dispatch["home_origin"], "http://localhost:61180");
+            assert_eq!(
+                dispatch["bridge"]["bridge_origin"],
+                format!("https://{HOST}")
+            );
+            f.reads.resume.notify_one();
+            assert_eq!(send().await, Some(json!(hash)));
+            assert!(!complete(&f, Some(&hash)).await);
+            connector["transaction_hash"] = json!(hash);
+            let path = format!("/api/apps/home/wallet-connector/approvals/{id}/complete");
+            assert_eq!(alias_post(&path, connector).await.status(), StatusCode::OK);
+            return;
+        }
+        if case == "browser_retry" {
+            let retry = async || {
+                let response = request_tx().await;
+                assert_eq!(response["approval_request"]["request_id"], id);
+                assert_eq!(response["approval_request"]["status"], "approved");
+                assert_eq!(saved()["approval_snapshot"], approval);
+            };
+            retry().await;
+            assert!(f.control(release).await.unwrap()["transaction"].is_object());
+            retry().await;
+            f.reads.resume.notify_one();
+            assert_eq!(send().await, Some(json!(hash)));
+            assert_eq!(f.reads.count.load(Ordering::SeqCst), 1);
+            assert!(complete(&f, Some(&hash)).await);
+            return;
+        }
+        drop(app);
+        if case == "forwarded" {
+            for (file, code) in [
+                (d.join("wallet-bridge-tls/cert/leaf.key"), "tls"),
+                (internet.clone(), "www"),
+            ] {
+                fs::rename(&file, d.join("off")).unwrap();
+                assert_eq!(f.denial(release.clone()).await, code);
+                fs::rename(d.join("off"), file).unwrap();
+                assert!(saved()["external_dispatch"].is_null());
+            }
+        }
+        let root = f.who.root.localhost_root();
+        let uri = format!("{root}/.AppData/ElastOS/Runtime");
+        let dir = rooted_localhost_fs_path(d, &uri).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |bits| fs::set_permissions(&dir, fs::Permissions::from_mode(bits)).unwrap();
+        mode(0o500);
+        assert!(f.control(release.clone()).await.is_none());
+        mode(0o700);
+        assert!(saved()["external_dispatch"].is_null() && send().await.is_none());
+        let (one, two) = tokio::join!(f.control(release.clone()), f.control(release));
+        assert_ne!(one.is_some(), two.is_some());
+        let tx = one.or(two).unwrap();
+        assert_eq!(tx["transaction"]["from"], approval["address"]);
+        assert_eq!(saved()["external_dispatch"]["state"], "released");
+        assert_eq!(saved()["external_dispatch"]["mode"], "bridge");
+        assert!(!complete(&f, Some(&hash)).await);
+        if matches!(case, "revoked_session" | "revoked_passkey") {
+            use crate::auth;
+            if case == "revoked_session" {
+                auth::revoke_session_grant(d, &owner.session_id, now_ts()).unwrap();
+            } else {
+                add_second_active_passkey(
+                    d,
+                    &owner.principal_id,
+                    auth::RuntimePrincipalRole::Admin,
+                );
+                let grant =
+                    auth::load_active_session_grant(d, &owner.session_id, now_ts()).unwrap();
+                auth::revoke_passkey_binding(d, &owner.proof_binding_id, now_ts()).unwrap();
+                // Revoking a passkey also closes its sessions. Isolate the proof check.
+                auth::store_session_grant(d, grant).unwrap();
+                auth::load_active_session_grant(d, &owner.session_id, now_ts()).unwrap();
+            }
+            assert_eq!(f.read(&url, "eth_chainId").await, Some(json!("0x14")));
+            f.reads.resume.notify_one();
+            assert!(send().await.is_none());
+            assert_eq!(f.reads.count.load(Ordering::SeqCst), 0);
+            assert_eq!(saved()["external_dispatch"]["state"], "released");
+            return;
+        }
+        if case == "cancel_send" {
+            let held = provider.approvals.lock().await;
+            let cancel = f.control(control("cancel"));
+            // The router may yield before Cancel reaches the book. Keep the
+            // wallet check paused until Cancel actually retires the handoff.
+            let resume = async {
+                let book = &state.browser_internet.bridge;
+                while book.lock().await.handoff(&owner.principal_id).is_some() {
+                    tokio::task::yield_now().await;
+                }
+                drop(held);
+            };
+            let (sent, cancelled, ()) = tokio::join!(biased; send(), cancel, resume);
+            assert!(cancelled.is_some() && sent.is_none());
+            assert_eq!(f.reads.count.load(Ordering::SeqCst), 0);
+            return;
+        }
+        if matches!(case, "decline" | "revoke_race") {
+            f.reads.resume.notify_one();
+        }
         if case == "decline_first" {
             assert!(complete(&f, None).await && send().await.is_none());
             return;
@@ -1007,28 +1205,65 @@ async fn exercise(d: &FsPath, owner: TestPasskeyAuthority, pin: Option<&'static 
             let (r, sent) = tokio::join!(f.control(revoke), send());
             assert!(r.is_some() && send().await.is_none());
             assert_eq!(
-                saved()["external_dispatch"]["state"] == "sending",
+                saved()["external_dispatch"]["state"] == "forwarded",
                 sent.is_some()
             );
+            return;
         } else if case != "restart" {
-            let (a, b) = tokio::join!(send(), send());
-            assert_ne!(a.is_some(), b.is_some());
-            let (network, _) = a.or(b).unwrap();
-            assert!(!complete(&f, Some(&hash)).await);
-            assert!(!complete(&f, None).await);
-            if case == "forwarded" {
-                let receipt = json!({"schema":"elastos.chain.broadcast_receipt/v1",
-                "network":network,"transaction_hash":hash});
-                let book = bridge.lock().await;
-                let h = book.handoff(&owner.principal_id).unwrap();
-                h.forwarded(&f.state, &hash, &receipt).await.unwrap();
+            let other = json!(mock_managed_evm_address(2).unwrap());
+            for (key, val) in [
+                ("value", json!("0x2")),
+                ("gas_price", json!("0x2")),
+                ("chain_id", json!(8453)),
+                ("from", other),
+            ] {
+                let mut changed = approval["payload"].clone();
+                changed[key] = val;
+                let raw = mock_sign_eip155_transaction(&changed).unwrap();
+                assert!(post_raw(&raw).await.is_none());
             }
-            f.control(revoke).await.unwrap();
+            assert!(post_raw("0x02c0").await.is_none());
+            provider.approvals.lock().await[0]["status"] = json!("expired");
+            assert!(send().await.is_none());
+            provider.approvals.lock().await[0]["status"] = json!("approved");
+            fs::rename(&internet, d.join("off")).unwrap();
+            assert!(send().await.is_none());
+            fs::rename(d.join("off"), internet).unwrap();
+            mode(0o500);
+            assert!(send().await.is_none());
+            mode(0o700);
+            assert_eq!(saved()["external_dispatch"]["state"], "released");
+            let race = async {
+                f.reads.started.notified().await;
+                assert_eq!(saved()["external_dispatch"]["state"], "sending");
+                assert_eq!(saved()["external_dispatch"]["tx_hash"], hash);
+                assert!(!complete(&f, Some(&hash)).await);
+                assert!(!complete(&f, None).await);
+                assert!(f.control(control("cancel")).await.is_none());
+                f.control(revoke).await.unwrap();
+                if case == "forwarded" {
+                    f.reads.resume.notify_one();
+                }
+            };
+            let sends = async { tokio::join!(send(), send()) };
+            if case == "forwarded" {
+                let ((a, b), ()) = tokio::join!(sends, race);
+                assert_ne!(a.is_some(), b.is_some());
+                assert_eq!(a.or(b), Some(json!(hash)));
+            } else {
+                tokio::select! { _ = sends => panic!("early reply"), () = race => {} }
+            }
+            assert_eq!(f.reads.count.load(Ordering::SeqCst), 1);
             assert_eq!(saved()["external_dispatch"]["state"], case);
         }
         drop(f);
         let fresh = Fixture::new(d, &owner).await;
         install(&fresh).await;
+        let rpc = call("eth_sendRawTransaction", json!([signed]));
+        assert!(fresh.post(&url, PIN, HOST, rpc).await.is_none());
+        if case != "forwarded" {
+            assert!(!complete(&fresh, Some(&hash)).await);
+        }
         fresh.register().await;
         let wrong = format!("0x{}", "ab".repeat(32));
         assert!(!complete(&fresh, Some(&wrong)).await);
@@ -1214,10 +1449,16 @@ async fn wallet_bridge_control_requires_configured_home_origin_and_home_token() 
     let capsule = app_token_for_authority(dir.path(), WALLET_CAPSULE_ID, &owner);
     for (host, origin, token, status) in [
         (
-            "localhost:61180",
-            "http://localhost:61180",
+            "[::1]:61180",
+            "http://[::1]:61180",
             &owner.home_token,
             StatusCode::CONFLICT,
+        ),
+        (
+            "localhost:61181",
+            "http://localhost:61181",
+            &owner.home_token,
+            StatusCode::FORBIDDEN,
         ),
         (HOST, "null", &capsule, StatusCode::FORBIDDEN),
     ] {
@@ -1570,6 +1811,10 @@ async fn wallet_bridge_refuses_a_symlinked_registration_directory() {
 #[tokio::test]
 async fn home_dispatch() {
     for case in [
+        "cancel",
+        "failed_add",
+        "wallet",
+        "cancel_send",
         "decline_first",
         "decline",
         "revoke_first",
@@ -1579,8 +1824,48 @@ async fn home_dispatch() {
         "forwarded",
     ] {
         let (dir, owner) = setup();
-        exercise(dir.path(), owner, Some(PIN), case).await;
+        let run = exercise(dir.path(), owner, Some(PIN), case);
+        tokio::time::timeout(Duration::from_secs(30), run)
+            .await
+            .expect(case);
     }
+}
+
+#[tokio::test]
+async fn dispatch_refuses_revoked_session() {
+    let (dir, owner) = setup();
+    exercise(dir.path(), owner, Some(PIN), "revoked_session").await;
+}
+
+#[tokio::test]
+async fn dispatch_refuses_revoked_passkey() {
+    // The first admin grants Browser internet independently of the wallet signer.
+    let (dir, _admin) = setup();
+    let owner = passkey_authority_with_profile_role_credential(
+        dir.path(),
+        "Signer",
+        crate::auth::RuntimePrincipalRole::Admin,
+        "wallet-signer",
+    );
+    exercise(dir.path(), owner, Some(PIN), "revoked_passkey").await;
+}
+
+#[tokio::test]
+async fn dispatch_browser_retry_before_release_and_during_signing() {
+    let (dir, owner) = setup();
+    exercise(dir.path(), owner, Some(PIN), "browser_retry").await;
+}
+
+#[tokio::test]
+async fn dispatch_pinned_handoff_refuses_other_origin_before_approval() {
+    let (dir, owner) = setup();
+    exercise(dir.path(), owner, Some(PIN), "wrong_origin").await;
+}
+
+#[tokio::test]
+async fn dispatch_localhost_alias_keeps_exact_home_and_rpc_origins() {
+    let (dir, owner) = setup();
+    exercise(dir.path(), owner, Some(PIN), "alias").await;
 }
 
 #[tokio::test]
