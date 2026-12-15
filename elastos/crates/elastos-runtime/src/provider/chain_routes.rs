@@ -100,8 +100,28 @@ mod tests {
     #[test]
     fn defaults_match_capsule() {
         let config = include_str!("../../../../../capsules/chain-provider/src/config.rs");
-        for (_, _, url) in CHAIN_ROUTE_DEFAULTS {
-            assert!(config.contains(&format!("rpc_url: \"{url}\"")));
+        let networks: Vec<_> = config
+            .split("ChainNetwork {")
+            .skip(1)
+            .map(|row| row.split_once('}').unwrap().0)
+            .collect();
+        assert_eq!(networks.len(), CHAIN_ROUTE_DEFAULTS.len());
+        for (id, kind, url) in CHAIN_ROUTE_DEFAULTS {
+            let variant = match kind {
+                "mainchain_rest" => "MainchainRest",
+                "evm_json_rpc" => "EvmJsonRpc",
+                "bitcoin_rest" => "BitcoinRest",
+                _ => panic!("unknown default kind {kind}"),
+            };
+            let row = networks
+                .iter()
+                .find(|row| row.contains(&format!("id: \"{id}\"")))
+                .unwrap_or_else(|| panic!("missing default {id}"));
+            assert!(
+                row.contains(&format!("kind: ChainKind::{variant},")),
+                "{id}"
+            );
+            assert!(row.contains(&format!("rpc_url: \"{url}\"")), "{id}");
         }
     }
 
@@ -161,6 +181,19 @@ mod tests {
     }
     rule!(route_limit, {"networks":batch(256, network)}, (batch(256, route)) => true);
     rule!(too_many_routes, {"networks":batch(257, network)}, (batch(257, route)) => false);
+
+    #[test]
+    fn full_networks_drop_earlier_replacements() {
+        let mut state = ChainRouteState::default();
+        let first = json!({PROTECTED: network(BASE, EVM, NEW)});
+        let full = json!({"networks": [network(BTC, REST, NEW)]});
+        let ok = json!({"status": "ok"});
+        state.accept(&first, &Value::Null, &ok).unwrap();
+        assert!(state.permits(BASE, EVM, NEW));
+        state.accept(&full, &Value::Null, &ok).unwrap();
+        assert!(state.permits(BTC, REST, NEW));
+        assert!(!state.permits(BASE, EVM, NEW));
+    }
 
     #[test]
     fn only_accepted_inits_change_routes() {

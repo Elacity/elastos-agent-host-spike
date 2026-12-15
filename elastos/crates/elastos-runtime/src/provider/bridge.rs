@@ -2907,7 +2907,8 @@ impl ProviderBridge {
             // Serialize first so the op can be named in the trace even when
             // the request is an untyped JSON value.
             let json = serde_json::to_string(&request).map_err(BridgeError::Serde)?;
-            let request: serde_json::Value = serde_json::from_str(&json).map_err(BridgeError::Serde)?;
+            let request: serde_json::Value =
+                serde_json::from_str(&json).map_err(BridgeError::Serde)?;
             let op = request["op"].as_str().unwrap_or("?").to_owned();
             let started = std::time::Instant::now();
             // A raw request has no timeout (media preparation and custody
@@ -3012,11 +3013,11 @@ impl ProviderBridge {
                 if op == "init" {
                     let config = &request["config"];
                     let extra = config.get("extra").unwrap_or(config);
-                    let settings = extra.get("operator_settings").cloned()
-                        .unwrap_or_else(|| chain_operator_settings_from(|key| std::env::var(key).ok()));
                     let reply = serde_json::from_str(&line).map_err(BridgeError::Serde)?;
-                    routes.lock().unwrap_or_else(|p| p.into_inner())
-                        .accept(config, &settings, &reply)
+                    routes
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .accept(config, &extra["operator_settings"], &reply)
                         .ok_or_else(|| BridgeError::Refused("www_chain_routes_refused".into()))?;
                 }
                 Ok(line)
@@ -3561,7 +3562,7 @@ mod tests {
         serde_json::from_value(json!({"extra":extra})).unwrap()
     }
 
-    fn route_bridge(id: &str, url: &str) -> ProviderBridge {
+    fn route_bridge(id: &str, url: &str) -> (ProviderBridge, tokio::task::JoinHandle<Vec<Value>>) {
         use super::super::chain_routes::{route, CHAIN_ROUTE_DEFAULTS};
         use tokio::io::{split, BufReader};
         let routes =
@@ -3569,26 +3570,37 @@ mod tests {
         let reply = json!({"status": "ok", "data": {"routes": routes}});
         let (client, server) = tokio::io::duplex(8192);
         let (reader, writer) = split(client);
-        tokio::spawn(async move {
+        let child = tokio::spawn(async move {
             let mut child = BufReader::new(server);
-            for (op, answer) in [("init", reply), ("shutdown", json!({"status":"ok"}))] {
+            let mut inits = Vec::new();
+            loop {
                 let mut line = String::new();
                 child.read_line(&mut line).await.unwrap();
-                assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["op"], op);
-                let response = format!("{answer}\n");
+                let request: Value = serde_json::from_str(&line).unwrap();
+                if request["op"] == "shutdown" {
+                    child.write_all(b"{\"status\":\"ok\"}\n").await.unwrap();
+                    return inits;
+                }
+                assert_eq!(request["op"], "init");
+                inits.push(request["config"].clone());
+                let response = format!("{reply}\n");
                 child.write_all(response.as_bytes()).await.unwrap();
             }
         });
-        ProviderBridge::from_io(BufReader::new(reader), writer)
+        (
+            ProviderBridge::from_io(BufReader::new(reader), writer),
+            child,
+        )
     }
 
     macro_rules! init_case {
         ($test:ident, $id:expr, $url:expr, $b:ident => $call:expr, $result:pat $(if $guard:expr)?) => {
             #[tokio::test]
             async fn $test() {
-                let $b = route_bridge($id, $url);
+                let ($b, child) = route_bridge($id, $url);
                 let result = $call.await;
                 $b.shutdown().await.unwrap();
+                assert_eq!(child.await.unwrap().len(), 1);
                 assert!(matches!(result, $result $(if $guard)?));
             }
         };
@@ -3599,8 +3611,15 @@ mod tests {
         b.accept_following_init(second_config()), Err(BridgeError::Refused(s)) if s == ERROR);
     init_case!(chain_raw_refresh_init_routes_outside_the_allowed_set_are_refused, ESC, OUTSIDE, b =>
         b.send_raw(&json!({"op":"init","config":{}})), Err(BridgeError::Refused(s)) if s == ERROR);
-    init_case!(chain_replay_init_routes_outside_the_allowed_set_are_refused, ESC, OUTSIDE, b =>
-        replay_inits(&b, &[json!({})]), Err(BridgeError::Refused(s)) if s == ERROR);
+    #[tokio::test]
+    async fn chain_replay_init_routes_outside_the_allowed_set_are_refused() {
+        let (bridge, child) = route_bridge(ESC, OUTSIDE);
+        let kept = [json!({}), json!({"extra": {}})];
+        let result = replay_inits(&bridge, &kept).await;
+        bridge.shutdown().await.unwrap();
+        assert_eq!(child.await.unwrap(), kept[..1]);
+        assert!(matches!(result, Err(BridgeError::Refused(s)) if s == ERROR));
+    }
     init_case!(chain_init_routes_that_match_are_accepted, ESC, "https://primary.example.invalid", b =>
         b.accept_following_init(second_config()), Ok(ProviderResponse::Ok { .. }));
     init_case!(chain_init_routes_reject_old_pin, ESC, "https://api.elastos.io/esc", b =>
@@ -3608,6 +3627,31 @@ mod tests {
     const BASE: &str = "https://base.example.test";
     init_case!(chain_flat_init_routes_use_operator_settings, "base-mainnet", BASE, b =>
         b.send_raw(&json!({"op":"init","config":{"operator_settings":{"BASE_RPC_URL":BASE}}})), Ok(r) if r["status"] == "ok");
+
+    #[tokio::test]
+    async fn chain_init_routes_keep_override_without_operator_settings() {
+        // Give only this test a process URL that conflicts with the accepted override.
+        if std::env::var("BASE_RPC_URL").as_deref() != Ok(OUTSIDE) {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env("BASE_RPC_URL", OUTSIDE)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let (bridge, child) = route_bridge("base-mainnet", BASE);
+        let first = json!({"extra": {"operator_settings": {"BASE_RPC_URL": BASE}}});
+        for config in [first, json!({})] {
+            let reply = bridge
+                .send_raw(&json!({"op":"init", "config":config}))
+                .await
+                .unwrap();
+            assert_eq!(reply["status"], "ok");
+        }
+        bridge.shutdown().await.unwrap();
+        assert_eq!(child.await.unwrap().len(), 2);
+    }
 
     async fn check_spawn_progress(route: &str) {
         let home = tempfile::tempdir().unwrap();
