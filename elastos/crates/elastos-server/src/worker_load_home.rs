@@ -231,7 +231,12 @@ static REAPED: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
 #[cfg(test)]
 static SIGKILLS: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    not(elastos_unsupported_os_check),
+    any(target_os = "macos", target_os = "linux"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 pub(super) fn take_evidence() -> (Vec<i32>, Vec<i32>) {
     (
         std::mem::take(&mut *REAPED.lock().unwrap()),
