@@ -783,17 +783,21 @@ def startup_evidence(data, report, manifest, arch, idle_end, census_s, *, genera
             "unattributed_local_exit_pids": helpers if exits & ambiguous else []}
 
 
+def require_install_parent(root):
+    require(os.fspath(root) not in ("/tmp", "/private/tmp") and
+            not any(p in root.parents for p in (Path("/tmp"), Path("/private/tmp"),
+                                                Path(tempfile.gettempdir()).resolve())) and
+            "target" not in root.parts, "disposable_install_parent")
+
+
 def measure(args, root, pin, receipt):
+    require_install_parent(root)
     env = private_env(root)
     data = (Path(env["HOME"]) / "Library/Application Support/elastos" if sys.platform == "darwin"
             else Path(env["XDG_DATA_HOME"]) / "elastos")
     binary = Path(env["HOME"]) / "bin/elastos"
     # The controller forwards these private paths when it clears the environment.
     census = Census(os.fsencode(f"{key}={env[key]}") for key in ("HOME", "XDG_DATA_HOME"))
-    require(os.fspath(root) not in ("/tmp", "/private/tmp") and
-            not any(p in root.parents for p in (Path("/tmp"), Path("/private/tmp"),
-                                                Path(tempfile.gettempdir()).resolve())) and
-            "target" not in root.parts, "disposable_install_parent")
     tracker = Processes()
     processes = []
     guard = threading.Lock()
@@ -968,13 +972,14 @@ def measure(args, root, pin, receipt):
             time.sleep(min(POLL, max(0, idle_end - time.monotonic())))
         with guard:
             rows = census.snapshot()
-            provider_census_s = round(time.monotonic() - started, 6)
-            final_rows = tracker.sample(rows, provider_census_s, "idle", census.tagged)
+            census_s = round(time.monotonic() - started, 6)
+            final_rows = tracker.sample(rows, census_s, "idle", census.tagged)
             coords = obj((data / "gateway-runtime-coords.json").read_bytes())
             require(host_pid in final_rows and final_rows[host_pid].birth == host_birth and
                     (coords.get("pid"), coords.get("process_start"), coords.get("generation")) ==
                     (host_pid, host_birth, generation), "home_generation_changed_during_trial")
             idle_end_processes = {(pid, p.birth) for pid, p in final_rows.items()}
+            provider_census_s = census_s
             phase = "post_use"
         attribute_executables(tracker, guard, data, root,
                               receipt["installed"]["components_manifest"], platform.machine())
@@ -1048,9 +1053,11 @@ def measure(args, root, pin, receipt):
                 if controller and identity == (controller.pid, born):
                     series["role"] = "home_controller"
             try:
-                receipt["startup"] = startup_evidence(
-                    data, receipt["rss"], receipt.get("installed", {}).get("components_manifest", {}),
-                    platform.machine(), idle_end_processes, provider_census_s, generation=generation)
+                if provider_census_s is not None:
+                    receipt["startup"] = startup_evidence(
+                        data, receipt["rss"], receipt["installed"]["components_manifest"],
+                        platform.machine(), idle_end_processes, provider_census_s,
+                        generation=generation)
             finally:
                 for sig, handler in handlers.items():
                     signal.signal(sig, handler)

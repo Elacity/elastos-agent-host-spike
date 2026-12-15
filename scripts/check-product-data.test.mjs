@@ -4,7 +4,7 @@ import test from "node:test";
 import { execFileSync, spawnSync } from "node:child_process";
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { checkProductData, validateProductWording, parsePublishData, validatePublishData, validateCapsule, validateComponents, validateContracts, walletViewAssets, validateWalletViewAssets } from "./check-product-data.mjs";
 
@@ -58,6 +58,56 @@ for (const base of ["capsules", "elastos/capsules"]) {
   }
 }
 const components = json("components.json");
+
+// Frozen from v2.0.2 manifest.rs (deny_unknown_fields) and setup.rs:2007,4183.
+// Permissions, resource limits and MicroVmConfig allow extensions.
+test("v2.0.2 can stage first-party provider manifests before cutover", () => {
+  const fields = (path, value, allowed) => {
+    for (const key of Object.keys(value)) {
+      assert.ok(allowed.includes(key), `${path}: v2.0.2 rejects ${key}`);
+    }
+  };
+  for (const path of paths) {
+    const m = json(path);
+    const name = basename(dirname(path));
+    const packaged = components.external[name]?.provider_runtime;
+    if (!packaged && m.role !== "provider") continue;
+    assert.equal(m.role, "provider", path);
+    assert.equal(m.name, name, path);
+    validateCapsule(m);
+    assert.ok(["microvm", "wasm", "native-provider"].includes(m.type), path);
+    assert.ok(m.viewer == null && m.window_policy == null && m.model_content == null, path);
+    fields(path, m, [
+      "schema", "version", "name", "description", "author", "role", "type", "runtime_abi",
+      "bus_contract", "wit_world_sha256", "execution", "projections", "window_policy", "model_content",
+      "entrypoint", "requires", "provides", "authority", "capabilities", "interfaces", "resources",
+      "permissions", "microvm", "providers", "icon", "viewer", "signature",
+    ]);
+    assert.deepEqual(Object.keys(m.authority).sort(), ["audit_events", "capabilities", "reason"], path);
+    for (const cap of m.authority.capabilities) {
+      assert.deepEqual(Object.keys(cap).sort(), ["actions", "operations", "resource"], path);
+      for (const action of cap.actions) {
+        assert.ok(["read", "write", "execute", "delete", "message", "admin", "buy"].includes(action), path);
+      }
+      assert.ok(cap.operations.length > 0 && cap.operations.every(op => op.trim()), path);
+    }
+    for (const req of m.requires ?? []) fields(path, req, ["name", "kind"]);
+    for (const iface of m.interfaces ?? []) {
+      fields(path, iface, ["id", "version", "description", "methods"]);
+      for (const method of iface.methods) {
+        fields(path, method, ["id", "description", "risk", "approval", "audit", "resource",
+          "operation", "input_schema", "output_schema"]);
+      }
+    }
+    if (packaged) {
+      assert.ok(m.icon?.trim() && !m.icon.includes("..") && !m.icon.startsWith("/"), path);
+      for (const size of [32, 64, 128, 256]) {
+        readFileSync(resolve(root, dirname(path), m.icon, `icon-${size}.png`));
+      }
+    }
+  }
+});
+
 const clone = (value) => structuredClone(value);
 const shellPublish = readFileSync(resolve(root, "scripts/publish-release.sh"), "utf8");
 const rustPublish = readFileSync(resolve(root, "elastos/crates/elastos-server/src/publish.rs"), "utf8");
@@ -70,7 +120,7 @@ test("Home ships the key-free worker for local load only", () => {
   assert(components.profiles.home.components.includes(name));
   assert.equal(components.external[name].provider_runtime.provides, resource);
   assert.equal(worker.provides, resource);
-  assert.deepEqual(worker.authority.rights, []);
+  assert.deepEqual(worker.authority.rights ?? [], []);
   assert.deepEqual(worker.authority.engine_rights ?? [], []);
   assert.deepEqual(worker.authority.audit_events, ["worker.load"]);
   assert.deepEqual(worker.authority.capabilities, [{ resource, actions: ["write"], operations: ["load"] }]);

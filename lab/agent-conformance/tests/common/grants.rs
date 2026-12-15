@@ -2022,24 +2022,23 @@ fn response_json(bytes: &[u8]) -> HttpResult<FixtureResponse> {
         }
     }
     let body = &bytes[split + 4..];
-    let success = (200..300).contains(&status);
     // Success and capability replies require a length. For other refusals,
     // connection close can delimit the diagnostic. Always check a stated length.
-    if (success || status == 403 || length.is_some()) && length != Some(body.len()) {
+    if (status == 200 || status == 403 || length.is_some()) && length != Some(body.len()) {
         return Err("fixture response length mismatch".into());
     }
     let text = std::str::from_utf8(body)
         .map_err(|_| "invalid fixture response text")?
         .to_owned();
+    if status != 200 && status != 403 {
+        return Err(refusal(status, &text));
+    }
     if status == 403 {
         return Ok(FixtureResponse {
             status,
             text,
             json: None,
         });
-    }
-    if !success {
-        return Err(refusal(status, &text));
     }
     let json = serde_json::from_slice(body).map_err(|_| "invalid fixture response JSON")?;
     Ok(FixtureResponse {
@@ -2356,6 +2355,11 @@ mod tests {
         let ok = response_json(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}").unwrap();
         assert_eq!(ok.status, 200);
         assert_eq!(ok.json, Some(json!({})));
+        assert_eq!(
+            response_json(&framed("201 Created", "{}")),
+            Err("fixture HTTP refused: status 201: {}".into()),
+            "only 200 can return a successful JSON reply"
+        );
         let denied = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 51\r\n\r\nCapability denied: wrong capsule: expected a, got b";
         let denied = response_json(denied).expect("plain-text 403 is a refusal, not a parse error");
         assert_eq!(denied.status, 403);

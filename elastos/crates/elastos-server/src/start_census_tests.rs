@@ -99,13 +99,6 @@ fn places() -> Vec<Place> {
     let spawn = joined(SPAWN);
     let mut listed = vec![
         place(
-            "elastos-server/src/worker_load_home.rs",
-            "load",
-            spawn.clone(),
-            1,
-            "signed installed worker, checked executable, zero rights",
-        ),
-        place(
             "elastos-server/src/runtime.rs",
             "load_dev_unsigned_component",
             label_of("component", &admitted),
@@ -126,6 +119,15 @@ fn places() -> Vec<Place> {
             1,
             "folder start: trusted key, dev mode, or installed release",
         ),
+        // Slice 1c names the same spawn: signed installed worker, checked
+        // executable, zero rights.
+        place(
+            "elastos-server/src/worker_load_home.rs",
+            "load",
+            spawn.clone(),
+            1,
+            "installed worker: signed release, signer and digest match, zero rights",
+        ),
         place(
             "elastos-server/src/runtime.rs",
             "start_by_bundle",
@@ -139,6 +141,13 @@ fn places() -> Vec<Place> {
             label_of("component", &sealed),
             1,
             "start by CID: verified bundle CID; signature checked separately",
+        ),
+        place(
+            "elastos-server/src/runtime.rs",
+            "start_resident_by_bundle_observed",
+            label_of("component", &admitted),
+            1,
+            "resident start by CID: verified v2 bundle CID and closure",
         ),
         place(
             "elastos-server/src/runtime.rs",
@@ -926,6 +935,8 @@ pub(super) fn production_sources() -> BTreeMap<String, String> {
     let mut queue = vec![
         crates.join("elastos-server/src/lib.rs"),
         crates.join("elastos-server/src/main.rs"),
+        // Count the staged Runtime composition even before the installer can select it.
+        crates.join("elastos-server/src/server_infra/managed.rs"),
         crates.join("elastos-runtime/src/lib.rs"),
         crates.join("elastos-vz/src/lib.rs"),
         crates.join("elastos-vz/src/bin/browser-vz-engine-supervisor.rs"),

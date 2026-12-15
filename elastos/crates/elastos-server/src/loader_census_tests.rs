@@ -65,15 +65,6 @@ fn rows() -> Vec<Row> {
     let confined_spawn = ["ProviderBridge::spawn", "_confined"].concat();
     let mut listed = vec![
         row(
-            "elastos-server/src/worker_load_home.rs",
-            "load",
-            "ProviderBridge::spawn",
-            "signed installed worker",
-            "admitted rights+bound executable+OS confinement",
-            "P2-8",
-            1,
-        ),
-        row(
             "elastos-server/src/provider_install.rs",
             "start_approved_provider_bundle_within",
             &confined_spawn,
@@ -157,6 +148,7 @@ fn rows() -> Vec<Row> {
             "B3 S10",
             0,
         ),
+        // Keep the former direct launch at zero after the wrapper was removed.
         row(
             "elastos-runtime/src/provider/bridge.rs",
             "spawn_confined_model_with_engine_bundle",
@@ -567,7 +559,7 @@ fn rows() -> Vec<Row> {
             "start",
             "command",
             "host process",
-            "none",
+            "checksum",
             "P2-8",
             1,
         ),
@@ -576,7 +568,7 @@ fn rows() -> Vec<Row> {
             "start",
             "spawn()",
             "host process",
-            "none",
+            "checksum",
             "P2-8",
             1,
         ),
@@ -671,6 +663,15 @@ fn rows() -> Vec<Row> {
             1,
         ),
         row(
+            "elastos-server/src/worker_load_home.rs",
+            "load",
+            "ProviderBridge::spawn",
+            "installed component worker",
+            "admitted rights+bound executable+OS confinement",
+            "P2-8",
+            1,
+        ),
+        row(
             "elastos-server/src/runtime.rs",
             "start_by_bundle",
             "component.load_admitted",
@@ -683,6 +684,15 @@ fn rows() -> Vec<Row> {
             "elastos-server/src/runtime.rs",
             "start_by_bundle",
             "component.load_admitted_sealed",
+            "WASM component",
+            "CID+DID+closure",
+            "P2-8",
+            1,
+        ),
+        row(
+            "elastos-server/src/runtime.rs",
+            "start_resident_by_bundle_observed",
+            "component.load_admitted",
             "WASM component",
             "CID+DID+closure",
             "P2-8",
@@ -1517,6 +1527,11 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
         (
             "elastos-server/src/worker_load_home.rs",
             "load",
+            "setup::installed_launch_release_pins(&home)",
+        ),
+        (
+            "elastos-server/src/worker_load_home.rs",
+            "load",
             "authority.rights.is_empty() && authority.engine_rights.is_empty()",
         ),
         (
@@ -2047,7 +2062,7 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
     };
     let binds = binds();
     let closure = binds.iter().filter(|bind| is_closure(bind)).count();
-    assert_eq!(closure, 27, "a closure row was added or dropped");
+    assert_eq!(closure, 28, "a closure row was added or dropped");
     let closure_calls: BTreeSet<_> = binds
         .iter()
         .filter(|bind| is_closure(bind))
@@ -2055,7 +2070,7 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
         .collect();
     assert_eq!(
         closure_calls.len(),
-        27,
+        28,
         "a closure bind dropped its call key: {closure_calls:?}"
     );
     assert_eq!(
@@ -2087,6 +2102,8 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
     for bind in &binds {
         check_bind(&index, sources, bind);
     }
+    // select_component walks the folder and does not admit a pin. run_signer
+    // only starts through select_component, so it does not admit one either.
     for function in ["run_signer", "select_component"] {
         let body = choose(&index, function, "elastos-server/src/runtime.rs").expect(function);
         assert!(
@@ -2117,7 +2134,7 @@ fn each_bound_needle_stripped_from_a_copy_makes_the_binder_refuse() {
     let binds = binds();
     assert_eq!(
         binds.len(),
-        42,
+        43,
         "a bound row or needle was added or dropped"
     );
     for bind in &binds {

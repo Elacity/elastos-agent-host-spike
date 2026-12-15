@@ -11,13 +11,26 @@ use crate::localhost::{
     is_system_only_backend_resource,
 };
 
+// Generate the private wire decoder from the same fields. Only the public
+// Deserialize implementation below may hand out a decoded CapsuleManifest.
+macro_rules! capsule_manifest {
+    ($(#[$doc:meta])* pub struct $name:ident { $($fields:tt)* }) => {
+        $(#[$doc])*
+        #[derive(Debug, Clone, Serialize)]
+        pub struct $name { $($fields)* }
+
+        #[derive(Deserialize)]
+        #[serde(remote = "CapsuleManifest", deny_unknown_fields)]
+        struct ManifestWire { $($fields)* }
+    };
+}
+
+capsule_manifest! {
 /// The main capsule manifest structure (capsule.json)
 ///
 /// Strict v1 format:
 /// - `schema: "elastos.capsule/v1"`
 /// - `version: "<semver-like string>"`
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct CapsuleManifest {
     /// Schema identifier (must be `elastos.capsule/v1`).
     pub schema: String,
@@ -154,6 +167,51 @@ pub struct CapsuleManifest {
     /// Optional base64-encoded signature
     #[serde(default)]
     pub signature: Option<String>,
+}
+}
+
+// The release packages capsule.json verbatim. The previous updater ignores
+// extensions of permissions but rejects extensions of authority. Use Serde's
+// typed field decoder so duplicate keys and malformed rows still fail. Move
+// both lists into the single authority used for validation, signing and launch.
+impl<'de> Deserialize<'de> for CapsuleManifest {
+    fn deserialize<D: serde::Deserializer<'de>>(reader: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let mut manifest = ManifestWire::deserialize(reader)?;
+        if let Some(claim) = manifest.permissions.confinement.take() {
+            let authority = manifest
+                .authority
+                .as_mut()
+                .filter(|_| manifest.role == CapsuleRole::Provider)
+                .ok_or_else(|| D::Error::custom("confinement requires provider authority"))?;
+            if !authority.rights.is_empty() || !authority.engine_rights.is_empty() {
+                return Err(D::Error::custom("provider rights declared in two places"));
+            }
+            if claim.rights.is_empty() {
+                return Err(D::Error::custom(
+                    "confinement requires explicit provider rights",
+                ));
+            }
+            authority.rights = claim.rights;
+            authority.engine_rights = claim.engine_rights;
+        }
+        Ok(manifest)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProviderConfinement {
+    rights: Vec<ProviderRight>,
+    #[serde(default)]
+    engine_rights: Vec<ProviderRight>,
+}
+
+fn declared_confinement<'de, D: serde::Deserializer<'de>>(
+    reader: D,
+) -> Result<Option<ProviderConfinement>, D::Error> {
+    // Only omission selects the legacy format. Reject an explicit null.
+    ProviderConfinement::deserialize(reader).map(Some)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1310,9 +1368,8 @@ pub struct ProviderAuthority {
     /// shape: an id, then the confinement rules that id grants.
     ///
     /// For a B3 provider, absence selects the confinement rights granted by
-    /// the Runtime table for its Runtime-owned provider id. This is a schema
-    /// change: `deny_unknown_fields` makes an older
-    /// Runtime refuse a manifest that carries this field, which fails closed.
+    /// the Runtime table for its Runtime-owned provider id. Release manifests
+    /// carry explicit rights in permissions.confinement.
     #[serde(default)]
     pub rights: Vec<ProviderRight>,
     /// Signed engine-only rights; absence grants no engine authority.
@@ -1646,6 +1703,9 @@ pub struct Permissions {
 
     #[serde(default)]
     pub messaging: Vec<String>,
+
+    #[serde(default, deserialize_with = "declared_confinement", skip_serializing)]
+    confinement: Option<ProviderConfinement>,
 }
 
 /// Configuration for MicroVM capsules (crosvm)
@@ -2301,7 +2361,7 @@ mod tests {
     fn v2_manifest_requires_the_v2_wit_hash() {
         assert_eq!(
             elastos_bus_v2_wit_sha256(),
-            "e38ffe5f8f8a8d82f7763a111e92596810b85d8f69e7953c0a29cdd0d11d1f1f"
+            "dec05fb7e39c8967c0ed548540d8ed32e3c70e8a23af560710460f55b11466fe"
         );
         let mut value = serde_json::json!({
             "schema": SCHEMA_V1, "version": "0.1.0", "name": "v2-fixture",
@@ -2484,6 +2544,49 @@ mod tests {
     }
 
     #[test]
+    fn packaged_confinement_is_signed_once_and_rejects_conflicting_sources() {
+        let source = include_str!("../../../../capsules/model-provider/capsule.json");
+        let packaged: CapsuleManifest = serde_json::from_str(source).unwrap();
+        let mut legacy: Value = serde_json::from_str(source).unwrap();
+        let claim = legacy["permissions"]
+            .as_object_mut()
+            .unwrap()
+            .remove("confinement")
+            .unwrap();
+        for key in ["rights", "engine_rights"] {
+            legacy["authority"][key] = claim[key].clone();
+            let mut mixed: Value = serde_json::from_str(source).unwrap();
+            mixed["authority"][key] = claim[key].clone();
+            assert!(serde_json::from_value::<CapsuleManifest>(mixed).is_err());
+        }
+        let original: CapsuleManifest = serde_json::from_value(legacy).unwrap();
+        assert_eq!(packaged.authority, original.authority);
+        assert_eq!(
+            serde_json::to_vec(&packaged).unwrap(),
+            serde_json::to_vec(&original).unwrap()
+        );
+    }
+
+    #[test]
+    fn malformed_confinement_cannot_select_the_default_grant() {
+        let source = include_str!("../../../../capsules/model-provider/capsule.json");
+        for invalid in [
+            Value::Null,
+            serde_json::json!({}),
+            serde_json::json!({"rights":[]}),
+        ] {
+            let mut raw: Value = serde_json::from_str(source).unwrap();
+            raw["permissions"]["confinement"] = invalid;
+            assert!(serde_json::from_value::<CapsuleManifest>(raw).is_err());
+        }
+        let mut raw: Value = serde_json::from_str(source).unwrap();
+        raw["permissions"]["confinement"]["unknown"] = true.into();
+        assert!(serde_json::from_value::<CapsuleManifest>(raw).is_err());
+        let repeated = source.replace(r#""rights":"#, r#""rights": [], "rights":"#);
+        assert!(serde_json::from_str::<CapsuleManifest>(&repeated).is_err());
+    }
+
+    #[test]
     fn provider_authority_without_rights_parses_to_no_rights() {
         let json = r#"{
             "schema": "elastos.capsule/v1",
@@ -2531,14 +2634,14 @@ mod tests {
             "../../../../capsules/did-provider/capsule.json"
         ))
         .unwrap();
-        value["authority"]["rights"][0]["scope"] = serde_json::json!("home");
+        value["permissions"]["confinement"]["rights"][0]["scope"] = serde_json::json!("home");
         assert!(serde_json::from_value::<CapsuleManifest>(value).is_err());
 
         let mut value: Value = serde_json::from_str(include_str!(
             "../../../../capsules/did-provider/capsule.json"
         ))
         .unwrap();
-        value["authority"]["rights"][1]["id"] = serde_json::json!("network");
+        value["permissions"]["confinement"]["rights"][1]["id"] = serde_json::json!("network");
         let err = serde_json::from_value::<CapsuleManifest>(value)
             .unwrap()
             .validate()
@@ -2555,7 +2658,7 @@ mod tests {
             "../../../../capsules/did-provider/capsule.json"
         ))
         .unwrap();
-        value["authority"]["rights"][0]["rules"] = serde_json::json!([]);
+        value["permissions"]["confinement"]["rights"][0]["rules"] = serde_json::json!([]);
         let manifest: CapsuleManifest = serde_json::from_value(value).unwrap();
         let err = manifest.validate().unwrap_err();
         assert!(err.contains("\"storage\" must declare its rules"), "{err}");
@@ -2564,7 +2667,7 @@ mod tests {
             "../../../../capsules/did-provider/capsule.json"
         ))
         .unwrap();
-        value["authority"]["rights"][0]["rules"] = serde_json::json!(["   "]);
+        value["permissions"]["confinement"]["rights"][0]["rules"] = serde_json::json!(["   "]);
         let manifest: CapsuleManifest = serde_json::from_value(value).unwrap();
         let err = manifest.validate().unwrap_err();
         assert!(

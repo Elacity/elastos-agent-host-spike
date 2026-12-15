@@ -2000,6 +2000,7 @@ jobs:
     # spares about 80 macOS minutes when it fails; macOS is off the PR path.
     needs: source-gate
     env:
+      ELASTOS_UPDATE_HOP_TARGET_VERSION: "3.0.0"
       # Cargo and its C dependencies target macOS 11.0, not the runner SDK.
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
@@ -2388,6 +2389,7 @@ jobs:
     timeout-minutes: 150
     needs: [installed-app-paths, fork-gate]
     env:
+      ELASTOS_UPDATE_HOP_TARGET_VERSION: "3.0.0"
       CI_APT_PACKAGES: coturn e2fsprogs ffmpeg musl-tools nasm pkg-config
     steps:
       - name: set job build directories
