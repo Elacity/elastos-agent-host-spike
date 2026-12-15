@@ -80,6 +80,13 @@ fn provider_with_rpc(rpc_url: String) -> ChainProvider {
 }
 
 #[test]
+fn published_routes_omit_empty_urls() {
+    let mut networks = default_networks();
+    networks[0].rpc_url.clear();
+    assert!(published_routes(&networks[..1]).is_empty());
+}
+
+#[test]
 fn operator_settings_arrive_through_init_and_are_not_in_the_reply() {
     let config = include_str!("config.rs");
     let rpc = include_str!("rpc.rs");

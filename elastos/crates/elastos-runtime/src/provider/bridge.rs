@@ -3011,10 +3011,13 @@ impl ProviderBridge {
                 }
                 if op == "init" {
                     let config = &request["config"];
-                    let settings = config["extra"].get("operator_settings").cloned()
+                    let extra = config.get("extra").unwrap_or(config);
+                    let settings = extra.get("operator_settings").cloned()
                         .unwrap_or_else(|| chain_operator_settings_from(|key| std::env::var(key).ok()));
+                    let reply = serde_json::from_str(&line).map_err(BridgeError::Serde)?;
                     routes.lock().unwrap_or_else(|p| p.into_inner())
-                        .accept_init_reply(config, &settings, line.trim())?;
+                        .accept(config, &settings, &reply)
+                        .ok_or_else(|| BridgeError::Refused("www_chain_routes_refused".into()))?;
                 }
                 Ok(line)
             }
@@ -3545,86 +3548,66 @@ impl Provider for CapsuleProvider {
 }
 
 #[cfg(test)]
-pub(super) fn route_bridge(esc: &str) -> ProviderBridge {
-    use serde_json::{json, Value};
-    use tokio::io::{split, BufReader};
-    let route = |id: &str, kind: &str, url: &str| {
-        json!({
-            "network_id": id, "kind": kind, "url": url,
-            "source": {"kind": "network"}, "index": 0
-        })
-    };
-    let ela = "https://blockchain.elastos.io/api/v1";
-    let routes = json!([
-        route("ela-mainnet", "mainchain_rest", ela),
-        route("esc-mainnet", "evm_json_rpc", esc),
-        route("base-mainnet", "evm_json_rpc", "https://mainnet.base.org"),
-        route("btc-mainnet", "bitcoin_rest", "https://mempool.space/api")
-    ]);
-    let reply = json!({"status": "ok", "data": {"routes": routes}});
-    let (client, server) = tokio::io::duplex(8192);
-    let (reader, writer) = split(client);
-    tokio::spawn(async move {
-        let mut child = BufReader::new(server);
-        for (op, answer) in [("init", reply), ("shutdown", json!({"status":"ok"}))] {
-            let mut line = String::new();
-            child.read_line(&mut line).await.unwrap();
-            assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["op"], op);
-            let response = format!("{answer}\n");
-            child.write_all(response.as_bytes()).await.unwrap();
-        }
-    });
-    ProviderBridge::from_io(BufReader::new(reader), writer)
-}
-
-#[cfg(test)]
 mod tests {
+    use super::super::chain_resolver::replay_inits;
+    use serde_json::{json, Value};
+    const ESC: &str = "esc-mainnet";
     const OUTSIDE: &str = "https://evil.example";
-    const ROUTE_ERROR: &str = "www_chain_routes_refused";
+    const ERROR: &str = "www_chain_routes_refused";
 
     fn second_config() -> ProviderConfig {
         let fixture = include_str!("../../../../tests/fixtures/chain-second-init.json");
-        ProviderConfig {
-            extra: serde_json::from_str(fixture).unwrap(),
-            ..Default::default()
-        }
+        let extra: Value = serde_json::from_str(fixture).unwrap();
+        serde_json::from_value(json!({"extra":extra})).unwrap()
     }
 
-    fn assert_refused(error: BridgeError) {
-        assert!(matches!(error, BridgeError::Refused(s) if s == ROUTE_ERROR));
+    fn route_bridge(id: &str, url: &str) -> ProviderBridge {
+        use super::super::chain_routes::{route, CHAIN_ROUTE_DEFAULTS};
+        use tokio::io::{split, BufReader};
+        let routes =
+            CHAIN_ROUTE_DEFAULTS.map(|(n, k, pin)| route(n, k, if n == id { url } else { pin }));
+        let reply = json!({"status": "ok", "data": {"routes": routes}});
+        let (client, server) = tokio::io::duplex(8192);
+        let (reader, writer) = split(client);
+        tokio::spawn(async move {
+            let mut child = BufReader::new(server);
+            for (op, answer) in [("init", reply), ("shutdown", json!({"status":"ok"}))] {
+                let mut line = String::new();
+                child.read_line(&mut line).await.unwrap();
+                assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["op"], op);
+                let response = format!("{answer}\n");
+                child.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        ProviderBridge::from_io(BufReader::new(reader), writer)
     }
 
-    #[tokio::test]
-    async fn chain_start_init_routes_outside_the_allowed_set_are_refused() {
-        let b = route_bridge(OUTSIDE);
-        let result = b.init_provider(Default::default(), INIT_TIMEOUT).await;
-        assert!(matches!(result, Err(BridgeError::InitFailed(s)) if s.contains(ROUTE_ERROR)));
+    macro_rules! init_case {
+        ($test:ident, $id:expr, $url:expr, $b:ident => $call:expr, $result:pat $(if $guard:expr)?) => {
+            #[tokio::test]
+            async fn $test() {
+                let $b = route_bridge($id, $url);
+                let result = $call.await;
+                $b.shutdown().await.unwrap();
+                assert!(matches!(result, $result $(if $guard)?));
+            }
+        };
     }
-
-    #[tokio::test]
-    async fn chain_following_init_routes_outside_the_allowed_set_are_refused() {
-        let b = route_bridge(OUTSIDE);
-        assert_refused(b.accept_following_init(second_config()).await.unwrap_err());
-        b.shutdown().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn chain_raw_refresh_init_routes_outside_the_allowed_set_are_refused() {
-        let b = route_bridge(OUTSIDE);
-        let request = serde_json::json!({"op":"init","config":{}});
-        assert_refused(b.send_raw(&request).await.unwrap_err());
-        b.shutdown().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn chain_init_routes_that_match_are_accepted() {
-        let b = route_bridge("https://primary.example.invalid");
-        b.accept_following_init(second_config()).await.unwrap();
-        b.shutdown().await.unwrap();
-        let b = route_bridge("https://api.elastos.io/esc");
-        assert_refused(b.accept_following_init(second_config()).await.unwrap_err());
-        b.shutdown().await.unwrap();
-    }
+    init_case!(chain_start_init_routes_outside_the_allowed_set_are_refused, ESC, OUTSIDE, b =>
+        b.init_provider(Default::default(), INIT_TIMEOUT), Err(BridgeError::InitFailed(s)) if s.contains(ERROR));
+    init_case!(chain_following_init_routes_outside_the_allowed_set_are_refused, ESC, OUTSIDE, b =>
+        b.accept_following_init(second_config()), Err(BridgeError::Refused(s)) if s == ERROR);
+    init_case!(chain_raw_refresh_init_routes_outside_the_allowed_set_are_refused, ESC, OUTSIDE, b =>
+        b.send_raw(&json!({"op":"init","config":{}})), Err(BridgeError::Refused(s)) if s == ERROR);
+    init_case!(chain_replay_init_routes_outside_the_allowed_set_are_refused, ESC, OUTSIDE, b =>
+        replay_inits(&b, &[json!({})]), Err(BridgeError::Refused(s)) if s == ERROR);
+    init_case!(chain_init_routes_that_match_are_accepted, ESC, "https://primary.example.invalid", b =>
+        b.accept_following_init(second_config()), Ok(ProviderResponse::Ok { .. }));
+    init_case!(chain_init_routes_reject_old_pin, ESC, "https://api.elastos.io/esc", b =>
+        b.accept_following_init(second_config()), Err(BridgeError::Refused(s)) if s == ERROR);
+    const BASE: &str = "https://base.example.test";
+    init_case!(chain_flat_init_routes_use_operator_settings, "base-mainnet", BASE, b =>
+        b.send_raw(&json!({"op":"init","config":{"operator_settings":{"BASE_RPC_URL":BASE}}})), Ok(r) if r["status"] == "ok");
 
     async fn check_spawn_progress(route: &str) {
         let home = tempfile::tempdir().unwrap();

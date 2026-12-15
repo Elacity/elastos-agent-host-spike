@@ -28,6 +28,7 @@ pub(super) const CHAIN_IS_OFF: &str = "chain is off";
 /// Raw follow-up Inits a restart replays after the saved config, in order.
 /// One more than this and the next restart fails closed: chain is off.
 const MAX_REPLAYED_INITS: usize = 8;
+pub(super) const PROTECTED: &str = "protected_content_network";
 
 /// The saved config with the refresh `raw` folded in, when one Init gives a
 /// fresh helper exactly what the live helper holds after the saved Init and
@@ -43,7 +44,6 @@ fn refreshed_extra(
     raw: &serde_json::Value,
 ) -> Option<serde_json::Value> {
     const ISSUER: &str = "protected_content_runtime_issuer";
-    const PROTECTED: &str = "protected_content_network";
     let named = raw.get("extra")?.as_object()?;
     if raw.get("networks").is_some() || named.keys().any(|key| key != ISSUER && key != PROTECTED) {
         return None;
@@ -103,7 +103,7 @@ impl InitLog {
 /// Sends each kept Init to a restarted helper, in order, each bounded like
 /// the start Init. A refused, failed or late one ends the restart: the caller
 /// shuts the helper down.
-async fn replay_inits(
+pub(super) async fn replay_inits(
     bridge: &ProviderBridge,
     inits: &[serde_json::Value],
 ) -> Result<(), BridgeError> {
@@ -672,16 +672,6 @@ fn set_resolv_override(path: Option<PathBuf>) {
 
 #[cfg(test)]
 mod tests {
-    #[tokio::test]
-    async fn chain_replay_init_routes_outside_the_allowed_set_are_refused() {
-        let b = super::super::bridge::route_bridge("https://evil.example");
-        let result = super::replay_inits(&b, &[serde_json::json!({})]).await;
-        assert!(
-            matches!(result, Err(super::BridgeError::Refused(s)) if s == "www_chain_routes_refused")
-        );
-        b.shutdown().await.unwrap();
-    }
-
     #[cfg(all(
         not(elastos_unsupported_os_check),
         any(
