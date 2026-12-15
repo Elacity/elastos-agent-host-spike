@@ -417,6 +417,7 @@ pub(super) async fn home_tx_review<const CONFIRM: bool>(
 
 pub(super) async fn home_wallet_connector_approval_handoff<const CHECK: bool>(
     State(state): State<GatewayState>,
+    endpoint: Option<Extension<gateway_wallet_bridge::Endpoint>>,
     headers: HeaderMap,
     Path(request_id): Path<String>,
     Json(input): Json<HomeWalletConnectorAuthorityRequest>,
@@ -480,7 +481,8 @@ pub(super) async fn home_wallet_connector_approval_handoff<const CHECK: bool>(
                     ));
                 }
             };
-            if let Some(tx) = &handoff.transaction {
+            let pin = endpoint.and_then(|Extension(ep)| ep.1);
+            if let (Some(tx), Some(_)) = (&handoff.transaction, pin) {
                 bridge.offer(authority.context, request_id.clone(), &tx.chain_id);
             }
             Json(json!({

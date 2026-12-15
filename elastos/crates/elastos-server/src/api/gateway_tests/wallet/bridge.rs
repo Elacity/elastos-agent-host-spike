@@ -60,7 +60,12 @@ fn verified_leaf_only() {
     assert!(tls().is_err());
     assert!(!dir.join("ca.key").exists());
 }
-struct Reads(AtomicUsize);
+#[derive(Default)]
+struct Reads {
+    count: AtomicUsize,
+    started: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+}
 #[async_trait::async_trait]
 impl Provider for Reads {
     fn name(&self) -> &'static str {
@@ -73,9 +78,18 @@ impl Provider for Reads {
         unreachable!()
     }
     async fn send_raw(&self, r: &Value) -> Result<Value, ProviderError> {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.count.fetch_add(1, Ordering::SeqCst);
         assert_eq!(r["network"], "esc-mainnet");
         let op = r["op"].as_str().unwrap();
+        if op == "code" && r["address"] == "invalid" {
+            return Ok(
+                json!({"status":"error","code":"invalid_address","message":"Invalid address"}),
+            );
+        }
+        if op == "balance" && r["block"] == "pending" {
+            self.started.notify_one();
+            self.resume.notified().await;
+        }
         let field = match op {
             "block_by_number" => {
                 assert_eq!(r["full"], false);
@@ -107,7 +121,7 @@ impl Fixture {
     async fn new(d: &FsPath, owner: &TestPasskeyAuthority) -> Self {
         let mut state = test_state(d);
         state.browser_internet = granted_browser_internet(d);
-        let reads = Arc::new(Reads(AtomicUsize::new(0)));
+        let reads = Arc::new(Reads::default());
         let registry = Arc::new(ProviderRegistry::new());
         registry
             .register_sub_provider("chain", reads.clone())
@@ -182,7 +196,23 @@ impl Fixture {
             .await
             .is_some()
     }
-    async fn post(&self, path: &str, origin: &str, host: &str, v: Value) -> Option<Value> {
+    fn store(&self, bytes: &[u8]) -> u64 {
+        let d = &self.state.data_dir;
+        let root = &self.who.root;
+        let uri = format!("{}/{STORE}", root.localhost_root());
+        let path = rooted_localhost_fs_path(d, &uri).unwrap();
+        crate::auth::write_protected_principal_root_object_resolved(d, root, &uri, &path, bytes)
+            .unwrap();
+        fs::metadata(path).unwrap().len()
+    }
+    async fn register(&self) -> String {
+        self.offer("0x14").await;
+        let url = self.add().await.unwrap();
+        assert_eq!(self.read(&url, "eth_chainId").await, Some(json!("0x14")));
+        assert!(self.finish(true).await);
+        url
+    }
+    async fn rpc_reply(&self, path: &str, origin: &str, host: &str, v: Value) -> Option<Value> {
         let mut request = Request::post(path).header("host", host);
         if !origin.is_empty() {
             request = request.header("origin", origin)
@@ -202,7 +232,12 @@ impl Fixture {
             serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 8192).await.unwrap())
                 .unwrap();
         assert_eq!(v["id"], 7);
-        Some(v["result"].clone())
+        Some(v)
+    }
+    async fn post(&self, path: &str, origin: &str, host: &str, v: Value) -> Option<Value> {
+        let reply = self.rpc_reply(path, origin, host, v).await?;
+        assert!(reply.get("error").is_none());
+        Some(reply.get("result").expect("JSON-RPC result").clone())
     }
     async fn read(&self, path: &str, method: &str) -> Option<Value> {
         self.post(path, PIN, HOST, call(method, json!([]))).await
@@ -317,7 +352,7 @@ async fn exact_reads_and_zero_upstream_on_refusal() {
     extra["rpc_url"] = json!("https://example.invalid");
     assert!(f.post(&url, PIN, HOST, extra).await.is_none());
     assert!(f.post(&url, PIN, HOST, json!([id])).await.is_none());
-    assert_eq!(f.reads.0.load(Ordering::SeqCst), 0);
+    assert_eq!(f.reads.count.load(Ordering::SeqCst), 0);
     let address = format!("0x{}", "ab".repeat(20));
     let tx = json!({"to":address,"from":address});
     let hash = json!([format!("0x{}", "44".repeat(32))]);
@@ -364,7 +399,7 @@ async fn exact_reads_and_zero_upstream_on_refusal() {
     for method in ["eth_chainId", "eth_blockNumber"] {
         assert!(f.read(&url, method).await.is_none());
     }
-    assert_eq!(f.reads.0.load(Ordering::SeqCst), 13);
+    assert_eq!(f.reads.count.load(Ordering::SeqCst), 13);
 }
 
 #[tokio::test]
@@ -547,4 +582,272 @@ async fn no_add_without_listener_certificate_and_supported_pin() {
     fs::remove_file(dir.path().join("wallet-bridge-tls/leaf.key")).unwrap();
     f.offer("0x14").await;
     assert!(f.add().await.is_none());
+}
+
+#[tokio::test]
+async fn wallet_bridge_unprotected_home_unlinks_after_metamask_transaction() {
+    for pin in [None, Some(PIN)] {
+        handoff_then_unlink(pin).await;
+    }
+}
+
+async fn handoff_then_unlink(pin: Option<&'static str>) {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let owner = passkey_authority(d);
+    let launch = |app| projection_launch_token_for_authority_context(d, app, &owner);
+    let wallet = launch(WALLET_CAPSULE_ID);
+    let address = format!("0x{}", "11".repeat(20));
+    let account = json!({"account_id":"linked","principal_id":owner.principal_id,
+        "proof_binding_id":owner.proof_binding_id,"chain_namespace":"eip155:20","address":address,
+        "proof_type":"siwe","connector_id":WALLET_METAMASK_CAPSULE_ID,"linked_at":now_ts()});
+    let provider = Arc::new(MockWalletProvider {
+        accounts: TokioMutex::new(vec![account]),
+        ..Default::default()
+    });
+    let state = wallet_chain_test_state_with_shared_wallet_provider(d, provider.clone()).await;
+    let ep = Endpoint(endpoint().0, pin);
+    let app = gateway_router_with_api_url(state.clone(), ep.0.clone()).layer(Extension(ep));
+    let post = async |path: &str, token: &str, origin, body: Value| {
+        let req = test_browser_request(HOST, origin)
+            .method("POST")
+            .uri(path)
+            .header("x-elastos-home-token", token)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let r = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "{path}");
+        serde_json::from_slice::<Value>(&axum::body::to_bytes(r.into_body(), 65536).await.unwrap())
+            .unwrap()
+    };
+    let tx =
+        json!({"from":address, "to":format!("0x{}", "22".repeat(20)), "value":"0x1", "data":"0x"});
+    post(
+        "/api/apps/browser/wallet/request-transaction",
+        &launch(BROWSER_CAPSULE_ID),
+        "null",
+        json!({
+            "method":"eth_sendTransaction", "params":[tx], "account_id":"linked",
+            "chain_namespace":"eip155:20", "address":address,
+            "page_url":"https://shop.example/", "origin":"https://shop.example"
+        }),
+    )
+    .await;
+    let approval = provider.approvals.lock().await[0].clone();
+    let id = approval["request_id"].as_str().unwrap();
+    let home = async |action: &str, body| {
+        let path = format!("/api/apps/home/wallet-connector/approvals/{id}/{action}");
+        post(&path, &owner.home_token, "http://127.0.0.1:61180", body).await
+    };
+    let mut input = json!({"wallet_token":wallet,"payload_hash":approval["payload_hash"]});
+    input["review_id"] = home("review", input.clone()).await["review_id"].clone();
+    home("confirm", input).await;
+    let connector = json!({
+        "schema":"elastos.home.wallet-connector.effect.request/v1",
+        "connector_id":WALLET_METAMASK_CAPSULE_ID,
+        "connector_token":launch(WALLET_METAMASK_CAPSULE_ID)
+    });
+    let result = home("handoff", connector).await;
+    assert!(result["handoff"]["transaction"].is_object());
+    let active = state
+        .browser_internet
+        .bridge
+        .lock()
+        .await
+        .active(d, &owner.principal_id);
+    let step = step_up_token_for_app_context(
+        d,
+        WALLET_CAPSULE_ID,
+        &wallet,
+        "wallet.account.delete",
+        &json!({"account_id":"linked"}),
+    );
+    let req = test_browser_request(HOST, "null")
+        .method("DELETE")
+        .uri("/api/apps/wallet/wallet/accounts/linked")
+        .header("x-elastos-home-token", wallet)
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"step_up_token":step}).to_string()))
+        .unwrap();
+    assert_eq!(app.oneshot(req).await.unwrap().status(), StatusCode::OK);
+    assert!(provider.accounts.lock().await[0]["revoked_at"].is_number());
+    assert_eq!(active, pin.is_some(), "only a configured bridge can offer");
+}
+
+#[tokio::test]
+async fn wallet_bridge_expires_unused_offers() {
+    let (dir, owner) = setup();
+    let f = Fixture::new(dir.path(), &owner).await;
+    f.offer("0x14").await;
+    let mut book = f.state.browser_internet.bridge.lock().await;
+    assert!(book.active(dir.path(), &owner.principal_id));
+    book.expire(&owner.principal_id);
+    assert!(!book.active(dir.path(), &owner.principal_id));
+}
+
+#[tokio::test]
+async fn wallet_bridge_revoke_clears_memory_without_creating_a_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let owner = passkey_authority(d);
+    let f = Fixture::new(d, &owner).await;
+    f.offer("0x14").await;
+    assert!(f.control(json!({"action":"revoke"})).await.is_some());
+    assert!(!f
+        .state
+        .browser_internet
+        .bridge
+        .lock()
+        .await
+        .active(d, &owner.principal_id));
+    let path =
+        rooted_localhost_fs_path(d, &format!("{}/{STORE}", f.who.root.localhost_root())).unwrap();
+    assert!(!path.parent().unwrap().exists());
+}
+
+#[tokio::test]
+async fn wallet_bridge_provider_error_is_not_bytecode() {
+    let (dir, owner) = setup();
+    let f = Fixture::new(dir.path(), &owner).await;
+    let url = f.register().await;
+    let reply = f
+        .rpc_reply(&url, PIN, HOST, call("eth_getCode", json!(["invalid"])))
+        .await
+        .unwrap();
+    assert_eq!(f.reads.count.load(Ordering::SeqCst), 1);
+    assert_eq!(reply["jsonrpc"], "2.0");
+    assert!(reply.get("result").is_none());
+    assert!(reply["error"]["code"].is_number());
+    assert!(reply["error"]["message"].is_string());
+}
+
+#[tokio::test]
+async fn wallet_bridge_slow_read_allows_concurrent_revoke() {
+    use tokio::time::{timeout, Duration};
+    let (dir, owner) = setup();
+    let f = Fixture::new(dir.path(), &owner).await;
+    let url = f.register().await;
+    let read = f.post(
+        &url,
+        PIN,
+        HOST,
+        call(
+            "eth_getBalance",
+            json!([format!("0x{}", "12".repeat(20)), "pending"]),
+        ),
+    );
+    let revoke = async {
+        f.reads.started.notified().await;
+        assert!(f.control(json!({"action":"revoke"})).await.is_some());
+        assert!(f.read(&url, "eth_chainId").await.is_none());
+        f.reads.resume.notify_one();
+    };
+    let (reply, ()) = timeout(Duration::from_secs(5), async { tokio::join!(read, revoke) })
+        .await
+        .expect("revoke waited for the provider");
+    assert_eq!(reply, Some(json!("balance")));
+}
+
+#[tokio::test]
+async fn wallet_bridge_body_limit() {
+    let (dir, owner) = setup();
+    let f = Fixture::new(dir.path(), &owner).await;
+    let url = f.register().await;
+    for (len, status) in [
+        (262144, StatusCode::OK),
+        (262145, StatusCode::PAYLOAD_TOO_LARGE),
+    ] {
+        let mut body = call("eth_chainId", json!([])).to_string().into_bytes();
+        body.resize(len, b' ');
+        let request = Request::post(&url)
+            .header("host", HOST)
+            .header("origin", PIN)
+            .body(Body::from(body))
+            .unwrap();
+        assert_eq!(
+            f.rpc.clone().oneshot(request).await.unwrap().status(),
+            status
+        );
+    }
+}
+
+#[test]
+fn wallet_bridge_pem_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut pem = cert(d, "127.0.0.1", false).into_bytes();
+    let path = d.join("wallet-bridge-tls/ca.pem");
+    pem.resize(65536, b'\n');
+    fs::write(&path, &pem).unwrap();
+    assert!(endpoint().tls(d).is_ok());
+    pem.push(b'\n');
+    fs::write(&path, pem).unwrap();
+    assert!(endpoint().tls(d).is_err());
+}
+
+#[tokio::test]
+async fn wallet_bridge_store_limit() {
+    let (dir, owner) = setup();
+    let f = Fixture::new(dir.path(), &owner).await;
+    let mut rows = b"{}".to_vec();
+    assert!(f.store(&rows) < 65536);
+    f.offer("0x14").await;
+    assert!(f.add().await.is_some());
+    // Whitespace keeps the decrypted registration map valid.
+    rows.resize(65536, b' ');
+    assert!(f.store(&rows) > 65536);
+    f.offer("0x14").await;
+    assert!(f.add().await.is_none());
+}
+
+#[tokio::test]
+async fn wallet_bridge_registration_limit_allows_reuse() {
+    let (dir, owner) = setup();
+    let f = Fixture::new(dir.path(), &owner).await;
+    let mut rows = json!({});
+    for i in 0..31u8 {
+        let token = data_encoding::BASE64URL_NOPAD.encode(&[i; 32]);
+        let digest: [u8; 32] = Sha256::digest(&token).into();
+        rows[format!("{PIN} https://localhost:{}/chain/esc", 60000 + u16::from(i))] =
+            json!([token, digest]);
+    }
+    assert!(f.store(&serde_json::to_vec(&rows).unwrap()) < 65536);
+    let url = f.register().await;
+    f.offer("0x2105").await;
+    assert!(f.add().await.is_none());
+    f.offer("0x14").await;
+    assert_eq!(f.add().await, Some(url));
+}
+
+#[tokio::test]
+async fn wallet_bridge_control_requires_configured_home_origin_and_home_token() {
+    let (dir, owner) = setup();
+    let f = Fixture::new(dir.path(), &owner).await;
+    let url = f.register().await;
+    let capsule = app_token_for_authority(dir.path(), WALLET_CAPSULE_ID, &owner);
+    for (host, origin, token, status) in [
+        (
+            "localhost:61180",
+            "http://localhost:61180",
+            &owner.home_token,
+            StatusCode::CONFLICT,
+        ),
+        (HOST, "null", &capsule, StatusCode::FORBIDDEN),
+    ] {
+        let request = test_browser_request(host, origin)
+            .method("POST")
+            .uri("/api/apps/home/wallet-connector/bridge")
+            .header("x-elastos-home-token", token)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"action":"revoke"}"#))
+            .unwrap();
+        assert_eq!(
+            f.home.clone().oneshot(request).await.unwrap().status(),
+            status
+        );
+        assert_eq!(f.read(&url, "eth_chainId").await, Some(json!("0x14")));
+    }
+    assert!(f.control(json!({"action":"revoke"})).await.is_some());
+    assert!(f.read(&url, "eth_chainId").await.is_none());
 }

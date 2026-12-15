@@ -99,10 +99,15 @@ fn records(data: &FsPath, owner: &str, replace: Option<&Rows>) -> anyhow::Result
     let uri = format!("{local}/{STORE}");
     let path = rooted_localhost_fs_path(data, &uri).context("path")?;
     auth::ensure_no_symlink_components(data, &path)?;
+    let parent = path.parent().context("registration directory")?;
     if let Some(rows) = replace {
+        // Revoking an in-memory offer has no persistent state to clear.
+        if rows.is_empty() && !parent.try_exists()? {
+            return Ok(Rows::new());
+        }
         let bytes = serde_json::to_vec(rows)?;
         auth::write_protected_principal_root_object_resolved(data, &root, &uri, &path, &bytes)?;
-    } else if path.parent().unwrap().try_exists()? {
+    } else if parent.try_exists()? {
         let bytes = read_bounded(data, owner, local, &uri, &path, 65536)?;
         let rows: Rows = serde_json::from_slice(&bytes)?;
         for (token, digest) in rows.values() {
@@ -136,7 +141,16 @@ impl Book {
         };
         self.0.insert(owner, attempt);
     }
-    pub(super) fn active(&self, data: &FsPath, owner: &str) -> bool {
+    #[cfg(test)]
+    pub(super) fn expire(&mut self, owner: &str) {
+        self.0.get_mut(owner).unwrap().expires = 0;
+    }
+    fn prune(&mut self) {
+        let now = now_ts();
+        self.0.retain(|_, a| a.expires > now);
+    }
+    pub(super) fn active(&mut self, data: &FsPath, owner: &str) -> bool {
+        self.prune();
         self.0.contains_key(owner) || !records(data, owner, None).is_ok_and(|rows| rows.is_empty())
     }
     pub(super) fn revoke(&mut self, data: &FsPath, owner: &str) -> anyhow::Result<()> {
@@ -167,7 +181,7 @@ pub(super) async fn control(
     let result: anyhow::Result<Value> = async {
         ensure!(single_header(&headers, "origin") == Some(ep.0.as_str()));
         let owner = context.principal_id();
-        book.0.retain(|_, a| a.expires > now_ts());
+        book.prune();
         let (id, finish, valid) = match action {
             Control::Revoke => {
                 book.revoke(data, owner)?;
@@ -259,20 +273,24 @@ async fn rpc(
     let chain = if path == "/chain/esc" { 20 } else { 8453 };
     let digest = Sha256::digest(token);
     let mut book = state.browser_internet.bridge.lock().await;
-    book.0.retain(|_, a| a.expires > now_ts());
+    book.prune();
     let key = format!("{pin} https://{host}{path}");
     let matches = |(_, hash): &Secret| bool::from(hash.ct_eq(&digest));
     let current = |a: &&mut Attempt| matches!(&a.pending, Some((k,s)) if k == &key && matches(s));
-    let pending = book.0.values_mut().find(current);
-    if pending.is_none() {
-        let owners = auth::active_passkey_principals(&state.data_dir).map_err(|_| denied)?;
-        let mut live = owners
-            .iter()
-            .filter_map(|p| records(&state.data_dir, &p.principal_id, None).ok());
-        if !live.any(|rows| rows.get(&key).is_some_and(matches)) {
-            return Err(denied);
+    // Only pending validation needs a mutable attempt during the consent check.
+    let pending = match tokio::sync::MutexGuard::try_map(book, |b| b.0.values_mut().find(current)) {
+        Ok(attempt) => Some(attempt),
+        Err(_book) => {
+            let owners = auth::active_passkey_principals(&state.data_dir).map_err(|_| denied)?;
+            let mut live = owners
+                .iter()
+                .filter_map(|p| records(&state.data_dir, &p.principal_id, None).ok());
+            if !live.any(|rows| rows.get(&key).is_some_and(matches)) {
+                return Err(denied);
+            }
+            None
         }
-    }
+    };
     let cors = [
         ("access-control-allow-origin", pin),
         ("access-control-allow-methods", "POST"),
@@ -292,16 +310,21 @@ async fn rpc(
     }
     let result = match (r.method.as_str(), r.params.as_slice()) {
         ("eth_chainId", []) => {
-            if let Some(a) = pending {
+            if let Some(mut a) = pending {
                 a.validated = true;
             }
             json!(format!("0x{chain:x}"))
         }
         ("net_version", []) => json!(chain.to_string()),
         _ => {
-            let read = fence.scope(read_chain(&state, chain, &r.method, &r.params));
-            let reply = timeout(Duration::from_secs(20), read).await;
-            reply.unwrap_or(None).ok_or(denied)?
+            let (call, field) = chain_request(chain, &r.method, &r.params).ok_or(denied)?;
+            let read = fence.scope(read_chain(&state, call, field));
+            let Ok(Some(value)) = timeout(Duration::from_secs(20), read).await else {
+                let error = json!({"code":-32000,"message":"Chain read failed"});
+                let reply = json!({"jsonrpc":"2.0","id":r.id,"error":error});
+                return Ok((cors, Json(reply)).into_response());
+            };
+            value
         }
     };
     let reply = json!({"jsonrpc":"2.0","id":r.id,"result":result});
@@ -309,7 +332,11 @@ async fn rpc(
 }
 
 // Only named fields cross to the typed provider. The listener supplies the network.
-async fn read_chain(state: &GatewayState, chain: u64, method: &str, p: &[Value]) -> Option<Value> {
+fn chain_request(
+    chain: u64,
+    method: &str,
+    p: &[Value],
+) -> Option<(BrowserProviderResourceCall, &'static str)> {
     let network = browser_chain_namespace_network(&format!("eip155:{chain}"))?;
     let history = "block_count newest_block reward_percentiles";
     let (op, field, names) = match method {
@@ -345,6 +372,17 @@ async fn read_chain(state: &GatewayState, chain: u64, method: &str, p: &[Value])
     args["network"] = json!(network);
     let uri = format!("elastos://chain/{network}/{op}");
     let call = browser_provider_resource_call("chain", op, uri, args).ok()?;
+    Some((call, field))
+}
+
+async fn read_chain(
+    state: &GatewayState,
+    call: BrowserProviderResourceCall,
+    field: &str,
+) -> Option<Value> {
     let reply = browser_provider_resource_response(state, call).await.ok()?;
+    if reply["status"] != "ok" || provider_response_error_message(&reply).is_some() {
+        return None;
+    }
     provider_response_data(&reply)?.get(field).cloned()
 }
