@@ -115,7 +115,7 @@ pub fn run_v2_guest(bytes: Vec<u8>, ready: impl FnOnce() -> io::Result<()>) -> i
         #[cfg(test)]
         delivered_ticks: None,
         #[cfg(feature = "test-fixtures")]
-        observed_presses: None,
+        observed_inputs: None,
     };
     let stop = control.stop_requested.clone();
     let cancel = control.cancel_requested.clone();
