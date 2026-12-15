@@ -1,0 +1,210 @@
+//! The built-in Carrier owns Home's www switch and exact host list.
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::future::Future;
+use std::io::{self, Read};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::time::Duration;
+
+use anyhow::ensure;
+use nix::fcntl::{open, openat, OFlag};
+use nix::sys::stat::Mode;
+use tokio::sync::watch;
+use url::Url;
+
+const SCHEMA: &str = "elastos.carrier.www-policy/v1";
+const FILE: &str = "www-policy.json";
+const LIMIT: u64 = 64 * 1024;
+
+#[derive(Debug)]
+pub(crate) struct CarrierWwwUnavailable;
+impl std::fmt::Display for CarrierWwwUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("carrier_www_unavailable")
+    }
+}
+impl std::error::Error for CarrierWwwUnavailable {}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct Policy {
+    schema: String,
+    enabled: bool,
+    allowed_hosts: Option<Vec<String>>,
+}
+
+impl Policy {
+    fn normalize(&mut self) -> anyhow::Result<()> {
+        ensure!(self.schema == SCHEMA);
+        let hosts = self.allowed_hosts.as_deref_mut().unwrap_or_default();
+        ensure!(hosts.len() <= 64);
+        for host in hosts {
+            host.make_ascii_lowercase();
+            ensure!(host.len() <= 253);
+            for label in host.split('.') {
+                ensure!((1..=63).contains(&label.len()));
+                ensure!(!label.starts_with('-') && !label.ends_with('-'));
+                let valid = |b: u8| b.is_ascii_alphanumeric() || b == b'-';
+                ensure!(label.bytes().all(valid));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn private(file: &File) -> anyhow::Result<()> {
+    let meta = file.metadata()?;
+    ensure!(meta.uid() == nix::unistd::geteuid().as_raw() && meta.mode() & 0o077 == 0);
+    Ok(())
+}
+
+fn read_policy(dir: &Path) -> anyhow::Result<Option<Policy>> {
+    let flags = OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
+    let folder = match open(dir, flags | OFlag::O_DIRECTORY, Mode::empty()) {
+        Err(nix::errno::Errno::ENOENT) => return Ok(None),
+        other => File::from(other?),
+    };
+    private(&folder)?;
+    let file = match openat(&folder, FILE, flags, Mode::empty()) {
+        Err(nix::errno::Errno::ENOENT) => return Ok(None),
+        other => File::from(other?),
+    };
+    private(&file)?;
+    ensure!(file.metadata()?.is_file());
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= LIMIT);
+    let mut policy: Policy = serde_json::from_slice(&bytes)?;
+    policy.normalize()?;
+    Ok(Some(policy))
+}
+
+pub(crate) fn check_allowed(home: &Path, url: &Url) -> Result<(), CarrierWwwUnavailable> {
+    if let Some(policy) = read_policy(&home.join("carrier")).map_err(|_| CarrierWwwUnavailable)? {
+        let host = url.host_str().ok_or(CarrierWwwUnavailable)?;
+        if !policy.enabled
+            || policy
+                .allowed_hosts
+                .is_some_and(|list| !list.iter().any(|h| h == host))
+        {
+            return Err(CarrierWwwUnavailable);
+        }
+    }
+    Ok(())
+}
+
+type Signal = watch::Sender<u64>;
+fn signal(home: &Path) -> Arc<Signal> {
+    static HOMES: LazyLock<Mutex<HashMap<PathBuf, Weak<Signal>>>> = LazyLock::new(Mutex::default);
+    let key = crate::auth_state_files::home_key(home);
+    let mut homes = HOMES.lock().unwrap_or_else(|e| e.into_inner());
+    homes.retain(|_, s| s.strong_count() > 0);
+    let entry = homes.entry(key).or_default();
+    entry.upgrade().unwrap_or_else(|| {
+        let signal = Arc::new(watch::channel(0).0);
+        *entry = Arc::downgrade(&signal);
+        signal
+    })
+}
+
+/// Replace the owner's www policy. None permits all otherwise approved hosts.
+pub fn set_policy(
+    home: &Path,
+    enabled: bool,
+    allowed_hosts: Option<Vec<String>>,
+) -> anyhow::Result<()> {
+    let mut policy = Policy {
+        schema: SCHEMA.into(),
+        enabled,
+        allowed_hosts,
+    };
+    policy.normalize()?;
+    let dir = home.join("carrier");
+    match fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        other => other?,
+    }
+    read_policy(&dir)?;
+    crate::auth::atomic_write(&dir.join(FILE), &serde_json::to_vec(&policy)?)?;
+    signal(home).send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+    Ok(())
+}
+
+pub(crate) async fn cancelled(
+    home: &Path,
+    url: &Url,
+    mut ended: watch::Receiver<u64>,
+) -> anyhow::Error {
+    let signal = signal(home);
+    let mut changed = signal.subscribe();
+    loop {
+        if let Err(error) = check_allowed(home, url) {
+            return error.into();
+        }
+        tokio::select! {
+            _ = ended.changed() => return anyhow::anyhow!("hosted access ended during send"),
+            _ = changed.changed() => (),
+            _ = tokio::time::sleep(Duration::from_millis(250)) => (),
+        }
+    }
+}
+
+/// The broker supplies a lazy, route-specific resolver and TLS pinning future.
+pub(crate) async fn client(
+    home: &Path,
+    url: &Url,
+    pre_lookup: impl Fn() -> anyhow::Result<()>,
+    resolve: impl Future<Output = io::Result<reqwest::Client>>,
+    cancelled: impl Future<Output = anyhow::Error>,
+) -> anyhow::Result<reqwest::Client> {
+    let check = || {
+        check_allowed(home, url)?;
+        pre_lookup()
+    };
+    check()?;
+    let client = tokio::select! {
+        biased;
+        error = cancelled => return Err(error),
+        client = resolve => client?,
+    };
+    check()?;
+    Ok(client)
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn carrier_www_private_policy_interrupts_lookup() -> anyhow::Result<()> {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use tokio::time::timeout;
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let url = &Url::parse("https://example.org/")?;
+    check_allowed(home, url)?;
+    set_policy(home, true, Some(vec!["EXAMPLE.org".into()]))?;
+    check_allowed(home, url)?;
+    let (_end, rx) = watch::channel(0);
+    let stop = cancelled(home, url, rx);
+    let wait = client(home, url, || Ok(()), std::future::pending(), stop);
+    tokio::pin!(wait);
+    assert!(timeout(Duration::from_millis(1), &mut wait).await.is_err());
+    set_policy(home, false, None)?;
+    let error = timeout(Duration::from_millis(10), wait).await?.unwrap_err();
+    assert!(error.is::<CarrierWwwUnavailable>());
+    set_policy(home, true, None)?;
+    let file = home.join("carrier").join(FILE);
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644))?;
+    assert!(check_allowed(home, url).is_err());
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
+    let mut bytes = fs::read(&file)?;
+    bytes.resize(LIMIT as usize + 1, b' ');
+    for bad in [bytes, vec![b'{']] {
+        fs::write(&file, bad)?;
+        assert!(check_allowed(home, url).is_err());
+    }
+    fs::remove_file(&file)?;
+    symlink("missing", &file)?;
+    assert!(check_allowed(home, url).is_err());
+    Ok(())
+}

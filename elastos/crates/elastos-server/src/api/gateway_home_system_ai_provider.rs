@@ -74,6 +74,10 @@ const HOSTED_CONNECTION_NETWORK_FAILED: &str =
 #[cfg(any(test, target_os = "macos"))]
 fn hosted_transport_error(err: anyhow::Error) -> anyhow::Error {
     let message = match err.to_string().as_str() {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        _ if err.is::<crate::carrier_www::CarrierWwwUnavailable>() => {
+            "Carrier www access is unavailable for this host. Ask the Home owner to check the www policy."
+        }
         "hosted egress requires an Inbox decision" => HOSTED_CONNECTION_PENDING,
         "hosted connection request was denied" => HOSTED_CONNECTION_DENIED,
         "hosted egress request was denied or ended" => HOSTED_ACCESS_CLOSED,
