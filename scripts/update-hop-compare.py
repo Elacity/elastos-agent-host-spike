@@ -128,6 +128,10 @@ Run performs both selectors, retains private split output and data, and checks
 all owned process groups and verified holder/consumer executable roots during
 cleanup. Self-tests prove the observer only; installed proof needs real-runtime.
 
+Set ELASTOS_UPDATE_HOP_TARGET_VERSION across the job or pass the same
+--target-version to build-ci-hop, generate-ci-hop, inspect, run and check-result.
+System applies the release after that target. The default advances one version per hop.
+
 For an approved local Mac rehearsal, pass
 --local-rehearsal local-rehearsal:<40-character-source-commit>:<fixture-name>
 to build-ci-hop, generate-ci-hop, inspect and run. This selector requires the
@@ -976,6 +980,8 @@ def cli_admit(config, local_rehearsal=None):
              "unknown-kind components must be new's plus one unknown external kind")
     if "previous" in manifest:
         cli_admit_previous(root, manifest, env)
+    else:
+        need(CLI_TARGET_ENV not in os.environ, "hop target requires a previous release fixture")
     if manifest["proof_kind"] == "real-runtime":
         for publication in (old, new):
             cli_native_executable(cli_path(root, publication["binary"]), manifest["platform"])
@@ -1200,7 +1206,7 @@ def cli_prepare_ci_disk():
     return receipt
 
 
-def cli_build_hop(root, runtime, previous, local_rehearsal=None):
+def cli_build_hop(root, runtime, previous, local_rehearsal=None, target_version=None):
     """Keep the pinned published Runtime as old; compile this source as the release after it
     (new, which old's CLI installs) and the one after that (next, which new's System applies)."""
     local_source = cli_local_rehearsal(local_rehearsal) if local_rehearsal is not None else None
@@ -1213,6 +1219,8 @@ def cli_build_hop(root, runtime, previous, local_rehearsal=None):
     disk = shutil.disk_usage(root.parent)
     need(disk.free >= 4 * 1024**3, "hop rebuild needs more free disk space than the volume has")
     pin = cli_previous_pin()
+    new_version = cli_next_version(pin["version"], target_version)
+    system_version = cli_advance_version(new_version)
     published = cli_previous_release(previous / "release.json", pin)
     release_platform = cli_host_platform()
     need(release_platform in published["platforms"], "previous release has no build for this host")
@@ -1230,17 +1238,17 @@ def cli_build_hop(root, runtime, previous, local_rehearsal=None):
     cli_native_executable(old, release_platform)
     processes = CliProcesses(root)
     command = ["cargo", "build", "--locked", "--release", "-p", "elastos-server", "--bin", "elastos"]
-    receipt = {"schema": "elastos.update-hop.build/v1", "source": source, "command": command, "status": "failed"}
+    receipt = {"schema": "elastos.update-hop.build/v1", "source": source, "command": command,
+               "target_version": new_version, "status": "failed"}
     if local_rehearsal is not None:
         receipt.update(proof_scope="local-rehearsal", reference=local_rehearsal)
     try:
         reply = processes.command([str(old), "--version"], cli_environment(root), root, "old-version", timeout=15)
         need(reply["exit"] == 0 and not processes.text("old-version", "stderr")
              and processes.text("old-version") == "elastos " + pin["version"] + "\n", "previous release Runtime version differs")
-        new_version = cli_next_version(pin["version"])
         receipt["old"] = {"version": pin["version"], "sha256": digest(old), "source": published["source"],
                           "release_sha256": pin["release_sha256"], "version_environment": None}
-        for name, label, version in (("new", "build-next", new_version), ("next", "build-system", cli_next_version(new_version))):
+        for name, label, version in (("new", "build-next", new_version), (CLI_SYSTEM_PHASE, "build-system", system_version)):
             env = dict(os.environ)
             env["ELASTOS_RELEASE_VERSION"] = version
             build_timeout = 1800
@@ -1520,11 +1528,13 @@ def cli_admit_previous(root, manifest, env):
          and manifest["files"][old["binary"]]["sha256"] == artifacts["binary"]["sha256"]
          and manifest["files"][previous["published_components"]]["sha256"] == artifacts["components"]["sha256"]
          and old["components"] == previous["components"], "old publication is not the pinned release")
-    need(manifest["new"]["version"] == cli_next_version(pin["version"]), "new publication is not the next release")
+    build = cli_json(cli_path(root, manifest["build"]))
+    target = cli_next_version(pin["version"], manifest.get("target_version"))
+    need(cli_recorded_target(manifest, pin["version"]) == target == manifest["new"]["version"], "manifest target version differs")
+    cli_check_build_versions(build, target, pin["version"])
     # New's System applies the release after it: this source compiled again, with new's support.
     system, new = manifest["publications"][CLI_SYSTEM_PHASE], manifest["publications"]["new"]
-    build = cli_json(cli_path(root, manifest["build"]))
-    need(manifest[CLI_SYSTEM_PHASE]["version"] == cli_next_version(manifest["new"]["version"])
+    need(manifest[CLI_SYSTEM_PHASE]["version"] == cli_advance_version(target)
          and manifest[CLI_SYSTEM_PHASE]["source"] == manifest["new"]["source"]
          and build[CLI_SYSTEM_PHASE]["version"] == manifest[CLI_SYSTEM_PHASE]["version"]
          and build[CLI_SYSTEM_PHASE]["sha256"] == manifest["files"][system["binary"]]["sha256"]
@@ -1692,6 +1702,7 @@ def cli_verify_setup_support(root, manifest, home_path):
 
 # The cross-version hop starts from the newest published release. The pin names
 # its maintainer-signed release by CID and SHA-256; pin-previous-release moves it.
+CLI_TARGET_ENV = "ELASTOS_UPDATE_HOP_TARGET_VERSION"
 CLI_PREVIOUS_PIN = Path(__file__).with_name("update-hop-previous-release.json")
 CLI_PREVIOUS_ORIGIN = "https://elastos.elacitylabs.com"
 CLI_PREVIOUS_ASSETS_ORIGIN = "https://github.com/elastos/elastos-runtime/releases/download"
@@ -1713,22 +1724,37 @@ CLI_PUBLISHED_RESERVE = 2 * 1024**3
 # From this release on, System installs a release whose support changed (#246); the
 # journey needs that of the pinned release.
 CLI_SYSTEM_INSTALLS_CHANGED_SUPPORT = "0.8.0-alpha.7"
-CLI_VERSION = r"(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*))?"
+# Match the installer's signed release format. Build metadata does not affect precedence.
+CLI_VERSION = (r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+               r"(?:-((?:alpha|beta|rc)\.(?:0|[1-9][0-9]*)))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?")
 
 
 def cli_version_order(version):
     """Semantic version precedence: numeric core, a prerelease before its release, then the
     prerelease fields (numeric before alphanumeric, a shorter prefix first)."""
-    match = re.fullmatch(CLI_VERSION, version)
+    match = re.fullmatch(CLI_VERSION, version) if isinstance(version, str) else None
     need(match is not None, "release version is not a plain semantic version")
     fields = [] if match[4] is None else match[4].split(".")
     return ([int(value) for value in match.groups()[:3]], match[4] is None,
             [(0, int(field), "") if field.isdigit() else (1, 0, field) for field in fields])
 
 
-def cli_next_version(version):
+def cli_next_version(version, target_version=None):
+    """Select the first upgrade only. A configured target also binds later fixture checks."""
+    configured = os.environ.get(CLI_TARGET_ENV)
+    if configured is not None:
+        need(target_version is None or target_version == configured, "configured hop target version differs")
+        target_version = configured
+    if target_version is None:
+        return cli_advance_version(version)
+    need(cli_version_order(target_version) > cli_version_order(version),
+         "hop target version must be newer than " + version)
+    return target_version
+
+
+def cli_advance_version(version):
     """The next release: the last numeric prerelease field, else the patch, plus one."""
-    match = re.fullmatch(CLI_VERSION, version)
+    match = re.fullmatch(CLI_VERSION, version) if isinstance(version, str) else None
     need(match is not None, "release version is not a plain semantic version")
     if match[4] is None:
         return ".".join([match[1], match[2], str(int(match[3]) + 1)])
@@ -1738,11 +1764,26 @@ def cli_next_version(version):
     return ".".join(match.groups()[:3]) + "-" + ".".join(fields)
 
 
+def cli_recorded_target(receipt, previous):
+    # Older v1 receipts can prove only the default hop, with no external target.
+    if "target_version" not in receipt and CLI_TARGET_ENV not in os.environ:
+        return cli_advance_version(previous)
+    return receipt.get("target_version")
+
+
+def cli_check_build_versions(build, target, previous):
+    need(isinstance(build, dict) and cli_recorded_target(build, previous) == target, "build target version differs")
+    for name, version in (("new", target), (CLI_SYSTEM_PHASE, cli_advance_version(target))):
+        entry = build.get(name, {})
+        need(isinstance(entry, dict) and entry.get("version") == entry.get("version_environment") == version,
+             name + " compiled version differs from the hop target")
+
+
 def cli_phase_version(manifest, phase):
     """Refusals are offered to an installed new release, so they claim the release after it."""
     if phase in ("old", "new"):
         return manifest[phase]["version"]
-    return cli_next_version(manifest["new"]["version"])
+    return cli_advance_version(manifest["new"]["version"])
 
 
 CLI_PIN_FIELDS = {"version", "release_cid", "release_sha256", "head_cid", "signer_did"}
@@ -1755,7 +1796,7 @@ def cli_release_pin_fields(pin, schema, extra, label):
          and re.fullmatch(r"[0-9a-f]{64}", pin["release_sha256"]) and pin["signer_did"].startswith("did:key:z")
          and re.fullmatch(r"Qm[1-9A-HJ-NP-Za-km-z]{44}", pin["head_cid"]),
          label + " pin differs")
-    cli_next_version(pin["version"])
+    cli_advance_version(pin["version"])
     return pin
 
 
@@ -2208,7 +2249,8 @@ def cli_install_previous_release(home_path, output, pin_path=None):
     return receipt
 
 
-def cli_generate_hop(root, runtime, next_runtime, system_runtime, build_receipt, support_home, previous, local_rehearsal=None, localhost_metadata=None):
+def cli_generate_hop(root, runtime, next_runtime, system_runtime, build_receipt, support_home, previous,
+                     local_rehearsal=None, localhost_metadata=None, target_version=None):
     """Generate a disposable signed hop from the pinned published release to this source
     and its refusal set for the admitted scope."""
     local_source = cli_local_rehearsal(local_rehearsal) if local_rehearsal is not None else None
@@ -2267,6 +2309,9 @@ def cli_generate_hop(root, runtime, next_runtime, system_runtime, build_receipt,
     source_did_manifest = Path(__file__).resolve().parents[1] / "capsules/did-provider/capsule.json" if CLI_DID_SETUP else None
     sets = {"new": qualify(support_home, localhost_metadata, source_did_manifest)}
     pin = cli_previous_pin()
+    old_version = pin["version"]
+    new_version = cli_next_version(old_version, target_version)
+    system_version = cli_advance_version(new_version)
     published = cli_previous_release(previous / "release.json", pin)
     previous_metadata = previous / CLI_LOCALHOST_METADATA
     old_did_manifest = previous / "support/capsules/did-provider/capsule.json" if CLI_DID_SETUP else None
@@ -2289,6 +2334,7 @@ def cli_generate_hop(root, runtime, next_runtime, system_runtime, build_receipt,
     source = local_source or {key: subprocess.check_output(["git", "rev-parse", ref], text=True).strip()
               for key, ref in (("commit", "HEAD"), ("tree", "HEAD^{tree}"))}
     manifest = {"schema": "elastos.update-hop.fixture/v1", "mode": CLI_MODE,
+                "target_version": new_version,
                 "proof_scope": "local-rehearsal" if local_rehearsal is not None else "ci-rehearsal", "proof_kind": "real-runtime",
                 "approval": "https://github.com/Elacity/elastos-runtime/issues/89#issuecomment-5972959202",
                 "reference": local_rehearsal if local_rehearsal is not None else "ci-rehearsal:" + os.environ["GITHUB_RUN_ID"] + ":" + os.environ["GITHUB_RUN_ATTEMPT"],
@@ -2488,12 +2534,11 @@ def cli_generate_hop(root, runtime, next_runtime, system_runtime, build_receipt,
         content(runtime_relative)
         content(next_relative)
         content(system_relative)
-        old_version, new_version = pin["version"], cli_next_version(pin["version"])
-        system_version = cli_next_version(new_version)
         need(execute([str(runtime_copy), "--version"]).decode() == "elastos " + old_version + "\n", "old Runtime must be the pinned release")
         need(execute([str(next_copy), "--version"]).decode() == "elastos " + new_version + "\n", "next Runtime must be a real compiled next release")
         need(execute([str(system_copy), "--version"]).decode() == "elastos " + system_version + "\n", "System Runtime must be a real compiled later release")
-        build = cli_json(build_receipt)
+        build = cli_json(root / manifest["build"])
+        cli_check_build_versions(build, new_version, old_version)
         need(build["status"] == "passed" and build["cleanup"]["passed"] and build["source"] == source, "hop build receipt differs")
         need(build.get("proof_scope", "ci-rehearsal") == manifest["proof_scope"], "hop build proof scope differs")
         if local_rehearsal is not None:
@@ -3969,6 +4014,7 @@ def cli_run(config, output, local_rehearsal=None):
         result["build"] = cli_json(cli_path(root, manifest["build"]))
     if "previous" in manifest:
         pin = cli_previous_pin()
+        result["target_version"] = manifest["new"]["version"]
         result["previous_release"] = {"version": pin["version"], "release_cid": pin["release_cid"], "release_sha256": pin["release_sha256"]}
     holder = output / "homes/holder"
     holder.mkdir(mode=0o700, parents=True)
@@ -4308,11 +4354,18 @@ def cli_check_result(result, platform):
     need(cli_version_order(previous["version"]) >= cli_version_order(CLI_SYSTEM_INSTALLS_CHANGED_SUPPORT),
          "the pinned release " + previous["version"] + " cannot install changed support from System; pin "
          + CLI_SYSTEM_INSTALLS_CHANGED_SUPPORT + " or later")
+    if "target_version" in result or CLI_TARGET_ENV in os.environ:
+        need(previous["version"] == cli_previous_pin()["version"], "hop target requires the pinned starting version")
+    target = cli_next_version(previous["version"], result.get("target_version"))
+    need(result["new"]["version"] == target, "installed release differs from the hop target version")
+    if "build" in result:
+        need(cli_recorded_target(result, previous["version"]) == target, "result target version differs")
+        cli_check_build_versions(result["build"], target, previous["version"])
     published = home["system"].get("published_system", {})
     need(published.get("phase") == "updated" and published.get("from") == previous["version"]
          and published.get("to") == result["new"]["version"],
          "the published release's System did not install the release with changed support")
-    stages, next_version = home["system"]["stages"], cli_next_version(result["new"]["version"])
+    stages, next_version = home["system"]["stages"], cli_advance_version(target)
     need(stages["refused"]["current_version"] == result["new"]["version"]
          and stages["next-updated"]["current_version"] == next_version,
          "System did not refuse the tampered offer and then apply " + next_version)
@@ -4363,12 +4416,19 @@ def main():
     parser.add_argument("--build-receipt", type=Path, help="exact CI Runtime build receipt")
     parser.add_argument("--support-home", type=Path, help="built source-home data directory for CI refusal generation")
     parser.add_argument("--previous", type=Path, help="fetch- or install-previous-release output: the pinned published release")
+    parser.add_argument("--target-version", help="expected first upgrade for build, generation, inspection, run and result checks")
     parser.add_argument("--localhost-metadata", type=Path, help="original qualified localhost capsule metadata archive")
     parser.add_argument("--local-rehearsal", metavar="REFERENCE", help="approved local-rehearsal:<source-commit>:<fixture-name> selector")
     args = parser.parse_args()
     os.umask(0o077)
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt("terminated")))
+    configured = os.environ.get(CLI_TARGET_ENV)
     try:
+        if args.target_version is not None:
+            need(args.operation in ("build-ci-hop", "generate-ci-hop", "inspect", "run", "check-result"),
+                 "target version applies only to upgrade operations")
+            need(configured is None or args.target_version == configured, "configured hop target version differs")
+            os.environ[CLI_TARGET_ENV] = args.target_version
         need(args.localhost_metadata is None or args.operation == "generate-ci-hop",
              "localhost metadata input applies only to fixture generation")
         if args.local_rehearsal is not None:
@@ -4394,16 +4454,18 @@ def main():
         if args.operation == "build-ci-hop":
             need(args.runtime is not None and args.previous is not None and args.output is None and args.root is None,
                  "hop build requires a Runtime and the previous release")
-            print(json.dumps(cli_build_hop(args.input, args.runtime, args.previous, args.local_rehearsal)))
+            print(json.dumps(cli_build_hop(args.input, args.runtime, args.previous, args.local_rehearsal, args.target_version)))
             return 0
         if args.operation == "generate-ci-hop":
             need(all(path is not None for path in (args.runtime, args.next_runtime, args.system_runtime, args.build_receipt, args.support_home, args.previous))
                  and args.output is None and args.root is None,
                  "hop generation requires the three Runtimes, build receipt, support-home and previous release inputs")
             print(json.dumps(cli_generate_hop(args.input, args.runtime, args.next_runtime, args.system_runtime, args.build_receipt, args.support_home,
-                                             args.previous, args.local_rehearsal, args.localhost_metadata)))
+                                             args.previous, args.local_rehearsal, args.localhost_metadata, args.target_version)))
             return 0
         value = read(args.input)
+        if args.target_version is not None:
+            need(value.get("mode") == CLI_MODE, "target version applies only to CLI fixtures")
         if args.local_rehearsal is not None:
             need(value.get("mode") == CLI_MODE, "local rehearsal applies only to CLI fixtures")
         if args.root is not None:
@@ -4425,6 +4487,9 @@ def main():
             result["capacity"] = error.capacity
         print(json.dumps(result), file=sys.stderr)
         return 2
+    finally:
+        if args.target_version is not None and configured is None:
+            os.environ.pop(CLI_TARGET_ENV, None)
 
 
 if __name__ == "__main__":

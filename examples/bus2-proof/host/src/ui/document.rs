@@ -242,6 +242,15 @@ fn check_block(
             })
         }
         Block::Button(button) => check_button(state, button, counts),
+        Block::Choice(_) => Err(BusError::Invalid(
+            "the proof renderer has no toggle or select".into(),
+        )),
+        Block::Composer(_) => Err(BusError::Invalid(
+            "the proof renderer has no composer".into(),
+        )),
+        Block::Tabs(_) | Block::ModalConfirm(_) => Err(BusError::Invalid(
+            "the proof renderer does not render tabs or confirmation".into(),
+        )),
         Block::Rule => Ok(Node::Rule),
         Block::Image(image) => {
             count_text(&image.alt, counts)?;
@@ -311,6 +320,12 @@ fn check_nested(state: &HostState, block: &Nested, counts: &mut Counts) -> Resul
             })
         }
         Nested::Button(button) => check_button(state, button, counts),
+        Nested::Choice(_) => Err(BusError::Invalid(
+            "the proof renderer has no toggle or select".into(),
+        )),
+        Nested::Composer(_) => Err(BusError::Invalid(
+            "the proof renderer has no composer".into(),
+        )),
         Nested::Rule => Ok(Node::Rule),
         Nested::Image(image) => {
             count_text(&image.alt, counts)?;
