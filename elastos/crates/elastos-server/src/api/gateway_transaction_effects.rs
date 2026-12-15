@@ -215,7 +215,10 @@ impl ExternalDispatch {
                 valid_sha256(&b.generation_digest)
                     && valid_bounded_text(scheme, 64)
                     && valid_bounded_text(id, 256)
-                    && b.bridge_origin == self.home_origin.replacen("http://", "https://", 1)
+                    && (b.bridge_origin == self.home_origin.replacen("http://", "https://", 1)
+                        || gateway_wallet_bridge::home_alias(&self.home_origin).is_some_and(
+                            |alias| b.bridge_origin == alias.replacen("http://", "https://", 1),
+                        ))
             );
         }
         self.tx_hash
@@ -1263,19 +1266,8 @@ pub(in crate::api::gateway) async fn ensure_exact_runtime_transaction_approval(
                     );
                     ensure_effect_wallet_approval(state, authority, &mut store, effect_index)
                         .await?
-                } else if effect.approval_snapshot.is_some() {
-                    // Polls return the live status. Home binds its consent to
-                    // the original pending snapshot until the handoff completes.
-                    approval
                 } else {
-                    let effect = &mut store.effects[effect_index];
-                    effect.approval_snapshot = Some(approval.clone());
-                    if effect.state == TransactionEffectState::Prepared {
-                        effect.state = TransactionEffectState::ApprovalPending;
-                    }
-                    stamp_effect_updated_at(effect);
-                    save_transaction_effect_store(state, &store)?;
-                    approval
+                    record_first_approval(state, &mut store, effect_index, approval)?
                 }
             }
             None => {
@@ -1498,7 +1490,21 @@ async fn ensure_effect_wallet_approval(
             )
         })?;
     validate_approval_snapshot(&effect, authority, &approval)?;
+    record_first_approval(state, store, effect_index, approval)
+}
+
+fn record_first_approval(
+    state: &GatewayState,
+    store: &mut RuntimeTransactionEffectStore,
+    effect_index: usize,
+    approval: Value,
+) -> Result<Value, (StatusCode, String)> {
     let effect = &mut store.effects[effect_index];
+    // Return the live status to polls and retries. Home checks the original
+    // pending snapshot again at release and before forwarding signed bytes.
+    if effect.approval_snapshot.is_some() {
+        return Ok(approval);
+    }
     effect.approval_snapshot = Some(approval.clone());
     if effect.state == TransactionEffectState::Prepared {
         effect.state = TransactionEffectState::ApprovalPending;

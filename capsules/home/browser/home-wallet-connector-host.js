@@ -382,19 +382,32 @@ async function completeApproval(connectorId, connectorToken, approvalRequestId, 
     connectorId,
     approvalRequestId,
   );
-  if (!bitcoin && !selected) {
-    ensureSameAddress(linkedAddress,handoff.signer,"Switch to the connected account before approving.");
-    try { selected = await walletForAccount(handoff.signer); ensureWalletPresent(selected); }
-    catch { throw new Error("Switch to the connected account before approving."); }
-  }
-  const provider = bitcoin || selected.provider;
-  observeWalletProvider(provider, connectorId);
+  // Runtime holds the transaction until release supplies handoff.transaction.
+  const control = (action, fields) => runtimePost("/api/apps/home/wallet-connector/bridge", {
+    action, id: handoff.request_id, ...fields,
+  });
   try {
+    if (!bitcoin && !selected) {
+      try {
+        ensureSameAddress(linkedAddress, handoff.signer, "Wallet account changed.");
+        selected = await walletForAccount(handoff.signer);
+        ensureWalletPresent(selected);
+      } catch {
+        throw new WalletAccountError();
+      }
+    }
+    const provider = bitcoin || selected.provider;
+    observeWalletProvider(provider, connectorId);
     if (connectorId === METAMASK_CONNECTOR_ID) {
-      return await completeEvmApproval(provider, connectorToken, handoff, evmChains, selected);
+      return await completeEvmApproval(provider, connectorToken, handoff, evmChains, selected, control);
     }
     return await completeBitcoinApproval(provider, connectorToken, handoff);
   } catch (error) {
+    if (handoff.chain_id && !handoff.transaction) {
+      await control("cancel", {payload_hash: handoff.payload_hash}).catch(() => {});
+      if (error instanceof WalletAccountError) throw error;
+      throw new Error("Home could not release the transaction. Request a new review.");
+    }
     if (Number(error?.code) === 4001) {
       await runtimePost(`/api/apps/home/wallet-connector/approvals/${encodedRequestId}/complete`,
         connectorBody(connectorId, connectorToken, {payload_hash:handoff.payload_hash,signer:handoff.signer,declined:true}));
@@ -405,19 +418,30 @@ async function completeApproval(connectorId, connectorToken, approvalRequestId, 
   }
 }
 
-async function completeEvmApproval(provider, connectorToken, handoff, evmChains, selected = null) {
-  const signer = requireEvmAddress(await currentEvmAccount(provider));
-  ensureSameAddress(signer, handoff.signer, "Switch to the connected account before approving.");
+class WalletAccountError extends Error {
+  constructor() {
+    super("Switch to the connected account before approving.");
+  }
+}
+
+async function approvalSigner(provider, handoff) {
+  try {
+    const signer = requireEvmAddress(await currentEvmAccount(provider));
+    ensureSameAddress(signer, handoff.signer, "Switch to the connected account before approving.");
+    return signer;
+  } catch (error) {
+    if (handoff.chain_id && !handoff.transaction) throw new WalletAccountError();
+    throw error;
+  }
+}
+
+async function completeEvmApproval(provider, connectorToken, handoff, evmChains, selected, control) {
+  const signer = await approvalSigner(provider, handoff);
   const path = `/api/apps/home/wallet-connector/approvals/${encodeURIComponent(handoff.request_id)}/complete`;
   if (handoff.intent === "transaction_intent") {
     if (handoff.transaction) await ensureProviderChain(provider, handoff.transaction.chainId, evmChains);
-    else await releaseTransaction(provider, handoff, evmChains, selected);
-    const currentSigner = requireEvmAddress(await currentEvmAccount(provider));
-    ensureSameAddress(
-      currentSigner,
-      handoff.signer,
-      "Switch to the connected account before approving.",
-    );
+    else await releaseTransaction(provider, handoff, evmChains, selected, control);
+    const currentSigner = await approvalSigner(provider, handoff);
     const transactionHash = requireProviderResult(await provider.request({
       method: "eth_sendTransaction",
       params: [handoff.transaction],
@@ -499,23 +523,17 @@ function chooseRpc(wallet, chain) {
   });
 }
 
-async function releaseTransaction(provider, handoff, chains, selected) {
-  const { request_id: id, payload_hash, chain_id: target } = handoff;
-  const control = (action, fields) => runtimePost("/api/apps/home/wallet-connector/bridge", {action, id, ...fields});
-  try {
-    const added = await ensureProviderChain(provider, target, chains, control);
-    const generation = added ? added.generation : handoff.generation;
-    let mode = added ? "bridge" : "wallet_rpc";
-    if (!added && generation) mode = await chooseRpc(selected?.name || "MetaMask", requireEvmChain(chains, target).chainName);
-    if (!mode || normalizeChainId(await provider.request({method:"eth_chainId"})) !== target) throw new Error();
-    ensureSameAddress(await currentEvmAccount(provider), handoff.signer, "The wallet account changed.");
-    const reply = await control("release", {payload_hash, mode, generation:mode === "bridge" ? generation : undefined});
-    if (!hasExactKeys(reply, ["transaction"]) || !validTransaction(reply.transaction, handoff.signer) || reply.transaction.chainId !== target) throw new Error();
-    handoff.transaction = reply.transaction;
-  } catch {
-    await control("cancel", {payload_hash}).catch(() => {});
-    throw new Error("Release cancelled");
-  }
+async function releaseTransaction(provider, handoff, chains, selected, control) {
+  const { payload_hash, chain_id: target } = handoff;
+  const added = await ensureProviderChain(provider, target, chains, control);
+  const generation = added ? added.generation : handoff.generation;
+  let mode = added ? "bridge" : "wallet_rpc";
+  if (!added && generation) mode = await chooseRpc(selected?.name || "MetaMask", requireEvmChain(chains, target).chainName);
+  if (!mode || normalizeChainId(await provider.request({method:"eth_chainId"})) !== target) throw new Error();
+  await approvalSigner(provider, handoff);
+  const reply = await control("release", {payload_hash, mode, generation:mode === "bridge" ? generation : undefined});
+  if (!hasExactKeys(reply, ["transaction"]) || !validTransaction(reply.transaction, handoff.signer) || reply.transaction.chainId !== target) throw new Error();
+  handoff.transaction = reply.transaction;
 }
 
 async function ensureProviderChain(provider, chainId, chains, control) {

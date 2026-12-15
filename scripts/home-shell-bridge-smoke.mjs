@@ -286,6 +286,7 @@ function evmProvider(label, address) {
       switch (request?.method) {
         case "eth_requestAccounts":
         case "eth_accounts":
+          if (label === "metamask" && accountReplies?.length) return accountReplies.shift();
           return [address];
         case "eth_chainId":
           if (bridgeChoice === "Add" && !chainAdded) return "0x1";
@@ -294,6 +295,7 @@ function evmProvider(label, address) {
         case "eth_signTypedData_v4":
           return `0x${"ab".repeat(65)}`;
         case "eth_sendTransaction":
+          if (bridgeChoice === "Provider error") throw new Error("Cannot fetch https://localhost:61180/chain/esc/private");
           return `0x${"cd".repeat(32)}`;
         case "wallet_switchEthereumChain":
           if (bridgeChoice === "Add") throw {code:4902};
@@ -432,7 +434,7 @@ const externalLinkApps = {
 let externalLinkGate = null;
 let externalLinkResult = null;
 
-let bridgeChoice, heldTransaction, chainAdded;
+let bridgeChoice, heldTransaction, chainAdded, accountReplies;
 let failMetaMaskLaunch = false;
 globalThis.fetch = async (url, init = {}) => {
   const body = init.body ? JSON.parse(init.body) : null;
@@ -715,7 +717,10 @@ globalThis.fetch = async (url, init = {}) => {
   if (String(url).endsWith("/review")) return jsonResponse({review:txReview,review_id:"challenge"});
   if (url === "/api/apps/home/wallet-connector/bridge") {
     if (body.action === "add") return jsonResponse({chainId:"0x14",chainName:"ESC",nativeCurrency:{name:"ELA",symbol:"ELA",decimals:18},rpcUrls:["https://localhost:61180/chain/esc/private"]});
-    return jsonResponse(body.action === "finish" ? {generation} : {transaction:heldTransaction});
+    if (body.action === "finish") return jsonResponse({generation});
+    const transaction = heldTransaction;
+    if (body.action === "release" || body.action === "cancel") heldTransaction = null;
+    return jsonResponse(body.action === "release" ? {transaction} : {});
   }
   if (String(url).endsWith("/confirm")) { consent = body.review_id==="challenge" && body.payload_hash===payloadHash && structuredClone(txReview); return jsonResponse({}); }
   if (String(url).endsWith("/check")) {
@@ -757,6 +762,7 @@ globalThis.fetch = async (url, init = {}) => {
         },
       };
       if (bridgeChoice) {
+        if (heldTransaction) throw Error("Finish the current wallet transaction first.");
         heldTransaction = handoff.transaction;
         handoff = {...common, intent:handoff.intent, status:handoff.status, chain_id:heldTransaction.chainId,
           generation: ["Add","Direct"].includes(bridgeChoice) ? null : generation};
@@ -1963,11 +1969,32 @@ for (const [requestId, approvalRequestId, expectedMethod, expectedEffect] of [
 
 await refuseTx("used-confirmation");
 const generation = "ab".repeat(32);
+for (const [label, replies] of [
+  ["Locked", [[]]],
+  ["Changed account", [[metamaskAddress], [braveAddress]]],
+  ["Changed before release", [[metamaskAddress], [metamaskAddress], [braveAddress]]],
+]) {
+  bridgeChoice = "Direct";
+  accountReplies = replies;
+  consent = structuredClone(txReview);
+  const before = requests.length, start = injectedProviderCalls.length, id = "account-" + before;
+  sendWalletEffect(metamaskFrame,"wallet-metamask","metamask-token",id,{kind:"approve",approvalRequestId:txReview.request_id});
+  const {payload} = await waitForReply(metamaskFrame.replies,id);
+  const controls = requests.slice(before).filter(r => r.url.endsWith("/bridge"));
+  const cancel = controls[0]?.body;
+  assert(replies.length === 0 && !heldTransaction && controls.length === 1 && cancel?.action === "cancel"
+    && cancel.id === txReview.request_id && cancel.payload_hash === payloadHash
+    && !injectedProviderCalls.slice(start).some(c => c.method === "eth_sendTransaction")
+    && payload.error === "Switch to the connected account before approving.", label, payload);
+}
 for (const [label, mode] of [["Use the Home bridge", "bridge"], ["Use my walletâ€™s RPC", "wallet_rpc"],
-  ["Cancel", null], ["Add", "bridge"], ["Direct", "wallet_rpc"]]) {
+  ["Cancel", null], ["Add", "bridge"], ["Direct", "wallet_rpc"], ["Provider error", "bridge"]]) {
   bridgeChoice = label;
   consent = structuredClone(txReview);
-  FakeElement.prototype.showModal = function () { this.children.find(b => b.textContent === label).onclick({isTrusted:true}); };
+  const choice = label === "Provider error" ? "Use the Home bridge" : label;
+  FakeElement.prototype.showModal = function () {
+    this.children.find(b => b.textContent === choice).onclick({isTrusted:true});
+  };
   const start = injectedProviderCalls.length, before = requests.length, id = "choice-" + before;
   sendWalletEffect(metamaskFrame,"wallet-metamask","metamask-token",id,{kind:"approve",approvalRequestId:txReview.request_id});
   const {payload} = await waitForReply(metamaskFrame.replies,id);
@@ -1975,8 +2002,13 @@ for (const [label, mode] of [["Use the Home bridge", "bridge"], ["Use my walletâ
   if (label === "Add") assert(chainAdded && requests.slice(before).some(r => r.body?.action === "finish") && !JSON.stringify(payload).includes("/chain/esc/private"), label);
   assert(control?.action === (mode ? "release" : "cancel") && control.id === txReview.request_id && control.payload_hash === payloadHash
     && (control.mode ?? null) === mode && control.generation === (mode === "bridge" ? generation : undefined), label);
+  if (label === "Provider error") {
+    assert(payload.error === "Home could not confirm the transaction. Check your wallet before requesting a new review."
+      && !payload.result && !JSON.stringify(payload).includes("/chain/esc/private")
+      && !requests.slice(before).some(r => r.url.endsWith("/complete")), label, payload);
+  }
   assert(injectedProviderCalls.slice(start).filter(c => c.method === "eth_sendTransaction").length === Number(!!mode)
-    && (payload.result?.status === "completed") === !!mode && !JSON.stringify(payload).includes(generation), label);
+    && (payload.result?.status === "completed") === (!!mode && label !== "Provider error") && !JSON.stringify(payload).includes(generation), label);
 }
 delete FakeElement.prototype.showModal;
 bridgeChoice = null;

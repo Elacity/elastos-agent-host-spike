@@ -17,7 +17,24 @@ use tokio::{net::TcpStream, time::timeout};
 
 #[derive(Clone)]
 pub(super) struct Endpoint(pub String, pub Option<&'static str>);
+
+// Home can open the same HTTP listener by either name. Extension RPCs
+// still use the exact HTTPS address from registration.
+pub(super) fn home_alias(origin: &str) -> Option<String> {
+    let (host, port) = origin.strip_prefix("http://")?.split_once(':')?;
+    let alias = match host {
+        "localhost" => "127.0.0.1",
+        "127.0.0.1" => "localhost",
+        _ => return None,
+    };
+    Some(format!("http://{alias}:{port}"))
+}
+
 impl Endpoint {
+    pub(super) fn accepts_home_origin(&self, origin: &str) -> bool {
+        origin == self.0 || home_alias(&self.0).as_deref() == Some(origin)
+    }
+
     fn registration(&self, chain: &str) -> anyhow::Result<(String, String)> {
         let pin = self.1.context("profile")?;
         let host = self.0.strip_prefix("http://").context("Home")?;
@@ -294,14 +311,15 @@ pub(super) async fn control(
     let mut book = state.browser_internet.bridge.lock().await;
     let mut rejection = None;
     let result: anyhow::Result<Value> = async {
-        ensure!(single_header(&headers, "origin") == Some(ep.0.as_str()));
+        let origin = single_header(&headers, "origin").context("origin")?;
+        ensure!(ep.accepts_home_origin(origin));
         let owner = context.principal_id();
         book.prune();
         let transaction = |id: &str, hash: &str| -> anyhow::Result<_> {
             let a = book.0.get(owner).context("handoff")?;
             let h = a.handoff.as_ref().context("transaction")?;
             ensure!(a.context == context && a.id == id);
-            ensure!(h.origin == ep.0 && h.payload_hash == hash);
+            ensure!(h.origin == origin && h.payload_hash == hash);
             Ok(h.clone())
         };
         let (id, finish, valid) = match action {
