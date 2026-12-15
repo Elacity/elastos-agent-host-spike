@@ -205,3 +205,14 @@ impl Client {
         }
     }
 }
+
+#[cfg(test)]
+impl From<crate::managed_tests::registration::FixtureScope<'_>> for RegistrationScope {
+    fn from(scope: crate::managed_tests::registration::FixtureScope<'_>) -> Self {
+        Self {
+            ceremony: scope.ceremony.into(),
+            rp_id: scope.rp_id.into(),
+            origin: scope.origin.into(),
+        }
+    }
+}
