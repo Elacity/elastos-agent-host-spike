@@ -672,6 +672,16 @@ fn set_resolv_override(path: Option<PathBuf>) {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn chain_replay_init_routes_outside_the_allowed_set_are_refused() {
+        let b = super::super::bridge::route_bridge("https://evil.example");
+        let result = super::replay_inits(&b, &[serde_json::json!({})]).await;
+        assert!(
+            matches!(result, Err(super::BridgeError::Refused(s)) if s == "www_chain_routes_refused")
+        );
+        b.shutdown().await.unwrap();
+    }
+
     #[cfg(all(
         not(elastos_unsupported_os_check),
         any(

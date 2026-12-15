@@ -157,6 +157,7 @@ pub struct BridgeTail {
     /// Chain's resolver file. Empty for every other helper. A restart keeps
     /// the new helper here, on the bridge the caller already holds.
     chain_resolver: std::sync::Mutex<Option<Arc<super::chain_resolver::ChainResolver>>>,
+    chain_routes: Arc<std::sync::Mutex<super::chain_routes::ChainRouteState>>,
     pub(super) resolv_opened: std::sync::OnceLock<Option<(u64, u64)>>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     _local_brokers: Mutex<BrokerTasks>,
@@ -2893,6 +2894,7 @@ impl ProviderBridge {
         T: Serialize + Send + 'static,
     {
         let io = Arc::clone(&self.io);
+        let routes = Arc::clone(&self.chain_routes);
         // Cancellation still detaches the whole write/drain transaction. Carry
         // only its diagnostic context across that task boundary.
         let request_span = tracing::Span::current();
@@ -2905,14 +2907,8 @@ impl ProviderBridge {
             // Serialize first so the op can be named in the trace even when
             // the request is an untyped JSON value.
             let json = serde_json::to_string(&request).map_err(BridgeError::Serde)?;
-            let op = serde_json::from_str::<serde_json::Value>(&json)
-                .ok()
-                .and_then(|value| {
-                    value
-                        .get("op")
-                        .and_then(|op| op.as_str().map(str::to_string))
-                })
-                .unwrap_or_else(|| "?".to_string());
+            let request: serde_json::Value = serde_json::from_str(&json).map_err(BridgeError::Serde)?;
+            let op = request["op"].as_str().unwrap_or("?").to_owned();
             let started = std::time::Instant::now();
             // A raw request has no timeout (media preparation and custody
             // rounds legitimately run long) and holds this bridge's I/O
@@ -3012,6 +3008,13 @@ impl ProviderBridge {
                     .map_err(BridgeError::Io)?;
                 if n == 0 {
                     return Err(BridgeError::ProcessExited);
+                }
+                if op == "init" {
+                    let config = &request["config"];
+                    let settings = config["extra"].get("operator_settings").cloned()
+                        .unwrap_or_else(|| chain_operator_settings_from(|key| std::env::var(key).ok()));
+                    routes.lock().unwrap_or_else(|p| p.into_inner())
+                        .accept_init_reply(config, &settings, line.trim())?;
                 }
                 Ok(line)
             }
@@ -3542,7 +3545,87 @@ impl Provider for CapsuleProvider {
 }
 
 #[cfg(test)]
+pub(super) fn route_bridge(esc: &str) -> ProviderBridge {
+    use serde_json::{json, Value};
+    use tokio::io::{split, BufReader};
+    let route = |id: &str, kind: &str, url: &str| {
+        json!({
+            "network_id": id, "kind": kind, "url": url,
+            "source": {"kind": "network"}, "index": 0
+        })
+    };
+    let ela = "https://blockchain.elastos.io/api/v1";
+    let routes = json!([
+        route("ela-mainnet", "mainchain_rest", ela),
+        route("esc-mainnet", "evm_json_rpc", esc),
+        route("base-mainnet", "evm_json_rpc", "https://mainnet.base.org"),
+        route("btc-mainnet", "bitcoin_rest", "https://mempool.space/api")
+    ]);
+    let reply = json!({"status": "ok", "data": {"routes": routes}});
+    let (client, server) = tokio::io::duplex(8192);
+    let (reader, writer) = split(client);
+    tokio::spawn(async move {
+        let mut child = BufReader::new(server);
+        for (op, answer) in [("init", reply), ("shutdown", json!({"status":"ok"}))] {
+            let mut line = String::new();
+            child.read_line(&mut line).await.unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["op"], op);
+            let response = format!("{answer}\n");
+            child.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    ProviderBridge::from_io(BufReader::new(reader), writer)
+}
+
+#[cfg(test)]
 mod tests {
+    const OUTSIDE: &str = "https://evil.example";
+    const ROUTE_ERROR: &str = "www_chain_routes_refused";
+
+    fn second_config() -> ProviderConfig {
+        let fixture = include_str!("../../../../tests/fixtures/chain-second-init.json");
+        ProviderConfig {
+            extra: serde_json::from_str(fixture).unwrap(),
+            ..Default::default()
+        }
+    }
+
+    fn assert_refused(error: BridgeError) {
+        assert!(matches!(error, BridgeError::Refused(s) if s == ROUTE_ERROR));
+    }
+
+    #[tokio::test]
+    async fn chain_start_init_routes_outside_the_allowed_set_are_refused() {
+        let b = route_bridge(OUTSIDE);
+        let result = b.init_provider(Default::default(), INIT_TIMEOUT).await;
+        assert!(matches!(result, Err(BridgeError::InitFailed(s)) if s.contains(ROUTE_ERROR)));
+    }
+
+    #[tokio::test]
+    async fn chain_following_init_routes_outside_the_allowed_set_are_refused() {
+        let b = route_bridge(OUTSIDE);
+        assert_refused(b.accept_following_init(second_config()).await.unwrap_err());
+        b.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn chain_raw_refresh_init_routes_outside_the_allowed_set_are_refused() {
+        let b = route_bridge(OUTSIDE);
+        let request = serde_json::json!({"op":"init","config":{}});
+        assert_refused(b.send_raw(&request).await.unwrap_err());
+        b.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn chain_init_routes_that_match_are_accepted() {
+        let b = route_bridge("https://primary.example.invalid");
+        b.accept_following_init(second_config()).await.unwrap();
+        b.shutdown().await.unwrap();
+        let b = route_bridge("https://api.elastos.io/esc");
+        assert_refused(b.accept_following_init(second_config()).await.unwrap_err());
+        b.shutdown().await.unwrap();
+    }
+
     async fn check_spawn_progress(route: &str) {
         let home = tempfile::tempdir().unwrap();
         let path = home.path().join("refused");

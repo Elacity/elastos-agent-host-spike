@@ -101,7 +101,19 @@ fn operator_settings_arrive_through_init_and_are_not_in_the_reply() {
     });
     let text = serde_json::to_string(&init).unwrap();
     assert!(!text.contains(secret), "{text}");
-    assert!(!text.contains("base.example.test"), "{text}");
+    assert!(!text.contains("rpc-user"), "{text}");
+    let reply = json!(init);
+    let routes = reply["data"]["routes"].as_array().unwrap();
+    for (id, kind, host) in [
+        ("base-mainnet", "evm_json_rpc", "base.example.test"),
+        ("btc-mainnet", "bitcoin_rest", "btc.example.test"),
+    ] {
+        assert_eq!(text.matches(host).count(), 1);
+        assert!(routes.contains(&json!({
+            "network_id": id, "kind": kind, "source": {"kind": "network"},
+            "index": 0, "url": format!("https://{host}")
+        })));
+    }
     assert_eq!(
         provider.rpc_url_for("base-mainnet"),
         Some("https://base.example.test")
@@ -846,8 +858,12 @@ fn protected_content_network_public_responses_omit_private_topology_and_issuer()
     });
     let networks = provider.handle(Request::Networks);
 
-    for response in [init, networks] {
-        let value = serde_json::to_value(response).unwrap();
+    let mut init = json!(init);
+    let routes = init["data"]["routes"].as_array_mut().unwrap();
+    let esc = routes.iter_mut().find(|r| r["network_id"] == "esc-mainnet");
+    let primary = esc.unwrap()["url"].take();
+    assert_eq!(primary, "https://primary.example.invalid");
+    for value in [init, json!(networks)] {
         assert_json_strings_do_not_contain(&value, &issuer);
         assert_json_strings_do_not_contain(&value, "primary.example.invalid");
         assert_json_strings_do_not_contain(&value, "rights-a.example.invalid");

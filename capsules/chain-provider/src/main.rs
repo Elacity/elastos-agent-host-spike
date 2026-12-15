@@ -276,6 +276,20 @@ struct ChainProvider {
     rights_read_request_timeout: Duration,
 }
 
+fn published_routes(networks: &[ChainNetwork]) -> Vec<Value> {
+    let mut routes = Vec::new();
+    for network in networks {
+        let url = network.rpc_url.trim().trim_end_matches('/');
+        if !url.is_empty() {
+            routes.push(json!({
+                "network_id": network.id, "kind": network.kind,
+                "source": {"kind": "network"}, "index": 0, "url": url
+            }));
+        }
+    }
+    routes
+}
+
 impl ChainProvider {
     fn new() -> Self {
         Self::with_data_dir(data_dir())
@@ -673,6 +687,7 @@ impl ChainProvider {
             "provider": "chain",
             "protocol_version": "1.0",
             "network_count": self.networks.len(),
+            "routes": published_routes(&self.networks),
         }))
     }
 
