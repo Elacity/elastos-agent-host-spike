@@ -160,21 +160,14 @@ pub(super) struct ExternalBridgeBinding {
 #[serde(rename_all = "snake_case")]
 enum DispatchState {
     Released,
-    // Only tests simulate bridge dispatch in this slice. Production cannot
-    // construct either state, including by reading a saved effect.
-    #[cfg(all(test, unix))]
     Sending,
-    #[cfg(all(test, unix))]
     Forwarded,
 }
 
 impl DispatchState {
     fn forwarded(&self) -> bool {
         match self {
-            Self::Released => false,
-            #[cfg(all(test, unix))]
-            Self::Sending => false,
-            #[cfg(all(test, unix))]
+            Self::Released | Self::Sending => false,
             Self::Forwarded => true,
         }
     }
@@ -328,7 +321,6 @@ impl PendingHandoff {
         .await
     }
 
-    #[cfg(all(test, unix))]
     pub async fn sending(
         &self,
         state: &GatewayState,
@@ -354,7 +346,6 @@ impl PendingHandoff {
         .await
     }
 
-    #[cfg(all(test, unix))]
     pub async fn forwarded(
         &self,
         state: &GatewayState,

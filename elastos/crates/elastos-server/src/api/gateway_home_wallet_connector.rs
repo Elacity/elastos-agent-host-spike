@@ -447,7 +447,7 @@ pub(super) async fn home_wallet_connector_approval_handoff<const CHECK: bool>(
         };
     }
     let mut bridge = state.browser_internet.bridge.lock().await;
-    let pin = endpoint.and_then(|Extension(ep)| ep.1);
+    let pin = endpoint.filter(|Extension(ep)| ep.1.is_some());
     // Leave a competing request pending, including its Home confirmation.
     if pin.is_some()
         && input.connector_id == WALLET_METAMASK_CAPSULE_ID
@@ -501,6 +501,10 @@ pub(super) async fn home_wallet_connector_approval_handoff<const CHECK: bool>(
                     return StatusCode::FORBIDDEN.into_response();
                 };
                 let chain = tx.chain_id.clone();
+                let owner = authority.context.principal_id();
+                if let Some(Extension(ep)) = &pin {
+                    reply["generation"] = json!(ep.generation(&state.data_dir, owner, &chain));
+                }
                 let pending = PendingHandoff {
                     wallet: authority.wallet,
                     id: request_id.clone(),

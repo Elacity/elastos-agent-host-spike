@@ -18,6 +18,23 @@ use tokio::{net::TcpStream, time::timeout};
 #[derive(Clone)]
 pub(super) struct Endpoint(pub String, pub Option<&'static str>);
 impl Endpoint {
+    fn registration(&self, chain: &str) -> anyhow::Result<(String, String)> {
+        let pin = self.1.context("profile")?;
+        let host = self.0.strip_prefix("http://").context("Home")?;
+        let network = match chain {
+            "0x14" => "esc",
+            "0x2105" => "base",
+            _ => anyhow::bail!("chain"),
+        };
+        let prefix = format!("https://{host}/chain/{network}");
+        Ok((format!("{pin} {prefix}"), prefix))
+    }
+    // A known chain needs only the generation, never a second copy of the private URL.
+    pub(super) fn generation(&self, data: &FsPath, owner: &str, chain: &str) -> Option<String> {
+        let (key, _) = self.registration(chain).ok()?;
+        Some(hex::encode(records(data, owner, None).ok()?.get(&key)?.1))
+    }
+
     pub(super) fn tls(&self, data: &FsPath) -> anyhow::Result<RustlsAcceptor> {
         let url = url::Url::parse(&self.0)?;
         let host = url.host_str().context("host")?;
@@ -175,13 +192,22 @@ struct Attempt {
     chain: String,
     pending: Option<(String, Secret)>,
     validated: bool,
-    handoff: Option<PendingHandoff>,
+    handoff: Option<Arc<PendingHandoff>>,
+    generation: Option<String>,
+    armed: Option<ExternalBridgeBinding>,
 }
 #[derive(Default)]
 pub(super) struct Book(BTreeMap<String, Attempt>);
 impl Book {
+    fn armed(&self, digest: &str) -> Option<Arc<PendingHandoff>> {
+        let a = self
+            .0
+            .values()
+            .find(|a| a.armed.is_some() && a.generation.as_deref() == Some(digest))?;
+        a.handoff.clone()
+    }
     pub(super) fn handoff(&self, owner: &str) -> Option<&PendingHandoff> {
-        self.0.get(owner)?.handoff.as_ref()
+        self.0.get(owner)?.handoff.as_deref()
     }
     pub(super) fn busy(&mut self, owner: &str) -> bool {
         self.prune();
@@ -205,7 +231,11 @@ impl Book {
             expires: now_ts() + 120,
             pending: None,
             validated: false,
-            handoff,
+            generation: handoff
+                .as_ref()
+                .and_then(|h| h.handoff["generation"].as_str().map(str::to_owned)),
+            handoff: handoff.map(Arc::new),
+            armed: None,
         };
         self.0.insert(owner, attempt);
         true
@@ -239,7 +269,17 @@ impl Book {
 pub(super) enum Control {
     Add { id: String, error: i32 },
     Finish { id: String, added: bool },
+    Release(Release),
+    Cancel { id: String, payload_hash: String },
     Revoke,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Release {
+    id: String,
+    payload_hash: String,
+    mode: ExternalDispatchMode,
+    generation: Option<String>,
 }
 pub(super) async fn control(
     State(state): State<GatewayState>,
@@ -252,14 +292,57 @@ pub(super) async fn control(
     let authority = home.map_err(|_| StatusCode::FORBIDDEN)?;
     let context = authority.home_launch_context();
     let mut book = state.browser_internet.bridge.lock().await;
+    let mut rejection = None;
     let result: anyhow::Result<Value> = async {
         ensure!(single_header(&headers, "origin") == Some(ep.0.as_str()));
         let owner = context.principal_id();
         book.prune();
+        let transaction = |id: &str, hash: &str| -> anyhow::Result<_> {
+            let a = book.0.get(owner).context("handoff")?;
+            let h = a.handoff.as_ref().context("transaction")?;
+            ensure!(a.context == context && a.id == id);
+            ensure!(h.origin == ep.0 && h.payload_hash == hash);
+            Ok(h.clone())
+        };
         let (id, finish, valid) = match action {
             Control::Revoke => {
                 book.revoke(data, owner)?;
                 return Ok(json!({}));
+            }
+            Control::Cancel { id, payload_hash } => {
+                rejection = Some(transaction(&id, &payload_hash)?);
+                return Ok(json!({}));
+            }
+            Control::Release(r) => {
+                let h = transaction(&r.id, &r.payload_hash)?;
+                let a = &book.0[owner];
+                ensure!(a.armed.is_none() && a.pending.is_none());
+                let binding = if r.mode == ExternalDispatchMode::Bridge {
+                    let digest = r.generation.context("generation")?;
+                    ensure!(ep.generation(data, owner, &a.chain).as_ref() == Some(&digest));
+                    ensure!(a.generation.as_ref() == Some(&digest));
+                    ensure!(book.armed(&digest).is_none());
+                    ep.tls(data).map_err(|_| Deny::Tls)?;
+                    bridge_internet(&state).await.map_err(|_| Deny::Www)?;
+                    Some(ExternalBridgeBinding {
+                        generation_digest: digest,
+                        extension_origin: ep.1.context("profile")?.into(),
+                        bridge_origin: ep.0.replacen("http://", "https://", 1),
+                    })
+                } else {
+                    ensure!(!a.validated && r.generation.is_none());
+                    None
+                };
+                let expires = h.release(&state, binding.clone()).await?;
+                let reply = json!({"transaction":h.handoff["transaction"]});
+                if binding.is_some() {
+                    let a = book.0.get_mut(owner).unwrap();
+                    a.expires = expires;
+                    a.armed = binding;
+                } else {
+                    book.0.remove(owner);
+                }
+                return Ok(reply);
             }
             Control::Add { id, error } => (id, false, error == 4902),
             Control::Finish { id, added } => (id, true, added),
@@ -270,30 +353,30 @@ pub(super) async fn control(
                 && a.id == id
                 && a.pending.is_some() == finish
                 && (finish || !a.validated)
+                && a.armed.is_none()
         );
         let mut a = book.0.remove(owner).unwrap();
+        rejection = a.handoff.clone();
         ensure!(valid);
-        let pin = ep.1.context("profile")?;
+        let (key, prefix) = ep.registration(&a.chain)?;
         ep.tls(data).map_err(|_| Deny::Tls)?;
         bridge_internet(&state).await.map_err(|_| Deny::Www)?;
         let mut rows = records(data, owner, None)?;
-        ensure!(matches!(a.chain.as_str(), "0x14" | "0x2105"));
-        let mut descriptor = wallet_connector_evm_chains()[usize::from(a.chain == "0x2105")].take();
-        let network = if a.chain == "0x14" { "esc" } else { "base" };
-        let host = ep.0.strip_prefix("http://").context("Home")?;
-        let prefix = format!("https://{host}/chain/{network}");
-        let key = format!("{pin} {prefix}");
         let live = rows.get(&key);
         if let Some((expected, pending)) = a.pending.take() {
             ensure!(a.validated && expected == key);
+            let generation = hex::encode(pending.1);
             if let Some((_, digest)) = live {
                 ensure!(bool::from(digest.ct_eq(&pending.1)));
             } else {
                 rows.insert(key, pending);
                 records(data, owner, Some(&rows))?;
             }
+            rejection = None;
             if a.handoff.is_some() {
+                a.generation = Some(generation.clone());
                 book.0.insert(owner.into(), a);
+                return Ok(json!({"generation":generation}));
             }
             return Ok(json!({}));
         }
@@ -308,12 +391,26 @@ pub(super) async fn control(
             let digest = Sha256::digest(&token).into();
             (token, digest)
         };
+        let mut descriptor = wallet_connector_evm_chains()[usize::from(a.chain == "0x2105")].take();
         descriptor["rpcUrls"] = json!([format!("{prefix}/{}", row.0)]);
+        rejection = None;
         a.pending = Some((key, row));
         book.0.insert(owner.into(), a);
         Ok(descriptor)
     }
     .await;
+    if let Some(h) = rejection {
+        book.close(context.principal_id(), &h.id);
+        drop(book);
+        let reason = Some("Declined by wallet".into());
+        let input = WalletApprovalRejectRequest { reason };
+        let actor = WALLET_METAMASK_CAPSULE_ID;
+        let reject =
+            reject_wallet_approval_request(&state, &context, &h.wallet, &h.id, input, actor);
+        if !reject.await.status().is_success() {
+            return Err(StatusCode::CONFLICT);
+        }
+    }
     match result {
         Ok(reply) => Ok(([(CACHE_CONTROL, "no-store")], Json(reply)).into_response()),
         Err(err) => match err.downcast_ref::<Deny>() {
@@ -408,6 +505,11 @@ async fn rpc(
             }
             json!(format!("0x{chain:x}"))
         }
+        ("eth_sendRawTransaction", [Value::String(raw)]) => {
+            broadcast(&state, &key, digest.into(), chain, raw)
+                .await
+                .map_err(|_| denied)?
+        }
         ("net_version", []) => json!(chain.to_string()),
         _ => {
             let (call, field) = chain_request(chain, &r.method, &r.params).ok_or(denied)?;
@@ -422,6 +524,42 @@ async fn rpc(
     };
     let reply = json!({"jsonrpc":"2.0","id":r.id,"result":result});
     Ok((cors, Json(reply)).into_response())
+}
+
+async fn broadcast(
+    state: &GatewayState,
+    key: &str,
+    digest: [u8; 32],
+    chain: u64,
+    raw: &str,
+) -> anyhow::Result<Value> {
+    let bridge = &state.browser_internet.bridge;
+    let generation = hex::encode(digest);
+    let h = bridge.lock().await.armed(&generation).context("Unarmed")?;
+    h.check(state).await?;
+    // Only the durable Sending writer consumes the handoff. Drop both locks before broadcast.
+    let (network, hash, fence) = {
+        let mut book = bridge.lock().await;
+        book.prune();
+        let owner = h.wallet.verified_context().principal_id();
+        let a = book.0.get(owner).context("Cancelled")?;
+        ensure!(a.handoff.as_ref().is_some_and(|live| Arc::ptr_eq(live, &h)));
+        let binding = a.armed.as_ref().context("Unarmed")?;
+        let origin = format!("{} {}", binding.extension_origin, binding.bridge_origin);
+        ensure!(key.starts_with(&format!("{origin}/chain/")));
+        let rows = records(&state.data_dir, owner, None)?;
+        ensure!(rows.get(key).is_some_and(|row| row.1 == digest));
+        let fence = bridge_internet(state).await?;
+        let (network, hash) = h.sending(state, chain, raw, binding).await?;
+        book.0.remove(owner);
+        (network, hash, fence)
+    };
+    let request = json!({"op":"broadcast_transaction","network":network,"signed_transaction":raw});
+    let send = fence.scope(wallet_chain_provider_data(state, request));
+    let result = timeout(Duration::from_secs(20), send).await?;
+    let receipt = result.ok().context("Broadcast")?;
+    h.forwarded(state, &hash, &receipt).await?;
+    Ok(json!(hash))
 }
 
 // Only named fields cross to the typed provider. The listener supplies the network.

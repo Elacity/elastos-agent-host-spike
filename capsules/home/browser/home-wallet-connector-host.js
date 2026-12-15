@@ -398,6 +398,8 @@ async function completeApproval(connectorId, connectorToken, approvalRequestId, 
     if (Number(error?.code) === 4001) {
       await runtimePost(`/api/apps/home/wallet-connector/approvals/${encodedRequestId}/complete`,
         connectorBody(connectorId, connectorToken, {payload_hash:handoff.payload_hash,signer:handoff.signer,declined:true}));
+    } else if (handoff.chain_id) {
+      throw new Error("Home could not confirm the transaction. Check your wallet before requesting a new review.");
     }
     throw error;
   }
@@ -408,7 +410,8 @@ async function completeEvmApproval(provider, connectorToken, handoff, evmChains,
   ensureSameAddress(signer, handoff.signer, "Switch to the connected account before approving.");
   const path = `/api/apps/home/wallet-connector/approvals/${encodeURIComponent(handoff.request_id)}/complete`;
   if (handoff.intent === "transaction_intent") {
-    await ensureProviderChain(provider, handoff.transaction.chainId, evmChains);
+    if (handoff.transaction) await ensureProviderChain(provider, handoff.transaction.chainId, evmChains);
+    else await releaseTransaction(provider, handoff, evmChains, selected);
     const currentSigner = requireEvmAddress(await currentEvmAccount(provider));
     ensureSameAddress(
       currentSigner,
@@ -473,7 +476,50 @@ async function completeBitcoinApproval(provider, connectorToken, handoff) {
   return Object.freeze({ status: "completed", effect: "signature" });
 }
 
-async function ensureProviderChain(provider, chainId, chains) {
+function chooseRpc(wallet, chain) {
+  return new Promise(resolve => {
+    const dialog = document.createElement("dialog"), question = document.createElement("p");
+    dialog.className = "home-prompt-card";
+    dialog.style.margin = "auto";
+    question.textContent = `Check the RPC for ${chain} in ${wallet}. Choose the Home bridge if it uses ${window.location.host}. This choice leaves your wallet settings unchanged.`;
+    dialog.setAttribute("aria-label", "Choose the RPC for this transaction");
+    dialog.append(question);
+    const finish = mode => { dialog.remove(); resolve(mode); };
+    dialog.oncancel = () => finish(null);
+    for (const [label, mode] of [["Cancel", null], ["Use the Home bridge", "bridge"], ["Use my wallet’s RPC", "wallet_rpc"]]) {
+      const button = document.createElement("button");
+      button.className = mode ? "home-prompt-button" : "home-prompt-button home-prompt-button-secondary";
+      Object.assign(button.style, {width:"100%", marginTop:"12px"});
+      button.textContent = label;
+      button.onclick = event => { if (event.isTrusted) finish(mode); };
+      dialog.append(button);
+    }
+    document.body.append(dialog);
+    dialog.showModal();
+  });
+}
+
+async function releaseTransaction(provider, handoff, chains, selected) {
+  const { request_id: id, payload_hash, chain_id: target } = handoff;
+  const control = (action, fields) => runtimePost("/api/apps/home/wallet-connector/bridge", {action, id, ...fields});
+  try {
+    const added = await ensureProviderChain(provider, target, chains, control);
+    const generation = added ? added.generation : handoff.generation;
+    let mode = added ? "bridge" : "wallet_rpc";
+    if (!added && generation) mode = await chooseRpc(selected?.name || "MetaMask", requireEvmChain(chains, target).chainName);
+    if (!mode || normalizeChainId(await provider.request({method:"eth_chainId"})) !== target) throw new Error();
+    ensureSameAddress(await currentEvmAccount(provider), handoff.signer, "The wallet account changed.");
+    const reply = await control("release", {payload_hash, mode, generation:mode === "bridge" ? generation : undefined});
+    if (!hasExactKeys(reply, ["transaction"]) || !validTransaction(reply.transaction, handoff.signer) || reply.transaction.chainId !== target) throw new Error();
+    handoff.transaction = reply.transaction;
+  } catch {
+    await control("cancel", {payload_hash}).catch(() => {});
+    throw new Error("Release cancelled");
+  }
+}
+
+async function ensureProviderChain(provider, chainId, chains, control) {
+  let added;
   const target = normalizeChainId(chainId);
   const active = normalizeChainId(await provider.request({ method: "eth_chainId" }));
   if (active === target) {
@@ -485,14 +531,16 @@ async function ensureProviderChain(provider, chainId, chains) {
       params: [{ chainId: target }],
     });
   } catch (error) {
-    if (!isUnknownChainError(error)) {
+    if (control ? error?.code !== 4902 : !isUnknownChainError(error)) {
       throw error;
     }
-    const chain = requireEvmChain(chains, target);
+    const chain = requireEvmChain(control ? [await control("add", {error:4902})] : chains, target);
     await provider.request({
       method: "wallet_addEthereumChain",
       params: [chain],
     });
+    if (control) added = await control("finish", {added:true});
+    if (control && !/^[a-f0-9]{64}$/.test(added?.generation)) throw new Error();
     // EIP-3085 adds a network; the wallet may keep its previous selection.
     if (normalizeChainId(await provider.request({method:"eth_chainId"})) !== target) {
       await provider.request({method:"wallet_switchEthereumChain",params:[{chainId:target}]});
@@ -501,6 +549,7 @@ async function ensureProviderChain(provider, chainId, chains) {
   if (normalizeChainId(await provider.request({ method: "eth_chainId" })) !== target) {
     throw new Error("Wallet did not switch to the Runtime-selected chain.");
   }
+  return added;
 }
 
 function requireEvmChain(chains, chainId) {
@@ -556,8 +605,9 @@ function requireHandoffResponse(response, connectorId, requestId) {
     "status",
   ];
   const transaction = handoff?.intent === "transaction_intent";
+  const held = transaction && !Object.hasOwn(handoff, "transaction");
   const expectedKeys = transaction
-    ? [...commonKeys, "transaction"]
+    ? [...commonKeys, ...(held ? ["chain_id", "generation"] : ["transaction"])]
     : [...commonKeys, "message", "signature_type"];
   if (
     !hasExactKeys(handoff, expectedKeys)
@@ -582,7 +632,9 @@ function requireHandoffResponse(response, connectorId, requestId) {
   } else if (transaction) {
     if (
       handoff.status !== "awaiting_wallet_transaction"
-      || !validTransaction(handoff.transaction, handoff.signer)
+      || (held ? !["0x14", "0x2105"].includes(handoff.chain_id)
+        || !(handoff.generation === null || /^[a-f0-9]{64}$/.test(handoff.generation))
+        : !validTransaction(handoff.transaction, handoff.signer))
     ) {
       throw new Error("Runtime returned an invalid EVM transaction handoff.");
     }

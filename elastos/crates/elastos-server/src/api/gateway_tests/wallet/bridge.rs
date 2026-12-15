@@ -106,6 +106,11 @@ impl Provider for Reads {
         self.count.fetch_add(1, Ordering::SeqCst);
         assert_eq!(r["network"], "esc-mainnet");
         let op = r["op"].as_str().unwrap();
+        if op == "broadcast_transaction" {
+            self.started.notify_one();
+            self.resume.notified().await;
+            return MockChainProvider.send_raw(r).await;
+        }
         if op == "code" && r["address"] == "invalid" {
             return Ok(
                 json!({"status":"error","code":"invalid_address","message":"Invalid address"}),
@@ -674,6 +679,11 @@ async fn exercise(d: &FsPath, owner: TestPasskeyAuthority, pin: Option<&'static 
         accounts: TokioMutex::new(vec![account]),
         ..Default::default()
     });
+    let added = matches!(case, "forwarded" | "failed_add" | "finish");
+    let mut url = String::new();
+    if pin.is_some() && !added && !matches!(case, "unlink" | "overlap" | "cause") {
+        url = Fixture::new(d, &owner).await.register().await;
+    }
     let f = Fixture::new(d, &owner).await;
     let state = &f.state;
     let install = async |g: &Fixture| {
@@ -864,7 +874,7 @@ async fn exercise(d: &FsPath, owner: TestPasskeyAuthority, pin: Option<&'static 
             assert!(std::str::from_utf8(&bytes).unwrap().contains("transaction"));
             return;
         }
-        if case == "finish" || case == "overlap" {
+        if added || case == "overlap" {
             if case == "overlap" {
                 f.offer("0x2105").await;
             } else {
@@ -878,34 +888,88 @@ async fn exercise(d: &FsPath, owner: TestPasskeyAuthority, pin: Option<&'static 
                     .strip_prefix(&format!("https://{HOST}"))
                     .unwrap();
                 assert_eq!(f.read(path, "eth_chainId").await, Some(json!("0x14")));
-                f.control(json!({"action":"finish","id":id,"added":true}))
-                    .await
-                    .unwrap();
-                assert!(f.read(path, "eth_blockNumber").await.is_some());
+                url = path.into();
+                let ok = case != "failed_add";
+                let finish = json!({"action":"finish","id":id,"added":ok});
+                assert_eq!(f.control(finish).await.is_some(), ok);
+                if case == "finish" {
+                    assert!(f.read(path, "eth_blockNumber").await.is_some());
+                }
             }
+        }
+        if matches!(case, "finish" | "overlap") {
             let book = state.browser_internet.bridge.lock().await;
             assert_eq!(book.handoff(&owner.principal_id).unwrap().id, id);
             return;
         }
         assert!(!complete(&f, Some(&hash)).await);
-        let bridge = &state.browser_internet.bridge;
-        let binding = ExternalBridgeBinding {
-            generation_digest: "ab".repeat(32),
-            extension_origin: PIN.into(),
-            bridge_origin: format!("https://{HOST}"),
-        };
-        let guard = bridge.lock().await;
-        let h = guard.handoff(&owner.principal_id).unwrap();
-        h.release(&f.state, Some(binding.clone())).await.unwrap();
-        assert!(h.release(&f.state, None).await.is_err());
-        drop(guard);
-        assert_eq!(saved()["external_dispatch"]["state"], "released");
-        let send = async || {
-            let book = bridge.lock().await;
-            let h = book.handoff(&owner.principal_id)?;
-            h.sending(&f.state, 20, &signed, &binding).await.ok()
-        };
+        let control =
+            |action| json!({"action":action,"id":id,"payload_hash":approval["payload_hash"]});
         let revoke = json!({"action":"revoke"});
+        let generation = hex::encode(Sha256::digest(url.rsplit('/').next().unwrap()));
+        let mut release = control("release");
+        release["mode"] = json!("wallet_rpc");
+        let post_raw = async |raw: &str| {
+            let rpc = call("eth_sendRawTransaction", json!([raw]));
+            f.post(&url, PIN, HOST, rpc).await
+        };
+        let send = async || post_raw(&signed).await;
+        if case == "cancel" {
+            f.control(control("cancel")).await.unwrap();
+        }
+        if matches!(case, "cancel" | "failed_add") {
+            assert_eq!(provider.approvals.lock().await[0]["status"], "rejected");
+            assert!(f.control(release).await.is_none());
+            return;
+        }
+        let internet = d.join("browser-internet.json");
+        if case == "wallet" {
+            fs::rename(&internet, d.join("off")).unwrap();
+            fs::remove_file(d.join("wallet-bridge-tls/cert/leaf.key")).unwrap();
+            assert!(f.control(release).await.unwrap()["transaction"].is_object());
+            fs::rename(d.join("off"), internet).unwrap();
+            assert!(send().await.is_none());
+            f.control(revoke).await.unwrap();
+            assert!(complete(&f, Some(&hash)).await);
+            return;
+        }
+        if added {
+            assert!(f.control(release.clone()).await.is_none());
+        } else {
+            assert_eq!(result["handoff"]["generation"], generation);
+            assert!(!result.to_string().contains(&url));
+        }
+        release["mode"] = json!("bridge");
+        release["generation"] = json!("00".repeat(32));
+        assert!(f.control(release.clone()).await.is_none());
+        release["generation"] = json!(generation);
+        let root = f.who.root.localhost_root();
+        let uri = format!("{root}/.AppData/ElastOS/Runtime");
+        let dir = rooted_localhost_fs_path(d, &uri).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |bits| fs::set_permissions(&dir, fs::Permissions::from_mode(bits)).unwrap();
+        mode(0o500);
+        assert!(f.control(release.clone()).await.is_none());
+        mode(0o700);
+        assert!(saved()["external_dispatch"].is_null() && send().await.is_none());
+        let (one, two) = tokio::join!(f.control(release.clone()), f.control(release));
+        assert_ne!(one.is_some(), two.is_some());
+        let tx = one.or(two).unwrap();
+        assert_eq!(tx["transaction"]["from"], approval["address"]);
+        assert_eq!(saved()["external_dispatch"]["state"], "released");
+        assert_eq!(saved()["external_dispatch"]["mode"], "bridge");
+        assert!(!complete(&f, Some(&hash)).await);
+        if case == "cancel_send" {
+            let held = provider.approvals.lock().await;
+            let cancel = f.control(control("cancel"));
+            let (sent, cancelled, ()) = tokio::join!(biased; send(),cancel,async{drop(held)});
+            assert!(cancelled.is_some() && sent.is_none());
+            assert_eq!(f.reads.count.load(Ordering::SeqCst), 0);
+            return;
+        }
+        if matches!(case, "decline" | "revoke_race") {
+            f.reads.resume.notify_one();
+        }
         if case == "decline_first" {
             assert!(complete(&f, None).await && send().await.is_none());
             return;
@@ -922,28 +986,65 @@ async fn exercise(d: &FsPath, owner: TestPasskeyAuthority, pin: Option<&'static 
             let (r, sent) = tokio::join!(f.control(revoke), send());
             assert!(r.is_some() && send().await.is_none());
             assert_eq!(
-                saved()["external_dispatch"]["state"] == "sending",
+                saved()["external_dispatch"]["state"] == "forwarded",
                 sent.is_some()
             );
+            return;
         } else if case != "restart" {
-            let (a, b) = tokio::join!(send(), send());
-            assert_ne!(a.is_some(), b.is_some());
-            let (network, _) = a.or(b).unwrap();
-            assert!(!complete(&f, Some(&hash)).await);
-            assert!(!complete(&f, None).await);
-            if case == "forwarded" {
-                let receipt = json!({"schema":"elastos.chain.broadcast_receipt/v1",
-                "network":network,"transaction_hash":hash});
-                let book = bridge.lock().await;
-                let h = book.handoff(&owner.principal_id).unwrap();
-                h.forwarded(&f.state, &hash, &receipt).await.unwrap();
+            let other = json!(mock_managed_evm_address(2).unwrap());
+            for (key, val) in [
+                ("value", json!("0x2")),
+                ("gas_price", json!("0x2")),
+                ("chain_id", json!(8453)),
+                ("from", other),
+            ] {
+                let mut changed = approval["payload"].clone();
+                changed[key] = val;
+                let raw = mock_sign_eip155_transaction(&changed).unwrap();
+                assert!(post_raw(&raw).await.is_none());
             }
-            f.control(revoke).await.unwrap();
+            assert!(post_raw("0x02c0").await.is_none());
+            provider.approvals.lock().await[0]["status"] = json!("expired");
+            assert!(send().await.is_none());
+            provider.approvals.lock().await[0]["status"] = json!("approved");
+            fs::rename(&internet, d.join("off")).unwrap();
+            assert!(send().await.is_none());
+            fs::rename(d.join("off"), internet).unwrap();
+            mode(0o500);
+            assert!(send().await.is_none());
+            mode(0o700);
+            assert_eq!(saved()["external_dispatch"]["state"], "released");
+            let race = async {
+                f.reads.started.notified().await;
+                assert_eq!(saved()["external_dispatch"]["state"], "sending");
+                assert_eq!(saved()["external_dispatch"]["tx_hash"], hash);
+                assert!(!complete(&f, Some(&hash)).await);
+                assert!(!complete(&f, None).await);
+                assert!(f.control(control("cancel")).await.is_none());
+                f.control(revoke).await.unwrap();
+                if case == "forwarded" {
+                    f.reads.resume.notify_one();
+                }
+            };
+            let sends = async { tokio::join!(send(), send()) };
+            if case == "forwarded" {
+                let ((a, b), ()) = tokio::join!(sends, race);
+                assert_ne!(a.is_some(), b.is_some());
+                assert_eq!(a.or(b), Some(json!(hash)));
+            } else {
+                tokio::select! { _ = sends => panic!("early reply"), () = race => {} }
+            }
+            assert_eq!(f.reads.count.load(Ordering::SeqCst), 1);
             assert_eq!(saved()["external_dispatch"]["state"], case);
         }
         drop(f);
         let fresh = Fixture::new(d, &owner).await;
         install(&fresh).await;
+        let rpc = call("eth_sendRawTransaction", json!([signed]));
+        assert!(fresh.post(&url, PIN, HOST, rpc).await.is_none());
+        if case != "forwarded" {
+            assert!(!complete(&fresh, Some(&hash)).await);
+        }
         fresh.register().await;
         let wrong = format!("0x{}", "ab".repeat(32));
         assert!(!complete(&fresh, Some(&wrong)).await);
@@ -1485,6 +1586,10 @@ async fn wallet_bridge_refuses_a_symlinked_registration_directory() {
 #[tokio::test]
 async fn home_dispatch() {
     for case in [
+        "cancel",
+        "failed_add",
+        "wallet",
+        "cancel_send",
         "decline_first",
         "decline",
         "revoke_first",
@@ -1494,7 +1599,10 @@ async fn home_dispatch() {
         "forwarded",
     ] {
         let (dir, owner) = setup();
-        exercise(dir.path(), owner, Some(PIN), case).await;
+        let run = exercise(dir.path(), owner, Some(PIN), case);
+        tokio::time::timeout(Duration::from_secs(30), run)
+            .await
+            .expect(case);
     }
 }
 

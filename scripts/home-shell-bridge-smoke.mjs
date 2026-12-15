@@ -288,6 +288,7 @@ function evmProvider(label, address) {
         case "eth_accounts":
           return [address];
         case "eth_chainId":
+          if (bridgeChoice === "Add" && !chainAdded) return "0x1";
           return chainId;
         case "personal_sign":
         case "eth_signTypedData_v4":
@@ -295,9 +296,11 @@ function evmProvider(label, address) {
         case "eth_sendTransaction":
           return `0x${"cd".repeat(32)}`;
         case "wallet_switchEthereumChain":
+          if (bridgeChoice === "Add") throw {code:4902};
           chainId = request.params?.[0]?.chainId || chainId;
           return null;
         case "wallet_addEthereumChain":
+          chainAdded = true;
           chainId = request.params?.[0]?.chainId || chainId;
           return null;
         default:
@@ -429,6 +432,7 @@ const externalLinkApps = {
 let externalLinkGate = null;
 let externalLinkResult = null;
 
+let bridgeChoice, heldTransaction, chainAdded;
 let failMetaMaskLaunch = false;
 globalThis.fetch = async (url, init = {}) => {
   const body = init.body ? JSON.parse(init.body) : null;
@@ -709,6 +713,10 @@ globalThis.fetch = async (url, init = {}) => {
     });
   }
   if (String(url).endsWith("/review")) return jsonResponse({review:txReview,review_id:"challenge"});
+  if (url === "/api/apps/home/wallet-connector/bridge") {
+    if (body.action === "add") return jsonResponse({chainId:"0x14",chainName:"ESC",nativeCurrency:{name:"ELA",symbol:"ELA",decimals:18},rpcUrls:["https://localhost:61180/chain/esc/private"]});
+    return jsonResponse(body.action === "finish" ? {generation} : {transaction:heldTransaction});
+  }
   if (String(url).endsWith("/confirm")) { consent = body.review_id==="challenge" && body.payload_hash===payloadHash && structuredClone(txReview); return jsonResponse({}); }
   if (String(url).endsWith("/check")) {
     if (body.connector_token !== liveToken && url.includes("transaction")) throw Error("stale session");
@@ -748,6 +756,11 @@ globalThis.fetch = async (url, init = {}) => {
           chainId: "0x14",
         },
       };
+      if (bridgeChoice) {
+        heldTransaction = handoff.transaction;
+        handoff = {...common, intent:handoff.intent, status:handoff.status, chain_id:heldTransaction.chainId,
+          generation: ["Add","Direct"].includes(bridgeChoice) ? null : generation};
+      }
     } else {
       handoff = {
         ...common,
@@ -1949,6 +1962,24 @@ for (const [requestId, approvalRequestId, expectedMethod, expectedEffect] of [
 }
 
 await refuseTx("used-confirmation");
+const generation = "ab".repeat(32);
+for (const [label, mode] of [["Use the Home bridge", "bridge"], ["Use my wallet’s RPC", "wallet_rpc"],
+  ["Cancel", null], ["Add", "bridge"], ["Direct", "wallet_rpc"]]) {
+  bridgeChoice = label;
+  consent = structuredClone(txReview);
+  FakeElement.prototype.showModal = function () { this.children.find(b => b.textContent === label).onclick({isTrusted:true}); };
+  const start = injectedProviderCalls.length, before = requests.length, id = "choice-" + before;
+  sendWalletEffect(metamaskFrame,"wallet-metamask","metamask-token",id,{kind:"approve",approvalRequestId:txReview.request_id});
+  const {payload} = await waitForReply(metamaskFrame.replies,id);
+  const control = requests.slice(before).findLast(r => r.url.endsWith("/bridge"))?.body;
+  if (label === "Add") assert(chainAdded && requests.slice(before).some(r => r.body?.action === "finish") && !JSON.stringify(payload).includes("/chain/esc/private"), label);
+  assert(control?.action === (mode ? "release" : "cancel") && control.id === txReview.request_id && control.payload_hash === payloadHash
+    && (control.mode ?? null) === mode && control.generation === (mode === "bridge" ? generation : undefined), label);
+  assert(injectedProviderCalls.slice(start).filter(c => c.method === "eth_sendTransaction").length === Number(!!mode)
+    && (payload.result?.status === "completed") === !!mode && !JSON.stringify(payload).includes(generation), label);
+}
+delete FakeElement.prototype.showModal;
+bridgeChoice = null;
 sendWalletEffect(
   unisatFrame,
   "wallet-unisat",
