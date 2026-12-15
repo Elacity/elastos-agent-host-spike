@@ -537,7 +537,12 @@ pub(crate) fn verify_retained_archive_key(path: &Path, expected: &[u8; 32]) -> a
 #[cfg(unix)]
 pub(crate) fn sync_parent_directory(path: &Path) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
-        open_auth_directory(parent)?.sync_all()?;
+        // General atomic writes can live directly under a linked Home.
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY)
+            .open(parent)?
+            .sync_all()?;
     }
     Ok(())
 }
@@ -583,6 +588,9 @@ pub(crate) fn write_secret_bytes_atomic(
         .file_name()
         .and_then(|value| value.to_str())
         .ok_or_else(|| anyhow!("secret state path has no file name"))?;
+    // Reject a linked Auth folder before creating a file and sync that same directory.
+    #[cfg(unix)]
+    let parent = open_auth_directory(path.parent().context("missing secret state directory")?)?;
     let temp = path.with_file_name(format!(
         ".{file_name}.{}.{}.tmp",
         std::process::id(),
@@ -597,7 +605,8 @@ pub(crate) fn write_secret_bytes_atomic(
         set_open_secret_file_permissions(&file)?;
         #[cfg(not(unix))]
         set_secret_file_permissions(path)?;
-        sync_parent_directory(path)?;
+        #[cfg(unix)]
+        parent.sync_all()?;
         #[cfg(test)]
         run_auth_state_write_hook(path)?;
         let mut held = regular_file_identity_from_metadata(&file.metadata()?, "secret state")?;
@@ -675,6 +684,21 @@ mod tests {
 
     fn mode(path: &Path) -> u32 {
         fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn secret_writers_refuse_a_symlinked_auth_directory() {
+        let home = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let system = home.path().join("ElastOS/System");
+        fs::create_dir_all(&system).unwrap();
+        let auth = system.join("Auth");
+        std::os::unix::fs::symlink(target.path(), &auth).unwrap();
+        assert!(
+            super::write_secret_bytes_atomic(&auth.join("recovery-archive.key"), &[0; 32]).is_err()
+        );
+        assert!(super::write_secret_json_atomic(&auth.join("auth-state.json"), &()).is_err());
+        assert_eq!(fs::read_dir(target.path()).unwrap().count(), 0);
     }
 
     fn descriptor_mode(file: &File) -> u32 {

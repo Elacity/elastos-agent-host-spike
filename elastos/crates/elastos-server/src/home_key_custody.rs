@@ -133,6 +133,15 @@ impl std::fmt::Display for HomeLockedError {
     }
 }
 
+#[derive(Debug)]
+pub struct HomeVaultPoisonedError;
+impl std::error::Error for HomeVaultPoisonedError {}
+impl std::fmt::Display for HomeVaultPoisonedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Home key vault lock poisoned")
+    }
+}
+
 pub struct HomeKeyVault {
     pub(crate) _kek: Key,
     pub(crate) archive: Key,
@@ -143,24 +152,65 @@ static VAULTS: LazyLock<Mutex<HashMap<PathBuf, Box<HomeKeyVault>>>> = LazyLock::
 impl HomeKeyVault {
     pub fn unlock_with_kek(dir: &Path, backend: impl HomeKekBackend) -> Result<()> {
         let dir = dir.canonicalize()?;
-        let _guard = home_mutex(&LOCKS, &dir).lock().unwrap();
+        let _guard = home_mutex(&LOCKS, &dir)
+            .lock()
+            .map_err(|_| HomeVaultPoisonedError)?;
         let (vault, _directory) = crate::auth::recovery_archive_custody::unlock(&dir, backend)?;
-        VAULTS.lock().unwrap().insert(dir, Box::new(vault));
+        VAULTS
+            .lock()
+            .map_err(|_| HomeVaultPoisonedError)?
+            .insert(dir, Box::new(vault));
         Ok(())
     }
 
     pub fn lock(dir: &Path) {
-        let _guard = home_mutex(&LOCKS, dir).lock().unwrap();
-        VAULTS.lock().unwrap().remove(&home_key(dir));
+        let dir = home_key(dir);
+        let _guard = home_mutex(&LOCKS, &dir)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        VAULTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&dir);
     }
 
     pub fn is_unlocked(dir: &Path) -> bool {
-        VAULTS.lock().unwrap().contains_key(&home_key(dir))
+        VAULTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&home_key(dir))
     }
 
     pub(crate) fn archive_key(dir: &Path) -> Result<Key> {
-        let vaults = VAULTS.lock().unwrap();
+        let vaults = VAULTS.lock().map_err(|_| HomeVaultPoisonedError)?;
         let vault = vaults.get(&home_key(dir)).ok_or(HomeLockedError)?;
         Ok(vault.archive.clone())
     }
+}
+
+#[cfg(test)]
+#[cfg(feature = "passphrase-unlock")]
+#[test]
+fn lock_clears_keys_after_backend_panic() -> Result<()> {
+    struct PanickingBackend;
+    impl HomeKekBackend for PanickingBackend {
+        fn derive_passphrase_kek(self, _: &[u8; 16]) -> Result<Key> {
+            panic!("test backend panic")
+        }
+    }
+
+    let home = tempfile::tempdir()?;
+    let dir = home.path();
+    elastos_identity::load_or_create_did(dir)?;
+    HomeKeyVault::unlock_with_kek(dir, Zeroizing::new("test Home passphrase".to_owned()))?;
+    assert!(HomeKeyVault::is_unlocked(dir));
+    assert!(
+        std::panic::catch_unwind(|| HomeKeyVault::unlock_with_kek(dir, PanickingBackend)).is_err()
+    );
+    assert!(HomeKeyVault::unlock_with_kek(dir, PanickingBackend)
+        .is_err_and(|err| err.is::<HomeVaultPoisonedError>()));
+    HomeKeyVault::lock(dir);
+    assert!(!HomeKeyVault::is_unlocked(dir));
+    assert!(HomeKeyVault::archive_key(dir).is_err_and(|err| err.is::<HomeLockedError>()));
+    Ok(())
 }

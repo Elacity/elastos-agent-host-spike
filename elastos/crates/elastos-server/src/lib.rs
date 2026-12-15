@@ -86,7 +86,8 @@ pub mod gateway_cmd;
 pub(crate) mod home_key_custody;
 #[cfg(unix)]
 pub use home_key_custody::{
-    probe_platform_kek, HomeKekBackend, HomeKeyVault, PlatformKekAvailability,
+    probe_platform_kek, HomeKekBackend, HomeKeyVault, HomeVaultPoisonedError,
+    PlatformKekAvailability,
 };
 pub mod host_lock;
 pub(crate) mod host_trust;

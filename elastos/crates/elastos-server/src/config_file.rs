@@ -25,7 +25,7 @@ pub fn update(
     change: impl FnOnce(&mut toml::Table) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     std::fs::create_dir_all(data_dir)?;
-    // Resolve the Home alias before locking. The final directory sync refuses symlinks.
+    // Keep the lock, read and replacement on the same Home.
     let data_dir = &std::fs::canonicalize(data_dir)?;
     let mut options = std::fs::OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);

@@ -851,7 +851,12 @@ fn apply_capsule_cors_headers(headers: &mut HeaderMap, origin: &HeaderValue) {
     );
 }
 
-fn gateway_router_with_api_url(state: GatewayState, gateway_api_url: String) -> Router {
+fn gateway_router_with_api_url(mut state: GatewayState, gateway_api_url: String) -> Router {
+    // Identity opens the Home root without following links. Resolve a linked
+    // root once for admission and all handlers, leaving Auth checks in place.
+    if state.data_dir.is_symlink() {
+        state.data_dir = crate::auth_state_files::home_key(&state.data_dir);
+    }
     let frontdoor = gateway_frontdoor::GatewayFrontDoor::load(&state.data_dir, &gateway_api_url)
         .unwrap_or_default();
     let admission_state = state.clone();
