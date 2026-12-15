@@ -1,9 +1,9 @@
 //! Home owns a single admitted worker from Ready through reaped exit.
 use std::{path::PathBuf, time::Duration};
 
-#[cfg(test)]
-use crate::worker_resident::TestStop;
 use crate::worker_resident::{drive, Resident};
+#[cfg(test)]
+use crate::worker_resident::{StartFailure, TestStop};
 use anyhow::{ensure, Context, Result};
 use elastos_common::worker_load::Outcome;
 use elastos_common::worker_load::{
@@ -41,10 +41,15 @@ pub(super) fn resident_result(
     match result {
         Ok(Either::Right(outcome)) => Ok(outcome),
         Ok(Either::Left(_)) => Err(DriverCause::LostChild),
-        Err(err) => Err(err
-            .chain()
-            .find_map(|cause| cause.downcast_ref::<DriverCause>().cloned())
-            .unwrap_or_else(|| DriverCause::Failed(err.to_string()))),
+        Err(err) => {
+            if let Some(StartFailure(outcome)) = err.downcast_ref() {
+                return Ok(*outcome);
+            }
+            Err(err
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<DriverCause>().cloned())
+                .unwrap_or_else(|| DriverCause::Failed(err.to_string())))
+        }
     }
 }
 
@@ -184,13 +189,15 @@ async fn exchange_load<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         }
     }
     let cleanup = tokio::task::spawn_blocking(move || drop(channel));
-    let _ = done.send(result);
-    if exit.borrow().is_none() {
-        let _ = exit.wait_for(Option::is_some).await;
-    }
+    // A load-only caller can inspect the wait word as soon as it receives the result.
+    let reaped = *exit.borrow();
     #[cfg(test)]
-    if let Some(word) = *exit.borrow() {
-        REAPED.lock().unwrap().push(word);
+    REAPED.lock().unwrap().extend(reaped);
+    let _ = done.send(result);
+    if reaped.is_none() {
+        let _ = exit.wait_for(Option::is_some).await;
+        #[cfg(test)]
+        REAPED.lock().unwrap().extend(*exit.borrow());
     }
     let _ = cleanup.await;
 }

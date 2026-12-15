@@ -437,7 +437,13 @@ async fn resident_ended_before_guest_ready_is_a_start_error() -> Result<()> {
     use Outcome::{Limited, Stopped, Trapped};
 
     for (bus, cancelled) in [(1, STOPPED_BEFORE_RUN), (2, STOPPED_DURING_START)] {
-        for outcome in [Trapped, Limited, Stopped] {
+        for (outcome, send_stop) in [
+            (Trapped, false),
+            (Limited, false),
+            (Stopped, true),
+            (Trapped, true),
+            (Limited, true),
+        ] {
             let (io, mut peer) = duplex(4096);
             let (sender, exit) = watch::channel(None);
             let (done, result) = oneshot::channel();
@@ -459,7 +465,7 @@ async fn resident_ended_before_guest_ready_is_a_start_error() -> Result<()> {
             let receipt = Loaded::decode(&serde_json::to_vec(&ack)?)?;
             peer.write_all(&frame(ack)).await?;
             assert_eq!(receipt.run_bus(&control_frame(&mut peer).await, 1)?, bus);
-            if outcome == Stopped {
+            if send_stop {
                 control.send(Instant::now()).unwrap();
                 receipt.check_stop(&control_frame(&mut peer).await, 1)?;
             }
@@ -472,9 +478,9 @@ async fn resident_ended_before_guest_ready_is_a_start_error() -> Result<()> {
             assert!(start.await.is_err(), "bus {bus} {outcome:?}");
             if outcome == Stopped {
                 assert_eq!(error.to_string(), cancelled);
-            } else {
-                assert_eq!(error.downcast_ref::<StartFailure>().unwrap().0, outcome);
             }
+            assert_eq!(error.downcast_ref::<StartFailure>().unwrap().0, outcome);
+            assert_eq!(super::resident_result(Err(error)), Ok(outcome));
             task.await?;
         }
     }
@@ -850,7 +856,14 @@ async fn buffered_limit(force: bool, word: i32) -> Result<()> {
         } else {
             "abnormal worker exit"
         };
-        assert_eq!(result.unwrap_err().to_string(), reason);
+        let error = result.unwrap_err();
+        assert_eq!(error.to_string(), reason);
+        if !force {
+            assert_eq!(
+                super::resident_result(Err(error)),
+                Err(elastos_compute::providers::DriverCause::AbnormalExit)
+            );
+        }
     }
     owner.await?;
     Ok(())
@@ -990,6 +1003,41 @@ async fn ready_guest(peer: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> Result
     receipt.write_event(&mut bytes, 2, GuestReady)?;
     peer.write_all(&bytes).await?;
     Ok(receipt)
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_stop_flush_accepts_a_cooperative_end_at_grace() -> Result<()> {
+    use elastos_common::worker_load::Event::Ended;
+    let json = crate::runtime::tests::component_manifest_json("app");
+    let (run, started, stop) = request(json.as_bytes(), TestStop::Cooperate)?;
+    let (io, mut guest) = duplex(4096);
+    let (sender, exit) = watch::channel(None);
+    let (done, result) = oneshot::channel();
+    let (signal, mut killed) = tokio::sync::mpsc::unbounded_channel();
+    let owner = tokio::spawn(super::exchange_load(
+        io,
+        exit,
+        vec![42],
+        Some(run),
+        done,
+        move |_| signal.send(()).unwrap(),
+    ));
+    let receipt = ready_guest(&mut guest).await?;
+    started.await?;
+    // The writable pipe flushes immediately, exactly at the grace deadline.
+    let now = Instant::now();
+    stop.send(now - Duration::from_secs(1)).unwrap();
+    receipt.check_stop(&control_frame(&mut guest).await, 1)?;
+    assert_eq!(killed.recv().await, Some(()));
+    assert_eq!(Instant::now(), now);
+    let mut bytes = Vec::new();
+    receipt.write_event(&mut bytes, 3, Ended(Outcome::Stopped))?;
+    guest.write_all(&bytes).await?;
+    guest.shutdown().await?;
+    sender.send_replace(Some(0));
+    assert!(matches!(result.await??, Either::Right(Outcome::Stopped)));
+    owner.await?;
+    Ok(())
 }
 
 #[tokio::test(start_paused = true)]
