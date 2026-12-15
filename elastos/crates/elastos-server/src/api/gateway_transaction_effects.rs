@@ -336,7 +336,14 @@ impl PendingHandoff {
         raw: &str,
         binding: &ExternalBridgeBinding,
     ) -> anyhow::Result<(String, String)> {
-        update_dispatch(state, &self.wallet, &self.id, |e| {
+        let owner = self.wallet.verified_context().principal_id();
+        let lock = transaction_effect_lock(&state.data_dir, owner).await;
+        let _guard = lock.lock().await;
+        // Live provider approval and account state are rechecked inside the
+        // serialized critical section, before the dispatch may leave
+        // Released.
+        self.check(state).await?;
+        update_locked_dispatch(state, &self.wallet, &self.id, |e| {
             ensure!(
                 e.chain_namespace == format!("eip155:{chain}") && e.approval_expires_at > now_ts()
             );
@@ -351,7 +358,6 @@ impl PendingHandoff {
             d.tx_hash = Some(hash.clone());
             Ok((e.network.clone(), hash))
         })
-        .await
     }
 
     #[cfg(all(test, unix))]
@@ -1507,6 +1513,11 @@ async fn ensure_effect_wallet_approval(
             )
         })?;
     validate_approval_snapshot(&effect, authority, &approval)?;
+    if store.effects[effect_index].approval_snapshot.is_some() {
+        // Duplicate requests return the live status. Home binds its consent
+        // to the original pending snapshot until the handoff completes.
+        return Ok(approval);
+    }
     let effect = &mut store.effects[effect_index];
     effect.approval_snapshot = Some(approval.clone());
     if effect.state == TransactionEffectState::Prepared {

@@ -900,7 +900,7 @@ async fn exercise(d: &FsPath, owner: TestPasskeyAuthority, pin: Option<&'static 
             assert_eq!(saved()["receipt"]["transaction"]["hash"], hash);
             return;
         }
-        if matches!(case, "purchase_poll" | "completed") {
+        if matches!(case, "purchase_poll" | "completed" | "browser_duplicate") {
             let book = state.browser_internet.bridge.lock().await;
             let handoff = book.handoff(&owner.principal_id).unwrap();
             let binding = ExternalBridgeBinding {
@@ -912,6 +912,26 @@ async fn exercise(d: &FsPath, owner: TestPasskeyAuthority, pin: Option<&'static 
                 // Marketplace polls while Home holds the approved handoff open.
                 assert_eq!(provider.approvals.lock().await[0]["status"], "approved");
                 poll_purchase(state, &owner).await;
+                handoff.release(state, Some(binding)).await.unwrap();
+                assert_eq!(saved()["approval_snapshot"], approval);
+                assert_eq!(saved()["external_dispatch"]["state"], "released");
+                return;
+            }
+            if case == "browser_duplicate" {
+                // A duplicate Browser request returns the live status but
+                // keeps the pending snapshot Home binds its consent to.
+                assert_eq!(provider.approvals.lock().await[0]["status"], "approved");
+                post(
+                    "/api/apps/browser/wallet/request-transaction",
+                    &browser,
+                    "null",
+                    json!({
+                        "method":"eth_sendTransaction", "params":[tx], "account_id":"linked",
+                        "chain_namespace":"eip155:20", "address":address,
+                        "page_url":"https://shop.example/", "origin":"https://shop.example"
+                    }),
+                )
+                .await;
                 handoff.release(state, Some(binding)).await.unwrap();
                 assert_eq!(saved()["approval_snapshot"], approval);
                 assert_eq!(saved()["external_dispatch"]["state"], "released");
@@ -991,6 +1011,16 @@ async fn exercise(d: &FsPath, owner: TestPasskeyAuthority, pin: Option<&'static 
             h.sending(&f.state, 20, &signed, &binding).await.ok()
         };
         let revoke = json!({"action":"revoke"});
+        if case == "sending_recheck" {
+            // The live provider approval moved on after release; sending
+            // must recheck it inside the serialized critical section.
+            let mut rows = provider.approvals.lock().await;
+            rows[0]["status"] = json!("expired");
+            drop(rows);
+            assert!(send().await.is_none());
+            assert_eq!(saved()["external_dispatch"]["state"], "released");
+            return;
+        }
         if case == "decline_first" {
             assert!(complete(&f, None).await && send().await.is_none());
             return;
@@ -1587,6 +1617,18 @@ async fn home_dispatch() {
 async fn dispatch_purchase_poll_preserves_approved_handoff() {
     let (dir, owner) = setup();
     exercise(dir.path(), owner, Some(PIN), "purchase_poll").await;
+}
+
+#[tokio::test]
+async fn dispatch_browser_duplicate_preserves_approved_handoff() {
+    let (dir, owner) = setup();
+    exercise(dir.path(), owner, Some(PIN), "browser_duplicate").await;
+}
+
+#[tokio::test]
+async fn dispatch_sending_rechecks_live_approval() {
+    let (dir, owner) = setup();
+    exercise(dir.path(), owner, Some(PIN), "sending_recheck").await;
 }
 
 #[tokio::test]
