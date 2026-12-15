@@ -1324,34 +1324,65 @@ async fn passkey_list_inner(
 }
 
 #[cfg(unix)]
+pub(crate) enum CredentialReadError {
+    Denied,
+    Failed(&'static str),
+}
+
+#[cfg(unix)]
 pub(crate) fn managed_passkey_list(
     root: &std::path::Path,
     store: &mut elastos_identity::webauthn::managed::ManagedCredentials,
     session: &str,
     grant_id: &str,
-) -> anyhow::Result<PasskeyListResponse> {
-    let grant = crate::auth::load_active_session_grant(root, session, crate::auth::now_ts())?;
-    anyhow::ensure!(
-        grant.grant_id == grant_id
-            && grant
-                .apps
-                .iter()
-                .any(|id| id == HOME_CAPSULE_ID || id == super::gateway::SYSTEM_CAPSULE_ID),
-        "passkey grant mismatch"
-    );
-    let actor = crate::auth::load_principal_for_proof_binding(root, &grant.proof_binding_id)?;
-    crate::auth::ensure_proof_binding_not_revoked(&actor)?;
-    anyhow::ensure!(
-        actor.principal_id == grant.principal_id && actor.kind == crate::auth::PrincipalKind::Human,
-        "passkey principal mismatch"
-    );
-    let principals = crate::auth::list_passkey_principals(root)?;
+) -> Result<PasskeyListResponse, CredentialReadError> {
+    use CredentialReadError::{Denied, Failed};
+
+    // Auth also returns storage errors from these lookups. Only known
+    // refusals become a denial. Keep the underlying error private.
+    fn lookup_error(error: anyhow::Error) -> CredentialReadError {
+        let reason = error.to_string();
+        if error.is::<crate::auth::wallet_signin::Refused>()
+            || reason.starts_with("quarantined agent record:")
+            || matches!(
+                reason.as_str(),
+                "auth session not found"
+                    | "auth session is not active"
+                    | "wallet session account changed"
+                    | "proof binding not found"
+            )
+        {
+            Denied
+        } else {
+            Failed("authorization lookup")
+        }
+    }
+
+    let grant = crate::auth::load_active_session_grant(root, session, crate::auth::now_ts())
+        .map_err(lookup_error)?;
+    if grant.grant_id != grant_id
+        || !grant
+            .apps
+            .iter()
+            .any(|id| id == HOME_CAPSULE_ID || id == super::gateway::SYSTEM_CAPSULE_ID)
+    {
+        return Err(Denied);
+    }
+    let actor = crate::auth::load_principal_for_proof_binding(root, &grant.proof_binding_id)
+        .map_err(lookup_error)?;
+    crate::auth::ensure_proof_binding_not_revoked(&actor).map_err(|_| Denied)?;
+    if actor.principal_id != grant.principal_id || actor.kind != crate::auth::PrincipalKind::Human {
+        return Err(Denied);
+    }
+    let principals =
+        crate::auth::list_passkey_principals(root).map_err(|_| Failed("principal list"))?;
     passkey_views(
         Some(&grant.proof_binding_id),
         &actor,
         &principals,
-        store.credentials()?,
+        store.credentials().map_err(|_| Failed("credential list"))?,
     )
+    .map_err(|_| Failed("passkey views"))
 }
 
 fn passkey_views(
@@ -6181,6 +6212,105 @@ mod tests {
     }
 
     #[cfg(unix)]
+    async fn assert_runtime_list_denied(
+        change: impl FnOnce(&std::path::Path, &mut AuthSessionGrantV1),
+    ) {
+        use crate::auth::{load_active_session_grant, now_ts, plant_session_grant};
+        let home = tempfile::tempdir().unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        let root = runtime.path();
+        let state = test_gateway_state(home.path());
+        let credential = test_credential();
+        let origin = "https://elastos.elacitylabs.com";
+        seed_test_passkey_principal(
+            &state,
+            &credential,
+            origin,
+            crate::auth::RuntimePrincipalRole::Admin,
+        );
+        let session = issue_passkey_session_grant(
+            &state,
+            "identity-test",
+            &credential,
+            origin,
+            true,
+            "test list grant",
+        )
+        .unwrap();
+        let headers = home_token_headers(&session.home_token);
+        // Home still accepts its token when Runtime rechecks its own copy.
+        copy_test_auth_root(home.path(), root);
+        store_test_credential(root, credential);
+        let (_worker, state) = credential_fixture::gateway(root, home.path());
+        assert_eq!(
+            passkey_list_inner(&state, &headers)
+                .await
+                .unwrap()
+                .passkeys
+                .len(),
+            1
+        );
+
+        let mut grant = load_active_session_grant(root, &session.session_id, now_ts()).unwrap();
+        change(root, &mut grant);
+        let active = grant.expires_at > now_ts();
+        plant_session_grant(root, grant);
+        assert_eq!(
+            crate::auth::is_auth_session_active(root, &session.session_id, now_ts()).unwrap(),
+            active
+        );
+        let response = passkey_list(State(state), headers).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(body, "passkey list not authorized");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_passkey_list_rejects_expired_session() {
+        assert_runtime_list_denied(|_, grant| grant.expires_at = crate::auth::now_ts()).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_passkey_list_rejects_app_only_grant() {
+        assert_runtime_list_denied(|_, grant| grant.apps = vec!["chat-room".into()]).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_passkey_list_rejects_revoked_binding_with_active_session() {
+        assert_runtime_list_denied(|root, _| {
+            crate::auth::mutate_auth_state_for_test(root, |auth| {
+                let binding = &mut auth.principals[0].proof_binding;
+                binding.passkey.as_mut().unwrap().revoked_at = Some(crate::auth::now_ts());
+            });
+        })
+        .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_passkey_list_rejects_mismatched_principal() {
+        assert_runtime_list_denied(|_, grant| grant.principal_id = "person:local:other".into())
+            .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_passkey_list_rejects_agent() {
+        assert_runtime_list_denied(|root, grant| {
+            let agent = crate::auth::valid_agent::plant(root);
+            assert_eq!(agent.kind, crate::auth::PrincipalKind::Agent);
+            grant.principal_id = agent.principal_id;
+            grant.proof_binding_id = agent.proof_binding_id;
+        })
+        .await;
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn managed_passkey_list_rechecks_the_grant_and_reloads_the_store() {
         let root = tempfile::tempdir().unwrap();
@@ -6205,8 +6335,31 @@ mod tests {
             "test guest passkey grant",
         )
         .unwrap();
+        let admin_grant = issue_passkey_session_grant(
+            &legacy,
+            "identity-test",
+            &admin,
+            origin,
+            true,
+            "test admin passkey grant",
+        )
+        .unwrap();
         let headers = home_token_headers(&grant.home_token);
-        let (_worker, state) = credential_fixture::gateway(root.path(), root.path());
+        let home = tempfile::tempdir().unwrap();
+        copy_test_auth_root(root.path(), home.path());
+        let (_worker, state) = credential_fixture::gateway(root.path(), home.path());
+        let all = passkey_list_inner(&state, &home_token_headers(&admin_grant.home_token))
+            .await
+            .unwrap();
+        assert_eq!(all.passkeys.len(), 2);
+        assert!(all
+            .passkeys
+            .iter()
+            .any(|p| p.current && p.proof_binding_id == admin_grant.proof_binding_id));
+        assert!(all
+            .passkeys
+            .iter()
+            .any(|p| !p.current && p.proof_binding_id == grant.proof_binding_id));
         let list = passkey_list_inner(&state, &headers).await.unwrap();
         assert_eq!(list.passkeys.len(), 1);
         assert_eq!(list.passkeys[0].proof_binding_id, grant.proof_binding_id);
@@ -6220,6 +6373,13 @@ mod tests {
             .unwrap()
             .passkeys
             .is_empty());
+        std::fs::write(root.path().join("identity/credentials.json"), b"unreadable").unwrap();
+        let response = passkey_list(State(state), headers).await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(body, "credential list failed");
     }
 
     #[cfg(unix)]

@@ -1,7 +1,7 @@
 //! A private stream for one admitted generation. Only public status and
 //! the caller's authorized list cross it. Storage errors stay in Runtime.
 use super::Peer;
-use crate::api::auth_gateway::{managed_passkey_list, PasskeyListResponse};
+use crate::api::auth_gateway::{managed_passkey_list, CredentialReadError, PasskeyListResponse};
 use anyhow::{ensure, Context, Result};
 use elastos_identity::webauthn::managed::ManagedCredentials;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -23,6 +23,7 @@ enum Query {
 enum Reply {
     Status(bool),
     List(PasskeyListResponse),
+    Denied,
     Failed,
 }
 
@@ -47,12 +48,25 @@ pub fn serve(root: &Path, did: &str, runtime: Peer, home: Peer, stream: UnixStre
         let (sender, query): (Peer, Query) = receive(&mut stream, 4096)?;
         ensure!(sender == home, "wrong credential peer");
         let reply = match query {
-            Query::Status => store.status().map(|s| Reply::Status(s.registered)),
+            Query::Status => store
+                .status()
+                .map(|s| Reply::Status(s.registered))
+                .map_err(|_| CredentialReadError::Failed("credential status")),
             Query::List { session, grant } => {
                 managed_passkey_list(root, &mut store, &session, &grant).map(Reply::List)
             }
         };
-        send(&mut stream, (runtime, reply.unwrap_or(Reply::Failed)))?;
+        let reply = reply.unwrap_or_else(|error| match error {
+            CredentialReadError::Denied => {
+                tracing::warn!("Runtime denied passkey list");
+                Reply::Denied
+            }
+            CredentialReadError::Failed(operation) => {
+                tracing::warn!(operation, "Runtime credential read failed");
+                Reply::Failed
+            }
+        });
+        send(&mut stream, (runtime, reply))?;
     }
     Ok(())
 }
@@ -91,7 +105,7 @@ impl Client {
                 matches!(
                     (&query, &reply),
                     (Query::Status, Reply::Status(_))
-                        | (Query::List { .. }, Reply::List(_))
+                        | (Query::List { .. }, Reply::List(_) | Reply::Denied)
                         | (_, Reply::Failed)
                 ),
                 "wrong credential operation"
@@ -116,6 +130,7 @@ impl Client {
         };
         match self.request(query).await {
             Ok(Reply::List(list)) => Ok(list),
+            Ok(Reply::Denied) => anyhow::bail!("passkey list not authorized"),
             _ => anyhow::bail!("credential list failed"),
         }
     }
