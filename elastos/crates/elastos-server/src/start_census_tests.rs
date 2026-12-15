@@ -119,6 +119,8 @@ fn places() -> Vec<Place> {
             1,
             "folder start: trusted key, dev mode, or installed release",
         ),
+        // Slice 1c names the same spawn: signed installed worker, checked
+        // executable, zero rights.
         place(
             "elastos-server/src/worker_load_home.rs",
             "load",

@@ -1677,6 +1677,13 @@ mod tests {
     }
 
     #[test]
+    fn worker_is_not_a_bus_scheme() {
+        assert_eq!(provider_operation_action("worker", "load"), None);
+        assert_eq!(provider_operation_action("worker", "run"), None);
+        assert!(build_capability_resource("worker", "load", &serde_json::json!({})).is_err());
+    }
+
+    #[test]
     fn unknown_provider_scheme_fails_closed() {
         let err =
             build_capability_resource("socket", "connect", &serde_json::json!({})).unwrap_err();

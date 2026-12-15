@@ -1524,6 +1524,26 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
             "checked_executable",
             "signed_checksum()",
         ),
+        (
+            "elastos-server/src/worker_load_home.rs",
+            "load",
+            "setup::installed_launch_release_pins(&home)",
+        ),
+        (
+            "elastos-server/src/worker_load_home.rs",
+            "load",
+            "authority.rights.is_empty() && authority.engine_rights.is_empty()",
+        ),
+        (
+            "elastos-server/src/worker_load_home.rs",
+            "load",
+            "worker.checked_executable(&home)",
+        ),
+        (
+            "elastos-server/src/worker_load_home.rs",
+            "load",
+            "ProviderBridge::spawn_path_allow(WORKER, worker.authority(), &executable,",
+        ),
         // A hosted plane admits against the Home it serves, never the
         // default Home.
         (
@@ -2082,12 +2102,15 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
     for bind in &binds {
         check_bind(&index, sources, bind);
     }
-    let selector = choose(&index, "select_component", "elastos-server/src/runtime.rs")
-        .expect("select_component");
-    assert!(
-        !selector.contains("admit_closure_member("),
-        "select_component now admits a pinned member; bind the row to that call"
-    );
+    // select_component walks the folder and does not admit a pin. run_signer
+    // only starts through select_component, so it does not admit one either.
+    for function in ["run_signer", "select_component"] {
+        let body = choose(&index, function, "elastos-server/src/runtime.rs").expect(function);
+        assert!(
+            !body.contains("admit_closure_member("),
+            "{function} now admits a pinned member; bind the row to that call"
+        );
+    }
 }
 
 /// The closure rows reach the one pinned walk, and the stage row reaches the

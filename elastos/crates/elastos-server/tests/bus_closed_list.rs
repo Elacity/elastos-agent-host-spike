@@ -236,10 +236,29 @@ fn manifests() -> BTreeMap<String, BTreeSet<String>> {
     let mut paths = Vec::new();
     collect_manifest_paths(&root, &mut paths);
     paths.sort();
+    let worker = root.join("capsules/elastos-component-worker/capsule.json");
+    assert!(paths.contains(&worker), "missing {}", worker.display());
     let mut result: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut used = Vec::new();
     for path in &paths {
         let manifest: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        if path == &worker {
+            // Home loads bytes over private stdio. The local resource declares
+            // the worker's authority without registering a Bus scheme.
+            assert_eq!(manifest["name"], "elastos-component-worker");
+            assert_eq!(manifest["author"], "elastos");
+            assert_eq!(manifest["role"], "provider");
+            assert_eq!(manifest["provides"], "localhost://worker/*");
+            assert_eq!(
+                manifest["authority"]["capabilities"],
+                serde_json::json!([{
+                    "resource": "localhost://worker/*",
+                    "actions": ["write"],
+                    "operations": ["load"]
+                }])
+            );
+            continue;
+        }
         if manifest["role"] != "provider" || manifest["author"] != "elastos" {
             continue;
         }
@@ -822,8 +841,7 @@ fn bus_v2_doc_lists_no_open_addressing_decision() {
 
 /// OPEN (P2-3 and P2-10): report both directions of manifest/action drift.
 /// The manifest scan walks the repository (see `manifests`); today it finds
-/// 15 first-party provider manifests (v2.0.2 deleted the four legacy
-/// decrypt, drm, key and rights provider manifests), including
+/// 15 first-party Bus provider manifests, including
 /// `elastos/capsules/localhost-provider/capsule.json` with its seven
 /// localhost operations.
 #[test]
@@ -888,6 +906,8 @@ fn file_operations_first() {
 fn third_party_operation_open() {
     let map = mapped_pairs();
     let first_party = manifests();
+    assert!(!first_party.contains_key("worker"));
+    assert!(!map.contains_key("worker"));
     // Mapped schemes with no first-party manifest. `localhost` has one
     // (elastos/capsules/localhost-provider), found by the repository walk.
     let internal = ["launch", "content", "inspect", "peer"];
@@ -1137,7 +1157,7 @@ fn not_dispatchable(
 /// not build (chat_completions, health, list_backends, list_models, ping,
 /// status); the did manifest declares only the eight buildable ones.
 /// `browser-engine` 1 is `readiness`, mapped and manifest-declared but
-/// without a `browser_engine_resource` arm (provider_resource.rs:754-768).
+/// without a `browser_engine_resource` arm (provider_resource.rs:757-772).
 /// `webspace` 9 has no builder arm at all: WebSpace requests are addressed
 /// as `localhost://WebSpaces/` URIs and dispatched under the `localhost`
 /// scheme, and provider_resource.rs pins the bare-scheme refusal in its own

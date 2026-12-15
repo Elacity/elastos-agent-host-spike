@@ -43,19 +43,25 @@ fn install_worker(data: &Path, bytes: &[u8], key: SigningKey) {
     fs::create_dir_all(data.join("bin")).unwrap();
     crate::test_support::write_from_child(&data.join(&path), bytes, 0o700);
     let platform = crate::setup::detect_platform();
+    let mut template: Value =
+        serde_json::from_str(include_str!("../../../../components.json")).unwrap();
+    let mut worker = template["external"][WORKER].take();
+    let mut info = worker["platforms"]
+        .as_object_mut()
+        .unwrap()
+        .remove(&platform)
+        .unwrap_or_else(
+            || json!({"install_path": path, "release_path": format!("{WORKER}-{platform}")}),
+        );
+    assert_eq!(info["install_path"], path);
+    assert_eq!(info["release_path"], format!("{WORKER}-{platform}"));
+    info["checksum"] = json!(format!("sha256:{:x}", Sha256::digest(bytes)));
+    info["cid"] = json!(crate::setup::catalog_head_cid(bytes).unwrap());
+    info["size"] = json!(bytes.len());
+    worker["platforms"] = json!({(platform): info});
+    worker["version"] = json!("0.1.0");
     let components = serde_json::to_vec(&json!({
-        "external": {(WORKER): {
-            "version": "0.1.0", "install_path": path,
-            "provider_runtime": {
-                "role":"provider", "substrate":"native", "execution":"native-provider",
-                "runtime_abi":"elastos.provider-stdio/v1", "provides":"elastos://worker/*"
-            },
-            "platforms": {(platform.clone()): {
-                "install_path":path, "release_path": format!("{WORKER}-{platform}"),
-                "checksum": format!("sha256:{:x}", Sha256::digest(bytes)),
-                "cid":crate::setup::catalog_head_cid(bytes).unwrap(), "size":bytes.len()
-            }}
-        }}, "capsules":{}, "profiles":{}
+        "external": {(WORKER): worker}, "capsules":{}, "profiles":{}
     }))
     .unwrap();
     fs::write(data.join("components.json"), &components).unwrap();
@@ -63,20 +69,11 @@ fn install_worker(data: &Path, bytes: &[u8], key: SigningKey) {
     crate::installed_release::tests::sign_fixture_release(data, Some(records), key);
     let dir = data.join("capsules").join(WORKER);
     fs::create_dir_all(&dir).unwrap();
-    let manifest = json!({
-        "schema":"elastos.capsule/v1", "name":WORKER, "version":"0.1.0",
-        "role":"provider", "type":"native-provider", "execution":"native-provider",
-        "runtime_abi":"elastos.provider-stdio/v1", "entrypoint":WORKER,
-        "provides":"elastos://worker/*",
-        "authority":{"reason":"Load an admitted component", "rights":[],
-          "audit_events":["worker.load"], "capabilities":[{
-            "resource":"elastos://worker/*", "actions":["write"], "operations":["load"]
-          }]},
-        "interfaces":[{"id":"worker.load", "version":"0.1.0", "description":"Load only",
-           "methods":[{"id":"load","description":"Accept bytes","risk":"write",
-            "approval":"runtime_policy","audit":"event","resource":"elastos://worker/*","operation":"load"}]}]
-    });
-    fs::write(dir.join("capsule.json"), manifest.to_string()).unwrap();
+    fs::write(
+        dir.join("capsule.json"),
+        include_bytes!("../../../../capsules/elastos-component-worker/capsule.json"),
+    )
+    .unwrap();
 }
 
 async fn installed() -> (Runtime, tempfile::TempDir, PathBuf, Vec<u8>) {

@@ -2455,14 +2455,44 @@ mod tests {
                         "{}",
                         path.display()
                     );
-                    assert_eq!(
-                        manifest.capsule_type,
-                        CapsuleType::MicroVM,
-                        "{}",
-                        path.display()
-                    );
-                    assert!(manifest.execution.is_none(), "{}", path.display());
-                    assert!(manifest.runtime_abi.is_none(), "{}", path.display());
+                    // Home starts the installed worker and exchanges load
+                    // frames over stdio in `worker_load_home::load`.
+                    if manifest.name == "elastos-component-worker" {
+                        assert_eq!(
+                            path,
+                            root.join("capsules/elastos-component-worker/capsule.json")
+                        );
+                        let authority = manifest.authority.as_ref().unwrap();
+                        assert!(authority.rights.is_empty(), "{}", path.display());
+                        assert!(authority.engine_rights.is_empty(), "{}", path.display());
+                        assert_eq!(
+                            manifest.capsule_type,
+                            CapsuleType::NativeProvider,
+                            "{}",
+                            path.display()
+                        );
+                        assert_eq!(
+                            manifest.execution.as_ref(),
+                            Some(&CapsuleExecution::NativeProvider),
+                            "{}",
+                            path.display()
+                        );
+                        assert_eq!(
+                            manifest.runtime_abi.as_ref(),
+                            Some(&CapsuleRuntimeAbi::ProviderStdioV1),
+                            "{}",
+                            path.display()
+                        );
+                    } else {
+                        assert_eq!(
+                            manifest.capsule_type,
+                            CapsuleType::MicroVM,
+                            "{}",
+                            path.display()
+                        );
+                        assert!(manifest.execution.is_none(), "{}", path.display());
+                        assert!(manifest.runtime_abi.is_none(), "{}", path.display());
+                    }
                 }
                 checked += 1;
             }

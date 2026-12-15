@@ -1357,8 +1357,16 @@ class ReleasePolicyTests(unittest.TestCase):
                         expected = {name for name in names + ["home-cli"]
                                     if integrity["resolve_platform_info"](external[name], platform)[1] is not None}
                         self.assertEqual({Path(command[1]).name for command in builds[1:]}, expected)
-                        self.assertEqual(len(builds), len(expected) + 1)
+                        directories = subprocess.check_output(
+                            ["bash", "-c", 'source scripts/publish-release.sh; '
+                             'for name in "$@"; do resolve_support_binary_dir "$name"; done',
+                             "bash", *sorted(expected)], cwd=root, text=True,
+                        ).splitlines()
+                        self.assertCountEqual([Path(command[1]) for command in builds[1:]],
+                                              [root / directory for directory in directories])
                         for command in builds[1:]:
+                            manifest = Path(command[1]) / "Cargo.toml"
+                            self.assertTrue(manifest.is_file(), manifest)
                             self.assertEqual(command[2], [mode, "--locked", "--release", "--target", target])
 
     def test_musl_check_linux_compiles_inside_the_test_elastos_memory_cap(self):

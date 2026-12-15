@@ -136,6 +136,9 @@ echo "[local-carrier-setup] building current binary and first-party Home core as
 (cd "${ELASTOS_ROOT}" && cargo build --locked --release -p elastos-server)
 (cd "${REPO_ROOT}/elastos/capsules/shell" && cargo build --release)
 (cd "${REPO_ROOT}/elastos/capsules/localhost-provider" && cargo build --release)
+(cd "${REPO_ROOT}/elastos/crates/elastos-component-worker" && cargo build --locked --release)
+COMPONENT_WORKER_BIN="$(cargo_release_binary elastos elastos-component-worker)"
+export COMPONENT_WORKER_BIN
 (cd "${REPO_ROOT}/capsules/did-provider" && cargo build --release)
 (cd "${REPO_ROOT}/capsules/chain-provider" && cargo build --release)
 (cd "${REPO_ROOT}/capsules/net-provider" && cargo build --release)
@@ -292,6 +295,7 @@ def platform_info(name):
 mapping = {
     "shell": pathlib.Path(os.environ["SHELL_BIN"]),
     "localhost-provider": pathlib.Path(os.environ["LOCALHOST_PROVIDER_BIN"]),
+    "elastos-component-worker": pathlib.Path(os.environ["COMPONENT_WORKER_BIN"]),
     "did-provider": pathlib.Path(os.environ["DID_PROVIDER_BIN"]),
     "chain-provider": pathlib.Path(os.environ["CHAIN_PROVIDER_BIN"]),
     "net-provider": pathlib.Path(os.environ["NET_PROVIDER_BIN"]),
@@ -706,6 +710,8 @@ done
 node "${REPO_ROOT}/scripts/walletconnect-installed-policy-smoke.mjs" "${ELASTOS_BIN}" "${DATA_DIR}" "${TEST_ROOT}"
 
 STATUS_OUT="${TEST_ROOT}/home-status.txt"
+test -x "${DATA_DIR}/bin/elastos-component-worker"
+cmp "$COMPONENT_WORKER_BIN" "${DATA_DIR}/bin/elastos-component-worker"
 test -x "${DATA_DIR}/capsules/home-cli/bin/home-cli"
 cmp "$HOME_CLI_RENDERER" "${DATA_DIR}/capsules/home-cli/bin/home-cli"
 (

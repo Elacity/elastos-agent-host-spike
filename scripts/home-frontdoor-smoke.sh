@@ -137,6 +137,8 @@ cargo build --manifest-path "$ROOT/elastos/Cargo.toml" -p elastos-server >/dev/n
 echo "[home-frontdoor] build first-party setup artifacts"
 cargo build --manifest-path "$ROOT/elastos/capsules/shell/Cargo.toml" --release >/dev/null
 cargo build --manifest-path "$ROOT/elastos/capsules/localhost-provider/Cargo.toml" --release >/dev/null
+cargo build --locked --manifest-path "$ROOT/elastos/crates/elastos-component-worker/Cargo.toml" --release >/dev/null
+export COMPONENT_WORKER_BIN="${CARGO_TARGET_DIR:-$ROOT/elastos/target}/release/elastos-component-worker"
 cargo build --manifest-path "$ROOT/capsules/did-provider/Cargo.toml" --release >/dev/null
 cargo build --manifest-path "$ROOT/capsules/chain-provider/Cargo.toml" --release >/dev/null
 cargo build --manifest-path "$ROOT/capsules/net-provider/Cargo.toml" --release >/dev/null
@@ -234,6 +236,7 @@ def platform_info(name):
 mapping = {
     "shell": pathlib.Path(os.environ["SHELL_BIN"]),
     "localhost-provider": pathlib.Path(os.environ["LOCALHOST_PROVIDER_BIN"]),
+    "elastos-component-worker": pathlib.Path(os.environ["COMPONENT_WORKER_BIN"]),
     "did-provider": pathlib.Path(os.environ["DID_PROVIDER_BIN"]),
     "chain-provider": pathlib.Path(os.environ["CHAIN_PROVIDER_BIN"]),
     "net-provider": pathlib.Path(os.environ["NET_PROVIDER_BIN"]),
@@ -459,6 +462,8 @@ if [[ ! -d "$INSTALLED_HOME_CLI_DIR" ]]; then
     echo "[home-frontdoor] installed Home CLI capsule missing after setup: $INSTALLED_HOME_CLI_DIR" >&2
     exit 1
 fi
+test -x "$HOME_DIR/xdg-data/elastos/bin/elastos-component-worker"
+cmp "$COMPONENT_WORKER_BIN" "$HOME_DIR/xdg-data/elastos/bin/elastos-component-worker"
 test -x "$INSTALLED_HOME_CLI_DIR/bin/home-cli"
 cmp "$HOME_CLI_RENDERER" "$INSTALLED_HOME_CLI_DIR/bin/home-cli"
 for installed in \

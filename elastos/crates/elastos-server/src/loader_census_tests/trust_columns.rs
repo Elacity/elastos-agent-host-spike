@@ -2372,6 +2372,8 @@ fn trust_column_counts_and_chokepoint_queue() {
     // It brings the total to 140 and adds one each to n/a, release-signature,
     // and at-every-start. The gate queue stays unchanged.
     assert_eq!(roots.get("caller-pinned-checksum"), Some(&2));
+    // Home checks the installed worker against its signed release on each load.
+    // That signed worker row is the same row #2207 already counts.
     assert_eq!(columns.len(), 140);
     assert_eq!(roots.get("fixed-os-tool"), Some(&6));
     assert_eq!(times.get("fixed-absolute-path"), Some(&6));
