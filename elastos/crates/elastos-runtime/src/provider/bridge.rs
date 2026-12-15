@@ -708,6 +708,7 @@ impl AsyncWrite for WorkerChannel {
     }
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
 impl WorkerChannel {
     /// Close the worker's stdout pipe and leave stdin open.
     ///

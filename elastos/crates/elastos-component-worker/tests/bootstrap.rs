@@ -62,20 +62,33 @@ async fn checked_worker_replacement_is_refused() {
     .is_err());
 }
 
+fn spawn_fixture(command: &mut tokio::process::Command) -> tokio::process::Child {
+    // Test-only: macOS sets FD_CLOEXEC after pipe(), so a child spawned
+    // concurrently in that gap can inherit another test's pipe ends; that
+    // sibling then never sees end-of-file on its stdin. Serializing only the
+    // spawn keeps workers and disposable Homes concurrent. The race is
+    // macOS-specific here: on Linux the spawned child is given close-on-exec
+    // descriptors atomically, so non-macOS behaviour is unchanged.
+    #[cfg(target_os = "macos")]
+    static SPAWN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    #[cfg(target_os = "macos")]
+    let _guard = SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+    command.kill_on_drop(true).spawn().unwrap()
+}
+
 async fn ready_worker() -> (
     tokio::process::Child,
     tokio::process::ChildStdin,
     tokio::process::ChildStdout,
 ) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_elastos-component-worker"))
-        .env_clear()
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+    let mut child = spawn_fixture(
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_elastos-component-worker"))
+            .env_clear()
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null()),
+    );
     let mut input = child.stdin.take().unwrap();
     let mut output = child.stdout.take().unwrap();
     input
@@ -345,7 +358,11 @@ fn v1_bytes(case: &str) -> Vec<u8> {
         )
         .to_vec();
     }
-    let (start, run) = match case {
+    let (init, run) = match case {
+        "static_data" => (
+            r#"(data (i32.const 64) "x")"#,
+            "(if (i32.ne (i32.load8_u (i32.const 64)) (i32.const 120)) (then unreachable))",
+        ),
         "run_trap" => ("", "unreachable"),
         "start_stop" => ("(func $hold (loop br 0)) (start $hold)", "unreachable"),
         "start_trap" => ("(func $fail unreachable) (start $fail)", ""),
@@ -362,7 +379,7 @@ fn v1_bytes(case: &str) -> Vec<u8> {
       (alias export $types "bus-error" (type $bus-error))
       (core module $m
         (memory (export "memory") 1)
-        (func (export "run") (result i32) {run} (i32.const 0)) {start})
+        (func (export "run") (result i32) {run} (i32.const 0)) {init})
       (core instance $i (instantiate $m))
       (func $run (result (result (error $bus-error)))
         (canon lift (core func $i "run") (memory $i "memory")))
@@ -597,7 +614,7 @@ async fn exchange(
         _ => {
             let mut end = record("ended", if ready { 3 } else { 2 });
             end["outcome"] = json!(match case {
-                "returned" | "finite" => "returned",
+                "returned" | "static_data" | "finite" => "returned",
                 "limited" => "limited",
                 "start_limit" => "limited",
                 _ => "trapped",
@@ -610,12 +627,21 @@ async fn exchange(
 
 #[tokio::test]
 async fn confined_v1() {
+    confined_v1_return("returned").await;
+}
+
+#[tokio::test]
+async fn confined_v1_with_static_data() {
+    confined_v1_return("static_data").await;
+}
+
+async fn confined_v1_return(case: &str) {
     let (_data, worker) = confined_worker().await;
     let mut exit = worker.bridge().clone_exit_watch().await.unwrap();
     let mut channel = worker.into_worker_channel().unwrap();
     let (output, input) = tokio::io::split(&mut channel);
     tokio::time::timeout(std::time::Duration::from_secs(7), async {
-        exchange(input, output, 1, "returned").await;
+        exchange(input, output, 1, case).await;
         assert_eq!(*exit.wait_for(Option::is_some).await.unwrap(), Some(0));
     })
     .await
@@ -637,7 +663,14 @@ async fn worker_refuses_the_other_bus_lifecycle_without_ended() {
 
 #[tokio::test]
 async fn worker_v1_lifecycle() {
-    let success = ["returned", "run_trap", "start_trap", "import", "limited"];
+    let success = [
+        "returned",
+        "static_data",
+        "run_trap",
+        "start_trap",
+        "import",
+        "limited",
+    ];
     let stops = ["stop", "start_stop"];
     let refusals = ["digest", "replay", "v2"];
     for case in success.into_iter().chain(stops).chain(refusals) {
@@ -871,14 +904,13 @@ async fn kill_home(test: &str) {
     }
     for case in ["home_start", "home_park"] {
         let data = tempfile::tempdir().unwrap();
-        let mut home = tokio::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", test, "--nocapture"])
-            .env("TMPDIR", data.path())
-            .env(CASE, case)
-            .stdout(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
+        let mut home = spawn_fixture(
+            tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture"])
+                .env("TMPDIR", data.path())
+                .env(CASE, case)
+                .stdout(std::process::Stdio::piped()),
+        );
         let mut lines = BufReader::new(home.stdout.take().unwrap()).lines();
         let pid: libc::pid_t = timeout(Duration::from_secs(10), async {
             loop {

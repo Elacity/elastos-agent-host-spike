@@ -628,6 +628,23 @@ impl HostState {
     }
 }
 
+type CachedEngine = OnceLock<std::result::Result<Engine, String>>;
+
+enum EngineProfile {
+    Standard,
+    LinuxWorker,
+}
+
+impl EngineProfile {
+    fn configure_memory(&self, config: &mut Config) {
+        if matches!(self, Self::LinuxWorker) {
+            // The Linux worker cannot create a memfd. Copy static data directly
+            // so a component with data segments can instantiate before GuestReady.
+            config.memory_init_cow(false);
+        }
+    }
+}
+
 /// Component compute provider.
 ///
 /// This runner exposes no WASI, environment, filesystem preopen, FIFO, raw
@@ -1170,12 +1187,21 @@ impl ComponentProvider {
         Some(release)
     }
 
-    /// The one engine every v1 component in this process compiles and runs on.
+    /// The shared engine for in-process v1 components.
     /// The v1 ABI uses none of these proposals, so they are off here as well as
     /// compiled out of the build (`threads`, `gc`, `stack-switching` in Cargo.toml).
     fn engine() -> Result<Engine> {
-        static ENGINE: OnceLock<std::result::Result<Engine, String>> = OnceLock::new();
-        ENGINE
+        Self::engine_for(EngineProfile::Standard)
+    }
+
+    fn engine_for(profile: EngineProfile) -> Result<Engine> {
+        static STANDARD: CachedEngine = OnceLock::new();
+        static LINUX_WORKER: CachedEngine = OnceLock::new();
+        let cache = match profile {
+            EngineProfile::Standard => &STANDARD,
+            EngineProfile::LinuxWorker => &LINUX_WORKER,
+        };
+        cache
             .get_or_init(|| {
                 let mut config = Config::new();
                 config.wasm_component_model(true);
@@ -1195,6 +1221,7 @@ impl ComponentProvider {
                 // interrupted receive; the Unix signal handler traps on the
                 // faulting thread instead. Signals-based traps stay on.
                 config.macos_use_mach_ports(false);
+                profile.configure_memory(&mut config);
                 let engine = Engine::new(&config).map_err(|err| err.to_string())?;
                 // The one ticker. A store with no deadline set traps at once,
                 // so a run can never be left without one.
@@ -1216,13 +1243,23 @@ impl ComponentProvider {
 
     /// Bus v2 has its own engine so its async ABI cannot change v1 admission.
     pub(crate) fn v2_engine() -> Result<Engine> {
-        static ENGINE: OnceLock<std::result::Result<Engine, String>> = OnceLock::new();
-        ENGINE
+        Self::v2_engine_for(EngineProfile::Standard)
+    }
+
+    fn v2_engine_for(profile: EngineProfile) -> Result<Engine> {
+        static STANDARD: CachedEngine = OnceLock::new();
+        static LINUX_WORKER: CachedEngine = OnceLock::new();
+        let cache = match profile {
+            EngineProfile::Standard => &STANDARD,
+            EngineProfile::LinuxWorker => &LINUX_WORKER,
+        };
+        cache
             .get_or_init(|| {
                 let mut config = Self::v2_config();
                 // The same signal-trap choice as v1: the two engines are in one
                 // process and wasmtime's global trap handler must agree.
                 config.macos_use_mach_ports(false);
+                profile.configure_memory(&mut config);
                 let engine = Engine::new(&config).map_err(|err| err.to_string())?;
                 let ticker = engine.clone();
                 std::thread::Builder::new()
@@ -6028,6 +6065,25 @@ mod tests {
             "{ending}"
         );
         assert!(provider.instances.read().await.is_empty());
+    }
+
+    #[test]
+    fn v2_engine_copies_static_memory_instead_of_a_linux_memfd() {
+        for (bus, engine) in [
+            (
+                "v1",
+                ComponentProvider::engine_for(EngineProfile::LinuxWorker),
+            ),
+            (
+                "v2",
+                ComponentProvider::v2_engine_for(EngineProfile::LinuxWorker),
+            ),
+        ] {
+            assert!(
+                !engine.expect("Linux worker engine").get_memory_init_cow(),
+                "{bus} data segments must not need memfd_create under the worker filter"
+            );
+        }
     }
 
     #[test]
