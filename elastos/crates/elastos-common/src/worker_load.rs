@@ -1,10 +1,11 @@
 //! Framed JSON shared by the two ends of the admitted-load stream.
-//! Callers own deadlines, stream state, and the decoded component bytes.
+//! Callers own deadlines and stream state. Typed records own decoded chunks.
 
 use std::collections::HashSet;
 use std::fmt;
 use std::io::{self, Read, Write};
 
+use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 use thiserror::Error;
@@ -251,6 +252,114 @@ fn check_digest(fields: &Map<String, Value>) -> Result<(), WireError> {
     Ok(())
 }
 
+pub type Digest = [u8; 32];
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Load {
+    pub activation: String,
+    pub generation: u64,
+    pub seq: u64,
+    pub index: u64,
+    pub total: u64,
+    pub chunk: Vec<u8>,
+    pub admitted: Option<Admitted>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Admitted {
+    pub digest: Digest,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Loaded {
+    pub activation: String,
+    pub generation: u64,
+    pub total: u64,
+    pub digest: Digest,
+}
+
+impl Load {
+    pub fn decode(body: &[u8]) -> Result<Self, WireError> {
+        let record = record(body, "load")?;
+        let chunk = STANDARD
+            .decode(string(&record, "chunk")?)
+            .map_err(|_| WireError::Field("chunk"))?;
+        check_chunk(&chunk)?;
+        let admitted = record
+            .get("admitted")
+            .map(|value| {
+                let fields = value.as_object().ok_or(WireError::Field("admitted"))?;
+                Ok::<_, WireError>(Admitted {
+                    digest: parse_digest(fields)?,
+                })
+            })
+            .transpose()?;
+        Ok(Self {
+            activation: string(&record, "activation")?.to_owned(),
+            generation: number(&record, "generation")?,
+            seq: number(&record, "seq")?,
+            index: number(&record, "index")?,
+            total: number(&record, "total")?,
+            chunk,
+            admitted,
+        })
+    }
+
+    pub fn write(&self, output: &mut impl Write) -> Result<(), WireError> {
+        check_chunk(&self.chunk)?;
+        let mut record = serde_json::json!({
+            "v": 1, "op": "load", "activation": self.activation,
+            "generation": self.generation, "seq": self.seq, "index": self.index,
+            "total": self.total, "chunk": STANDARD.encode(&self.chunk),
+        });
+        if let Some(admitted) = &self.admitted {
+            record["admitted"] = serde_json::json!({"digest": hex::encode(admitted.digest)});
+        }
+        write_frame(output, &serde_json::to_vec(&record)?)
+    }
+}
+
+impl Loaded {
+    pub fn decode(body: &[u8]) -> Result<Self, WireError> {
+        let record = record(body, "loaded")?;
+        Ok(Self {
+            activation: string(&record, "activation")?.to_owned(),
+            generation: number(&record, "generation")?,
+            total: number(&record, "total")?,
+            digest: parse_digest(&record)?,
+        })
+    }
+
+    pub fn write(&self, output: &mut impl Write) -> Result<(), WireError> {
+        let record = serde_json::json!({
+            "v": 1, "op": "loaded", "activation": self.activation, "generation": self.generation,
+            "seq": 1, "total": self.total, "digest": hex::encode(self.digest),
+        });
+        write_frame(output, &serde_json::to_vec(&record)?)
+    }
+}
+
+fn record(body: &[u8], expected_op: &str) -> Result<Map<String, Value>, WireError> {
+    match screen_body(body)? {
+        Value::Object(fields) if string(&fields, "op")? == expected_op => Ok(fields),
+        _ => Err(WireError::Field("op")),
+    }
+}
+
+fn parse_digest(fields: &Map<String, Value>) -> Result<Digest, WireError> {
+    let mut digest = [0; 32];
+    hex::decode_to_slice(string(fields, "digest")?, &mut digest)
+        .map_err(|_| WireError::Field("digest"))?;
+    Ok(digest)
+}
+
+fn check_chunk(chunk: &[u8]) -> Result<(), WireError> {
+    if !(1..=MAX_CHUNK_BYTES).contains(&chunk.len()) {
+        return Err(WireError::Field("chunk"));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -395,6 +504,51 @@ mod tests {
         ] {
             assert!(screen_body(bytes).is_err(), "{bytes:?}");
         }
+    }
+
+    #[test]
+    fn typed_load_round_trips_at_the_chunk_limit() {
+        let record = Load {
+            activation: "\\\"".repeat(64),
+            generation: u64::MAX,
+            seq: 1,
+            index: 0,
+            total: MAX_TOTAL_BYTES,
+            chunk: vec![0xff; MAX_CHUNK_BYTES],
+            admitted: Some(Admitted { digest: [0xab; 32] }),
+        };
+        let mut output = Vec::new();
+        record.write(&mut output).unwrap();
+        let body = read_frame(&mut output.as_slice()).unwrap().unwrap();
+        assert_eq!(Load::decode(&body).unwrap(), record);
+        assert!(Loaded::decode(&body).is_err());
+    }
+
+    #[test]
+    fn typed_load_checks_canonical_base64_and_decoded_size() {
+        for chunk in [
+            "YQ".to_owned(),               // missing padding
+            "YR==".to_owned(),             // nonzero trailing bits
+            "_A==".to_owned(),             // nonstandard alphabet
+            "A".repeat(MAX_ENCODED_CHUNK), // 32 KiB + 1 decoded bytes
+        ] {
+            let mut value = load();
+            value["chunk"] = json!(chunk);
+            let body = serde_json::to_vec(&value).unwrap();
+            assert!(screen_body(&body).is_ok());
+            assert!(matches!(
+                Load::decode(&body),
+                Err(WireError::Field("chunk"))
+            ));
+        }
+
+        let body = serde_json::to_vec(&loaded()).unwrap();
+        let ack = Loaded::decode(&body).unwrap();
+        assert!(Load::decode(&body).is_err());
+        let mut output = Vec::new();
+        ack.write(&mut output).unwrap();
+        let body = read_frame(&mut output.as_slice()).unwrap().unwrap();
+        assert_eq!(Loaded::decode(&body).unwrap(), ack);
     }
 
     #[test]
