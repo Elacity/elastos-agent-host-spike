@@ -1637,23 +1637,18 @@ fn encrypted_roots_absent(data_dir: &Path) -> anyhow::Result<bool> {
 }
 
 /// A mismatched marker with any root still present refuses before a write.
-/// When all five roots are absent, the marker is rewritten for this Home.
+/// Keep the mismatch distinct until the locked walk can replace it.
 #[cfg(unix)]
 fn plan_for_this_home(
     data_dir: &Path,
     marker: &Path,
     file_key: &[u8; 32],
 ) -> anyhow::Result<MarkerPlan> {
-    match read_marker_plan(marker, file_key)? {
-        MarkerPlan::Mismatch => {
-            if encrypted_roots_absent(data_dir)? {
-                Ok(MarkerPlan::Write)
-            } else {
-                Err(localhost_refused(marker, "mismatch"))
-            }
-        }
-        plan => Ok(plan),
+    let plan = read_marker_plan(marker, file_key)?;
+    if matches!(plan, MarkerPlan::Mismatch) && !encrypted_roots_absent(data_dir)? {
+        return Err(localhost_refused(marker, "mismatch"));
     }
+    Ok(plan)
 }
 
 /// True when `identity/localhost-file-key-v1` names a different file key.
@@ -1817,6 +1812,7 @@ impl Drop for ClearHeld {
 fn migrate_localhost_files_to_file_key(
     data_dir: &Path,
     device_key: &[u8; 32],
+    prepare_roots: Option<&dyn Fn() -> anyhow::Result<()>>,
 ) -> anyhow::Result<MarkerPlan> {
     set_migration_root(data_dir);
     let _clear_held = ClearHeld;
@@ -1836,6 +1832,7 @@ fn migrate_localhost_files_to_file_key(
     if matches!(plan, MarkerPlan::Keep) {
         return Ok(plan);
     }
+    let replacing_foreign = matches!(plan, MarkerPlan::Mismatch);
     // The lock is held. Recheck after pass 1, before any rewrite, and again
     // immediately before the marker. An update that starts in those gaps
     // defers, including when pass 1 held no old file.
@@ -1886,17 +1883,10 @@ fn migrate_localhost_files_to_file_key(
     run_before_file_move_claim();
     let rewriting = HELD.with(|slot| slot.get());
     // The claim covers a rewrite and a marker write, including a home with no old file.
-    let _move_guard = if rewriting || matches!(plan, MarkerPlan::Write) {
-        let move_lock = identity.join("localhost-file-move.lock");
-        let claimed = elastos_server::update_controller::try_claim_file_move(data_dir)
-            .map_err(|err| localhost_write_refused(&move_lock, &err.to_string()))?;
-        match claimed {
-            None => return Err(anyhow::anyhow!(LOCALHOST_FILES_PENDING_UPDATE)),
-            Some(guard) => Some(guard),
-        }
-    } else {
-        None
-    };
+    let move_lock = identity.join("localhost-file-move.lock");
+    let _move_guard = elastos_server::update_controller::try_claim_file_move(data_dir)
+        .map_err(|err| localhost_write_refused(&move_lock, &err.to_string()))?
+        .ok_or_else(|| anyhow::anyhow!(LOCALHOST_FILES_PENDING_UPDATE))?;
     if rewriting && elastos_server::update_controller::update_can_roll_back(data_dir) {
         return Err(anyhow::anyhow!(LOCALHOST_FILES_PENDING_UPDATE));
     }
@@ -1906,15 +1896,28 @@ fn migrate_localhost_files_to_file_key(
         run_during_pass_two();
         walk()?;
     }
-    if matches!(plan, MarkerPlan::Write) {
-        if elastos_server::update_controller::update_can_roll_back(data_dir) {
-            return Err(anyhow::anyhow!(LOCALHOST_FILES_PENDING_UPDATE));
-        }
-        #[cfg(test)]
-        run_before_marker();
-        write_localhost_marker(&marker, &localhost_marker_record(&file_key))?;
+    if elastos_server::update_controller::update_can_roll_back(data_dir) {
+        return Err(anyhow::anyhow!(LOCALHOST_FILES_PENDING_UPDATE));
     }
-    Ok(plan)
+    #[cfg(test)]
+    run_before_marker();
+    if let Some(prepare) = prepare_roots {
+        // A foreign marker beside even one newly created root would block
+        // a retry. Retire it while the empty store is still provable.
+        if replacing_foreign {
+            if !encrypted_roots_absent(data_dir)? {
+                return Err(localhost_refused(&marker, "mismatch"));
+            }
+            std::fs::remove_file(&marker)
+                .and_then(|_| sync_dir(&identity))
+                .map_err(|err| migration_io(&marker, "cannot be replaced", err))?;
+        }
+        prepare()?;
+        sync_dir(data_dir)
+            .context("Runtime cannot save local app folders. Check permissions and restart.")?;
+    }
+    write_localhost_marker(&marker, &localhost_marker_record(&file_key))?;
+    Ok(MarkerPlan::Write)
 }
 
 /// Localhost-provider init config.
@@ -1935,7 +1938,7 @@ pub(crate) fn localhost_provider_bridge_config(
     device_key: &[u8; 32],
 ) -> anyhow::Result<provider::BridgeProviderConfig> {
     #[cfg(unix)]
-    let (_, config) = migrated_localhost_config(data_dir, device_key)?;
+    let (_, config) = migrated_localhost_config(data_dir, device_key, None)?;
     #[cfg(not(unix))]
     let config = LocalhostBringup::localhost_provider_bridge_config(
         data_dir,
@@ -1945,14 +1948,15 @@ pub(crate) fn localhost_provider_bridge_config(
     Ok(config)
 }
 
-/// Keep the decision from the locked walk. Reading the new marker again
-/// would turn a successful Write into Keep and lose permission to make roots.
+/// Managed startup prepares roots under the migration and file-move locks
+/// before publication. A matching marker only permits validation.
 #[cfg(unix)]
 pub(crate) fn migrated_localhost_config(
     data_dir: &Path,
     device_key: &[u8; 32],
+    prepare_roots: Option<&dyn Fn() -> anyhow::Result<()>>,
 ) -> anyhow::Result<(MarkerPlan, provider::BridgeProviderConfig)> {
-    let plan = migrate_localhost_files_to_file_key(data_dir, device_key)?;
+    let plan = migrate_localhost_files_to_file_key(data_dir, device_key, prepare_roots)?;
     let key = zeroize::Zeroizing::new(localhost_file_key(device_key)?);
     let file_key = hex::encode(&key[..]);
     let config = LocalhostBringup::localhost_provider_bridge_config(data_dir, file_key, true);
@@ -2020,14 +2024,20 @@ pub(crate) enum StartupMarker {
 }
 
 #[cfg(all(test, unix))]
+impl StartupMarker {
+    pub(crate) fn after_migration(plan: MarkerPlan) -> Self {
+        match plan {
+            MarkerPlan::Write => Self::Published,
+            other => Self::Checked(other),
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
 fn startup_marker(data_dir: &Path, device_key: &[u8; 32]) -> anyhow::Result<MarkerPlan> {
     let marker = data_dir.join("identity").join(LOCALHOST_MIGRATION_MARKER);
     let file_key = zeroize::Zeroizing::new(localhost_file_key(device_key)?);
-    let plan = read_marker_plan(&marker, &file_key)?;
-    if matches!(plan, MarkerPlan::Mismatch) && !encrypted_roots_absent(data_dir)? {
-        return Err(localhost_refused(&marker, "mismatch"));
-    }
-    Ok(plan)
+    plan_for_this_home(data_dir, &marker, &file_key)
 }
 
 /// Runtime already verified the installed identity. Run only the migration,
@@ -2036,22 +2046,20 @@ fn startup_marker(data_dir: &Path, device_key: &[u8; 32]) -> anyhow::Result<Mark
 pub(crate) fn prepare_managed_localhost_files(
     data_dir: &Path,
     device_key: &[u8; 32],
+    prepare_roots: impl Fn() -> anyhow::Result<()>,
 ) -> anyhow::Result<StartupMarker> {
     set_migration_root(data_dir);
     // Existing roots leave the walk to bringup. A deferred walk publishes
     // only the pending refusal. Neither case reports a completed marker.
     let result = match encrypted_roots_absent(data_dir) {
         Ok(false) => return startup_marker(data_dir, device_key).map(StartupMarker::Checked),
-        Ok(true) => migrate_localhost_files_to_file_key(data_dir, device_key),
+        Ok(true) => migrate_localhost_files_to_file_key(data_dir, device_key, Some(&prepare_roots)),
         Err(err) => Err(err),
     };
     match result {
         Ok(plan) => {
             elastos_server::local_apps::set_local_apps_refusal(data_dir, None);
-            Ok(match plan {
-                MarkerPlan::Write => StartupMarker::Published,
-                other => StartupMarker::Checked(other),
-            })
+            Ok(StartupMarker::after_migration(plan))
         }
         Err(err) => {
             let sentence = err.to_string();

@@ -4729,7 +4729,7 @@ impl std::io::Write for HealLog {
     }
 }
 
-fn capture_warns(body: impl FnOnce()) -> String {
+pub(crate) fn capture_warns(body: impl FnOnce()) -> String {
     let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let writer = HealLog(buf.clone());
     let subscriber = tracing_subscriber::fmt()
@@ -4744,7 +4744,7 @@ fn capture_warns(body: impl FnOnce()) -> String {
     text
 }
 
-fn file_spent(dir: &Path, agent: &str) -> u64 {
+pub(crate) fn file_spent(dir: &Path, agent: &str) -> u64 {
     let path = agent_file_path(dir).unwrap();
     let value: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     value["agents"]

@@ -1367,6 +1367,69 @@ async fn pending_tick_with_readable_identity_withdraws_the_refusal() {
 }
 
 #[tokio::test]
+async fn pending_root_failure_leaves_the_next_start_free_to_finish() {
+    use crate::localhost_file_migration as migration;
+
+    let runtime = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let root = runtime.path();
+    let (_, did) = elastos_identity::load_or_create_did(root).unwrap();
+    let marker = root.join(MARKER);
+    let foreign = migration::localhost_marker_record(&[7; 32]);
+    fs::write(&marker, &foreign).unwrap();
+    let lease = rollback(root);
+
+    let start = || async {
+        let (stream, peer) = UnixStream::pair().unwrap();
+        let startup = admit(root, &did, stream).unwrap();
+        let client = Endpoint {
+            peer: RUNTIME,
+            stream: peer,
+        };
+        let (check, reply) = tokio::join!(
+            startup.start_check("fixture", profile(false)),
+            client.request_check(HOME, profile(false), home.path())
+        );
+        reply.unwrap();
+        check.unwrap()
+    };
+    let check = start().await;
+    assert!(matches!(check.roots, LocalRoots::Deferred));
+    assert_eq!(fs::read(&marker).unwrap(), foreign);
+    // Public comes after Local and before Users in ensure_file_backed_roots.
+    fs::write(root.join("Public"), b"kept").unwrap();
+    drop(lease);
+    let (stream, _peer) = UnixStream::pair().unwrap();
+    let result = tokio::time::timeout(LIMIT, check.run_ticks(Endpoint { peer: HOME, stream }))
+        .await
+        .unwrap();
+    assert!(result
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("cannot prepare local app folders"));
+    assert!(root.join("Local").is_dir());
+    assert!(!root.join("Users").try_exists().unwrap());
+    assert!(!marker.try_exists().unwrap());
+    assert_eq!(fs::read(root.join("Public")).unwrap(), b"kept");
+
+    fs::remove_file(root.join("Public")).unwrap();
+    let check = start().await;
+    assert!(matches!(check.roots, LocalRoots::Ready(_)));
+    let (stream, _peer) = UnixStream::pair().unwrap();
+    tokio::time::timeout(LIMIT, check.run_ticks(Endpoint { peer: HOME, stream }))
+        .await
+        .unwrap()
+        .unwrap();
+    let key = elastos_identity::load_existing_device_key(root).unwrap();
+    assert_eq!(
+        fs::read(&marker).unwrap(),
+        migration::localhost_marker_record(&migration::localhost_file_key(&key).unwrap())
+    );
+    assert!(root.join("Users").is_dir());
+}
+
+#[tokio::test]
 async fn pending_rechecks_after_another_wait_and_stops_on_channel_loss() {
     use crate::localhost_file_migration::LOCALHOST_FILES_PENDING_UPDATE;
     use elastos_server::local_apps::await_local_apps_decision;

@@ -40,7 +40,7 @@ impl ManagedStartup {
             elastos_identity::derive_did(&key).1 == self.did,
             "installed identity changed"
         );
-        let marker = prepare_managed_localhost_files(&self.root, &key)?;
+        let marker = prepare_managed_localhost_files(&self.root, &key, || self.ensure_roots())?;
         if matches!(marker, StartupMarker::Checked(MarkerPlan::Keep)) {
             // A matching read confirms our own write but cannot grant a new one.
             if matches!(first, Some(StartupMarker::Published)) {
@@ -64,18 +64,23 @@ impl ManagedStartup {
         Ok(())
     }
 
+    fn ensure_roots(&self) -> Result<()> {
+        elastos_common::localhost::ensure_file_backed_roots(&self.root)
+            .context("Runtime cannot prepare local app folders. Check permissions and restart.")?;
+        self.require_roots()
+    }
+
     pub(super) fn verify_roots(&self, marker: StartupMarker) -> Result<LocalRoots> {
         use StartupMarker::{Checked, Deferred, Published};
         let plan = match marker {
-            Published | Checked(MarkerPlan::Write) | Deferred(MarkerPlan::Write) => {
-                elastos_common::localhost::ensure_file_backed_roots(&self.root)
-                    .context(
-                        "Runtime cannot prepare local app folders. Check permissions and restart.",
-                    )
-                    .and_then(|_| self.require_roots())
-                    .inspect_err(|err| {
-                        local_apps::set_local_apps_refusal(&self.root, Some(err.to_string()))
-                    })?;
+            Published => {
+                self.require_roots()?;
+                MarkerPlan::Write
+            }
+            Checked(MarkerPlan::Write) | Deferred(MarkerPlan::Write) => {
+                self.ensure_roots().inspect_err(|err| {
+                    local_apps::set_local_apps_refusal(&self.root, Some(err.to_string()))
+                })?;
                 MarkerPlan::Write
             }
             Checked(MarkerPlan::Keep) => {
@@ -229,13 +234,13 @@ impl ManagedStartup {
             elastos_identity::derive_did(&key).1 == self.did,
             "installed identity changed"
         );
-        let result = migrated_localhost_config(&self.root, &key);
+        let result = migrated_localhost_config(&self.root, &key, Some(&|| self.ensure_roots()));
         drop(key);
         let (plan, mut config) = match result {
             Err(err) if err.to_string() == LOCALHOST_FILES_PENDING_UPDATE => return Ok(None),
             other => other?,
         };
-        self.verify_roots(StartupMarker::Checked(plan))
+        self.verify_roots(StartupMarker::after_migration(plan))
             .inspect_err(|_| config.encryption_key.zeroize())?;
         Ok(Some(config))
     }
@@ -279,14 +284,15 @@ impl Endpoint {
                 }
                 _ => STOPPED,
             };
-            local_apps::set_local_apps_refusal(root, Some(sentence.into()));
             provider_claims::replace_builtin(
                 registry,
                 "localhost",
                 Arc::new(local_apps::RefusingLocalhostProvider::new(sentence.into())),
             )
             .await?;
+            local_apps::set_local_apps_refusal(root, Some(sentence.into()));
             println!("{}", local_apps::local_apps_health_line(sentence));
+            std::io::Write::flush(&mut std::io::stdout())?;
             match next? {
                 LocalhostEvent::Pending if !pending => pending = true,
                 LocalhostEvent::Refused => return Ok(()),
