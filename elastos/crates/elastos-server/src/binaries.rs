@@ -108,7 +108,7 @@ pub fn checked_native_provider_with_data_dir(data_dir: &Path, path: &Path) -> Ch
         .and_then(|verified| {
             let checksum = verified.signed_checksum()?;
             CheckedExecutable::pinned(path, checksum)
-                .map(|checked| checked.with_home_data_dir(data_dir))
+                .map(|checked| bind_provider_home(checked, data_dir))
                 .map_err(anyhow::Error::msg)
         });
     admitted.unwrap_or_else(|error| {
@@ -117,6 +117,16 @@ pub fn checked_native_provider_with_data_dir(data_dir: &Path, path: &Path) -> Ch
             format!("provider signed release admission refused: {error}"),
         )
     })
+}
+
+fn bind_provider_home(checked: CheckedExecutable, data: &Path) -> CheckedExecutable {
+    let checked = checked.with_home_data_dir(data);
+    // Both makers have checked the file name against the signed component key.
+    #[cfg(unix)]
+    if checked.path().file_name() == Some(std::ffi::OsStr::new("chain-provider")) {
+        return checked.with_chain_restart_check(setup::check_chain_restart);
+    }
+    checked
 }
 
 /// Find a provider binary from an operator override or installed runtime paths.
@@ -485,7 +495,7 @@ impl AdmittedProvider {
             );
         }
         CheckedExecutable::pinned(&self.path, signed)
-            .map(|checked| checked.with_home_data_dir(data_dir))
+            .map(|checked| bind_provider_home(checked, data_dir))
     }
 
     #[allow(dead_code)]

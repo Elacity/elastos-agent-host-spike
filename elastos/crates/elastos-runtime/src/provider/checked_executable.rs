@@ -1,4 +1,5 @@
 //! An executable pinned by the caller's verified release metadata.
+use elastos_common::ProviderAuthority;
 use sha2::{Digest, Sha256};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::io::{Seek, SeekFrom};
@@ -337,6 +338,8 @@ impl PreparedExecutable {
     }
 }
 
+type ChainRestartCheck = fn(&Path, &Path, &ProviderAuthority) -> Result<CheckedExecutable, String>;
+
 /// The release owner supplies the signed component checksum. Runtime checks it
 /// again immediately before each provider process starts.
 pub struct CheckedExecutable {
@@ -345,6 +348,7 @@ pub struct CheckedExecutable {
     refusal: Option<String>,
     siblings: Vec<&'static str>,
     home_data_dir: Option<PathBuf>,
+    chain_restart_check: Option<ChainRestartCheck>,
     /// An approved bundle provider sets this. On Linux that executable is
     /// copied into a private slot even when the staged file is executable.
     /// Every other provider leaves it unset and keeps the verified inode.
@@ -365,6 +369,7 @@ impl CheckedExecutable {
             refusal: None,
             siblings: Vec::new(),
             home_data_dir: None,
+            chain_restart_check: None,
             private_copy_required: false,
         })
     }
@@ -376,6 +381,7 @@ impl CheckedExecutable {
             refusal: Some(reason),
             siblings: Vec::new(),
             home_data_dir: None,
+            chain_restart_check: None,
             private_copy_required: false,
         }
     }
@@ -400,6 +406,45 @@ impl CheckedExecutable {
     pub fn with_home_data_dir(mut self, data_dir: &Path) -> Self {
         self.home_data_dir = Some(data_dir.to_path_buf());
         self
+    }
+
+    /// The release owner admits the current chain capsule on each replacement.
+    pub fn with_chain_restart_check(mut self, check: ChainRestartCheck) -> Self {
+        self.chain_restart_check = Some(check);
+        self
+    }
+
+    /// A replacement can keep the original executable or stop. A newly
+    /// signed executable needs a new start with its own authority.
+    pub fn recheck_chain_restart(
+        &self,
+        data: &Path,
+        authority: &ProviderAuthority,
+    ) -> Result<(), String> {
+        let check = self
+            .chain_restart_check
+            .ok_or("chain restart requires release admission")?;
+        // The resolver holds the canonical Home, but a pin can name it through a symlink.
+        let resolve_home = |path: Option<&Path>| {
+            path.ok_or("chain restart requires a Home")?
+                .canonicalize()
+                .map_err(|error| format!("chain restart cannot resolve Home: {error}"))
+        };
+        let home = resolve_home(Some(data))?;
+        if resolve_home(self.home_data_dir.as_deref())? != home {
+            return Err("chain restart Home differs from the original Home".into());
+        }
+        let current = check(&home, &self.path, authority)?;
+        if let Some(reason) = current.refusal {
+            return Err(reason);
+        }
+        if current.path != self.path
+            || resolve_home(current.home_data_dir.as_deref())? != home
+            || current.digest != self.digest
+        {
+            return Err("chain restart executable differs from the original pin".into());
+        }
+        Ok(())
     }
 
     /// Copy this executable into its private slot even when the file is
@@ -434,6 +479,7 @@ impl CheckedExecutable {
             refusal: self.refusal.clone(),
             siblings: self.siblings.clone(),
             home_data_dir: self.home_data_dir.clone(),
+            chain_restart_check: self.chain_restart_check,
             private_copy_required: self.private_copy_required,
         }
     }
@@ -854,6 +900,7 @@ impl CheckedExecutable {
             refusal: None,
             siblings: Vec::new(),
             home_data_dir: path.parent().map(Path::to_path_buf),
+            chain_restart_check: None,
             private_copy_required: false,
         }
     }

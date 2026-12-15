@@ -315,9 +315,15 @@
 # #2103: Native admission and missing-engine handling live in elastos-server and the CI fixture. scripts/core-size.py measured 18197 (+0).
 # CORE-1 G3a checks native provider plans in elastos-server and reuses Runtime's
 # existing spawn check. scripts/core-size.py measured 18197 (+0).
+# CORE-1 G3b adds 56 lines to recheck the chain release outside the restart
+# lock, compare the original pin and return the first admission refusal.
+# Measured with scripts/core-size.py (18197 -> 18253).
+# CORE-1 G3b adds 6 lines to resolve the restart Home and both pins before
+# comparing their paths. Measured with scripts/core-size.py (18253 -> 18259).
 # #2123: Home toggle and select handling stays outside elastos-runtime. scripts/core-size.py measured 18197 + 0 = 18197.
 # #2103: The macOS provider watcher in elastos-runtime (child_macos.rs) now
 # recognizes both server test executables. scripts/core-size.py measured 18197 -> 18196 (-1).
 # #2103 merged with #2123: python3 scripts/core-size.py measured 18196 after the watcher change.
 # #2167 adds no Runtime code to #2103. python3 scripts/core-size.py measured 18196 (+0).
-18196
+# #2170 adds 62 lines for chain restart checks. python3 scripts/core-size.py measured 18196 + 62 = 18258.
+18258

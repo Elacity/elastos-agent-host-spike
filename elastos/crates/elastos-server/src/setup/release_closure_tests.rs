@@ -108,6 +108,9 @@ fn signed_closure_with_paths(
         if inherited {
             component["install_path"] = serde_json::json!(install_path);
         }
+        if name == "chain-provider" && provider_names.contains(&name.as_str()) {
+            component["install_path"] = format!("bin/{name}").into();
+        }
         if let Some(version) = repo_components["external"][name]["version"].as_str() {
             component["version"] = version.into();
         }
@@ -3421,6 +3424,77 @@ pub(crate) async fn install_row(
         write_platform_cache_metadata(row.info(), &dest).unwrap();
     }
     row
+}
+
+#[tokio::test]
+async fn chain_restart_from_home_checks_the_current_release() {
+    check_chain_replacement(crate::binaries::checked_native_provider_with_data_dir).await;
+}
+
+#[tokio::test]
+async fn chain_restart_from_cli_checks_the_current_release() {
+    check_chain_replacement(|data, path| {
+        crate::binaries::AdmittedProvider::admit_path(data, "chain-provider", path)
+            .unwrap()
+            .unwrap()
+            .checked_executable(data)
+            .unwrap()
+    })
+    .await;
+}
+
+async fn check_chain_replacement(
+    make_pin: fn(&Path, &Path) -> elastos_runtime::provider::CheckedExecutable,
+) {
+    let name = "chain-provider";
+    let mut manifest: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../capsules/chain-provider/capsule.json"
+    ))
+    .unwrap();
+    let authority: elastos_common::ProviderAuthority =
+        serde_json::from_value(manifest["authority"].clone()).unwrap();
+    manifest["requires"] = serde_json::json!([{"name":"dep","kind":"capsule"}]);
+    let chain = pack_manifest(&manifest, &[("rootfs.ext4", b"root")]);
+    let dep = pack_manifest(&closure_manifest("dep", &[]), &[("payload.bin", b"dep")]);
+    let archives = [(name.into(), chain), ("dep".into(), dep)];
+    let (home, admission, _) = signed_closure_fixture(&archives, &[name], &[]);
+    for (key, archive) in archives.iter().rev() {
+        let row = install_row(&home, &admission, key, archive, true).await;
+        assert!(crate::release_closure::archive_path(&home.data, &row)
+            .unwrap()
+            .is_file());
+    }
+    let data = &home.data;
+    let binary = data.join("bin").join(name);
+    fs::create_dir_all(data.join("bin")).unwrap();
+    fs::write(&binary, b"fixture native provider chain-provider").unwrap();
+    let pin = make_pin(data, &binary);
+    let recheck = || pin.recheck_chain_restart(data, &authority);
+    recheck().unwrap();
+    let alias = data.join("bin/..");
+    make_pin(&alias, &alias.join("bin").join(name))
+        .recheck_chain_restart(data, &authority)
+        .unwrap();
+    let mut different = authority.clone();
+    different.audit_events.clear();
+    let error = pin.recheck_chain_restart(data, &different).unwrap_err();
+    assert!(error.contains("authority differs"), "{error}");
+
+    let asset = data.join("capsules/chain-provider/rootfs.ext4");
+    fs::write(&asset, b"edit").unwrap();
+    let error = recheck().unwrap_err();
+    assert!(
+        error.contains("bundle_cid_mismatch") && error.contains(name),
+        "{error}"
+    );
+    fs::write(asset, b"root").unwrap();
+    recheck().unwrap();
+    fs::write(data.join("capsules/dep/payload.bin"), b"bad").unwrap();
+    let error = recheck().unwrap_err();
+    assert!(
+        error.contains("dep") && error.contains("installed bytes differ"),
+        "{error}"
+    );
 }
 
 /// A signed Home whose content capsule opens through gba-emulator. The
