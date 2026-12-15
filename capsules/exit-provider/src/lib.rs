@@ -2,6 +2,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 use url::Url;
 
 pub const DEFAULT_REMOTE_CARRIER_EXIT_SERVICE: &str = "elastos://exit/open_stream";
@@ -256,7 +258,7 @@ pub fn parse_config(config: Value) -> Result<ExitConfig, String> {
             .expect("config with fields is an object")
             .remove("schema");
     }
-    let config = serde_json::from_value::<ExitConfig>(config).map_err(|err| err.to_string())?;
+    let mut config = serde_json::from_value::<ExitConfig>(config).map_err(|err| err.to_string())?;
     if config.timeout_secs == 0 || config.timeout_secs > 60 {
         return Err("exit-provider timeout_secs must be between 1 and 60".to_string());
     }
@@ -265,12 +267,24 @@ pub fn parse_config(config: Value) -> Result<ExitConfig, String> {
     }
     let mut ids = std::collections::BTreeSet::new();
     let mut grants = std::collections::BTreeSet::new();
-    for exit in &config.remote_carrier_exits {
-        validate_remote_carrier_exit(exit)?;
-        if !ids.insert(&exit.id) || !grants.insert(&exit.grant_id) {
+    let mut usable = Vec::new();
+    let mut refused = Vec::new();
+    for exit in config.remote_carrier_exits {
+        let mut copy = exit.clone();
+        copy.carrier_service = default_remote_carrier_service();
+        validate_remote_carrier_exit(&copy)?;
+        let supported = is_wire_alias(&exit.carrier_service)?;
+        if !ids.insert(copy.id) || !grants.insert(copy.grant_id) {
             return Err("remote Carrier Exit ids and grant ids must be unique".to_string());
         }
+        if supported {
+            usable.push(exit);
+        } else {
+            refused.push(exit.id);
+        }
     }
+    config.remote_carrier_exits = usable;
+    report_refusals(&refused);
     Ok(config)
 }
 
@@ -477,11 +491,119 @@ pub fn validate_plain_token(label: &str, value: &str) -> Result<(), String> {
 }
 
 pub fn validate_carrier_service(service: &str) -> Result<(), String> {
+    if is_wire_alias(service)? {
+        return Ok(());
+    }
+    Err("remote Carrier Exit carrier_service must be elastos://exit/open_stream".into())
+}
+
+fn is_wire_alias(service: &str) -> Result<bool, String> {
     validate_plain_token("remote Carrier Exit carrier_service", service)?;
     if !service.starts_with("elastos://") {
         return Err("remote Carrier Exit carrier_service must use elastos://".to_string());
     }
-    Ok(())
+    Ok(service == DEFAULT_REMOTE_CARRIER_EXIT_SERVICE)
+}
+
+#[cfg(test)]
+use tests::FAILED_WRITES;
+#[cfg(not(test))]
+static FAILED_WRITES: AtomicUsize = AtomicUsize::new(0);
+static PENDING: AtomicUsize = AtomicUsize::new(0);
+
+fn report_refusals(ids: &[String]) {
+    let deadline = Instant::now() + Duration::from_millis(50);
+    let pending = PENDING.load(Relaxed);
+    let notice = "Exit warning logging failed during an earlier config load.\n";
+    if pending != 0 && attempt(false, notice, deadline) {
+        // Preserve any new failure recorded during this write.
+        let _ = PENDING.compare_exchange(pending, 0, Relaxed, Relaxed);
+    }
+    for (i, id) in ids.iter().enumerate() {
+        if Instant::now() >= deadline {
+            FAILED_WRITES.fetch_add(2 * (ids.len() - i), Relaxed);
+            PENDING.fetch_add(1, Relaxed);
+            break;
+        }
+        const PREFIX: &str = "Exit warning write failed on standard error. ";
+        let line = format!("{PREFIX}Warning: Remote exit '{id}' refused because carrier_service is unsupported. Set carrier_service to {DEFAULT_REMOTE_CARRIER_EXIT_SERVICE} and reload the exit config.\n");
+        if !attempt(false, &line[PREFIX.len()..], deadline) && !attempt(true, &line, deadline) {
+            PENDING.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+fn attempt(log: bool, line: &str, deadline: Instant) -> bool {
+    if Instant::now() < deadline && write_warning(log, line, deadline).ok() == Some(line.len()) {
+        return true;
+    }
+    FAILED_WRITES.fetch_add(1, Relaxed);
+    false
+}
+
+#[cfg(not(unix))]
+fn write_warning(_: bool, _: &str, _: Instant) -> std::io::Result<usize> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(unix)]
+fn write_warning(log: bool, line: &str, deadline: Instant) -> std::io::Result<usize> {
+    use std::io::{self, ErrorKind, Write};
+    use std::os::{
+        fd::{AsFd, AsRawFd},
+        unix::{fs::FileTypeExt, net::UnixDatagram},
+    };
+    #[cfg(test)]
+    if let Some(result) = tests::intercept(log, line) {
+        return result;
+    }
+    let remaining = || {
+        (Instant::now() < deadline)
+            .then_some(())
+            .ok_or(ErrorKind::TimedOut)
+    };
+    if log {
+        #[cfg(target_os = "macos")]
+        let path = "/var/run/syslog";
+        #[cfg(not(target_os = "macos"))]
+        let path = "/dev/log";
+        let socket = UnixDatagram::unbound()?;
+        socket.set_nonblocking(true)?;
+        remaining()?;
+        return socket.send_to(line.as_bytes(), path);
+    }
+    let file = std::fs::File::from(io::stderr().as_fd().try_clone_to_owned()?);
+    let kind = file.metadata()?.file_type();
+    let fd = file.as_raw_fd();
+    if kind.is_socket() {
+        remaining()?;
+        // The owned descriptor and the line both outlive this single send.
+        let flags = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL;
+        let n = unsafe { libc::send(fd, line.as_ptr().cast(), line.len(), flags) };
+        return usize::try_from(n).map_err(|_| io::Error::last_os_error());
+    }
+    if !kind.is_fifo() {
+        return Err(ErrorKind::Unsupported.into());
+    }
+    // A dup shares status flags. Only Linux can reopen this pipe independently.
+    #[cfg(target_os = "linux")]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        remaining()?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(format!("/proc/self/fd/{fd}"))?
+    };
+    #[cfg(not(target_os = "linux"))]
+    {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 || flags & libc::O_NONBLOCK == 0 {
+            return Err(ErrorKind::WouldBlock.into());
+        }
+    }
+    remaining()?;
+    (&file).write(line.as_bytes())
 }
 
 pub fn validate_carrier_connect_ticket(ticket: &str) -> Result<(), String> {
@@ -625,6 +747,310 @@ pub fn default_remote_carrier_service() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    pub(super) static FAILED_WRITES: AtomicUsize = AtomicUsize::new(0);
+
+    const ALIAS: &str = "elastos://exit/open_stream";
+    const REFUSED: [(&str, &str); 3] = [
+        ("approval-key", "elastos://peer/browser-exit"),
+        ("numbered", "elastos://exit:1234-5678/open_stream"),
+        ("other-service", "elastos://net/http_fetch"),
+    ];
+
+    fn remote(id: &str, service: &str) -> Value {
+        json!({"id": id, "grant_id": format!("grant-{id}"), "carrier_service": service,
+               "peer_did":"did:elastos:server", "connect_ticket":"carrier-ticket-server-exit-alice",
+               "allowed_principals":["person:local:alice"], "allowed_hosts":["example.com"],
+               "max_active_streams":2})
+    }
+
+    fn mixed() -> Value {
+        let mut exits = vec![remote("approved", ALIAS)];
+        exits.extend(REFUSED.map(|(id, service)| remote(id, service)));
+        json!({"backends":[{"id":"local-relay","kind":"stream_relay","allowed_hosts":["example.com"]}],
+               "remote_carrier_exits":exits})
+    }
+
+    fn check_loaded(value: Value, ids: &[&str]) {
+        let config = parse_config(value).unwrap();
+        assert_eq!(config.backends.len(), 1);
+        assert_eq!(config.backends[0].id, "local-relay");
+        let exits = config.remote_carrier_exits;
+        assert_eq!(exits.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ids);
+        assert!(exits.iter().all(|e| e.carrier_service == ALIAS));
+    }
+
+    #[test]
+    fn carrier_service_accepts_only_the_v2_browser_exit_alias() {
+        assert_eq!(validate_carrier_service(ALIAS), Ok(()));
+        assert_eq!(
+            validate_carrier_service("https://example.com/").unwrap_err(),
+            "remote Carrier Exit carrier_service must use elastos://"
+        );
+        for (_, service) in REFUSED {
+            assert_eq!(
+                validate_carrier_service(service).unwrap_err(),
+                "remote Carrier Exit carrier_service must be elastos://exit/open_stream"
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_config_keeps_the_local_backend_and_the_wire_alias_exit() {
+        check_loaded(mixed(), &["approved"]);
+        let mut config = mixed();
+        let mut defaulted = remote("services-default", ALIAS);
+        defaulted.as_object_mut().unwrap().remove("carrier_service");
+        config["remote_carrier_exits"] = json!([defaulted, config["remote_carrier_exits"][1]]);
+        check_loaded(config, &["services-default"]);
+
+        let mut config = mixed();
+        let exits = config["remote_carrier_exits"].as_array_mut().unwrap();
+        exits.push(remote("scheme-rejected", "https://example.com/"));
+        let error = parse_config(config).unwrap_err();
+        assert!(error.contains("must use elastos://"));
+        for (field, value, reason) in [
+            ("allowed_hosts", json!([]), "allowed host"),
+            ("id", json!("approved"), "unique"),
+            ("carrier_service", json!("elastos://a b"), "whitespace"),
+        ] {
+            let mut config = mixed();
+            config["remote_carrier_exits"][2][field] = value;
+            assert!(parse_config(config).unwrap_err().contains(reason));
+        }
+    }
+
+    #[cfg(unix)]
+    use std::{
+        io::{self, Read, Write},
+        os::fd::AsRawFd,
+        sync::atomic::Ordering::Relaxed,
+        time::{Duration, Instant},
+    };
+
+    #[cfg(unix)]
+    fn warnings(prefix: &str) -> String {
+        REFUSED.iter().map(|(id, _)| format!(
+            "{prefix}Warning: Remote exit '{id}' refused because carrier_service is unsupported. Set carrier_service to {ALIAS} and reload the exit config.\n"
+        )).collect()
+    }
+
+    #[cfg(unix)]
+    fn capture_pipe(full: bool) -> (io::PipeReader, io::PipeWriter) {
+        let (reader, mut writer) = io::pipe().unwrap();
+        let fd = writer.as_raw_fd();
+        // Only this fixture owns the new pipe until spawn.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        let set = |mode: i32| assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFL, mode) }, 0);
+        set(flags | libc::O_NONBLOCK);
+        if full {
+            for bytes in [&[0; 4096][..], &[0]] {
+                while writer.write(bytes).is_ok() {}
+                let error = writer.write(bytes).unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+            }
+        }
+        if full || cfg!(target_os = "linux") {
+            set(flags);
+        }
+        (reader, writer)
+    }
+
+    #[cfg(unix)]
+    fn child_case(case: &str, full: bool, expected: &str) {
+        use std::process::{Command, Stdio};
+        let (mut reader, writer) = capture_pipe(full);
+        let flags = || unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_GETFL) };
+        let before = flags();
+        let start = Instant::now();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .arg(std::thread::current().name().unwrap())
+            .args(["--exact", "--nocapture"])
+            .env("EXIT_WARNING_FIXTURE", case)
+            .stdout(Stdio::piped())
+            .stderr(writer.try_clone().unwrap())
+            .spawn()
+            .unwrap();
+        while child.try_wait().unwrap().is_none() {
+            if start.elapsed() >= Duration::from_secs(1) {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("blocked child {case}");
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(flags() & libc::O_NONBLOCK, before & libc::O_NONBLOCK);
+        drop(writer);
+        let output = child.wait_with_output().unwrap();
+        let out = String::from_utf8(output.stdout).unwrap();
+        let passed = output.status.success() && out.contains("1 passed");
+        assert!(passed, "{case} {out}");
+        assert!(!out.contains("Warning") && !out.contains("Exit warning"));
+        for token in ["carrier-ticket", "did:elastos:", "person:local:", "grant-"]
+            .into_iter()
+            .chain(REFUSED.map(|(_, service)| service))
+        {
+            assert!(!out.contains(token));
+        }
+        let mut err = String::new();
+        reader.read_to_string(&mut err).unwrap();
+        assert_eq!(err.trim_start_matches('\0'), expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_exit_refusal_names_each_id_and_the_fix() {
+        match std::env::var("EXIT_WARNING_FIXTURE").as_deref() {
+            Ok("plain") => drop(parse_config(mixed()).unwrap()),
+            Ok("extra") => drop(parse_config(json!({"extra":mixed()})).unwrap()),
+            Ok("corrected") => check_loaded(corrected(), &ALL_IDS),
+            Ok("duplicate") => {
+                let mut config = mixed();
+                config["remote_carrier_exits"][2]["grant_id"] = json!("grant-approved");
+                assert!(parse_config(config).unwrap_err().contains("unique"));
+            }
+            _ => {
+                child_case("plain", false, &warnings(""));
+                child_case("extra", false, &warnings(""));
+                child_case("corrected", false, "");
+                child_case("duplicate", false, "");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    const ALL_IDS: [&str; 4] = ["approved", "approval-key", "numbered", "other-service"];
+
+    #[cfg(unix)]
+    fn corrected() -> Value {
+        let mut config = mixed();
+        let exits = config["remote_carrier_exits"].as_array_mut().unwrap();
+        exits[0].as_object_mut().unwrap().remove("carrier_service");
+        for exit in &mut exits[1..] {
+            exit["carrier_service"] = json!(ALIAS);
+        }
+        config
+    }
+
+    #[cfg(unix)]
+    #[derive(Default)]
+    struct Writers {
+        stderr: String,
+        log: String,
+        broken: bool,
+        full: bool,
+        slow: bool,
+        active: bool,
+    }
+
+    #[cfg(unix)]
+    thread_local! {
+        static WRITERS: std::cell::RefCell<Writers> = Default::default();
+    }
+
+    #[cfg(unix)]
+    pub(super) fn intercept(log: bool, line: &str) -> Option<io::Result<usize>> {
+        WRITERS.with_borrow_mut(|w| {
+            if log && w.active {
+                w.log.push_str(line);
+                return Some(if w.full {
+                    Err(io::ErrorKind::WouldBlock.into())
+                } else {
+                    Ok(line.len())
+                });
+            }
+            if !log && w.broken {
+                w.stderr.push_str(line);
+                if w.slow {
+                    std::thread::sleep(Duration::from_millis(55));
+                    return Some(Ok(1));
+                }
+                return Some(Err(io::ErrorKind::BrokenPipe.into()));
+            }
+            None
+        })
+    }
+
+    #[cfg(unix)]
+    fn exercise_failure(blocked: bool) {
+        let Ok(case) = std::env::var("EXIT_WARNING_FIXTURE") else {
+            for case in ["plain", "extra", "plain-full", "extra-full"] {
+                child_case(case, blocked, "");
+            }
+            return;
+        };
+        std::panic::set_hook(Box::new(|error| println!("{error}")));
+        let full = case.ends_with("full");
+        let extra = case.starts_with("extra");
+        let wrap = |v: Value| if extra { json!({"extra":v}) } else { v };
+        WRITERS.with_borrow_mut(|w| {
+            w.broken = !blocked;
+            w.full = full;
+            w.active = true;
+        });
+        let notice = "Exit warning logging failed during an earlier config load.\n";
+        let fallback = warnings("Exit warning write failed on standard error. ");
+        for pass in 0..=usize::from(blocked) {
+            let before = FAILED_WRITES.load(Relaxed);
+            let start = Instant::now();
+            check_loaded(wrap(mixed()), &["approved"]);
+            assert!(start.elapsed() < Duration::from_millis(50));
+            let failed = FAILED_WRITES.load(Relaxed) - before;
+            assert_eq!(failed, if full { 6 + pass } else { 3 });
+            WRITERS.with_borrow_mut(|w| {
+                assert_eq!(std::mem::take(&mut w.log), fallback);
+                if !blocked {
+                    assert_eq!(std::mem::take(&mut w.stderr), warnings(""));
+                }
+            });
+        }
+        if !blocked && full {
+            check_loaded(wrap(corrected()), &ALL_IDS);
+            WRITERS.with_borrow_mut(|w| assert_eq!(std::mem::take(&mut w.stderr), notice));
+        }
+        if !blocked && !full {
+            WRITERS.with_borrow_mut(|w| w.slow = true);
+            let before = FAILED_WRITES.load(Relaxed);
+            check_loaded(wrap(mixed()), &["approved"]);
+            WRITERS.with_borrow(|w| {
+                assert!(w.log.is_empty());
+                assert_eq!(w.stderr.lines().count(), 1);
+            });
+            assert_eq!(FAILED_WRITES.load(Relaxed) - before, 6);
+        }
+        WRITERS.with_borrow_mut(|w| *w = Writers::default());
+        let (mut read, write) = std::os::unix::net::UnixStream::pair().unwrap();
+        // Replace only this isolated child's stderr for the recovery check.
+        assert_eq!(unsafe { libc::dup2(write.as_raw_fd(), 2) }, 2);
+        for _ in 0..2 {
+            parse_config(wrap(corrected())).unwrap();
+        }
+        read.set_nonblocking(true).unwrap();
+        let mut seen = String::new();
+        let error = read.read_to_string(&mut seen).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(seen, if full || !blocked { notice } else { "" });
+
+        // A disconnected socket must also reach the fallback with SIGPIPE enabled.
+        drop(read);
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+        WRITERS.with_borrow_mut(|w| w.active = true);
+        check_loaded(wrap(mixed()), &["approved"]);
+        WRITERS.with_borrow(|w| assert_eq!(w.log, fallback));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn warning_write_failure_keeps_both_working_exits() {
+        exercise_failure(false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn blocked_stderr_keeps_both_working_exits() {
+        exercise_failure(true);
+    }
 
     #[test]
     fn services_installed_legacy_config_parses_without_accepting_unknown_schema() {
