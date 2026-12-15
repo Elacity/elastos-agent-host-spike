@@ -126,7 +126,9 @@ pub fn set_policy(
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
         other => other?,
     }
-    read_policy(&dir)?;
+    let flags = OFlag::O_NOFOLLOW | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
+    let folder = File::from(open(&dir, flags, Mode::empty())?);
+    private(&folder)?;
     crate::auth::atomic_write(&dir.join(FILE), &serde_json::to_vec(&policy)?)?;
     signal(home).send_modify(|epoch| *epoch = epoch.wrapping_add(1));
     Ok(())
@@ -152,13 +154,14 @@ pub(crate) async fn cancelled(
 }
 
 /// The broker supplies a lazy, route-specific resolver and TLS pinning future.
-pub(crate) async fn client(
+/// The result can include the admission guard acquired after lookup.
+pub(crate) async fn client<T>(
     home: &Path,
     url: &Url,
     pre_lookup: impl Fn() -> anyhow::Result<()>,
-    resolve: impl Future<Output = io::Result<reqwest::Client>>,
+    resolve: impl Future<Output = io::Result<T>>,
     cancelled: impl Future<Output = anyhow::Error>,
-) -> anyhow::Result<reqwest::Client> {
+) -> anyhow::Result<T> {
     let check = || {
         check_allowed(home, url)?;
         pre_lookup()
@@ -186,7 +189,13 @@ async fn carrier_www_private_policy_interrupts_lookup() -> anyhow::Result<()> {
     check_allowed(home, url)?;
     let (_end, rx) = watch::channel(0);
     let stop = cancelled(home, url, rx);
-    let wait = client(home, url, || Ok(()), std::future::pending(), stop);
+    let wait = client(
+        home,
+        url,
+        || Ok(()),
+        std::future::pending::<io::Result<()>>(),
+        stop,
+    );
     tokio::pin!(wait);
     assert!(timeout(Duration::from_millis(1), &mut wait).await.is_err());
     set_policy(home, false, None)?;
@@ -207,4 +216,124 @@ async fn carrier_www_private_policy_interrupts_lookup() -> anyhow::Result<()> {
     symlink("missing", &file)?;
     assert!(check_allowed(home, url).is_err());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    #[test]
+    fn host_limits_and_labels() -> anyhow::Result<()> {
+        let normalize = |hosts| {
+            Policy {
+                schema: SCHEMA.into(),
+                enabled: true,
+                allowed_hosts: Some(hosts),
+            }
+            .normalize()
+        };
+        let prefix = format!("{}.", "a".repeat(63)).repeat(3);
+        let max = format!("{prefix}{}", "b".repeat(61));
+        normalize(vec![max.clone(); 64])?;
+        assert!(normalize(vec![max.clone(); 65]).is_err());
+        for host in [
+            format!("{max}b"),
+            "*.example.org".into(),
+            "example.org:443".into(),
+            "bad..org".into(),
+            "-bad.org".into(),
+            "bad-.org".into(),
+            "a".repeat(64),
+        ] {
+            assert!(normalize(vec![host.clone()]).is_err(), "{host}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_fields_and_schema_cannot_enable_access() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let url = Url::parse("https://example.org")?;
+        set_policy(home.path(), true, None)?;
+        let file = home.path().join("carrier").join(FILE);
+        for policy in [
+            serde_json::json!({"schema": SCHEMA, "enabled": true, "unknown": true}),
+            serde_json::json!({"schema": "elastos.carrier.www-policy/v2", "enabled": true}),
+        ] {
+            fs::write(&file, policy.to_string())?;
+            assert!(check_allowed(home.path(), &url).is_err(), "{policy}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn owner_can_replace_unreadable_policy() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let url = Url::parse("https://example.org")?;
+        set_policy(home.path(), true, None)?;
+        let file = home.path().join("carrier").join(FILE);
+        for old in [
+            "{",
+            r#"{"schema":"elastos.carrier.www-policy/v2","enabled":false}"#,
+        ] {
+            fs::write(&file, old)?;
+            set_policy(home.path(), true, None)?;
+            check_allowed(home.path(), &url)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reads_and_resets_require_a_private_real_folder() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let url = Url::parse("https://example.org")?;
+        set_policy(home.path(), true, None)?;
+        let dir = home.path().join("carrier");
+        let refused = || {
+            assert!(check_allowed(home.path(), &url).is_err());
+            assert!(set_policy(home.path(), false, None).is_err());
+        };
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o750))?;
+        refused();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        let real = home.path().join("real");
+        fs::rename(&dir, &real)?;
+        symlink(&real, &dir)?;
+        refused();
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn file_rewrite_cancels_stream_at_next_poll() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let url = Url::parse("https://example.org")?;
+        set_policy(home.path(), true, None)?;
+        let (_end, rx) = watch::channel(0);
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut server, mut upstream) = tokio::io::duplex(64);
+        server.write_all(b"data: ok\n\n").await?;
+        let cancel = cancelled(home.path(), &url, rx);
+        let stop = async move {
+            let mut line = [0; 10];
+            upstream.read_exact(&mut line).await.unwrap();
+            tokio::select! {
+                error = cancel => error,
+                _ = upstream.read_u8() => panic!("upstream should remain silent"),
+            }
+        };
+        tokio::pin!(stop);
+        assert!(futures_util::poll!(&mut stop).is_pending());
+        fs::write(
+            home.path().join("carrier").join(FILE),
+            serde_json::json!({"schema": SCHEMA, "enabled": false}).to_string(),
+        )?;
+        tokio::time::advance(Duration::from_millis(249)).await;
+        assert!(futures_util::poll!(&mut stop).is_pending());
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let error = futures_util::poll!(stop).map(|e| e.is::<CarrierWwwUnavailable>());
+        assert_eq!(error, std::task::Poll::Ready(true));
+        assert_eq!(server.read(&mut [0]).await?, 0);
+        Ok(())
+    }
 }

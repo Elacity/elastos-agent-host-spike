@@ -1101,6 +1101,18 @@ pub(super) async fn system_ai_provider_share(
 
 #[cfg(test)]
 mod parse_tests {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn carrier_www_refusal_names_the_owner_action() {
+        let error = anyhow::Error::new(crate::carrier_www::CarrierWwwUnavailable)
+            .context("hosted validation failed");
+        let mapped = super::hosted_transport_error(error);
+        assert_eq!(
+            super::ai_provider_request_message(&mapped),
+            Some("Carrier www access is unavailable for this host. Ask the Home owner to check the www policy.")
+        );
+    }
+
     #[tokio::test]
     async fn hosted_validation_errors_keep_decision_and_network_outcomes_without_details() {
         let mapped = |detail| {

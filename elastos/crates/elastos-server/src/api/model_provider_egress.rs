@@ -476,11 +476,39 @@ async fn handle(
     {
         return deny(&mut stream).await;
     }
+    let run_still_ours = || {
+        bridge.confined_model_identity() == Some(identity)
+            && bridge.confined_model_run_matches(
+                &request.offer_id,
+                &request.run_id,
+                &request.request_id,
+            )
+    };
+    handle_effect(
+        stream,
+        data_dir,
+        &request,
+        &destination,
+        run_still_ours,
+        async |stream| forward(stream, data_dir, &request, &destination, run_still_ours).await,
+    )
+    .await
+}
+
+/// Apply the Inbox and stream checks to an authenticated effect.
+async fn handle_effect(
+    mut stream: UnixStream,
+    data_dir: &Path,
+    request: &EffectRequest,
+    destination: &Destination,
+    run_still_ours: impl Fn() -> bool,
+    outbound: impl AsyncFnOnce(&mut UnixStream) -> io::Result<()>,
+) -> io::Result<()> {
     let scope = match egress_scope(
         &request.offer_id,
         &request.effect,
         request.method.as_str(),
-        &destination,
+        destination,
     ) {
         Ok(scope) => scope,
         Err(_) => return deny(&mut stream).await,
@@ -489,15 +517,15 @@ async fn handle(
     if !allowed() {
         return deny_access(&mut stream, Some("www")).await;
     }
-    if active_decision(data_dir, &scope, &destination, None).is_err() {
+    if active_decision(data_dir, &scope, destination, None).is_err() {
         let _decision = model_provider_egress_decision::transition_gate(data_dir)
             .lock_owned()
             .await;
         if !allowed() {
             return deny_access(&mut stream, Some("www")).await;
         }
-        let prior = refusal_state(data_dir, &scope, &destination).ok().flatten();
-        let requested = request_decision(data_dir, &scope, &destination, None);
+        let prior = refusal_state(data_dir, &scope, destination).ok().flatten();
+        let requested = request_decision(data_dir, &scope, destination, None);
         let state = if prior == Some("ended") && requested.is_ok() {
             Some("ended")
         } else if requested.is_ok() {
@@ -509,40 +537,24 @@ async fn handle(
         };
         return deny_access(&mut stream, state).await;
     }
-    let _grant = RequestGrant::hold(data_dir, &request, &destination);
+    let _grant = RequestGrant::hold(data_dir, request, destination);
     if create_grant_after_decision(
         data_dir,
         &request.offer_id,
         &request.effect,
         request.method.as_str(),
-        &destination,
+        destination,
         None,
         Some((&request.run_id, &request.request_id)),
     )
     .is_err()
-        || current_grant(data_dir, &request, &destination).is_err()
+        || current_grant(data_dir, request, destination).is_err()
     {
         return deny(&mut stream).await;
     }
-    let run_still_ours = || {
-        bridge.confined_model_identity() == Some(identity)
-            && bridge.confined_model_run_matches(
-                &request.offer_id,
-                &request.run_id,
-                &request.request_id,
-            )
-    };
-    let result = drive_forward(
-        forward(
-            &mut stream,
-            data_dir,
-            &request,
-            &destination,
-            run_still_ours,
-        ),
-        run_still_ours,
-        || allowed() && current_grant(data_dir, &request, &destination).is_ok(),
-    )
+    let result = drive_forward(outbound(&mut stream), run_still_ours, || {
+        allowed() && current_grant(data_dir, request, destination).is_ok()
+    })
     .await;
     if result.is_err() {
         let _ = stream.shutdown().await;
@@ -1378,14 +1390,10 @@ fn record_job_create(
     write_hosted_job_bindings(data_dir, &serde_json::to_vec(&file)?)
 }
 
-// One request per connection. Ignore spurious readable notifications.
-async fn disconnected(stream: &UnixStream) {
-    while stream.readable().await.is_ok() {
-        match stream.try_read(&mut [0; 1]) {
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-            _ => break,
-        }
-    }
+// One request per connection. Drain trailing bytes until EOF or a read error.
+// Tokio waits for fresh readiness on WouldBlock.
+async fn disconnected(stream: &mut UnixStream) {
+    while let Ok(1..) = stream.read(&mut [0; 1024]).await {}
 }
 
 async fn forward(
@@ -1417,6 +1425,7 @@ async fn forward(
     };
     let url = &destination.url;
     let gate = admission_gate(data_dir, &request.offer_id);
+    // Wait for an active End before the first access check.
     let admission = gate.lock.read().await;
     let cancelled = www::cancelled(data_dir, url, gate.changed.subscribe());
     tokio::pin!(cancelled);
@@ -1428,20 +1437,26 @@ async fn forward(
         }
         Ok(())
     };
-    let resolve = pinned_client(
-        data_dir,
-        url,
-        &destination.grant_url,
-        destination.fixture_ca_pem.as_deref(),
-    );
-    let client = match www::client(data_dir, url, authorized, resolve, &mut cancelled).await {
-        Ok(client) => client,
-        Err(error) => {
-            drop(admission);
-            let state = error.is::<www::CarrierWwwUnavailable>().then_some("www");
-            return deny_access(stream, state).await;
-        }
+    let resolve = async {
+        drop(admission);
+        let client = pinned_client(
+            data_dir,
+            url,
+            &destination.grant_url,
+            destination.fixture_ca_pem.as_deref(),
+        )
+        .await?;
+        // End can drain during DNS. Recheck authority under the send lock.
+        Ok((client, gate.lock.read().await))
     };
+    let (client, admission) =
+        match www::client(data_dir, url, authorized, resolve, &mut cancelled).await {
+            Ok(pair) => pair,
+            Err(error) => {
+                let state = error.is::<www::CarrierWwwUnavailable>().then_some("www");
+                return deny_access(stream, state).await;
+            }
+        };
     let mut outbound = client.request(request.method.clone(), url.clone());
     if let Some(credential) = destination.credential.as_deref() {
         outbound = outbound.bearer_auth(credential);
@@ -1669,7 +1684,7 @@ async fn write_response_head(
 }
 
 #[cfg(test)]
-tokio::task_local! { static LOOKUP_SPY: fn(); }
+tokio::task_local! { static LOOKUP_SPY: fn() -> std::task::Poll<()>; }
 
 async fn pinned_client(
     data_dir: &Path,
@@ -1691,7 +1706,9 @@ async fn pinned_client(
     let host = url.host_str().ok_or_else(invalid_request)?;
     let port = url.port_or_known_default().ok_or_else(invalid_request)?;
     #[cfg(test)]
-    let _ = LOOKUP_SPY.try_with(|spy| spy());
+    if let Ok(spy) = LOOKUP_SPY.try_with(|spy| *spy) {
+        std::future::poll_fn(|_| spy()).await;
+    }
     let addresses: Vec<SocketAddr> = tokio::time::timeout(
         Duration::from_secs(5),
         tokio::net::lookup_host((host, port)),
@@ -3155,6 +3172,20 @@ mod tests {
     }
 
     fn text_fixture<T>(sink: T, port: u16) -> StreamedReplyFixture<T> {
+        let mut f = undecided_text_fixture(sink, port);
+        f.decision = approve_fixture(
+            f.dir.path(),
+            &f.request.offer_id,
+            "text",
+            "POST",
+            &f.destination,
+            &f.proof,
+            Some((&f.request.run_id, &f.request.request_id)),
+        );
+        f
+    }
+
+    fn undecided_text_fixture<T>(sink: T, port: u16) -> StreamedReplyFixture<T> {
         let dir = tempfile::tempdir().unwrap();
         let proof = admin_proof(dir.path());
         let path = format!("http://127.0.0.1:{port}/openrouter/api/v1/chat/completions");
@@ -3201,32 +3232,215 @@ mod tests {
                 .to_vec(),
         };
         let destination = resolve_effect(dir.path(), &request).unwrap();
-        let decision = approve_fixture(
-            dir.path(),
-            offer_id,
-            "text",
-            "POST",
-            &destination,
-            &proof,
-            Some((&request.run_id, &request.request_id)),
-        );
         StreamedReplyFixture {
             dir,
             proof,
             sink,
             request,
             destination,
-            decision,
+            decision: String::new(),
         }
     }
 
     #[tokio::test]
+    async fn carrier_www_handle_refuses_before_inbox_and_after_waiting() -> anyhow::Result<()> {
+        let f = undecided_text_fixture((), 8080);
+        let home = f.dir.path();
+        for initially_on in [false, true] {
+            www::set_policy(home, initially_on, None)?;
+            let lock = model_provider_egress_decision::transition_gate(home)
+                .lock_owned()
+                .await;
+            let (broker, mut peer) = UnixStream::pair()?;
+            let handle = handle_effect(
+                broker,
+                home,
+                &f.request,
+                &f.destination,
+                || true,
+                async |_| panic!("refused request reached upstream"),
+            );
+            tokio::pin!(handle);
+            if initially_on {
+                assert!(futures_util::poll!(&mut handle).is_pending());
+                www::set_policy(home, false, None)?;
+                drop(lock);
+            }
+            // With www already off, refusal must not wait for the Inbox lock.
+            tokio::time::timeout(Duration::from_secs(1), handle).await??;
+            let mut reply = String::new();
+            peer.read_to_string(&mut reply).await?;
+            assert!(reply.starts_with("HTTP/1.1 403 Forbidden"));
+            assert!(reply.contains("X-Elastos-Carrier-Refusal: carrier_www_unavailable"));
+            assert_eq!(
+                model_provider_egress_decision::offer_state(home, &f.request.offer_id)?,
+                "none"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn carrier_www_handle_drops_upstream_when_reader_stalls() -> anyhow::Result<()> {
+        let f = text_fixture((), 8080);
+        let home = f.dir.path();
+        let (broker, _stalled_reader) = UnixStream::pair()?;
+        let (mut upstream, mut server) = UnixStream::pair()?;
+        server.write_all(b"data: ok\n\n").await?;
+        let (blocked, waiting) = tokio::sync::oneshot::channel();
+        let send = handle_effect(
+            broker,
+            home,
+            &f.request,
+            &f.destination,
+            || true,
+            async move |stream| {
+                let mut line = [0; 10];
+                upstream.read_exact(&mut line).await?;
+                stream.write_all(&line).await?;
+                let padding = [0; 8192];
+                loop {
+                    match stream.try_write(&padding) {
+                        Ok(_) => (),
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(e) => return Err(e),
+                    }
+                }
+                blocked.send(()).unwrap();
+                stream.write_all(&padding).await
+            },
+        );
+        tokio::pin!(send);
+        tokio::select! {
+            result = &mut send => panic!("unexpected completion: {result:?}"),
+            ready = waiting => ready?,
+        }
+        current_grant(home, &f.request, &f.destination)?;
+        www::set_policy(home, false, None)?;
+        let limit = ENDED_REQUEST_GRACE + 2 * AUTHORITY_CHECK_INTERVAL;
+        let error = tokio::time::timeout(limit, send).await?.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(server.read(&mut [0]).await?, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn carrier_www_waits_for_end_before_lookup() -> anyhow::Result<()> {
+        let f = text_fixture((), 8080);
+        let home = f.dir.path();
+        let end = begin_hosted_end(home, &f.request.offer_id).await;
+        let (mut broker, mut peer) = UnixStream::pair()?;
+        // A refusal must be able to write immediately if admission is skipped.
+        broker.writable().await?;
+        {
+            let send = forward(&mut broker, home, &f.request, &f.destination, || true);
+            let send = LOOKUP_SPY.scope(|| panic!("unexpected DNS"), send);
+            tokio::pin!(send);
+            assert!(tokio::time::timeout(Duration::from_millis(100), &mut send)
+                .await
+                .is_err());
+            model_provider_egress_decision::end_offer(home, &f.request.offer_id)?;
+            drop(end);
+            tokio::time::timeout(Duration::from_secs(1), send).await??;
+        }
+        drop(broker);
+        let mut reply = String::new();
+        peer.read_to_string(&mut reply).await?;
+        assert!(reply.starts_with("HTTP/1.1 403 Forbidden"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn carrier_www_end_can_drain_during_lookup() -> anyhow::Result<()> {
+        let f = text_fixture((), 8080);
+        let home = f.dir.path();
+        let (mut broker, _peer) = UnixStream::pair()?;
+        let send = forward(&mut broker, home, &f.request, &f.destination, || true);
+        let lookup = LOOKUP_SPY.scope(|| std::task::Poll::Pending, send);
+        tokio::pin!(lookup);
+        assert!(futures_util::poll!(&mut lookup).is_pending());
+        // End must take the write lock without another poll of the resolver.
+        let end = begin_hosted_end(home, &f.request.offer_id);
+        let _guard = tokio::time::timeout(Duration::from_millis(100), end).await?;
+        tokio::time::timeout(Duration::from_millis(100), lookup).await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn carrier_www_rechecks_authority_after_lookup() -> anyhow::Result<()> {
+        let f = text_fixture((), 8080);
+        let home = f.dir.path();
+        let backend = "a".repeat(64);
+        let create = EffectRequest {
+            effect: "job_create".into(),
+            ..f.request.clone()
+        };
+        let status = EffectRequest {
+            effect: "job_status".into(),
+            job_id: Some("job-1".into()),
+            ..create.clone()
+        };
+        mark_job_create_attempt(home, &create, &backend)?;
+        record_job_create(home, &create, &backend, br#"{"job_id":"job-1"}"#)?;
+        for revoke in ["run", "job", "grant"] {
+            let live = std::cell::Cell::new(true);
+            let check = || {
+                anyhow::ensure!(live.get(), "run ended");
+                current_grant(home, &f.request, &f.destination)?;
+                if revoke == "job" {
+                    current_job_binding(home, &status, &backend)?;
+                }
+                Ok(())
+            };
+            check()?;
+            let resolve = async {
+                let client = crate::tls_provider::reqwest_client_builder()
+                    .build()
+                    .unwrap();
+                match revoke {
+                    "run" => live.set(false),
+                    "job" => write_hosted_job_bindings(
+                        home,
+                        br#"{"schema":"elastos.model.egress-job-bindings/v1","bindings":[]}"#,
+                    )
+                    .unwrap(),
+                    _ => update_fixture_grant(home, |file| file["grants"] = json!([])),
+                }
+                Ok(client)
+            };
+            let error = www::client(
+                home,
+                &f.destination.url,
+                check,
+                resolve,
+                std::future::pending(),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                check().unwrap_err().to_string(),
+                "{revoke}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn carrier_www_notices_downstream_close() -> anyhow::Result<()> {
-        let (broker, peer) = UnixStream::pair()?;
-        let wait = |ms| tokio::time::timeout(Duration::from_millis(ms), disconnected(&broker));
-        assert!(wait(10).await.is_err());
+        let (mut broker, peer) = UnixStream::pair()?;
+        use tokio::time::timeout;
+        let idle = Duration::from_millis(10);
+        assert!(timeout(idle, disconnected(&mut broker)).await.is_err());
+        peer.writable().await?;
+        assert_eq!(peer.try_write(b"x")?, 1);
+        broker.readable().await?;
+        assert!(
+            timeout(idle, disconnected(&mut broker)).await.is_err(),
+            "a byte is not EOF"
+        );
         drop(peer);
-        wait(500).await?;
+        timeout(Duration::from_millis(500), disconnected(&mut broker)).await?;
         Ok(())
     }
 
@@ -3236,7 +3450,7 @@ mod tests {
         check_refusals(&denied).await?;
         let sink = denied.sink.into_std()?;
         assert_eq!(sink.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
-        for action in ["close", "off", "validation"] {
+        for action in ["close", "off", "rewrite", "validation"] {
             let f = streamed_reply_fixture().await;
             let home = f.dir.path();
             www::set_policy(home, true, Some(vec!["127.0.0.1".into()]))?;
@@ -3272,8 +3486,16 @@ mod tests {
                 if action == "close" {
                     drop(peer);
                 } else {
-                    www::set_policy(home, false, None).unwrap();
-                    if action == "off" {
+                    if action == "rewrite" {
+                        let path = home.join("carrier/www-policy.json");
+                        let mut policy: serde_json::Value =
+                            serde_json::from_slice(&fs::read(&path)?).unwrap();
+                        policy["enabled"] = json!(false);
+                        fs::write(path, policy.to_string())?;
+                    } else {
+                        www::set_policy(home, false, None).unwrap();
+                    }
+                    if action != "validation" {
                         let mut rest = String::new();
                         peer.read_to_string(&mut rest).await?;
                         assert!(rest.contains(": elastos-hosted-access ended"));
@@ -3972,16 +4194,6 @@ mod tests {
             .unwrap(),
         };
         let destination = resolve_effect(dir.path(), &altered).unwrap();
-        approve_fixture(
-            dir.path(),
-            offer_id,
-            "text",
-            "POST",
-            &destination,
-            &proof,
-            Some((&run_id, request_id)),
-        );
-
         let base = dir.path().canonicalize().unwrap();
         let source = base.join("hosted-effect-probe.c");
         fs::write(
@@ -4126,6 +4338,31 @@ mod tests {
                 token: String::new(),
             }
         };
+        // Exercise the complete handle path with a valid provider and no decision.
+        www::set_policy(dir.path(), false, None).unwrap();
+        let denied = bridge.request(probe("authorized")).await.unwrap();
+        let ProviderResponse::Ok { data: Some(denied) } = denied else {
+            panic!("missing www refusal")
+        };
+        let raw = hex::decode(denied["http_reply"].as_str().unwrap()).unwrap();
+        assert!(String::from_utf8(raw)
+            .unwrap()
+            .contains("X-Elastos-Carrier-Refusal: carrier_www_unavailable"));
+        assert_eq!(
+            model_provider_egress_decision::offer_state(dir.path(), offer_id).unwrap(),
+            "none"
+        );
+        www::set_policy(dir.path(), true, None).unwrap();
+        approve_fixture(
+            dir.path(),
+            offer_id,
+            "text",
+            "POST",
+            &destination,
+            &proof,
+            Some((&run_id, request_id)),
+        );
+
         let changed = bridge.request(probe("altered")).await.unwrap();
         let ProviderResponse::Ok {
             data: Some(changed),
