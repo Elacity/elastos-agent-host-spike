@@ -141,7 +141,7 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
                 match event {
                     Event::GuestReady => {
                         // The worker decides whether Ready won. Keep any Stop or drain deadline.
-                        if !terminal && force.is_none() { deadline = None; }
+                        if !terminal && !controlled { deadline = None; }
                         let notify = ready.take().context("duplicate GuestReady")?;
                         ensure!(notify.send(()).is_ok(), "start caller left");
                     }
@@ -160,15 +160,27 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
                 let end = (at + 2 * SECOND).min(limit.unwrap_or(at + 2 * SECOND));
                 deadline = Some(end);
                 let grace = at + SECOND;
-                force = Some(grace);
+                let until = grace.min(end);
                 frame.clear();
-                run.write_stop(&mut frame)?;
+                let pending = run.prepare_stop(&mut frame)?;
                 #[cfg(test)]
                 if request.mode == TestStop::Stall {
                     // The installed worker waits for the last byte past the grace period.
                     frame.pop();
                 }
-                send(io, &frame, grace.min(end)).await?;
+                match send(io, &frame, until).await {
+                    Ok(()) => {
+                        pending.sent();
+                        force = Some(grace);
+                    }
+                    Err(err) if err.downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe) => {
+                        // The worker may have finished first. Drain its own outcome
+                        // within grace, without treating an unwritten Stop as sent.
+                        deadline = Some(until);
+                    }
+                    Err(err) => return Err(err),
+                }
             }
         }
         if !terminal && (status.is_some() || ended.is_some()) {

@@ -487,6 +487,74 @@ async fn resident_guest_ready_after_home_stop_counts_as_running() -> Result<()> 
     Ok(())
 }
 
+async fn finish_during_stop(outcome: Option<Outcome>, status: i32) -> Completion {
+    use elastos_common::worker_load::Event::{Ended, GuestReady};
+
+    // Block Stop after its first byte so the worker can finish mid-write.
+    let (input, mut stdin) = duplex(1);
+    let (output, mut stdout) = duplex(4096);
+    let (sender, exit) = watch::channel(None);
+    let (done, result) = oneshot::channel();
+    let json = crate::runtime::tests::component_manifest_json("app");
+    let (run, start, control) = request(json.as_bytes(), TestStop::Cooperate)?;
+    let task = tokio::spawn(super::exchange_load(
+        tokio::io::join(output, input),
+        exit,
+        vec![42],
+        Some(run),
+        done,
+        |_| unreachable!(),
+    ));
+    let ack = ack(receive(&mut stdin).await);
+    let receipt = Loaded::decode(&serde_json::to_vec(&ack)?)?;
+    stdout.write_all(&frame(ack)).await?;
+    assert_eq!(receipt.run_bus(&control_frame(&mut stdin).await, 1)?, 1);
+    let mut bytes = Vec::new();
+    receipt.write_event(&mut bytes, 2, GuestReady)?;
+    stdout.write_all(&bytes).await?;
+    start.await?;
+    let at = Instant::now();
+    control.send(at).unwrap();
+    assert_eq!(stdin.read_u8().await?, 0);
+    if let Some(outcome) = outcome {
+        bytes.clear();
+        receipt.write_event(&mut bytes, 3, Ended(outcome))?;
+        stdout.write_all(&bytes).await?;
+        drop(stdout);
+        sender.send_replace(Some(status));
+    }
+    drop(stdin);
+    let reply = result.await?;
+    if outcome.is_none() {
+        assert_eq!(at.elapsed(), Duration::from_secs(1));
+        sender.send_replace(Some(status));
+    }
+    task.await?;
+    reply
+}
+
+#[tokio::test(start_paused = true)]
+async fn resident_drains_clean_return_when_stop_pipe_breaks() -> Result<()> {
+    assert!(matches!(
+        finish_during_stop(Some(Outcome::Returned), 0).await?,
+        Either::Right(Outcome::Returned)
+    ));
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn resident_requires_valid_end_and_clean_exit_when_stop_pipe_breaks() {
+    for outcome in [Outcome::Stopped, Outcome::StopDeadline] {
+        let error = finish_during_stop(Some(outcome), 0).await.unwrap_err();
+        assert!(error.to_string().contains("unsolicited stop"));
+    }
+    assert!(finish_during_stop(Some(Outcome::Returned), 256)
+        .await
+        .is_err());
+    let error = finish_during_stop(None, 0).await.unwrap_err();
+    assert_eq!(error.to_string(), "worker timeout");
+}
+
 #[tokio::test(start_paused = true)]
 async fn resident_keeps_stdin_open_for_run() -> Result<()> {
     use elastos_common::worker_load::Event::{Ended, GuestReady};
