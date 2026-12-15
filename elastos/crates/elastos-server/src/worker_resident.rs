@@ -2,7 +2,7 @@
 use anyhow::{ensure, Context, Result};
 use elastos_common::worker_load::{body_length, Event, Loaded, Outcome, MAX_CHUNK_BYTES};
 use elastos_common::{CapsuleManifest, ELASTOS_BUS_V2_CONTRACT};
-use elastos_compute::providers::ActivationOrder;
+use elastos_compute::providers::{ActivationOrder, DriverCause};
 use std::time::Duration;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -30,31 +30,51 @@ pub(crate) enum TestStop {
 }
 
 const SECOND: Duration = Duration::from_secs(1);
+
+/// A Stop write that did not land. Stdout may still hold Ended.
+#[derive(Debug)]
+enum StopWriteLost {
+    Late,
+    TimedOut,
+    Closed,
+}
+
+impl std::fmt::Display for StopWriteLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Late => "late worker write",
+            Self::TimedOut => "deadline has elapsed",
+            Self::Closed => "broken pipe",
+        })
+    }
+}
+
+impl std::error::Error for StopWriteLost {}
+
 async fn send(io: &mut (impl AsyncWrite + Unpin), frame: &[u8], end: Instant) -> Result<()> {
     let until = end.min(Instant::now() + 5 * SECOND);
-    timeout_at(until, async {
+    let written = timeout_at(until, async {
         io.write_all(frame).await?;
-        io.flush().await
+        io.flush().await?;
+        Ok::<(), std::io::Error>(())
     })
-    .await??;
-    ensure!(Instant::now() < until, "late worker write");
+    .await;
+    match written {
+        Err(_) => return Err(StopWriteLost::TimedOut.into()),
+        Ok(Err(err)) if err.kind() == std::io::ErrorKind::BrokenPipe => {
+            return Err(StopWriteLost::Closed.into());
+        }
+        Ok(Err(err)) => return Err(err.into()),
+        Ok(Ok(())) => {}
+    }
+    if Instant::now() >= until {
+        return Err(StopWriteLost::Late.into());
+    }
     Ok(())
 }
 
-/// A Stop write can fail because the guest already closed stdin, or because
-/// the pipe did not accept the frame before grace. Stdout may still hold Ended.
 fn stop_write_lost(err: &anyhow::Error) -> bool {
-    if err.to_string() == "late worker write" {
-        return true;
-    }
-    err.chain().any(|cause| {
-        cause
-            .downcast_ref::<tokio::time::error::Elapsed>()
-            .is_some()
-            || cause
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|io| io.kind() == std::io::ErrorKind::BrokenPipe)
-    })
+    err.is::<StopWriteLost>()
 }
 
 pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
@@ -203,6 +223,8 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
             Outcome::Stopped
         });
     }
-    ensure!(status == Some(0), "abnormal worker exit");
+    if status != Some(0) {
+        return Err(DriverCause::AbnormalExit.into());
+    }
     ended.context("unexpected worker EOF")
 }

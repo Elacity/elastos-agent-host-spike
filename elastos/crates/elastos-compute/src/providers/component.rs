@@ -204,19 +204,19 @@ impl Execution {
 type StopTime = oneshot::Receiver<tokio::time::Instant>;
 type WorkerClaim = (Arc<ActivationOrder>, oneshot::Sender<()>);
 
-/// One worker result. A guest trap is a clean reap. A driver failure is a
-/// lost child or an abnormal exit, and Stop reports only that failure.
+/// One worker result. A guest trap is a clean reap. A driver failure names
+/// its cause, and Stop reports only that failure.
 #[derive(Clone)]
 enum WorkerFinish {
     Guest(ActivationOutcome),
-    Driver(String),
+    Driver(DriverCause),
 }
 
 impl WorkerFinish {
     fn activation(&self) -> ActivationOutcome {
         match self {
             Self::Guest(outcome) => outcome.clone(),
-            Self::Driver(message) => ActivationOutcome::Trapped(message.clone()),
+            Self::Driver(cause) => ActivationOutcome::Driver(cause.clone()),
         }
     }
 }
@@ -344,6 +344,29 @@ impl Drop for ActivationEntryGuard {
     }
 }
 
+/// Why the worker driver failed. This is not a guest trap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DriverCause {
+    /// The child or its driver task is gone.
+    LostChild,
+    /// The process exited with a status other than zero.
+    AbnormalExit,
+    /// Any other driver failure. The text is the driver's own message.
+    Failed(String),
+}
+
+impl std::fmt::Display for DriverCause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LostChild => f.write_str("lost child"),
+            Self::AbnormalExit => f.write_str("abnormal worker exit"),
+            Self::Failed(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for DriverCause {}
+
 /// How one resident activation ended, published by its worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActivationOutcome {
@@ -357,6 +380,8 @@ pub enum ActivationOutcome {
     Stopped,
     /// A v2 guest did not finish before its Stop deadline.
     InterruptedAtStopDeadline,
+    /// The worker driver failed. `ended` and `outcome` carry the cause.
+    Driver(DriverCause),
 }
 
 /// One sequence orders Runtime stop intents and the worker's observed exit.
@@ -458,6 +483,7 @@ impl std::fmt::Display for ActivationOutcome {
             }
             Self::Stopped => write!(f, "Compute error: stopped by request"),
             Self::InterruptedAtStopDeadline => f.write_str(ENDING_STOP_DEADLINE),
+            Self::Driver(cause) => write!(f, "Compute error: {cause}"),
         }
     }
 }
@@ -498,17 +524,6 @@ impl ResidentActivation {
 
     fn missing_outcome() -> ActivationOutcome {
         ActivationOutcome::Trapped("Component run ended without publishing an outcome".into())
-    }
-
-    /// A reaped guest trap. A driver failure stays a trap Stop must report.
-    fn clean_guest_trap(&self) -> bool {
-        match &self.outcome {
-            ResidentWatch::Worker(outcome) => matches!(
-                outcome.borrow().as_ref(),
-                Some(WorkerFinish::Guest(ActivationOutcome::Trapped(_)))
-            ),
-            ResidentWatch::Local(_) => false,
-        }
     }
 
     /// Waits for the worker to publish this activation's outcome.
@@ -1519,7 +1534,7 @@ impl ComponentProvider {
     ) -> Result<CapsuleHandle>
     where
         D: FnOnce(oneshot::Sender<()>, StopTime, Arc<ActivationOrder>) -> F + Send + 'static,
-        F: std::future::Future<Output = Result<Outcome>> + Send + 'static,
+        F: std::future::Future<Output = std::result::Result<Outcome, DriverCause>> + Send + 'static,
     {
         Self::require_component_manifest(&manifest)?;
         let id = Self::activation_id();
@@ -1549,7 +1564,9 @@ impl ComponentProvider {
                 let permit = tokio::select! {
                     biased;
                     _ = &mut control => return Ok(Outcome::Stopped),
-                    permit = Self::compile_permit(slot) => permit?,
+                    permit = Self::compile_permit(slot) => {
+                        permit.map_err(|err| DriverCause::Failed(err.to_string()))?
+                    }
                 };
                 let (ready, started) = oneshot::channel();
                 let driver = tokio::spawn(launch(ready, control, order.clone()));
@@ -1560,17 +1577,26 @@ impl ComponentProvider {
                         .get_mut(&id)
                         .filter(|entry| live.is_some() && entry.execution.owns_worker(&stop))
                     {
-                        let sequence = order.0.lock().unwrap_or_else(|err| err.into_inner());
-                        if sequence.boundary().is_none() {
+                        let reserved = order
+                            .0
+                            .lock()
+                            .unwrap_or_else(|err| err.into_inner())
+                            .boundary()
+                            .is_some();
+                        if !reserved {
                             entry.status = CapsuleStatus::Running;
                         }
                         drop(permit);
-                        let _ = reply.send(());
+                        if !reserved {
+                            let _ = reply.send(());
+                        }
                     }
                 }
-                driver
-                    .await
-                    .map_err(|e| ElastosError::Compute(e.to_string()))?
+                match driver.await {
+                    Ok(Ok(outcome)) => Ok(outcome),
+                    Ok(Err(cause)) => Err(cause),
+                    Err(_) => Err(DriverCause::LostChild),
+                }
             };
             let result = run.await;
             let end = match result {
@@ -1585,7 +1611,7 @@ impl ComponentProvider {
                 Ok(Outcome::StopDeadline) => {
                     WorkerFinish::Guest(ActivationOutcome::InterruptedAtStopDeadline)
                 }
-                Err(e) => WorkerFinish::Driver(e.to_string()),
+                Err(cause) => WorkerFinish::Driver(cause),
             };
             let published = end.activation();
             order.observe_outcome(Some(&published));
@@ -2238,7 +2264,16 @@ impl ComponentProvider {
                 return Ok(UpdateDeadline::Continue(1));
             }
             if let Some(left) = remaining {
-                if bucket.take_host_arm_if_unburned(left) {
+                // The arm exempts one fire per host wait. A burn below one
+                // fuel slice since the arm means the guest never reached a
+                // yield, so the wall time since the wait ended was host or
+                // scheduler stall on a loaded machine, not guest running
+                // time. The arm is spent either way, so a guest that keeps
+                // burning between waits still spends the tick window.
+                let armed = bucket.host_arm;
+                if bucket.take_host_arm_if_unburned(left)
+                    || armed.is_some_and(|value| value.saturating_sub(left) < V2_FUEL_SLICE)
+                {
                     return Ok(UpdateDeadline::Continue(1));
                 }
             } else {
@@ -3078,6 +3113,7 @@ impl ResidentLifecycle for ComponentProvider {
                 ActivationOutcome::Trapped(message) | ActivationOutcome::Limited(message) => {
                     message
                 }
+                ActivationOutcome::Driver(cause) => cause.to_string(),
                 _ if is_v2 => STOPPED_DURING_START.into(),
                 _ => STOPPED_BEFORE_RUN.into(),
             }));
@@ -3220,6 +3256,7 @@ impl ComputeProvider for ComponentProvider {
             ActivationOutcome::Trapped(message) | ActivationOutcome::Limited(message) => {
                 Err(ElastosError::Compute(message))
             }
+            ActivationOutcome::Driver(cause) => Err(ElastosError::Compute(cause.to_string())),
             // A natural return and an intentional stop both end well.
             ActivationOutcome::Returned
             | ActivationOutcome::Stopped
@@ -3248,10 +3285,8 @@ impl ComputeProvider for ComponentProvider {
             let mut activation = ResidentActivation::worker(handle.clone(), worker.outcome.clone());
             drop(instances);
             let outcome = activation.ended().await;
-            if let ActivationOutcome::Trapped(message) = outcome {
-                if !activation.clean_guest_trap() {
-                    return Err(ElastosError::Compute(message));
-                }
+            if let ActivationOutcome::Driver(cause) = outcome {
+                return Err(ElastosError::Compute(cause.to_string()));
             }
             return Ok(());
         }
@@ -9875,24 +9910,114 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stop_reports_a_driver_failure() {
+    async fn stop_reports_a_lost_child() {
         let provider = ComponentProvider::new();
         let (_, manifest) = component_fixture();
         let handle = provider
             .register_worker(manifest, |ready, stop, _| async move {
                 ready.send(()).unwrap();
                 let _ = stop.await;
-                Err(ElastosError::Compute("lost child".into()))
+                Err(DriverCause::LostChild)
             })
             .await
             .unwrap();
         let mut activation = provider.start_resident(&handle).await.unwrap();
         let error = provider.stop(&handle).await.unwrap_err();
-        assert!(error.to_string().contains("lost child"), "{error}");
-        assert!(matches!(
-            activation.ended().await,
-            ActivationOutcome::Trapped(message) if message.contains("lost child")
-        ));
+        assert_eq!(error.to_string(), "Compute error: lost child");
+        let end = ActivationOutcome::Driver(DriverCause::LostChild);
+        assert_eq!(activation.ended().await, end);
+        assert_eq!(activation.outcome(), Some(end));
+    }
+
+    #[tokio::test]
+    async fn stop_reports_an_abnormal_worker_exit() {
+        let provider = ComponentProvider::new();
+        let (_, manifest) = component_fixture();
+        let handle = provider
+            .register_worker(manifest, |ready, stop, _| async move {
+                ready.send(()).unwrap();
+                let _ = stop.await;
+                Err(DriverCause::AbnormalExit)
+            })
+            .await
+            .unwrap();
+        let mut activation = provider.start_resident(&handle).await.unwrap();
+        let error = provider.stop(&handle).await.unwrap_err();
+        assert_eq!(error.to_string(), "Compute error: abnormal worker exit");
+        let end = ActivationOutcome::Driver(DriverCause::AbnormalExit);
+        assert_eq!(activation.ended().await, end);
+        assert_eq!(activation.outcome(), Some(end));
+    }
+
+    #[tokio::test]
+    async fn stop_reports_a_failed_driver() {
+        let provider = ComponentProvider::new();
+        let (_, manifest) = component_fixture();
+        let cause = DriverCause::Failed("compiler slot closed".into());
+        let handle = provider
+            .register_worker(manifest, |ready, stop, _| async move {
+                ready.send(()).unwrap();
+                let _ = stop.await;
+                Err(DriverCause::Failed("compiler slot closed".into()))
+            })
+            .await
+            .unwrap();
+        let mut activation = provider.start_resident(&handle).await.unwrap();
+        let error = provider.stop(&handle).await.unwrap_err();
+        assert_eq!(error.to_string(), "Compute error: compiler slot closed");
+        let end = ActivationOutcome::Driver(cause);
+        assert_eq!(activation.ended().await, end);
+        assert_eq!(activation.outcome(), Some(end));
+    }
+
+    #[tokio::test]
+    async fn start_refuses_ready_when_the_exit_is_already_reserved() {
+        let provider = ComponentProvider::new();
+        let (_, manifest) = component_fixture();
+        let (release, hold) = oneshot::channel();
+        let (entered, gate) = oneshot::channel();
+        let handle = provider
+            .register_worker(manifest, |ready, _stop, order| async move {
+                order.observe_process_exit();
+                ready.send(()).unwrap();
+                entered.send(()).unwrap();
+                hold.await.unwrap();
+                Ok(Outcome::Returned)
+            })
+            .await
+            .unwrap();
+        let start = provider.start_resident(&handle);
+        tokio::pin!(start);
+        tokio::select! {
+            biased;
+            result = &mut start => match result {
+                Ok(_) => panic!("Ready with a reserved exit was accepted"),
+                Err(error) => panic!("start failed before the guest returned: {error}"),
+            },
+            _ = gate => {}
+        }
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            provider.status(&handle).await.unwrap(),
+            CapsuleStatus::Loading
+        );
+        tokio::select! {
+            biased;
+            result = &mut start => match result {
+                Ok(_) => panic!("Ready with a reserved exit was accepted"),
+                Err(error) => panic!("start failed before the guest returned: {error}"),
+            },
+            _ = std::future::ready(()) => {}
+        }
+        release.send(()).unwrap();
+        let error = match start.await {
+            Err(error) => error,
+            Ok(_) => panic!("Ready with a reserved exit was accepted"),
+        };
+        assert!(error.to_string().contains(STOPPED_BEFORE_RUN), "{error}");
+        assert!(provider.status(&handle).await.is_err());
     }
 
     #[tokio::test]

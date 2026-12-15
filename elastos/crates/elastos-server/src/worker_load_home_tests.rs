@@ -357,13 +357,13 @@ impl crate::runtime::tests::ResidentFixture<'_> {
         bytes: Vec<u8>,
         manifest: elastos_common::CapsuleManifest,
     ) -> elastos_common::Result<elastos_compute::CapsuleHandle> {
-        use elastos_common::ElastosError;
+        use elastos_compute::providers::DriverCause;
         let child = self.pid.clone();
         self.provider
             .register_worker(manifest.clone(), move |ready, stop, order| async move {
                 let (_temp, pid, fork, io) = direct_worker()
                     .await
-                    .map_err(|e| ElastosError::Compute(e.to_string()))?;
+                    .map_err(|err| DriverCause::Failed(err.to_string()))?;
                 child.set(pid).expect("only one child per handle");
                 let run = Resident {
                     manifest,
@@ -378,10 +378,7 @@ impl crate::runtime::tests::ResidentFixture<'_> {
                     fork.signal_kill()
                 })
                 .await;
-                match result.await.unwrap() {
-                    Ok(Either::Right(outcome)) => Ok(outcome),
-                    other => Err(ElastosError::Compute(format!("{other:?}"))),
-                }
+                super::resident_result(result.await.unwrap())
             })
             .await
     }
@@ -666,7 +663,7 @@ async fn buffered_limit(force: bool, word: i32) -> Result<()> {
 
 #[tokio::test(start_paused = true)]
 async fn cancelled_worker_writes_one_stop_and_freezes_limit_before_reap() -> Result<()> {
-    use elastos_common::{worker_load::Event, CapsuleStatus, ElastosError};
+    use elastos_common::{worker_load::Event, CapsuleStatus};
     use elastos_compute::{providers::ComponentProvider, ComputeProvider, ResidentLifecycle};
     let provider = ComponentProvider::new();
     let json = crate::runtime::tests::component_manifest_json("app");
@@ -684,10 +681,7 @@ async fn cancelled_worker_writes_one_stop_and_freezes_limit_before_reap() -> Res
                 panic!("forced stop")
             })
             .await;
-            match result.await.unwrap() {
-                Ok(Either::Right(outcome)) => Ok(outcome),
-                other => Err(ElastosError::Compute(format!("{other:?}"))),
-            }
+            super::resident_result(result.await.unwrap())
         })
         .await?;
     provider

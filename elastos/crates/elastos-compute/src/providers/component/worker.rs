@@ -65,6 +65,19 @@ impl WorkerStop {
     }
 }
 
+/// Shipped v1 fuel matches a local activation. The installed stop test
+/// builds the worker with `stop-target-fuel`, the same ceiling
+/// `prepare_stop_target_for_test` sets on a local entry.
+#[cfg(not(feature = "stop-target-fuel"))]
+fn v1_fuel() -> u64 {
+    super::COMPONENT_FUEL
+}
+
+#[cfg(feature = "stop-target-fuel")]
+fn v1_fuel() -> u64 {
+    u64::MAX
+}
+
 fn sealed_state(stop: &WorkerStop) -> ComponentState {
     let mut state = ComponentState::new(None, String::new(), None);
     state.sealed = true;
@@ -91,11 +104,7 @@ pub fn run_v1(bytes: Vec<u8>, stop: &WorkerStop, ready: impl FnOnce()) -> io::Re
         return Err(io::ErrorKind::InvalidData.into());
     }
     let mut state = sealed_state(stop);
-    // Stop is observed on the deadline tick, after Home has listed the child
-    // and the Stop frame has crossed the pipe. On a fast core the in-process
-    // budget is gone before that, so the guest ends Limited. This multiple
-    // still finishes a tight loop before the 10 s time limit.
-    state.fuel = super::COMPONENT_FUEL.saturating_mul(8);
+    state.fuel = v1_fuel();
     let mut linker = Linker::new(&engine);
     if linker.instance("elastos:bus/types@1.0.0").is_err() {
         return Ok(Outcome::Trapped);

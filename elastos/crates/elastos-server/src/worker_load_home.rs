@@ -33,6 +33,21 @@ fn load_only(reply: Either<Loaded, Outcome>) -> Result<Loaded> {
 type Completion = Result<Either<Loaded, Outcome>>;
 type Exit = watch::Receiver<Option<i32>>;
 
+#[cfg(test)]
+pub(super) fn resident_result(
+    result: Completion,
+) -> std::result::Result<Outcome, elastos_compute::providers::DriverCause> {
+    use elastos_compute::providers::DriverCause;
+    match result {
+        Ok(Either::Right(outcome)) => Ok(outcome),
+        Ok(Either::Left(_)) => Err(DriverCause::LostChild),
+        Err(err) => Err(err
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<DriverCause>().cloned())
+            .unwrap_or_else(|| DriverCause::Failed(err.to_string()))),
+    }
+}
+
 pub(super) async fn spawn(home: PathBuf, bytes: Vec<u8>, resident: Option<Resident>) -> Completion {
     use crate::{binaries::AdmittedProvider, setup};
     use elastos_runtime::provider::{bridge::WorkerChannel, ProviderBridge};

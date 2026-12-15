@@ -16,6 +16,8 @@ pub(super) fn worker_binary() -> &'static [u8] {
                 "build",
                 "--locked",
                 "--offline",
+                "--features",
+                "stop-target-fuel",
                 "--message-format=json",
                 "-p",
                 WORKER,
@@ -369,10 +371,9 @@ async fn installed_provider_owns_the_resident_child() -> anyhow::Result<()> {
                     mode: if kill { LoseWorker } else { Cooperate },
                     run_sent: Some(sent),
                 };
-                match worker_load_home::spawn(path, bytes, Some(request)).await {
-                    Ok(futures_util::future::Either::Right(end)) => Ok(end),
-                    other => Err(ElastosError::Compute(format!("{other:?}"))),
-                }
+                worker_load_home::resident_result(
+                    worker_load_home::spawn(path, bytes, Some(request)).await,
+                )
             })
             .await?;
         assert_eq!(provider.status(&handle).await?, CapsuleStatus::Loading);
@@ -399,7 +400,15 @@ async fn installed_provider_owns_the_resident_child() -> anyhow::Result<()> {
             let end = activation.ended().await;
             assert_eq!(activation.outcome(), Some(end.clone()));
             if kill {
-                assert!(result.is_err() && matches!(end, ActivationOutcome::Trapped(_)));
+                assert!(
+                    result.is_err()
+                        && matches!(
+                            end,
+                            ActivationOutcome::Driver(
+                                elastos_compute::providers::DriverCause::AbnormalExit
+                            )
+                        )
+                );
             } else {
                 result?;
                 assert_eq!(end, ActivationOutcome::Stopped);

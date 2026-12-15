@@ -5958,6 +5958,7 @@ impl Runtime {
                         _ => (CAPSULE_FAILED, message),
                     }
                 }
+                Ok(ActivationOutcome::Driver(cause)) => (CAPSULE_FAILED, cause.to_string()),
                 Ok(ActivationOutcome::Stopped) => (
                     CAPSULE_STOPPED,
                     held.requested_stop()
@@ -12872,7 +12873,15 @@ pub(crate) mod tests {
             assert_eq!(activation.outcome(), Some(end.clone()));
             assert!(!live_child(None));
             if let Some(pid) = owned {
-                assert!(stop.is_err() && matches!(end, ActivationOutcome::Trapped(_)));
+                assert!(
+                    stop.is_err()
+                        && matches!(
+                            end,
+                            ActivationOutcome::Driver(
+                                elastos_compute::providers::DriverCause::AbnormalExit
+                            )
+                        )
+                );
                 let (words, targets) = worker_load_home::take_evidence();
                 assert_eq!(words, [libc::SIGKILL]);
                 assert!(targets.contains(&(pid as i32)));

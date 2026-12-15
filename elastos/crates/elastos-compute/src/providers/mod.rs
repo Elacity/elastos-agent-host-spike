@@ -16,7 +16,7 @@ pub use component::worker::{run_v1, run_v2_guest, WorkerStop};
 #[cfg(test)]
 pub use component::TestGate;
 pub use component::{
-    ActivationOrder, ActivationOutcome, ComponentProvider, HostState, LaunchRead,
+    ActivationOrder, ActivationOutcome, ComponentProvider, DriverCause, HostState, LaunchRead,
     ResidentActivation, COMPONENT_MAX_BYTES, SEALED_BRIDGE, STOPPED_BEFORE_RUN,
     STOPPED_DURING_START, V2_FRAME_ROUTE_DEADLINE,
 };
