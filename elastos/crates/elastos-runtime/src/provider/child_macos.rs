@@ -1004,24 +1004,34 @@ mod tests {
     const TIMING_PROBE_C: &str = r#"
 #include <errno.h>
 #include <fcntl.h>
+#include <libproc.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
-#include <sys/stat.h>
 extern char **environ;
 int main(int argc, char **argv) {
-    // Keep the payload alive until macos_start has verified its executable.
+    // Only the test parent runs this mode. The payload can write its inherited
+    // log but Seatbelt restricts metadata reads on files outside its storage.
+    if (argc == 3 && strcmp(argv[1], "--stderr-of") == 0) {
+        struct vnode_fdinfo info;
+        if (proc_pidfdinfo(atoi(argv[2]), STDERR_FILENO, PROC_PIDFDVNODEINFO,
+                           &info, sizeof info) != sizeof info) {
+            perror("probe stderr identity");
+            return 2;
+        }
+        printf("STDERR dev=%d ino=%llu\n", (dev_t)info.pvi.vi_stat.vst_dev,
+               (unsigned long long)info.pvi.vi_stat.vst_ino);
+        return 0;
+    }
+    // Hold the actual payload open for the descriptor check on both launches.
+    char start;
+    if (write(1, "ready\n", 6) != 6 || read(0, &start, 1) != 1 || start != '1') return 3;
     if (argc == 2) {
-        char start;
-        if (read(0, &start, 1) != 1 || start != '1') return 3;
         // Both profiles must refuse the fixture file outside provider storage.
         if (open(argv[1], O_RDONLY) >= 0 || errno != EPERM) return 4;
         const char sentinel[] = "timing-probe\n";
         if (write(2, sentinel, sizeof sentinel - 1) != sizeof sentinel - 1) return 5;
-    }
-    struct stat st;
-    if (fstat(2, &st) != 0) {
-        return 2;
     }
     const char *value = getenv("ELASTOS_MODEL_TIMING_DIAGNOSTICS");
     int count = 0;
@@ -1032,13 +1042,7 @@ int main(int argc, char **argv) {
             entry += 1;
         }
     }
-    printf(
-        "probe var=%s count=%d dev=%lld ino=%llu\n",
-        value != 0 ? value : "-",
-        count,
-        (long long)st.st_dev,
-        (unsigned long long)st.st_ino
-    );
+    printf("probe var=%s count=%d\n", value != 0 ? value : "-", count);
     entry = environ;
     if (entry != 0) {
         while (*entry != 0) {
@@ -1190,12 +1194,34 @@ int main(int argc, char **argv) {
         out
     }
 
+    fn probe_output(
+        probe: &Path,
+        pid: i32,
+        input: OwnedFd,
+        output: OwnedFd,
+        deadline: Instant,
+    ) -> Vec<u8> {
+        assert_eq!(read_fd(output.as_raw_fd(), deadline, true), b"ready\n");
+        let observed = Command::new(probe)
+            .arg("--stderr-of")
+            .arg(pid.to_string())
+            .output()
+            .unwrap();
+        assert!(
+            observed.status.success(),
+            "probe {pid}: {}",
+            String::from_utf8_lossy(&observed.stderr)
+        );
+        std::fs::File::from(input).write_all(b"1").unwrap();
+        let mut text = observed.stdout;
+        text.extend(read_fd(output.as_raw_fd(), deadline, false));
+        text
+    }
+
     fn watcher_control(model_provider: bool, probe: &Path, profile: &str) -> String {
         let (report_read, report_write) = pipe().unwrap();
         let (output_read, output_write) = pipe().unwrap();
-        let null_in = std::fs::File::open("/dev/null").unwrap();
-        let input = high_fd(null_in.as_raw_fd()).unwrap();
-        drop(null_in);
+        let (input, input_write) = pipe().unwrap();
         let report = report_write.as_raw_fd();
         let input_fd = input.as_raw_fd();
         let output = output_write.as_raw_fd();
@@ -1265,7 +1291,17 @@ int main(int argc, char **argv) {
             );
         }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        let output = read_fd(output_read.as_raw_fd(), deadline, false);
+        let (pid, _) = std::str::from_utf8(&report)
+            .unwrap()
+            .split_once(' ')
+            .unwrap();
+        let output = probe_output(
+            probe,
+            pid.parse().unwrap(),
+            input_write,
+            output_read,
+            deadline,
+        );
         let status = loop {
             if let Some(status) = watcher.child.try_wait().unwrap() {
                 break status;
@@ -1328,13 +1364,17 @@ int main(int argc, char **argv) {
         let Started {
             launched, owner, ..
         } = macos_start(spec).unwrap();
+        let pid = owner.child.unwrap().0.get();
         let mut watcher =
             ForkChild::start_with_guard(launched.pid, (launched.prepared, owner)).unwrap();
-        std::fs::File::from(launched.to_child)
-            .write_all(b"1")
-            .unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);
-        let output = read_fd(launched.from_child.as_raw_fd(), deadline, false);
+        let output = probe_output(
+            &probe,
+            pid,
+            launched.to_child,
+            launched.from_child,
+            deadline,
+        );
         let status = tokio::time::timeout_at(deadline.into(), watcher.status_mut())
             .await
             .unwrap()
@@ -1431,6 +1471,7 @@ int main(int argc, char **argv) {
         let expect = |value: Option<&str>, model_provider: bool, timing: bool| {
             let text = run_timing_case(value, model_provider, &probe);
             let probe_line = line_starting(&text, "probe ");
+            let stderr = line_starting(&text, "STDERR ");
             let parent = line_starting(&text, "PARENT ");
             let null = line_starting(&text, "NULL ");
             assert_eq!(field(probe_line, "var") == "1", timing, "{text}");
@@ -1440,8 +1481,8 @@ int main(int argc, char **argv) {
                 "{text}"
             );
             let probe_id = (
-                field(probe_line, "dev").parse::<i64>().unwrap(),
-                field(probe_line, "ino").parse::<u64>().unwrap(),
+                field(stderr, "dev").parse::<i64>().unwrap(),
+                field(stderr, "ino").parse::<u64>().unwrap(),
             );
             let parent_id = (
                 field(parent, "dev").parse::<i64>().unwrap(),
