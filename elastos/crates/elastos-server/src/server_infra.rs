@@ -1014,6 +1014,12 @@ fn startup_data_dir() -> PathBuf {
     default_data_dir()
 }
 
+// Only the fixture supplies a verified endpoint until the installer handoff exists.
+#[cfg(all(test, unix))]
+mod managed;
+#[cfg(all(test, unix))]
+mod managed_tests;
+
 // Each composition exposes a small Send future. The startup implementation,
 // including model refresh settlement, proves Send once at this boundary.
 type InfrastructureSetup<'a> = std::pin::Pin<

@@ -55,6 +55,9 @@ pub(crate) mod component;
 mod confine_helper_tests;
 #[cfg(test)]
 mod loader_census_tests;
+pub mod managed;
+#[cfg(test)]
+mod managed_tests;
 pub mod provider_install;
 mod release_closure;
 #[cfg(test)]

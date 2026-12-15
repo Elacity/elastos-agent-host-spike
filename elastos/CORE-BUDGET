@@ -312,6 +312,8 @@
 # macOS virtual machines (GitHub's macos-15). Measured with scripts/core-size.py (16940 -> 16942).
 # #1961: P2-13 S1 confined key-free worker launch, supervision, and the worker flag in the Linux filter. Measured 17340 -> 17764 (+424) with python3 scripts/core-size.py.
 # #2023: P2-13 S3a worker pipe channel and Linux launcher recovery add 431 lines; main is now 17766. Measured 17766 -> 18197 with python3 scripts/core-size.py.
+# #2123: Home toggle and select handling stays outside elastos-runtime. scripts/core-size.py measured 18197 + 0 = 18197.
 # #2103: The macOS provider watcher in elastos-runtime (child_macos.rs) now
 # recognizes both server test executables. scripts/core-size.py measured 18197 -> 18196 (-1).
-18197
+# #2103 merged with #2123: python3 scripts/core-size.py measured 18196 after the watcher change.
+18196
