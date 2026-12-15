@@ -3632,12 +3632,19 @@ mod tests {
     async fn chain_init_routes_keep_override_without_operator_settings() {
         // Give only this test a process URL that conflicts with the accepted override.
         if std::env::var("BASE_RPC_URL").as_deref() != Ok(OUTSIDE) {
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", std::thread::current().name().unwrap()])
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "provider::bridge::tests::chain_init_routes_keep_override_without_operator_settings",
+                ])
                 .env("BASE_RPC_URL", OUTSIDE)
-                .status()
+                .output()
                 .unwrap();
-            assert!(status.success());
+            assert!(output.status.success(), "{output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{output:?}"
+            );
             return;
         }
         let (bridge, child) = route_bridge("base-mainnet", BASE);

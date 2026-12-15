@@ -80,6 +80,15 @@ fn provider_with_rpc(rpc_url: String) -> ChainProvider {
 }
 
 #[test]
+fn published_routes_trim_whitespace_and_trailing_slashes() {
+    let mut networks = default_networks();
+    networks[0].rpc_url = "  https://example.test/api///  ".into();
+    let routes = published_routes(&networks[..1]);
+    assert_eq!(routes.len(), 1);
+    assert_eq!(routes[0]["url"], "https://example.test/api");
+}
+
+#[test]
 fn published_routes_omit_empty_urls() {
     let mut networks = default_networks();
     networks[0].rpc_url.clear();
