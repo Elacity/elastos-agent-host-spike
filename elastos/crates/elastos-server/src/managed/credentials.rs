@@ -3,7 +3,10 @@
 use super::Peer;
 use crate::api::auth_gateway::{managed_passkey_list, CredentialReadError, PasskeyListResponse};
 use anyhow::{ensure, Context, Result};
-use elastos_identity::webauthn::managed::ManagedCredentials;
+use elastos_identity::webauthn::managed::{
+    ManagedCredentials, RegistrationFacts, RegistrationScope,
+};
+use elastos_identity::RegistrationResponse;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -15,6 +18,8 @@ use tokio::sync::Mutex;
 #[serde(deny_unknown_fields)]
 enum Query {
     Status,
+    RegistrationChallenge(RegistrationScope),
+    VerifyRegistration(RegistrationScope, Box<RegistrationResponse>),
     List { session: String, grant: String },
     RemoveRevoked { proof: String },
 }
@@ -23,17 +28,19 @@ enum Query {
 #[serde(deny_unknown_fields)]
 enum Reply {
     Status(bool),
+    Challenge(String),
+    Verified(RegistrationFacts),
     List(PasskeyListResponse),
     Removed,
     Denied,
     Failed,
 }
 
-fn receive<T: DeserializeOwned>(stream: &mut BufReader<UnixStream>, limit: u64) -> Result<T> {
+fn receive<T: DeserializeOwned>(stream: &mut impl BufRead, limit: u64) -> Result<(T, usize)> {
     let mut bytes = Vec::new();
     stream.take(limit).read_until(b'\n', &mut bytes)?;
     ensure!(bytes.last() == Some(&b'\n'), "incomplete credential frame");
-    Ok(serde_json::from_slice(&bytes)?)
+    Ok((serde_json::from_slice(&bytes)?, bytes.len()))
 }
 
 fn send(stream: &mut BufReader<UnixStream>, value: impl Serialize) -> Result<()> {
@@ -47,9 +54,21 @@ pub fn serve(root: &Path, did: &str, runtime: Peer, home: Peer, stream: UnixStre
     let mut store = ManagedCredentials::open(root, did)?;
     let mut stream = BufReader::new(stream);
     while !stream.fill_buf()?.is_empty() {
-        let (sender, query): (Peer, Query) = receive(&mut stream, 4096)?;
+        let ((sender, query), size) = receive::<(Peer, Query)>(&mut stream, 64 << 10)?;
+        ensure!(
+            size <= 4096 || matches!(query, Query::VerifyRegistration(..)),
+            "oversized credential request"
+        );
         ensure!(sender == home, "wrong credential peer");
         let reply = match query {
+            Query::RegistrationChallenge(scope) => store
+                .registration_challenge(&scope)
+                .map(Reply::Challenge)
+                .map_err(|_| CredentialReadError::Failed("registration challenge")),
+            Query::VerifyRegistration(scope, response) => store
+                .verify_registration(&scope, &response)
+                .map(Reply::Verified)
+                .map_err(|_| CredentialReadError::Failed("registration verification")),
             Query::Status => store
                 .status()
                 .map(|s| Reply::Status(s.registered))
@@ -118,12 +137,14 @@ impl Client {
             // Retire the channel if a frame is lost or the response is unexpected.
             let mut stream = slot.take().context("credential channel closed")?;
             send(&mut stream, (home, &query))?;
-            let (sender, reply): (Peer, Reply) = receive(&mut stream, 4 << 20)?;
+            let ((sender, reply), _) = receive::<(Peer, Reply)>(&mut stream, 4 << 20)?;
             ensure!(sender == runtime, "wrong credential response");
             ensure!(
                 matches!(
                     (&query, &reply),
                     (Query::Status, Reply::Status(_))
+                        | (Query::RegistrationChallenge(_), Reply::Challenge(_))
+                        | (Query::VerifyRegistration(..), Reply::Verified(_))
                         | (Query::RemoveRevoked { .. }, Reply::Removed)
                         | (Query::List { .. }, Reply::List(_) | Reply::Denied)
                         | (_, Reply::Failed)
@@ -134,6 +155,25 @@ impl Client {
             Ok(reply)
         })
         .await?
+    }
+
+    pub async fn registration_challenge(&self, scope: RegistrationScope) -> Result<String> {
+        match self.request(Query::RegistrationChallenge(scope)).await {
+            Ok(Reply::Challenge(value)) => Ok(value),
+            _ => anyhow::bail!("registration challenge failed"),
+        }
+    }
+
+    pub async fn verify_registration(
+        &self,
+        scope: RegistrationScope,
+        response: RegistrationResponse,
+    ) -> Result<RegistrationFacts> {
+        let query = Query::VerifyRegistration(scope, Box::new(response));
+        match self.request(query).await {
+            Ok(Reply::Verified(facts)) => Ok(facts),
+            _ => anyhow::bail!("registration verification failed"),
+        }
     }
 
     pub(crate) async fn registered(&self) -> Result<bool> {
@@ -162,6 +202,17 @@ impl Client {
             Ok(Reply::List(list)) => Ok(list),
             Ok(Reply::Denied) => anyhow::bail!("passkey list not authorized"),
             _ => anyhow::bail!("credential list failed"),
+        }
+    }
+}
+
+#[cfg(test)]
+impl From<crate::managed_tests::registration::FixtureScope<'_>> for RegistrationScope {
+    fn from(scope: crate::managed_tests::registration::FixtureScope<'_>) -> Self {
+        Self {
+            ceremony: scope.ceremony.into(),
+            rp_id: scope.rp_id.into(),
+            origin: scope.origin.into(),
         }
     }
 }
