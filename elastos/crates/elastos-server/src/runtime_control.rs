@@ -1306,6 +1306,21 @@ fn runtime_notices_enabled() -> bool {
         != Some("1")
 }
 
+/// A managed child has its own Home and shares the gateway's provider binaries.
+#[cfg(unix)]
+pub fn configure_subordinate_runtime(
+    child: &mut std::process::Command,
+    data_dir: &Path,
+    child_home: &Path,
+) {
+    child.env("ELASTOS_ALLOW_SUBORDINATE_RUNTIME_HOST", "1");
+    child.env("ELASTOS_CAPSULE_BIN_DIR", data_dir.join("bin"));
+    child.env("HOME", child_home).env(
+        "XDG_DATA_HOME",
+        managed_runtime_child_xdg_data_home(child_home),
+    );
+}
+
 #[cfg(unix)]
 async fn ensure_managed_runtime(
     data_dir: &Path,
@@ -1540,10 +1555,10 @@ async fn ensure_managed_runtime(
         .stdout(std::process::Stdio::from(log_file.try_clone()?))
         .stderr(std::process::Stdio::from(log_file))
         .stdin(std::process::Stdio::null());
-    if subordinate_gateway_host {
-        child.env("ELASTOS_ALLOW_SUBORDINATE_RUNTIME_HOST", "1");
+    if let Some(child_home_dir) = child_home_dir.as_ref() {
+        sync_managed_runtime_child_components_manifest(data_dir, child_home_dir)?;
+        configure_subordinate_runtime(&mut child, data_dir, child_home_dir);
         child.env("ELASTOS_RUNTIME_COORDS_FILE", &coords_path);
-        child.env("ELASTOS_CAPSULE_BIN_DIR", data_dir.join("bin"));
         child.env(
             crate::api::gateway::HOME_LAUNCH_TRUSTED_SIGNER_DID_ENV,
             &home_launch_signer_did,
@@ -1552,13 +1567,6 @@ async fn ensure_managed_runtime(
             crate::api::gateway::HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR_ENV,
             data_dir,
         );
-        if let Some(child_home_dir) = child_home_dir.as_ref() {
-            sync_managed_runtime_child_components_manifest(data_dir, child_home_dir)?;
-            child.env("HOME", child_home_dir).env(
-                "XDG_DATA_HOME",
-                managed_runtime_child_xdg_data_home(child_home_dir),
-            );
-        }
     }
     if let Some(owner) = gateway_owner.as_ref() {
         owner.configure(&mut child)?;
@@ -2458,6 +2466,13 @@ mod tests {
 
     #[cfg(unix)]
     fn sign_managed_provider_home() -> crate::installed_release::tests::Fixture {
+        sign_managed_provider_home_with(&[])
+    }
+
+    #[cfg(unix)]
+    fn sign_managed_provider_home_with(
+        extra: &[(&str, &str)],
+    ) -> crate::installed_release::tests::Fixture {
         use std::os::unix::fs::PermissionsExt;
         let mut fixture = crate::installed_release::tests::Fixture::new();
         let script = b"#!/bin/sh\nprintf started > \"$1\"\n";
@@ -2469,7 +2484,10 @@ mod tests {
             ("localhost-provider", "localhost://*"),
             ("did-provider", "elastos://did/*"),
             ("object-provider", "elastos://object/*"),
-        ] {
+        ]
+        .into_iter()
+        .chain(extra.iter().copied())
+        {
             let path = bin_dir.join(name);
             std::fs::write(&path, script).unwrap();
             // Same mode as installed_release::tests::start_fixture. Linux
@@ -2484,6 +2502,9 @@ mod tests {
                 "did-provider" => include_str!("../../../../capsules/did-provider/capsule.json"),
                 "object-provider" => {
                     include_str!("../../../../capsules/object-provider/capsule.json")
+                }
+                "model-provider" => {
+                    include_str!("../../../../capsules/model-provider/capsule.json")
                 }
                 _ => unreachable!(),
             })
@@ -2565,6 +2586,23 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn run_signed_home_command(command: &mut std::process::Command) -> ExitStatus {
+        let mut child = command.spawn().unwrap();
+        let start = std::time::Instant::now();
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                return status;
+            }
+            if start.elapsed() >= Duration::from_secs(10) {
+                let _ = child.kill();
+                child.wait().unwrap();
+                panic!("signed Home command timed out: {command:?}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(unix)]
     fn start_signed_provider(data: &Path, name: &str) -> String {
         let path = data.join("bin").join(name);
         let prepared = crate::setup::verify_installed_component_start(data, name, &path)
@@ -2574,7 +2612,10 @@ mod tests {
         let mut command = std::process::Command::new(prepared.exec_path());
         command.arg(&marker);
         prepared.attach_std(&mut command, false).unwrap();
-        assert!(command.status().unwrap().success(), "{name} did not start");
+        assert!(
+            run_signed_home_command(&mut command).success(),
+            "{name} did not start"
+        );
         assert_eq!(std::fs::read(&marker).unwrap(), b"started");
         crate::binaries::checked_native_provider_with_data_dir(data, &path)
             .verify_at_spawn()
@@ -2649,6 +2690,51 @@ mod tests {
                 "{name} copied into the child keeps its execute bit"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signed_home_child_leaves_model_repair_to_the_gateway() {
+        use crate::binaries::{resolve_verified_native_provider_binary, AdmittedProvider};
+
+        const NAME: &str = "model-provider";
+        const PROBE: &str = "ELASTOS_TEST_MODEL_REPAIR_CHILD";
+        if let Some(child) = std::env::var_os(PROBE) {
+            let data = crate::sources::default_data_dir();
+            assert_eq!(data, PathBuf::from(child));
+            // The signed capsule is visible through the shared bin directory.
+            // Starting it here would give the repair journey a second provider.
+            assert!(AdmittedProvider::admit(&data, NAME).unwrap().is_some());
+            assert!(
+                resolve_verified_native_provider_binary(NAME)
+                    .unwrap()
+                    .is_none(),
+                "the managed child selected a second model provider"
+            );
+            assert!(
+                resolve_verified_native_provider_binary("localhost-provider")
+                    .unwrap()
+                    .is_some()
+            );
+            start_signed_provider(&data, "localhost-provider");
+            return;
+        }
+
+        let parent = sign_managed_provider_home_with(&[(NAME, "elastos://model/*")]);
+        let child = sync_managed_child(&parent.data);
+        let home = managed_runtime_child_home_dir(&parent.data, RUNTIME_KIND_MANAGED_HOME);
+        start_signed_provider(&parent.data, NAME);
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        configure_subordinate_runtime(&mut command, &parent.data, &home);
+        let status = run_signed_home_command(
+            command
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(PROBE, &child),
+        );
+        assert!(
+            status.success() && child.join(".localhost-provider.started").is_file(),
+            "managed child failed: {status}"
+        );
     }
 
     /// `object-provider` is a native provider the primary Runtime starts. The

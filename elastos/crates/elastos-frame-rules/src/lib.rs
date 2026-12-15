@@ -78,7 +78,7 @@ pub fn input_refusal(
     declared: bool,
     disabled: bool,
     consumed: bool,
-    composer: bool,
+    control: &str,
 ) -> Option<&'static str> {
     if revision != current {
         return Some("the frame revision is stale");
@@ -87,17 +87,17 @@ pub fn input_refusal(
         return Some("the frame does not declare this action");
     }
     if disabled {
-        return Some(if composer {
-            "the composer is disabled"
-        } else {
-            "the button is disabled"
+        return Some(match control {
+            "composer" => "the composer is disabled",
+            "choice" => "the choice is disabled",
+            _ => "the button is disabled",
         });
     }
     if consumed {
-        return Some(if composer {
-            "the composer already submitted"
-        } else {
-            "the button was already pressed"
+        return Some(match control {
+            "composer" => "the composer already submitted",
+            "choice" => "the choice already changed",
+            _ => "the button was already pressed",
         });
     }
     None

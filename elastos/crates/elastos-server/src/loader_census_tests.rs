@@ -460,13 +460,14 @@ fn rows() -> Vec<Row> {
             "P2-8",
             2,
         ),
-        // verify_installed_component_start admits the signed shell capsule folder.
+        // Older updaters reject shell capsule metadata. Published releases
+        // keep shell host-only, so this start checks the signed executable row.
         row(
             "elastos-server/src/main.rs",
             "serve_web_capsule",
             "spawn()",
             "host process",
-            "CID+DID+closure",
+            "CID+DID",
             "CORE-1 S7",
             1,
         ),
@@ -561,7 +562,7 @@ fn rows() -> Vec<Row> {
             "start",
             "command",
             "host process",
-            "none",
+            "checksum",
             "P2-8",
             1,
         ),
@@ -570,7 +571,7 @@ fn rows() -> Vec<Row> {
             "start",
             "spawn()",
             "host process",
-            "none",
+            "checksum",
             "P2-8",
             1,
         ),
@@ -772,13 +773,13 @@ fn rows() -> Vec<Row> {
             "P2-2",
             1,
         ),
-        // verify_installed_component_start admits the signed shell capsule folder.
+        // Like serve_web_capsule, this checks the signed host-only shell executable.
         row(
             "elastos-server/src/serve_cmd.rs",
             "run_serve",
             "spawn()",
             "host process",
-            "CID+DID+closure",
+            "CID+DID",
             "CORE-1 S7",
             1,
         ),
@@ -2101,7 +2102,7 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
     };
     let binds = binds();
     let closure = binds.iter().filter(|bind| is_closure(bind)).count();
-    assert_eq!(closure, 47, "a closure row was added or dropped");
+    assert_eq!(closure, 45, "a closure row was added or dropped");
     let closure_calls: BTreeSet<_> = binds
         .iter()
         .filter(|bind| is_closure(bind))
@@ -2109,7 +2110,7 @@ fn bind_closure_and_stage(sources: &BTreeMap<String, String>) {
         .collect();
     assert_eq!(
         closure_calls.len(),
-        47,
+        45,
         "a closure bind dropped its call key: {closure_calls:?}"
     );
     assert_eq!(

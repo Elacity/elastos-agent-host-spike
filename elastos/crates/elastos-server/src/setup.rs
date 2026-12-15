@@ -6678,6 +6678,10 @@ pub(crate) fn admit_installed_native_component(
         if is_release_capsule_member(component, &detect_platform())
             && !passive_libexec_content(component, &detect_platform())
         {
+            // With separate metadata, the folder and executable have distinct release rows.
+            if component.capsule_metadata.is_some() {
+                pins.resolve(name, true)?;
+            }
             let row = pins.resolve(name, false)?;
             let store = if folder_node.is_none() {
                 crate::runtime_control::managed_native_capsule_owner(data_dir, name)
@@ -6688,9 +6692,12 @@ pub(crate) fn admit_installed_native_component(
             return futures_lite::future::block_on(judge_installed_closure(store, &row, &pins))
                 .map(Some);
         }
-        // An executable inside a capsule needs a signed capsule destination.
+        // Check both the supplied path and its destination through aliases such as /var on macOS.
+        use crate::capsule_record::canonical_install_path;
         anyhow::ensure!(
-            !path.starts_with(&folder) && !folder_link,
+            !folder_link
+                && !path.starts_with(&folder)
+                && !canonical_install_path(path)?.starts_with(canonical_install_path(&folder)?),
             "{name} is not in the signed release capsule destinations"
         );
         pins.resolve(name, true)?;
@@ -13192,7 +13199,47 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn installed_source_engine_is_reused_during_model_repair_without_a_release_path() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut manifest, data, bundle) = unix_engine_identity_fixture(root.path());
+        let platform = detect_platform();
+        let info = manifest
+            .external
+            .get_mut("llama-server")
+            .unwrap()
+            .platforms
+            .get_mut(&platform)
+            .unwrap();
+        info.strategy = Some("source-build".into());
+        info.url = None;
+        assert!(info.release_path.is_none());
+        let info = &manifest.external["llama-server"].platforms[&platform];
+        write_cache_metadata(&manifest, Some(info), &platform, "llama-server", &bundle).unwrap();
+        let bytes = serde_json::to_vec(&manifest).unwrap();
+        let expected = bundle.canonicalize().unwrap().join("llama-server");
+        let start = std::time::Instant::now();
+        let reuse = || futures_lite::future::poll_once(ensure_local_model_engine(&data, &bytes));
+        let first = reuse()
+            .await
+            .expect("installed engine lookup waited")
+            .unwrap();
+        let next = reuse()
+            .await
+            .expect("model switch waited for acquisition")
+            .unwrap();
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+        restore_engine_tree_for_cleanup(&data);
+        assert_eq!(first.path, expected);
+        assert!(
+            first == next,
+            "switching models must reuse the verified engine"
+        );
+    }
+
+    #[tokio::test]
     async fn missing_source_engine_refuses_immediately_without_a_release_path() {
+        use std::os::unix::fs::PermissionsExt as _;
+
         let root = tempfile::tempdir().unwrap();
         let platform = detect_platform();
         let relative = format!("libexec/llama.cpp/fixture/{platform}");
@@ -13222,11 +13269,20 @@ pub(crate) mod tests {
         let bundle = root.path().join(relative);
         fs::create_dir_all(&bundle).unwrap();
         fs::write(bundle.join("llama-server"), b"unadmitted").unwrap();
-        let error = ensure_local_model_engine(root.path(), &manifest)
-            .await
-            .err()
-            .expect("an engine without a receipt must be refused");
+        // The writable bundle fails protection before the receipt is opened.
+        for directory in bundle.ancestors().take_while(|path| *path != root.path()) {
+            fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let start = std::time::Instant::now();
+        let error =
+            futures_lite::future::poll_once(ensure_local_model_engine(root.path(), &manifest))
+                .await
+                .expect("an unadmitted engine must not wait for acquisition")
+                .err()
+                .expect("an engine without a receipt must be refused");
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
         assert!(!error.is::<LocalModelExecutionUnavailable>());
+        assert_eq!(error.to_string(), "engine parent protection is invalid");
     }
 
     #[tokio::test]

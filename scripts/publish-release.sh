@@ -260,7 +260,14 @@ resolve_capsule_dir() {
     return 1
 }
 
+# Key-free unsigned preparation exception: this coordinator can run before a
+# signed release is installed. It imports public artifacts by CID with an
+# admitted native provider; it receives no signing keys and publishes no head.
+# PublicationProvider::start owns signed publication and checks the installed
+# release digest at every start. This raw helper serves preparation only.
 ipfs_add() {
+    [[ -n "${PREPARE_OUTPUT:-}" && -z "${KEY_PATH:-}" ]] \
+        || die "key-free preparation helper requires unsigned preparation without a signing key"
     local file="$1"
     local absolute
     absolute=$(abs_path "$file")
@@ -1017,17 +1024,7 @@ build_platform_independent_provider_capsule_metadata_assets() {
     mkdir -p "$stage_dir" || return
     updates_json='{}'
 
-    # The shell executable and its capsule contract are separate signed rows.
-    local shell_source shell_stage
-    shell_source=$(resolve_capsule_dir shell) || return
-    shell_stage="${TMPDIR}/shell-capsule-contract"
-    mkdir -p "${shell_stage}/shell" || return
-    copy_release_source_file "${shell_source}/capsule.json" "${shell_stage}/shell/capsule.json" || return
-    staged="${stage_dir}/shell-capsule-metadata.tar.gz"
-    create_capsule_tar "$staged" "$shell_stage" shell || return
-    updates_json=$(record_provider_capsule_metadata_asset \
-        "$updates_json" shell "$staged" capsules/shell shell-capsule-metadata.tar.gz shell) || return
-
+    # Keep shell in the host binary assets until installed updaters accept its capsule contract.
     providers=$(provider_capsule_names) || return
     while IFS= read -r provider; do
         [[ -n "$provider" ]] || continue

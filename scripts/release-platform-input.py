@@ -708,9 +708,8 @@ def check_contents(root, platform, omissions):
             if name not in upstream_recipes and not original_info.get("release_path") and original_info.get("url") and prepared_info != original_info:
                 raise ValueError(f"{name}: external dependency differs from pinned source template")
         provider_runtime = component.get("provider_runtime")
-        if original_info is not None and (
-                name == "shell" or (isinstance(provider_runtime, dict)
-                                    and provider_runtime.get("runtime_only") is not True)):
+        if (original_info is not None and isinstance(provider_runtime, dict)
+                and provider_runtime.get("runtime_only") is not True):
             metadata = component.get("capsule_metadata")
             if not isinstance(metadata, dict) or integrity.resolve_platform_info(metadata, setup_platform)[1] is None:
                 raise ValueError(f"{name}: capsule metadata is missing")
@@ -1289,6 +1288,9 @@ def verify_staged_inputs(stage, allow_generated=False, preview_platform=None):
     if file_record(components) != record["components"]:
         raise ValueError("staged components changed after admission")
     manifest = json.loads(components.read_text())
+    # The installed Runtime checks support files before it switches to the new binary.
+    if "capsule_metadata" in manifest["external"].get("shell", {}):
+        raise ValueError("shell must remain host-only until installed updaters accept its capsule metadata")
     for path in unbound_checksum_descriptors(manifest):
         raise ValueError(f"{path}: checksummed CID has no release file")
     for platform in record["platforms"]:

@@ -146,7 +146,6 @@ class PlatformInputTest(unittest.TestCase):
         context.start()
         self.addCleanup(context.stop)
         self.app = archive_bytes()
-        self.metadata = shell_metadata_archive(SHELL_SOURCE_CONTRACT)
         self.template = {"schema": "elastos.components/v1", "capsules": {},
                          "profiles": {"home": {"components": ["home", "shell"]}},
                          "external": {
@@ -213,7 +212,6 @@ class PlatformInputTest(unittest.TestCase):
         shell.write_bytes(binary(platform))
         shell.chmod(0o755)
         (artifact_dir / "home.tar.gz").write_bytes(self.app)
-        (artifact_dir / "shell-metadata.tar.gz").write_bytes(self.metadata)
         def descriptor(path, install, extract=None):
             result = {"release_path": path, "install_path": install,
                       "checksum": "sha256:" + inputs.digest(artifact_dir / path),
@@ -225,9 +223,6 @@ class PlatformInputTest(unittest.TestCase):
         manifest["external"]["home"]["platforms"] = {"*": descriptor("home.tar.gz", "capsules/home", "home")}
         manifest["external"]["shell"]["platforms"] = {
             inputs.PLATFORMS[platform][0]: descriptor(shell.name, "bin/shell")}
-        manifest["external"]["shell"]["capsule_metadata"] = {
-            "install_path": "capsules/shell", "platforms": {
-                "*": descriptor("shell-metadata.tar.gz", "capsules/shell", "shell")}}
         self.write_json(root / "components.json", manifest)
         self.write_json(root / "components-template.json", self.template)
         self.write_json(root / "platform-input.json", {
@@ -618,10 +613,17 @@ class PlatformInputTest(unittest.TestCase):
     def test_three_matching_platform_inputs_pass(self):
         self.assertEqual(set(inputs.validate_inputs(self.values())), set(inputs.PLATFORMS))
 
+    def expected_platform_files(self):
+        return {
+            "home.tar.gz",
+            *(f"elastos-{platform}" for platform in inputs.PLATFORMS),
+            *(f"shell-{setup}" for setup, _, _ in inputs.PLATFORMS.values()),
+        }
+
     def test_input_staging_and_cid_attachment_preserve_three_platforms(self):
         stage = self.root / "publication"
         record = inputs.stage_inputs(self.values(), "0.7.1", stage)
-        self.assertEqual(len(record["files"]), 8)
+        self.assertEqual(set(record["files"]), self.expected_platform_files())
         inputs.verify_staged_inputs(stage)
         merged = json.loads((stage / "components.json").read_text())
         self.assertEqual(set(merged["external"]["shell"]["platforms"]),
@@ -635,6 +637,7 @@ class PlatformInputTest(unittest.TestCase):
                    for platform in inputs.PLATFORMS]
         self.assertEqual(len(set(outputs)), 1)
         final = json.loads(outputs[0])
+        self.assertNotIn("capsule_metadata", final["external"]["shell"])
         for setup, _, _ in inputs.PLATFORMS.values():
             descriptor = final["external"]["shell"]["platforms"][setup]
             self.assertTrue(descriptor["cid"].startswith("bafy"))
@@ -778,7 +781,8 @@ printf 'later signing boundary reached\n' > "$TMPDIR/later-effect"
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     platforms = json.loads((prepared / "platforms.json").read_text())
                     self.assertEqual(set(platforms), set(inputs.PLATFORMS))
-                    self.assertEqual(len((prepared / "uploads").read_text().splitlines()), 9)
+                    self.assertCountEqual((prepared / "uploads").read_text().splitlines(),
+                                          self.expected_platform_files() | {"components-aarch64-darwin.json"})
                     self.assertEqual(len({json.dumps(p["components"], sort_keys=True) for p in platforms.values()}), 1)
                     for platform, descriptor in platforms.items():
                         self.assertEqual(descriptor["binary"]["sha256"], inputs.digest(
@@ -908,7 +912,7 @@ printf 'later signing boundary reached\n' > "$TMPDIR/later-effect"
         record = inputs.stage_inputs(darwin, "0.7.1", stage, "aarch64-darwin")
         self.assertEqual(record["platforms"], ["aarch64-darwin"])
         self.assertEqual(set(record["files"]), {"elastos-aarch64-darwin", "shell-darwin-arm64", "home.tar.gz",
-                                                "shell-metadata.tar.gz", "model-catalog.json"})
+                                                "model-catalog.json"})
         self.assertEqual(json.loads((stage / "assembly.json").read_text())["platforms"], ["aarch64-darwin"])
         inputs.verify_staged_inputs(stage, preview_platform="aarch64-darwin")
         with self.assertRaisesRegex(ValueError, "all three platforms"):
@@ -969,8 +973,10 @@ printf '%s\n' "$PLATFORMS_JSON" > "$TMPDIR/platforms.json"
         self.assertEqual(set(platforms), {"aarch64-darwin"})
         self.assertEqual(sorted((prepared / "uploads").read_text().splitlines()),
                          ["components-aarch64-darwin.json", "elastos-aarch64-darwin", "home.tar.gz",
-                          "model-catalog.json", "shell-darwin-arm64", "shell-metadata.tar.gz"])
-        self.assertEqual(json.loads((prepared / "components.json").read_text())["model_catalog"], pin)
+                          "model-catalog.json", "shell-darwin-arm64"])
+        published = json.loads((prepared / "components.json").read_text())
+        self.assertEqual(published["model_catalog"], pin)
+        self.assertNotIn("capsule_metadata", published["external"]["shell"])
         self.assertEqual(platforms["aarch64-darwin"]["binary"]["sha256"],
                          inputs.digest(self.bundles["aarch64-darwin"] / "artifacts/elastos-aarch64-darwin"))
 
@@ -1076,8 +1082,7 @@ printf '%s\n' "$PLATFORMS_JSON" > "$TMPDIR/platforms.json"
             self.assertFalse(list((stage / "artifacts").glob("components-*.json")))
 
     def test_runtime_only_provider_metadata_follows_source_contract(self):
-        # `shell` always requires metadata, so it cannot prove `runtime_only`.
-        # A separate provider does: only the exact boolean True may omit it.
+        # Only the exact boolean True lets a provider omit its metadata.
         root = self.bundles["aarch64-darwin"]
         template = json.loads((root / "components-template.json").read_text())
         manifest = json.loads((root / "components.json").read_text())
@@ -1093,16 +1098,16 @@ printf '%s\n' "$PLATFORMS_JSON" > "$TMPDIR/platforms.json"
 
         def write(template_value, manifest_value):
             template["external"][name] = {
-                "provider_runtime": {"runtime_only": template_value},
+                "provider_runtime": {} if template_value is None else {"runtime_only": template_value},
                 "platforms": {setup: source_row}}
             manifest["external"][name] = {
-                "provider_runtime": {"runtime_only": manifest_value},
+                "provider_runtime": {} if manifest_value is None else {"runtime_only": manifest_value},
                 "platforms": {setup: prepared}}
             self.write_json(root / "components-template.json", template)
             self.write_json(root / "components.json", manifest)
             self.refresh(root)
 
-        for value in (False, True, 1, "true"):
+        for value in (None, False, True, 1, "true"):
             write(value, value)
             with self.subTest(runtime_only=value):
                 if value is True:
@@ -1357,16 +1362,26 @@ printf '%s\n' "$PLATFORMS_JSON" > "$TMPDIR/platforms.json"
         with self.assertRaisesRegex(ValueError, "not platform-absent"):
             inputs.verify(root)
 
-    def test_provider_metadata_and_install_contract_are_required(self):
+    def test_publication_requires_host_only_shell_for_older_updaters(self):
         root = self.bundles["aarch64-darwin"]
-        original = json.loads((root / "components.json").read_text())
-        changed = copy.deepcopy(original)
-        del changed["external"]["shell"]["capsule_metadata"]
-        self.write_json(root / "components.json", changed)
+        manifest = json.loads((root / "components.json").read_text())
+        archive = root / "artifacts/shell-capsule-metadata.tar.gz"
+        archive.write_bytes(shell_metadata_archive(SHELL_SOURCE_CONTRACT))
+        manifest["external"]["shell"]["capsule_metadata"] = {
+            "install_path": "capsules/shell", "platforms": {"*": {
+                "release_path": archive.name, "install_path": "capsules/shell", "extract_path": "shell",
+                "checksum": "sha256:" + inputs.digest(archive), "size": archive.stat().st_size}}}
+        self.write_json(root / "components.json", manifest)
         self.refresh(root)
-        with self.assertRaisesRegex(ValueError, "metadata is missing"):
-            inputs.verify(root)
-        changed = copy.deepcopy(original)
+        # A valid contract is still incompatible with the installed updater.
+        self.assertEqual(inputs.verify(root)["platform"], "aarch64-darwin")
+        with self.assertRaisesRegex(ValueError, "shell must remain host-only"):
+            inputs.stage_inputs([f"aarch64-darwin={root}"], "0.7.1", self.root / "publication", "aarch64-darwin")
+
+    def test_host_only_shell_requires_its_install_contract(self):
+        root = self.bundles["aarch64-darwin"]
+        self.assertEqual(inputs.verify(root)["platform"], "aarch64-darwin")
+        changed = json.loads((root / "components.json").read_text())
         changed["external"]["shell"]["platforms"]["darwin-arm64"]["install_path"] = "bin/other"
         self.write_json(root / "components.json", changed)
         self.refresh(root)
