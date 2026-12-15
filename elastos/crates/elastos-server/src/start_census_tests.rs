@@ -379,9 +379,8 @@ fn places() -> Vec<Place> {
             "elastos-server/src/server_infra.rs",
             "setup_server_infrastructure_impl",
             spawn.clone(),
-            // Upstream 2.0.2 removed the four legacy drm, rights, key and
-            // decrypt starts here.
-            8,
+            // Linux and macOS share one confined model launch.
+            7,
             P2_2,
         ),
         place(

@@ -127,7 +127,7 @@ fn rows() -> Vec<Row> {
             "P2-8",
             1,
         ),
-        // The current model wrappers delegate to spawn_model_checked. Keep the retired
+        // The shared model wrapper delegates to spawn_model_checked. Keep the retired
         // command rows at zero: a direct Command builder makes them fail. The
         // checked OS launch sites retain their own rows below and above.
         row(
@@ -833,8 +833,7 @@ fn rows() -> Vec<Row> {
             "P2-8",
             1,
         ),
-        // Upstream 2.0.2 removed the four legacy drm, rights, key and decrypt
-        // starts from this function (12 -> 8).
+        // Linux and macOS share one confined model launch.
         row(
             "elastos-server/src/server_infra.rs",
             "setup_server_infrastructure_impl",
@@ -842,7 +841,7 @@ fn rows() -> Vec<Row> {
             "native provider",
             "checksum",
             "P2-8",
-            8,
+            7,
         ),
         // Unix calls spawn_path_allow. Windows calls ProviderBridge::spawn.
         // The scanner labels both ProviderBridge::spawn, because
@@ -1352,13 +1351,8 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
         ),
         (
             "elastos-runtime/src/provider/bridge.rs",
-            "spawn_confined_model_linux",
-            "Self::spawn_model_checked(binary, config).await?",
-        ),
-        (
-            "elastos-runtime/src/provider/bridge.rs",
             "spawn_confined_model",
-            "Self::spawn_model_checked(binary, config).await?",
+            "Self::spawn_model_checked(binary, config).await",
         ),
         (
             "elastos-runtime/src/provider/bridge.rs",

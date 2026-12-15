@@ -4508,7 +4508,6 @@ mod tests {
                 "runtime_provider_authority": probe_authority()}),
             ..Default::default()
         };
-        #[cfg(target_os = "macos")]
         let (bridge, _, _, confined_config, hosted_listener) =
             crate::test_support::on_provider_runtime(ProviderBridge::spawn_confined_model(
                 &crate::test_support::fixture_executable(&script),
@@ -4516,20 +4515,9 @@ mod tests {
             ))
             .await
             .unwrap();
-        #[cfg(target_os = "linux")]
-        let (bridge, hosted_listener, hosted_socket) = {
-            let (bridge, _, _, _) = crate::test_support::on_provider_runtime(
-                ProviderBridge::spawn_confined_model_linux(
-                    &crate::test_support::fixture_executable(&script),
-                    config,
-                ),
-            )
-            .await
+        let hosted_socket = confined_config.extra["runtime_hosted_socket"]
+            .as_str()
             .unwrap();
-            let path = base.join("hosted.sock");
-            let listener = UnixListener::bind(&path).unwrap();
-            (bridge, listener, path.to_str().unwrap().to_owned())
-        };
         let bridge = Arc::new(bridge);
         let settling = bridge.clone();
         let dir_hold = dir.clone();
@@ -4540,7 +4528,7 @@ mod tests {
         #[cfg(target_os = "linux")]
         if matches!(case, BrokerCase::OtherPid) {
             let identity = bridge.confined_model_identity().unwrap();
-            let _client = UnixStream::connect(&hosted_socket).await.unwrap();
+            let _client = UnixStream::connect(hosted_socket).await.unwrap();
             let (stream, _) = hosted_listener.accept().await.unwrap();
             assert_eq!(peer_pid(&stream).unwrap(), std::process::id());
             assert_ne!(identity.0, std::process::id());
@@ -4595,10 +4583,6 @@ mod tests {
                 socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await.unwrap();
             }
         });
-        #[cfg(target_os = "macos")]
-        let hosted_socket = confined_config.extra["runtime_hosted_socket"]
-            .as_str()
-            .unwrap();
         let probe = |kind: &str| {
             let mut probe_messages = messages.clone();
             let array = probe_messages.as_array_mut().unwrap();
@@ -4716,9 +4700,10 @@ mod tests {
             })
             .await
             .expect("broker still holds the bridge after shutdown");
+            assert!(!Path::new(hosted_socket).exists());
             assert_eq!(
                 UnixStream::connect(hosted_socket).await.unwrap_err().kind(),
-                io::ErrorKind::ConnectionRefused
+                io::ErrorKind::NotFound
             );
         }
     }
