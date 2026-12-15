@@ -1615,6 +1615,51 @@ impl ProviderBridge {
         Ok(())
     }
 
+    #[cfg(all(
+        not(elastos_unsupported_os_check),
+        any(target_os = "macos", target_os = "linux"),
+        any(target_os = "macos", target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    fn www_chain_io(err: std::io::Error) -> BridgeError {
+        if err.to_string().starts_with("www-chain socket:") {
+            return BridgeError::Io(err);
+        }
+        let kind = err.kind();
+        let text = format!("www-chain socket: {err}");
+        BridgeError::Io(std::io::Error::new(kind, text))
+    }
+
+    /// Chain on a supported system gets the private socket. Every other
+    /// provider inherits none.
+    async fn connect_www_chain(
+        component_key: &str,
+    ) -> Result<Option<(tokio::net::UnixStream, OwnedFd)>, BridgeError> {
+        if component_key != "chain-provider" {
+            return Ok(None);
+        }
+        #[cfg(all(
+            not(elastos_unsupported_os_check),
+            any(target_os = "macos", target_os = "linux"),
+            any(target_os = "macos", target_arch = "aarch64", target_arch = "x86_64")
+        ))]
+        {
+            use super::chain_socket::WwwChainListener;
+            let listener = WwwChainListener::bind_private().map_err(Self::www_chain_io)?;
+            Ok(Some(
+                listener
+                    .connect_verified()
+                    .await
+                    .map_err(Self::www_chain_io)?,
+            ))
+        }
+        #[cfg(not(all(
+            not(elastos_unsupported_os_check),
+            any(target_os = "macos", target_os = "linux"),
+            any(target_os = "macos", target_arch = "aarch64", target_arch = "x86_64")
+        )))]
+        Ok(None)
+    }
+
     /// Start localhost, object, or chain on that provider's path allow-list.
     ///
     /// There is no single storage root. A refusal starts nothing. Chain keeps
@@ -1673,17 +1718,7 @@ impl ProviderBridge {
                 .map_err(BridgeError::Refused)?,
         };
         let stdio = Self::protocol_pipes()?;
-        let endpoints = match component_key {
-            #[cfg(not(elastos_unsupported_os_check))]
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            #[cfg(any(target_os = "macos", target_arch = "aarch64", target_arch = "x86_64"))]
-            "chain-provider" => {
-                use super::chain_socket::WwwChainListener;
-                let listener = WwwChainListener::bind_private().map_err(BridgeError::Io)?;
-                Some(listener.connect_verified().await.map_err(BridgeError::Io)?)
-            }
-            _ => None,
-        };
+        let endpoints = Self::connect_www_chain(component_key).await?;
         let (server, client) = endpoints.unzip();
         let launched = super::os_entry::start_path_allow(
             admission,

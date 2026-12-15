@@ -1,6 +1,7 @@
 use std::io;
-use std::os::fd::OwnedFd;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::Path;
 use std::time::Duration;
 use tokio::net::{UnixListener, UnixStream};
 
@@ -14,22 +15,63 @@ fn runtime_peer(pid: libc::pid_t, expected: u32) -> bool {
     pid > 0 && pid as u32 == expected
 }
 
+fn socket_error(kind: io::ErrorKind, cause: &'static str) -> io::Error {
+    io::Error::new(kind, cause)
+}
+
+/// A setgid parent stores mode 02700 on `mkdir`. Open `path` with
+/// `O_DIRECTORY | O_NOFOLLOW`, require this user's uid, `fchmod` the
+/// directory to 0700, and read that mode back from the same descriptor.
+fn tighten_private_dir(path: &Path) -> io::Result<()> {
+    let dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|err| socket_error(err.kind(), "www-chain socket: dir mode"))?;
+    let meta = dir.metadata()?;
+    if meta.uid() != unsafe { libc::geteuid() } {
+        return Err(socket_error(
+            io::ErrorKind::PermissionDenied,
+            "www-chain socket: directory owner",
+        ));
+    }
+    if unsafe { libc::fchmod(dir.as_raw_fd(), 0o700) } < 0 {
+        return Err(socket_error(
+            io::Error::last_os_error().kind(),
+            "www-chain socket: dir mode",
+        ));
+    }
+    let meta = dir.metadata()?;
+    if meta.mode() & 0o7777 != 0o700 {
+        return Err(socket_error(
+            io::ErrorKind::PermissionDenied,
+            "www-chain socket: dir mode",
+        ));
+    }
+    Ok(())
+}
+
 impl WwwChainListener {
     pub(super) fn bind_private() -> io::Result<Self> {
-        let dir = tempfile::Builder::new()
+        Self::bind_in(None)
+    }
+
+    fn bind_in(parent: Option<&Path>) -> io::Result<Self> {
+        let mut builder = tempfile::Builder::new();
+        builder
             .prefix("ec-")
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()?;
-        let meta = dir.path().symlink_metadata()?;
-        if !meta.is_dir()
-            || meta.uid() != unsafe { libc::geteuid() }
-            || meta.mode() & 0o7777 != 0o700
-        {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
+            .permissions(std::fs::Permissions::from_mode(0o700));
+        let dir = match parent {
+            Some(parent) => builder.tempdir_in(parent)?,
+            None => builder.tempdir()?,
+        };
+        tighten_private_dir(dir.path())?;
         let path = dir.path().canonicalize()?.join("www-chain.sock");
         if path.as_os_str().len() >= 104 {
-            return Err(io::ErrorKind::InvalidInput.into());
+            return Err(socket_error(
+                io::ErrorKind::InvalidInput,
+                "www-chain socket: path length",
+            ));
         }
         let listener = UnixListener::bind(&path)?;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
@@ -48,12 +90,18 @@ impl WwwChainListener {
         let pid = {
             let cred = stream.peer_cred()?; // SO_PEERCRED
             if cred.uid() != unsafe { libc::geteuid() } {
-                return Err(io::ErrorKind::PermissionDenied.into());
+                return Err(socket_error(
+                    io::ErrorKind::PermissionDenied,
+                    "www-chain socket: foreign peer",
+                ));
             }
             cred.pid().unwrap_or_default()
         };
         if !runtime_peer(pid, std::process::id()) {
-            return Err(io::ErrorKind::PermissionDenied.into());
+            return Err(socket_error(
+                io::ErrorKind::PermissionDenied,
+                "www-chain socket: foreign peer",
+            ));
         }
         Ok(stream)
     }
@@ -74,7 +122,10 @@ impl WwwChainListener {
                     }
                 }
             }
-            Err(io::ErrorKind::PermissionDenied.into())
+            Err(socket_error(
+                io::ErrorKind::PermissionDenied,
+                "www-chain socket: accept cap",
+            ))
         })
         .await?
     }
@@ -84,6 +135,8 @@ impl WwwChainListener {
 mod tests {
     use super::*;
     use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::path::Path;
     use tokio::io::AsyncReadExt;
 
     #[test]
@@ -154,7 +207,9 @@ mod tests {
                 assert_eq!(ready, *b"Q");
                 let result = socket.connect_verified().await;
                 if count == 8 {
-                    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+                    let error = result.unwrap_err();
+                    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+                    assert_eq!(error.to_string(), "www-chain socket: accept cap");
                 } else {
                     let (mut server, client) = result.unwrap();
                     std::os::unix::net::UnixStream::from(client)
@@ -192,11 +247,127 @@ mod tests {
             .unwrap();
         let result = tokio::time::timeout(Duration::from_secs(5), socket.accept_checked()).await;
         let status = child.wait().unwrap();
-        assert_eq!(
-            result.unwrap().unwrap_err().kind(),
-            io::ErrorKind::PermissionDenied
-        );
+        let error = result.unwrap().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(error.to_string(), "www-chain socket: foreign peer");
         assert!(status.success());
         socket.connect_verified().await.unwrap();
+    }
+
+    fn foreign_owned_directory() -> &'static Path {
+        for candidate in ["/usr", "/bin", "/etc", "/var", "/"] {
+            let path = Path::new(candidate);
+            let Ok(meta) = std::fs::symlink_metadata(path) else {
+                continue;
+            };
+            if meta.file_type().is_dir() && meta.uid() != unsafe { libc::geteuid() } {
+                return path;
+            }
+        }
+        panic!("this row needs a directory owned by another user");
+    }
+
+    fn assert_refuses_foreign_owner() {
+        let path = foreign_owned_directory();
+        let before = std::fs::symlink_metadata(path).unwrap();
+        let error = super::tighten_private_dir(path).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(error.to_string(), "www-chain socket: directory owner");
+        let after = std::fs::symlink_metadata(path).unwrap();
+        assert_eq!(after.mode(), before.mode());
+        assert_eq!(after.uid(), before.uid());
+    }
+
+    #[test]
+    fn www_chain_tightens_mode_2700_to_0700() {
+        let parent = tempfile::tempdir().unwrap();
+        let path = parent.path().join("private");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o2700)).unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&path).unwrap().mode() & 0o7777,
+            0o2700,
+            "the setgid bit has to be stored or this row proves nothing"
+        );
+        super::tighten_private_dir(&path).unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&path).unwrap().mode() & 0o7777,
+            0o700
+        );
+    }
+
+    #[test]
+    fn www_chain_names_a_path_that_is_not_a_directory() {
+        let parent = tempfile::tempdir().unwrap();
+        let file = parent.path().join("not-a-directory");
+        std::fs::write(&file, b"x").unwrap();
+        let error = super::tighten_private_dir(&file).unwrap_err();
+        assert_eq!(error.to_string(), "www-chain socket: dir mode");
+    }
+
+    #[test]
+    fn www_chain_names_a_socket_path_that_is_too_long() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let sample = root.join("ec-XXXXXX").join("www-chain.sock");
+        let short_by = 104usize.saturating_sub(sample.as_os_str().len());
+        let parent = if short_by == 0 {
+            root
+        } else {
+            let name_len = short_by.saturating_sub(1).max(1) + 8;
+            let parent = root.join("n".repeat(name_len));
+            std::fs::create_dir(&parent).unwrap();
+            parent
+        };
+        let predicted = parent.join("ec-XXXXXX").join("www-chain.sock");
+        assert!(
+            predicted.as_os_str().len() >= 104,
+            "predicted path is {} bytes: {}",
+            predicted.as_os_str().len(),
+            predicted.display()
+        );
+        let Err(error) = WwwChainListener::bind_in(Some(&parent)) else {
+            panic!("a long socket path has to be refused");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(error.to_string(), "www-chain socket: path length");
+    }
+
+    #[test]
+    fn www_chain_refuses_a_directory_owned_by_another_user() {
+        assert_refuses_foreign_owner();
+    }
+
+    /// Linux `mkdir` in a setgid directory stores 02700. Startup has to clear
+    /// that bit. A directory owned by another user is still refused, and this
+    /// row does not change its mode.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn www_chain_setgid_parent_starts_at_0700_and_refuses_another_owner() {
+        use std::os::unix::fs::DirBuilderExt;
+        let parent = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o2700)).unwrap();
+        assert_eq!(
+            parent.path().symlink_metadata().unwrap().mode() & 0o7777,
+            0o2700,
+            "the parent has to keep setgid or this row proves nothing"
+        );
+        let probe = parent.path().join("probe");
+        let mut made = std::fs::DirBuilder::new();
+        made.mode(0o700);
+        made.create(&probe).unwrap();
+        assert_eq!(
+            probe.symlink_metadata().unwrap().mode() & 0o7777,
+            0o2700,
+            "a setgid parent stores 02700; without that this row proves nothing"
+        );
+        let socket = WwwChainListener::bind_in(Some(parent.path())).unwrap();
+        let private = socket.path.parent().unwrap();
+        assert_eq!(private.symlink_metadata().unwrap().mode() & 0o7777, 0o700);
+        assert_eq!(private.symlink_metadata().unwrap().uid(), unsafe {
+            libc::geteuid()
+        });
+        socket.connect_verified().await.unwrap();
+        assert_refuses_foreign_owner();
     }
 }

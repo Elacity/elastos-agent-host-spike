@@ -2121,6 +2121,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn www_chain_refuses_standard_and_non_cloexec_descriptors() {
         use std::os::fd::AsRawFd;
@@ -2169,6 +2170,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn www_chain_refused_for_other_providers_closes_the_fd() {
         use std::io::Read;
