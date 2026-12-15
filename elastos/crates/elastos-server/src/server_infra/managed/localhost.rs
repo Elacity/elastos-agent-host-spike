@@ -171,9 +171,8 @@ impl ManagedStartup {
             LocalhostProfile::CheckedHelper => "serve",
         };
         let prepared = self.prepare_guarded(role, addr)?;
+        let (roots, key) = prepared.recheck()?;
         let startup = Arc::new(prepared.startup);
-        let (marker, key) = startup.checked_marker(Some(&prepared.marker))?;
-        let roots = startup.verify_roots(marker)?;
         let (helper, helper_cid) = match expected {
             LocalhostProfile::NoHelper => (None, None),
             LocalhostProfile::CheckedHelper => {
