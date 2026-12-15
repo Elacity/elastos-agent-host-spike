@@ -1472,8 +1472,11 @@ library. Test keys come only from `fresh_signing_key()`.
 
 Three older shape tests count calls across the whole library, so they now
 count the binding's too, and still refuse a second copy: 003's
-`check_name_uses_the_single_naming_path` allows a third `encode_entries(`
-call, the one in `recipe_cid`, and checks that it is there; 011's
+`check_name_uses_the_single_naming_path` allows four `encode_entries(`
+calls — the encoder's definition, the seam's call, the one in `recipe_cid`,
+and slice 2's `cid_replacing`, which names the same entries with one path
+replaced by another using the same encoder — and checks that they are there;
+011's
 `record_paths_share_one_implementation` counts each JSON key once in each of
 the two payload builders, and one more call each of the shared digest, DID
 encoder and Ed25519 check, each in its one place; 007's export list gains the
