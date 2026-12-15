@@ -454,6 +454,7 @@ mod tests {
         BACKEND_REPORT_SCHEMA, RUN_EVENT_SCHEMA, RUN_OUTPUT_TEXT_SCHEMA,
     };
     use crate::journal::{deterministic_run_id, RunJournal, StoredRun};
+    #[cfg(unix)]
     use crate::test_support::FIXTURE_EVENT_TIMEOUT;
     use elastos_model_contract::{RUNTIME_ACCESS_BINDING_SCHEMA, RUNTIME_CREATE_BINDING_SCHEMA};
     use serde_json::{json, Value};
@@ -1751,9 +1752,10 @@ mod tests {
     }
 
     /// Sends one request while the test holds an upstream response stalled.
-    /// The stall lasts until the test releases it, so any response proves the
-    /// request did not wait on that upstream. The bound only turns such a hang
-    /// into a failure; it is not a latency budget, so load cannot fail it.
+    /// The hang guard fails a request that does not return. A return shows the
+    /// request avoided that stall only when the upstream runtime limit outlasts
+    /// the guard, or the stalled request is still active. The guard is not a
+    /// latency budget, so load cannot fail it.
     fn request_during_stall(
         provider: &ProviderCoordinatorHandle,
         envelope: ProviderEnvelope,
@@ -2431,7 +2433,12 @@ mod tests {
     fn stalled_artifact_status_does_not_block_unrelated_status_request() {
         let (stalled, release, stalled_started) = stalled_status_json_action();
         let server = start_server(vec![stalled]);
-        let offer = artifact_offer_with_cancel_timeout(&server.base_url, 1_000);
+        let mut offer = artifact_offer_with_cancel_timeout(&server.base_url, 1_000);
+        // The status worker's HTTP timeout is this limit. It stays above the
+        // hang guard so a blocked status call fails the guard before that
+        // timeout can answer with a still-running status.
+        offer.policy.runtime_ms_limit = 60_000;
+        assert!(Duration::from_millis(offer.policy.runtime_ms_limit) > FIXTURE_HANG_GUARD);
         let root = temp_root("artifact-status-prompt");
         let input = artifact_input("status");
         let binding = create_binding("request:artifact-status-prompt", &offer, &input);
@@ -2453,6 +2460,7 @@ mod tests {
             },
             "unrelated status request",
         );
+        assert!(server.request_active.load(Ordering::SeqCst));
         assert_eq!(status_response["status"], "ok");
         assert_eq!(
             status_response["data"]["provider"],
