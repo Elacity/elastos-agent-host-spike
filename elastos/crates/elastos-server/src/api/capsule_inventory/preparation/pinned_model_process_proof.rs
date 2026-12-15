@@ -127,7 +127,7 @@ fn catalog_proof_inputs_match_producer_fixtures() {
         assert_eq!(catalog_cancel_status(model), "cancelled");
         assert_eq!(
             catalog_engine_sha(model, "linux-amd64"),
-            "93e2300242ded0aadabe83686e5aad9a06a3cefe63e3b5095aa4949c125f3869"
+            "ecbf5ba9549ca52ef70aa44c40f4c22fe8e7b2f8df98d7fb0d8b16f7c4f128b1"
         );
     }
     assert_eq!(catalog_cancel_status(&SMOLLM2), "settlement_unknown");
