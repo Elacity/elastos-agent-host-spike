@@ -265,7 +265,11 @@ enum UnsignedCapsules {
     /// A source or CI Home with `dev_mode = true`.
     Allowed,
     /// Only capsules setup installed from the signed release of the Home at this data dir.
-    InstalledRelease(PathBuf),
+    InstalledRelease {
+        capsules: PathBuf,
+        // A managed Home can use a parent's capsule store. Its worker stays local.
+        home: PathBuf,
+    },
     /// Unsigned capsules are refused. The Home's data dir is known once
     /// admission is configured; a Runtime that was never configured has none.
     Refused(Option<PathBuf>),
@@ -414,6 +418,28 @@ pub(crate) enum Signer {
     UnsignedDev,
 }
 
+pub use elastos_common::worker_load::Loaded as LoadReceipt;
+
+// Only the admission path hands owned bytes to the worker.
+#[cfg(unix)]
+#[path = "worker_load_home.rs"]
+mod worker_load_home;
+#[cfg(not(unix))]
+mod worker_load_home {
+    pub(super) async fn load(_: super::PathBuf, _: Vec<u8>) -> anyhow::Result<super::LoadReceipt> {
+        anyhow::bail!("worker confinement unavailable")
+    }
+}
+
+#[cfg(all(
+    test,
+    not(elastos_unsupported_os_check),
+    any(target_os = "macos", target_os = "linux"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[path = "worker_load_installed_tests.rs"]
+mod worker_load_installed_tests;
+
 /// Whether a start waits for the activation to end.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LaunchMode {
@@ -422,6 +448,16 @@ enum LaunchMode {
     /// A component returns once its guest entered `run`, and stays in the
     /// registry until it ends. Other capsule types stay bounded.
     Detached,
+}
+
+enum Selection {
+    Start(LaunchMode),
+    LoadOnly,
+}
+
+enum Selected {
+    Started(Box<(CapsuleHandle, Signer)>),
+    Loaded(LoadReceipt),
 }
 
 /// One admitted agent's model identity and ceiling for one activation.
@@ -2877,9 +2913,10 @@ impl Runtime {
         }
         let trusted_key_count = check_verifier.trusted_key_count();
         let unsigned = match (installed, dev_mode) {
-            (Some(_), _) => UnsignedCapsules::InstalledRelease(
-                verified_parent.unwrap_or(data_dir).to_path_buf(),
-            ),
+            (Some(_), _) => UnsignedCapsules::InstalledRelease {
+                capsules: verified_parent.unwrap_or(data_dir).to_path_buf(),
+                home: data_dir.to_path_buf(),
+            },
             (None, true) => UnsignedCapsules::Allowed,
             (None, false) => UnsignedCapsules::Refused(Some(data_dir.to_path_buf())),
         };
@@ -2887,7 +2924,7 @@ impl Runtime {
             UnsignedCapsules::Allowed => tracing::warn!(
                 "Capsule signature verification running in dev_mode=true; unsigned local capsules are allowed"
             ),
-            UnsignedCapsules::InstalledRelease(_) => tracing::info!(
+            UnsignedCapsules::InstalledRelease { .. } => tracing::info!(
                 "Capsule signatures enforced for the installed release with {} trusted key(s); unsigned capsules only from the signed release{}",
                 trusted_key_count,
                 if dev_mode { " (config.toml dev_mode does not apply)" } else { "" }
@@ -4384,10 +4421,25 @@ impl Runtime {
         .await
     }
 
-    /// Load one local start. `admitted` is the walked manifest and entrypoint
-    /// when this start may hand the bridge a stored agent's id; nothing is read
-    /// again for them. A start with no record reads the folder and refuses an
-    /// agent's id.
+    /// Send this folder's checked component to one worker and wait for clean exit.
+    /// The worker holds the bytes only. This operation starts no guest.
+    pub async fn load_checked_component_only(&self, path: &Path) -> Result<LoadReceipt> {
+        let result = self
+            .select_component(
+                path,
+                Vec::new(),
+                (None, None, None),
+                None,
+                Selection::LoadOnly,
+                (|_| {}, |_| {}),
+            )
+            .await?;
+        match result {
+            Selected::Loaded(receipt) => Ok(receipt),
+            Selected::Started(_) => unreachable!("load only"),
+        }
+    }
+
     async fn run_signer(
         &self,
         path: &Path,
@@ -4400,6 +4452,38 @@ impl Runtime {
             impl FnOnce(&CheckedBundle) + Send,
         ),
     ) -> Result<(CapsuleHandle, Signer)> {
+        let result = self
+            .select_component(
+                path,
+                args,
+                launch,
+                admitted,
+                Selection::Start(mode),
+                walk_hooks,
+            )
+            .await?;
+        match result {
+            Selected::Started(start) => Ok(*start),
+            Selected::Loaded(_) => unreachable!("start"),
+        }
+    }
+
+    /// Load one local start. `admitted` is the walked manifest and entrypoint
+    /// when this start may hand the bridge a stored agent's id; nothing is read
+    /// again for them. A start with no record reads the folder and refuses an
+    /// agent's id.
+    async fn select_component(
+        &self,
+        path: &Path,
+        args: Vec<String>,
+        launch: (Option<BridgePrincipal>, Option<&str>, Option<String>),
+        admitted: Option<AdmittedComponentStart>,
+        selection: Selection,
+        walk_hooks: (
+            impl FnOnce(&Path) + Send,
+            impl FnOnce(&CheckedBundle) + Send,
+        ),
+    ) -> Result<Selected> {
         let (principal_id, grant_name, document_uri) = launch;
         let (before_folder_walk, after_folder_walk) = walk_hooks;
         let admitted_launch = admitted.is_some();
@@ -4576,7 +4660,7 @@ impl Runtime {
             && manifest.agent.is_none()
             && matches!(
                 *self.unsigned_capsules.read().await,
-                UnsignedCapsules::InstalledRelease(_)
+                UnsignedCapsules::InstalledRelease { .. }
             ) {
             Signer::InstalledRelease
         } else {
@@ -4689,6 +4773,36 @@ impl Runtime {
             ));
         }
 
+        let mode = match selection {
+            Selection::Start(mode) => mode,
+            Selection::LoadOnly => {
+                if signer == Signer::UnsignedDev || dev_unsigned {
+                    return Err(ElastosError::InvalidManifest(
+                        "worker requires checked admission".into(),
+                    ));
+                }
+                let bytes = admitted_bytes.ok_or_else(|| {
+                    ElastosError::InvalidManifest(crate::agent_admission::NOT_A_COMPONENT.into())
+                })?;
+                let home = match &*self.unsigned_capsules.read().await {
+                    UnsignedCapsules::InstalledRelease { capsules, home }
+                        if folder_data_dir.as_ref() == Some(capsules) =>
+                    {
+                        home.clone()
+                    }
+                    _ => {
+                        return Err(ElastosError::Compute(
+                            "worker requires an installed Home".into(),
+                        ))
+                    }
+                };
+                return worker_load_home::load(home, bytes)
+                    .await
+                    .map(Selected::Loaded)
+                    .map_err(|err| ElastosError::Compute(err.to_string()));
+            }
+        };
+
         // Find a compute provider that supports this capsule type
         let provider = self.get_provider_for_manifest(&manifest).ok_or_else(|| {
             if manifest.is_component_capsule() {
@@ -4744,7 +4858,7 @@ impl Runtime {
         )
         .await?;
 
-        Ok((handle, signer))
+        Ok(Selected::Started(Box::new((handle, signer))))
     }
 
     /// The dev-only component load: no CID, no closure, maybe no signature.
@@ -4783,7 +4897,7 @@ impl Runtime {
             let admission = self.unsigned_capsules.read().await;
             match &*admission {
                 UnsignedCapsules::Allowed => return Ok(None),
-                UnsignedCapsules::InstalledRelease(dir) => Some(dir.clone()),
+                UnsignedCapsules::InstalledRelease { capsules, .. } => Some(capsules.clone()),
                 UnsignedCapsules::Refused(dir) => dir.clone(),
             }
         };
@@ -6195,7 +6309,7 @@ impl Runtime {
         let data_dir = {
             let unsigned = self.unsigned_capsules.read().await;
             match &*unsigned {
-                UnsignedCapsules::InstalledRelease(dir) => Some(dir.clone()),
+                UnsignedCapsules::InstalledRelease { capsules, .. } => Some(capsules.clone()),
                 _ => None,
             }
         };
@@ -6243,13 +6357,13 @@ impl Runtime {
                 // An agent is named by the key that signed it. The installed
                 // release has no signer DID yet (rong-ruling-a5-measure-1945 Q3,
                 // gated), so an agent declared there is refused, failing closed.
-                UnsignedCapsules::InstalledRelease(_) if manifest.agent.is_some() => {
+                UnsignedCapsules::InstalledRelease { .. } if manifest.agent.is_some() => {
                     Err(ElastosError::InvalidManifest(format!(
                         "Capsule '{}' declares an agent but no trusted key signed it",
                         manifest.name
                     )))
                 }
-                UnsignedCapsules::InstalledRelease(data_dir) => {
+                UnsignedCapsules::InstalledRelease { capsules: data_dir, .. } => {
                     crate::setup::verify_installed_release_capsule(data_dir, &manifest.name, path)
                         .map_err(|e| {
                             ElastosError::InvalidManifest(format!(
@@ -6335,7 +6449,7 @@ impl Runtime {
         };
         if matches!(
             &*self.unsigned_capsules.read().await,
-            UnsignedCapsules::InstalledRelease(_)
+            UnsignedCapsules::InstalledRelease { .. }
         ) && !pinned_keys.contains(&key)
         {
             return Err(ElastosError::InvalidManifest(

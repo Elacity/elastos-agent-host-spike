@@ -113,6 +113,20 @@ const shellPublish = readFileSync(resolve(root, "scripts/publish-release.sh"), "
 const rustPublish = readFileSync(resolve(root, "elastos/crates/elastos-server/src/publish.rs"), "utf8");
 const publish = parsePublishData(shellPublish, rustPublish);
 
+test("Home ships the key-free worker for local load only", () => {
+  const name = "elastos-component-worker";
+  const resource = "localhost://worker/*";
+  const worker = manifests[name];
+  assert(components.profiles.home.components.includes(name));
+  assert.equal(components.external[name].provider_runtime.provides, resource);
+  assert.equal(worker.provides, resource);
+  assert.deepEqual(worker.authority.rights ?? [], []);
+  assert.deepEqual(worker.authority.engine_rights ?? [], []);
+  assert.deepEqual(worker.authority.audit_events, ["worker.load"]);
+  assert.deepEqual(worker.authority.capabilities, [{ resource, actions: ["write"], operations: ["load"] }]);
+  assert.deepEqual(worker.interfaces.map(({ id, methods }) => [id, methods.map(m => m.id)]), [["worker.load", ["load"]]]);
+});
+
 for (const [name, mutate, message] of [
   ["missing shell default capsule", (_components, lists) => lists.shellDefault = lists.shellDefault.filter((name) => name !== "home-gui"), /shellDefault: published capsules/],
   ["missing Rust Home capsule", (_components, lists) => lists.rustHome = lists.rustHome.filter((name) => name !== "people"), /rustHome: published capsules/],

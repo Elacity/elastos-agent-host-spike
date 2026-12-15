@@ -151,6 +151,8 @@ pub mod update;
 pub mod update_controller;
 #[cfg(unix)]
 pub mod vm_provider;
+#[cfg(unix)]
+mod worker_resident;
 
 pub mod provider_claims;
 

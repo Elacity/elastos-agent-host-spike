@@ -8934,6 +8934,10 @@ pub(crate) mod tests {
             ),
             ("custody-provider".to_string(), "custody".to_string()),
             ("did-provider".to_string(), "elastos://did/*".to_string()),
+            (
+                "elastos-component-worker".to_string(),
+                "localhost://worker/*".to_string(),
+            ),
             ("exit-provider".to_string(), "elastos://exit/*".to_string()),
             ("ipfs-provider".to_string(), "elastos://ipfs/*".to_string()),
             (
@@ -9070,6 +9074,7 @@ pub(crate) mod tests {
             "chain-provider",
             "content-block-graph-provider",
             "did-provider",
+            "elastos-component-worker",
             "exit-provider",
             "ipfs-provider",
             "model-provider",

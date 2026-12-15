@@ -1620,6 +1620,10 @@ fi
 source_home_binary_manifest_path() {
     local name="$1"
     local candidate
+    if [[ "$name" == elastos-component-worker ]]; then
+        printf '%s\n' "${ROOT}/elastos/crates/elastos-component-worker/Cargo.toml"
+        return 0
+    fi
     for candidate in \
         "${ROOT}/capsules/${name}/Cargo.toml" \
         "${ROOT}/elastos/capsules/${name}/Cargo.toml" \

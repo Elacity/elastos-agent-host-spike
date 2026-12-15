@@ -220,6 +220,41 @@
         }
       }
     },
+    "elastos-component-worker": {
+      "install_path": "bin/elastos-component-worker",
+      "description": "Key-free worker for components checked by Home",
+      "provider_runtime": {
+        "role": "provider",
+        "substrate": "native",
+        "runtime_abi": "elastos.provider-stdio/v1",
+        "execution": "native-provider",
+        "provides": "localhost://worker/*",
+        "runtime_only": false
+      },
+      "platforms": {
+        "linux-amd64": {
+          "cid": "",
+          "checksum": "",
+          "size": 0,
+          "release_path": "elastos-component-worker-linux-amd64",
+          "install_path": "bin/elastos-component-worker"
+        },
+        "linux-arm64": {
+          "cid": "",
+          "checksum": "",
+          "size": 0,
+          "release_path": "elastos-component-worker-linux-arm64",
+          "install_path": "bin/elastos-component-worker"
+        },
+        "darwin-arm64": {
+          "cid": "",
+          "checksum": "",
+          "size": 0,
+          "release_path": "elastos-component-worker-darwin-arm64",
+          "install_path": "bin/elastos-component-worker"
+        }
+      }
+    },
     "did-provider": {
       "install_path": "bin/did-provider",
       "description": "Host DID provider binary required for managed chat identity",
@@ -1562,6 +1597,7 @@
       "components": [
         "shell",
         "localhost-provider",
+        "elastos-component-worker",
         "did-provider",
         "chain-provider",
         "net-provider",

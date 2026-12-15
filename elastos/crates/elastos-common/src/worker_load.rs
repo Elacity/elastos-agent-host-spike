@@ -446,8 +446,22 @@ pub struct HomeRun {
     next: Option<u64>,
 }
 
+/// A buffered Stop authorizes a stop reply only after the pipe write succeeds.
+pub struct PendingStop<'a>(&'a mut HomeRun);
+
+impl PendingStop<'_> {
+    pub fn sent(self) {
+        self.0.stop_seq = None;
+    }
+}
+
 impl HomeRun {
     pub fn write_stop(&mut self, output: &mut impl Write) -> Result<(), WireError> {
+        self.prepare_stop(output)?.sent();
+        Ok(())
+    }
+
+    pub fn prepare_stop(&mut self, output: &mut impl Write) -> Result<PendingStop<'_>, WireError> {
         let seq = self.stop_seq.ok_or(WireError::Field("stop"))?;
         // A failed write leaves the next reply in place so Home can drain it.
         if self.next.is_none() {
@@ -455,8 +469,7 @@ impl HomeRun {
         }
         let stop = self.loaded.control("stop", seq);
         write_frame(output, &serde_json::to_vec(&stop)?)?;
-        self.stop_seq = None;
-        Ok(())
+        Ok(PendingStop(self))
     }
 
     /// A malformed reply closes the exchange just as a terminal reply does.

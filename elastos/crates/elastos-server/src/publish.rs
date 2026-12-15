@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const HOME_PUBLISH_CAPSULES: &[&str] = &[
     "shell",
     "localhost-provider",
+    "elastos-component-worker",
     "did-provider",
     "chain-provider",
     "net-provider",
@@ -1152,6 +1153,7 @@ fn publish_profile_capsules(profile: &str, available: &[String]) -> anyhow::Resu
             "chain-provider".to_string(),
             "content-block-graph-provider".to_string(),
             "did-provider".to_string(),
+            "elastos-component-worker".to_string(),
             "exit-provider".to_string(),
             "ipfs-provider".to_string(),
             "net-provider".to_string(),
@@ -2402,6 +2404,7 @@ mod tests {
 
         assert!(selected.contains(&"chain-provider".to_string()));
         assert!(selected.contains(&"content-block-graph-provider".to_string()));
+        assert!(selected.contains(&"elastos-component-worker".to_string()));
         assert!(selected.contains(&"net-provider".to_string()));
         assert!(selected.contains(&"exit-provider".to_string()));
         assert!(selected.contains(&"wallet-provider".to_string()));

@@ -1359,6 +1359,9 @@ class ReleasePolicyTests(unittest.TestCase):
                         self.assertEqual({Path(command[1]).name for command in builds[1:]}, expected)
                         self.assertEqual(len(builds), len(expected) + 1)
                         for command in builds[1:]:
+                            # A metadata-only capsule can have the same name as its Rust crate.
+                            manifest = Path(command[1]) / "Cargo.toml"
+                            self.assertTrue(manifest.is_file(), manifest)
                             self.assertEqual(command[2], [mode, "--locked", "--release", "--target", target])
 
     def test_musl_check_linux_compiles_inside_the_test_elastos_memory_cap(self):

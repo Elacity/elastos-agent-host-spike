@@ -1,0 +1,196 @@
+//! The owner of an admitted channel orders Stop, guest events and reap.
+use anyhow::{bail, ensure, Context, Result};
+use elastos_common::worker_load::{body_length, Event, Loaded, Outcome, MAX_CHUNK_BYTES};
+use elastos_common::{CapsuleManifest, ELASTOS_BUS_V2_CONTRACT};
+use elastos_compute::providers::{STOPPED_BEFORE_RUN, STOPPED_DURING_START};
+use std::time::Duration;
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    sync::{oneshot, watch},
+    time::{sleep_until, timeout_at, Instant},
+};
+
+pub(crate) struct Resident {
+    pub manifest: CapsuleManifest,
+    pub ready: oneshot::Sender<()>,
+    pub stop: oneshot::Receiver<Instant>,
+    #[cfg(test)]
+    pub mode: TestStop,
+}
+
+/// Keep an engine limit distinguishable from a trap when startup fails.
+#[derive(Debug)]
+pub(crate) struct StartFailure(pub Outcome);
+
+impl std::fmt::Display for StartFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "worker ended before GuestReady: {:?}", self.0)
+    }
+}
+
+impl std::error::Error for StartFailure {}
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TestStop {
+    Cooperate,
+    LoseWorker,
+    Stall,
+}
+
+const SECOND: Duration = Duration::from_secs(1);
+async fn send(io: &mut (impl AsyncWrite + Unpin), frame: &[u8], end: Instant) -> Result<()> {
+    let until = end.min(Instant::now() + 5 * SECOND);
+    timeout_at(until, async {
+        io.write_all(frame).await?;
+        io.flush().await
+    })
+    .await??;
+    ensure!(Instant::now() < until, "late worker write");
+    Ok(())
+}
+
+pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
+    io: &mut T,
+    signal_kill: impl Fn(&mut T),
+    exit: &mut watch::Receiver<Option<i32>>,
+    loaded: Loaded,
+    mut request: Resident,
+) -> Result<Outcome> {
+    let v2 = request.manifest.bus_contract.as_deref() == Some(ELASTOS_BUS_V2_CONTRACT);
+    let cancelled = if v2 {
+        STOPPED_DURING_START
+    } else {
+        STOPPED_BEFORE_RUN
+    };
+    let start = Instant::now() + 30 * SECOND;
+    let mut frame = Vec::new();
+    let chunks = loaded.total.div_ceil(MAX_CHUNK_BYTES as u64);
+    let mut run = loaded.write_run(&mut frame, chunks, &request.manifest)?;
+    tokio::select! {
+        biased;
+        _ = &mut request.stop => bail!(cancelled),
+        result = send(io, &frame, start) => result?,
+    }
+    let mut ready = Some(request.ready);
+    let (mut deadline, mut force) = (Some(start), None);
+    let (mut status, mut eof, mut ended) = (None, false, None);
+    let mut controlled = false;
+
+    // read() is cancellation safe. Keep the cursor and the first-byte timer
+    // outside select so neither a Stop nor a wait word restarts a record.
+    let mut buf = vec![0; 4];
+    let (mut header, mut pos, mut partial) = (true, 0, None);
+    while !eof || status.is_none() {
+        let exited = status.is_some();
+        let terminal = ended.is_some() || exited || eof;
+        let limit = deadline.into_iter().chain(partial).min();
+        // A frame deadline can coincide with grace. Signal first on a tie,
+        // without extending the deadline for confirmation.
+        let grace = force.filter(|_| !terminal);
+        let wake = limit.into_iter().chain(grace).min();
+        if wake.is_some_and(|t| Instant::now() >= t) {
+            ensure!(wake == grace, "worker timeout");
+            // Closing stdin here would race SIGKILL with the worker's EOF exit.
+            signal_kill(io);
+            let end = deadline.unwrap();
+            let word = (*timeout_at(end, exit.wait_for(Option::is_some)).await??)
+                .context("missing worker status")?;
+            ensure!(
+                Instant::now() < end
+                    && libc::WIFSIGNALED(word)
+                    && libc::WTERMSIG(word) == libc::SIGKILL,
+                "unconfirmed worker stop"
+            );
+            ensure!(partial.is_none(), "incomplete worker event");
+            ensure!(ready.is_none(), cancelled);
+            return Ok(if v2 {
+                Outcome::StopDeadline
+            } else {
+                Outcome::Stopped
+            });
+        }
+        tokio::select! {
+            biased;
+            _ = sleep_until(wake.unwrap_or(start)), if wake.is_some() => continue,
+            word = async { exit.wait_for(Option::is_some).await.map(|s| *s) }, if !exited => {
+                status = word?;
+            }
+            n = io.read(&mut buf[pos..]), if !eof => {
+                let n = n?;
+                if n == 0 {
+                    eof = true;
+                    let drain = Instant::now() + 2 * SECOND;
+                    deadline = Some(limit.unwrap_or(drain).min(drain));
+                    continue;
+                }
+                ensure!(ended.is_none(), "output after Ended");
+                partial.get_or_insert_with(|| Instant::now() + 5 * SECOND);
+                pos += n;
+                ensure!(!header || buf[0] == 0, "invalid worker length");
+                if pos < buf.len() { continue; }
+                pos = 0;
+                header = !header;
+                if !header {
+                    buf = vec![0; body_length(buf.try_into().unwrap())?];
+                    continue;
+                }
+                partial = None;
+                let event = run.receive(&buf)?;
+                buf.resize(4, 0);
+                match event {
+                    Event::GuestReady => {
+                        // The worker decides whether Ready won. Keep any Stop or drain deadline.
+                        if !terminal && !controlled { deadline = None; }
+                        let notify = ready.take().context("duplicate GuestReady")?;
+                        ensure!(notify.send(()).is_ok(), "start caller left");
+                    }
+                    Event::Ended(result) => ended = Some(result),
+                }
+            }
+            stop = &mut request.stop, if !terminal && !controlled => {
+                controlled = true;
+                #[cfg(test)]
+                if request.mode == TestStop::LoseWorker {
+                    signal_kill(io);
+                    deadline = Some(Instant::now() + 2 * SECOND);
+                    continue;
+                }
+                let at = stop.unwrap_or_else(|_| Instant::now());
+                let end = (at + 2 * SECOND).min(limit.unwrap_or(at + 2 * SECOND));
+                deadline = Some(end);
+                let grace = at + SECOND;
+                let until = grace.min(end);
+                frame.clear();
+                let pending = run.prepare_stop(&mut frame)?;
+                #[cfg(test)]
+                if request.mode == TestStop::Stall {
+                    // The installed worker waits for the last byte past the grace period.
+                    frame.pop();
+                }
+                match send(io, &frame, until).await {
+                    Ok(()) => {
+                        pending.sent();
+                        force = Some(grace);
+                    }
+                    Err(err) if err.downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe) => {
+                        // The worker may have finished first. Drain its own outcome
+                        // within grace, without treating an unwritten Stop as sent.
+                        deadline = Some(until);
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        if !terminal && (status.is_some() || ended.is_some()) {
+            let drain = Instant::now() + 2 * SECOND;
+            deadline = Some(deadline.unwrap_or(drain).min(drain));
+        }
+    }
+    ensure!(status == Some(0), "abnormal worker exit");
+    ensure!(ready.is_none() || force.is_none(), cancelled);
+    let outcome = ended.context("unexpected worker EOF")?;
+    ensure!(ready.is_none(), StartFailure(outcome));
+    Ok(outcome)
+}

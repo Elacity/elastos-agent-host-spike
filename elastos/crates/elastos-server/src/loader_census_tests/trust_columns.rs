@@ -74,6 +74,17 @@ fn managed_runtime_trust_root() -> &'static str {
 fn columns() -> Vec<TrustColumn> {
     let mut listed = vec![
         TrustColumn {
+            file: "elastos-server/src/worker_load_home.rs",
+            function: "spawn",
+            call: "ProviderBridge::spawn",
+            class: "n/a",
+            checks: "admitted rights+bound executable+OS confinement",
+            trust_root: "release-signature",
+            verified_when: "at-every-start",
+            evidence: "setup::installed_launch_release_pins(&home)".into(),
+            os_path: "",
+        },
+        TrustColumn {
             file: "elastos-server/src/provider_install.rs",
             function: "start_approved_provider_bundle_within",
             call: concat!("ProviderBridge::spawn", "_confined"),
@@ -772,7 +783,7 @@ fn columns() -> Vec<TrustColumn> {
         },
         TrustColumn {
             file: "elastos-server/src/runtime.rs",
-            function: "run_signer",
+            function: "select_component",
             call: "component.load_admitted",
             class: "n/a",
             checks: "CID+DID+closure",
@@ -783,7 +794,7 @@ fn columns() -> Vec<TrustColumn> {
         },
         TrustColumn {
             file: "elastos-server/src/runtime.rs",
-            function: "run_signer",
+            function: "select_component",
             call: "provider.load",
             class: "n/a",
             checks: "none",
@@ -2354,14 +2365,15 @@ fn trust_column_counts_and_chokepoint_queue() {
     // The two VM rows stay class n/a, so the gate queue is unchanged.
     // #1819 moves PublicationProvider::start's command and spawn rows from
     // other/none/never to release-component/release-signature/at-every-start
-    // on both operating systems. Length stays 139. other, none, never, and
+    // on both operating systems. The counts for other, none, never, and
     // to_gate each drop by two. release-component, release-signature, and
     // at-every-start each gain two.
+    // CORE-3 slice 2d adds worker_load_home.rs::spawn, bringing the total to 140.
     assert_eq!(roots.get("caller-pinned-checksum"), Some(&2));
-    assert_eq!(columns.len(), 139);
+    assert_eq!(columns.len(), 140);
     assert_eq!(roots.get("fixed-os-tool"), Some(&6));
     assert_eq!(times.get("fixed-absolute-path"), Some(&6));
-    assert_eq!(classes.get("n/a"), Some(&66));
+    assert_eq!(classes.get("n/a"), Some(&67));
     assert_eq!(classes.get("os-tool"), Some(&9));
     assert_eq!(classes.get("other"), Some(&38));
     assert_eq!(classes.get("own-binary"), Some(&5));
@@ -2376,12 +2388,12 @@ fn trust_column_counts_and_chokepoint_queue() {
     #[cfg(not(windows))]
     {
         assert_eq!(roots.get("none"), Some(&34));
-        assert_eq!(roots.get("release-signature"), Some(&51));
+        assert_eq!(roots.get("release-signature"), Some(&52));
     }
     #[cfg(windows)]
     {
         assert_eq!(roots.get("none"), Some(&44));
-        assert_eq!(roots.get("release-signature"), Some(&41));
+        assert_eq!(roots.get("release-signature"), Some(&42));
     }
     assert_eq!(
         roots.get("release-signature or source Home dev-pinned image"),
@@ -2395,10 +2407,10 @@ fn trust_column_counts_and_chokepoint_queue() {
     );
     assert_eq!(roots.get("running-runtime-sha256"), None);
     #[cfg(not(windows))]
-    assert_eq!(times.get("at-every-start"), Some(&79));
+    assert_eq!(times.get("at-every-start"), Some(&80));
     #[cfg(windows)]
     {
-        assert_eq!(times.get("at-every-start"), Some(&69));
+        assert_eq!(times.get("at-every-start"), Some(&70));
         assert_eq!(times.get(own_command_verified_when()), Some(&3));
         assert_eq!(times.get(managed_runtime_verified_when()), Some(&2));
         assert_eq!(times.get(update_runtime_verified_when()), Some(&5));

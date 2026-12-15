@@ -321,4 +321,7 @@
 # real fence. Measured 18208 -> 18230 with python3 scripts/core-size.py.
 # +1: CORE-3 slice 2b gates WorkerChannel::close_stdout on tests or test-hooks.
 # The counter includes feature gates. Measured 18230 -> 18231 with python3 scripts/core-size.py.
-18231
+# +14: CORE-3 test hooks record worker transfers and signal loss through the owned fork.
+# +6: CORE-3 sends Stop escalation through the owned fork and records transfers across the blocking pool.
+# #2174 adds 20 lines for worker transfers and Stop escalation. python3 scripts/core-size.py measured 18231 + 14 + 6 = 18251.
+18251
