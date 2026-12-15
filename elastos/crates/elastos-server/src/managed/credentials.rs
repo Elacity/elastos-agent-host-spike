@@ -79,14 +79,14 @@ impl Client {
     }
 
     async fn request(&self, query: Query) -> Result<Reply> {
-        let client = self.clone();
+        let mut slot = self.stream.clone().lock_owned().await;
+        let (home, runtime) = (self.home, self.runtime);
         tokio::task::spawn_blocking(move || {
-            let mut slot = client.stream.blocking_lock();
             // Retire the channel if a frame is lost or the response is unexpected.
             let mut stream = slot.take().context("credential channel closed")?;
-            send(&mut stream, (client.home, &query))?;
+            send(&mut stream, (home, &query))?;
             let (sender, reply): (Peer, Reply) = receive(&mut stream, 4 << 20)?;
-            ensure!(sender == client.runtime, "wrong credential response");
+            ensure!(sender == runtime, "wrong credential response");
             ensure!(
                 matches!(
                     (&query, &reply),

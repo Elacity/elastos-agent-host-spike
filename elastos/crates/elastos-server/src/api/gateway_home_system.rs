@@ -3956,22 +3956,19 @@ impl ServicePermit<'_> {
     pub fn execute(self, call: ServiceCall) -> anyhow::Result<()> {
         use anyhow::ensure;
         use ServiceIntent::*;
-        crate::managed::Peer::check_pair(self.runtime, self.home)?;
-        ensure!(
-            call.home == self.home && call.intent == self.expected,
-            "unexpected Services action"
-        );
-        let root = self.root;
-        let service = self
+        let admitted = self.admit(&call)?;
+        let root = admitted.root;
+        let service = admitted
             .collaboration
             .discovery_service
             .as_ref()
             .context("Services offline")?;
-        verify_service_identity(root, self.identity)?;
-        let grant = crate::auth::load_active_session_grant(root, self.session_id, now_ts())?;
+        verify_service_identity(root, admitted.identity)?;
+        let grant = crate::auth::load_active_session_grant(root, admitted.session_id, now_ts())?;
         // Inbox and Services run as projections of Home.
         ensure!(
-            grant.grant_id == self.grant_id && grant.apps.iter().any(|id| id == HOME_CAPSULE_ID),
+            grant.grant_id == admitted.grant_id
+                && grant.apps.iter().any(|id| id == HOME_CAPSULE_ID),
             "Services grant mismatch"
         );
         let principal =
@@ -3989,6 +3986,8 @@ impl ServicePermit<'_> {
                 revision,
             } => {
                 ensure!(request_id.trim() == request_id, "invalid Services request");
+                // Until managed step-up lands in S21–S24, approval requires
+                // a passkey binding. A wallet session can still deny access.
                 ensure!(
                     !approve || principal.proof_binding.passkey.is_some(),
                     "Services approval requires a passkey"
@@ -3996,21 +3995,26 @@ impl ServicePermit<'_> {
                 let recorded = home_services_record_access_decision(
                     root,
                     &context,
-                    Some(self.registry),
+                    Some(admitted.registry),
                     Some(service),
                     &request_id,
                     if approve { "approved" } else { "denied" },
-                    Some((self.identity, revision)),
+                    Some((admitted.identity, revision)),
                 )?;
                 // A saved denial takes effect even when the peer is offline.
                 if !approve {
-                    tokio::runtime::Handle::current().block_on(
+                    let grant_id = super::model_grant_id(&request_id);
+                    if let Err(err) = tokio::runtime::Handle::current().block_on(
                         super::gateway_model_service::cancel_grant_runs(
-                            self.registry.clone(),
+                            admitted.registry.clone(),
                             root,
-                            &super::model_grant_id(&request_id),
+                            &grant_id,
                         ),
-                    )?;
+                    ) {
+                        tracing::warn!(
+                            "revoked model grant {grant_id}: cancel sweep failed: {err}"
+                        );
+                    }
                 }
                 return recorded.delivery;
             }
@@ -4056,9 +4060,9 @@ impl ServicePermit<'_> {
                     &context,
                     Some(service),
                     &runtime,
-                    self.registry,
+                    admitted.registry,
                     &pending,
-                    Some(self.identity),
+                    Some(admitted.identity),
                 )?;
 
                 let _guard = lock
@@ -4097,7 +4101,7 @@ impl ServicePermit<'_> {
             context,
             Some(service.clone()),
             req,
-            Some(self.identity),
+            Some(admitted.identity),
         );
         update()?;
         Ok(())
@@ -12341,12 +12345,10 @@ mod service_signing_tests {
         tests::durable_profile_identity, CollaborationDiscoveryService,
     };
     use crate::managed::{
-        Peer, Role, StartupResult, DENY_SERVICE_KEY, RESTORE_SERVICE, SERVICE_OPENS,
+        AdmittedIdentity, Peer, Role, StartupResult, DENY_SERVICE_KEY, SERVICE_OPENS,
     };
     use elastos_runtime::provider::{Provider, ProviderError, ResourceRequest, ResourceResponse};
     use serde_json::{json, Value};
-    use std::io::{Read, Write};
-    use std::os::unix::net::UnixStream;
     use std::path::Path;
 
     type ProviderProbe = Box<dyn Fn(&str) + Send>;
@@ -12591,41 +12593,6 @@ mod service_signing_tests {
         .unwrap()
     }
 
-    impl Fixture {
-        fn permit<'a>(&'a self, root: &'a Path, expected: ServiceIntent) -> ServicePermit<'a> {
-            ServicePermit {
-                runtime: RUNTIME,
-                home: HOME,
-                identity: &self.identity,
-                root,
-                collaboration: &self.collaboration,
-                registry: &self.registry,
-                session_id: &self.grant.session_id,
-                grant_id: &self.grant.grant_id,
-                expected,
-            }
-        }
-
-        fn decision(&self, root: &Path, id: &str, approve: bool) -> ServiceIntent {
-            ServiceIntent::Decision {
-                request_id: id.into(),
-                approve,
-                revision: home_services_requests_state(root, &self.context)
-                    .unwrap()
-                    .requests[id]
-                    .updated_at,
-            }
-        }
-    }
-
-    fn execute(permit: ServicePermit<'_>) -> anyhow::Result<()> {
-        let call = ServiceCall {
-            home: HOME,
-            intent: permit.expected.clone(),
-        };
-        permit.execute(call)
-    }
-
     fn with_fixture(test: impl FnOnce(&Path, &mut Fixture)) {
         let executor = tokio::runtime::Runtime::new().unwrap();
         let _guard = executor.enter();
@@ -12634,55 +12601,15 @@ mod service_signing_tests {
         test(root, &mut executor.block_on(prepare(root)));
     }
 
-    fn legacy(root: &Path, f: &Fixture, kind: &str) -> anyhow::Result<()> {
-        let ctx = &f.context;
-        let discovery = Some(&f.service);
-        match kind {
-            "approved" | "denied" => {
-                home_services_mark_access_request(
-                    root,
-                    ctx,
-                    Some(&f.registry),
-                    discovery,
-                    "access",
-                    kind,
-                )?;
-            }
-            "model_offer_catalog" => {
-                let runtime = services_attach_peer_runtime_blocking(root, discovery)?;
-                home_services_send_model_catalog_response(
-                    root,
-                    ctx,
-                    discovery,
-                    &runtime,
-                    &f.registry,
-                    &f.catalog,
-                    None,
-                )?;
-            }
-            _ => {
-                let mut services = home_state(root).services;
-                apply_services_peer_authority(root, ctx, discovery, &mut services)?;
-                let catalog = kind == "model_offer_catalog_request";
-                let service = if catalog {
-                    MODEL_SERVICE_KIND
-                } else {
-                    HOME_REMOTE_EXIT_SERVICE_KIND
-                };
-                let id = home_services_contact_offer_id(&f.contact, service);
-                let offer = services
-                    .remote_offers
-                    .iter()
-                    .find(|o| o.offer_id == id)
-                    .unwrap();
-                if catalog {
-                    home_services_request_model_catalog(root, ctx, discovery, offer, None)?;
-                } else {
-                    home_services_send_access_request(root, ctx, discovery, offer, None, None)?;
-                }
-            }
-        }
-        Ok(())
+    fn source_approval(root: &Path, f: &Fixture) -> anyhow::Result<()> {
+        approve_home_service_access_request(
+            root,
+            &f.context,
+            Some(&f.registry),
+            Some(&f.service),
+            "access",
+        )
+        .map(drop)
     }
 
     fn check(root: &Path, f: &Fixture, kind: &str, result: anyhow::Result<()>) {
@@ -12752,6 +12679,125 @@ mod service_signing_tests {
         ..RUNTIME
     };
 
+    // The parent binds approval_under_test to source_approval. The same
+    // thread-local fault leaves all preparation and Runtime key reads intact.
+    #[test]
+    fn service_approval_without_home_signer() {
+        with_fixture(|root, f| {
+            SERVICE_OPENS.set(0);
+            DENY_SERVICE_KEY.set(true);
+            let result = approval_under_test(root, f);
+            DENY_SERVICE_KEY.set(false);
+            check(root, f, "approved", result);
+            assert_eq!(SERVICE_OPENS.get(), 0);
+        });
+    }
+
+    use crate::managed::services::{ServiceContext, ServiceHandoff};
+    use crate::managed::RESTORE_SERVICE;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    fn approval_under_test(root: &Path, f: &Fixture) -> anyhow::Result<()> {
+        let runtime = tokio::runtime::Handle::current();
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let _guard = runtime.enter();
+                    execute(f.permit(root, f.decision(root, "access", true)))
+                })
+                .join()
+                .unwrap()
+        })
+    }
+
+    impl Fixture {
+        fn service_context<'a>(&'a self, root: &'a Path) -> ServiceContext<'a> {
+            ServiceContext {
+                runtime: RUNTIME,
+                home: HOME,
+                identity: &self.identity,
+                root,
+                collaboration: &self.collaboration,
+                registry: &self.registry,
+                session_id: &self.grant.session_id,
+                grant_id: &self.grant.grant_id,
+            }
+        }
+
+        fn permit<'a>(&'a self, root: &'a Path, expected: ServiceIntent) -> ServicePermit<'a> {
+            ServiceHandoff::fixture(self.service_context(root)).permit(expected)
+        }
+
+        fn decision(&self, root: &Path, id: &str, approve: bool) -> ServiceIntent {
+            ServiceIntent::Decision {
+                request_id: id.into(),
+                approve,
+                revision: home_services_requests_state(root, &self.context)
+                    .unwrap()
+                    .requests[id]
+                    .updated_at,
+            }
+        }
+    }
+
+    fn execute(permit: ServicePermit<'_>) -> anyhow::Result<()> {
+        let call = permit.fixture_call();
+        permit.execute(call)
+    }
+
+    fn legacy(root: &Path, f: &Fixture, kind: &str) -> anyhow::Result<()> {
+        let ctx = &f.context;
+        let discovery = Some(&f.service);
+        match kind {
+            "approved" => source_approval(root, f)?,
+            "denied" => {
+                home_services_mark_access_request(
+                    root,
+                    ctx,
+                    Some(&f.registry),
+                    discovery,
+                    "access",
+                    kind,
+                )?;
+            }
+            "model_offer_catalog" => {
+                let runtime = services_attach_peer_runtime_blocking(root, discovery)?;
+                home_services_send_model_catalog_response(
+                    root,
+                    ctx,
+                    discovery,
+                    &runtime,
+                    &f.registry,
+                    &f.catalog,
+                    None,
+                )?;
+            }
+            _ => {
+                let mut services = home_state(root).services;
+                apply_services_peer_authority(root, ctx, discovery, &mut services)?;
+                let catalog = kind == "model_offer_catalog_request";
+                let service = if catalog {
+                    MODEL_SERVICE_KIND
+                } else {
+                    HOME_REMOTE_EXIT_SERVICE_KIND
+                };
+                let id = home_services_contact_offer_id(&f.contact, service);
+                let offer = services
+                    .remote_offers
+                    .iter()
+                    .find(|o| o.offer_id == id)
+                    .unwrap();
+                if catalog {
+                    home_services_request_model_catalog(root, ctx, discovery, offer, None)?;
+                } else {
+                    home_services_send_access_request(root, ctx, discovery, offer, None, None)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn intent(kind: &str, contact: &str, remote: &str, revision: u64) -> ServiceIntent {
         match kind {
             "approved" | "denied" => ServiceIntent::Decision {
@@ -12818,7 +12864,7 @@ mod service_signing_tests {
         send(&stream, &(std::process::id(), SERVICE_OPENS.get()));
     }
 
-    fn managed(root: &Path, f: &Fixture, kind: &str) {
+    fn managed(root: &Path, f: &Fixture, kind: &str, restore: Option<&str>) {
         use std::os::fd::OwnedFd;
         use std::process::{Command, Stdio};
         let home = tempfile::tempdir().unwrap();
@@ -12881,12 +12927,12 @@ mod service_signing_tests {
             assert!(permit().execute(wrong).is_err());
         }
         assert!(f.bus.sent.lock().unwrap().is_empty());
-        let restore = std::env::var("ELASTOS_TEST_RESTORE_HOME_SERVICE").ok();
+        let restore_case = restore == Some(kind);
         let socket = stream.try_clone().unwrap();
         let restored = std::rc::Rc::new(std::cell::Cell::new(false));
         let attempted = restored.clone();
         RESTORE_SERVICE.replace(Some(Box::new(move |payload| {
-            if restore.as_deref() != payload["kind"].as_str() {
+            if !restore_case {
                 return None;
             }
             attempted.set(true);
@@ -12906,6 +12952,10 @@ mod service_signing_tests {
         let (pid, opens): (u32, usize) = read(&stream);
         assert_eq!(pid, child.id());
         assert!(child.wait().unwrap().success());
+        assert!(
+            restore.is_none() || restored.get(),
+            "Home signer restore hook did not fire for {kind}"
+        );
         assert_eq!(opens, usize::from(restored.get()));
         check(
             root,
@@ -12922,14 +12972,17 @@ mod service_signing_tests {
             expected,
             ServiceIntent::Decision { .. } | ServiceIntent::CatalogResponse { .. }
         ) {
-            let mut next = permit();
+            let mut next = f.service_context(root);
             next.home.generation = 2.try_into().unwrap();
             next.runtime.generation = next.home.generation;
             let replay = ServiceCall {
                 home: next.home,
                 intent: expected.clone(),
             };
-            assert!(next.execute(replay).is_err());
+            assert!(ServiceHandoff::fixture(next)
+                .permit(expected)
+                .execute(replay)
+                .is_err());
             assert!(f.bus.sent.lock().unwrap().is_empty());
         }
     }
@@ -12949,6 +13002,16 @@ mod service_signing_tests {
     }
 
     fn exercise(kinds: &[&str]) {
+        let restore = std::env::var_os("ELASTOS_TEST_RESTORE_HOME_SERVICE");
+        let restore = restore
+            .as_ref()
+            .map(|name| name.to_str().expect("invalid Services case"));
+        if let Some(case) = restore {
+            assert!(
+                kinds.contains(&case),
+                "unknown Services case {case:?} for {kinds:?}"
+            );
+        }
         let executor = tokio::runtime::Runtime::new().unwrap();
         let _guard = executor.enter();
         for managed_path in [false, true] {
@@ -12958,7 +13021,7 @@ mod service_signing_tests {
             SERVICE_OPENS.set(0);
             for kind in kinds {
                 if managed_path {
-                    managed(root, &f, kind)
+                    managed(root, &f, kind, restore.filter(|case| case == kind))
                 } else {
                     let omit = std::env::var("ELASTOS_TEST_OMIT_LEGACY_SERVICE").ok();
                     if let Some(omit) = omit {
@@ -13023,15 +13086,56 @@ mod service_signing_tests {
     }
 
     #[test]
+    fn saved_denial_survives_a_failed_run_sweep() {
+        with_fixture(|root, f| {
+            execute(f.permit(root, f.decision(root, "model", true))).unwrap();
+            f.bus.sent.lock().unwrap().pop().unwrap();
+            std::fs::write(root.join("services-model-runs.json"), b"{").unwrap();
+            assert!(
+                super::super::gateway_model_service::remote_model_runs_for_grant(
+                    root,
+                    &super::super::model_grant_id("model")
+                )
+                .is_err()
+            );
+            execute(f.permit(root, f.decision(root, "model", false))).unwrap();
+            assert_eq!(
+                home_services_requests_state(root, &f.context)
+                    .unwrap()
+                    .requests["model"]
+                    .status,
+                "denied"
+            );
+            let sent = f.bus.sent.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            let payload =
+                crate::carrier::verify_service_message(&sent[0], "provider_peer_id").unwrap();
+            assert_eq!(payload["decision"], "denied");
+        });
+    }
+
+    #[test]
     fn wallet_approval_requires_passkey_but_denial_remains_available() {
         with_fixture(|root, f| {
             f.grant = crate::auth::wallet_signin::tests::enabled_session_for_actor(root, &f.grant);
+            let principal =
+                crate::auth::load_principal_for_proof_binding(root, &f.grant.proof_binding_id)
+                    .unwrap();
+            assert!(principal.proof_binding.passkey.is_none());
             let approve = f.decision(root, "access", true);
             let error = execute(f.permit(root, approve.clone())).unwrap_err();
             assert!(error.to_string().contains("passkey"), "{error}");
             assert_eq!(f.decision(root, "access", true), approve);
             assert!(f.bus.sent.lock().unwrap().is_empty());
-            execute(f.permit(root, f.decision(root, "access", false))).unwrap();
+            let denial = execute(f.permit(root, f.decision(root, "access", false)));
+            check(root, f, "denied", denial);
+            assert_eq!(
+                home_services_requests_state(root, &f.context)
+                    .unwrap()
+                    .requests["access"]
+                    .status,
+                "denied"
+            );
         });
     }
 
@@ -13124,21 +13228,21 @@ mod service_signing_tests {
             };
             let permit = || f.permit(root, approve.clone());
             let other = admitted(f.catalog.requester_did.clone());
+            let mut context = f.service_context(root);
+            context.identity = &other;
             reject(
-                ServicePermit {
-                    identity: &other,
-                    ..f.permit(
-                        root,
-                        intent("model_offer_catalog_request", &f.contact, &f.remote, 0),
-                    )
-                },
+                ServiceHandoff::fixture(context).permit(intent(
+                    "model_offer_catalog_request",
+                    &f.contact,
+                    &f.remote,
+                    0,
+                )),
                 "Services identity changed",
             );
+            let mut context = f.service_context(root);
+            context.grant_id = "wrong";
             reject(
-                ServicePermit {
-                    grant_id: "wrong",
-                    ..permit()
-                },
+                ServiceHandoff::fixture(context).permit(approve.clone()),
                 "Services grant mismatch",
             );
             let store = |grant| crate::auth::store_session_grant(root, grant).unwrap();

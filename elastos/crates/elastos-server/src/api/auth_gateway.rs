@@ -6088,6 +6088,49 @@ mod tests {
         }
 
         #[test]
+        fn stalled_status_requests_leave_a_blocking_thread_free() {
+            use std::io::{BufRead, BufReader, Write};
+
+            let executor = tokio::runtime::Builder::new_current_thread()
+                .max_blocking_threads(2)
+                .enable_time()
+                .build()
+                .unwrap();
+            executor.block_on(async {
+                let (peer, stream) = UnixStream::pair().unwrap();
+                let limit = Duration::from_secs(2);
+                peer.set_read_timeout(Some(limit)).unwrap();
+                let mut peer = BufReader::new(peer);
+                let client = credentials::Client::connect(RUNTIME, HOME, stream).unwrap();
+                let mut first = Box::pin(client.registered());
+                assert!(futures_util::poll!(&mut first).is_pending());
+                let mut request = String::new();
+                peer.read_line(&mut request).unwrap();
+                assert_eq!(
+                    serde_json::from_str::<Value>(&request).unwrap(),
+                    json!([HOME, "Status"])
+                );
+
+                // Poll every waiter before the probe while Runtime holds the first reply.
+                let mut waiters: Vec<_> = (0..64).map(|_| Box::pin(client.registered())).collect();
+                for waiter in &mut waiters {
+                    assert!(futures_util::poll!(waiter).is_pending());
+                }
+                tokio::time::timeout(limit, tokio::task::spawn_blocking(|| ()))
+                    .await
+                    .expect("queued status requests exhausted the blocking pool")
+                    .unwrap();
+
+                // Cancel the queue. Only the first request should reach Runtime.
+                drop(waiters);
+                writeln!(peer.get_mut(), "{}", json!([RUNTIME, {"Status": true}])).unwrap();
+                assert!(first.await.unwrap());
+                drop(client);
+                assert!(peer.fill_buf().unwrap().is_empty());
+            });
+        }
+
+        #[test]
         fn runtime_rejects_stale_and_unknown_credential_requests() {
             use std::io::Write;
             let root = tempfile::tempdir().unwrap();
