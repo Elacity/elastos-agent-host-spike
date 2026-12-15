@@ -32,9 +32,13 @@ export function bindWebAccess(document, fetchJson, shellHeaders, requestPasskeyS
       }));
       status.textContent = "Web access saved.";
     } catch (error) {
-      status.textContent = error.status === 400 || error.status === 413
-        ? "Use up to 64 exact host names without paths or ports."
-        : "Could not confirm the change. Check your admin passkey and try again.";
+      if (error.status === 503) {
+        status.textContent = "Home could not save the www policy. Check Home storage and try again.";
+      } else {
+        status.textContent = error.status === 400 || error.status === 413
+          ? "Use up to 64 exact host names without paths or ports."
+          : "Could not confirm the change. Check your admin passkey and try again.";
+      }
     } finally {
       enabled.disabled = mode.disabled = save.disabled = false;
       mode.onchange();

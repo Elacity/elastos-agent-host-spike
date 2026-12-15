@@ -1,5 +1,5 @@
 use super::*;
-use crate::carrier_www::{get_policy, set_policy_if, Policy};
+use crate::carrier_www::{get_policy, set_policy_if, InvalidPolicy, Policy};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -51,7 +51,13 @@ pub(super) async fn save(
             && consume_passkey_step_up_token(home, proof, &launch, 180, "system.www.set", &intent)
                 .is_ok()
     })
-    .map_err(|_| StatusCode::BAD_REQUEST)?
+    .map_err(|error| {
+        if error.is::<InvalidPolicy>() {
+            StatusCode::BAD_REQUEST
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+    })?
     .map(view)
     .ok_or(StatusCode::FORBIDDEN)
 }

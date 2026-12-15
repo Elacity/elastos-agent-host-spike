@@ -2113,7 +2113,7 @@ async fn run_local_text_worker_run(
             if current_line.ends_with(b"\r") {
                 current_line.pop();
             }
-            if runtime_end_line_possible && current_line == HOSTED_ACCESS_ENDED_LINE {
+            if let Some(fault) = hosted_reply_end(runtime_end_line_possible, &current_line) {
                 // Keep the text that already arrived, then say why the reply stopped.
                 if !stream_state.delta_buffer.is_empty() {
                     flush_local_text_delta(
@@ -2126,7 +2126,7 @@ async fn run_local_text_worker_run(
                     )
                     .await?;
                 }
-                return Err(hosted_access_ended_during_reply_fault());
+                return Err(fault);
             }
             if current_line.is_empty() {
                 if event_data.is_empty() {
@@ -2983,27 +2983,52 @@ fn map_backend_http_status(status: reqwest::StatusCode) -> AdapterFault {
     }
 }
 
-/// Runtime's in-band line when hosted access ends while a reply streams.
-const HOSTED_ACCESS_ENDED_LINE: &[u8] = b": elastos-hosted-access ended";
-
-fn hosted_access_ended_during_reply_fault() -> AdapterFault {
+fn access_refused(code: &str, message: &str) -> AdapterFault {
     AdapterFault {
         error: RunError {
             class: ErrorClass::AccessRefused,
-            code: "hosted_access_ended_during_reply".to_string(),
-            message: "Hosted access ended during this reply. Approve the new request in Inbox to use it again.".to_string(),
+            code: code.into(),
+            message: message.into(),
         },
         detail: None,
     }
+}
+
+fn hosted_reply_end(runtime_event_stream: bool, line: &[u8]) -> Option<AdapterFault> {
+    if !runtime_event_stream {
+        return None;
+    }
+    Some(match line {
+        b": elastos-hosted-access www-off" => access_refused(
+            "carrier_www_off_during_reply",
+            "www was turned off during this reply. Open System > Models > Web access.",
+        ),
+        b": elastos-hosted-access www-unavailable" => access_refused(
+            "carrier_www_unavailable_during_reply",
+            "www became unavailable during this reply. Open System > Models > Web access.",
+        ),
+        b": elastos-hosted-access ended" => access_refused(
+            "hosted_access_ended_during_reply",
+            "Hosted access ended during this reply. Approve the new request in Inbox to use it again.",
+        ),
+        _ => return None,
+    })
 }
 
 fn map_effect_http_status(
     response: &reqwest::Response,
     runtime_socket: Option<&str>,
 ) -> AdapterFault {
-    if runtime_socket.is_some() && response.status() == reqwest::StatusCode::FORBIDDEN {
-        let state = response
-            .headers()
+    map_effect_status(response.status(), response.headers(), runtime_socket)
+}
+
+fn map_effect_status(
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+    runtime_socket: Option<&str>,
+) -> AdapterFault {
+    if runtime_socket.is_some() && status == reqwest::StatusCode::FORBIDDEN {
+        let state = headers
             .get("x-elastos-hosted-access")
             .and_then(|value| value.to_str().ok());
         let (code, message) = match state {
@@ -3016,22 +3041,19 @@ fn map_effect_http_status(
                 "hosted_access_ended",
                 "Hosted access ended. Approve the new request in Inbox to use it again.",
             ),
+            Some("refused") if headers.get("x-elastos-carrier-refusal").is_some_and(|v| v == "carrier_www_unavailable") => (
+                "carrier_www_unavailable",
+                "www blocked this request before it was sent. Open System > Models > Web access.",
+            ),
             Some("refused") => (
                 "hosted_effect_refused",
                 "Runtime refused the hosted request before provider dispatch.",
             ),
-            _ => return map_backend_http_status(response.status()),
+            _ => return map_backend_http_status(status),
         };
-        return AdapterFault {
-            error: RunError {
-                class: ErrorClass::AccessRefused,
-                code: code.to_string(),
-                message: message.to_string(),
-            },
-            detail: None,
-        };
+        return access_refused(code, message);
     }
-    map_backend_http_status(response.status())
+    map_backend_http_status(status)
 }
 
 async fn read_bounded_json_response_async(
@@ -5428,6 +5450,35 @@ mod tests {
     }
 
     #[test]
+    fn carrier_www_refusal_requires_runtime_headers() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("x-elastos-hosted-access", "refused".parse().unwrap());
+        headers.insert(
+            "x-elastos-carrier-refusal",
+            "carrier_www_unavailable".parse().unwrap(),
+        );
+        let fault = |socket| map_effect_status(reqwest::StatusCode::FORBIDDEN, &headers, socket);
+        assert_eq!(fault(None).error.class, ErrorClass::AuthenticationRejected);
+        let error = fault(Some("runtime")).error;
+        assert_eq!(error.code, "carrier_www_unavailable");
+        assert!(error
+            .message
+            .contains("before it was sent. Open System > Models > Web access."));
+    }
+
+    #[test]
+    fn carrier_www_end_requires_a_runtime_event_stream() {
+        let line = b": elastos-hosted-access www-off";
+        assert!(hosted_reply_end(false, line).is_none());
+        let fault = hosted_reply_end(true, line).unwrap();
+        assert_eq!(fault.error.code, "carrier_www_off_during_reply");
+        assert_eq!(
+            fault.error.message,
+            "www was turned off during this reply. Open System > Models > Web access."
+        );
+    }
+
+    #[test]
     fn hosted_runtime_refusal_keeps_owner_access_distinct_from_provider_403() {
         use std::os::unix::net::UnixListener;
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -5447,6 +5498,11 @@ mod tests {
                 "Approve the new request",
             ),
             (Some("refused"), "hosted_effect_refused", "Runtime refused"),
+            (
+                Some("refused\r\nX-Elastos-Carrier-Refusal: carrier_www_unavailable"),
+                "carrier_www_unavailable",
+                "www blocked this request before it was sent. Open System > Models > Web access.",
+            ),
             (
                 None,
                 "authentication_rejected",
@@ -5615,6 +5671,34 @@ mod tests {
             fault.error.message,
             "Hosted access ended during this reply. Approve the new request in Inbox to use it again."
         );
+    }
+
+    #[test]
+    fn hosted_reply_cut_off_by_www_keeps_text_and_points_to_settings() {
+        for (reason, code, message) in [
+            (
+                "www-off",
+                "carrier_www_off_during_reply",
+                "www was turned off during this reply.",
+            ),
+            (
+                "www-unavailable",
+                "carrier_www_unavailable_during_reply",
+                "www became unavailable during this reply.",
+            ),
+        ] {
+            let mut body = sse_body(&[r#"{"choices":[{"delta":{"content":"Once"}}]}"#], false);
+            body.extend_from_slice(format!(": elastos-hosted-access {reason}\n\n").as_bytes());
+            let (result, delivered) = run_hosted_reply("text/event-stream", body, true);
+            let fault = result.unwrap_err();
+            assert_eq!(delivered, "Once");
+            assert_eq!(fault.error.code, code);
+            assert_eq!(fault.error.class, ErrorClass::AccessRefused);
+            assert_eq!(
+                fault.error.message,
+                format!("{message} Open System > Models > Web access.")
+            );
+        }
     }
 
     #[test]

@@ -1569,13 +1569,13 @@ async fn forward(
         let chunk = tokio::select! {
             biased;
             _ = disconnected(stream) => return Err(invalid_request()),
-            _ = &mut cancelled => {
+            error = &mut cancelled => {
                 drop(response);
-                return end_stream_for_lost_access(stream, event_stream).await;
+                return end_stream_for_lost_access(stream, event_stream, error.downcast_ref()).await;
             }
             _ = tick.tick() => {
                 if !still_granted() {
-                    return end_stream_for_lost_access(stream, event_stream).await;
+                    return end_stream_for_lost_access(stream, event_stream, None).await;
                 }
                 continue;
             }
@@ -1590,7 +1590,7 @@ async fn forward(
             ));
         }
         if !still_granted() {
-            return end_stream_for_lost_access(stream, event_stream).await;
+            return end_stream_for_lost_access(stream, event_stream, None).await;
         }
         let ready = if event_stream {
             held.extend_from_slice(&chunk);
@@ -1654,9 +1654,18 @@ async fn write_chunk(stream: &mut UnixStream, bytes: &[u8]) -> io::Result<()> {
     stream.write_all(b"\r\n").await
 }
 
-async fn end_stream_for_lost_access(stream: &mut UnixStream, event_stream: bool) -> io::Result<()> {
+async fn end_stream_for_lost_access(
+    stream: &mut UnixStream,
+    event_stream: bool,
+    reason: Option<&www::WwwRefusal>,
+) -> io::Result<()> {
     if event_stream {
-        write_chunk(stream, HOSTED_ACCESS_ENDED_LINE).await?;
+        let line = match reason {
+            Some(www::WwwRefusal::WwwOff) => b": elastos-hosted-access www-off\n\n".as_slice(),
+            Some(_) => b": elastos-hosted-access www-unavailable\n\n",
+            None => HOSTED_ACCESS_ENDED_LINE,
+        };
+        write_chunk(stream, line).await?;
     }
     Err(io::Error::new(
         io::ErrorKind::PermissionDenied,
@@ -3445,6 +3454,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn carrier_www_stream_end_names_the_cause() -> io::Result<()> {
+        use www::WwwRefusal::*;
+        for (reason, marker) in [
+            (None, "ended"),
+            (Some(WwwOff), "www-off"),
+            (Some(HostNotAllowed), "www-unavailable"),
+            (Some(PolicyUnavailable), "www-unavailable"),
+        ] {
+            let (mut broker, mut peer) = UnixStream::pair()?;
+            let result = end_stream_for_lost_access(&mut broker, true, reason.as_ref()).await;
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+            drop(broker);
+            let mut reply = String::new();
+            peer.read_to_string(&mut reply).await?;
+            assert!(
+                reply.contains(&format!(": elastos-hosted-access {marker}\n\n")),
+                "{reply}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn carrier_www_cancels_silent_upstream() -> anyhow::Result<()> {
         let denied = streamed_reply_fixture().await;
         check_refusals(&denied).await?;
@@ -3498,7 +3530,10 @@ mod tests {
                     if action != "validation" {
                         let mut rest = String::new();
                         peer.read_to_string(&mut rest).await?;
-                        assert!(rest.contains(": elastos-hosted-access ended"));
+                        assert!(
+                            rest.contains(": elastos-hosted-access www-off\n\n"),
+                            "{rest}"
+                        );
                     }
                 }
                 assert_eq!(tcp.read(&mut [0]).await?, 0);
@@ -3647,6 +3682,7 @@ mod tests {
             for part in [
                 &b"data: {\"choices\":[{\"delta\":{\"content\":\"Once\"}}]}\n\n"[..],
                 b": elastos-hosted-access ended\r\n\r\n",
+                b": elastos-hosted-access www-off\r\n\r\n",
                 b": elastos-hosted-access ended\n\n",
                 b"data: {\"choices\":[{\"delta\":{\"content\":\" upon\"}}]}\n\ndata: [DONE]\n\n",
             ] {

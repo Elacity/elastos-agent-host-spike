@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::Duration;
 
-use anyhow::ensure;
+use anyhow::{ensure, Context};
 use nix::fcntl::{open, openat, OFlag};
 use nix::sys::stat::Mode;
 use tokio::sync::watch;
@@ -16,7 +16,16 @@ use url::Url;
 
 const SCHEMA: &str = "elastos.carrier.www-policy/v1";
 const FILE: &str = "www-policy.json";
-const LIMIT: u64 = 64 * 1024;
+pub(crate) const LIMIT: u64 = 64 * 1024;
+
+#[derive(Debug)]
+pub(crate) struct InvalidPolicy;
+
+impl std::fmt::Display for InvalidPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("invalid www policy")
+    }
+}
 
 pub(crate) type CarrierWwwUnavailable = WwwRefusal;
 
@@ -178,15 +187,15 @@ pub(crate) fn set_policy_if(
     let _guard = crate::auth_state_files::home_mutex(&LOCKS, home)
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if !approve() {
-        return Ok(None);
-    }
     let mut policy = Policy {
         schema: SCHEMA.into(),
         enabled,
         allowed_hosts,
     };
-    policy.normalize()?;
+    policy.normalize().context(InvalidPolicy)?;
+    if !approve() {
+        return Ok(None);
+    }
     let dir = home.join("carrier");
     match fs::DirBuilder::new().mode(0o700).create(&dir) {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
@@ -288,6 +297,15 @@ async fn carrier_www_private_policy_interrupts_lookup() -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::fs::{symlink, PermissionsExt};
+
+    #[test]
+    fn invalid_policy_leaves_approval_unused() {
+        let home = tempfile::tempdir().unwrap();
+        let result = set_policy_if(home.path(), true, Some(vec!["bad..org".into()]), || {
+            panic!("invalid hosts must be rejected before approval")
+        });
+        assert!(result.is_err());
+    }
 
     #[test]
     fn host_limits_and_labels() -> anyhow::Result<()> {
@@ -393,13 +411,16 @@ mod tests {
         assert!(futures_util::poll!(&mut stop).is_pending());
         fs::write(
             home.path().join("carrier").join(FILE),
-            serde_json::json!({"schema": SCHEMA, "enabled": false}).to_string(),
+            serde_json::json!({"schema": SCHEMA, "enabled": false, "allowed_hosts": null})
+                .to_string(),
         )?;
         tokio::time::advance(Duration::from_millis(249)).await;
         assert!(futures_util::poll!(&mut stop).is_pending());
         tokio::time::advance(Duration::from_millis(1)).await;
-        let error = futures_util::poll!(stop).map(|e| e.is::<CarrierWwwUnavailable>());
-        assert_eq!(error, std::task::Poll::Ready(true));
+        let std::task::Poll::Ready(error) = futures_util::poll!(stop) else {
+            panic!("the next poll must cancel the stream");
+        };
+        assert_eq!(error.downcast_ref::<WwwRefusal>(), Some(&WwwOff));
         assert_eq!(server.read(&mut [0]).await?, 0);
         Ok(())
     }

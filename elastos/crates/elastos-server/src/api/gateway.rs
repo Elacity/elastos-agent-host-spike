@@ -1209,11 +1209,13 @@ fn gateway_router_with_api_url(state: GatewayState, gateway_api_url: String) -> 
         )
         .route("/api/apps/system/www-policy", {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
-            let route = get(gateway_home_system_www::read).post(gateway_home_system_www::save);
+            let route = get(gateway_home_system_www::read)
+                .post(gateway_home_system_www::save)
+                .layer(DefaultBodyLimit::max(crate::carrier_www::LIMIT as usize));
             #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             let route = get(|| async { StatusCode::NOT_IMPLEMENTED })
                 .post(|| async { StatusCode::NOT_IMPLEMENTED });
-            route.layer(DefaultBodyLimit::max(16 * 1024))
+            route
         })
         .route(
             "/api/apps/system/ai-provider",

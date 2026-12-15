@@ -20393,7 +20393,7 @@ async fn carrier_www_owner_control() -> anyhow::Result<()> {
         StatusCode::UNPROCESSABLE_ENTITY
     );
     assert_eq!(
-        post(json!({"enabled":true,"allowed_hosts":["x".repeat(16384)]})).await,
+        post(json!({"enabled":true,"allowed_hosts":["x".repeat(64 * 1024)]})).await,
         StatusCode::PAYLOAD_TOO_LARGE
     );
     assert!(!file.exists());
@@ -20467,5 +20467,45 @@ async fn carrier_www_owner_control() -> anyhow::Result<()> {
     std::fs::remove_file(&file)?;
     symlink("missing", &file)?;
     unavailable().await;
+    let invalid = sign(json!({"enabled":true,"allowed_hosts":["bad..org"]}));
+    assert_eq!(post(invalid).await, StatusCode::BAD_REQUEST);
+    let dir = home.join("carrier");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750))?;
+    let all = json!({"enabled":true,"allowed_hosts":null});
+    assert_eq!(
+        post(sign(all.clone())).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    std::fs::remove_file(&file)?;
+    std::fs::create_dir(&file)?;
+    assert_eq!(post(sign(all)).await, StatusCode::SERVICE_UNAVAILABLE);
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn carrier_www_full_host_list_round_trip() -> anyhow::Result<()> {
+    const PATH: &str = "/api/apps/system/www-policy";
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let app = gateway_router(test_state(home));
+    let token = &passkey_authority(home).system_token;
+    let prefix = format!("{}.", "a".repeat(63)).repeat(3);
+    let hosts: Vec<_> = (0..64).map(|i| format!("{prefix}{i:061}")).collect();
+    assert!(hosts.iter().all(|h| h.len() == 253));
+    let mut body = json!({"enabled":true,"allowed_hosts":hosts});
+    body["step_up_token"] = json!(step_up_token_for_app_context(
+        home,
+        "system",
+        token,
+        "system.www.set",
+        &body
+    ));
+    let (status, _) = ai_provider_raw(&app, "POST", PATH, token, Some(body)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, saved) = home_test_get_json(&app, PATH, token, "null").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(saved["allowed_hosts"], json!(hosts));
     Ok(())
 }

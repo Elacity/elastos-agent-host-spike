@@ -1200,6 +1200,23 @@ test("saved model_busy lastTurn shows Busy after restore", () => {
   assert.doesNotMatch(status.textContent, /Model run failed/);
 });
 
+test("www refusals point to Web access when only the saved error code remains", () => {
+  for (const [code, reason] of [
+    ["carrier_www_unavailable", "www blocked this request before it was sent."],
+    ["carrier_www_off_during_reply", "www was turned off during this reply."],
+    ["carrier_www_unavailable_during_reply", "www became unavailable during this reply."],
+  ]) {
+    const { ctx, status } = streamControllerFixture();
+    ctx.sessions[0] = recoverStalePersistedTurn({
+      id: "one", title: "Web access", group: "Today",
+      messages: [{ role: "user", text: "Hello", modelText: "Hello" }],
+      lastTurn: { state: "failed", error: code, providerRunId: "run-www", completedAt: 1 },
+    });
+    controller.renderActiveSession();
+    assert.equal(status.textContent, `${reason} Open System > Models > Web access.`);
+  }
+});
+
 test("a reply cut off by End says so live and after restore", () => {
   const message = "Hosted access ended during this reply. Approve the new request in Inbox to use it again.";
   assert.equal(controller.formatStreamError({
