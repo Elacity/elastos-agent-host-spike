@@ -3158,7 +3158,7 @@ pub(crate) use tests::sign_test_home;
 
 #[cfg(unix)]
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[test]
     fn configured_carrier_listener_is_optional_and_strict() {
         let dir = tempfile::tempdir().unwrap();
@@ -14864,7 +14864,10 @@ fn main() {
     /// signed release, as `elastos setup` would. Every native provider start
     /// admits its executable against the served Home's signed release.
     #[cfg(unix)]
-    fn install_signed_providers(data_dir: &Path, providers: &[(&str, &Path)]) -> Vec<PathBuf> {
+    pub(crate) fn install_signed_providers(
+        data_dir: &Path,
+        providers: &[(&str, &Path)],
+    ) -> Vec<PathBuf> {
         use sha2::{Digest as _, Sha256};
         let bin_dir = data_dir.join("bin");
         fs::create_dir_all(&bin_dir).unwrap();
@@ -14920,7 +14923,7 @@ fn main() {
     /// Sign the Home as [`sign_test_home`] does, and leave each name in `omit`
     /// without a signed capsule record.
     #[cfg(unix)]
-    fn sign_test_home_except(data_dir: &Path, omit: &[&str]) {
+    pub(crate) fn sign_test_home_except(data_dir: &Path, omit: &[&str]) {
         use elastos_common::localhost::{
             publisher_release_head_path, publisher_release_manifest_path,
         };
