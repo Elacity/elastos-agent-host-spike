@@ -393,4 +393,63 @@ mod tests {
             "configuration values remain private"
         );
     }
+
+    #[test]
+    fn runtime_exit_config_rejects_a_binding_supplied_by_the_provider_file() {
+        let data = tempfile::tempdir().unwrap();
+        for existing in [
+            serde_json::json!({
+                "browser_exit_number": "99-99",
+                "exit_config": {"backends": []}
+            }),
+            serde_json::json!({
+                "extra": {
+                    "browser_exit_number": "99-99",
+                    "exit_config": {"backends": []}
+                }
+            }),
+        ] {
+            let err = runtime_exit_config(data.path(), existing, None, false)
+                .expect_err("the provider file cannot supply browser_exit_number");
+            assert!(
+                err.to_string()
+                    .contains("Set browser_exit_number in config.toml"),
+                "{err}"
+            );
+        }
+        let accepted = runtime_exit_config(
+            data.path(),
+            serde_json::json!({"backends": []}),
+            None,
+            false,
+        )
+        .expect("an Exit config without a binding is accepted");
+        assert!(accepted.get("browser_exit_number").is_none(), "{accepted}");
+        assert!(accepted.get("extra").is_none(), "{accepted}");
+    }
+
+    #[test]
+    fn runtime_exit_config_merges_walletconnect_into_the_bound_envelope() {
+        let data = tempfile::tempdir().unwrap();
+        std::fs::write(
+            data.path().join("config.toml"),
+            "browser_exit_number = '01-02'\n",
+        )
+        .unwrap();
+        let existing = serde_json::json!({"backends":[{
+            "id":"owner-local", "kind":"stream_relay", "allowed_hosts":["*"]
+        }]});
+        let walletconnect = serde_json::json!({"backends":[{
+            "id":"walletconnect-local-exit", "kind":"stream_relay",
+            "allowed_hosts":["relay.walletconnect.org"]
+        }]});
+        let merged = runtime_exit_config(data.path(), existing, Some(&walletconnect), false)
+            .expect("a bound Home merges WalletConnect into exit_config");
+        assert_eq!(merged["browser_exit_number"], "01-02");
+        let backends = merged["exit_config"]["backends"].as_array().unwrap();
+        assert_eq!(backends.len(), 2, "{merged}");
+        assert_eq!(backends[0]["id"], "owner-local");
+        assert_eq!(backends[1]["id"], "walletconnect-local-exit");
+        exit_provider::parse_provider_config(merged).expect("the bound envelope parses");
+    }
 }

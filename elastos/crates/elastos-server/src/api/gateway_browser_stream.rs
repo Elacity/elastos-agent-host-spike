@@ -2108,6 +2108,125 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_rebind_releases_the_reservation_when_the_receipt_is_refused() {
+        use elastos_runtime::provider::{
+            Provider, ProviderError, ProviderRegistry, ResourceRequest, ResourceResponse,
+        };
+
+        struct ExitDouble {
+            ops: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Provider for ExitDouble {
+            async fn handle(
+                &self,
+                _request: ResourceRequest,
+            ) -> Result<ResourceResponse, ProviderError> {
+                Err(ProviderError::Provider(
+                    "this double serves raw operations only".into(),
+                ))
+            }
+
+            fn schemes(&self) -> Vec<&'static str> {
+                vec!["net", "exit"]
+            }
+
+            fn name(&self) -> &'static str {
+                "exit-rebind-double"
+            }
+
+            async fn send_raw(
+                &self,
+                request: &serde_json::Value,
+            ) -> Result<serde_json::Value, ProviderError> {
+                let op = request
+                    .get("op")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                self.ops.lock().unwrap().push(op.clone());
+                match op.as_str() {
+                    "stream" => Ok(json!({
+                        "status": "error",
+                        "code": "exit_unavailable",
+                        "message": "handoff"
+                    })),
+                    "open_stream" => Ok(json!({
+                        "status": "ok",
+                        "data": {
+                            "schema": EXIT_REMOTE_CARRIER_SESSION_SCHEMA,
+                            "byte_transport": "carrier_stream",
+                            "stream_id": "stream-rebind",
+                            "principal_id": "person:local:owner",
+                            "target": "tls://example.com:443",
+                            "carrier": {
+                                "schema": "elastos.exit.remote-carrier/v1",
+                                "transport": "carrier_stream",
+                                "peer_did": "did:key:z6Mkpeer",
+                                "carrier_service": "elastos://exit:01-02/open_stream",
+                                "grant_id": "grant-1"
+                            }
+                        }
+                    })),
+                    "close_stream" => Ok(json!({"status": "ok"})),
+                    other => Err(ProviderError::Provider(format!(
+                        "unexpected operation {other}"
+                    ))),
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "browser_exit_number = '09-09'\n",
+        )
+        .unwrap();
+        let ops = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let registry = ProviderRegistry::new();
+        let double = std::sync::Arc::new(ExitDouble { ops: ops.clone() });
+        registry
+            .register_sub_provider("net", double.clone())
+            .await
+            .unwrap();
+        registry
+            .register_sub_provider("exit", double)
+            .await
+            .unwrap();
+        let state = GatewayState {
+            provider_registry: Some(std::sync::Arc::new(registry)),
+            collaboration_chat_product_port: None,
+            collaboration_presence_product_port: None,
+            carrier_endpoint: None,
+            collaboration_discovery_service: None,
+            browser_internet: Default::default(),
+            walletconnect: Default::default(),
+            identity_manager: std::sync::Arc::new(std::sync::OnceLock::new()),
+            cache_dir: dir.path().to_path_buf(),
+            data_dir: dir.path().to_path_buf(),
+        };
+        let (provider, err) = browser_reserve_stream_session(
+            &state,
+            state.provider_registry.as_ref().unwrap(),
+            &json!({
+                "target": "tls://example.com:443",
+                "principal_id": "person:local:owner",
+                "reason": "open page",
+                "stream_nonce": "nonce-rebind"
+            }),
+        )
+        .await
+        .expect_err("the old number is refused after rebind");
+        assert_eq!(provider, "exit");
+        assert!(err.to_string().contains("not bound"), "{err}");
+        assert_eq!(
+            ops.lock().unwrap().as_slice(),
+            ["stream", "open_stream", "close_stream"]
+        );
+    }
+
     #[test]
     fn carrier_exit_route_dials_by_peer_when_the_ticket_is_absent() {
         let receipt = json!({

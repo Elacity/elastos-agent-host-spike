@@ -2288,30 +2288,40 @@ async fn setup_server_infrastructure_impl(
         Ok(Some(path)) => {
             let existing_exit =
                 exit_provider_config_from_env(&data_dir).unwrap_or(serde_json::Value::Null);
-            let extra = elastos_server::setup::walletconnect::runtime_exit_config(
+            match elastos_server::setup::walletconnect::runtime_exit_config(
                 &data_dir,
                 existing_exit,
                 walletconnect_exit.as_ref().map(|(_, provider)| provider),
                 browser_exit_running,
-            )?;
-            let exit_config = provider::BridgeProviderConfig {
-                extra,
-                ..Default::default()
-            };
-            match provider::ProviderBridge::spawn(&path, exit_config).await {
-                Ok(bridge) => {
-                    let exit_provider: Arc<dyn provider::Provider> = Arc::new(
-                        provider::CapsuleProvider::with_scheme(Arc::new(bridge), "exit"),
-                    );
-                    if let Err(e) = provider_registry
-                        .register_sub_provider("exit", exit_provider)
-                        .await
-                    {
-                        tracing::warn!("Failed to register elastos://exit sub-provider: {}", e);
+            ) {
+                Ok(extra) => {
+                    let exit_config = provider::BridgeProviderConfig {
+                        extra,
+                        ..Default::default()
+                    };
+                    match provider::ProviderBridge::spawn(&path, exit_config).await {
+                        Ok(bridge) => {
+                            let exit_provider: Arc<dyn provider::Provider> = Arc::new(
+                                provider::CapsuleProvider::with_scheme(Arc::new(bridge), "exit"),
+                            );
+                            if let Err(e) = provider_registry
+                                .register_sub_provider("exit", exit_provider)
+                                .await
+                            {
+                                tracing::warn!(
+                                    "Failed to register elastos://exit sub-provider: {}",
+                                    e
+                                );
+                            }
+                            tracing::info!("exit-provider capsule from {}", path.display());
+                        }
+                        Err(e) => tracing::warn!("Failed to spawn exit-provider: {}", e),
                     }
-                    tracing::info!("exit-provider capsule from {}", path.display());
                 }
-                Err(e) => tracing::warn!("Failed to spawn exit-provider: {}", e),
+                Err(error) => tracing::warn!(
+                    "Skipping exit-provider because its configuration was refused: {}",
+                    error
+                ),
             }
         }
         Ok(None) => {}
@@ -3495,6 +3505,151 @@ mod tests {
                 "{facts}"
             );
         }
+    }
+
+    /// The provider file names a binding the owner did not put in config.toml.
+    /// Home still starts, and exit-provider is not spawned.
+    #[test]
+    fn refused_exit_provider_config_leaves_home_running() {
+        let _heavy = crate::test_support::enter_heavy_test_blocking();
+        let (scratch, home, xdg, data, localhost) = fence_home_with_localhost_probe();
+        let exit_bin = data.join("bin/exit-provider");
+        fs::write(&exit_bin, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&exit_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        use sha2::Digest as _;
+        let checksum = format!(
+            "sha256:{}",
+            hex::encode(sha2::Sha256::digest(fs::read(&exit_bin).unwrap()))
+        );
+        let exit_row = serde_json::json!({
+            "version": "test",
+            "install_path": "bin/exit-provider",
+            "provider_runtime": {
+                "role": "provider",
+                "substrate": "native",
+                "runtime_abi": "elastos.provider-stdio/v1",
+                "execution": "native-provider",
+                "provides": "elastos://exit/*",
+            },
+            "platforms": {elastos_server::setup::detect_platform(): {
+                "checksum": checksum,
+                "source": exit_bin.to_string_lossy(),
+                "strategy": "local-copy",
+            }},
+        });
+        fs::write(
+            data.join("components.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "external": {
+                    "localhost-provider": localhost,
+                    "exit-provider": exit_row,
+                },
+                "capsules": {},
+                "profiles": {"home": {"components": ["localhost-provider", "exit-provider"]}},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::create_dir_all(data.join("config")).unwrap();
+        fs::write(
+            data.join("config/exit-provider.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "browser_exit_number": "99-99",
+                "exit_config": {"backends": []}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        sign_test_home(&data);
+        let (stdout, log) = run_refused_exit_probe(&scratch, &home, &xdg, &data);
+        assert!(
+            log.contains("Skipping exit-provider because its configuration was refused"),
+            "{log}"
+        );
+        assert!(
+            log.contains("Set browser_exit_number in config.toml"),
+            "{log}"
+        );
+        assert!(!log.contains("Failed to spawn exit-provider"), "{log}");
+        assert!(!log.contains("exit-provider capsule from"), "{log}");
+        let facts = probe_facts(&stdout, &log);
+        assert_eq!(facts["started"], true, "{facts}");
+        assert!(
+            facts["exit"]
+                .as_str()
+                .unwrap_or("")
+                .contains("no provider for scheme: exit"),
+            "{facts}"
+        );
+    }
+
+    fn run_refused_exit_probe(
+        scratch: &TempDir,
+        home: &Path,
+        xdg: &Path,
+        data: &Path,
+    ) -> (String, String) {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "--nocapture",
+                "server_infra::tests::refused_exit_provider_config_home_probe",
+            ])
+            .env("HOME", home)
+            .env("XDG_DATA_HOME", xdg)
+            .env("TMPDIR", scratch.path())
+            .env("RUST_LOG", "elastos=warn")
+            .env("ELASTOS_FENCE_HOME_ROOT", data)
+            .env("ELASTOS_REFUSED_EXIT_PROBE", "1")
+            .env_remove("ELASTOS_CAPSULE_BIN_DIR")
+            .env_remove("ELASTOS_EXIT_PROVIDER_CONFIG")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let log = format!("{stderr}\n{stdout}");
+        assert!(
+            output.status.success() && !log.contains("FAILED") && !log.contains("panicked"),
+            "home probe failed ({}): {log}",
+            output.status
+        );
+        (stdout, log)
+    }
+
+    #[tokio::test]
+    async fn refused_exit_provider_config_home_probe() {
+        if std::env::var_os("ELASTOS_REFUSED_EXIT_PROBE").is_none() {
+            return;
+        }
+        elastos_server::tls_provider::install_process_provider().unwrap();
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .try_init()
+            .expect("tracing subscriber");
+        let expected = PathBuf::from(
+            std::env::var_os("ELASTOS_FENCE_HOME_ROOT").expect("ELASTOS_FENCE_HOME_ROOT"),
+        );
+        let data_dir = crate::sources::default_data_dir();
+        assert_eq!(data_dir, expected);
+        let mut infrastructure =
+            setup_server_infrastructure_impl(true, elastos_server::ipfs::IpfsHostRole::User, None)
+                .await
+                .unwrap_or_else(|error| panic!("Home did not start: {error:#}"));
+        let exit = match infrastructure
+            .provider_registry
+            .send_raw("exit", &serde_json::json!({"op": "status"}))
+            .await
+        {
+            Ok(value) => value.to_string(),
+            Err(error) => error.to_string(),
+        };
+        if let Some(carrier) = infrastructure.carrier_service.as_mut() {
+            carrier.shutdown().await.unwrap();
+        }
+        drop(infrastructure);
+        println!("{}", serde_json::json!({"started": true, "exit": exit}));
     }
 
     /// A fresh data directory: no Auth folder before Home starts. Home starts

@@ -12151,6 +12151,79 @@ mod service_decision_ticket_tests {
         .expect("a model decision with no ticket is a grant");
         assert!(model.get("connect_ticket").is_none(), "{model}");
     }
+
+    #[test]
+    fn an_unbound_exit_service_is_refused() {
+        let peer = iroh::SecretKey::from_bytes(&[0x44; 32])
+            .public()
+            .to_string();
+        let now = now_ts();
+        let context = context();
+        let record = record(&peer);
+        let expiry = now + 120;
+        let exit_id = home_services_remote_exit_grant_id(&record.request_id);
+        let bound = exit_provider::ExitBinding::numbered("01-02").expect("01-02");
+        let payload = |service: serde_json::Value| {
+            serde_json::json!({
+                "created_at": now,
+                "remote_exit_grant": {
+                    "schema": "elastos.service.remote-exit-grant/v1",
+                    "peer_did": peer,
+                    "grant_id": exit_id,
+                    "expires_at": expiry,
+                    "max_active_streams": 4,
+                    "max_active_streams_per_principal": 2,
+                    "carrier_service": service,
+                }
+            })
+        };
+        let numbered = "elastos://exit:01-02/open_stream";
+        let accepted = home_services_remote_exit_grant(
+            &bound,
+            &context,
+            &record,
+            &payload(serde_json::json!(numbered)),
+        )
+        .expect("the bound number is a grant");
+        assert_eq!(accepted["carrier_service"], numbered);
+        let alias = exit_provider::DEFAULT_REMOTE_CARRIER_EXIT_SERVICE;
+        let accepted = home_services_remote_exit_grant(
+            &bound,
+            &context,
+            &record,
+            &payload(serde_json::json!(alias)),
+        )
+        .expect("the wire alias stays accepted");
+        assert_eq!(accepted["carrier_service"], alias);
+
+        let unbound = exit_provider::ExitBinding::default();
+        for (binding, service, label) in [
+            (
+                &bound,
+                serde_json::json!("elastos://exit:99-99/open_stream"),
+                "wrong number",
+            ),
+            (
+                &unbound,
+                serde_json::json!("elastos://exit:01-02/open_stream"),
+                "unbound Home",
+            ),
+            (
+                &bound,
+                serde_json::json!("elastos://peer/browser-exit"),
+                "stored peer approval uri",
+            ),
+            (&bound, serde_json::json!(99), "non-string"),
+        ] {
+            let err =
+                home_services_remote_exit_grant(binding, &context, &record, &payload(service))
+                    .expect_err(label);
+            assert!(
+                err.to_string().contains("unbound service"),
+                "{label}: {err}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
