@@ -583,7 +583,6 @@ pub(super) async fn home_wallet_connector_approval_complete(
         let Ok(origin) = home_browser_origin(&headers) else {
             return StatusCode::FORBIDDEN.into_response();
         };
-        let save = complete_dispatch(&state, &authority.wallet, &request_id, &origin, &input);
         if input.declined
             || input.signature.is_some()
             || input.signature_type.is_some()
@@ -591,10 +590,12 @@ pub(super) async fn home_wallet_connector_approval_complete(
         {
             return wallet_conflict("A transaction hash cannot accompany a decline or signature.");
         }
-        _dispatch = match save.await {
+        let mut book = state.browser_internet.bridge.lock().await;
+        _dispatch = match complete_dispatch(&state, &authority.wallet, &request_id, &origin, &input).await {
             Ok(guard) => guard,
             Err(_) => return wallet_conflict("Home could not match this transaction to an open wallet approval. Check your wallet before trying again."),
         };
+        book.close(authority.context.principal_id(), &request_id);
     }
     match complete_external_wallet_approval(
         &state,

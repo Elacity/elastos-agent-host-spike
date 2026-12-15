@@ -1263,6 +1263,10 @@ pub(in crate::api::gateway) async fn ensure_exact_runtime_transaction_approval(
                     );
                     ensure_effect_wallet_approval(state, authority, &mut store, effect_index)
                         .await?
+                } else if effect.approval_snapshot.is_some() {
+                    // Polls return the live status. Home binds its consent to
+                    // the original pending snapshot until the handoff completes.
+                    approval
                 } else {
                     let effect = &mut store.effects[effect_index];
                     effect.approval_snapshot = Some(approval.clone());

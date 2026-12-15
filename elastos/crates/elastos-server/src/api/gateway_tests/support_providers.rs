@@ -6824,9 +6824,9 @@ impl MockWalletProvider {
                         "signer": signer,
                         "transaction": {
                             "from": signer,
-                            "to": "0x2222222222222222222222222222222222222222",
-                            "value": "0x1",
-                            "data": "0x",
+                            "to": approval["payload"]["to"],
+                            "value": approval["payload"]["value"],
+                            "data": approval["payload"]["data"],
                             "gas": "0x5208",
                             "gasPrice": "0x3b9aca00",
                             "nonce": "0x1",
