@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-const moduleVersion = "home-wallpaper-20261030b";
+const moduleVersion = "home-owner-launch-r1";
 const requests = [];
 const injectedProviderCalls = [];
 let extraWindowOpenCount = 0;

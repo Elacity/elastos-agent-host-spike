@@ -53,6 +53,7 @@ async function fixture(target = "chat-room", enabled = true, { readyState = "" }
     createHomeClipboardPrompt: () => ({}), createHomeClipboardHost: () => clipboardHost,
     createHomeExternalLinkPrompt: () => ({ retire() {}, transfer() {} }),
     createHomeLinkStatus: () => ({ replay() {} }), bindKeyboardInsetRelay() {}, bindHomeUnlock() {},
+    setHomeAuthExpiredHandler(handler) { assert.equal(typeof handler, "function"); },
     handleHomeWalletConnectorEffect: () => false, handleWalletAppUse, retireWalletAppUse, isHomeAuthError: () => false,
     refreshHomeSession: () => {
       // Leave startup pending. Each test drives session refresh itself.

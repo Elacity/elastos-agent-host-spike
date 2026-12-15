@@ -5,7 +5,7 @@
 set -euo pipefail
 # Python owns signal handling and child reaping for the lifetime of the journey.
 exec python3 - "$@" <<'PY'
-import errno, fcntl, getpass, hashlib, json, os, platform, secrets, shutil, signal, subprocess, sys, tempfile, time
+import errno, fcntl, hashlib, json, os, platform, secrets, shutil, signal, subprocess, sys, tempfile, time
 from pathlib import Path
 from contextlib import suppress
 from urllib.error import HTTPError, URLError
@@ -192,7 +192,7 @@ receipt = dict(machine=platform.node(), platform=platform.platform(), architectu
                network='offline' if mode == 'warm' else 'enabled', windows='unproven',
                conditions='Signed release and Rust + wasm target preinstalled; owner approval includes human time',
                started_at=time.time(), steps=[], result='failed')
-gateway, token = None, ''
+gateway = None
 def step(name, fn):
     begin = time.time()
     try:
@@ -205,8 +205,7 @@ class NoRedirect(HTTPRedirectHandler):
 opener = build_opener(ProxyHandler({}), NoRedirect())
 HOME_URL = 'http://localhost:' + str(int(os.environ.get('KT3_PORT', '61883')))
 def http(path, body=None, expected=200):
-    headers = {'Origin': HOME_URL, 'Referer': HOME_URL + '/home/', 'Sec-Fetch-Site': 'same-origin',
-               'Content-Type': 'application/json', 'x-elastos-home-token': token}
+    headers = {'Origin': HOME_URL, 'Content-Type': 'application/json'}
     remember_home_processes()
     req = Request(HOME_URL+path, data=None if body is None else json.dumps(body).encode(), headers=headers)
     try:
@@ -255,13 +254,26 @@ def build():
         fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return run(source / 'scripts/build-component-capsule.sh', capsule)
 def frame():
-    for _ in range(100):
-        content = http('/api/apps/home/frame?app=' + launched['id'])
-        if 'Hello from Bus v2' in content:
-            print(content, flush=True)
+    print(f"In {HOME_URL}/home/, read this resident frame in the page console at desktop and phone widths:", flush=True)
+    print("await (await import('/home/shell-core.js?v=home-owner-launch-r1')).fetchJson(" +
+          json.dumps('/api/apps/home/frame?app=' + launched['id']) + ")", flush=True)
+    for width in ('desktop', 'phone'):
+        assert input(f'Enter the visible {width} frame text: ').strip() == 'Hello from Bus v2'
+    receipt.setdefault('manual_page_frame_reads', []).append(dict(app_id=launched['id'], frame='Hello from Bus v2', widths=['desktop', 'phone']))
+def revoke():
+    print(f"In {HOME_URL}/home/, use Undo for publisher {signed['signer_did']}.", flush=True)
+    assert input('Enter revoked after Home confirms Undo: ').strip() == 'revoked'
+def refused_launch():
+    print('Approve the new CLI request in Home to verify that publisher revocation blocks launch.', flush=True)
+    with tempfile.TemporaryFile(mode='w+') as errors:
+        try:
+            run(binary, 'home', '--launch-cid', staged['cid'], '--home-url', HOME_URL, stderr=errors)
+        except subprocess.CalledProcessError:
+            errors.seek(0)
+            refusal = errors.read()
+            assert any(code in refusal for code in ('bundle_trust_set_empty', 'bundle_signature_not_accepted')), 'Expected publisher trust refusal'
             return
-        time.sleep(.1)
-    raise RuntimeError('Expected Bus v2 frame missing')
+    raise RuntimeError('Revoked publisher launched a new resident')
 def remember_home_processes():
     if gateway is None or gateway.closed:
         return set(), set()
@@ -309,20 +321,17 @@ try:
         step('publisher_approval', approve)
         staged = json.loads(step('stage', lambda: run(binary, 'stage-bundle', capsule, '--signature', work / 'bundle.sig.json')))
         assert staged['cid'] == signed['cid']
-        print(f'Supply the Home-page token bound to your human admin passkey from your signed-in session at {HOME_URL}/home/.', flush=True)
-        token = step('owner_token', lambda: getpass.getpass('Owner Home token: '))
-        body = dict(cid=staged['cid'])
-        launched = json.loads(step('launch', lambda: http('/api/apps/home/launch/resident', body)))
+        print('Approve the CLI launch request in Home with your owner passkey.', flush=True)
+        launched = json.loads(step('cli_launch', lambda: run(binary, 'home', '--launch-cid', staged['cid'], '--home-url', HOME_URL)))
         coords = json.loads(coords_path.read_text())
         assert coords['pid'] != gateway.child.pid and coords['pid'] > 0
         receipt.update(gateway_pid=gateway.child.pid, runtime_pid=coords['pid'])
-        step('http_frame_only', frame)
+        step('home_frame', frame)
         receipt['cid'], receipt['app_id'] = staged['cid'], launched['id']
-        step('revoke', lambda: http('/api/home/publisher-trust/revoke', dict(did=signed['signer_did'])))
-        refusal = step('next_launch_refused', lambda: http('/api/apps/home/launch/resident', body, expected=400))
-        assert any(code in refusal for code in ('bundle_trust_set_empty', 'bundle_signature_not_accepted'))
+        step('revoke_in_home', revoke)
+        step('next_launch_refused', refused_launch)
         step('frame_after_revoke', frame)
-        print('HTTP frame read passed. Revocation applies to future launches; the resident continues.', flush=True)
+        print('Home frame check passed. Revocation applies to future launches; the resident continues.', flush=True)
         receipt['result'] = 'passed'
     finally:
         cleanup_and_receipt()

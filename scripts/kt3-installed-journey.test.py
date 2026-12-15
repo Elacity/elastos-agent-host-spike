@@ -34,6 +34,24 @@ def production():
     return ns
 
 
+class AuthorityInstructionsTests(unittest.TestCase):
+    def test_printed_instructions_and_journey_keep_page_authority_in_home(self):
+        init = (SCRIPT.parent.parent / 'elastos/crates/elastos-server/src/init.rs').read_text()
+        instructions = init.split('pub(crate) fn bus2_launch_instructions()', 1)[1].split('fn wasm_target_hint', 1)[0]
+        # Inspect all journey literals, including prompts assembled with f-strings.
+        literals = [node.value for node in ast.walk(ast.parse(BODY))
+                    if isinstance(node, ast.Constant) and isinstance(node.value, str)]
+        for text in [instructions, *literals]:
+            self.assertNotIn('x-elastos-home-token', text.lower())
+            for forbidden in ('page token', 'page-token', 'page session token', 'home-page token',
+                              'browser token', 'session token', 'session-token', 'owner home token',
+                              'home_owner_token', 'signed-in session'):
+                self.assertNotIn(forbidden, text.lower())
+        self.assertIn('elastos home --launch-cid <staged-cid>', instructions)
+        self.assertIn("run(binary, 'home', '--launch-cid', staged['cid'], '--home-url', HOME_URL)", BODY)
+        self.assertNotIn('getpass', BODY)
+
+
 class OwnershipTests(unittest.TestCase):
     def setUp(self):
         self.ns = production()

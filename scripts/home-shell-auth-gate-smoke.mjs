@@ -618,7 +618,7 @@ const { refreshHomeSession } = await import(
   `../capsules/home/browser/shell-auth.js?v=${moduleVersion}`
 );
 const { hasHomeAuthorityToken, shellState } = await import(
-  "../capsules/home/browser/shell-core.js?v=home-wallpaper-20261030b"
+  "../capsules/home/browser/shell-core.js?v=home-owner-launch-r1"
 );
 for (const mode of ["network-error", "timed-out", "unavailable", "unauthorized", "forbidden"]) {
   sessionResponseMode = "success";

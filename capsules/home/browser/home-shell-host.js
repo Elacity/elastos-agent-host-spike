@@ -28,7 +28,7 @@ import {
   createHomeBackgroundImageReader,
   createHomeAuthorityCheck,
   targetById,
-} from "./shell-core.js?v=home-wallpaper-20261030b";
+} from "./shell-core.js?v=home-owner-launch-r1";
 import { startHomeFrame } from "./home-frame.js?v=home-frame-press-documents-1";
 import {
   addAccountPasskey,
@@ -38,10 +38,12 @@ import {
   refreshHomeSession,
   requestPasskeyStepUp,
   profileReadinessActionTarget,
+  setHomeAuthExpiredHandler,
   showHomeUnlock,
   manageWalletSignin,
   signOutHome,
   startHomeCliMintWatch,
+  stopHomeCliMintWatch,
 } from "./shell-auth.js?v=home-sync202-2";
 import {
   handleHomeWalletConnectorEffect,
@@ -479,6 +481,7 @@ function enterHostAuthGate() {
     activeShellFrame.title = "Active Home shell";
   }
   hideShellHostRecovery();
+  stopHomeCliMintWatch();
   stopHomeEventChannel();
 }
 
@@ -1828,6 +1831,11 @@ boot().catch((error) => {
 
 registerHomeServiceWorker();
 bindHomeUnlock({openTarget:openTargetFromHomeGui});
+setHomeAuthExpiredHandler(() => {
+  showHostAuthGate({ presentation: "prompt" }).catch((error) => {
+    console.error("home unlock failed", error);
+  });
+});
 
 shellHostRecoveryHomeButton?.addEventListener("click", () => {
   recoverToHomeGui().catch((error) => {

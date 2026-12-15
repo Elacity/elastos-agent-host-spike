@@ -359,7 +359,7 @@ try {
     const beforeSignOut = reads.length;
     const late = readFromSystem("session-change");
     await waitFor(() => reads.length > beforeSignOut);
-    await admin.page.evaluate(async () => (await import("/apps/home/shell-core.js?v=home-wallpaper-20261030b")).setHomeAuthorityToken("home-guest", {
+    await admin.page.evaluate(async () => (await import("/apps/home/shell-core.js?v=home-owner-launch-r1")).setHomeAuthorityToken("home-guest", {
       principal_id: "guest", session_id: "fixture-session-guest", proof_binding_id: "fixture-proof-guest",
     }));
     releaseRead();

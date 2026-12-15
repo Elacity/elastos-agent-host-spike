@@ -28,7 +28,7 @@ struct AuthorityRow {
 // decision here. This is deliberately a counted table: a new definition must
 // be reviewed before the call-site scan can pass.
 fn gate_decisions() -> BTreeMap<&'static str, (bool, &'static str)> {
-    BTreeMap::from([
+    let entries = [
         ("require_home_launch_token", (true, "")),
         ("require_home_launch_token_context", (true, "")),
         ("require_home_page_or_cli_launch_context", (true, "")),
@@ -106,7 +106,10 @@ fn gate_decisions() -> BTreeMap<&'static str, (bool, &'static str)> {
             "require_internal_shell_origin",
             (false, "Browser provenance check only"),
         ),
-    ])
+    ];
+    let decisions = BTreeMap::from(entries);
+    assert_eq!(decisions.len(), entries.len(), "duplicate gate decision");
+    decisions
 }
 
 // A wrapper is counted when a direct or already-counted wrapper call admits
