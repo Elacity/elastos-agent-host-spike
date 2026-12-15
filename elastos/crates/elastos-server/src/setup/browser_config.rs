@@ -1083,6 +1083,18 @@ mod tests {
         assert!(native_host_available(temp.path(), false).is_err());
     }
 
+    #[test]
+    fn node_without_a_trusted_source_names_the_source_command() {
+        let home = tempfile::tempdir().unwrap();
+        let error = checked_node(home.path(), &home.path().join("bin/node"))
+            .err()
+            .expect("Node requires a trusted source");
+        assert!(
+            error.to_string().contains("elastos source add"),
+            "{error:#}"
+        );
+    }
+
     fn fixture_node() -> PathBuf {
         let output = Command::new("node")
             .args(["-p", "process.execPath"])

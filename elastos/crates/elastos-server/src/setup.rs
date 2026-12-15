@@ -1373,13 +1373,34 @@ fn installed_component_pin(
     Ok((path.to_path_buf(), checksum.to_owned()))
 }
 
+/// Check a host plan against this Home's signed release. Registration takes
+/// its own checked executable from the original installed path at start.
+#[cfg(unix)]
+pub fn verify_provider_host_target(data_dir: &Path, name: &str, path: &Path) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        path.file_name().and_then(|file| file.to_str()) == Some(name)
+            && name.ends_with("-provider")
+            && path.as_os_str() == data_dir.join("bin").join(name).as_os_str()
+            && !path.is_symlink(),
+        "provider path must be this Home's installed bin/{name}"
+    );
+    checked_installed_component_start(data_dir, name, path)?;
+    Ok(())
+}
+
 #[cfg(unix)]
 fn checked_installed_component_start(
     data_dir: &Path,
     name: &str,
     path: &Path,
 ) -> anyhow::Result<elastos_runtime::provider::CheckedExecutable> {
-    let source = installed_release_source(data_dir)?.ok_or_else(missing_trusted_source_error)?;
+    let source = installed_release_source(data_dir)?.ok_or_else(|| {
+        if name.ends_with("-provider") {
+            anyhow::anyhow!("No trusted source configured. {name} requires a signed release.")
+        } else {
+            missing_trusted_source_error()
+        }
+    })?;
     let runtime = fs::canonicalize(&source.install_path)?;
     let (release, manifest) =
         crate::installed_release::read_signed_release(data_dir, &runtime, &source, false, true)?;
