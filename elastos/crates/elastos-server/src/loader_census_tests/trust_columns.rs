@@ -2365,9 +2365,10 @@ fn trust_column_counts_and_chokepoint_queue() {
     // The two VM rows stay class n/a, so the gate queue is unchanged.
     // #1819 moves PublicationProvider::start's command and spawn rows from
     // other/none/never to release-component/release-signature/at-every-start
-    // on both operating systems. Length stays 139. other, none, never, and
+    // on both operating systems. The counts for other, none, never, and
     // to_gate each drop by two. release-component, release-signature, and
     // at-every-start each gain two.
+    // CORE-3 slice 2d adds worker_load_home.rs::spawn, bringing the total to 140.
     assert_eq!(roots.get("caller-pinned-checksum"), Some(&2));
     assert_eq!(columns.len(), 140);
     assert_eq!(roots.get("fixed-os-tool"), Some(&6));
