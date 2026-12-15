@@ -740,14 +740,14 @@ fn rows() -> Vec<HeldRow> {
     ),
     row(
         "elastos-server/src/api/gateway_home_wallet_connector.rs",
-        "require_home_wallet_connector_authority",
+        "require_paired_wallet_authority",
         "require_carried_home_launch_token",
         1,
         mark("delegated", "connector app token", "connector", "The connector checks the carried token of the connector app"),
     ),
     row(
         "elastos-server/src/api/gateway_home_wallet_connector.rs",
-        "require_home_wallet_connector_authority",
+        "require_paired_wallet_authority",
         "require_home_runtime_wallet_authority",
         1,
         mark("delegated", "Home wallet token", "Home", "The connector checks the Home launch token"),

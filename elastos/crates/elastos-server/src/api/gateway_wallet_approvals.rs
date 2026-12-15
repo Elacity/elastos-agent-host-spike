@@ -66,6 +66,7 @@ pub(in crate::api::gateway) async fn reject_wallet_approval_request(
     .await
     {
         Ok(rejected) => {
+            take_tx_consent(&state.data_dir, request_id);
             let dismissed = wallet_approval_is_dismissal(&rejected["approval_request"]);
             let _ = append_wallet_approval_audit(
                 &state.data_dir,
@@ -270,6 +271,8 @@ pub(in crate::api::gateway) async fn approve_external_wallet_request(
     reason: &str,
     capsule_id: &str,
 ) -> anyhow::Result<WalletApprovalReviewOutcome> {
+    let metamask = capsule_id == WALLET_METAMASK_CAPSULE_ID;
+    let consent = take_tx_consent(data_dir, request_id);
     let request = pending_wallet_approval_request(state, authority, request_id).await?;
     if capsule_id == WALLET_WALLETCONNECT_CAPSULE_ID {
         anyhow::ensure!(
@@ -283,6 +286,11 @@ pub(in crate::api::gateway) async fn approve_external_wallet_request(
     if request.connector_id.as_deref() != Some(capsule_id) {
         anyhow::bail!("wallet approval belongs to a different connector");
     }
+    let review = metamask && request.intent == "transaction_intent";
+    if review {
+        let (_, binding) = checked_tx_review(state, authority, request_id, None).await?;
+        anyhow::ensure!(Some(binding) == consent, "Confirm in Home first");
+    }
     let data = runtime_wallet_data(
         state,
         authority,
@@ -292,6 +300,12 @@ pub(in crate::api::gateway) async fn approve_external_wallet_request(
         },
     )
     .await?;
+    if review {
+        let (_, binding) = checked_tx_review(state, authority, request_id, Some(&data)).await?;
+        anyhow::ensure!(Some(binding) == consent, "Approval changed");
+    } else if metamask && data["handoff"]["intent"] == "transaction_intent" {
+        anyhow::bail!("Unreviewed transaction");
+    }
     let handoff = data.get("handoff").cloned();
     append_wallet_approval_audit(
         data_dir,
@@ -325,6 +339,7 @@ pub(in crate::api::gateway) async fn complete_external_wallet_approval(
     audit_reason: &str,
 ) -> anyhow::Result<SystemWalletApprovalsSummary> {
     if input.declined {
+        take_tx_consent(&state.data_dir, request_id);
         anyhow::ensure!(
             input.signature.is_none()
                 && input.signature_type.is_none()

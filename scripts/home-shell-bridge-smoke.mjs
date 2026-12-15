@@ -169,6 +169,7 @@ class FakeElement {
     delete this[name];
   }
 
+  append(...items) { for (const item of items) item.isConnected = true; this.children.push(...items); }
   replaceChildren(...children) {
     this.children = children;
   }
@@ -188,6 +189,7 @@ function elementForSelector(selector) {
 }
 
 function jsonResponse(value) {
+  if (value?.attach_kind === "iframe" && value.target.startsWith("wallet")) value.expires_at = 4e9;
   return {
     ok: true,
     status: 200,
@@ -704,6 +706,9 @@ globalThis.fetch = async (url, init = {}) => {
       status: "linked",
     });
   }
+  if (String(url).endsWith("/review")) return jsonResponse({review:txReview,review_id:"challenge"});
+  if (String(url).endsWith("/confirm")) { consent = body.review_id==="challenge" && body.payload_hash===payloadHash; return jsonResponse({}); }
+  if (String(url).endsWith("/check")) return jsonResponse({intent:url.includes("transaction")?"transaction_intent":"signature"});
   if (
     String(url).startsWith("/api/apps/home/wallet-connector/approvals/")
     && String(url).endsWith("/handoff")
@@ -718,6 +723,8 @@ globalThis.fetch = async (url, init = {}) => {
     };
     let handoff;
     if (requestId === "approval:transaction") {
+      if (!consent) throw Error("Review required");
+      consent = false;
       handoff = {
         ...common,
         intent: "transaction_intent",
@@ -1866,6 +1873,29 @@ assert(
   { unisatLinkReply, injectedProviderCalls },
 );
 
+let consent = false;
+const txReview={request_id:"approval:transaction",payload_hash:payloadHash,requesting_app:"browser",expires_at:4e9,
+  transaction:{chain_id:20,from:metamaskAddress,to:"0x"+"3".repeat(40),value:"0x1",data:"0x",gas_limit:"0x5208",gas_price:"0x3b9aca00",nonce:"0x1"}};
+const refuseTx=async id=>{
+  const before=injectedProviderCalls.length;
+  sendWalletEffect(metamaskFrame,"wallet-metamask","metamask-token",id,{kind:"approve",approvalRequestId:txReview.request_id});
+  await waitForReply(metamaskFrame.replies,id);
+  assert(before===injectedProviderCalls.length,"Unconfirmed transaction contacted wallet");
+};
+await refuseTx("no-confirmation");
+const prompt=elementForSelector("#home-transaction"), approve=elementForSelector("#transaction-confirm");
+prompt.showModal=()=>prompt.open=true; prompt.close=()=>prompt.open=false;
+const {createWalletRequests}=await import("../capsules/wallet/browser/wallet-requests.js");
+const requestsNode=new FakeElement("requests"), tick=()=>new Promise(resolve=>setImmediate(resolve));
+createWalletRequests({requestsNode,shellHeaders:()=>({"x-elastos-home-token":"wallet-token"}),
+  fetchJson:async (url,init)=>init.cache==="no-store" && url.endsWith("/review") ? txReview : null}).renderRequests([{...txReview,connector_id:"wallet-metamask",intent:"transaction_intent",status:"pending",proof_type:"siwe"}]);
+await tick();
+window.top={postMessage:data=>sendChildMessage("null",walletFrameWindow,data)};
+requestsNode.children[0].children[1].children[0].onclick(); await tick();
+assert(requestsNode.children[0].children[0].children.at(-1).textContent===elementForSelector("#transaction-fields").textContent,"Wallet and Home show the same fields");
+assert(prompt.open && !approve.disabled && !consent,"Home needs explicit confirmation");
+approve.onclick({isTrusted:true}); await tick();
+assert(consent && !prompt.open,"Home confirms the displayed hash");
 for (const [requestId, approvalRequestId, expectedMethod, expectedEffect] of [
   ["wallet-approve-personal", "approval:personal", "personal_sign", "signature"],
   ["wallet-approve-typed", "approval:typed", "eth_signTypedData_v4", "signature"],
@@ -1891,6 +1921,7 @@ for (const [requestId, approvalRequestId, expectedMethod, expectedEffect] of [
   );
 }
 
+await refuseTx("used-confirmation");
 sendWalletEffect(
   unisatFrame,
   "wallet-unisat",
@@ -2063,7 +2094,7 @@ await waitForReply(metamaskFrame.replies, "wallet-single-flight-second");
 assert(
   requests.filter((request) =>
     request.url.includes("/api/apps/home/wallet-connector/")
-  ).length === runtimeEffectsBeforeSingleFlight + 2,
+  ).length === runtimeEffectsBeforeSingleFlight + 3,
   "Home wallet bridge did not enforce one in-flight approval lifecycle",
   requests,
 );

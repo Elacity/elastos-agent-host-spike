@@ -1,6 +1,6 @@
 use super::*;
 use crate::api::auth_gateway;
-use serde_json::json;
+use serde_json::{json, Value};
 
 const HOME_WALLET_CONNECTOR_REQUEST_SCHEMA: &str =
     "elastos.home.wallet-connector.effect.request/v1";
@@ -317,7 +317,74 @@ pub(super) async fn home_wallet_connector_bitcoin_link_verify(
     }
 }
 
-pub(super) async fn home_wallet_connector_approval_handoff(
+// A pending challenge becomes None only after explicit confirmation.
+type Consents = std::collections::HashMap<(PathBuf, String), (u64, String, Option<String>)>;
+fn consents() -> std::sync::MutexGuard<'static, Consents> {
+    static MAP: OnceLock<std::sync::Mutex<Consents>> = OnceLock::new();
+    let lock = MAP.get_or_init(Default::default);
+    let mut map = lock.lock().unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, (expires, ..)| *expires > now_ts());
+    map
+}
+
+pub(super) fn take_tx_consent(dir: &FsPath, id: &str) -> Option<String> {
+    let (_, binding, challenge) = consents().remove(&(dir.into(), id.into()))?;
+    challenge.is_none().then_some(binding)
+}
+
+fn private_review(view: Value) -> Response {
+    ([(CACHE_CONTROL, "private, no-store")], Json(view)).into_response()
+}
+
+pub(super) async fn wallet_app_approval_review(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, StatusCode> {
+    let wallet = require_wallet_app_launch_authority(&state.data_dir, &headers)
+        .map_err(|_| StatusCode::FORBIDDEN)?;
+    let (view, _) = checked_tx_review(&state, &wallet, &id, None)
+        .await
+        .map_err(|_| StatusCode::CONFLICT)?;
+    Ok(private_review(view))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ReviewInput {
+    wallet_token: String,
+    payload_hash: String,
+    review_id: Option<String>,
+}
+
+pub(super) async fn home_tx_review<const CONFIRM: bool>(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<ReviewInput>,
+) -> Result<Response, StatusCode> {
+    let auth =
+        require_paired_wallet_authority(&state, &headers, WALLET_CAPSULE_ID, &input.wallet_token)
+            .map_err(|_| StatusCode::FORBIDDEN)?;
+    let key = (state.data_dir.clone(), id.clone());
+    let review = checked_tx_review(&state, &auth.wallet, &id, None).await;
+    let mut map = consents();
+    let old = map.remove(&key);
+    let (view, binding) = review.map_err(|_| StatusCode::CONFLICT)?;
+    if view["payload_hash"] != input.payload_hash || map.len() >= 64 {
+        return Err(StatusCode::CONFLICT);
+    }
+    let challenge = (!CONFIRM).then(gateway_home_token::uuid_like_token);
+    let expires = view["expires_at"].as_u64().ok_or(StatusCode::CONFLICT)?;
+    let expected = (expires, binding.clone(), input.review_id);
+    if CONFIRM && (expected.2.is_none() || old != Some(expected)) {
+        return Err(StatusCode::CONFLICT);
+    }
+    map.insert(key, (expires, binding, challenge.clone()));
+    Ok(private_review(json!({"review":view,"review_id":challenge})))
+}
+
+pub(super) async fn home_wallet_connector_approval_handoff<const CHECK: bool>(
     State(state): State<GatewayState>,
     headers: HeaderMap,
     Path(request_id): Path<String>,
@@ -339,6 +406,14 @@ pub(super) async fn home_wallet_connector_approval_handoff(
         Ok(authority) => authority,
         Err(err) => return home_wallet_connector_authority_error_response(err),
     };
+    if CHECK {
+        return match pending_wallet_approval_request(&state, &authority.wallet, &request_id).await {
+            Ok(r) if r.connector_id.as_ref() == Some(&input.connector_id) => {
+                private_review(json!({"intent":r.intent}))
+            }
+            _ => StatusCode::CONFLICT.into_response(),
+        };
+    }
     match approve_external_wallet_request(
         &state,
         &state.data_dir,
@@ -472,6 +547,15 @@ async fn require_home_wallet_connector_authority(
     }
     ensure_wallet_connector_configured_async(&state.data_dir, connector_id).await?;
 
+    require_paired_wallet_authority(state, headers, connector_id, connector_token)
+}
+
+fn require_paired_wallet_authority(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    connector_id: &str,
+    connector_token: &str,
+) -> anyhow::Result<HomeWalletConnectorAuthority> {
     let home = require_home_runtime_wallet_authority(&state.data_dir, headers)?;
     let connector_launch =
         require_carried_home_launch_token(&state.data_dir, connector_token, &[connector_id])?;

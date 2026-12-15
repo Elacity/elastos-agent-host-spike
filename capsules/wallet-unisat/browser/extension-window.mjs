@@ -389,6 +389,12 @@ export function startExtensionWindow(kind, homeClipboard) {
     const data = event.data;
     if (event.source !== window.top || event.origin !== homeOrigin || data?.type !== 'home:wallet-connector-event'
       || !hasExactKeys(data, ['type', 'connectorId', 'event', 'value']) || data.connectorId !== CONNECTOR_ID) return;
+    if (kind === 'metamask' && data.event === 'select-request') return void refresh().then(() => {
+      const next = reduceSummary(requests.find(r => r.request_id === data.value), {connector: CONNECTOR_ID});
+      if (!next?.transaction || disposed || operation || uncertain) return;
+      revision += 1; clearActionWallet(); picked = true; fixedOutcome = false; preflightFailure = null;
+      selected = next; stage = chooseStage(); draw();
+    });
     // Home chooses the owner for each action. Earlier-wallet observations cannot
     // prevent selection for a different account. The last action still guards
     // another request for that same account. UniSat keeps its own discovery rule.

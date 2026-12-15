@@ -154,8 +154,11 @@ const stalledActiveShellReady = {
   target: "",
   route: "",
 };
-// Home's two sheets (Clipboard and web link) never stack: each refuses to show
-// while the other is on screen.
+const sheet = document.querySelector("#home-transaction");
+function retireReview(token = sheet?.owner?.homeToken) {
+  if (!token || sheet?.owner?.homeToken !== token) return;
+  sheet.owner = null; sheet.close(); document.querySelector("#transaction-fields").textContent = "";
+}
 const homeClipboardPromptRoot = document.querySelector("#home-clipboard-prompt");
 const homeLinkPromptRoot = document.querySelector("#home-link-prompt");
 const homeClipboardPrompt = createHomeClipboardPrompt({
@@ -164,7 +167,7 @@ const homeClipboardPrompt = createHomeClipboardPrompt({
   copy: document.querySelector("#home-clipboard-copy"),
   allowButton: document.querySelector("#home-clipboard-allow"),
   cancelButton: document.querySelector("#home-clipboard-cancel"),
-  otherSheetShown: () => !homeLinkPromptRoot.hidden,
+  otherSheetShown: () => sheet?.open || !homeLinkPromptRoot.hidden,
 });
 const homeClipboardHost = createHomeClipboardHost({
   prompt: homeClipboardPrompt,
@@ -192,7 +195,7 @@ const homeExternalLinkPrompt = createHomeExternalLinkPrompt({
     });
   },
   isLive: externalLinkSenderIsLive,
-  otherSheetShown: () => !homeClipboardPromptRoot.hidden,
+  otherSheetShown: () => sheet?.open || !homeClipboardPromptRoot.hidden,
 });
 const homeUpdateBar = document.querySelector("#home-update-bar");
 
@@ -368,6 +371,7 @@ function retireLaunchedAppContext(homeToken) {
   cancelLibraryPicker(context);
   homeClipboardHost.retireFrame(context.clipboardState);
   homeExternalLinkPrompt.retire(homeToken);
+  retireReview(homeToken);
   launchedAppContexts.delete(homeToken);
   return true;
 }
@@ -381,6 +385,7 @@ function clearLaunchedAppContexts() {
   }
   launchedAppContexts.clear();
   homeExternalLinkPrompt.clear();
+  retireReview();
   showV2App("");
 }
 
@@ -1957,6 +1962,7 @@ window.addEventListener("message", (event) => {
     if (context.kind === "app-frame") {
       // A reloaded app document cannot inherit its earlier link request.
       homeExternalLinkPrompt.retire(context.homeToken);
+      retireReview(context.homeToken);
       const app = launchedAppContexts.get(context.homeToken);
       if (app?.pickerRequest) cancelLibraryPicker(app);
       if (app?.pickerOwner?.phase === "delivering") settleLibraryPicker(app.pickerOwner, false);
@@ -2001,6 +2007,35 @@ window.addEventListener("message", (event) => {
     changed: () => {void refreshSignedHomeSession();},
     focus: () => postToActiveShell({type:'home:gui-command',command:'focus-window',homeToken:context.homeToken}),
   })) return;
+  if (data.type === "home:review-transaction") {
+    const {homeToken, requestId, payloadHash} = data;
+    if (context.kind !== "app-frame" || context.targetId !== "wallet" || !hasExactMessageKeys(data, ["type","homeToken","requestId","payloadHash"])) return;
+    if (!sheet || sheet.open || !homeLinkPromptRoot.hidden || !homeClipboardPromptRoot.hidden) return;
+    sheet.owner = context;
+    const current = () => sheet.owner === context && context.authorityCurrent?.() && launchedAppContexts.get(homeToken)?.expiresAt > Date.now() && homeMessageContext(event,data)?.homeToken === homeToken;
+    const post = (step,review_id) => fetchJson(`/api/apps/home/wallet-connector/approvals/${encodeURIComponent(requestId)}/${step}`,
+      {method:"POST", body:JSON.stringify({wallet_token:homeToken,payload_hash:payloadHash,review_id})});
+    const fields = document.querySelector("#transaction-fields"), confirm = document.querySelector("#transaction-confirm");
+    const cancel = () => sheet.owner === context && retireReview(homeToken);
+    const failed = () => { if (current()) { fields.textContent = "Request unavailable. Cancel and refresh Wallet."; confirm.disabled = true; } };
+    if (!current()) return cancel();
+    fields.textContent = "Checking transaction…"; confirm.disabled = true;
+    sheet.oncancel = document.querySelector("#transaction-cancel").onclick = cancel;
+    sheet.showModal();
+    return post("review").then(({review:{request_id, payload_hash, requesting_app, transaction:t},review_id}) => {
+      if (!current() || request_id !== requestId || payload_hash !== payloadHash || !review_id) return failed();
+      fields.textContent = `App ${requesting_app} · Chain ${t.chain_id}\nFrom ${t.from}\nTo ${t.to}\nAmount ${BigInt(t.value)} wei · Nonce ${BigInt(t.nonce)}\nGas limit ${BigInt(t.gas_limit)} units · Gas price ${BigInt(t.gas_price)} wei per gas\nData ${t.data}\nHash ${payload_hash}`;
+      confirm.disabled = false;
+      confirm.onclick = e => {
+        if (!e.isTrusted || !current() || confirm.disabled) return;
+        confirm.disabled = true;
+        post("confirm",review_id).then(() => current() && signinConnectorWindow("metamask")).then(frame => {
+          if (frame && current()) frame.source.postMessage({type:"home:wallet-connector-event",connectorId:"wallet-metamask",event:"select-request",value:requestId},OPAQUE_FRAME_TARGET);
+          cancel();
+        }).catch(failed);
+      };
+    }).catch(failed);
+  }
   if (handleHomeWalletConnectorEffect(event, context, data)) {
     return;
   }

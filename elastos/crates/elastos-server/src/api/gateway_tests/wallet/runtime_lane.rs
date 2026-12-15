@@ -18,6 +18,9 @@ async fn read_private(app: &Router, token: &str, route: &str) -> Value {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+    if route.ends_with("/review") {
+        assert_eq!(response.headers()["cache-control"], "private, no-store");
+    }
     serde_json::from_slice(
         &axum::body::to_bytes(response.into_body(), 1024 * 1024)
             .await
@@ -320,6 +323,7 @@ async fn n7_browser_site_projection_all_surfaces_transactions() {
             body["wallet_approvals"]["approval_requests"][0]["requesting_origin"],
             "https://shop.example"
         );
+        assert!(!body.to_string().contains("payload"));
         let body = read_private(&app, &inbox, "/api/apps/inbox/summary").await;
         let entry = body["notifications"]["entries"]
             .as_array()
@@ -351,6 +355,83 @@ async fn n7_browser_site_projection_all_surfaces_transactions() {
             );
             provider.approvals.lock().await[0] = original.clone();
         }
+        let Some(actor @ WALLET_METAMASK_CAPSULE_ID) = connector else {
+            continue;
+        };
+        let id = original["request_id"].as_str().unwrap();
+        let action = format!("wallet-review-request:{id}");
+        assert_eq!(entry["action_ref"]["action_id"], action);
+        assert!(!body.to_string().contains("payload"));
+        let url = format!("/api/apps/wallet/wallet/approvals/{id}/review");
+        let view = read_private(&app, &wallet, &url).await;
+        assert_eq!(view["requesting_app"], "browser");
+        assert_eq!(view["payload_hash"], original["payload_hash"]);
+        assert_eq!(view["transaction"].as_object().unwrap().len(), 8);
+        for (key, value) in view["transaction"].as_object().unwrap() {
+            assert_eq!(value, &original["payload"][key]);
+        }
+        let call = async |token: &str, action: &str, value: Value| {
+            let base = format!("/api/apps/home/wallet-connector/approvals/{id}");
+            let req = if action.is_empty() {
+                test_browser_request("localhost:61180", "null").uri(&url)
+            } else {
+                test_browser_request("localhost:61180", "http://localhost:61180")
+                    .method("POST")
+                    .uri(format!("{base}/{action}"))
+            };
+            let req = req
+                .header("x-elastos-home-token", token)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(value.to_string()))
+                .unwrap();
+            let r = app.clone().oneshot(req).await.unwrap();
+            if !r.status().is_success() {
+                return Value::Null;
+            }
+            let bytes = axum::body::to_bytes(r.into_body(), 65536).await.unwrap();
+            serde_json::from_slice(&bytes).unwrap()
+        };
+        let denied = async |token: &str| assert!(call(token, "", Value::Null).await.is_null());
+        let stale = app_token_for_authority(dir.path(), "wallet", &authority);
+        denied(&inbox).await;
+        denied(&stale).await;
+        let post = |action, value| call(&authority.home_token, action, value);
+        let token = projection_launch_token_for_authority_context(dir.path(), actor, &authority);
+        let args = json!({"schema":"elastos.home.wallet-connector.effect.request/v1",
+            "connector_id":actor,"connector_token":token});
+        let handoff = async || post("handoff", args.clone()).await;
+        let input = json!({"wallet_token":wallet,"payload_hash":view["payload_hash"]});
+        let confirm = async || {
+            let r = post("review", input.clone()).await;
+            assert_eq!(r["review"], view);
+            let mut body = input.clone();
+            body["review_id"] = r["review_id"].clone();
+            assert_eq!(post("confirm", body.clone()).await["review"], view);
+            body
+        };
+        assert!(handoff().await.is_null());
+        let changes = json!({"/payload/value":"0x2","/payload_hash":"0x00","/status":"rejected","/expires_at":1});
+        for (path, value) in changes.as_object().unwrap() {
+            let old = confirm().await;
+            let mut rows = provider.approvals.lock().await;
+            *rows[0].pointer_mut(path).unwrap() = value.clone();
+            drop(rows);
+            assert!(handoff().await.is_null());
+            provider.approvals.lock().await[0] = original.clone();
+            assert!(post("confirm", old).await.is_null());
+            assert!(handoff().await.is_null());
+        }
+        let account = provider.accounts.lock().await.pop().unwrap();
+        denied(&wallet).await;
+        provider.accounts.lock().await.push(account);
+        provider.approvals.lock().await.push(original.clone());
+        denied(&wallet).await;
+        provider.approvals.lock().await.pop();
+        let old = confirm().await;
+        let (one, two) = tokio::join!(handoff(), handoff());
+        assert_ne!(one["handoff"].is_object(), two["handoff"].is_object());
+        assert!(post("confirm", old).await.is_null());
+        assert!(handoff().await.is_null());
     }
 }
 
