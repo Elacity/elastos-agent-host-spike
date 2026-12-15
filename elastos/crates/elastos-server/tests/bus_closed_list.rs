@@ -229,14 +229,16 @@ fn mapped_pairs_from(source: &[Token]) -> BTreeMap<String, BTreeSet<String>> {
 /// (`.git`, `node_modules`, `target`, `target-build`), the `lab/` and
 /// `examples/` trees, and test fixture folders (`fixtures`, `testdata`):
 /// those carry no shipping first-party provider. A manifest joins the count
-/// only with `role: "provider"` and `author: "elastos"`. The manifests used
-/// are printed, one per line, with the scheme each declares.
+/// only with `role: "provider"` and `author: "elastos"`. Home sends loads
+/// over its dedicated WorkerChannel (worker_load_home.rs), so check those
+/// declarations separately from the operations available to the Bus.
 fn manifests() -> BTreeMap<String, BTreeSet<String>> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let mut paths = Vec::new();
     collect_manifest_paths(&root, &mut paths);
     paths.sort();
-    let mut result: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut bus: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut home_only = BTreeMap::new();
     let mut used = Vec::new();
     for path in &paths {
         let manifest: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
@@ -252,20 +254,25 @@ fn manifests() -> BTreeMap<String, BTreeSet<String>> {
         let Some(provides) = manifest.get("provides").and_then(|v| v.as_str()) else {
             continue;
         };
-        let scheme = if let Some(rest) = provides.strip_prefix("elastos://") {
-            rest.split('/').next().unwrap().to_owned()
+        let relative = path.strip_prefix(&root).unwrap();
+        let (scheme, inventory) = if let Some(rest) = provides.strip_prefix("elastos://") {
+            (rest.split('/').next().unwrap(), &mut bus)
         } else if provides.starts_with("localhost://WebSpaces/") {
-            "webspace".to_owned()
+            ("webspace", &mut bus)
         } else if provides == "localhost://*" {
-            "localhost".to_owned()
+            ("localhost", &mut bus)
+        } else if provides == "localhost://worker/*" {
+            assert_eq!(
+                relative,
+                Path::new("capsules/elastos-component-worker/capsule.json")
+            );
+            assert_eq!(manifest["name"], "elastos-component-worker");
+            ("worker", &mut home_only)
         } else {
             panic!("unknown first-party provider scheme in {}", path.display());
         };
-        used.push(format!(
-            "{} -> {scheme}",
-            path.strip_prefix(&root).unwrap().display()
-        ));
-        let ops = result.entry(scheme).or_default();
+        used.push(format!("{} -> {scheme}", relative.display()));
+        let ops = inventory.entry(scheme.to_owned()).or_default();
         for capability in capabilities {
             for op in capability["operations"].as_array().unwrap() {
                 ops.insert(op.as_str().unwrap().to_owned());
@@ -276,7 +283,17 @@ fn manifests() -> BTreeMap<String, BTreeSet<String>> {
     for entry in &used {
         println!("  {entry}");
     }
-    result
+    assert_eq!(
+        pairs(&home_only),
+        BTreeSet::from([("worker".to_owned(), "load".to_owned())])
+    );
+    for scheme in ["worker", "localhost"] {
+        assert!(
+            elastos_server::provider_resource::provider_operation_action(scheme, "load").is_none(),
+            "Home owns worker loads: {scheme}/load entered the Bus action map"
+        );
+    }
+    bus
 }
 
 fn collect_manifest_paths(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -821,11 +838,8 @@ fn bus_v2_doc_lists_no_open_addressing_decision() {
 }
 
 /// OPEN (P2-3 and P2-10): report both directions of manifest/action drift.
-/// The manifest scan walks the repository (see `manifests`); today it finds
-/// 15 first-party provider manifests (v2.0.2 deleted the four legacy
-/// decrypt, drm, key and rights provider manifests), including
-/// `elastos/capsules/localhost-provider/capsule.json` with its seven
-/// localhost operations.
+/// The Bus inventory includes the localhost provider's seven operations.
+/// The manifest walk checks the Home-only worker separately.
 #[test]
 fn declared_versus_mapped_open() {
     let declared = pairs(&manifests());
