@@ -4161,16 +4161,84 @@ pub(crate) mod tests {
         write_secret_bytes_atomic(&path(f.data.path()).unwrap(), &original).unwrap();
         assert_eq!(signin(&f).proof_binding_id, id);
     }
+
+    fn corrupt_store_with_active_wallet_session() -> (Fixture, AuthSessionGrantV1) {
+        let f = fixture();
+        enabled(&f);
+        let session = signin(&f);
+        let data = f.data.path();
+        assert!(is_auth_session_active(data, &session.session_id, now_ts()).unwrap());
+        assert_eq!(
+            load_active_session_grant(data, &session.session_id, now_ts())
+                .unwrap()
+                .grant_id,
+            session.grant_id
+        );
+        write_secret_bytes_atomic(&path(data).unwrap(), b"broken-json").unwrap();
+        (f, session)
+    }
+
+    #[test]
+    fn wallet_malformed_sidecar_fails_session_activity_checks() {
+        let (f, session) = corrupt_store_with_active_wallet_session();
+        for grant in [&session, &f.actor] {
+            let error =
+                is_auth_session_active(f.data.path(), &grant.session_id, now_ts()).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("failed to read the wallet sign-in store"),
+                "{error:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn wallet_malformed_sidecar_fails_grant_lookups() {
+        let (f, session) = corrupt_store_with_active_wallet_session();
+        for grant in [&session, &f.actor] {
+            let error =
+                load_active_session_grant(f.data.path(), &grant.session_id, now_ts()).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("failed to read the wallet sign-in store"),
+                "{error:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn wallet_malformed_sidecar_blocks_profile_confirmation_but_not_owner_setup_status() {
+        let (f, _) = corrupt_store_with_active_wallet_session();
+        let error = confirmed_initial_profile_name(f.data.path(), &f.actor).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("failed to read the wallet sign-in store"),
+            "{error:#}"
+        );
+        assert!(!owner_setup_pending(f.data.path()).unwrap());
+    }
+
     #[test]
     fn wallet_malformed_sidecar_refuses_wallets_and_preserves_passkey_access() {
         let f = fixture();
         let id = enabled(&f);
         let session = signin(&f);
-        write_secret_bytes_atomic(&path(f.data.path()).unwrap(), b"broken-json").unwrap();
+        let file = path(f.data.path()).unwrap();
+        let original = std::fs::read(&file).unwrap();
+        write_secret_bytes_atomic(&file, b"broken-json").unwrap();
         assert!(principal(f.data.path(), &id).is_err());
         assert!(load_active_session_grant(f.data.path(), &session.session_id, now_ts()).is_err());
-        assert!(load_active_session_grant(f.data.path(), &f.actor.session_id, now_ts()).is_ok());
+        assert!(load_auth_state(f.data.path())
+            .unwrap()
+            .sessions
+            .iter()
+            .any(|s| s.grant.grant_id == f.actor.grant_id));
         assert!(renew_session_grant(f.data.path(), f.actor.clone()).is_ok());
+        write_secret_bytes_atomic(&file, &original).unwrap();
+        assert!(load_active_session_grant(f.data.path(), &f.actor.session_id, now_ts()).is_ok());
     }
     #[test]
     fn wallet_unisat_add_signin_binds_account_and_enables_without_relay_permission() {

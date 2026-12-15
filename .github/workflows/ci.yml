@@ -41,7 +41,7 @@ env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
   # Reviewed ARM64 archive pin, shared by the producer and every CI consumer.
-  CI_LLAMA_AMD64_SHA256: 0dee60d855f864aa9e8a7200014baf9419e3a4c9ccb3f3609532aad0ed34f2c0
+  CI_LLAMA_AMD64_SHA256: 13cdb2749401f54e737584b830187c0148ce71625336f6e7a482b02bda534028
   CI_LLAMA_ARM64_SHA256: a92e404708feae91cbede43322e445971450de8a204f4ff51502a7f42f5df8b8
   # The released Runtime the mixed-version Community gate pairs the head with.
   CI_MIXED_VERSION_TAG: ${{ inputs.mixed_version_tag || 'v2.0.1' }}
@@ -381,7 +381,23 @@ jobs:
           export RECIPE_COMMIT
           bash scripts/build/build-llama-server-bundle.sh --platform linux-amd64 "$RUNNER_TEMP/llama-amd64-bundle"
       - name: verify accepted AMD64 engine archive
-        run: bash scripts/build/build-llama-server-bundle.sh --platform linux-amd64 --verify-archive "$RUNNER_TEMP/llama-amd64-bundle"
+        run: |
+          bash scripts/build/build-llama-server-bundle.sh --platform linux-amd64 --verify-archive "$RUNNER_TEMP/llama-amd64-bundle"
+          archive="$RUNNER_TEMP/llama-amd64-bundle/llama-b10516-bin-ubuntu22.04-amd64-cpu.tar.gz"
+          binary_sha=$(tar -xOf "$archive" llama-b10516/llama-server | sha256sum)
+          gcc_version=$(gcc --version)
+          gxx_version=$(g++ --version)
+          ld_version=$(ld --version)
+          cmake_version=$(cmake --version)
+          binutils_version=$(dpkg-query -W -f='${Version}' binutils)
+          cmake_package=$(dpkg-query -W -f='${Version}' cmake)
+          printf 'llama-server sha256: %s\n' "${binary_sha%% *}"
+          printf 'gcc: %s\n' "${gcc_version%%$'\n'*}"
+          printf 'g++: %s\n' "${gxx_version%%$'\n'*}"
+          printf 'binutils: %s\n' "$binutils_version"
+          printf 'ld: %s\n' "${ld_version%%$'\n'*}"
+          printf 'cmake: %s\n' "${cmake_version%%$'\n'*}"
+          printf 'cmake-package: %s\n' "$cmake_package"
       - name: save pinned AMD64 engine
         if: ((github.event_name == 'push' && (github.ref == 'refs/heads/spike/agent-host' || github.ref == 'refs/heads/develop')) || (github.event_name == 'schedule' && github.ref == 'refs/heads/spike/agent-host')) && steps.engine-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -2000,6 +2016,7 @@ jobs:
     # spares about 80 macOS minutes when it fails; macOS is off the PR path.
     needs: source-gate
     env:
+      ELASTOS_UPDATE_HOP_TARGET_VERSION: "3.0.0"
       # Cargo and its C dependencies target macOS 11.0, not the runner SDK.
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
@@ -2388,6 +2405,7 @@ jobs:
     timeout-minutes: 150
     needs: [installed-app-paths, fork-gate]
     env:
+      ELASTOS_UPDATE_HOP_TARGET_VERSION: "3.0.0"
       CI_APT_PACKAGES: coturn e2fsprogs ffmpeg musl-tools nasm pkg-config
     steps:
       - name: set job build directories
