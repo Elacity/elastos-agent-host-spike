@@ -1486,7 +1486,7 @@ pub async fn launch_home_cli_resident(
 ) -> anyhow::Result<serde_json::Value> {
     let base = crate::local_http::LoopbackHttpBaseUrl::parse(api_url.trim())?;
     let grant = request_and_wait_for_exported_home_cli_grant(base.as_str()).await?;
-    let client = reqwest::Client::builder()
+    let client = crate::tls_provider::reqwest_client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .timeout(Duration::from_secs(75))

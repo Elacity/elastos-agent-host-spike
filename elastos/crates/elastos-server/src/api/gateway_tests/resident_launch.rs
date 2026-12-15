@@ -1029,20 +1029,21 @@ async fn home_owner_panel_trust_launch_and_frame_passes_real_gateway_owner_gate(
                 .await
                 .unwrap();
             let body: Value = serde_json::from_slice(&bytes).unwrap();
-            let has_text = body["nodes"].as_array().is_some_and(|nodes| {
-                nodes.iter().any(|node| {
-                    let text = node["text"].as_str().unwrap_or_default();
-                    node["kind"] == "text" && text.contains("v2-resident!")
-                })
-            });
-            if has_text {
+            if !body["nodes"].as_array().unwrap().is_empty() {
+                assert_eq!(
+                    body["nodes"],
+                    json!([{
+                        "kind": "paragraph",
+                        "spans": [{"style": "plain", "text": "v2-resident!"}]
+                    }])
+                );
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
     .await
-    .expect("owner reads resident text node through gateway");
+    .expect("owner reads resident paragraph through gateway");
 
     // Guest cannot read the owner's resident frame.
     let guest_frame = app

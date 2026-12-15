@@ -979,7 +979,7 @@ pub async fn home_launch_resident(
         let coords = load_live_runtime_coords(&state.data_dir)
             .await
             .ok_or_else(|| anyhow::anyhow!("local runtime is not running"))?;
-        let client = reqwest::Client::builder()
+        let client = crate::tls_provider::reqwest_client_builder()
             .timeout(std::time::Duration::from_secs(70))
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
