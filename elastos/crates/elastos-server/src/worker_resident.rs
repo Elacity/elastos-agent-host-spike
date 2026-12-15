@@ -64,6 +64,14 @@ pub(crate) enum TestStop {
 
 const SECOND: Duration = Duration::from_secs(1);
 
+#[derive(PartialEq, Eq)]
+enum StopWrite {
+    Idle,
+    Deferred,
+    Writing,
+    Sent,
+}
+
 async fn reap_for<T: AsyncRead + AsyncWrite + Unpin>(
     io: &mut T,
     signal_kill: &impl Fn(&mut T),
@@ -103,8 +111,7 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
     let mut ready = Some(request.ready);
     let (mut deadline, mut force) = (Some(start), None);
     let (mut status, mut eof, mut ended) = (None, false, None);
-    let mut controlled = false;
-    let mut stop_sent = false;
+    let mut stop_write = StopWrite::Idle;
     let mut escalated = false;
 
     // read() is cancellation safe. Keep the cursor and the first-byte timer
@@ -135,8 +142,12 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
             ensure!(wake == grace, "worker timeout");
             // Closing stdin here would race SIGKILL with the worker's EOF exit.
             request.order.observe_process_exit();
-            // Abandon the Run flush so buffered worker events can drain.
+            // The worker may have read the complete Run or Reply before
+            // grace expired. Drain its events with that call slot free.
             starting = false;
+            if stop_write == StopWrite::Deferred && pump.awaiting_flush() {
+                pump.reply_sent();
+            }
             pump.close();
             signal_kill(input.unsplit(output));
             (input, output) = tokio::io::split(&mut *io);
@@ -151,7 +162,7 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
         // The worker can see Run or Reply before the file reports completion.
         // Confirm Run and free the Reply slot before reading, even across exit.
         // Stop keeps reading so its acknowledgement can settle the flush.
-        let hold_input = pump.awaiting_flush() && (starting || force.is_none());
+        let hold_input = pump.awaiting_flush() && stop_write != StopWrite::Writing;
         let mut send_stop = false;
         tokio::select! {
             biased;
@@ -159,16 +170,14 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
             word = async { exit.wait_for(Option::is_some).await.map(|s| *s) }, if !exited => {
                 status = word?;
                 request.order.observe_process_exit();
-                if !starting && force.is_some() && !stop_sent {
-                    stop_sent = pump.settle_stop(&mut output, deadline.unwrap()).await?;
+                if stop_write == StopWrite::Writing && pump.settle_stop(&mut output, deadline.unwrap()).await? {
+                    stop_write = StopWrite::Sent;
                 }
             }
-            stop = &mut request.stop, if !terminal && !controlled => {
+            stop = &mut request.stop, if !terminal && stop_write == StopWrite::Idle => {
                 let at = stop.context("worker owner left")?;
-                // A complete Run may already be visible to the worker.
-                // Finish its flush before sending the requested Stop.
-                if starting && !pump.awaiting_flush() { return Ok(Outcome::Stopped); }
-                controlled = true;
+                if starting && !hold_input { return Ok(Outcome::Stopped); }
+                stop_write = StopWrite::Deferred;
                 cfg_host_test! {
                 if request.mode == TestStop::LoseWorker {
                     pump.close();
@@ -182,7 +191,13 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
                 deadline = Some(end);
                 let grace = at + SECOND;
                 force = Some(grace);
-                send_stop = !starting;
+                // Cancel dispatch now. Only the current Run or Reply may
+                // finish flushing before Stop takes the pipe.
+                if hold_input {
+                    pump.cancel_calls();
+                } else {
+                    send_stop = true;
+                }
             }
             progress = pump.poll_output(&mut output), if !terminal || hold_input => {
                 progress?;
@@ -192,17 +207,19 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
                     deadline = Some(deadline.unwrap_or(drain).min(drain));
                     continue;
                 }
-                if starting && pump.until.is_none() {
-                    starting = false;
-                    #[cfg(test)]
-                    if let Some(sent) = request.run_sent.take() { let _ = sent.send(()); }
+                if pump.until.is_none() {
+                    if starting {
+                        starting = false;
+                        #[cfg(test)]
+                        if let Some(sent) = request.run_sent.take() { let _ = sent.send(()); }
+                    }
                     if exited {
                         pump.close();
-                    } else {
-                        send_stop = force.is_some();
+                    } else if stop_write == StopWrite::Deferred {
+                        send_stop = true;
+                    } else if stop_write == StopWrite::Writing {
+                        stop_write = StopWrite::Sent;
                     }
-                } else {
-                    stop_sent |= force.is_some() && pump.until.is_none();
                 }
                 pump.complete()?;
             }
@@ -239,10 +256,10 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
                     Event::GuestReady => {}
                     Event::Ended(result) => {
                         if matches!(result, Outcome::Stopped | Outcome::StopDeadline) {
-                            if force.is_some() && !stop_sent {
-                                stop_sent = pump.settle_stop(&mut output, deadline.unwrap()).await?;
+                            if stop_write == StopWrite::Writing && pump.settle_stop(&mut output, deadline.unwrap()).await? {
+                                stop_write = StopWrite::Sent;
                             }
-                            ensure!(stop_sent, "worker acknowledged an unwritten Stop");
+                            ensure!(stop_write == StopWrite::Sent, "worker acknowledged an unwritten Stop");
                         }
                         request.order.observe_worker_end(result);
                         ended = Some(result);
@@ -253,7 +270,7 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
         if send_stop {
             let end = deadline.unwrap();
             if !pump.stop()? {
-                // The reply already occupies the pipe. Kill, then drain
+                // A partial reply occupies the pipe. Kill, then drain
                 // status and any Ended flushed before the signal.
                 reap_bound.store(true, Ordering::Relaxed);
                 #[cfg(test)]
@@ -271,6 +288,7 @@ pub(crate) async fn drive<T: AsyncRead + AsyncWrite + Unpin>(
                 escalated = true;
                 continue;
             }
+            stop_write = StopWrite::Writing;
             cfg_host_test! {
             if request.mode == TestStop::Stall {
                 // The installed worker waits for the last byte past the grace period.

@@ -165,6 +165,12 @@ impl Pump {
         self.pos != 0 && self.pos == self.frame.len()
     }
 
+    pub fn reply_sent(&mut self) {
+        if let Either::Right(run) = &mut self.wire {
+            run.reply_sent();
+        }
+    }
+
     // A worker can see the whole Stop before the pipe reports flush completion.
     pub async fn settle_stop(
         &mut self,
@@ -212,14 +218,16 @@ impl Pump {
                     return Err(err.into());
                 }
                 ensure!(Instant::now() < self.until.unwrap(), "late worker write");
-                if let Either::Right(run) = &mut self.wire {
-                    run.reply_sent();
-                }
                 self.frame.clear();
                 self.pos = 0;
                 self.until = None;
                 Ok::<_, anyhow::Error>(())
-            }, if self.until.is_some() => result?,
+            }, if self.until.is_some() => {
+                result?;
+                if self.until.is_none() {
+                    self.reply_sent();
+                }
+            }
             else => std::future::pending().await,
         }
         Ok(())
@@ -372,7 +380,40 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn immediate_call_waits_for_reply_flush() -> Result<()> {
-        for (v2, exit_first) in [(false, false), (true, false), (true, true)] {
+        reply_flush(DuringFlush::Continue).await?;
+        reply_flush(DuringFlush::Exit).await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cooperative_stop_during_reply_flush() -> Result<()> {
+        if crate::binaries::run_isolated(
+            "worker_resident::bus::tests::cooperative_stop_during_reply_flush",
+        ) {
+            reply_flush(DuringFlush::Stop).await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn forced_stop_during_reply_flush_drains_buffered_limit() -> Result<()> {
+        if crate::binaries::run_isolated(
+            "worker_resident::bus::tests::forced_stop_during_reply_flush_drains_buffered_limit",
+        ) {
+            reply_flush(DuringFlush::Force).await?;
+        }
+        Ok(())
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum DuringFlush {
+        Continue,
+        Exit,
+        Stop,
+        Force,
+    }
+
+    async fn reply_flush(case: DuringFlush) -> Result<()> {
+        for v2 in [false, true] {
             let (status, exit) = watch::channel(None);
             let endpoint: Endpoint = Arc::new(|call| {
                 async move {
@@ -391,8 +432,13 @@ mod tests {
                 }
                 .boxed()
             });
-            let (run, ready, _stop) = resident(v2, Some(endpoint));
-            let (mut worker, flush, task) = delayed_pipe(run, exit, || panic!("kill"));
+            let (run, ready, stop) = resident(v2, Some(endpoint));
+            let order = run.order.clone();
+            let killed = status.clone();
+            let (mut worker, flush, task) = delayed_pipe(run, exit, move || {
+                assert_eq!(case, DuringFlush::Force, "unexpected kill");
+                killed.send_replace(Some(libc::SIGKILL));
+            });
             let mut wire = loaded().read_bus_run(&read_body(&mut worker).await?, 1)?;
             flush.send(())?;
             let event = Outbound::Control(Event::GuestReady);
@@ -422,31 +468,54 @@ mod tests {
                 })
             };
             put(&mut worker, &body(&mut wire, next)).await;
-            if exit_first {
+            let at = Instant::now();
+            if matches!(case, DuringFlush::Stop | DuringFlush::Force) {
+                stop.send(at).unwrap();
+            }
+            if matches!(case, DuringFlush::Exit | DuringFlush::Force) {
                 let end = Outbound::Control(Event::Ended(Outcome::Limited));
                 put(&mut worker, &body(&mut wire, end)).await;
                 worker.shutdown().await?;
+                if case == DuringFlush::Force {
+                    let expected = if v2 {
+                        Outcome::StopDeadline
+                    } else {
+                        Outcome::Stopped
+                    };
+                    assert_eq!(task.await??, expected);
+                    assert!(order.ended_by_runtime_limit());
+                    assert!(Instant::now() >= at + SECOND);
+                    continue;
+                }
                 status.send_replace(Some(0));
             }
             tokio::time::sleep(Duration::from_millis(1)).await;
             assert!(
                 !task.is_finished(),
-                "next Call rejected during Reply flush (v2={v2}, exit={exit_first})"
+                "next Call rejected during Reply flush (v2={v2}, case={case:?})"
             );
             flush.send(())?;
-            if exit_first {
+            if case == DuringFlush::Exit {
                 assert_eq!(task.await??, Outcome::Limited);
                 assert_eq!(worker.read(&mut [0]).await?, 0, "reply after exit");
                 continue;
             }
-            assert!(matches!(wire.receive(&read_body(&mut worker).await?)?,
-                Some(Message::Data(id, Payload::Reply(_))) if id == slots + 1));
+            let frame = wire.receive(&read_body(&mut worker).await?)?;
+            let outcome = if case == DuringFlush::Stop {
+                assert_eq!(frame, Some(Message::Stop));
+                Outcome::Stopped
+            } else {
+                assert!(
+                    matches!(frame, Some(Message::Data(id, Payload::Reply(_))) if id == slots + 1)
+                );
+                Outcome::Returned
+            };
             flush.send(())?;
-            let end = Outbound::Control(Event::Ended(Outcome::Returned));
+            let end = Outbound::Control(Event::Ended(outcome));
             put(&mut worker, &body(&mut wire, end)).await;
             worker.shutdown().await?;
             status.send_replace(Some(0));
-            assert_eq!(task.await??, Outcome::Returned);
+            assert_eq!(task.await??, outcome);
         }
         Ok(())
     }
