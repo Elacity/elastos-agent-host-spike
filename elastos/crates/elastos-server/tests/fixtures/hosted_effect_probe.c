@@ -23,8 +23,15 @@ int main(void) {
 #endif
     char line[32768];
     while (fgets(line, sizeof(line), stdin)) {
-        if (strstr(line, "\"op\":\"init\"") ||
-            strstr(line, "\"op\":\"runs_create\"") ||
+        if (strstr(line, "\"op\":\"init\"")) {
+            /* System refreshes the empty probe with one hosted offer on Save. */
+            printf("{\"status\":\"ok\",\"data\":{\"provider\":\"model-provider\","
+                   "\"protocol_version\":\"elastos.model-provider/v1\",\"offers_ready\":%d}}\n",
+                   strstr(line, "\"offers\":[{") != NULL);
+            fflush(stdout);
+            continue;
+        }
+        if (strstr(line, "\"op\":\"runs_create\"") ||
             strstr(line, "\"op\":\"shutdown\"")) {
             puts("{\"status\":\"ok\"}"); fflush(stdout);
             if (strstr(line, "\"op\":\"shutdown\"")) return 0;

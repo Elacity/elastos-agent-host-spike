@@ -4807,7 +4807,7 @@ function publicSystemError(value, fallback) {
 const HOSTED_KEY_CHECK_PENDING = "Approve this connection in Inbox, then check the key again.";
 const HOSTED_KEY_REJECTED = "The provider rejected this key.";
 const HOSTED_SETUP_REFUSALS = [
-  "Hosted AI setup is paused. Ask the Home owner to restart the model service.",
+  "Hosted AI setup is paused. Ask the Home owner to restart Home.",
   "This Home blocks access to this provider. Ask the Home owner to check web access.",
 ];
 

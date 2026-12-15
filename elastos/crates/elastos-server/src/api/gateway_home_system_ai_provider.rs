@@ -49,7 +49,7 @@ async fn discard_staged_setup(
 }
 
 const HOSTED_EXTERNAL_HTTPS_PAUSED: &str =
-    "Hosted AI setup is paused. Ask the Home owner to restart the model service.";
+    "Hosted AI setup is paused. Ask the Home owner to restart Home.";
 #[cfg(any(test, target_os = "macos", target_os = "linux"))]
 const HOSTED_CONNECTION_PENDING: &str =
     "Approve this hosted connection in Inbox, then check the key again.";

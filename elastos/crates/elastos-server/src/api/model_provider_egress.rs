@@ -2048,6 +2048,69 @@ fn probe_authority() -> elastos_common::ProviderAuthority {
 }
 
 #[cfg(test)]
+pub(super) async fn spawn_hosted_probe(
+    dir: &Arc<tempfile::TempDir>,
+    heavy: &crate::test_support::HeavyTestPermit,
+    registry: Option<&elastos_runtime::provider::ProviderRegistry>,
+) -> (Arc<ProviderBridge>, UnixListener, String) {
+    use elastos_runtime::provider::bridge::ProviderConfig;
+    use serde_json::json;
+    use std::fs;
+
+    let base = dir.path().canonicalize().unwrap();
+    let source = base.join("hosted-effect-probe.c");
+    fs::write(
+        &source,
+        include_str!("../../tests/fixtures/hosted_effect_probe.c"),
+    )
+    .unwrap();
+    let script = base.join("hosted-effect-probe");
+    let compiler = if cfg!(target_os = "macos") {
+        "/usr/bin/clang"
+    } else {
+        "cc"
+    };
+    assert!(std::process::Command::new(compiler)
+        .args(["-O2", "-Wall", "-Wextra", "-o"])
+        .arg(&script)
+        .arg(&source)
+        .status()
+        .unwrap()
+        .success());
+    let config = ProviderConfig {
+        base_path: base.to_string_lossy().into_owned(),
+        extra: json!({"offers":[], "journal_dir":base.join("providers/model-provider/journal"),
+            "runtime_provider_authority": probe_authority()}),
+        ..Default::default()
+    };
+    let (bridge, sockets, vacant, confined_config, hosted_listener) =
+        crate::test_support::on_provider_runtime(ProviderBridge::spawn_confined_model(
+            &crate::test_support::fixture_executable(&script),
+            config,
+        ))
+        .await
+        .unwrap();
+    let hosted_socket = confined_config.extra["runtime_hosted_socket"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let bridge = Arc::new(bridge);
+    let settling = bridge.clone();
+    heavy.keep_until_released(dir.clone());
+    heavy.on_release(async move {
+        settling.shutdown().await.expect("test provider cleanup");
+    });
+    if let Some(registry) = registry {
+        registry.set_local_model_sockets(sockets, vacant).await;
+        bridge.register_local_model_ownership(registry).await;
+        registry
+            .set_hosted_model_socket(hosted_socket.clone())
+            .await;
+    }
+    (bridge, hosted_listener, hosted_socket)
+}
+
+#[cfg(test)]
 #[path = "model_provider_egress_tests/hosted_forward.rs"]
 pub(crate) mod hosted_forward;
 
@@ -4465,9 +4528,7 @@ mod tests {
         use elastos_model_contract::{
             model_input_hash, model_run_id, RuntimeCreateBinding, RUNTIME_CREATE_BINDING_SCHEMA,
         };
-        use elastos_runtime::provider::bridge::{
-            ProviderConfig, ProviderRequest, ProviderResponse,
-        };
+        use elastos_runtime::provider::bridge::{ProviderRequest, ProviderResponse};
 
         let dir = Arc::new(tempfile::tempdir().unwrap());
         let proof = admin_proof(dir.path());
@@ -4548,49 +4609,8 @@ mod tests {
             .unwrap(),
         };
         let destination = resolve_effect(dir.path(), &altered).unwrap();
-        let base = dir.path().canonicalize().unwrap();
-        let source = base.join("hosted-effect-probe.c");
-        fs::write(
-            &source,
-            include_str!("../../tests/fixtures/hosted_effect_probe.c"),
-        )
-        .unwrap();
-        let script = base.join("hosted-effect-probe");
-        let compiler = if cfg!(target_os = "macos") {
-            "/usr/bin/clang"
-        } else {
-            "cc"
-        };
-        assert!(std::process::Command::new(compiler)
-            .args(["-O2", "-Wall", "-Wextra", "-o"])
-            .arg(&script)
-            .arg(&source)
-            .status()
-            .unwrap()
-            .success());
-        let config = ProviderConfig {
-            base_path: base.to_string_lossy().into_owned(),
-            extra: json!({"offers":[], "journal_dir":base.join("providers/model-provider/journal"),
-                "runtime_provider_authority": probe_authority()}),
-            ..Default::default()
-        };
-        let (bridge, _, _, confined_config, hosted_listener) =
-            crate::test_support::on_provider_runtime(ProviderBridge::spawn_confined_model(
-                &crate::test_support::fixture_executable(&script),
-                config,
-            ))
-            .await
-            .unwrap();
-        let hosted_socket = confined_config.extra["runtime_hosted_socket"]
-            .as_str()
-            .unwrap();
-        let bridge = Arc::new(bridge);
-        let settling = bridge.clone();
-        let dir_hold = dir.clone();
-        heavy.keep_until_released(dir_hold);
-        heavy.on_release(async move {
-            settling.shutdown().await.expect("test provider cleanup");
-        });
+        let (bridge, hosted_listener, socket) = spawn_hosted_probe(&dir, &heavy, None).await;
+        let hosted_socket = socket.as_str();
         #[cfg(target_os = "linux")]
         if matches!(case, BrokerCase::OtherPid) {
             let identity = bridge.confined_model_identity().unwrap();

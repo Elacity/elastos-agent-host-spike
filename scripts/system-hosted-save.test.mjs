@@ -170,7 +170,7 @@ test("saved hosted connections keep management controls while Inbox owns access"
 });
 
 test("paused setup explains how to recover before a key check and on Save", async () => {
-  const reason = "Hosted AI setup is paused. Ask the Home owner to restart the model service.";
+  const reason = "Hosted AI setup is paused. Ask the Home owner to restart Home.";
   const f = fixture([], false, [], { hosted_external_https: "paused", hosted_external_https_reason: reason });
   await new Promise(setImmediate);
   assert.equal(f.node("#ai-provider-egress-note").textContent, reason);
