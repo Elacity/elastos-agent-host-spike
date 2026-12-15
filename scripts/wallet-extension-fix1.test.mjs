@@ -142,7 +142,9 @@ async function preflight(f, kind, fault, type) {
   await f.assertShared();
   const first=await f.top.evaluate(()=>({receipts:testState.receipts,requests:testState.requests,calls:testState.calls}));
   assert.equal(first.receipts.length,0);
-  assert.equal(first.requests[0].status,'approved');
+  const declined = type === 'transaction' && fault === 'account';
+  assert.equal(first.requests[0].status, declined ? 'rejected' : 'approved');
+  assert.equal(await f.top.evaluate(() => testState.declines?.length ?? 0), Number(declined));
   assert.equal(first.calls.filter(c=>['personal_sign','eth_signTypedData_v4','signMessage','eth_sendTransaction'].includes(c.method)).length,0,'Home refused before signing');
   await f.top.evaluate(()=>{testState.walletAddress=testState.address;testState.network='livenet';testState.refuseSwitch=false;});
   const beforeRead=await f.frame.evaluate(()=>window.__windowReadsFinished||0);

@@ -723,8 +723,14 @@ globalThis.fetch = async (url, init = {}) => {
     return jsonResponse(body.action === "release" ? {transaction} : {});
   }
   if (String(url).endsWith("/confirm")) { consent = body.review_id==="challenge" && body.payload_hash===payloadHash && structuredClone(txReview); return jsonResponse({}); }
+  if (url.includes("transaction") && (url.endsWith("/check") || url.endsWith("/handoff"))) {
+    if (body.connector_token !== liveToken) throw Error("stale session");
+    if (!consent) throw Error("Confirm in Home first");
+    if (handoffError) throw Error(handoffError);
+    if (consent.payload_hash !== txReview.payload_hash) throw Error("changed hash");
+    if (consent.transaction.value !== txReview.transaction.value) throw Error("changed payload");
+  }
   if (String(url).endsWith("/check")) {
-    if (body.connector_token !== liveToken && url.includes("transaction")) throw Error("stale session");
     return jsonResponse({intent:url.includes("transaction")?"transaction_intent":"signature"});
   }
   if (
@@ -741,10 +747,6 @@ globalThis.fetch = async (url, init = {}) => {
     };
     let handoff;
     if (requestId === "approval:transaction") {
-      if (!consent) throw Error("Confirm in Home first");
-      if (handoffError) throw Error(handoffError);
-      if (consent.payload_hash !== txReview.payload_hash) throw Error("changed hash");
-      if (consent.transaction.value !== txReview.transaction.value) throw Error("changed payload");
       consent = false;
       handoff = {
         ...common,
@@ -1969,8 +1971,54 @@ for (const [requestId, approvalRequestId, expectedMethod, expectedEffect] of [
 
 await refuseTx("used-confirmation");
 const generation = "ab".repeat(32);
+const approveTransaction = async id => {
+  sendWalletEffect(metamaskFrame, "wallet-metamask", "metamask-token", id, {
+    kind: "approve", approvalRequestId: txReview.request_id,
+  });
+  return (await waitForReply(metamaskFrame.replies, id)).payload;
+};
+bridgeChoice = null;
+for (const accounts of [[], [braveAddress]]) {
+  accountReplies = [accounts];
+  consent = structuredClone(txReview);
+  const before = requests.length, start = injectedProviderCalls.length;
+  const refused = await approveTransaction("unavailable-" + before);
+  assert(refused.error === "Home cannot confirm access to the account this request needs in your wallet."
+    && consent && !accountReplies.length && requests.slice(before).some(r => r.url.endsWith("/check"))
+    && !requests.slice(before).some(r => /\/(handoff|complete|bridge)$/.test(r.url))
+    && injectedProviderCalls.slice(start).every(c => c.method === "eth_accounts"),
+    "A locked or different account must leave Home confirmation available", refused);
+  const checkId = "check-again-" + before;
+  sendWalletEffect(metamaskFrame, "wallet-metamask", "metamask-token", checkId, {
+    kind: "check-access", linkedAddress: metamaskAddress,
+  });
+  const checked = await waitForReply(metamaskFrame.replies, checkId);
+  assert(checked.payload.result?.status === "available" && consent,
+    "Check again should restore access without consuming confirmation", checked);
+  const retried = await approveTransaction("restored-" + before);
+  assert(retried.result?.status === "completed" && !consent
+    && injectedProviderCalls.slice(start).filter(c => c.method === "eth_sendTransaction").length === 1,
+    "The original confirmation should work after account recovery", retried);
+}
+for (const [choice, replies] of [
+  [null, [[metamaskAddress], []]],
+  [null, [[metamaskAddress], [metamaskAddress], [braveAddress]]],
+  ["Direct", [[metamaskAddress], [metamaskAddress], [metamaskAddress], []]],
+]) {
+  bridgeChoice = choice;
+  accountReplies = replies;
+  consent = structuredClone(txReview);
+  const before = requests.length, start = injectedProviderCalls.length;
+  const refused = await approveTransaction("released-" + before);
+  const completions = requests.slice(before).filter(r => r.url.endsWith("/complete"));
+  const decline = completions[0]?.body;
+  assert(refused.error === "Switch to the connected account before approving." && !consent && !replies.length
+    && completions.length === 1 && decline?.declined === true && decline.payload_hash === payloadHash
+    && decline.signer === metamaskAddress && !injectedProviderCalls.slice(start).some(c => c.method === "eth_sendTransaction"),
+    "Account loss after handoff should decline the released transaction", refused);
+}
 for (const [label, replies] of [
-  ["Locked", [[]]],
+  ["Locked after handoff", [[metamaskAddress], []]],
   ["Changed account", [[metamaskAddress], [braveAddress]]],
   ["Changed before release", [[metamaskAddress], [metamaskAddress], [braveAddress]]],
 ]) {
@@ -1978,8 +2026,7 @@ for (const [label, replies] of [
   accountReplies = replies;
   consent = structuredClone(txReview);
   const before = requests.length, start = injectedProviderCalls.length, id = "account-" + before;
-  sendWalletEffect(metamaskFrame,"wallet-metamask","metamask-token",id,{kind:"approve",approvalRequestId:txReview.request_id});
-  const {payload} = await waitForReply(metamaskFrame.replies,id);
+  const payload = await approveTransaction(id);
   const controls = requests.slice(before).filter(r => r.url.endsWith("/bridge"));
   const cancel = controls[0]?.body;
   assert(replies.length === 0 && !heldTransaction && controls.length === 1 && cancel?.action === "cancel"
@@ -1996,8 +2043,7 @@ for (const [label, mode] of [["Use the Home bridge", "bridge"], ["Use my walletâ
     this.children.find(b => b.textContent === choice).onclick({isTrusted:true});
   };
   const start = injectedProviderCalls.length, before = requests.length, id = "choice-" + before;
-  sendWalletEffect(metamaskFrame,"wallet-metamask","metamask-token",id,{kind:"approve",approvalRequestId:txReview.request_id});
-  const {payload} = await waitForReply(metamaskFrame.replies,id);
+  const payload = await approveTransaction(id);
   const control = requests.slice(before).findLast(r => r.url.endsWith("/bridge"))?.body;
   if (label === "Add") assert(chainAdded && requests.slice(before).some(r => r.body?.action === "finish") && !JSON.stringify(payload).includes("/chain/esc/private"), label);
   assert(control?.action === (mode ? "release" : "cancel") && control.id === txReview.request_id && control.payload_hash === payloadHash

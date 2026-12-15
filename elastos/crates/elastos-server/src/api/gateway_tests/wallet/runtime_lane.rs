@@ -482,11 +482,10 @@ async fn n7_browser_site_projection_all_surfaces_transactions() {
             body
         };
         assert!(handoff().await.is_err());
-        assert_eq!(
-            post("check", args.clone()).await.unwrap()["intent"],
-            "transaction_intent"
-        );
+        let check = async || post("check", args.clone()).await;
+        assert_eq!(check().await, Err(StatusCode::CONFLICT));
         let body = challenge().await;
+        assert_eq!(check().await, Err(StatusCode::CONFLICT));
         assert!(
             handoff().await.is_err(),
             "review alone cannot authorize a send"
@@ -522,6 +521,7 @@ async fn n7_browser_site_projection_all_surfaces_transactions() {
         )
         .await;
         assert_eq!(post("confirm", body).await.unwrap()["review"], view);
+        assert_eq!(check().await.unwrap()["intent"], "transaction_intent");
         refuse_launches(actor, "connector_token", args.clone(), ["check", "handoff"]).await;
         call(&wallet, "reject", json!({})).await.unwrap();
         assert_eq!(provider.approvals.lock().await[0]["status"], "rejected");
@@ -549,6 +549,7 @@ async fn n7_browser_site_projection_all_surfaces_transactions() {
             let mut rows = provider.approvals.lock().await;
             *rows[0].pointer_mut(path).unwrap() = value.clone();
             drop(rows);
+            assert_eq!(check().await, Err(StatusCode::CONFLICT), "{path}");
             assert!(handoff().await.is_err());
             provider.approvals.lock().await[0] = original.clone();
             assert!(post("confirm", old).await.is_err());
@@ -563,6 +564,11 @@ async fn n7_browser_site_projection_all_surfaces_transactions() {
         let old = confirm().await;
         assert!(post("confirm", old.clone()).await.is_err());
         assert!(post("review", wrong).await.is_err());
+        // Account recovery can repeat the check before taking the one-use handoff.
+        for _ in 0..2 {
+            assert_eq!(check().await.unwrap()["intent"], "transaction_intent");
+            assert_eq!(provider.approvals.lock().await[0]["status"], "pending");
+        }
         let request_handoff = async || send(&authority.home_token, "handoff", args.clone()).await;
         let (one, two) = tokio::join!(request_handoff(), request_handoff());
         assert_ne!(one.is_ok(), two.is_ok());
@@ -589,10 +595,9 @@ async fn n7_browser_site_projection_all_surfaces_transactions() {
         changed["handoff"]["transaction"]["value"] = json!("0x2");
         refuse_reply(changed, "Changed value").await;
 
-        assert_eq!(
-            post("check", args.clone()).await.unwrap()["intent"],
-            "transaction_intent"
-        );
+        assert_eq!(check().await, Err(StatusCode::CONFLICT));
+        confirm().await;
+        assert_eq!(check().await.unwrap()["intent"], "transaction_intent");
         provider.approvals.lock().await[0]["intent"] = json!("browser_personal_sign");
         refuse_reply(reply, "Unreviewed transaction").await;
     }

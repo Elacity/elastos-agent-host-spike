@@ -127,11 +127,11 @@ window.runtimeFetch=async(url,init)=>{
  const requestId=decodeURIComponent(url.split('/approvals/')[1]?.split('/')[0]||'');
  const signerAddress=state.requests.find(r=>r.request_id===requestId)?.address ?? state.address;
  const body=JSON.parse(init.body), schema='elastos.home.wallet-connector.effect.result/v1';
- if(url.endsWith('/check'))return {intent:state.requests.find(r=>r.request_id===requestId)?.intent};
- if(url.endsWith('/handoff')){
+ if(url.endsWith('/check')||url.endsWith('/handoff')){
    const pending=state.requests.find(request=>request.request_id===requestId && request.status==='pending');
    if(state.mode==='unconfirmed')throw Error('request failed: 409 Conflict Confirm in Home first');
    if(!pending)throw Error('wallet approval request not found');
+   if(url.endsWith('/check'))return {intent:pending.intent};
    pending.status='approved';
    if(state.accountDuringHandoff){state.walletAddress=state.accountDuringHandoff;state.accountDuringHandoff=null;}
  }

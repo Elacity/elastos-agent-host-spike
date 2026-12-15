@@ -555,6 +555,30 @@ for (const engine of ['chromium','webkit']) for (const kind of ['metamask','unis
   }finally{await browser.close();}
 });
 
+for (const engine of ['chromium', 'webkit']) test(`${engine} MetaMask: retry a confirmed transaction after unlock or account switch`, {skip:engineSkip(engine)}, async () => {
+  const browser = await playwright[engine].launch({ headless: true });
+  try {
+    for (const accounts of [[], [B]]) {
+      const f = await fixture(browser, 'metamask', { saved: true, requests: 'transaction' });
+      try {
+        await f.state('transaction-waiting');
+        await f.top.evaluate(value => { testState.wallets[0].accounts = value; }, accounts);
+        await f.action('send-request').click();
+        await f.state('request-unsendable');
+        assert.equal(await f.top.evaluate(() => testState.requests[0].status), 'pending');
+        assert.deepEqual(await f.top.evaluate(() => testState.runtimeCalls.map(c => c.url.split('/').pop())), ['check']);
+        await f.top.evaluate(value => { testState.wallets[0].accounts = [value]; }, A);
+        await f.action('refresh-status').click();
+        await f.state('transaction-waiting');
+        await f.action('send-request').click();
+        await f.state('transaction-done');
+        assert.equal(await f.top.evaluate(() => testState.calls.filter(c => c.method === 'eth_sendTransaction').length), 1);
+        assert.equal(await f.top.evaluate(() => testState.receipts.length), 1);
+      } finally { await f.close(); }
+    }
+  } finally { await browser.close(); }
+});
+
 for (const engine of ['chromium','webkit']) test(`${engine} MetaMask: typed data and transaction wait, stop, failure, timeout and changed-account result`, {timeout:50000,skip:engineSkip(engine)}, async()=>{
   const browser=await playwright[engine].launch({headless:true});
   try{

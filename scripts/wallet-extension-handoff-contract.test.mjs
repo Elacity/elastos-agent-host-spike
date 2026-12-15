@@ -88,7 +88,9 @@ for(const engine of ['chromium','webkit'])for(const kind of ['metamask','unisat'
         const text=await f.frame.locator('body').innerText();
         assert.match(text,/This request can no longer be sent/);assert.match(text,/and (?:start|make) a new request/);assert.doesNotMatch(text,/try again|unknown/i);
         assert.equal(await f.action('send-request').count(),0);
-        assert.equal(await f.top.evaluate(()=>testState.requests[0].status),'approved');
+        const declined = transaction && fault === 'account';
+        assert.equal(await f.top.evaluate(()=>testState.requests[0].status), declined ? 'rejected' : 'approved');
+        if (declined) assert(await f.top.evaluate(() => testState.declines[0].signer === testState.address));
         await f.top.evaluate(()=>testState.walletAddress=testState.address);
         const beforeRead=await f.frame.evaluate(()=>window.__windowReadsFinished||0);release();await finished;await f.frame.waitForFunction(before=>(window.__windowReadsFinished||0)>before,beforeRead);await f.state('request-consumed');
         await f.top.evaluate(()=>emitWallet('accountsChanged',[testState.address]));

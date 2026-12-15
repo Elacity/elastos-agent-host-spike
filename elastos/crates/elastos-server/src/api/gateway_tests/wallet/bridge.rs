@@ -1145,6 +1145,30 @@ async fn exercise(d: &FsPath, owner: TestPasskeyAuthority, pin: Option<&'static 
         assert_eq!(saved()["external_dispatch"]["state"], "released");
         assert_eq!(saved()["external_dispatch"]["mode"], "bridge");
         assert!(!complete(&f, Some(&hash)).await);
+        if matches!(case, "revoked_session" | "revoked_passkey") {
+            use crate::auth;
+            if case == "revoked_session" {
+                auth::revoke_session_grant(d, &owner.session_id, now_ts()).unwrap();
+            } else {
+                add_second_active_passkey(
+                    d,
+                    &owner.principal_id,
+                    auth::RuntimePrincipalRole::Admin,
+                );
+                let grant =
+                    auth::load_active_session_grant(d, &owner.session_id, now_ts()).unwrap();
+                auth::revoke_passkey_binding(d, &owner.proof_binding_id, now_ts()).unwrap();
+                // Revoking a passkey also closes its sessions. Isolate the proof check.
+                auth::store_session_grant(d, grant).unwrap();
+                auth::load_active_session_grant(d, &owner.session_id, now_ts()).unwrap();
+            }
+            assert_eq!(f.read(&url, "eth_chainId").await, Some(json!("0x14")));
+            f.reads.resume.notify_one();
+            assert!(send().await.is_none());
+            assert_eq!(f.reads.count.load(Ordering::SeqCst), 0);
+            assert_eq!(saved()["external_dispatch"]["state"], "released");
+            return;
+        }
         if case == "cancel_send" {
             let held = provider.approvals.lock().await;
             let cancel = f.control(control("cancel"));
@@ -1805,6 +1829,25 @@ async fn home_dispatch() {
             .await
             .expect(case);
     }
+}
+
+#[tokio::test]
+async fn dispatch_refuses_revoked_session() {
+    let (dir, owner) = setup();
+    exercise(dir.path(), owner, Some(PIN), "revoked_session").await;
+}
+
+#[tokio::test]
+async fn dispatch_refuses_revoked_passkey() {
+    // The first admin grants Browser internet independently of the wallet signer.
+    let (dir, _admin) = setup();
+    let owner = passkey_authority_with_profile_role_credential(
+        dir.path(),
+        "Signer",
+        crate::auth::RuntimePrincipalRole::Admin,
+        "wallet-signer",
+    );
+    exercise(dir.path(), owner, Some(PIN), "revoked_passkey").await;
 }
 
 #[tokio::test]

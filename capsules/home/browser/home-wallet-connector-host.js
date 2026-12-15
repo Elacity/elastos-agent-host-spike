@@ -369,14 +369,17 @@ async function linkBitcoinWallet(connectorToken, expected) {
 
 async function completeApproval(connectorId, connectorToken, approvalRequestId, linkedAddress) {
   const bitcoin = connectorId === UNISAT_CONNECTOR_ID ? requireUniSatProvider() : null;
-  const check = !bitcoin && await runtimePost(`/api/apps/home/wallet-connector/approvals/${encodeURIComponent(approvalRequestId)}/check`, connectorBody(connectorId,connectorToken));
-  let selected = check?.intent && check.intent !== "transaction_intent" ? await walletForAccount(linkedAddress) : null;
-  if (selected) ensureWalletPresent(selected);
   const encodedRequestId = encodeURIComponent(approvalRequestId);
-  const response = await runtimePost(
-    `/api/apps/home/wallet-connector/approvals/${encodedRequestId}/handoff`,
-    connectorBody(connectorId, connectorToken),
-  );
+  const path = `/api/apps/home/wallet-connector/approvals/${encodedRequestId}`;
+  const body = connectorBody(connectorId, connectorToken);
+  let selected;
+  if (!bitcoin) {
+    const check = await runtimePost(`${path}/check`, body);
+    if (!boundedText(check?.intent, 128)) throw new Error("Runtime could not confirm this wallet request.");
+    selected = await walletForAccount(linkedAddress);
+    ensureWalletPresent(selected);
+  }
+  const response = await runtimePost(`${path}/handoff`, body);
   const { handoff, evmChains } = requireHandoffResponse(
     response,
     connectorId,
@@ -387,14 +390,8 @@ async function completeApproval(connectorId, connectorToken, approvalRequestId, 
     action, id: handoff.request_id, ...fields,
   });
   try {
-    if (!bitcoin && !selected) {
-      try {
-        ensureSameAddress(linkedAddress, handoff.signer, "Wallet account changed.");
-        selected = await walletForAccount(handoff.signer);
-        ensureWalletPresent(selected);
-      } catch {
-        throw new WalletAccountError();
-      }
+    if (!bitcoin && normalizeAddress(linkedAddress) !== normalizeAddress(handoff.signer)) {
+      throw new WalletAccountError();
     }
     const provider = bitcoin || selected.provider;
     observeWalletProvider(provider, connectorId);
@@ -408,8 +405,8 @@ async function completeApproval(connectorId, connectorToken, approvalRequestId, 
       if (error instanceof WalletAccountError) throw error;
       throw new Error("Home could not release the transaction. Request a new review.");
     }
-    if (Number(error?.code) === 4001) {
-      await runtimePost(`/api/apps/home/wallet-connector/approvals/${encodedRequestId}/complete`,
+    if (Number(error?.code) === 4001 || (handoff.transaction && error instanceof WalletAccountError)) {
+      await runtimePost(`${path}/complete`,
         connectorBody(connectorId, connectorToken, {payload_hash:handoff.payload_hash,signer:handoff.signer,declined:true}));
     } else if (handoff.chain_id) {
       throw new Error("Home could not confirm the transaction. Check your wallet before requesting a new review.");
@@ -430,7 +427,7 @@ async function approvalSigner(provider, handoff) {
     ensureSameAddress(signer, handoff.signer, "Switch to the connected account before approving.");
     return signer;
   } catch (error) {
-    if (handoff.chain_id && !handoff.transaction) throw new WalletAccountError();
+    if (handoff.intent === "transaction_intent") throw new WalletAccountError();
     throw error;
   }
 }

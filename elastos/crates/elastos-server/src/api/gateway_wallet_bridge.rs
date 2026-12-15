@@ -559,7 +559,8 @@ async fn broadcast(
     let (network, hash, fence) = {
         let mut book = bridge.lock().await;
         book.prune();
-        let owner = h.wallet.verified_context().principal_id();
+        let context = h.wallet.verified_context();
+        let owner = context.principal_id();
         let a = book.0.get(owner).context("Cancelled")?;
         ensure!(a.handoff.as_ref().is_some_and(|live| Arc::ptr_eq(live, &h)));
         let binding = a.armed.as_ref().context("Unarmed")?;
@@ -568,6 +569,17 @@ async fn broadcast(
         let rows = records(&state.data_dir, owner, None)?;
         ensure!(rows.get(key).is_some_and(|row| row.1 == digest));
         let fence = bridge_internet(state).await?;
+        // The bridge registration can outlive the session that released this transaction.
+        let data = home_launch_auth_data_dir(&state.data_dir);
+        let grant = auth::load_active_session_grant(&data, context.session_id(), now_ts())?;
+        ensure!(
+            grant.principal_id == owner
+                && grant.grant_id == context.grant_id()
+                && Some(grant.proof_binding_id.as_str()) == context.proof_binding_id()
+        );
+        let signer = auth::load_principal_for_proof_binding(&data, &grant.proof_binding_id)?;
+        ensure!(signer.principal_id == owner);
+        auth::ensure_proof_binding_not_revoked(&signer)?;
         let (network, hash) = h.sending(state, chain, raw, binding).await?;
         book.0.remove(owner);
         (network, hash, fence)

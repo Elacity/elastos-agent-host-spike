@@ -354,9 +354,13 @@ pub(super) fn clear_tx_consent(dir: &FsPath, auth: &RuntimeWalletAuthority, id: 
     consents().remove(&consent_key(dir, auth, id));
 }
 
+fn has_tx_consent(map: &Consents, key: &ConsentKey, binding: &str) -> bool {
+    matches!(map.get(key), Some((_, saved, None)) if saved == binding)
+}
+
 pub(super) fn take_tx_consent(key: ConsentKey, binding: &str) -> bool {
     let mut map = consents();
-    if !matches!(map.get(&key), Some((_, saved, None)) if saved == binding) {
+    if !has_tx_consent(&map, &key, binding) {
         return false;
     }
     map.remove(&key);
@@ -441,6 +445,19 @@ pub(super) async fn home_wallet_connector_approval_handoff<const CHECK: bool>(
     if CHECK {
         return match pending_wallet_approval_request(&state, &authority.wallet, &request_id).await {
             Ok(r) if r.connector_id.as_ref() == Some(&input.connector_id) => {
+                if r.intent == "transaction_intent" {
+                    let wallet = &authority.wallet;
+                    let Ok((_, binding)) =
+                        checked_tx_review(&state, wallet, &request_id, None).await
+                    else {
+                        return wallet_conflict("This wallet request has changed.");
+                    };
+                    // Only handoff consumes confirmation. The wallet may still need unlocking.
+                    let key = consent_key(&state.data_dir, wallet, &request_id);
+                    if !has_tx_consent(&consents(), &key, &binding) {
+                        return wallet_conflict("Confirm in Home first");
+                    }
+                }
                 private_review(json!({"intent":r.intent}))
             }
             _ => wallet_conflict("This wallet request is no longer pending."),
