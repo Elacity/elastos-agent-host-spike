@@ -3942,6 +3942,18 @@ fn home_services_request_shared(
     }
 }
 
+fn verify_service_identity(
+    root: &std::path::Path,
+    identity: &AdmittedIdentity,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        elastos_identity::store::load_optional_existing_did(root)?.as_deref()
+            == Some(identity.did()),
+        "Services identity changed"
+    );
+    Ok(())
+}
+
 impl ServicePermit<'_> {
     /// Called once on the Runtime blocking worker after channel admission.
     pub fn execute(self, call: ServiceCall) -> anyhow::Result<()> {
@@ -3958,18 +3970,11 @@ impl ServicePermit<'_> {
             .discovery_service
             .as_ref()
             .context("Services offline")?;
-        ensure!(
-            load_existing_gateway_runtime_did(root).as_deref() == Some(self.identity.did()),
-            "Services identity changed"
-        );
+        verify_service_identity(root, self.identity)?;
         let grant = crate::auth::load_active_session_grant(root, self.session_id, now_ts())?;
-        let app = if matches!(call.intent, Decision { .. }) {
-            INBOX_CAPSULE_ID
-        } else {
-            SERVICES_CAPSULE_ID
-        };
+        // Inbox and Services run as projections of Home.
         ensure!(
-            grant.grant_id == self.grant_id && grant.apps.iter().any(|id| id == app),
+            grant.grant_id == self.grant_id && grant.apps.iter().any(|id| id == HOME_CAPSULE_ID),
             "Services grant mismatch"
         );
         let principal =
@@ -3987,7 +3992,11 @@ impl ServicePermit<'_> {
                 revision,
             } => {
                 ensure!(request_id.trim() == request_id, "invalid Services request");
-                return home_services_record_access_decision(
+                ensure!(
+                    !approve || principal.proof_binding.passkey.is_some(),
+                    "Services approval requires a passkey"
+                );
+                let recorded = home_services_record_access_decision(
                     root,
                     &context,
                     Some(self.registry),
@@ -3995,8 +4004,18 @@ impl ServicePermit<'_> {
                     &request_id,
                     if approve { "approved" } else { "denied" },
                     Some((self.identity, revision)),
-                )?
-                .delivery;
+                )?;
+                // A saved denial takes effect even when the peer is offline.
+                if !approve {
+                    tokio::runtime::Handle::current().block_on(
+                        super::gateway_model_service::cancel_grant_runs(
+                            self.registry.clone(),
+                            root,
+                            &super::model_grant_id(&request_id),
+                        ),
+                    )?;
+                }
+                return recorded.delivery;
             }
             CatalogResponse {
                 peer_id,
@@ -4011,7 +4030,8 @@ impl ServicePermit<'_> {
                     .pending_model_catalogs
                     .get(&peer_id)
                     .filter(|r| r.request_id == request_id && r.requester_peer_id == peer_id)
-                    .context("catalog request unavailable")?;
+                    .context("catalog request unavailable")?
+                    .clone();
                 let now = now_ts();
                 ensure!(
                     home_services_local_model_shared(root, &context)?
@@ -4027,6 +4047,11 @@ impl ServicePermit<'_> {
                         ),
                     "catalog response pending"
                 );
+                state.catalog_last_response_at.insert(peer_id.clone(), now);
+                state.updated_at = now;
+                home_save_services_requests_state(root, &context, &state)?;
+                drop(_guard);
+
                 let runtime = services_attach_peer_runtime_blocking(root, Some(service))?;
                 services_peer_gossip_join_blocking(&runtime, HOME_SERVICES_REQUESTS_TOPIC, "dht")?;
                 home_services_send_model_catalog_response(
@@ -4035,12 +4060,23 @@ impl ServicePermit<'_> {
                     Some(service),
                     &runtime,
                     self.registry,
-                    pending,
+                    &pending,
                     Some(self.identity),
                 )?;
+
+                let _guard = lock
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("Services state is unavailable"))?;
+                let mut state = home_services_requests_state(root, &context)?;
+                if state
+                    .pending_model_catalogs
+                    .get(&peer_id)
+                    .is_none_or(|r| r.request_id != request_id)
+                {
+                    return Ok(());
+                }
                 state.pending_model_catalogs.remove(&peer_id);
-                state.catalog_last_response_at.insert(peer_id, now);
-                state.updated_at = now;
+                state.updated_at = now_ts();
                 return home_save_services_requests_state(root, &context, &state);
             }
             Request { offer_id, model } => ("others", offer_id, model),
@@ -6368,6 +6404,9 @@ fn home_services_record_access_decision(
             )
             .await
         })??;
+        if let Some((identity, _)) = managed {
+            verify_service_identity(data_dir, identity)?;
+        }
         let requested_id = request
             .requested_model_offer_id
             .as_deref()
@@ -6413,6 +6452,10 @@ fn home_services_record_access_decision(
         .requests
         .insert(request_id.to_string(), request.clone());
     state.updated_at = revision;
+    // Bind the save to the admitted device under the decision lock.
+    if let Some((identity, _)) = managed {
+        verify_service_identity(data_dir, identity)?;
+    }
     // The provider owns revocation even when the requester cannot receive gossip.
     home_save_services_requests_state(data_dir, context, &state)?;
     let delivery = home_services_send_access_decision(
@@ -12309,7 +12352,16 @@ mod service_signing_tests {
     use std::os::unix::net::UnixStream;
     use std::path::Path;
 
+    type ProviderProbe = Box<dyn Fn(&str) + Send>;
+    const MODEL: &str = "qwen-local";
+    fn model_revision() -> String {
+        format!("sha256:{}", "a".repeat(64))
+    }
+
     struct Bus {
+        probe: Mutex<Option<ProviderProbe>>,
+        offline: std::sync::atomic::AtomicBool,
+        running: Mutex<BTreeSet<String>>,
         local: String,
         sent: Mutex<Vec<Value>>,
     }
@@ -12326,13 +12378,34 @@ mod service_signing_tests {
             unreachable!()
         }
         async fn send_raw(&self, req: &Value) -> Result<Value, ProviderError> {
-            Ok(match req["op"].as_str().unwrap() {
+            let op = req["op"].as_str().unwrap();
+            if let Some(probe) = self.probe.lock().unwrap().as_ref() {
+                probe(op);
+            }
+            Ok(match op {
                 "get_ticket" => json!({"data":{"node_id":self.local,"ticket":"fixture"}}),
                 "gossip_join" | "gossip_join_peers" => json!({"status":"ok"}),
-                "offers_list" => json!({"status":"ok","data":{"offers":[]}}),
+                "offers_list" => json!({"status":"ok","data":{
+                    "offers":[{"id":MODEL,"title":"Qwen","operation":"text.generate"}],
+                    "offer_revisions":{(MODEL):model_revision()}
+                }}),
+                "runs_create" => {
+                    let binding = serde_json::from_value(req["runtime_binding"].clone()).unwrap();
+                    let id = elastos_model_contract::model_run_id(&binding);
+                    assert!(self.running.lock().unwrap().insert(id.clone()));
+                    json!({"status":"ok","data":{"run_id":id,"offer_id":MODEL,"status":"running"}})
+                }
+                "runs_cancel" => {
+                    let id = req["run_id"].as_str().unwrap();
+                    assert!(self.running.lock().unwrap().remove(id));
+                    json!({"status":"ok","data":{"run_id":id,"status":"cancelled"}})
+                }
                 "gossip_send" => {
                     assert_eq!(req["topic"], HOME_SERVICES_REQUESTS_TOPIC);
                     assert_eq!(req["sender_id"], self.local);
+                    if self.offline.load(std::sync::atomic::Ordering::Relaxed) {
+                        return Ok(json!({"data":{"remote_peer_count":0}}));
+                    }
                     self.sent
                         .lock()
                         .unwrap()
@@ -12345,11 +12418,13 @@ mod service_signing_tests {
     }
 
     struct Fixture {
+        grant: elastos_runtime::auth::AuthSessionGrantV1,
         context: HomeLaunchTokenContext,
         service: CollaborationDiscoveryService,
         registry: Arc<ProviderRegistry>,
         bus: Arc<Bus>,
-        did: String,
+        identity: AdmittedIdentity,
+        collaboration: GatewayCollaborationContext,
         remote: String,
         contact: String,
         catalog: HomePendingModelCatalogRequest,
@@ -12367,6 +12442,9 @@ mod service_signing_tests {
         let endpoint = |did: &str| crate::carrier::did_to_public_key(did).unwrap().to_string();
         let peer = endpoint(&remote_did);
         let bus = Arc::new(Bus {
+            probe: Mutex::default(),
+            offline: Default::default(),
+            running: Mutex::default(),
             local: endpoint(&did),
             sent: Mutex::default(),
         });
@@ -12395,17 +12473,25 @@ mod service_signing_tests {
         let record =
             crate::auth::load_principal_for_proof_binding(root, &local.proof_binding_id).unwrap();
         let context = stored_passkey_principal_context(root, &record).unwrap();
-        let grant = elastos_runtime::auth::AuthSessionGrantV1 {
-            schema: elastos_runtime::auth::AuthSessionGrantV1::SCHEMA.into(),
-            grant_id: "grant:services".into(),
-            session_id: "auth:services".into(),
-            principal_id: local.principal_id.clone(),
-            proof_binding_id: local.proof_binding_id.clone(),
-            issued_at: now,
-            expires_at: now + 3600,
-            apps: vec![SERVICES_CAPSULE_ID.into(), INBOX_CAPSULE_ID.into()],
-        };
-        crate::auth::store_session_grant(root, grant).unwrap();
+        let key = record.proof_binding.passkey.unwrap();
+        let grant = crate::auth::grant_passkey_session(
+            root,
+            crate::auth::PasskeySessionRequest {
+                credential: &elastos_identity::StoredCredential {
+                    credential_id: key.credential_id,
+                    public_key: key.public_key,
+                    sign_count: key.sign_count + 1,
+                    rp_id: key.rp_id,
+                },
+                origin: &key.origin,
+                user_verified: true,
+                display_name: None,
+                profile_display_name: None,
+                reason: "Services sign-in",
+                purpose: crate::auth::PasskeySessionPurpose::SignIn,
+            },
+        )
+        .unwrap();
         let store = load_configured_contact_authority_for_context(root, &context, Some(&service))
             .unwrap()
             .unwrap()
@@ -12451,18 +12537,26 @@ mod service_signing_tests {
             "request_id":"access","service_kind":HOME_REMOTE_EXIT_SERVICE_KIND,"service_uri":HOME_BROWSER_EXIT_PEER_SERVICE_URI,
             "target_peer_id":bus.local,"requester_peer_id":peer,"requester_did":remote_did,
             "requester_principal_id":remote.principal_id,"created_at":now});
-        crate::carrier::sign_service_message(&other, &mut request).unwrap();
-        let verified = crate::carrier::verify_service_message(
-            &json!({"content":request.to_string()}),
-            "requester_peer_id",
-        )
-        .unwrap();
-        assert!(home_services_merge_access_request(
-            &mut state,
-            &BTreeSet::from([peer.clone()]),
-            &verified,
-            &bus.local
-        ));
+        let mut model = request.clone();
+        model["request_id"] = json!("model");
+        model["service_kind"] = json!(MODEL_SERVICE_KIND);
+        model["service_uri"] = json!(MODEL_SERVICE_URI);
+        model["model_offer_id"] = json!(MODEL);
+        model["model_offer_revision"] = json!(model_revision());
+        for payload in [&mut request, &mut model] {
+            crate::carrier::sign_service_message(&other, &mut *payload).unwrap();
+            let verified = crate::carrier::verify_service_message(
+                &json!({"content":payload.to_string()}),
+                "requester_peer_id",
+            )
+            .unwrap();
+            assert!(home_services_merge_access_request(
+                &mut state,
+                &BTreeSet::from([peer.clone()]),
+                &verified,
+                &bus.local
+            ));
+        }
         let catalog = HomePendingModelCatalogRequest {
             request_id: "catalog".into(),
             requester_peer_id: peer.clone(),
@@ -12475,15 +12569,72 @@ mod service_signing_tests {
             .insert(peer.clone(), catalog.clone());
         home_save_services_requests_state(root, &context, &state).unwrap();
         Fixture {
+            grant,
             context,
+            collaboration: GatewayCollaborationContext {
+                discovery_service: Some(service.clone()),
+                ..Default::default()
+            },
             service,
             registry,
             bus,
-            did,
+            identity: admitted(did),
             remote: peer,
             contact,
             catalog,
         }
+    }
+
+    fn admitted(did: String) -> AdmittedIdentity {
+        StartupResult::Identity {
+            runtime: RUNTIME,
+            did,
+        }
+        .admitted_identity(RUNTIME)
+        .unwrap()
+    }
+
+    impl Fixture {
+        fn permit<'a>(&'a self, root: &'a Path, expected: ServiceIntent) -> ServicePermit<'a> {
+            ServicePermit {
+                runtime: RUNTIME,
+                home: HOME,
+                identity: &self.identity,
+                root,
+                collaboration: &self.collaboration,
+                registry: &self.registry,
+                session_id: &self.grant.session_id,
+                grant_id: &self.grant.grant_id,
+                expected,
+            }
+        }
+
+        fn decision(&self, root: &Path, id: &str, approve: bool) -> ServiceIntent {
+            ServiceIntent::Decision {
+                request_id: id.into(),
+                approve,
+                revision: home_services_requests_state(root, &self.context)
+                    .unwrap()
+                    .requests[id]
+                    .updated_at,
+            }
+        }
+    }
+
+    fn execute(permit: ServicePermit<'_>) -> anyhow::Result<()> {
+        let call = ServiceCall {
+            home: HOME,
+            intent: permit.expected.clone(),
+        };
+        permit.execute(call)
+    }
+
+    fn with_fixture(test: impl FnOnce(&Path, &mut Fixture)) {
+        let executor = tokio::runtime::Runtime::new().unwrap();
+        let _guard = executor.enter();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        test(root, &mut executor.block_on(prepare(root)));
     }
 
     fn legacy(root: &Path, f: &Fixture, kind: &str) -> anyhow::Result<()> {
@@ -12559,7 +12710,7 @@ mod service_signing_tests {
             },
         )
         .unwrap();
-        assert_eq!(payload["signer_did"], f.did);
+        assert_eq!(payload["signer_did"], f.identity.did());
         assert_eq!(
             payload[if outgoing {
                 "target_peer_id"
@@ -12702,28 +12853,8 @@ mod service_signing_tests {
             .updated_at;
         send(&stream, &(kind, &f.contact, &f.remote, revision));
         let call: ServiceCall = read(&stream);
-        let identity = StartupResult::Identity {
-            runtime: RUNTIME,
-            did: f.did.clone(),
-        }
-        .admitted_identity(RUNTIME)
-        .unwrap();
-        let collaboration = GatewayCollaborationContext {
-            discovery_service: Some(f.service.clone()),
-            ..Default::default()
-        };
         let expected = intent(kind, &f.contact, &f.remote, revision);
-        let permit = || ServicePermit {
-            runtime: RUNTIME,
-            home: HOME,
-            identity: &identity,
-            root,
-            collaboration: &collaboration,
-            registry: &f.registry,
-            session_id: "auth:services",
-            grant_id: "grant:services",
-            expected: expected.clone(),
-        };
+        let permit = || f.permit(root, expected.clone());
         for wrong in [
             ServiceCall {
                 home: RUNTIME,
@@ -12845,6 +12976,335 @@ mod service_signing_tests {
             }
             assert_eq!(SERVICE_OPENS.get(), kinds.len());
         }
+    }
+
+    #[test]
+    fn revoke_stops_the_grants_open_model_run_even_if_delivery_fails() {
+        use super::super::gateway_model_service::{invoke, remote_model_run};
+        for offline in [false, true] {
+            with_fixture(|root, f| {
+                execute(f.permit(root, f.decision(root, "model", true))).unwrap();
+                let approval = crate::carrier::verify_service_message(
+                    &f.bus.sent.lock().unwrap().pop().unwrap(),
+                    "provider_peer_id",
+                )
+                .unwrap();
+                let grant = &approval["remote_model_grant"]["grant_id"];
+                let request = json!({"operation":"runs_create","request":{
+                    "op":"runs_create","request_id":"start","offer_id":MODEL,
+                    "operation":"text.generate","input":{"prompt":"hello"},
+                    "remote_model":{"grant_id":grant,"principal_id":f.catalog.requester_principal_id,
+                                    "capsule_id":"assistant"}}});
+                let reply = tokio::runtime::Handle::current().block_on(invoke(
+                    f.registry.clone(),
+                    root,
+                    Some(f.service.network_profile()),
+                    f.remote.parse().unwrap(),
+                    &request,
+                ));
+                assert_eq!(reply["ok"], true, "{reply}");
+                let id = reply["result"]["data"]["run_id"].as_str().unwrap();
+                let run = || remote_model_run(root, id).unwrap().unwrap();
+                assert!(run().terminal_at.is_none());
+                assert!(f.bus.running.lock().unwrap().contains(id));
+                f.bus
+                    .offline
+                    .store(offline, std::sync::atomic::Ordering::Relaxed);
+                let result = execute(f.permit(root, f.decision(root, "model", false)));
+                assert_eq!(result.is_err(), offline, "{result:?}");
+                assert_eq!(
+                    home_services_requests_state(root, &f.context)
+                        .unwrap()
+                        .requests["model"]
+                        .status,
+                    "denied"
+                );
+                assert!(!f.bus.running.lock().unwrap().contains(id));
+                assert_eq!(run().terminal_status.as_deref(), Some("cancelled"));
+            });
+        }
+    }
+
+    #[test]
+    fn wallet_approval_requires_passkey_but_denial_remains_available() {
+        with_fixture(|root, f| {
+            f.grant = crate::auth::wallet_signin::tests::enabled_session_for_actor(root, &f.grant);
+            let approve = f.decision(root, "access", true);
+            let error = execute(f.permit(root, approve.clone())).unwrap_err();
+            assert!(error.to_string().contains("passkey"), "{error}");
+            assert_eq!(f.decision(root, "access", true), approve);
+            assert!(f.bus.sent.lock().unwrap().is_empty());
+            execute(f.permit(root, f.decision(root, "access", false))).unwrap();
+        });
+    }
+
+    #[test]
+    fn changed_admission_stops_decision_before_the_write() {
+        with_fixture(|root, f| {
+            // The current device can still write its own state, but the permit
+            // was issued to a different device before the lock was acquired.
+            let identity = admitted(f.catalog.requester_did.clone());
+            let before = home_services_requests_state(root, &f.context).unwrap();
+            let result = home_services_record_access_decision(
+                root,
+                &f.context,
+                Some(&f.registry),
+                Some(&f.service),
+                "access",
+                "approved",
+                Some((&identity, before.requests["access"].updated_at)),
+            );
+            let after = home_services_requests_state(root, &f.context).unwrap();
+            assert_eq!(after.requests["access"].status, "pending");
+            assert!(result.is_err());
+            assert!(f.bus.sent.lock().unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn decision_rechecks_device_after_listing_before_saving() {
+        with_fixture(|root, f| {
+            let key = root.join("identity/device.key");
+            let original = key.with_extension("saved");
+            let other = root.join("other/identity/device.key");
+            let path = key.clone();
+            *f.bus.probe.lock().unwrap() = Some(Box::new(move |op| {
+                if op == "offers_list" {
+                    std::fs::rename(&path, path.with_extension("saved")).unwrap();
+                    std::fs::rename(&other, &path).unwrap();
+                }
+            }));
+            let approve = f.decision(root, "model", true);
+            let result = execute(f.permit(root, approve.clone()));
+            std::fs::rename(original, key).unwrap();
+            assert_eq!(result.unwrap_err().to_string(), "Services identity changed");
+            assert_eq!(f.decision(root, "model", true), approve);
+            assert_eq!(
+                home_services_requests_state(root, &f.context)
+                    .unwrap()
+                    .requests["model"]
+                    .status,
+                "pending"
+            );
+            assert!(f.bus.sent.lock().unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn runtime_ignores_home_signer_override() {
+        if std::env::var_os("ELASTOS_TEST_SERVICE_OVERRIDE").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    &format!(
+                        "{}::runtime_ignores_home_signer_override",
+                        module_path!().split_once("::").unwrap().1
+                    ),
+                ])
+                .env("ELASTOS_TEST_SERVICE_OVERRIDE", "1")
+                .env(HOME_LAUNCH_TRUSTED_SIGNER_DID_ENV, "other-signer")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        with_fixture(|root, f| {
+            execute(f.permit(root, f.decision(root, "access", true))).unwrap();
+        });
+    }
+
+    #[test]
+    fn only_the_active_home_grant_and_its_principal_can_decide() {
+        with_fixture(|root, f| {
+            let approve = f.decision(root, "access", true);
+            let reject = |permit, reason| {
+                let opens = SERVICE_OPENS.get();
+                let error = execute(permit).unwrap_err();
+                assert_eq!(error.to_string(), reason);
+                assert_eq!(SERVICE_OPENS.get(), opens);
+                assert_eq!(f.decision(root, "access", true), approve);
+                assert!(f.bus.sent.lock().unwrap().is_empty());
+            };
+            let permit = || f.permit(root, approve.clone());
+            let other = admitted(f.catalog.requester_did.clone());
+            reject(
+                ServicePermit {
+                    identity: &other,
+                    ..f.permit(
+                        root,
+                        intent("model_offer_catalog_request", &f.contact, &f.remote, 0),
+                    )
+                },
+                "Services identity changed",
+            );
+            reject(
+                ServicePermit {
+                    grant_id: "wrong",
+                    ..permit()
+                },
+                "Services grant mismatch",
+            );
+            let store = |grant| crate::auth::store_session_grant(root, grant).unwrap();
+            let mut wrong = f.grant.clone();
+            wrong.apps = vec![INBOX_CAPSULE_ID.into(), SERVICES_CAPSULE_ID.into()];
+            store(wrong);
+            reject(permit(), "Services grant mismatch");
+            let mut wrong = f.grant.clone();
+            wrong.principal_id = f.catalog.requester_principal_id.clone();
+            store(wrong);
+            reject(permit(), "Services principal changed");
+            crate::auth::revoke_passkey_binding(root, &f.grant.proof_binding_id, now_ts()).unwrap();
+            // Isolate binding revocation from session revocation.
+            store(f.grant.clone());
+            reject(permit(), "passkey proof binding revoked");
+        });
+    }
+
+    #[test]
+    fn signer_checks_both_admitted_did_and_local_peer() {
+        with_fixture(|root, f| {
+            let other = admitted(f.catalog.requester_did.clone());
+            for (identity, peer) in [(&other, &f.bus.local), (&f.identity, &f.remote)] {
+                for field in ["provider_peer_id", "requester_peer_id"] {
+                    let mut payload = json!({(field):peer});
+                    let error = crate::carrier::sign_service_message(
+                        root,
+                        ServiceMessage(&mut payload, Some(identity)),
+                    )
+                    .unwrap_err();
+                    assert_eq!(error.to_string(), "Services identity changed");
+                    assert!(payload.get("signature").is_none());
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn named_model_request_signs_only_the_catalog_revision() {
+        with_fixture(|root, f| {
+            let offer_id = home_services_contact_offer_id(&f.contact, MODEL_SERVICE_KIND);
+            execute(f.permit(
+                root,
+                ServiceIntent::CatalogRequest {
+                    offer_id: offer_id.clone(),
+                },
+            ))
+            .unwrap();
+            let query = crate::carrier::verify_service_message(
+                &f.bus.sent.lock().unwrap().pop().unwrap(),
+                "requester_peer_id",
+            )
+            .unwrap();
+            let now = now_ts();
+            let mut reply = json!({"schema":"elastos.model-offer-catalog/v1","kind":"model_offer_catalog",
+                "request_id":query["request_id"],"provider_peer_id":f.remote,"target_requester_peer_id":f.bus.local,
+                "target_requester_principal_id":f.context.principal_id(),"created_at":now,"expires_at":now+60,
+                "offers":[{"id":MODEL,"title":"Qwen","revision":model_revision()}]});
+            crate::carrier::sign_service_message(&root.join("other"), &mut reply).unwrap();
+            let catalog = crate::carrier::verify_service_message(
+                &json!({"content":reply.to_string()}),
+                "provider_peer_id",
+            )
+            .unwrap();
+            let mut state = home_services_selection_state(root, &f.context).unwrap();
+            assert!(home_services_merge_model_catalog(
+                &f.context,
+                &mut state,
+                &catalog,
+                &f.bus.local,
+                &BTreeSet::from([query["request_id"].as_str().unwrap().into()])
+            )
+            .unwrap());
+            home_save_services_selection_state(root, &f.context, &state).unwrap();
+            let request = |revision| {
+                execute(f.permit(
+                    root,
+                    ServiceIntent::Request {
+                        offer_id: offer_id.clone(),
+                        model: Some((MODEL.into(), revision)),
+                    },
+                ))
+            };
+            assert!(request(format!("sha256:{}", "b".repeat(64))).is_err());
+            assert!(f.bus.sent.lock().unwrap().is_empty());
+            request(model_revision()).unwrap();
+            let signed = crate::carrier::verify_service_message(
+                &f.bus.sent.lock().unwrap().pop().unwrap(),
+                "requester_peer_id",
+            )
+            .unwrap();
+            assert_eq!(signed["model_offer_id"], MODEL);
+            assert_eq!(signed["model_offer_revision"], model_revision());
+            assert_eq!(signed["target_peer_id"], f.remote);
+        });
+    }
+
+    #[test]
+    fn catalog_io_sees_saved_cooldown_and_preserves_a_newer_request() {
+        with_fixture(|root, f| {
+            let dir = root.to_owned();
+            let ctx = f.context.clone();
+            let peer = f.remote.clone();
+            *f.bus.probe.lock().unwrap() = Some(Box::new(move |op| {
+                let lock = home_services_mutation_lock(&dir).unwrap();
+                let _guard = lock
+                    .try_lock()
+                    .unwrap_or_else(|_| panic!("Services locked during {op}"));
+                let mut state = home_services_requests_state(&dir, &ctx).unwrap();
+                assert!(state.catalog_last_response_at.contains_key(&peer), "{op}");
+                if op == "gossip_send" {
+                    state
+                        .pending_model_catalogs
+                        .get_mut(&peer)
+                        .unwrap()
+                        .request_id = "next".into();
+                    home_save_services_requests_state(&dir, &ctx, &state).unwrap();
+                }
+            }));
+            let respond = |id: &str| {
+                execute(f.permit(
+                    root,
+                    ServiceIntent::CatalogResponse {
+                        peer_id: f.remote.clone(),
+                        request_id: id.into(),
+                    },
+                ))
+            };
+            respond("catalog").unwrap();
+            let state = home_services_requests_state(root, &f.context).unwrap();
+            assert_eq!(state.pending_model_catalogs[&f.remote].request_id, "next");
+            assert_eq!(
+                respond("next").unwrap_err().to_string(),
+                "catalog response pending"
+            );
+            assert_eq!(f.bus.sent.lock().unwrap().len(), 1);
+        });
+    }
+
+    #[test]
+    fn undelivered_catalog_keeps_cooldown_for_retry() {
+        with_fixture(|root, f| {
+            f.bus
+                .offline
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            let respond = || {
+                execute(f.permit(
+                    root,
+                    intent("model_offer_catalog", &f.contact, &f.remote, 0),
+                ))
+            };
+            assert!(respond().is_err());
+            let state = home_services_requests_state(root, &f.context).unwrap();
+            assert!(state.catalog_last_response_at.contains_key(&f.remote));
+            assert_eq!(
+                state.pending_model_catalogs[&f.remote].request_id,
+                "catalog"
+            );
+            assert_eq!(
+                respond().unwrap_err().to_string(),
+                "catalog response pending"
+            );
+        });
     }
 
     #[test]
