@@ -32,18 +32,62 @@ pub struct ServiceCall {
     pub intent: ServiceIntent,
 }
 
+/// The verified handoff owns the channel and session. Until integration
+/// only the test fixture can supply this context.
+pub struct ServiceHandoff<'a>(ServiceContext<'a>);
+
+pub(crate) struct ServiceContext<'a> {
+    pub(crate) runtime: Peer,
+    pub(crate) home: Peer,
+    pub(crate) identity: &'a AdmittedIdentity,
+    pub(crate) root: &'a Path,
+    pub(crate) collaboration: &'a crate::api::gateway::GatewayCollaborationContext,
+    pub(crate) registry: &'a std::sync::Arc<elastos_runtime::provider::ProviderRegistry>,
+    pub(crate) session_id: &'a str,
+    pub(crate) grant_id: &'a str,
+}
+
+impl<'a> ServiceHandoff<'a> {
+    pub fn permit(self, expected: ServiceIntent) -> ServicePermit<'a> {
+        ServicePermit::new(self, expected)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(context: ServiceContext<'a>) -> Self {
+        Self(context)
+    }
+}
+
 /// One action admitted by Runtime. Only ServiceCall comes from the wire.
-/// The handoff supplies both peers and the authorized choice independently.
 pub struct ServicePermit<'a> {
-    pub runtime: Peer,
-    pub home: Peer,
-    pub identity: &'a AdmittedIdentity,
-    pub root: &'a Path,
-    pub collaboration: &'a crate::api::gateway::GatewayCollaborationContext,
-    pub registry: &'a std::sync::Arc<elastos_runtime::provider::ProviderRegistry>,
-    pub session_id: &'a str,
-    pub grant_id: &'a str,
-    pub expected: ServiceIntent,
+    context: ServiceContext<'a>,
+    expected: ServiceIntent,
+}
+
+impl<'a> ServicePermit<'a> {
+    pub(crate) fn new(handoff: ServiceHandoff<'a>, expected: ServiceIntent) -> Self {
+        Self {
+            context: handoff.0,
+            expected,
+        }
+    }
+
+    pub(crate) fn admit(self, call: &ServiceCall) -> anyhow::Result<ServiceContext<'a>> {
+        Peer::check_pair(self.context.runtime, self.context.home)?;
+        anyhow::ensure!(
+            call.home == self.context.home && call.intent == self.expected,
+            "unexpected Services action"
+        );
+        Ok(self.context)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_call(&self) -> ServiceCall {
+        ServiceCall {
+            home: self.context.home,
+            intent: self.expected.clone(),
+        }
+    }
 }
 
 pub(crate) struct ServiceMessage<'a>(
