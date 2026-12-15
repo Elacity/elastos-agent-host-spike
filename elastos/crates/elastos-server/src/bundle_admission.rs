@@ -580,6 +580,7 @@ pub fn walk_refusal(refusal: Refusal) -> BundleRefusal {
         Refusal::InvalidRootPath { .. } => "bundle_walk_invalid_root_path",
         Refusal::OverBudget { .. } => "bundle_walk_over_budget",
         Refusal::PinRefused { .. } => "bundle_walk_pin_refused",
+        Refusal::ManifestReplaced => "bundle_walk_manifest_replaced",
         Refusal::NotALabCid { .. } => "bundle_walk_not_a_cid",
         Refusal::NameMismatch { .. } => "bundle_walk_name_mismatch",
     };

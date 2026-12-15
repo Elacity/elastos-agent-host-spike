@@ -152,7 +152,7 @@ pub(crate) fn identity_for_asked(
             || (small
                 && payload_entries <= staging.max_entries
                 && payload_bytes <= staging.max_total_bytes
-                && crate::content::publication_cid(bundle)? == *asked))
+                && crate::content::publication_cid(bundle).ok() == Some(*asked)))
     {
         report.entries = payload_entries;
         report.bytes = payload_bytes;
@@ -644,6 +644,34 @@ mod tests {
         assert_eq!(
             fs::read(home.store().join(format!("{CID_A}.sig.json"))).unwrap(),
             offered
+        );
+    }
+
+    #[test]
+    fn an_unpublishable_bundle_still_matches_only_its_full_or_payload_cid() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path();
+        copy_of(&fixture("web-app"), folder);
+        // A backslash is valid in a Unix filename but not in a publication path.
+        fs::write(folder.join(r"a\b"), b"data").unwrap();
+        let payload = staged_bundle(folder).unwrap().cid();
+        let transport = crate::content::CONTENT_OBJECT_MANIFEST_PATH;
+        fs::write(folder.join(transport), b"{}").unwrap();
+        let bundle = staged_bundle(folder).unwrap();
+        let full = bundle.cid();
+        assert_ne!(full, payload);
+        assert!(matches!(
+            crate::content::publication_cid(&bundle),
+            Err(BundleRefusal::ManifestInvalid(_))
+        ));
+        assert_eq!(bundle_named_by_asked(folder, &full), Ok(full));
+        assert_eq!(bundle_named_by_asked(folder, &payload), Ok(payload));
+        assert_eq!(
+            bundle_named_by_asked(folder, &CID_A.parse().unwrap()),
+            Err(BundleRefusal::CidMismatch {
+                asked: CID_A.into(),
+                computed: full.to_string(),
+            })
         );
     }
 
