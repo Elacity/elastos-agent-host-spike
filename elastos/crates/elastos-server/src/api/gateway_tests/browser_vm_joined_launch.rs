@@ -465,6 +465,7 @@ fn configured_network(
 
 async fn remote_launch(data: &std::path::Path, registry: Arc<ProviderRegistry>) {
     let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .crypto_provider(crate::tls_provider::process_provider())
         .bind()
         .await
         .unwrap();
