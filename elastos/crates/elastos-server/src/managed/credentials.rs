@@ -1,5 +1,5 @@
-//! A private stream for one admitted generation. Only public status and
-//! the caller's authorized list cross it. Storage errors stay in Runtime.
+//! A private stream for one admitted generation. Runtime verifies the
+//! authority for each list and committed removal. Storage errors stay here.
 use super::Peer;
 use crate::api::auth_gateway::{managed_passkey_list, PasskeyListResponse};
 use anyhow::{ensure, Context, Result};
@@ -16,6 +16,7 @@ use tokio::sync::Mutex;
 enum Query {
     Status,
     List { session: String, grant: String },
+    RemoveRevoked { proof: String },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -23,6 +24,7 @@ enum Query {
 enum Reply {
     Status(bool),
     List(PasskeyListResponse),
+    Removed,
     Failed,
 }
 
@@ -51,10 +53,23 @@ pub fn serve(root: &Path, did: &str, runtime: Peer, home: Peer, stream: UnixStre
             Query::List { session, grant } => {
                 managed_passkey_list(root, &mut store, &session, &grant).map(Reply::List)
             }
+            Query::RemoveRevoked { proof } => {
+                remove_revoked(root, &mut store, &proof).map(|()| Reply::Removed)
+            }
         };
         send(&mut stream, (runtime, reply.unwrap_or(Reply::Failed)))?;
     }
     Ok(())
+}
+
+fn remove_revoked(root: &Path, store: &mut ManagedCredentials, proof: &str) -> Result<()> {
+    let principals = crate::auth::reads::PrincipalView::read(root)?;
+    let key = principals
+        .by_proof_binding(proof)
+        .and_then(|principal| principal.proof_binding.passkey.as_ref())
+        .filter(|key| key.revoked_at.is_some())
+        .context("expected committed passkey revocation")?;
+    store.remove_revoked(&key.credential_id, &key.rp_id, &key.public_key)
 }
 
 #[derive(Clone)]
@@ -92,6 +107,7 @@ impl Client {
                     (&query, &reply),
                     (Query::Status, Reply::Status(_))
                         | (Query::List { .. }, Reply::List(_))
+                        | (Query::RemoveRevoked { .. }, Reply::Removed)
                         | (_, Reply::Failed)
                 ),
                 "wrong credential operation"
@@ -106,6 +122,16 @@ impl Client {
         match self.request(Query::Status).await {
             Ok(Reply::Status(registered)) => Ok(registered),
             _ => anyhow::bail!("credential storage failure"),
+        }
+    }
+
+    pub(crate) async fn remove_revoked(&self, proof: &str) -> Result<()> {
+        let query = Query::RemoveRevoked {
+            proof: proof.into(),
+        };
+        match self.request(query).await {
+            Ok(Reply::Removed) => Ok(()),
+            _ => anyhow::bail!("credential removal failed"),
         }
     }
 
