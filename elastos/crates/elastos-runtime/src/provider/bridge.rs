@@ -4081,6 +4081,24 @@ mod tests {
             Err(BridgeError::Io(_))
         ));
         assert!(bridge.hosted_run_bindings.lock().unwrap().is_empty());
+
+        let (bridge, mut provider) = hosted_bridge();
+        let respond = async {
+            let mut line = String::new();
+            provider.read_line(&mut line).await.unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&line).unwrap(),
+                request
+            );
+            provider.get_mut().write_all(b"not JSON\n").await.unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(INIT_TIMEOUT, async {
+            tokio::join!(bridge.send_raw(&request), respond)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(BridgeError::Serde(_))));
+        assert!(bridge.hosted_run_bindings.lock().unwrap().is_empty());
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -4192,18 +4210,43 @@ mod tests {
                 Some(model_run_id(&binding))
             );
         }
-        let (extra, _) = hosted_create("request:extra");
+        let (extra, extra_binding) = hosted_create("request:extra");
         assert!(matches!(bridge.record_confined_model_run(&extra),
             Err(BridgeError::Provider { code, .. }) if code == "context_rejected"));
         let (retry, binding) = hosted_create("request:0");
+        let run_id = model_run_id(&binding);
         assert_eq!(
             bridge.record_confined_model_run(&retry).unwrap(),
-            Some(model_run_id(&binding))
+            Some(run_id.clone())
         );
+        {
+            let mut runs = bridge.hosted_run_bindings.lock().unwrap();
+            assert_eq!(runs.len(), MAX_HOSTED_RUN_BINDINGS);
+            runs.get_mut(&run_id).unwrap().dispatched = true;
+        }
+        let matches =
+            || bridge.confined_model_run_matches(&binding.offer_id, &run_id, &binding.request_id);
+        assert!(matches());
+        {
+            let mut runs = bridge.hosted_run_bindings.lock().unwrap();
+            runs.get_mut(&run_id).unwrap().expires_at =
+                std::time::Instant::now() - std::time::Duration::from_secs(1);
+        }
+        assert!(!matches());
+        assert!(bridge
+            .hosted_run_bindings
+            .lock()
+            .unwrap()
+            .contains_key(&run_id));
+        let extra_id = model_run_id(&extra_binding);
         assert_eq!(
-            bridge.hosted_run_bindings.lock().unwrap().len(),
-            MAX_HOSTED_RUN_BINDINGS
+            bridge.record_confined_model_run(&extra).unwrap(),
+            Some(extra_id.clone())
         );
+        let runs = bridge.hosted_run_bindings.lock().unwrap();
+        assert!(!runs.contains_key(&run_id));
+        assert!(runs.contains_key(&extra_id));
+        assert_eq!(runs.len(), MAX_HOSTED_RUN_BINDINGS);
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -4291,6 +4334,29 @@ mod tests {
             "decisions",
             &serde_json::to_vec(&chat).unwrap()
         ));
+        let job_matches = |effect, body: &[u8]| {
+            bridge.confined_model_effect_matches(hosted, &run_id, &binding.request_id, effect, body)
+        };
+        assert!(job_matches("job_status", b""));
+        assert!(!job_matches("job_status", b"{}"));
+        let mut job = serde_json::json!({
+            "offer_id": hosted, "request_id": binding.request_id,
+            "operation": binding.operation, "input": request["input"]
+        });
+        assert!(job_matches(
+            "job_create",
+            &serde_json::to_vec(&job).unwrap()
+        ));
+        job["input"]["prompt"] = serde_json::json!("changed");
+        assert!(!job_matches(
+            "job_create",
+            &serde_json::to_vec(&job).unwrap()
+        ));
+        assert!(job_matches("job_cancel", br#"{"job_id":"fixture"}"#));
+        assert!(!job_matches(
+            "job_cancel",
+            br#"{"job_id":"fixture","extra":true}"#
+        ));
         let mut collision = request.clone();
         collision["input"] = serde_json::json!({"prompt":"different"});
         collision["runtime_binding"]["input_hash"] =
@@ -4358,8 +4424,25 @@ mod tests {
             "status":"ok", "data":{"run_id":run_id,"status":"completed"}
         }));
         assert!(!bridge.confined_model_run_matches(hosted, &run_id, "request:fixture"));
+        let live_run_matches = || {
+            bridge.confined_model_run_matches(
+                hosted,
+                &decision_run_id,
+                &decision_binding.request_id,
+            )
+        };
+        assert!(live_run_matches());
+        let (_, birth) = bridge.confined_model_identity().unwrap();
+        bridge
+            ._local_provider_birth
+            .store(birth + 1, Ordering::Release);
+        assert_eq!(bridge.confined_model_identity(), None);
+        assert!(!live_run_matches());
+        bridge._local_provider_birth.store(birth, Ordering::Release);
+        assert!(live_run_matches());
         bridge._local_provider_pid.store(0, Ordering::Release);
-        assert!(!bridge.confined_model_run_matches(hosted, &run_id, "request:fixture"));
+        assert_eq!(bridge.confined_model_identity(), None);
+        assert!(!live_run_matches());
     }
 
     #[cfg(unix)]
