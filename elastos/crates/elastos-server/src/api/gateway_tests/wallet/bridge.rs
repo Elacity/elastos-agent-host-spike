@@ -66,6 +66,7 @@ fn verified_leaf_only() {
 }
 #[derive(Default)]
 struct Reads {
+    mined_hash: std::sync::Mutex<Option<String>>,
     count: AtomicUsize,
     seen: std::sync::Mutex<Vec<Value>>,
     started: tokio::sync::Notify,
@@ -85,6 +86,19 @@ impl Provider for Reads {
     async fn send_raw(&self, r: &Value) -> Result<Value, ProviderError> {
         chain_provider_protocol::decode_request_frame(&r.to_string())
             .unwrap_or_else(|err| panic!("chain-provider rejected bridge read {r}: {err:?}"));
+        if r["op"] == "transaction"
+            && self
+                .mined_hash
+                .lock()
+                .unwrap()
+                .as_deref()
+                .is_some_and(|h| r["hash"] == h)
+        {
+            return Ok(
+                json!({"status":"ok","data":{"network":r["network"],"hash":r["hash"],
+                "transaction":{"hash":r["hash"],"from":MOCK_MANAGED_EVM_ADDRESS}}}),
+            );
+        }
         if r["op"] == "prepare_transaction" {
             return MockChainProvider.send_raw(r).await;
         }
@@ -685,9 +699,10 @@ async fn exercise(d: &FsPath, owner: TestPasskeyAuthority, pin: Option<&'static 
     };
     let tx =
         json!({"from":address, "to":format!("0x{}", "22".repeat(20)), "value":"0x1", "data":"0x"});
+    let browser = launch(BROWSER_CAPSULE_ID);
     post(
         "/api/apps/browser/wallet/request-transaction",
-        &launch(BROWSER_CAPSULE_ID),
+        &browser,
         "null",
         json!({
             "method":"eth_sendTransaction", "params":[tx], "account_id":"linked",
@@ -710,6 +725,16 @@ async fn exercise(d: &FsPath, owner: TestPasskeyAuthority, pin: Option<&'static 
         "connector_id":WALLET_METAMASK_CAPSULE_ID,
         "connector_token":launch(WALLET_METAMASK_CAPSULE_ID)
     });
+    if case == "overlap" {
+        f.offer("0x2105").await;
+        let path = format!("/api/apps/home/wallet-connector/approvals/{id}/handoff");
+        let r = f.home_post(&path, connector.clone()).await;
+        assert_eq!(r.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(r.into_body(), 1024).await.unwrap();
+        assert!(std::str::from_utf8(&body).unwrap().contains("Finish"));
+        assert_eq!(provider.approvals.lock().await[0]["status"], "pending");
+        f.control(json!({"action":"revoke"})).await.unwrap();
+    }
     let result = home("handoff", connector.clone()).await;
     assert_eq!(result["handoff"]["transaction"].is_object(), pin.is_none());
     let saved =
@@ -730,6 +755,138 @@ async fn exercise(d: &FsPath, owner: TestPasskeyAuthority, pin: Option<&'static 
             let path = format!("/api/apps/home/wallet-connector/approvals/{id}/complete");
             g.home_post(&path, body).await.status().is_success()
         };
+        if pin.is_none() {
+            let auth = runtime_wallet_authority_for_app_token(d, BROWSER_CAPSULE_ID, &browser);
+            let effect = saved();
+            let effect_id = effect["effect_id"].as_str().unwrap();
+            if case == "downgrade" {
+                let root = f.who.root.localhost_root();
+                let uri = format!("{root}/.AppData/ElastOS/Runtime/transaction-effects.json");
+                let path = rooted_localhost_fs_path(d, &uri).unwrap();
+                let bytes = crate::auth::read_principal_root_object(
+                    d,
+                    &owner.principal_id,
+                    root,
+                    &uri,
+                    &path,
+                )
+                .unwrap();
+                let disk: Value = serde_json::from_slice(&bytes).unwrap();
+                let row = &disk["effects"][0];
+                assert!(row.get("external_dispatch").is_none());
+                assert_eq!(
+                    row["approval_snapshot"]["external_dispatch"],
+                    effect["external_dispatch"]
+                );
+                return;
+            }
+            if case == "expired" || case == "declined" {
+                use RuntimeTransactionEffectProgress::*;
+                let expected = if case == "expired" {
+                    let mut rows = provider.approvals.lock().await;
+                    rows[0]["status"] = json!("expired");
+                    rows[0]["approved_at"] = json!(now_ts());
+                    HandoffExpired
+                } else {
+                    assert!(complete(&f, None).await);
+                    InConnector(WALLET_METAMASK_CAPSULE_ID.into())
+                };
+                assert_eq!(
+                    runtime_transaction_effect_progress(state, &auth, effect_id)
+                        .await
+                        .unwrap(),
+                    expected
+                );
+                return;
+            }
+            if case == "race" {
+                let lock = transaction_effect_lock(d, &owner.principal_id).await;
+                let held = lock.lock().await;
+                assert!(tokio::time::timeout(
+                    std::time::Duration::from_millis(50),
+                    complete(&f, None)
+                )
+                .await
+                .is_err());
+                drop(held);
+                let (rejected, sent) = tokio::join!(complete(&f, None), complete(&f, Some(&hash)));
+                assert_ne!(rejected, sent);
+                assert_eq!(saved()["external_dispatch"]["completed"], sent);
+                assert_eq!(
+                    provider.approvals.lock().await[0]["status"] == "completed",
+                    sent
+                );
+                return;
+            }
+            // Stop after recording the hash, before the wallet receives it.
+            let actor = WALLET_METAMASK_CAPSULE_ID;
+            let wallet = runtime_wallet_authority_for_app_token(
+                d,
+                actor,
+                connector["connector_token"].as_str().unwrap(),
+            );
+            let mut body = connector.clone();
+            body["transaction_hash"] = json!(hash);
+            let input = serde_json::from_value(body).unwrap();
+            drop(
+                complete_dispatch(state, &wallet, id, &endpoint().0, &input)
+                    .await
+                    .unwrap(),
+            );
+            let fresh = Fixture::new(d, &owner).await;
+            install(&fresh).await;
+            assert!(!complete(&fresh, None).await);
+            assert!(!complete(&fresh, Some(&format!("0x{}", "ab".repeat(32)))).await);
+            let (a, b) = tokio::join!(complete(&fresh, Some(&hash)), complete(&fresh, Some(&hash)));
+            assert_ne!(a, b);
+            assert!(!complete(&fresh, Some(&hash)).await);
+            *fresh.reads.mined_hash.lock().unwrap() = Some(hash.clone());
+            let result = complete_runtime_transaction_effect(
+                &fresh.state,
+                &auth,
+                RuntimeTransactionLookup::ApprovalId(id),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.transaction_hash, hash);
+            assert_eq!(saved()["receipt"]["transaction"]["hash"], hash);
+            return;
+        }
+        if case == "cause" {
+            let mut body = connector.clone();
+            body["transaction_hash"] = json!(hash);
+            let path = format!("/api/apps/home/wallet-connector/approvals/{id}/complete");
+            let r = f.home_post(&path, body).await;
+            assert_eq!(r.status(), StatusCode::CONFLICT);
+            let bytes = axum::body::to_bytes(r.into_body(), 1024).await.unwrap();
+            assert!(std::str::from_utf8(&bytes).unwrap().contains("transaction"));
+            return;
+        }
+        if case == "finish" || case == "overlap" {
+            if case == "overlap" {
+                f.offer("0x2105").await;
+            } else {
+                let add = f
+                    .control(json!({"action":"add","id":id,"error":4902}))
+                    .await
+                    .unwrap();
+                let path = add["rpcUrls"][0]
+                    .as_str()
+                    .unwrap()
+                    .strip_prefix(&format!("https://{HOST}"))
+                    .unwrap();
+                assert_eq!(f.read(path, "eth_chainId").await, Some(json!("0x14")));
+                f.control(json!({"action":"finish","id":id,"added":true}))
+                    .await
+                    .unwrap();
+                assert!(f.read(path, "eth_blockNumber").await.is_some());
+            }
+            let book = state.browser_internet.bridge.lock().await;
+            assert_eq!(book.handoff(&owner.principal_id).unwrap().id, id);
+            return;
+        }
         assert!(!complete(&f, Some(&hash)).await);
         let bridge = &state.browser_internet.bridge;
         let binding = ExternalBridgeBinding {
@@ -749,14 +906,25 @@ async fn exercise(d: &FsPath, owner: TestPasskeyAuthority, pin: Option<&'static 
             h.sending(&f.state, 20, &signed, &binding).await.ok()
         };
         let revoke = json!({"action":"revoke"});
+        if case == "decline_first" {
+            assert!(complete(&f, None).await && send().await.is_none());
+            return;
+        }
         if case == "decline" {
-            let (ok, sent) = tokio::join!(biased; complete(&f,None),send());
-            assert!(ok && sent.is_none());
+            let (ok, sent) = tokio::join!(complete(&f, None), send());
+            assert_eq!(ok, sent.is_none());
+            assert!(send().await.is_none());
             return;
         }
         if case == "revoke_first" {
-            let (r, sent) = tokio::join!(biased; f.control(revoke), send());
-            assert!(r.is_some() && sent.is_none());
+            assert!(f.control(revoke).await.is_some() && send().await.is_none());
+        } else if case == "revoke_race" {
+            let (r, sent) = tokio::join!(f.control(revoke), send());
+            assert!(r.is_some() && send().await.is_none());
+            assert_eq!(
+                saved()["external_dispatch"]["state"] == "sending",
+                sent.is_some()
+            );
         } else if case != "restart" {
             let (a, b) = tokio::join!(send(), send());
             assert_ne!(a.is_some(), b.is_some());
@@ -1316,8 +1484,64 @@ async fn wallet_bridge_refuses_a_symlinked_registration_directory() {
 
 #[tokio::test]
 async fn home_dispatch() {
-    for case in ["decline", "revoke_first", "restart", "sending", "forwarded"] {
+    for case in [
+        "decline_first",
+        "decline",
+        "revoke_first",
+        "revoke_race",
+        "restart",
+        "sending",
+        "forwarded",
+    ] {
         let (dir, owner) = setup();
         exercise(dir.path(), owner, Some(PIN), case).await;
     }
+}
+
+#[tokio::test]
+async fn dispatch_expired() {
+    let (dir, owner) = setup();
+    exercise(dir.path(), owner, None, "expired").await;
+}
+
+#[tokio::test]
+async fn dispatch_declined() {
+    let (dir, owner) = setup();
+    exercise(dir.path(), owner, None, "declined").await;
+}
+
+#[tokio::test]
+async fn dispatch_race() {
+    let (dir, owner) = setup();
+    exercise(dir.path(), owner, None, "race").await;
+}
+
+#[tokio::test]
+async fn dispatch_retry() {
+    let (dir, owner) = setup();
+    exercise(dir.path(), owner, None, "retry").await;
+}
+
+#[tokio::test]
+async fn dispatch_downgrade() {
+    let (dir, owner) = setup();
+    exercise(dir.path(), owner, None, "downgrade").await;
+}
+
+#[tokio::test]
+async fn dispatch_finish() {
+    let (dir, owner) = setup();
+    exercise(dir.path(), owner, Some(PIN), "finish").await;
+}
+
+#[tokio::test]
+async fn dispatch_overlap() {
+    let (dir, owner) = setup();
+    exercise(dir.path(), owner, Some(PIN), "overlap").await;
+}
+
+#[tokio::test]
+async fn dispatch_cause() {
+    let (dir, owner) = setup();
+    exercise(dir.path(), owner, Some(PIN), "cause").await;
 }

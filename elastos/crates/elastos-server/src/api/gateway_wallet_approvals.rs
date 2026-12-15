@@ -374,9 +374,10 @@ pub(in crate::api::gateway) async fn complete_external_wallet_approval(
                     .is_some_and(|address| address.eq_ignore_ascii_case(&input.signer)),
             "wallet decline binding changed"
         );
+        let _dispatch;
         if capsule_id == WALLET_METAMASK_CAPSULE_ID && request["intent"] == "transaction_intent" {
             let mut book = state.browser_internet.bridge.lock().await;
-            decline_dispatch(state, context.principal_id(), request_id)?;
+            _dispatch = decline_dispatch(state, context.principal_id(), request_id).await?;
             book.close(context.principal_id(), request_id);
         }
         runtime_wallet_data(

@@ -183,13 +183,20 @@ impl Book {
     pub(super) fn handoff(&self, owner: &str) -> Option<&PendingHandoff> {
         self.0.get(owner)?.handoff.as_ref()
     }
+    pub(super) fn busy(&mut self, owner: &str) -> bool {
+        self.prune();
+        self.0.contains_key(owner)
+    }
     pub(super) fn offer(
         &mut self,
         context: HomeLaunchTokenContext,
         id: String,
         chain: &str,
         handoff: Option<PendingHandoff>,
-    ) {
+    ) -> bool {
+        if self.busy(context.principal_id()) {
+            return false;
+        }
         let owner = context.principal_id().into();
         let attempt = Attempt {
             context,
@@ -201,6 +208,7 @@ impl Book {
             handoff,
         };
         self.0.insert(owner, attempt);
+        true
     }
     #[cfg(all(test, unix))]
     pub(super) fn expire(&mut self, owner: &str) {
@@ -257,7 +265,12 @@ pub(super) async fn control(
             Control::Finish { id, added } => (id, true, added),
         };
         let a = book.0.get(owner).context("handoff")?;
-        ensure!(a.context == context && a.id == id && a.pending.is_some() == finish);
+        ensure!(
+            a.context == context
+                && a.id == id
+                && a.pending.is_some() == finish
+                && (finish || !a.validated)
+        );
         let mut a = book.0.remove(owner).unwrap();
         ensure!(valid);
         let pin = ep.1.context("profile")?;
@@ -271,13 +284,16 @@ pub(super) async fn control(
         let prefix = format!("https://{host}/chain/{network}");
         let key = format!("{pin} {prefix}");
         let live = rows.get(&key);
-        if let Some((expected, pending)) = a.pending {
+        if let Some((expected, pending)) = a.pending.take() {
             ensure!(a.validated && expected == key);
             if let Some((_, digest)) = live {
                 ensure!(bool::from(digest.ct_eq(&pending.1)));
             } else {
                 rows.insert(key, pending);
                 records(data, owner, Some(&rows))?;
+            }
+            if a.handoff.is_some() {
+                book.0.insert(owner.into(), a);
             }
             return Ok(json!({}));
         }

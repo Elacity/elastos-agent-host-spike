@@ -443,10 +443,24 @@ pub(super) async fn home_wallet_connector_approval_handoff<const CHECK: bool>(
             Ok(r) if r.connector_id.as_ref() == Some(&input.connector_id) => {
                 private_review(json!({"intent":r.intent}))
             }
-            _ => StatusCode::CONFLICT.into_response(),
+            _ => wallet_conflict("This wallet request is no longer pending."),
         };
     }
     let mut bridge = state.browser_internet.bridge.lock().await;
+    let pin = endpoint.and_then(|Extension(ep)| ep.1);
+    // Leave a competing request pending, including its Home confirmation.
+    if pin.is_some()
+        && input.connector_id == WALLET_METAMASK_CAPSULE_ID
+        && bridge.busy(authority.context.principal_id())
+    {
+        match pending_wallet_approval_request(&state, &authority.wallet, &request_id).await {
+            Ok(r) if r.intent == "transaction_intent" => {
+                return wallet_conflict("Finish the current wallet transaction first.")
+            }
+            Err(err) => return system_error_response(err),
+            _ => {}
+        }
+    }
     match approve_external_wallet_request(
         &state,
         &state.data_dir,
@@ -481,7 +495,6 @@ pub(super) async fn home_wallet_connector_approval_handoff<const CHECK: bool>(
                     ));
                 }
             };
-            let pin = endpoint.and_then(|Extension(ep)| ep.1);
             let mut reply = json!(handoff);
             if let Some(tx) = &handoff.transaction {
                 let Ok(origin) = home_browser_origin(&headers) else {
@@ -498,9 +511,13 @@ pub(super) async fn home_wallet_connector_approval_handoff<const CHECK: bool>(
                 if pin.is_some() {
                     reply.as_object_mut().unwrap().remove("transaction");
                     reply["chain_id"] = json!(chain);
-                    bridge.offer(authority.context, request_id.clone(), &chain, Some(pending));
+                    if !bridge.offer(authority.context, request_id.clone(), &chain, Some(pending)) {
+                        return wallet_conflict("Finish the current wallet transaction first.");
+                    }
                 } else if pending.release(&state, None).await.is_err() {
-                    return StatusCode::CONFLICT.into_response();
+                    return wallet_conflict(
+                        "Home could not release this transaction. Check the wallet approval.",
+                    );
                 }
             }
             Json(json!({
@@ -531,6 +548,10 @@ fn home_add_chain_descriptors() -> [serde_json::Value; 2] {
     chains
 }
 
+fn wallet_conflict(message: &'static str) -> Response {
+    (StatusCode::CONFLICT, message).into_response()
+}
+
 pub(super) async fn home_wallet_connector_approval_complete(
     State(state): State<GatewayState>,
     headers: HeaderMap,
@@ -553,6 +574,7 @@ pub(super) async fn home_wallet_connector_approval_complete(
         Ok(authority) => authority,
         Err(err) => return home_wallet_connector_authority_error_response(err),
     };
+    let _dispatch;
     if input.connector_id == WALLET_METAMASK_CAPSULE_ID && input.transaction_hash.is_some() {
         let Ok(origin) = home_browser_origin(&headers) else {
             return StatusCode::FORBIDDEN.into_response();
@@ -562,10 +584,13 @@ pub(super) async fn home_wallet_connector_approval_complete(
             || input.signature.is_some()
             || input.signature_type.is_some()
             || input.public_key.is_some()
-            || save.await.is_err()
         {
-            return StatusCode::CONFLICT.into_response();
+            return wallet_conflict("A transaction hash cannot accompany a decline or signature.");
         }
+        _dispatch = match save.await {
+            Ok(guard) => guard,
+            Err(_) => return wallet_conflict("Home could not match this transaction to an open wallet approval. Check your wallet before trying again."),
+        };
     }
     match complete_external_wallet_approval(
         &state,

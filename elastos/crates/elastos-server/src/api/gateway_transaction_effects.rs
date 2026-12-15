@@ -160,8 +160,24 @@ pub(super) struct ExternalBridgeBinding {
 #[serde(rename_all = "snake_case")]
 enum DispatchState {
     Released,
+    // Only tests simulate bridge dispatch in this slice. Production cannot
+    // construct either state, including by reading a saved effect.
+    #[cfg(all(test, unix))]
     Sending,
+    #[cfg(all(test, unix))]
     Forwarded,
+}
+
+impl DispatchState {
+    fn forwarded(&self) -> bool {
+        match self {
+            Self::Released => false,
+            #[cfg(all(test, unix))]
+            Self::Sending => false,
+            #[cfg(all(test, unix))]
+            Self::Forwarded => true,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -193,7 +209,7 @@ impl ExternalDispatch {
                 && origin.origin().ascii_serialization() == self.home_origin
                 && bridge == self.bridge.is_some()
                 && (bridge || self.state == Released)
-                && (!bridge || !self.completed || self.state == Forwarded)
+                && (!bridge || !self.completed || self.state.forwarded())
                 && self.tx_hash.is_some() == (self.completed || self.state != Released)
                 && e.signed_transaction.is_none()
                 && e.wallet_transaction_hash
@@ -233,6 +249,17 @@ async fn update_dispatch<T>(
     let owner = c.principal_id();
     let lock = transaction_effect_lock(&state.data_dir, owner).await;
     let _guard = lock.lock().await;
+    update_locked_dispatch(state, wallet, id, change)
+}
+
+fn update_locked_dispatch<T>(
+    state: &GatewayState,
+    wallet: &RuntimeWalletAuthority,
+    id: &str,
+    change: impl FnOnce(&mut RuntimeTransactionEffect) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let c = wallet.verified_context();
+    let owner = c.principal_id();
     let mut store =
         load_transaction_effect_store(state, owner).map_err(|(_, e)| anyhow::anyhow!(e))?;
     let i = find_effect_index(&store, &RuntimeTransactionLookup::ApprovalId(id))
@@ -345,14 +372,23 @@ impl PendingHandoff {
     }
 }
 
-// The bridge lock serializes this check with release and consumption.
-pub(super) fn decline_dispatch(state: &GatewayState, owner: &str, id: &str) -> anyhow::Result<()> {
+// Keep the effect lock through the wallet write. When both locks are
+// needed, take the bridge lock first, as for release.
+pub(super) async fn decline_dispatch(
+    state: &GatewayState,
+    owner: &str,
+    id: &str,
+) -> anyhow::Result<tokio::sync::OwnedMutexGuard<()>> {
+    let guard = transaction_effect_lock(&state.data_dir, owner)
+        .await
+        .lock_owned()
+        .await;
     let store = load_transaction_effect_store(state, owner).map_err(|(_, e)| anyhow::anyhow!(e))?;
     let i = find_effect_index(&store, &RuntimeTransactionLookup::ApprovalId(id));
     if let Some(d) = &store.effects[i.context("Missing effect")?].external_dispatch {
         ensure!(d.state == DispatchState::Released && !d.completed);
     }
-    Ok(())
+    Ok(guard)
 }
 
 pub(super) async fn complete_dispatch(
@@ -361,26 +397,33 @@ pub(super) async fn complete_dispatch(
     id: &str,
     origin: &str,
     input: &HomeWalletConnectorApprovalCompleteRequest,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<tokio::sync::OwnedMutexGuard<()>> {
+    let owner = wallet.verified_context().principal_id();
+    let guard = transaction_effect_lock(&state.data_dir, owner)
+        .await
+        .lock_owned()
+        .await;
+    // After a crash between writes only an unfinished wallet approval and
+    // the identical report may resume the provider write.
     let r = approved_dispatch(state, wallet, id).await?;
-    update_dispatch(state, wallet, id, |e| {
+    update_locked_dispatch(state, wallet, id, |e| {
         validate_approval_snapshot(e, wallet, &r).map_err(|(_, err)| anyhow::anyhow!(err))?;
         let d = e.external_dispatch.as_mut().context("Unreleased")?;
         let hash = input.transaction_hash.as_deref().context("Missing hash")?;
         ensure!(
-            !d.completed
+            (!d.completed || d.tx_hash.as_deref() == Some(hash))
                 && e.approval_expires_at > now_ts()
                 && d.home_origin == origin
                 && input.payload_hash == d.payload_hash
                 && input.signer.eq_ignore_ascii_case(&e.address)
                 && (d.mode == ExternalDispatchMode::WalletRpc
-                    || d.state == DispatchState::Forwarded && d.tx_hash.as_deref() == Some(hash))
+                    || d.state.forwarded() && d.tx_hash.as_deref() == Some(hash))
         );
         d.completed = true;
         d.tx_hash = Some(hash.into());
         Ok(())
-    })
-    .await
+    })?;
+    Ok(guard)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -443,6 +486,36 @@ impl RuntimeTransactionEffectStore {
             principal_id: principal_id.to_string(),
             effects: Vec::new(),
         }
+    }
+
+    // Older readers reject new effect fields but accept additions inside
+    // the approval snapshot. Keep this metadata private to the store.
+    fn disk_copy(&self) -> anyhow::Result<Self> {
+        let mut copy = self.clone();
+        for e in &mut copy.effects {
+            if let Some(snapshot) = &mut e.approval_snapshot {
+                ensure!(
+                    snapshot.get("external_dispatch").is_none(),
+                    "Reserved approval field"
+                );
+                if let Some(dispatch) = e.external_dispatch.take() {
+                    snapshot["external_dispatch"] = serde_json::to_value(dispatch)?;
+                }
+            }
+        }
+        Ok(copy)
+    }
+
+    fn restore_dispatches(&mut self) -> anyhow::Result<()> {
+        for e in &mut self.effects {
+            if let Some(snapshot) = e.approval_snapshot.as_mut().and_then(Value::as_object_mut) {
+                if let Some(dispatch) = snapshot.remove("external_dispatch") {
+                    ensure!(e.external_dispatch.is_none(), "Duplicate dispatch");
+                    e.external_dispatch = Some(serde_json::from_value(dispatch)?);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn validate(&self, principal_id: &str) -> anyhow::Result<()> {
@@ -510,7 +583,15 @@ impl RuntimeTransactionEffect {
     /// mined. Past this, asking again could put a second transaction on chain
     /// for one intent, and forgetting the attempt could lose track of one.
     fn produced_nothing(&self) -> bool {
-        self.external_dispatch.is_none()
+        self.external_dispatch.is_none() && self.awaiting_wallet()
+    }
+
+    // Release consumes permission to send. Until a hash arrives, the wallet
+    // still determines whether the prompt expired or was declined.
+    fn awaiting_wallet(&self) -> bool {
+        self.external_dispatch
+            .as_ref()
+            .is_none_or(|d| d.tx_hash.is_none())
             && self.signed_transaction.is_none()
             && self.wallet_transaction_hash.is_none()
             && self.signed_result.is_none()
@@ -945,7 +1026,7 @@ pub(in crate::api::gateway) async fn runtime_transaction_effect_progress(
     if effect.receipt.is_some() {
         return Ok(RuntimeTransactionEffectProgress::Mined);
     }
-    if !effect.produced_nothing() {
+    if !effect.awaiting_wallet() {
         return Ok(RuntimeTransactionEffectProgress::Signed);
     }
     let approval =
@@ -1149,7 +1230,7 @@ pub(in crate::api::gateway) async fn ensure_exact_runtime_transaction_approval(
                 let effect = &store.effects[effect_index];
                 validate_approval_snapshot(effect, authority, &approval)?;
                 let lapsed = approval.get("status").and_then(Value::as_str) == Some("expired");
-                if effect.produced_nothing() && expired_connector_handoff(&approval) {
+                if effect.awaiting_wallet() && expired_connector_handoff(&approval) {
                     // The connector may still send. Stop before changing the
                     // effect or attempting renewal of an answered request.
                     return Err((
@@ -3103,7 +3184,7 @@ fn append_transaction_effect_audit(
     crate::auth::append_audit_event(&state.data_dir, event)
 }
 
-async fn transaction_effect_lock(data_dir: &Path, principal_id: &str) -> Arc<Mutex<()>> {
+pub(super) async fn transaction_effect_lock(data_dir: &Path, principal_id: &str) -> Arc<Mutex<()>> {
     let key = (data_dir.to_path_buf(), principal_id.to_string());
     let locks = TRANSACTION_EFFECT_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut locks = locks.lock().await;
@@ -3236,16 +3317,18 @@ fn load_transaction_effect_store(
             "Runtime transaction effect store exceeds its bounded size".to_string(),
         ));
     }
-    let store: RuntimeTransactionEffectStore = serde_json::from_slice(&bytes).map_err(|err| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            gateway_shown_text(
-                "transaction",
-                format!("invalid Runtime transaction effect store: {err}"),
-                &anyhow::Error::new(err),
-            ),
-        )
-    })?;
+    let mut store: RuntimeTransactionEffectStore =
+        serde_json::from_slice(&bytes).map_err(|err| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                gateway_shown_text(
+                    "transaction",
+                    format!("invalid Runtime transaction effect store: {err}"),
+                    &anyhow::Error::new(err),
+                ),
+            )
+        })?;
+    store.restore_dispatches().map_err(internal_error)?;
     store.validate(principal_id).map_err(internal_error)?;
     Ok(store)
 }
@@ -3257,7 +3340,8 @@ fn save_transaction_effect_store(
     store
         .validate(&store.principal_id)
         .map_err(internal_error)?;
-    let bytes = serde_json::to_vec_pretty(store).map_err(|err| {
+    let disk = store.disk_copy().map_err(internal_error)?;
+    let bytes = serde_json::to_vec_pretty(&disk).map_err(|err| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             gateway_shown_text(
@@ -4900,6 +4984,20 @@ mod approved_request_resume_tests {
             approval["expires_at"] = json!(effect.approval_expires_at);
             approval["wallet_request_sha256"] = json!(effect.wallet_request_sha256);
             approval.as_object_mut().unwrap().remove("signed_result");
+            if connector == WALLET_METAMASK_CAPSULE_ID {
+                let digest = Sha256::digest(serde_json::to_vec(&effect.intent).unwrap());
+                approval["payload_hash"] = json!(format!("0x{digest:x}"));
+                effect.external_dispatch = Some(ExternalDispatch {
+                    mode: ExternalDispatchMode::WalletRpc,
+                    state: DispatchState::Released,
+                    payload_hash: format!("0x{digest:x}"),
+                    home_origin: "http://localhost:61180".into(),
+                    selected_wallet: connector.into(),
+                    bridge: None,
+                    tx_hash: None,
+                    completed: false,
+                });
+            }
             effect.approval_snapshot = Some(approval.clone());
             let wallet = Arc::new(MockApprovedWalletProvider::new(vec![approval]));
             let mut fresh = request.clone();
