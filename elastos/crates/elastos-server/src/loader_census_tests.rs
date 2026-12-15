@@ -1463,7 +1463,7 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
         (
             "elastos-runtime/src/provider/bridge.rs",
             "spawn_path_allow_with",
-            "super::os_entry::start_path_allow(admission, binary_path, prepared, data_dir, stdio)",
+            "super::os_entry::start_path_allow(admission, binary_path, prepared, data_dir, stdio, client,)",
         ),
         (
             "elastos-runtime/src/provider/os_entry.rs",
@@ -1488,7 +1488,7 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
         (
             "elastos-runtime/src/provider/os_entry.rs",
             "start_path_allow",
-            "launch_macos_path_allow(&confinement, &plan, prepared, data_dir, stdio, matches!(provider, RuntimeProviderId::Worker),)",
+            "launch_macos_path_allow(&confinement, &plan, prepared, data_dir, stdio, matches!(provider, RuntimeProviderId::Worker), inherit_fd,)",
         ),
         (
             "elastos-runtime/src/provider/os_entry.rs",
@@ -1498,7 +1498,7 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
         (
             "elastos-runtime/src/provider/os_entry.rs",
             "launch_macos_path_allow",
-            "macos_launch(command, stdio, prepared, omitted_libraries, worker)",
+            "macos_launch(command, stdio, prepared, omitted, worker, inherit_fd)",
         ),
         (
             "elastos-server/src/binaries.rs",
