@@ -7,6 +7,7 @@ use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
@@ -26,14 +27,11 @@ use super::model_provider_config::{
     read_hosted_job_bindings, read_hosted_secret, write_hosted_egress_grants,
     write_hosted_job_bindings,
 };
-#[cfg(any(test, target_os = "macos"))]
-use super::model_provider_egress_decision::configuration_id_with_fixture_ca;
 use super::model_provider_egress_decision::{
-    self, chat_url_for_offer, configuration_identity, offer_run_matches, ActiveDecision,
-    ConnectionScope, EgressScope,
+    self, chat_url_for_offer, configuration_id_with_fixture_ca, configuration_identity,
+    offer_run_matches, ActiveDecision, ConnectionScope, EgressScope,
 };
 
-#[cfg(any(test, target_os = "macos"))]
 #[derive(Clone, Copy)]
 pub(crate) enum ValidationEndpoint {
     OpenRouterKey,
@@ -42,7 +40,6 @@ pub(crate) enum ValidationEndpoint {
     VeniceModels,
 }
 
-#[cfg(any(test, target_os = "macos"))]
 impl ValidationEndpoint {
     fn grant_binding(self) -> (&'static str, &'static str) {
         match self {
@@ -187,7 +184,7 @@ pub(crate) async fn fetch_validation(
     .await?
 }
 
-#[cfg(all(not(test), target_os = "macos"))]
+#[cfg(not(test))]
 pub(crate) async fn fetch_validation_for_connection(
     data_dir: &Path,
     endpoint: ValidationEndpoint,
@@ -208,7 +205,53 @@ pub(crate) async fn fetch_validation_for_connection(
     .await?
 }
 
-#[cfg(any(test, target_os = "macos"))]
+fn validation_url(
+    endpoint: ValidationEndpoint,
+    fixtures: Option<&super::model_provider_config::HostedValidateFixtures>,
+) -> anyhow::Result<&str> {
+    Ok(match endpoint {
+        ValidationEndpoint::OpenRouterKey => match fixtures {
+            Some(value) => value
+                .openrouter_key_url
+                .as_ref()
+                .map(|url| url.as_str())
+                .ok_or_else(|| anyhow::anyhow!("hosted validation destination unavailable"))?,
+            None => OPENROUTER_KEY_URL,
+        },
+        ValidationEndpoint::OpenRouterModels => fixtures
+            .map(|value| value.openrouter_models_url.as_str())
+            .unwrap_or(OPENROUTER_MODELS_URL),
+        ValidationEndpoint::VeniceAccess => fixtures
+            .map(|value| value.venice_rate_limits_url.as_str())
+            .unwrap_or(VENICE_ACCESS_URL),
+        ValidationEndpoint::VeniceModels => fixtures
+            .map(|value| value.venice_models_url.as_str())
+            .unwrap_or(VENICE_MODELS_URL),
+    })
+}
+
+/// Preflight both requests before staging a key. The broker still checks
+/// the current policy before each lookup and send.
+pub(super) fn check_setup_access(
+    home: &Path,
+    provider: super::HostedAiProvider,
+) -> anyhow::Result<()> {
+    use super::HostedAiProvider;
+    use ValidationEndpoint::*;
+    let fixtures = load_hosted_validate_fixtures(home)?;
+    let endpoints = match provider {
+        HostedAiProvider::OpenRouter => [OpenRouterKey, OpenRouterModels],
+        HostedAiProvider::Venice => [VeniceAccess, VeniceModels],
+    };
+    for endpoint in endpoints {
+        www::check_allowed(
+            home,
+            &Url::parse(validation_url(endpoint, fixtures.as_ref())?)?,
+        )?;
+    }
+    Ok(())
+}
+
 async fn fetch_validation_inner(
     data_dir: &Path,
     endpoint: ValidationEndpoint,
@@ -220,28 +263,7 @@ async fn fetch_validation_inner(
         anyhow::bail!("hosted validation key unavailable");
     }
     let fixtures = load_hosted_validate_fixtures(data_dir)?;
-    let raw = match endpoint {
-        ValidationEndpoint::OpenRouterKey => match fixtures.as_ref() {
-            Some(value) => value
-                .openrouter_key_url
-                .as_ref()
-                .map(|url| url.as_str())
-                .ok_or_else(|| anyhow::anyhow!("hosted validation destination unavailable"))?,
-            None => OPENROUTER_KEY_URL,
-        },
-        ValidationEndpoint::OpenRouterModels => fixtures
-            .as_ref()
-            .map(|value| value.openrouter_models_url.as_str())
-            .unwrap_or(OPENROUTER_MODELS_URL),
-        ValidationEndpoint::VeniceAccess => fixtures
-            .as_ref()
-            .map(|value| value.venice_rate_limits_url.as_str())
-            .unwrap_or(VENICE_ACCESS_URL),
-        ValidationEndpoint::VeniceModels => fixtures
-            .as_ref()
-            .map(|value| value.venice_models_url.as_str())
-            .unwrap_or(VENICE_MODELS_URL),
-    };
+    let raw = validation_url(endpoint, fixtures.as_ref())?;
     let url = Url::parse(raw)?;
     let fixture_ca_pem = if url.scheme() == "https" && url.host_str() == Some("127.0.0.1") {
         fixtures
@@ -386,6 +408,33 @@ async fn fetch_validation_inner(
     Ok((status, bytes))
 }
 
+// The accept loop owns this record. A saved path alone cannot tell System
+// whether the listener and the confined child are still there.
+struct LiveBroker {
+    bridge: Arc<ProviderBridge>,
+    identity: (u32, u64),
+    socket: PathBuf,
+    file_id: (u64, u64),
+}
+
+static BROKERS: LazyLock<Mutex<HashMap<PathBuf, std::sync::Weak<LiveBroker>>>> =
+    LazyLock::new(Mutex::default);
+
+pub(super) fn broker_ready(home: &Path) -> bool {
+    let key = crate::auth_state_files::home_key(home);
+    let broker = BROKERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .and_then(std::sync::Weak::upgrade);
+    broker.is_some_and(|broker| {
+        broker.bridge.confined_model_identity() == Some(broker.identity)
+            && std::fs::symlink_metadata(&broker.socket).is_ok_and(|file| {
+                file.file_type().is_socket() && (file.dev(), file.ino()) == broker.file_id
+            })
+    })
+}
+
 pub fn start(
     listener: UnixListener,
     bridge: Arc<ProviderBridge>,
@@ -394,6 +443,24 @@ pub fn start(
     let identity = bridge
         .confined_model_identity()
         .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "model identity changed"))?;
+    let socket = listener
+        .local_addr()?
+        .as_pathname()
+        .ok_or_else(|| io::Error::other("hosted socket unavailable"))?
+        .to_owned();
+    let file = std::fs::symlink_metadata(&socket)?;
+    let broker = Arc::new(LiveBroker {
+        bridge,
+        identity,
+        socket,
+        file_id: (file.dev(), file.ino()),
+    });
+    let key = crate::auth_state_files::home_key(&data_dir);
+    {
+        let mut brokers = BROKERS.lock().unwrap_or_else(|e| e.into_inner());
+        brokers.retain(|_, broker| broker.strong_count() > 0);
+        brokers.insert(key, Arc::downgrade(&broker));
+    }
     tokio::spawn(async move {
         let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
         let mut monitor = tokio::time::interval(Duration::from_secs(1));
@@ -403,7 +470,7 @@ pub fn start(
                 accepted = listener.accept() => {
                     let Ok((stream, _)) = accepted else { break };
                     let Ok(permit) = permits.clone().try_acquire_owned() else { continue };
-                    let bridge = bridge.clone();
+                    let bridge = broker.bridge.clone();
                     let data_dir = data_dir.clone();
                     tasks.spawn(async move {
                         let _permit = permit;
@@ -414,13 +481,14 @@ pub fn start(
                     });
                 }
                 _ = monitor.tick() => {
-                    if bridge.confined_model_identity() != Some(identity) {
+                    if broker.bridge.confined_model_identity() != Some(identity) {
                         break;
                     }
                 }
                 _ = tasks.join_next(), if !tasks.is_empty() => {}
             }
         }
+        drop(broker);
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
     });
@@ -874,7 +942,6 @@ fn connection_scope(
     })
 }
 
-#[cfg(any(test, target_os = "macos"))]
 pub(crate) fn saved_connection_state(
     data_dir: &Path,
     offer_id: &str,
@@ -1792,7 +1859,6 @@ fn public_destination_allowed(url: &Url, grant_url: &str) -> bool {
         )
 }
 
-#[cfg(any(test, target_os = "macos"))]
 fn public_validation_destination_allowed(
     endpoint: ValidationEndpoint,
     destination: &Destination,
@@ -1979,6 +2045,69 @@ fn probe_authority() -> elastos_common::ProviderAuthority {
     )))
     .unwrap();
     manifest.authority.unwrap()
+}
+
+#[cfg(test)]
+pub(super) async fn spawn_hosted_probe(
+    dir: &Arc<tempfile::TempDir>,
+    heavy: &crate::test_support::HeavyTestPermit,
+    registry: Option<&elastos_runtime::provider::ProviderRegistry>,
+) -> (Arc<ProviderBridge>, UnixListener, String) {
+    use elastos_runtime::provider::bridge::ProviderConfig;
+    use serde_json::json;
+    use std::fs;
+
+    let base = dir.path().canonicalize().unwrap();
+    let source = base.join("hosted-effect-probe.c");
+    fs::write(
+        &source,
+        include_str!("../../tests/fixtures/hosted_effect_probe.c"),
+    )
+    .unwrap();
+    let script = base.join("hosted-effect-probe");
+    let compiler = if cfg!(target_os = "macos") {
+        "/usr/bin/clang"
+    } else {
+        "cc"
+    };
+    assert!(std::process::Command::new(compiler)
+        .args(["-O2", "-Wall", "-Wextra", "-o"])
+        .arg(&script)
+        .arg(&source)
+        .status()
+        .unwrap()
+        .success());
+    let config = ProviderConfig {
+        base_path: base.to_string_lossy().into_owned(),
+        extra: json!({"offers":[], "journal_dir":base.join("providers/model-provider/journal"),
+            "runtime_provider_authority": probe_authority()}),
+        ..Default::default()
+    };
+    let (bridge, sockets, vacant, confined_config, hosted_listener) =
+        crate::test_support::on_provider_runtime(ProviderBridge::spawn_confined_model(
+            &crate::test_support::fixture_executable(&script),
+            config,
+        ))
+        .await
+        .unwrap();
+    let hosted_socket = confined_config.extra["runtime_hosted_socket"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let bridge = Arc::new(bridge);
+    let settling = bridge.clone();
+    heavy.keep_until_released(dir.clone());
+    heavy.on_release(async move {
+        settling.shutdown().await.expect("test provider cleanup");
+    });
+    if let Some(registry) = registry {
+        registry.set_local_model_sockets(sockets, vacant).await;
+        bridge.register_local_model_ownership(registry).await;
+        registry
+            .set_hosted_model_socket(hosted_socket.clone())
+            .await;
+    }
+    (bridge, hosted_listener, hosted_socket)
 }
 
 #[cfg(test)]
@@ -4399,9 +4528,7 @@ mod tests {
         use elastos_model_contract::{
             model_input_hash, model_run_id, RuntimeCreateBinding, RUNTIME_CREATE_BINDING_SCHEMA,
         };
-        use elastos_runtime::provider::bridge::{
-            ProviderConfig, ProviderRequest, ProviderResponse,
-        };
+        use elastos_runtime::provider::bridge::{ProviderRequest, ProviderResponse};
 
         let dir = Arc::new(tempfile::tempdir().unwrap());
         let proof = admin_proof(dir.path());
@@ -4482,49 +4609,8 @@ mod tests {
             .unwrap(),
         };
         let destination = resolve_effect(dir.path(), &altered).unwrap();
-        let base = dir.path().canonicalize().unwrap();
-        let source = base.join("hosted-effect-probe.c");
-        fs::write(
-            &source,
-            include_str!("../../tests/fixtures/hosted_effect_probe.c"),
-        )
-        .unwrap();
-        let script = base.join("hosted-effect-probe");
-        let compiler = if cfg!(target_os = "macos") {
-            "/usr/bin/clang"
-        } else {
-            "cc"
-        };
-        assert!(std::process::Command::new(compiler)
-            .args(["-O2", "-Wall", "-Wextra", "-o"])
-            .arg(&script)
-            .arg(&source)
-            .status()
-            .unwrap()
-            .success());
-        let config = ProviderConfig {
-            base_path: base.to_string_lossy().into_owned(),
-            extra: json!({"offers":[], "journal_dir":base.join("providers/model-provider/journal"),
-                "runtime_provider_authority": probe_authority()}),
-            ..Default::default()
-        };
-        let (bridge, _, _, confined_config, hosted_listener) =
-            crate::test_support::on_provider_runtime(ProviderBridge::spawn_confined_model(
-                &crate::test_support::fixture_executable(&script),
-                config,
-            ))
-            .await
-            .unwrap();
-        let hosted_socket = confined_config.extra["runtime_hosted_socket"]
-            .as_str()
-            .unwrap();
-        let bridge = Arc::new(bridge);
-        let settling = bridge.clone();
-        let dir_hold = dir.clone();
-        heavy.keep_until_released(dir_hold);
-        heavy.on_release(async move {
-            settling.shutdown().await.expect("test provider cleanup");
-        });
+        let (bridge, hosted_listener, socket) = spawn_hosted_probe(&dir, &heavy, None).await;
+        let hosted_socket = socket.as_str();
         #[cfg(target_os = "linux")]
         if matches!(case, BrokerCase::OtherPid) {
             let identity = bridge.confined_model_identity().unwrap();
@@ -4545,7 +4631,9 @@ mod tests {
         }
         #[cfg(target_os = "linux")]
         let owners_before_start = Arc::strong_count(&bridge);
+        assert!(!broker_ready(dir.path()));
         start(hosted_listener, bridge.clone(), dir.path().to_path_buf()).unwrap();
+        assert!(broker_ready(dir.path()));
         bridge
             .send_raw(&json!({"op":"runs_create","offer_id":offer_id,
             "operation":"text.generate","input":input,"runtime_binding":binding}))
@@ -4690,6 +4778,7 @@ mod tests {
         #[cfg(target_os = "linux")]
         assert!(Arc::strong_count(&bridge) > owners_before_start);
         bridge.shutdown().await.unwrap();
+        assert!(!broker_ready(dir.path()));
         #[cfg(target_os = "linux")]
         {
             assert_eq!(bridge.confined_model_identity(), None);

@@ -16926,6 +16926,236 @@ fn hosted_secret(data_dir: &std::path::Path, offer_id: &str) -> String {
     )
     .unwrap()
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn check_and_save_hosted_model(
+    app: &axum::Router,
+    token: &str,
+    home: &std::path::Path,
+    provider: &str,
+    key: &str,
+    id: &str,
+) {
+    let route = "/api/apps/system/ai-provider";
+    let (code, body) = ai_provider_raw(
+        app,
+        "POST",
+        &format!("{route}/validate"),
+        token,
+        Some(json!({"provider":provider, "api_key":key, "id":id})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_ai_provider_http_omits_secrets(&body);
+    let check: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(check["valid"], true);
+    assert_eq!(check["models"][0]["id"], "fixture/model");
+    if provider == "venice" {
+        assert_eq!(check["models"][0]["privacy"], "private");
+    }
+    let (code, body) = ai_provider_raw(
+        app,
+        "POST",
+        route,
+        token,
+        Some(json!({"provider":provider, "api_key":"", "model":"fixture/model", "id":id})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_ai_provider_http_omits_secrets(&body);
+    assert_eq!(hosted_secret(home, id), key);
+    let (code, body) = ai_provider_raw(app, "GET", route, token, None).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_ai_provider_http_omits_secrets(&body);
+    let status: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(status["hosted_external_https"], "consent_required");
+    assert_eq!(status["staged_connections"], json!([]));
+    let saved = connection(&status, provider);
+    assert_eq!(saved["id"], id);
+    assert_eq!(saved["selected_model"], "fixture/model");
+    assert_eq!(saved["egress_state"], "consent_required");
+    assert_eq!(saved["egress_approval_state"], "none");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn system_hosted_setup_checks_lists_saves_and_reports_each_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = gateway_router(test_state(dir.path()));
+    let authority = passkey_authority(dir.path());
+    let token = authority.system_token;
+    install_valid_hosted_doubles();
+    let route = "/api/apps/system/ai-provider";
+    for (provider, key, digit) in [
+        ("openrouter", "sk-or-fixture-valid", "a"),
+        ("venice", "sk-vnz-fixture-valid", "b"),
+    ] {
+        let id = format!("model:hosted-{}", digit.repeat(32));
+        check_and_save_hosted_model(&app, &token, dir.path(), provider, key, &id).await;
+        let request = crate::api::model_provider_egress_decision::stage_broker_connection_request(
+            dir.path(),
+            &id,
+        )
+        .unwrap();
+        crate::api::model_provider_egress_decision::approve(
+            dir.path(),
+            &request,
+            &authority.proof_binding_id,
+        )
+        .unwrap();
+    }
+    // Approval and current availability are independent. Blocking one host
+    // keeps its approval visible for End and the other provider usable.
+    crate::carrier_www::set_policy(dir.path(), true, Some(vec!["openrouter.ai".into()])).unwrap();
+    let (code, body) = ai_provider_raw(&app, "GET", route, &token, None).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let status: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(connection(&status, "openrouter")["egress_state"], "ready");
+    assert_eq!(connection(&status, "venice")["egress_state"], "paused");
+    assert_eq!(
+        connection(&status, "venice")["egress_approval_state"],
+        "approved"
+    );
+    let id = connection_id(&status, "venice");
+    let (code, body) = ai_provider_raw(
+        &app, "POST", route, &token,
+        Some(json!({"id":id,"provider":"venice","api_key":"sk-vnz-replacement","model":"fixture/model"})),
+    ).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body,
+        "This Home blocks access to this provider. Ask the Home owner to check web access."
+    );
+    assert_eq!(hosted_secret(dir.path(), &id), "sk-vnz-fixture-valid");
+    assert!(!crate::api::model_provider_config::staged_hosted_key_present(dir.path(), &id));
+    assert_config_omits_hosted_secrets(dir.path());
+    clear_hosted_ai_validate_doubles();
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn system_hosted_setup_requires_both_model_registration_and_a_live_broker() {
+    use crate::api::model_provider_egress;
+    use elastos_runtime::provider::CapsuleProvider;
+
+    let heavy = crate::test_support::enter_heavy_test().await;
+    let dir = Arc::new(tempfile::tempdir().unwrap());
+    let home = dir.path();
+    let registry = Arc::new(ProviderRegistry::new());
+    let mut state = test_state(home);
+    state.provider_registry = Some(registry.clone());
+    let app = gateway_router(state);
+    let token = passkey_authority(home).system_token;
+    let (bridge, listener, _) =
+        model_provider_egress::spawn_hosted_probe(&dir, &heavy, Some(&registry)).await;
+    model_provider_egress::start(listener, bridge.clone(), home.to_owned()).unwrap();
+    install_valid_hosted_doubles();
+
+    // Only registration is missing. Upstream validation would succeed.
+    let route = "elastos://model/offers";
+    assert!(model_provider_egress::broker_ready(home));
+    assert!(registry.registration_for_uri(route).await.is_none());
+    let status = assert_hosted_setup_paused(&app, &token, home, None).await;
+    assert_eq!(status["connections"], json!([]));
+
+    registry
+        .register_sub_provider(
+            "model",
+            Arc::new(CapsuleProvider::with_scheme(bridge.clone(), "model")),
+        )
+        .await
+        .unwrap();
+    let id = "model:hosted-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let key = "sk-or-fixture-valid";
+    check_and_save_hosted_model(&app, &token, home, "openrouter", key, id).await;
+    let saved = std::fs::read(ai_provider_config_path(home)).unwrap();
+    // Only a successful refresh through the registry publishes this offer.
+    let projection = home
+        .join("providers/model-provider/admitted")
+        .join(format!("{:x}.json", Sha256::digest(id.as_bytes())));
+    let offer: Value = serde_json::from_slice(&std::fs::read(projection).unwrap()).unwrap();
+    assert_eq!(offer["offer_id"], id);
+
+    // Keep the registration and external replies intact across shutdown.
+    bridge.shutdown().await.unwrap();
+    assert!(registry.registration_for_uri(route).await.is_some());
+    assert!(!model_provider_egress::broker_ready(home));
+    let status = assert_hosted_setup_paused(&app, &token, home, Some(&saved)).await;
+    assert_eq!(connection(&status, "openrouter")["egress_state"], "paused");
+    assert_eq!(hosted_secret(home, id), key);
+    clear_hosted_ai_validate_doubles();
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn system_hosted_setup_without_a_broker_refuses_before_staging() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = test_state(dir.path());
+    let registry = Arc::new(ProviderRegistry::new());
+    registry
+        .register_sub_provider(
+            "model",
+            Arc::new(ServicesCatalogModelProvider {
+                offer: json!({"id":"fixture"}),
+                revision: Default::default(),
+            }),
+        )
+        .await
+        .unwrap();
+    registry
+        .set_hosted_model_socket("/stale/hosted.sock".into())
+        .await;
+    state.provider_registry = Some(registry);
+    let app = gateway_router(state);
+    let token = passkey_authority(dir.path()).system_token;
+    // Even a successful upstream response cannot substitute for the Home's broker.
+    install_valid_hosted_doubles();
+    let status = assert_hosted_setup_paused(&app, &token, dir.path(), None).await;
+    assert_eq!(status["connections"], json!([]));
+    clear_hosted_ai_validate_doubles();
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn assert_hosted_setup_paused(
+    app: &axum::Router,
+    token: &str,
+    home: &std::path::Path,
+    saved_config: Option<&[u8]>,
+) -> Value {
+    let route = "/api/apps/system/ai-provider";
+    let paused = "Hosted AI setup is paused. Ask the Home owner to restart Home.";
+    for provider in ["openrouter", "venice"] {
+        let mut request = json!({"provider":provider, "api_key":"sk-or-fixture-valid"});
+        for path in ["/api/apps/system/ai-provider/validate", route] {
+            if path == route {
+                request["model"] = json!("fixture/model");
+            }
+            let (code, body) =
+                ai_provider_raw(app, "POST", path, token, Some(request.clone())).await;
+            assert_eq!(code, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(body, paused);
+            if let Some(saved) = saved_config {
+                assert_eq!(std::fs::read(ai_provider_config_path(home)).unwrap(), saved);
+                assert!(
+                    crate::api::model_provider_config::staged_hosted_connections(home)
+                        .unwrap()
+                        .is_empty()
+                );
+            } else {
+                assert!(!ai_provider_config_path(home).exists());
+                assert!(!home.join("providers/model-provider/secrets").exists());
+            }
+        }
+    }
+    let (code, body) = ai_provider_raw(app, "GET", route, token, None).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let status: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(status["hosted_external_https"], "paused");
+    assert_eq!(status["hosted_external_https_reason"], paused);
+    assert_eq!(status["staged_connections"], json!([]));
+    status
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn test_system_ai_provider_guest_save_forbidden_and_absent() {

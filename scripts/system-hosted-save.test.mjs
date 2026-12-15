@@ -72,6 +72,9 @@ function fixture(connections = [], guest = false, staged = [], status = {}) {
       }
       const body = JSON.parse(init.body);
       attempts.push(body);
+      if (status.hosted_external_https === "paused") {
+        throw new Error(`request failed: 400 ${status.hosted_external_https_reason}`);
+      }
       if (rejectKey && _url.endsWith("/validate")) {
         // Runtime stages the checked key (typed, earlier staged, or saved) before the provider answers.
         if (!stagedConnections.some(entry => entry.id === body.id)) {
@@ -164,6 +167,19 @@ test("saved hosted connections keep management controls while Inbox owns access"
   assert.equal(f.node("#ai-provider-egress-note").hidden, true);
   assert.equal(f.node("#ai-provider-egress-note").textContent, "");
   assert.equal(f.attempts.length, 0);
+});
+
+test("paused setup explains how to recover before a key check and on Save", async () => {
+  const reason = "Hosted AI setup is paused. Ask the Home owner to restart Home.";
+  const f = fixture([], false, [], { hosted_external_https: "paused", hosted_external_https_reason: reason });
+  await new Promise(setImmediate);
+  assert.equal(f.node("#ai-provider-egress-note").textContent, reason);
+  f.node("#ai-provider-add").handlers.click();
+  for (const action of ["validate", "save"]) {
+    await f.node(`#ai-provider-${action}`).handlers.click();
+    assert.equal(f.messages.at(-1), reason);
+  }
+  assert.equal(f.saved.size, 0);
 });
 
 test("saved hosted card labels only states that need attention", async () => {
@@ -282,8 +298,10 @@ test("hosted key check names each known Runtime outcome and hides unknown detail
       "Hosted access was ended. Check the key again to ask in Inbox."],
     ["request failed: 400 Runtime blocked this hosted route. Review the connection configuration.",
       "This Home blocked the route to the host."],
-    ["request failed: 400 Hosted HTTPS could not reach the host. Check the network and try again.",
-      "Could not reach the host. Check the network and try again."],
+    ["request failed: 400 Hosted HTTPS could not reach the host. Try again later.",
+      "Could not reach the host. Try again later."],
+    ["request failed: 400 This Home blocks access to this provider. Ask the Home owner to check web access.",
+      "This Home blocks access to this provider. Ask the Home owner to check web access."],
     ["request failed: 400 invalid Venice key", "The provider rejected this key."],
     ["request failed: 400 invalid OpenRouter key", "The provider rejected this key."],
     ["request failed: 500 Venice validation unavailable", "The provider sent an unexpected response. Try again later."],

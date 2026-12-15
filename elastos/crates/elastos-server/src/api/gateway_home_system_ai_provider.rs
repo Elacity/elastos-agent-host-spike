@@ -49,34 +49,39 @@ async fn discard_staged_setup(
 }
 
 const HOSTED_EXTERNAL_HTTPS_PAUSED: &str =
-    "Hosted external HTTPS is paused until Runtime network authority is available.";
-#[cfg(any(test, target_os = "macos"))]
+    "Hosted AI setup is paused. Ask the Home owner to restart Home.";
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
 const HOSTED_CONNECTION_PENDING: &str =
     "Approve this hosted connection in Inbox, then check the key again.";
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
 const HOSTED_CONNECTION_DENIED: &str =
     "The hosted connection request was denied. Try again after the decision window.";
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
 const HOSTED_ACCESS_CLOSED: &str = "Hosted access was denied or ended. Review Inbox.";
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
 const HOSTED_CONNECTION_ENDED: &str =
     "Hosted HTTPS was ended on this Home. Start a new connection check in Inbox.";
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
 const HOSTED_CONNECTION_ROUTE_BLOCKED: &str =
     "Runtime blocked this hosted route. Review the connection configuration.";
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
 const HOSTED_CONNECTION_CHECK_FAILED: &str =
     "This Home could not check the hosted connection. Try again.";
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
 const HOSTED_CONNECTION_NETWORK_FAILED: &str =
-    "Hosted HTTPS could not reach the host. Check the network and try again.";
+    "Hosted HTTPS could not reach the host. Try again later.";
 
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
 fn hosted_transport_error(err: anyhow::Error) -> anyhow::Error {
-    let message = match err.to_string().as_str() {
+    ai_provider_request_error(hosted_transport_message(err))
+}
+
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
+fn hosted_transport_message(err: anyhow::Error) -> &'static str {
+    match err.to_string().as_str() {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         _ if err.is::<crate::carrier_www::CarrierWwwUnavailable>() => {
-            "Carrier www access is unavailable for this host. Ask the Home owner to check the www policy."
+            "This Home blocks access to this provider. Ask the Home owner to check web access."
         }
         "hosted egress requires an Inbox decision" => HOSTED_CONNECTION_PENDING,
         "hosted connection request was denied" => HOSTED_CONNECTION_DENIED,
@@ -92,8 +97,7 @@ fn hosted_transport_error(err: anyhow::Error) -> anyhow::Error {
             HOSTED_CONNECTION_NETWORK_FAILED
         }
         _ => HOSTED_CONNECTION_CHECK_FAILED,
-    };
-    ai_provider_request_error(message)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -302,7 +306,7 @@ fn normalize_model(provider: crate::api::HostedAiProvider, value: &str) -> anyho
 
 /// The model list is public, so only the key endpoint, which requires the key,
 /// can tell whether OpenRouter accepts it.
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
 fn openrouter_key_response(status: reqwest::StatusCode, bytes: &[u8]) -> anyhow::Result<()> {
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
         return Err(invalid_key(crate::api::HostedAiProvider::OpenRouter));
@@ -321,7 +325,7 @@ fn openrouter_key_response(status: reqwest::StatusCode, bytes: &[u8]) -> anyhow:
 
 /// Only the provider's auth rejection means the key is invalid; any other
 /// unusable answer is an unavailable provider, not a verdict on the key.
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
 fn openrouter_models_response(
     status: reqwest::StatusCode,
     bytes: &[u8],
@@ -335,7 +339,7 @@ fn openrouter_models_response(
     parse_openrouter_models_body(bytes)
 }
 
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
 fn venice_access_response(status: reqwest::StatusCode, bytes: &[u8]) -> anyhow::Result<bool> {
     if status == reqwest::StatusCode::UNAUTHORIZED {
         return Err(invalid_key(crate::api::HostedAiProvider::Venice));
@@ -346,7 +350,7 @@ fn venice_access_response(status: reqwest::StatusCode, bytes: &[u8]) -> anyhow::
     parse_venice_rate_limits_body(bytes)
 }
 
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
 fn parse_openrouter_models_body(bytes: &[u8]) -> anyhow::Result<Vec<DiscoveredModel>> {
     let unavailable = || anyhow::anyhow!("OpenRouter validation unavailable");
     let payload: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| unavailable())?;
@@ -378,7 +382,7 @@ fn parse_openrouter_models_body(bytes: &[u8]) -> anyhow::Result<Vec<DiscoveredMo
     Ok(models)
 }
 
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
 fn parse_venice_rate_limits_body(bytes: &[u8]) -> anyhow::Result<bool> {
     let payload: serde_json::Value = serde_json::from_slice(bytes)
         .map_err(|_| anyhow::anyhow!("Venice validation unavailable"))?;
@@ -389,7 +393,7 @@ fn parse_venice_rate_limits_body(bytes: &[u8]) -> anyhow::Result<bool> {
         .ok_or_else(|| anyhow::anyhow!("Venice validation unavailable"))
 }
 
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
 fn parse_venice_models_body(bytes: &[u8]) -> anyhow::Result<Vec<DiscoveredModel>> {
     let unavailable = || anyhow::anyhow!("Venice validation unavailable");
     let payload: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| unavailable())?;
@@ -434,7 +438,7 @@ async fn check_openrouter_key(
             None => Ok(()),
         }
     }
-    #[cfg(all(not(test), target_os = "macos"))]
+    #[cfg(all(not(test), any(target_os = "macos", target_os = "linux")))]
     {
         let (status, bytes) = crate::api::model_provider_egress::fetch_validation_for_connection(
             data_dir,
@@ -447,7 +451,7 @@ async fn check_openrouter_key(
         .map_err(hosted_transport_error)?;
         openrouter_key_response(status, &bytes)
     }
-    #[cfg(all(not(test), not(target_os = "macos")))]
+    #[cfg(all(not(test), not(any(target_os = "macos", target_os = "linux"))))]
     {
         let _ = (data_dir, api_key, owner_proof_binding_id, connection_id);
         Err(ai_provider_request_error(HOSTED_EXTERNAL_HTTPS_PAUSED))
@@ -493,7 +497,7 @@ async fn fetch_openrouter_models(
             None => Err(anyhow::anyhow!("OpenRouter validation transport unset")),
         }
     }
-    #[cfg(all(not(test), target_os = "macos"))]
+    #[cfg(all(not(test), any(target_os = "macos", target_os = "linux")))]
     {
         let (status, bytes) = crate::api::model_provider_egress::fetch_validation_for_connection(
             data_dir,
@@ -506,7 +510,7 @@ async fn fetch_openrouter_models(
         .map_err(hosted_transport_error)?;
         openrouter_models_response(status, &bytes)
     }
-    #[cfg(all(not(test), not(target_os = "macos")))]
+    #[cfg(all(not(test), not(any(target_os = "macos", target_os = "linux"))))]
     {
         let _ = (data_dir, api_key, owner_proof_binding_id, connection_id);
         Err(ai_provider_request_error(HOSTED_EXTERNAL_HTTPS_PAUSED))
@@ -534,7 +538,7 @@ async fn fetch_venice_access(
             None => Err(anyhow::anyhow!("Venice validation transport unset")),
         })
     }
-    #[cfg(all(not(test), target_os = "macos"))]
+    #[cfg(all(not(test), any(target_os = "macos", target_os = "linux")))]
     {
         let (status, bytes) = crate::api::model_provider_egress::fetch_validation_for_connection(
             data_dir,
@@ -547,7 +551,7 @@ async fn fetch_venice_access(
         .map_err(hosted_transport_error)?;
         venice_access_response(status, &bytes)
     }
-    #[cfg(all(not(test), not(target_os = "macos")))]
+    #[cfg(all(not(test), not(any(target_os = "macos", target_os = "linux"))))]
     {
         let _ = (data_dir, api_key, owner_proof_binding_id, connection_id);
         Err(ai_provider_request_error(HOSTED_EXTERNAL_HTTPS_PAUSED))
@@ -571,7 +575,7 @@ async fn fetch_venice_models(
             None => Err(anyhow::anyhow!("Venice models transport unset")),
         })
     }
-    #[cfg(all(not(test), target_os = "macos"))]
+    #[cfg(all(not(test), any(target_os = "macos", target_os = "linux")))]
     {
         let (status, bytes) = crate::api::model_provider_egress::fetch_validation_for_connection(
             data_dir,
@@ -587,7 +591,7 @@ async fn fetch_venice_models(
         }
         parse_venice_models_body(&bytes)
     }
-    #[cfg(all(not(test), not(target_os = "macos")))]
+    #[cfg(all(not(test), not(any(target_os = "macos", target_os = "linux"))))]
     {
         let _ = (data_dir, api_key, owner_proof_binding_id, connection_id);
         Err(ai_provider_request_error(HOSTED_EXTERNAL_HTTPS_PAUSED))
@@ -595,17 +599,17 @@ async fn fetch_venice_models(
 }
 
 async fn validate_hosted_key(
-    data_dir: &std::path::Path,
+    state: &GatewayState,
     provider: crate::api::HostedAiProvider,
     api_key: &str,
     owner_proof_binding_id: &str,
     connection_id: &str,
 ) -> anyhow::Result<Vec<DiscoveredModel>> {
+    let data_dir = &state.data_dir;
     let api_key = normalize_secret(provider, api_key)?;
     match provider {
         crate::api::HostedAiProvider::OpenRouter => {
             check_openrouter_key(data_dir, &api_key, owner_proof_binding_id, connection_id).await?;
-            fetch_openrouter_models(data_dir, &api_key, owner_proof_binding_id, connection_id).await
         }
         crate::api::HostedAiProvider::Venice => {
             if !fetch_venice_access(data_dir, &api_key, owner_proof_binding_id, connection_id)
@@ -613,6 +617,16 @@ async fn validate_hosted_key(
             {
                 return Err(invalid_key(provider));
             }
+        }
+    }
+    hosted_setup_ready(state, provider)
+        .await
+        .map_err(ai_provider_request_error)?;
+    match provider {
+        crate::api::HostedAiProvider::OpenRouter => {
+            fetch_openrouter_models(data_dir, &api_key, owner_proof_binding_id, connection_id).await
+        }
+        crate::api::HostedAiProvider::Venice => {
             fetch_venice_models(data_dir, &api_key, owner_proof_binding_id, connection_id).await
         }
     }
@@ -685,6 +699,59 @@ pub(super) async fn system_approval_lens_revoke(
     }
 }
 
+async fn hosted_setup_ready(
+    state: &GatewayState,
+    provider: crate::api::HostedAiProvider,
+) -> Result<(), &'static str> {
+    // The isolated gateway fixtures install their own broker responses and
+    // have no registry. A registry always requires a live broker.
+    #[cfg(test)]
+    let double = match provider {
+        crate::api::HostedAiProvider::OpenRouter => {
+            OPENROUTER_MODELS_DOUBLE.with(|slot| slot.borrow().is_some())
+        }
+        crate::api::HostedAiProvider::Venice => {
+            VENICE_AUTH_DOUBLE.with(|slot| slot.borrow().is_some())
+        }
+    };
+    #[cfg(not(test))]
+    let double = false;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let ready = match &state.provider_registry {
+            Some(registry) => {
+                registry
+                    .registration_for_uri("elastos://model/offers")
+                    .await
+                    .is_some()
+                    && crate::api::model_provider_egress::broker_ready(&state.data_dir)
+            }
+            None => double,
+        };
+        if !ready {
+            return Err(HOSTED_EXTERNAL_HTTPS_PAUSED);
+        }
+        crate::api::model_provider_egress::check_setup_access(&state.data_dir, provider)
+            .map_err(hosted_transport_message)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (state, provider);
+        double.then_some(()).ok_or(HOSTED_EXTERNAL_HTTPS_PAUSED)
+    }
+}
+
+async fn require_hosted_setup(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    provider: crate::api::HostedAiProvider,
+) -> anyhow::Result<()> {
+    let ready = hosted_setup_ready(state, provider).await;
+    // Registry access can wait. Check the passkey again after that wait.
+    require_system_passkey_admin(&state.data_dir, headers)?;
+    ready.map_err(ai_provider_request_error)
+}
+
 pub(super) async fn system_ai_provider_get(
     State(state): State<GatewayState>,
     headers: HeaderMap,
@@ -697,23 +764,26 @@ pub(super) async fn system_ai_provider_get(
             let mut result = serde_json::to_value(status).expect("serializable provider status");
             result["can_change"] =
                 serde_json::json!(require_system_passkey_admin(&state.data_dir, &headers).is_ok());
-            result["hosted_external_https"] = serde_json::json!(if cfg!(target_os = "macos") {
-                "consent_required"
-            } else {
-                "paused"
-            });
-            result["hosted_external_https_reason"] =
-                serde_json::json!(if cfg!(target_os = "macos") {
-                    "Approve each hosted connection in Inbox before its key check or model request."
-                } else {
-                    HOSTED_EXTERNAL_HTTPS_PAUSED
-                });
+            let openrouter =
+                hosted_setup_ready(&state, crate::api::HostedAiProvider::OpenRouter).await;
+            let venice = hosted_setup_ready(&state, crate::api::HostedAiProvider::Venice).await;
+            let (mode, reason) = match openrouter.or(venice) {
+                Ok(()) => ("consent_required", "Approve each hosted connection in Inbox before its key check or model request."),
+                Err(reason) => ("paused", reason),
+            };
+            result["hosted_external_https"] = serde_json::json!(mode);
+            result["hosted_external_https_reason"] = serde_json::json!(reason);
             if let Some(connections) = result
                 .get_mut("connections")
                 .and_then(serde_json::Value::as_array_mut)
             {
                 for connection in connections {
-                    connection["egress_state"] = serde_json::json!(if cfg!(target_os = "macos") {
+                    let available = match connection["provider"].as_str() {
+                        Some("openrouter") => openrouter.is_ok(),
+                        Some("venice") => venice.is_ok(),
+                        _ => false,
+                    };
+                    connection["egress_state"] = serde_json::json!(if available {
                         "consent_required"
                     } else {
                         "paused"
@@ -725,14 +795,14 @@ pub(super) async fn system_ai_provider_get(
                     else {
                         continue;
                     };
-                    #[cfg(target_os = "macos")]
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
                     match crate::api::model_provider_egress::saved_connection_state(
                         &state.data_dir,
                         &id,
                     ) {
                         Ok(egress_state) => {
                             connection["egress_approval_state"] = serde_json::json!(egress_state);
-                            if egress_state == "approved" {
+                            if available && egress_state == "approved" {
                                 connection["egress_state"] = serde_json::json!("ready");
                             }
                         }
@@ -803,9 +873,6 @@ pub(super) async fn system_ai_provider_validate(
         Ok(admin) => admin.proof_binding_id().map(str::to_string),
         Err(err) => return system_error_response(err),
     };
-    if !cfg!(test) && !cfg!(target_os = "macos") {
-        return system_error_response(ai_provider_request_error(HOSTED_EXTERNAL_HTTPS_PAUSED));
-    }
     let provider = match parse_provider(&req.provider) {
         Ok(provider) => provider,
         Err(err) => return system_error_response(err),
@@ -815,7 +882,7 @@ pub(super) async fn system_ai_provider_validate(
         .clone()
         .unwrap_or_else(|| format!("model:hosted-{:032x}", rand::random::<u128>()));
     let _setup = hosted_setup_gate(&state.data_dir).lock_owned().await;
-    if let Err(err) = require_system_passkey_admin(&state.data_dir, &headers) {
+    if let Err(err) = require_hosted_setup(&state, &headers, provider).await {
         return system_error_response(err);
     }
     let api_key = match crate::api::model_provider_config::hosted_key_for_save(
@@ -840,7 +907,7 @@ pub(super) async fn system_ai_provider_validate(
         return system_error_response(err);
     }
     match validate_hosted_key(
-        &state.data_dir,
+        &state,
         provider,
         &api_key,
         admin_proof_binding_id.as_deref().unwrap_or_default(),
@@ -848,11 +915,16 @@ pub(super) async fn system_ai_provider_validate(
     )
     .await
     {
-        Ok(models) => Json(AiProviderValidateResponse {
-            valid: true,
-            models,
-        })
-        .into_response(),
+        Ok(models) => {
+            if let Err(err) = require_hosted_setup(&state, &headers, provider).await {
+                return system_error_response(err);
+            }
+            Json(AiProviderValidateResponse {
+                valid: true,
+                models,
+            })
+            .into_response()
+        }
         Err(err) => system_error_response(err),
     }
 }
@@ -866,9 +938,6 @@ pub(super) async fn system_ai_provider_save(
         Ok(admin) => admin.proof_binding_id().map(str::to_string),
         Err(err) => return system_error_response(err),
     };
-    if !cfg!(test) && !cfg!(target_os = "macos") {
-        return system_error_response(ai_provider_request_error(HOSTED_EXTERNAL_HTTPS_PAUSED));
-    }
     let provider = match parse_provider(&req.provider) {
         Ok(provider) => provider,
         Err(err) => return system_error_response(err),
@@ -878,7 +947,7 @@ pub(super) async fn system_ai_provider_save(
         .clone()
         .unwrap_or_else(|| format!("model:hosted-{:032x}", rand::random::<u128>()));
     let _setup = hosted_setup_gate(&state.data_dir).lock_owned().await;
-    if let Err(err) = require_system_passkey_admin(&state.data_dir, &headers) {
+    if let Err(err) = require_hosted_setup(&state, &headers, provider).await {
         return system_error_response(err);
     }
     let api_key = match if req.api_key.trim().is_empty() {
@@ -907,7 +976,7 @@ pub(super) async fn system_ai_provider_save(
         return system_error_response(err);
     }
     let models = match validate_hosted_key(
-        &state.data_dir,
+        &state,
         provider,
         &api_key,
         admin_proof_binding_id.as_deref().unwrap_or_default(),
@@ -925,7 +994,7 @@ pub(super) async fn system_ai_provider_save(
     let _model_share_guard = super::gateway_model_service::model_share_gate()
         .write()
         .await;
-    if let Err(err) = require_system_passkey_admin(&state.data_dir, &headers) {
+    if let Err(err) = require_hosted_setup(&state, &headers, provider).await {
         return system_error_response(err);
     }
     match crate::api::save_hosted_offer(
@@ -1109,7 +1178,9 @@ mod parse_tests {
         let mapped = super::hosted_transport_error(error);
         assert_eq!(
             super::ai_provider_request_message(&mapped),
-            Some("Carrier www access is unavailable for this host. Ask the Home owner to check the www policy.")
+            Some(
+                "This Home blocks access to this provider. Ask the Home owner to check web access."
+            )
         );
     }
 
