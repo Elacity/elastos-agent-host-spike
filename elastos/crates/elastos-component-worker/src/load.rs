@@ -11,7 +11,20 @@ const FRAME_TIME: Duration = Duration::from_secs(5);
 pub fn set_stdin_nonblocking() -> io::Result<()> {
     // The launcher gives the worker its own stdin pipe read end. There are no
     // mutable file status flags to preserve on that end.
-    if unsafe { libc::fcntl(libc::STDIN_FILENO, libc::F_SETFL, libc::O_NONBLOCK) } == -1 {
+    // musl adds O_LARGEFILE to F_SETFL. The worker filter accepts exactly
+    // O_NONBLOCK, so pass the flags directly to the Linux kernel.
+    #[cfg(target_os = "linux")]
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_fcntl,
+            libc::STDIN_FILENO as libc::c_long,
+            libc::F_SETFL as libc::c_long,
+            libc::O_NONBLOCK as libc::c_long,
+        )
+    };
+    #[cfg(target_os = "macos")]
+    let result = unsafe { libc::fcntl(libc::STDIN_FILENO, libc::F_SETFL, libc::O_NONBLOCK) };
+    if result == -1 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
