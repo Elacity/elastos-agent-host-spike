@@ -157,6 +157,7 @@ pub struct BridgeTail {
     /// Chain's resolver file. Empty for every other helper. A restart keeps
     /// the new helper here, on the bridge the caller already holds.
     chain_resolver: std::sync::Mutex<Option<Arc<super::chain_resolver::ChainResolver>>>,
+    www_chain: Mutex<Option<tokio::net::UnixStream>>,
     chain_routes: Arc<std::sync::Mutex<super::chain_routes::ChainRouteState>>,
     pub(super) resolv_opened: std::sync::OnceLock<Option<(u64, u64)>>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -1672,10 +1673,29 @@ impl ProviderBridge {
                 .map_err(BridgeError::Refused)?,
         };
         let stdio = Self::protocol_pipes()?;
-        let launched =
-            super::os_entry::start_path_allow(admission, binary_path, prepared, data_dir, stdio)
-                .map_err(BridgeError::Refused)?;
+        let endpoints = match component_key {
+            #[cfg(not(elastos_unsupported_os_check))]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_arch = "aarch64", target_arch = "x86_64"))]
+            "chain-provider" => {
+                use super::chain_socket::WwwChainListener;
+                let listener = WwwChainListener::bind_private().map_err(BridgeError::Io)?;
+                Some(listener.connect_verified().await.map_err(BridgeError::Io)?)
+            }
+            _ => None,
+        };
+        let (server, client) = endpoints.unzip();
+        let launched = super::os_entry::start_path_allow(
+            admission,
+            binary_path,
+            prepared,
+            data_dir,
+            stdio,
+            client,
+        )
+        .map_err(BridgeError::Refused)?;
         let mut bridge = Self::bridge_from_launch(launched)?;
+        bridge.tail.www_chain = Mutex::new(server);
         bridge.tail.worker = component_key == "elastos-component-worker";
         if attach_resolver && component_key == "chain-provider" {
             bridge.install_chain_resolver(super::chain_resolver::ChainResolver::prepare(
@@ -1835,6 +1855,7 @@ impl ProviderBridge {
     /// Kill the forked helper without a protocol shutdown. A call that is
     /// already on the pipe then ends, and the caller retries.
     pub(super) async fn abandon_child_for_restart(&self) {
+        self.www_chain.lock().await.take();
         let mut slot = self.fork.lock().await;
         let Some(mut child) = slot.take() else {
             return;
@@ -3102,6 +3123,7 @@ impl ProviderBridge {
         self.shutdown_started
             .store(true, std::sync::atomic::Ordering::Release);
         let _shutdown = self.shutdown_lock.lock().await;
+        self.www_chain.lock().await.take();
         if self
             .shutdown_completed
             .load(std::sync::atomic::Ordering::Acquire)
@@ -3651,6 +3673,78 @@ mod tests {
         }
         bridge.shutdown().await.unwrap();
         assert_eq!(child.await.unwrap().len(), 2);
+    }
+
+    #[cfg(not(elastos_unsupported_os_check))]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_arch = "aarch64", target_arch = "x86_64"))]
+    #[tokio::test]
+    async fn www_chain_confined_child_gets_only_the_connected_fd() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join("probe");
+        let src = temp.path().join("probe.rs");
+        let null = fs::File::open("/dev/null").unwrap();
+        let fd = unsafe { libc::fcntl(null.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 64) };
+        assert!(fd >= 64);
+        let canary = unsafe { OwnedFd::from_raw_fd(fd) };
+        fs::write(
+            &src,
+            r##"
+use std::{io::{Read, Write}, os::fd::FromRawFd};
+extern "C" { fn read(fd: i32, buf: *mut u8, count: usize) -> isize; }
+fn main() {
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap();
+    let mut byte = [0];
+    assert_eq!(unsafe { read(env!("CANARY").parse().unwrap(), byte.as_mut_ptr(), 1) }, -1);
+    assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(9));
+    assert!(std::env::var_os("ELASTOS_DATA_DIR").is_some());
+    let fd = std::env::var("ELASTOS_WWW_CHAIN_FD").unwrap().parse().unwrap();
+    let mut stream = unsafe { std::fs::File::from_raw_fd(fd) };
+    let reply = r#"{"status":"ok"}"#;
+    println!("{}", reply);
+    stream.read_exact(&mut byte).unwrap();
+    stream.write_all(&byte).unwrap();
+    drop(stream);
+    std::io::stdin().read_line(&mut line).unwrap();
+    println!("{}", reply);
+}
+"##,
+        )
+        .unwrap();
+        assert!(std::process::Command::new("rustc")
+            .env("CANARY", fd.to_string())
+            .arg(src)
+            .arg("-o")
+            .arg(&bin)
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFD, 0) }, 0);
+        let confined = ProviderBridge::spawn_path_allow(
+            "chain-provider",
+            &committed_authority("chain"),
+            &CheckedExecutable::for_test(&bin),
+            temp.path(),
+            ProviderConfig::default(),
+        )
+        .await
+        .unwrap();
+        drop(canary);
+        let bridge = confined.bridge();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            use tokio::io::AsyncReadExt;
+            let mut slot = bridge.www_chain.lock().await;
+            let server = slot.as_mut().unwrap();
+            server.write_all(b"x").await.unwrap();
+            let mut reply = Vec::new();
+            server.read_to_end(&mut reply).await.unwrap();
+            assert_eq!(reply, b"x");
+        })
+        .await
+        .unwrap();
+        bridge.shutdown().await.unwrap();
+        assert!(bridge.www_chain.lock().await.is_none());
     }
 
     async fn check_spawn_progress(route: &str) {

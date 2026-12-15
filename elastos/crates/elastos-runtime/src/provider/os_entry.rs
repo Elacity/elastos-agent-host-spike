@@ -352,8 +352,20 @@ pub(crate) fn start_path_allow(
     prepared: super::checked_executable::PreparedExecutable,
     data_dir: &Path,
     stdio: ChildStdio,
+    inherit_fd: Option<OwnedFd>,
 ) -> Result<Launched, String> {
+    use std::os::fd::AsRawFd;
     let (provider, ref admitted) = admission;
+    let inherited = inherit_fd.as_ref().map(AsRawFd::as_raw_fd);
+    if let Some(fd) = inherited {
+        if !matches!(provider, RuntimeProviderId::Chain) {
+            return Err("only Chain may inherit the www socket".into());
+        }
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if fd < 3 || flags < 0 || flags & libc::FD_CLOEXEC == 0 {
+            return Err("invalid www chain descriptor".into());
+        }
+    }
     #[cfg(all(
         not(elastos_unsupported_os_check),
         target_os = "linux",
@@ -411,11 +423,13 @@ pub(crate) fn start_path_allow(
                         stdin: Some(stdio.stdin.as_raw_fd()),
                         stdout: Some(stdio.stdout.as_raw_fd()),
                         stderr: stderr_write.as_ref().map(std::os::fd::AsRawFd::as_raw_fd),
+                        inherit_fd: inherited,
                     },
                     Some(env.as_c_str()),
                 )
-            })
-            .map_err(launch_error)?;
+            });
+            drop(inherit_fd);
+            let pid = pid.map_err(launch_error)?;
             (pid, verified)
         };
         Ok(Launched {
@@ -443,6 +457,7 @@ pub(crate) fn start_path_allow(
             data_dir,
             stdio,
             matches!(provider, RuntimeProviderId::Worker),
+            inherit_fd,
         )
     }
     #[cfg(any(
@@ -503,6 +518,7 @@ fn launch_macos_path_allow(
     data_dir: &Path,
     stdio: ChildStdio,
     worker: bool,
+    inherit_fd: Option<OwnedFd>,
 ) -> Result<Launched, String> {
     let binary = std::fs::canonicalize(prepared.exec_path()).map_err(|error| {
         format!("provider start is refused: cannot resolve provider executable: {error}")
@@ -538,7 +554,7 @@ fn launch_macos_path_allow(
         .iter()
         .map(|(name, path)| (name.as_str(), path.as_path()))
         .collect();
-    let omitted_libraries = plan.omitted_libraries.clone();
+    let omitted = plan.omitted_libraries.clone();
     confirm_allow_list_roots(plan)?;
     let mut command = macos_sandbox_command(
         Path::new("/usr/bin/sandbox-exec"),
@@ -555,7 +571,7 @@ fn launch_macos_path_allow(
     // this launch does not re-stat the directory: a same-user swap of it is
     // the root gap above, not a second grant.
     command.current_dir(if worker { Path::new("/") } else { data_dir });
-    macos_launch(command, stdio, prepared, omitted_libraries, worker)
+    macos_launch(command, stdio, prepared, omitted, worker, inherit_fd)
 }
 
 fn require_grant(admitted: &AdmittedRights) -> Result<(), String> {
@@ -694,7 +710,7 @@ fn macos_start(
         None,
         &[],
     )?;
-    macos_launch(command, stdio, prepared, Vec::new(), false)
+    macos_launch(command, stdio, prepared, Vec::new(), false, None)
 }
 
 #[cfg(all(not(elastos_unsupported_os_check), target_os = "macos"))]
@@ -704,11 +720,16 @@ fn macos_launch(
     prepared: super::checked_executable::PreparedExecutable,
     omitted_libraries: Vec<String>,
     worker: bool,
+    inherit_fd: Option<OwnedFd>,
 ) -> Result<Launched, String> {
     use std::os::unix::process::CommandExt;
     use std::process::Stdio;
 
-    macos_close_descriptors(&mut command)?;
+    let inherited = inherit_fd.as_ref().map(std::os::fd::AsRawFd::as_raw_fd);
+    if let Some(fd) = inherited {
+        command.env("ELASTOS_WWW_CHAIN_FD", fd.to_string());
+    }
+    macos_close_descriptors_except(&mut command, inherited)?;
     let (stderr, stderr_write) = worker_stderr(if worker {
         RuntimeProviderId::Worker
     } else {
@@ -737,6 +758,7 @@ fn macos_launch(
         .map_err(|error| {
             format!("provider start is refused: cannot start sandbox-exec: {error}")
         })?;
+    drop(inherit_fd);
     let Ok(pid) = libc::pid_t::try_from(child.id()) else {
         let _ = child.kill();
         let _ = child.wait();
@@ -755,7 +777,10 @@ fn macos_launch(
 
 /// Preserve std's exec-error channel while closing inherited capabilities.
 #[cfg(all(not(elastos_unsupported_os_check), target_os = "macos"))]
-pub(super) fn macos_close_descriptors(command: &mut std::process::Command) -> Result<(), String> {
+fn macos_close_descriptors_except(
+    command: &mut std::process::Command,
+    inherit_fd: Option<i32>,
+) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
 
     let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
@@ -769,12 +794,20 @@ pub(super) fn macos_close_descriptors(command: &mut std::process::Command) -> Re
         unsafe { limit.assume_init() }.rlim_cur,
         macos_maxfilesperproc(),
     )?;
-    // The child's stdio is already mapped when pre_exec runs. Mark every
-    // other open descriptor close-on-exec before sandbox-exec starts.
+    if inherit_fd.is_some_and(|fd| !(3..max_fd).contains(&fd)) {
+        return Err("www chain descriptor outside the sweep".into());
+    }
+    // Stdio is already mapped. Only this child may clear close-on-exec.
     unsafe {
         command.pre_exec(move || {
             for fd in 3..max_fd {
                 let flags = libc::fcntl(fd, libc::F_GETFD);
+                if Some(fd) == inherit_fd {
+                    if flags < 0 || libc::fcntl(fd, libc::F_SETFD, 0) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    continue;
+                }
                 if flags >= 0 && libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
@@ -792,7 +825,7 @@ pub(super) fn launch_test_provider_group(
     stdio: ChildStdio,
     prepared: super::checked_executable::PreparedExecutable,
 ) -> Result<Launched, String> {
-    macos_launch(command, stdio, prepared, Vec::new(), false)
+    macos_launch(command, stdio, prepared, Vec::new(), false, None)
 }
 
 #[cfg(all(not(elastos_unsupported_os_check), target_os = "macos"))]
@@ -1304,6 +1337,7 @@ fn worker_launcher() -> &'static WorkerLauncher<LinuxWorkerLaunch, LinuxWorkerRe
                             stdin: Some(request.stdin.as_raw_fd()),
                             stdout: Some(request.stdout.as_raw_fd()),
                             stderr: request.stderr_write.as_ref().map(AsRawFd::as_raw_fd),
+                            inherit_fd: None,
                         },
                         None,
                     )
@@ -1326,7 +1360,7 @@ fn worker_launcher() -> &'static WorkerLauncher<LinuxWorkerLaunch, LinuxWorkerRe
 #[cfg(any(test, target_os = "linux"))]
 #[cfg(any(test, not(elastos_unsupported_os_check)))]
 #[cfg(any(test, target_arch = "x86_64", target_arch = "aarch64"))]
-fn close_step(held: &[i32], extra: [i32; 2], cursor: i32) -> (Option<u32>, Option<i32>) {
+fn close_step(held: &[i32], extra: [i32; 3], cursor: i32) -> (Option<u32>, Option<i32>) {
     let mut next = None;
     for fd in held.iter().copied().chain(extra) {
         if fd >= cursor && next.is_none_or(|kept| fd < kept) {
@@ -1559,7 +1593,7 @@ mod tests {
     ) -> Result<Launched, String> {
         let admission = admit_path_allow(component_key, authority)?;
         let prepared = prepare_for_test(executable)?;
-        super::start_path_allow(admission, executable, prepared, data_dir, stdio)
+        super::start_path_allow(admission, executable, prepared, data_dir, stdio, None)
     }
 
     #[cfg(all(
@@ -1577,7 +1611,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
-    fn kept_and_closed(held: &[i32], extra: [i32; 2]) -> (Vec<i32>, Vec<(u32, u32)>) {
+    fn kept_and_closed(held: &[i32], extra: [i32; 3]) -> (Vec<i32>, Vec<(u32, u32)>) {
         let mut cursor = 3;
         let mut kept = Vec::new();
         let mut closed = Vec::new();
@@ -1595,17 +1629,17 @@ mod tests {
 
     #[test]
     fn close_before_keeps_the_report_descriptor_and_stops_the_range_before_it() {
-        let (kept, closed) = kept_and_closed(&[4, 5, 6], [3, -1]);
+        let (kept, closed) = kept_and_closed(&[4, 6], [3, -1, 5]);
         assert_eq!(kept, vec![3, 4, 5, 6]);
         assert_eq!(closed, vec![(7, u32::MAX)]);
-        let (kept, closed) = kept_and_closed(&[8], [5, -1]);
+        let (kept, closed) = kept_and_closed(&[8], [5, -1, -1]);
         assert_eq!(kept, vec![5, 8]);
         assert_eq!(closed, vec![(3, 4), (6, 7), (9, u32::MAX)]);
-        let (kept, closed) = kept_and_closed(&[4, 4, 6], [5, -1]);
+        let (kept, closed) = kept_and_closed(&[4, 4, 6], [5, -1, -1]);
         assert_eq!(kept, vec![4, 5, 6]);
         assert_eq!(closed, vec![(3, 3), (7, u32::MAX)]);
         // 6 is listed before 4. The range must still stop before 4.
-        let (kept, closed) = kept_and_closed(&[6, 4], [3, -1]);
+        let (kept, closed) = kept_and_closed(&[6, 4], [3, -1, -1]);
         assert_eq!(kept, vec![3, 4, 6]);
         assert_eq!(closed, vec![(5, 5), (7, u32::MAX)]);
     }
@@ -1705,6 +1739,12 @@ mod tests {
         if std::env::var_os("ELASTOS_DESCRIPTOR_FIXTURE").is_none() {
             return;
         }
+        if let Ok(fd) = std::env::var("KEPT_FD") {
+            assert_eq!(
+                unsafe { libc::fcntl(fd.parse::<i32>().unwrap(), libc::F_GETFD) },
+                0
+            );
+        }
         println!("descriptor fixture ready");
         std::io::stdout().flush().unwrap();
         let mut input = Vec::new();
@@ -1728,7 +1768,7 @@ mod tests {
                     "provider::os_entry::tests::macos_launch_sweeps_inheritable_pipe_descriptors",
                 ])
                 .env(ISOLATED, "1");
-            macos_close_descriptors(&mut command).unwrap();
+            macos_close_descriptors_except(&mut command, None).unwrap();
             let output = command.output().unwrap();
             assert!(
                 output.status.success(),
@@ -1756,9 +1796,16 @@ mod tests {
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped());
             if sweep {
-                macos_close_descriptors(&mut command).unwrap();
+                assert!(macos_close_descriptors_except(&mut command, Some(i32::MAX)).is_err());
+                let keep = read.as_raw_fd();
+                command.env("KEPT_FD", keep.to_string());
+                macos_close_descriptors_except(&mut command, Some(keep)).unwrap();
             }
             let mut child = command.spawn().unwrap();
+            assert_eq!(
+                unsafe { libc::fcntl(read.as_raw_fd(), libc::F_GETFD) },
+                libc::FD_CLOEXEC
+            );
             drop(held);
             let mut output = std::io::BufReader::new(child.stdout.take().unwrap());
             let mut line = String::new();
@@ -2072,6 +2119,30 @@ mod tests {
             assert!(result.is_err());
             peers.assert_closed();
         }
+    }
+
+    #[test]
+    fn www_chain_refused_for_other_providers_closes_the_fd() {
+        use std::io::Read;
+        let admission =
+            admit_path_allow("object-provider", &committed_authority("object")).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join("fixture");
+        std::fs::write(&bin, b"unused").unwrap();
+        let exe = super::super::CheckedExecutable::for_test(&bin);
+        let prepared = exe.verify_at_spawn().unwrap();
+        let (mut peer, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let result = super::start_path_allow(
+            admission,
+            &exe,
+            prepared,
+            Path::new("/"),
+            stdio(),
+            Some(client.into()),
+        );
+        assert!(result.err().unwrap().contains("only Chain"));
+        peer.set_nonblocking(true).unwrap();
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
     }
 
     #[test]
@@ -3407,6 +3478,7 @@ fn main() {
             &data,
             stdio,
             false,
+            None,
         );
         match started {
             Err(error) => {

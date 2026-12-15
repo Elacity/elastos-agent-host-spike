@@ -265,9 +265,9 @@ pub(super) fn prepare_model(
     assemble(RuntimeProviderId::Model, admitted, plan)
 }
 
-/// Close every descriptor from 3 up except `held` and the two `extra`
+/// Close every descriptor from 3 up except `held` and the three `extra`
 /// descriptors. Order does not matter. The child allocates nothing.
-fn close_except(held: &[i32], extra: [i32; 2]) -> Result<(), i32> {
+fn close_except(held: &[i32], extra: [i32; 3]) -> Result<(), i32> {
     let mut cursor = 3i32;
     loop {
         let (end, next) = super::close_step(held, extra, cursor);
@@ -291,6 +291,7 @@ pub(super) unsafe fn install(
     prepared: &Prepared,
     keep: i32,
     executable: i32,
+    inherit_fd: i32,
 ) -> Result<(), Failure> {
     let mut ruleset = -1;
     let result = sequence(prepared.plan.rules.len(), |step| {
@@ -299,7 +300,15 @@ pub(super) unsafe fn install(
                 if keep < 3 || (executable != -1 && (executable < 3 || executable == keep)) {
                     return Err(libc::EINVAL);
                 }
-                close_except(&prepared.fds, [keep, executable])?;
+                if inherit_fd != -1
+                    && (inherit_fd < 3
+                        || inherit_fd == keep
+                        || inherit_fd == executable
+                        || prepared.fds.contains(&inherit_fd))
+                {
+                    return Err(libc::EINVAL);
+                }
+                close_except(&prepared.fds, [keep, executable, inherit_fd])?;
                 0
             }
             Step::NoNewPrivileges => unsafe {
@@ -461,7 +470,7 @@ mod tests {
             let report = report.into_raw_fd();
             let marker = marker.into_raw_fd();
             let upper_marker = upper_marker.into_raw_fd();
-            if unsafe { install(&prepared, report, -1) }.is_err() {
+            if unsafe { install(&prepared, report, -1, -1) }.is_err() {
                 unsafe { libc::_exit(80) };
             }
             let kept_open = unsafe { libc::close(report) } == 0;
@@ -609,7 +618,7 @@ mod tests {
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0);
         if pid == 0 {
-            if unsafe { install(prepared, report.as_raw_fd(), -1) }.is_err() {
+            if unsafe { install(prepared, report.as_raw_fd(), -1, -1) }.is_err() {
                 unsafe { libc::_exit(91) };
             }
             // Use the same syscall on glibc and musl.
@@ -1079,7 +1088,8 @@ mod tests {
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0);
         if pid == 0 {
-            if let Err(Failure(step, _)) = unsafe { install(&prepared, report.as_raw_fd(), -1) } {
+            if let Err(Failure(step, _)) = unsafe { install(&prepared, report.as_raw_fd(), -1, -1) }
+            {
                 let tag = match step {
                     Step::CloseRange => 1,
                     Step::Create => 2,
@@ -1218,7 +1228,7 @@ mod tests {
         let kept_pid = unsafe { libc::fork() };
         assert!(kept_pid >= 0);
         if kept_pid == 0 {
-            if unsafe { install(&local, report.as_raw_fd(), -1) }.is_err() {
+            if unsafe { install(&local, report.as_raw_fd(), -1, -1) }.is_err() {
                 unsafe { libc::_exit(89) };
             }
             let opened = unsafe {
@@ -1277,7 +1287,7 @@ mod tests {
             if marker != 7 || high != 6 || low != 4 || keep != 3 {
                 unsafe { libc::_exit(75) };
             }
-            let code = match close_except(&[6, 4], [3, -1]) {
+            let code = match close_except(&[6, 4], [3, -1, -1]) {
                 Err(_) => 72,
                 Ok(()) => {
                     let kept_open = descriptor_open(3) && descriptor_open(4) && descriptor_open(6);
@@ -1376,7 +1386,7 @@ mod tests {
         assert!(pid >= 0);
         if pid == 0 {
             let report = report.into_raw_fd();
-            let code = match unsafe { install(&prepared, report, -1) } {
+            let code = match unsafe { install(&prepared, report, -1, -1) } {
                 Err(_) => 80,
                 Ok(()) => {
                     let report_open = unsafe { libc::close(report) } == 0;

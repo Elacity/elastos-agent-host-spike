@@ -238,6 +238,7 @@ int main(int argc, char **argv) {
             to_child: writer,
             from_child: reader,
         },
+        None,
     )
     .unwrap();
     let child = elastos_provider_fence::process_group::ForkChild::start(launched.pid).unwrap();
@@ -337,6 +338,7 @@ async fn p213_worker_outlives_retired_spawn_thread() {
                 to_child: writer,
                 from_child: reader,
             },
+            None,
         )
         .unwrap();
         (unsafe { libc::syscall(libc::SYS_gettid) }, launched)
@@ -397,6 +399,7 @@ async fn worker_dies_when_launch_parent_exits_linux_only() {
                 to_child: writer,
                 from_child: reader,
             },
+            None,
         )
         .unwrap();
         std::fs::write(root.join("pid"), launched.pid.to_string()).unwrap();
@@ -528,6 +531,7 @@ async fn p213_worker_survives_launcher_request_panic() {
                 to_child: writer,
                 from_child: reader,
             },
+            None,
         )
     };
     let earlier = start().await.unwrap();

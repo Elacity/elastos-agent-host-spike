@@ -55,6 +55,7 @@ const WORKER_PARENT_TAG: u32 = 12;
 const OWNER_DEATH_TAG: u32 = 13;
 const NETNS_TAG: u32 = 14;
 const ID_MAP_TAG: u32 = 15;
+const INHERIT_TAG: u32 = 16;
 
 #[cfg(test)]
 #[derive(Clone, Copy)]
@@ -86,6 +87,7 @@ pub(super) struct LaunchStdio {
     pub(super) stdin: Option<i32>,
     pub(super) stdout: Option<i32>,
     pub(super) stderr: Option<i32>,
+    pub(super) inherit_fd: Option<i32>,
 }
 
 /// The successful PID belongs to the caller. Failed children belong to this function.
@@ -113,6 +115,7 @@ pub(super) fn start(
                 stdin: stdin_read,
                 stdout: stdout_write,
                 stderr: None,
+                inherit_fd: None,
             },
             None,
         )
@@ -367,6 +370,7 @@ fn launcher_loop(jobs: std::sync::mpsc::Receiver<Job>) {
                     stdin: Some(job.stdin.as_raw_fd()),
                     stdout: Some(job.stdout.as_raw_fd()),
                     stderr: None,
+                    inherit_fd: None,
                 },
                 job.env.as_deref(),
             );
@@ -583,7 +587,13 @@ fn launch(
     argv.push(path.as_ptr());
     argv.extend(args.iter().map(|arg| arg.as_ptr()));
     argv.push(std::ptr::null());
-    let mut env_words = [std::ptr::null(), std::ptr::null()];
+    let inherit_fd = stdio.inherit_fd;
+    let socket = inherit_fd
+        .map(|fd| CString::new(format!("ELASTOS_WWW_CHAIN_FD={fd}")).expect("decimal fd"));
+    let mut env_words = [std::ptr::null(); 3];
+    if let Some(entry) = &socket {
+        env_words[1] = entry.as_ptr();
+    }
     let envp: &[*const libc::c_char] = if let Some(value) = environment_entry {
         env_words[0] = value.as_ptr();
         &env_words
@@ -755,9 +765,18 @@ fn launch(
             }
         }
         child_test_hook(test_hook, pipe[1]);
-        if let Err(failure) =
-            unsafe { preexec_installer::install(prepared, pipe[1], executable_fd) }
-        {
+        // Chain's filter denies F_SETFD. Only change the forked copy.
+        if let Some(fd) = inherit_fd {
+            if unsafe { libc::fcntl(fd, libc::F_SETFD, 0) } < 0 {
+                write_record_and_exit(
+                    pipe[1],
+                    &error_record(INHERIT_TAG, unsafe { *libc::__errno_location() }),
+                );
+            }
+        }
+        if let Err(failure) = unsafe {
+            preexec_installer::install(prepared, pipe[1], executable_fd, inherit_fd.unwrap_or(-1))
+        } {
             write_record_and_exit(pipe[1], &failure.record());
         }
         unsafe {
@@ -1139,6 +1158,9 @@ fn decode_with_sysctl(
     }
     if tag == EXEC_TAG {
         return format!("provider exec refused: execve failed with errno {errno}");
+    }
+    if tag == INHERIT_TAG {
+        return format!("provider start is refused: F_SETFD failed with errno {errno}");
     }
     if tag == DUP2_TAG {
         return format!("provider start is refused: dup2 failed with errno {errno}");
@@ -1902,6 +1924,7 @@ mod tests {
                 stdin: Some(input[0]),
                 stdout: Some(output[1]),
                 stderr: None,
+                inherit_fd: None,
             },
             None,
         )
@@ -1993,7 +2016,12 @@ mod tests {
         assert!(pid >= 0);
         if pid == 0 {
             let code = if unsafe {
-                preexec_installer::install(&prepared, std::os::fd::AsRawFd::as_raw_fd(&report), -1)
+                preexec_installer::install(
+                    &prepared,
+                    std::os::fd::AsRawFd::as_raw_fd(&report),
+                    -1,
+                    -1,
+                )
             }
             .is_err()
             {
