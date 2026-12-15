@@ -18,6 +18,7 @@ fn read_control(
     // Process an already buffered Stop before releasing compilation. Silence
     // between frames is unbounded, including after the one permitted Stop.
     let mut first = [0];
+    // read_exact retries Interrupted. Only WouldBlock means Home is still idle.
     let buffered = match pipe.input.read_exact(&mut first) {
         Ok(()) => true,
         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {

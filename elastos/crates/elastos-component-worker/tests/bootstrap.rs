@@ -63,13 +63,16 @@ async fn checked_worker_replacement_is_refused() {
 }
 
 fn spawn_fixture(command: &mut tokio::process::Command) -> tokio::process::Child {
-    // macOS sets FD_CLOEXEC after pipe(). A concurrent spawn in that gap
-    // can keep a sibling's stdin or stdout open. Serialize only spawn, so
-    // workers and disposable Homes still run concurrently.
+    // Test-only: macOS sets FD_CLOEXEC after pipe(), so a child spawned
+    // concurrently in that gap can inherit another test's pipe ends; that
+    // sibling then never sees end-of-file on its stdin. Serializing only the
+    // spawn keeps workers and disposable Homes concurrent. The race is
+    // macOS-specific here: on Linux the spawned child is given close-on-exec
+    // descriptors atomically, so non-macOS behaviour is unchanged.
     #[cfg(target_os = "macos")]
     static SPAWN: std::sync::Mutex<()> = std::sync::Mutex::new(());
     #[cfg(target_os = "macos")]
-    let _guard = SPAWN.lock().unwrap();
+    let _guard = SPAWN.lock().unwrap_or_else(|e| e.into_inner());
     command.kill_on_drop(true).spawn().unwrap()
 }
 
