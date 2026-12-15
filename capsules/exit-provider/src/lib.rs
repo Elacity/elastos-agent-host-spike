@@ -563,12 +563,14 @@ fn write_warning(log: bool, line: &str, deadline: Instant) -> std::io::Result<us
             .ok_or(ErrorKind::TimedOut)
     };
     if log {
-        #[cfg(target_os = "macos")]
+        #[cfg(all(not(test), target_os = "macos"))]
         let path = "/var/run/syslog";
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(all(not(test), not(target_os = "macos")))]
         let path = "/dev/log";
         let socket = UnixDatagram::unbound()?;
         socket.set_nonblocking(true)?;
+        #[cfg(test)]
+        let path = tests::syslog_destination(&socket);
         remaining()?;
         return socket.send_to(line.as_bytes(), path);
     }
@@ -798,6 +800,8 @@ mod tests {
 
     #[test]
     fn mixed_config_keeps_the_local_backend_and_the_wire_alias_exit() {
+        #[cfg(unix)]
+        let _syslog = bind_syslog();
         check_loaded(mixed(), &["approved"]);
         let mut config = mixed();
         let mut defaulted = remote("services-default", ALIAS);
@@ -824,7 +828,8 @@ mod tests {
     #[cfg(unix)]
     use std::{
         io::{self, Read, Write},
-        os::fd::AsRawFd,
+        os::{fd::AsRawFd, unix::net::UnixDatagram},
+        path::PathBuf,
         sync::atomic::Ordering::Relaxed,
         time::{Duration, Instant},
     };
@@ -947,6 +952,73 @@ mod tests {
     #[cfg(unix)]
     thread_local! {
         static WRITERS: std::cell::RefCell<Writers> = Default::default();
+        static SYSLOG: TestSyslog = TestSyslog::new();
+    }
+
+    #[cfg(unix)]
+    struct TestSyslog(PathBuf);
+
+    #[cfg(unix)]
+    impl TestSyslog {
+        fn new() -> Self {
+            use std::os::unix::fs::DirBuilderExt;
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let id = NEXT.fetch_add(1, Relaxed);
+            let dir = std::env::temp_dir().join(format!("exit-{}-{id}", std::process::id()));
+            std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+            Self(dir.join("log"))
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for TestSyslog {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+            let _ = std::fs::remove_dir(self.0.parent().unwrap());
+        }
+    }
+
+    #[cfg(unix)]
+    pub(super) fn syslog_destination(sender: &UnixDatagram) -> PathBuf {
+        // A send to an empty queue succeeds even with a blocking sender.
+        assert!(sender.local_addr().unwrap().is_unnamed());
+        let flags = unsafe { libc::fcntl(sender.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0);
+        assert_ne!(flags & libc::O_NONBLOCK, 0);
+        SYSLOG.with(|log| log.0.clone())
+    }
+
+    #[cfg(unix)]
+    fn bind_syslog() -> UnixDatagram {
+        let receiver = SYSLOG.with(|log| UnixDatagram::bind(&log.0)).unwrap();
+        receiver.set_nonblocking(true).unwrap();
+        WRITERS.with_borrow_mut(|w| w.broken = true);
+        receiver
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn broken_stderr_delivers_each_refusal_to_syslog() {
+        let receiver = bind_syslog();
+        check_loaded(mixed(), &["approved"]);
+        let mut buf = [0; 512];
+        let expected = warnings("Exit warning write failed on standard error. ");
+        for line in expected.split_inclusive('\n') {
+            let n = receiver.recv(&mut buf).unwrap();
+            assert_eq!(&buf[..n], line.as_bytes());
+        }
+        assert_eq!(
+            receiver.recv(&mut buf).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_syslog_socket_returns_a_write_error() {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let error = write_warning(true, "warning\n", deadline).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
     }
 
     #[cfg(unix)]
