@@ -133,6 +133,13 @@ fn check_name_uses_the_single_naming_path() {
         1,
         "the recipe is not named by the one encoder"
     );
+    assert_eq!(
+        library_item(&code, "pub fn cid_replacing(")
+            .matches("encode_entries(")
+            .count(),
+        1,
+        "cid_replacing is not named by the one encoder"
+    );
     assert_eq!(code.matches("Sha256::new()").count(), 2, "Sha256::new()");
     assert_eq!(
         library_item(&code, "fn naming_hash(")

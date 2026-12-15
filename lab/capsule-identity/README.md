@@ -999,7 +999,9 @@ signs it:
   `check_name` and its checked form `CheckedBundle::check_name`,
   `CheckedBundle::cid`, `CheckedBundle::entries`,
   `CheckedBundle::manifest_name` (task 036: the checked manifest's `name`,
-  identity data), `encode_entries`, `entry_kind`, `entry_path`,
+  identity data), `CheckedBundle::cid_replacing` (slice 2's: it names the
+  same entries with one path replaced by another using the same encoder),
+  `encode_entries`, `entry_kind`, `entry_path`,
   `name_signature_message`, `sign_bundle`,
   `verify_checked_signature` and `verify_name_signature`, and task 011's
   package record: `domain_separated_digest`,
@@ -1475,7 +1477,9 @@ count the binding's too, and still refuse a second copy: 003's
 `check_name_uses_the_single_naming_path` allows four `encode_entries(`
 calls — the encoder's definition, the seam's call, the one in `recipe_cid`,
 and slice 2's `cid_replacing`, which names the same entries with one path
-replaced by another using the same encoder — and checks that they are there;
+replaced by another using the same encoder — checks that they are there, and
+checks that each of `recipe_cid` and `cid_replacing` makes exactly one of
+those calls;
 011's
 `record_paths_share_one_implementation` counts each JSON key once in each of
 the two payload builders, and one more call each of the shared digest, DID
