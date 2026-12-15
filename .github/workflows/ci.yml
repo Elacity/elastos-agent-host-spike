@@ -382,6 +382,7 @@ jobs:
           bash scripts/build/build-llama-server-bundle.sh --platform linux-amd64 "$RUNNER_TEMP/llama-amd64-bundle"
       - name: verify accepted AMD64 engine archive
         run: |
+          bash scripts/build/build-llama-server-bundle.sh --platform linux-amd64 --verify-archive "$RUNNER_TEMP/llama-amd64-bundle"
           archive="$RUNNER_TEMP/llama-amd64-bundle/llama-b10516-bin-ubuntu22.04-amd64-cpu.tar.gz"
           binary_sha=$(tar -xOf "$archive" llama-b10516/llama-server | sha256sum)
           gcc_version=$(gcc --version)
@@ -397,7 +398,6 @@ jobs:
           printf 'ld: %s\n' "${ld_version%%$'\n'*}"
           printf 'cmake: %s\n' "${cmake_version%%$'\n'*}"
           printf 'cmake-package: %s\n' "$cmake_package"
-          bash scripts/build/build-llama-server-bundle.sh --platform linux-amd64 --verify-archive "$RUNNER_TEMP/llama-amd64-bundle"
       - name: save pinned AMD64 engine
         if: ((github.event_name == 'push' && (github.ref == 'refs/heads/spike/agent-host' || github.ref == 'refs/heads/develop')) || (github.event_name == 'schedule' && github.ref == 'refs/heads/spike/agent-host')) && steps.engine-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
