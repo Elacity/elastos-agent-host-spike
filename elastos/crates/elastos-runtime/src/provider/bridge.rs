@@ -4454,6 +4454,107 @@ mod tests {
         );
     }
 
+    mod request_buffer {
+        use super::*;
+        use std::alloc::{GlobalAlloc, Layout, System};
+        use std::io::Write;
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering::SeqCst};
+        use std::task::{Context, Poll};
+
+        struct Probe;
+        #[global_allocator]
+        static ALLOCATOR: Probe = Probe;
+        static WATCHED: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
+        static LENGTH: AtomicUsize = AtomicUsize::new(0);
+        static WIPED: AtomicBool = AtomicBool::new(false);
+
+        // SAFETY: System owns every allocation. Only the test below registers
+        // a live buffer. Inspect its initialized prefix before freeing it,
+        // without allocating or panicking inside the allocator.
+        unsafe impl GlobalAlloc for Probe {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                unsafe { System.alloc(layout) }
+            }
+
+            unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+                if WATCHED.load(SeqCst) == ptr {
+                    WATCHED.store(std::ptr::null_mut(), SeqCst);
+                    let len = LENGTH.load(SeqCst);
+                    let wiped = len <= layout.size()
+                        && unsafe { std::slice::from_raw_parts(ptr, len) }
+                            .iter()
+                            .all(|&b| b == 0);
+                    WIPED.store(wiped, SeqCst);
+                }
+                unsafe { System.dealloc(ptr, layout) }
+            }
+        }
+
+        fn watch(bytes: &[u8]) {
+            assert!(bytes.windows(64).any(|w| w == [b'a'; 64]));
+            LENGTH.store(bytes.len(), SeqCst);
+            WATCHED.store(bytes.as_ptr().cast_mut(), SeqCst);
+        }
+
+        fn assert_wiped(stage: &str) {
+            assert!(WATCHED.load(SeqCst).is_null(), "{stage}: buffer retained");
+            assert!(
+                WIPED.swap(false, SeqCst),
+                "{stage}: buffer released without wiping"
+            );
+        }
+
+        // Watch the actual Init write too, so bypassing RequestBuffer in
+        // send_json_line fails even if the buffer still works in isolation.
+        impl AsyncWrite for Probe {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                bytes: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                if bytes != b"\n" {
+                    watch(bytes);
+                }
+                Poll::Ready(Ok(bytes.len()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        #[tokio::test]
+        async fn wipes_each_growth_and_final_allocation_before_free() {
+            let mut buffer = RequestBuffer(vec![b'a'; 64].into());
+            for _ in 0..2 {
+                let padding = vec![b'b'; buffer.0.capacity()];
+                watch(&buffer.0);
+                buffer.write_all(&padding).unwrap();
+                assert_wiped("growth");
+            }
+            watch(&buffer.0);
+            drop(buffer);
+            assert_wiped("drop");
+
+            let bridge = ProviderBridge::from_io(&b"{\"status\":\"ok\"}\n"[..], Probe);
+            let config = ProviderConfig {
+                encryption_key: "a".repeat(64).into(),
+                extra: serde_json::json!({"padding": "b".repeat(512)}),
+                ..Default::default()
+            };
+            bridge.init_provider(config, INIT_TIMEOUT).await.unwrap();
+            assert_wiped("Init wire");
+        }
+    }
+
     #[tokio::test]
     async fn rejected_init_preserves_the_file_key_on_the_wire() {
         let replies = b"{\"status\":\"error\",\"code\":\"fixture\",\"message\":\"refused\"}\n{\"status\":\"ok\"}\n";
