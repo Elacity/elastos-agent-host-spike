@@ -10812,3 +10812,175 @@ async fn recorded_folder_resident_stops_on_revocation() -> anyhow::Result<()> {
     assert_eq!(stopped, vec![handle.id.0]);
     Ok(())
 }
+
+/// A saved grant whose revocation cannot be written leaves the resident
+/// unsettled. A second sweep must not report success while that save is
+/// still outstanding.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_retry_after_an_unsettled_stop_does_not_report_success() -> anyhow::Result<()> {
+    let publisher = key(138);
+    let home = RealBridge::trusting(&[&publisher]).await;
+    let cid = stage_resident(&home, &publisher).await;
+    let person = crate::resource_bridge::BridgePrincipal::for_test(PERSON);
+    let (handle, _) = home
+        .runtime
+        .start_resident_by_bundle(&home.data(), &cid, Some(person))
+        .await?;
+    let id = handle.id.0.clone();
+    wait_capsule_running(&home.runtime, &id).await;
+    let resource = elastos_runtime::capability::ResourceId::new("elastos://content/resident");
+    let request = home
+        .pending
+        .create_request(
+            elastos_runtime::session::SessionId::from_string(id.as_str()),
+            resource.clone(),
+            Action::Read,
+        )
+        .await;
+    let token = home.capabilities.grant(
+        &id,
+        resource,
+        Action::Read,
+        TokenConstraints::default(),
+        None,
+    );
+    home.pending
+        .grant_request(request.id.as_str(), token, GrantDuration::Session)
+        .await
+        .expect("the resident holds a grant");
+    let blocked = home
+        .dir
+        .path()
+        .join("runtime-data/capability_store/pending_revocations");
+    fs::create_dir_all(blocked.parent().unwrap())?;
+    fs::create_dir(&blocked)?;
+    let dir = home.dir.path();
+    record_revocations(dir, &[withdrawal(&publisher, &cid)])?;
+    let first = home.runtime.stop_revoked_bundles(dir).await;
+    assert!(
+        first.is_err(),
+        "a failed save must fail the sweep: {first:?}"
+    );
+    let row = home.runtime.get_capsule(&id).await.unwrap();
+    assert!(row.ended_at.is_some(), "{row:?}");
+    assert!(
+        !row.authority_settled,
+        "the grant revocation was not saved: {row:?}"
+    );
+    let second = home.runtime.stop_revoked_bundles(dir).await;
+    assert!(
+        second.is_err(),
+        "a retry must not report success while the revocation is unsaved: {second:?}"
+    );
+    let row = home.runtime.get_capsule(&id).await.unwrap();
+    assert!(
+        !row.authority_settled,
+        "the retry left the revocation unsaved and must not report success: {row:?}"
+    );
+    assert!(
+        blocked.is_dir(),
+        "the pending revocation list was saved over the blocked path"
+    );
+    Ok(())
+}
+
+/// A folder start admitted by a by-CID slot keeps that slot's signer.
+/// Revoking the slot signer stops the resident even when the embedded
+/// capsule signature names a different trusted key.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_by_cid_folder_resident_stops_when_its_slot_signer_revokes() -> anyhow::Result<()> {
+    let (slot_key, capsule_key) = (key(138), key(139));
+    let home = Home::trusting(&[&slot_key, &capsule_key]).await;
+    let bytes = wat::parse_str(include_str!(
+        "../../../tests/fixtures/components/v2-resident.wat"
+    ))?;
+    let mut app = serde_json::from_str(&v2_manifest("resident", serde_json::json!([])))?;
+    elastos_runtime::signature::sign_capsule(
+        &capsule_key,
+        &mut app,
+        &elastos_runtime::signature::hash_content(&bytes),
+    )?;
+    let folder = home.bundle("resident", &serde_json::to_string(&app)?, &bytes);
+    let cid = bundle_cid(&folder)?;
+    let slot_did = did(&slot_key.verifying_key());
+    let capsule_did = did(&capsule_key.verifying_key());
+    assert_ne!(slot_did, capsule_did);
+    let signature = home.dir.path().join(format!("{cid}.sig.json"));
+    fs::write(&signature, signed(&cid, &slot_key))?;
+    let staged = stage_bundle(&home.runtime, home.dir.path(), &folder, &signature).await?;
+    assert_eq!(staged.signer_did, slot_did);
+    let person = crate::resource_bridge::BridgePrincipal::for_test(PERSON);
+    let (handle, signer) = home
+        .runtime
+        .start_local_with_signer(&folder, vec![], Some(person), None, None)
+        .await?;
+    assert_eq!(
+        signer,
+        crate::runtime::Signer::Key {
+            did: capsule_did.clone()
+        }
+    );
+    wait_capsule_running(&home.runtime, handle.id.as_str()).await;
+    let dir = home.dir.path();
+    record_revocations(dir, &[withdrawal(&slot_key, &cid)])?;
+    let stopped = home.runtime.stop_revoked_bundles(dir).await?;
+    assert_eq!(stopped, vec![handle.id.0.clone()]);
+    let row = home.runtime.get_capsule(handle.id.as_str()).await.unwrap();
+    assert_eq!(row.status, crate::runtime::CAPSULE_STOPPED);
+    assert_eq!(row.cause.as_deref(), Some("revoked"));
+    Ok(())
+}
+
+/// A detached recheck that cannot read the revocation store records that
+/// cause. It does not claim a publisher revoked the bundle.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_detached_recheck_names_an_unreadable_revocation_store() -> anyhow::Result<()> {
+    let publisher = key(138);
+    let home = Home::trusting(&[&publisher]).await;
+    let bytes = wat::parse_str(include_str!(
+        "../../../tests/fixtures/components/v2-resident.wat"
+    ))?;
+    let cid = home
+        .staged(
+            "resident",
+            &v2_manifest("resident", serde_json::json!([])),
+            &bytes,
+            &publisher,
+        )
+        .await;
+    let pause = home.runtime.arm_live_run_await("principal");
+    let person = crate::resource_bridge::BridgePrincipal::for_test(PERSON);
+    let runtime = home.runtime.clone();
+    let data = home.data();
+    let start = async move {
+        runtime
+            .start_resident_by_bundle(&data, &cid, Some(person))
+            .await
+    };
+    let corrupt = async {
+        pause.entered.notified().await;
+        let path = home
+            .dir
+            .path()
+            .join("ElastOS/System/Auth/bundle-revocations.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"{").unwrap();
+        pause.release.notify_one();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(start, corrupt)
+    })
+    .await?;
+    assert!(matches!(result, Err(BundleRefusal::Store(_))), "{result:?}");
+    let rows = home.runtime.list_capsules().await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        rows[0].cause.as_deref(),
+        Some("revocation store unreadable")
+    );
+    assert_ne!(rows[0].cause.as_deref(), Some("revoked"));
+    Ok(())
+}

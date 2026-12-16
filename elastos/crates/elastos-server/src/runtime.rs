@@ -2121,11 +2121,12 @@ impl ActivationContextHeld {
     /// `failed` with this `cause`, or `stopped` with its own. The session's
     /// pending requests are denied by the Runtime and its grants revoked
     /// before the context goes; the stop is audited once; and the entry is
-    /// written last, so a reader that sees `ended_at` also sees that nothing
-    /// of the activation is left. A revoke the store could not save ends the
-    /// entry `failed`, with a cause that names it. The stop request is taken
-    /// away only after the entry records the end, so a stop that finds the
-    /// entry not ended also finds its request. Its retention is timed from
+    /// written last. A revoke the store could not save ends the entry
+    /// `failed`, with a cause that names it, and keeps the stop request so a
+    /// later sweep still matches its members. A settled end takes the stop
+    /// request away only after the entry records the end, so a stop that
+    /// finds the entry not ended also finds its request. Its retention is
+    /// timed from
     /// that write: the entry's removal goes to the [`RETENTION_SWEEPER`]
     /// here, so it happens at its 60 s even if nothing lists or registers
     /// again and every tokio runtime has shut down.
@@ -2264,11 +2265,14 @@ impl ActivationContextHeld {
 
         // The stop request is taken away only after the entry records the
         // end, so a stop that finds the entry not ended also finds its
-        // request.
-        self.activation_stops
-            .write()
-            .unwrap_or_else(|err| err.into_inner())
-            .remove(&self.id.0);
+        // request. An end that could not save its revocations keeps that
+        // request: its members still name the bundles a later sweep matches.
+        if authority_settled {
+            self.activation_stops
+                .write()
+                .unwrap_or_else(|err| err.into_inner())
+                .remove(&self.id.0);
+        }
         self.armed = false;
 
         // The sweeper removes the entry at its retention, whichever runtime
@@ -4775,9 +4779,11 @@ impl Runtime {
         // signed bundle, or the CID the Home's own install record holds for
         // this folder. The signature check above names the signer; this names
         // the bytes.
+        let mut slot_signer = None;
         match &folder_cid {
             Some(FolderIdentity::Walk(cid)) => {
-                self.accept_folder_start(path, &manifest, cid, folder_data_dir.as_deref())
+                slot_signer = self
+                    .accept_folder_start(path, &manifest, cid, folder_data_dir.as_deref())
                     .await?;
             }
             #[cfg(unix)]
@@ -4851,6 +4857,14 @@ impl Runtime {
                 .any(|(id, signer)| id == cid && signer == did)
             {
                 members.insert(0, (cid.clone(), did.clone()));
+            }
+        }
+        if let (Some(slot_signer), Some(cid)) = (slot_signer, bundle_cid.as_ref()) {
+            if !members
+                .iter()
+                .any(|(id, member)| id == cid && member == &slot_signer)
+            {
+                members.push((cid.clone(), slot_signer));
             }
         }
         if resident {
@@ -4985,44 +4999,44 @@ impl Runtime {
         }))
     }
 
-    /// Whether this Home already admitted the walk CID of a component folder
-    /// start: the CID its own install record holds for the folder's canonical
-    /// path and this walk, or a by-CID slot staged from a bundle that passes
-    /// the one bundle signature check.
+    /// The slot signer when a by-CID slot admitted this folder walk, or
+    /// `None` when this Home's install record already holds the walk CID.
+    /// A folder that neither record accepts is refused.
     async fn accept_folder_start(
         &self,
         path: &Path,
         manifest: &CapsuleManifest,
         cid: &LabCid,
         data_dir: Option<&Path>,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         let recorded = data_dir
             .and_then(|data_dir| crate::setup::recorded_install_cid(data_dir, path))
             .is_some_and(|recorded| recorded == cid.to_string());
-        if !recorded {
-            match data_dir {
-                Some(data_dir) if self.by_cid_slot_accepts(data_dir, cid).await => {}
-                _ => {
-                    return Err(ElastosError::InvalidManifest(format!(
-                        "Capsule '{}' is not installed: its folder walk CID {} is not a by-CID bundle this Home accepted and no install recorded it",
-                        manifest.name, cid
-                    )))
-                }
+        if recorded {
+            return Ok(None);
+        }
+        if let Some(data_dir) = data_dir {
+            if let Some(signer) = self.by_cid_slot_accepts(data_dir, cid).await {
+                return Ok(Some(signer));
             }
         }
-        Ok(())
+        Err(ElastosError::InvalidManifest(format!(
+            "Capsule '{}' is not installed: its folder walk CID {} is not a by-CID bundle this Home accepted and no install recorded it",
+            manifest.name, cid
+        )))
     }
 
-    /// Whether the Home at `data_dir` holds a by-CID slot for `cid` whose
-    /// bytes recompute to it and whose signature passes this Home's check.
-    async fn by_cid_slot_accepts(&self, data_dir: &Path, cid: &LabCid) -> bool {
+    /// The signer of the by-CID slot for `cid`, when the Home at `data_dir`
+    /// holds that slot, its bytes recompute to `cid`, and its signature
+    /// passes this Home's check.
+    async fn by_cid_slot_accepts(&self, data_dir: &Path, cid: &LabCid) -> Option<String> {
         let store_dir = shared_home_bundle_and_trust_dir(data_dir);
         let slot = bundle_admission::bundle_slot(&store_dir, cid);
         let Ok(bundle) = checked_bundle_within(&slot, bundle_admission::BUNDLE_WALK_BUDGET) else {
-            return false;
+            return None;
         };
         if bundle.cid() != *cid {
-            return false;
+            return None;
         }
         let verifier = self.trust_now().await;
         bundle_admission::check_bundle_signature(
@@ -5032,9 +5046,10 @@ impl Runtime {
         )
         .and_then(|accepted| {
             let set = load_revocations(&self.revocation_trust_dir(Some(data_dir))?)?;
-            bundle_admission::check_bundle_not_revoked(&set, cid, &accepted.signer_did)
+            bundle_admission::check_bundle_not_revoked(&set, cid, &accepted.signer_did)?;
+            Ok(accepted.signer_did)
         })
-        .is_ok()
+        .ok()
     }
 
     /// Start the bundle that the Home at `data_dir` holds under the name
@@ -5446,13 +5461,15 @@ impl Runtime {
             capsules
                 .values()
                 .filter(|row| {
-                    row.ended_at.is_none()
-                        && matches!(row.status.as_str(), CAPSULE_STARTING | CAPSULE_RUNNING)
-                })
-                .filter(|row| {
-                    stops
-                        .get(&row.id)
-                        .is_some_and(|stop| check_members(&stop.members, &set).is_err())
+                    let Some(stop) = stops.get(&row.id) else {
+                        return false;
+                    };
+                    if check_members(&stop.members, &set).is_ok() {
+                        return false;
+                    }
+                    let live = row.ended_at.is_none()
+                        && matches!(row.status.as_str(), CAPSULE_STARTING | CAPSULE_RUNNING);
+                    live || (row.ended_at.is_some() && !row.authority_settled)
                 })
                 .map(|row| row.id.clone())
                 .collect::<Vec<_>>()
@@ -5982,7 +5999,11 @@ impl Runtime {
                     .or(data_dir.as_deref());
                 if let Err(refusal) = self.recheck_launch_members(&held.stop.members, dir) {
                     drop(register_hold);
-                    held.finish_instance(CAPSULE_STOPPED, "revoked", true).await;
+                    let cause = match &refusal {
+                        BundleRefusal::Revoked { .. } => "revoked",
+                        _ => "revocation store unreadable",
+                    };
+                    held.finish_instance(CAPSULE_STOPPED, cause, true).await;
                     if !self
                         .get_capsule(&id.0)
                         .await
