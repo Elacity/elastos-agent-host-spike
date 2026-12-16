@@ -84,13 +84,15 @@ pub(crate) async fn commit_browser_exit(
 ) -> Result<Option<BrowserExitDrain>> {
     use std::sync::atomic::Ordering;
     let gate = exit_gate(data_dir)?;
-    let _barrier = gate.handshake.write().await;
-    let mut current = gate
-        .stopped
-        .lock()
-        .map_err(|_| anyhow::anyhow!("Browser Exit is unavailable"))?;
+    let lock_stopped = || {
+        gate.stopped
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Browser Exit is unavailable"))
+    };
     let path = data_dir.join(EXIT_ENABLED);
     if enabled {
+        let _barrier = gate.handshake.write().await;
+        let mut current = lock_stopped()?;
         // A first Allow must not look like a legacy grant if interrupted
         // between saving consent and opening Exit.
         if !path.try_exists()? {
@@ -110,13 +112,19 @@ pub(crate) async fn commit_browser_exit(
         }
         return Ok(None);
     }
-    let stopped = current.get_or_insert_with(|| tokio::sync::watch::channel(true).0);
-    stopped.send_replace(true);
-    gate.unsaved_off.store(true, Ordering::Release);
+    // Signal first so a pending helper handshake can release its read lock.
+    let stopped = {
+        let mut current = lock_stopped()?;
+        let stopped = current.get_or_insert_with(|| tokio::sync::watch::channel(true).0);
+        stopped.send_replace(true);
+        gate.unsaved_off.store(true, Ordering::Release);
+        stopped.clone()
+    };
+    let _barrier = gate.handshake.write().await;
     crate::auth::atomic_write(&path, b"false")?;
     gate.unsaved_off.store(false, Ordering::Release);
     save_consent()?;
-    Ok(Some(BrowserExitDrain(stopped.clone())))
+    Ok(Some(BrowserExitDrain(stopped)))
 }
 
 #[derive(Clone, Debug)]
@@ -477,6 +485,28 @@ mod tests {
         BrowserExitPermit::admit(data).unwrap();
         std::fs::write(data.join(EXIT_ENABLED), b"false").unwrap();
         assert!(BrowserExitPermit::admit(data).is_err());
+    }
+
+    #[tokio::test]
+    async fn browser_exit_off_refuses_new_connections_while_waiting_for_handshake() {
+        let home = tempfile::tempdir().unwrap();
+        let data = home.path();
+        commit_browser_exit(data, true, || Ok(())).await.unwrap();
+        let active = BrowserExitPermit::admit(data).unwrap();
+        let handshake = active.gate.handshake.read().await;
+        let off = commit_browser_exit(data, false, || Ok(()));
+        tokio::pin!(off);
+        assert!(futures_util::poll!(&mut off).is_pending());
+        assert!(browser_exit_enabled(data).unwrap());
+        let refused = BrowserExitPermit::admit_incoming(data, async |_| Ok(())).await;
+        assert_eq!(refused.unwrap_err().to_string(), "Browser Exit is off");
+        assert!(active.check().is_err());
+
+        drop(handshake);
+        let drain = off.await.unwrap().unwrap();
+        assert!(!browser_exit_enabled(data).unwrap());
+        drop(active);
+        drain.wait().await.unwrap();
     }
 
     #[tokio::test]

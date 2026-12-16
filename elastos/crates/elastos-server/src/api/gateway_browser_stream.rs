@@ -327,7 +327,7 @@ pub(in crate::api::gateway) async fn browser_reserve_stream_session(
     validate_browser_stream_receipt(receipt).map_err(|err| ("exit", err))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(in crate::api::gateway) async fn browser_attach_runtime_stream_path(
     data_dir: &FsPath,
     receipt: serde_json::Value,
