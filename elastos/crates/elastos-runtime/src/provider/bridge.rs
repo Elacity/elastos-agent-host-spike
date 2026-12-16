@@ -3574,6 +3574,7 @@ mod tests {
     #[tokio::test]
     async fn chain_watch_follows_the_replacement_until_permanent_exit() {
         use super::super::{chain_resolver::ChainResolver, ProviderRegistry};
+        use std::sync::atomic::Ordering::Acquire;
         let dir = tempfile::tempdir().unwrap();
         let resolver = ChainResolver::prepare(
             "chain-provider",
@@ -3612,17 +3613,18 @@ mod tests {
         }
         assert_eq!(registry.sub_provider_schemes().await, ["chain"]);
         next.abandon_child_for_restart().await;
+        assert!(next.fork_reaped.load(Acquire));
+        assert!(!next.shutdown_completed.load(Acquire));
         assert_eq!(
             tokio::time::timeout(std::time::Duration::from_secs(2), stopped)
                 .await
                 .unwrap(),
             Some(())
         );
+        // Unregister shuts down the host and its resolver's replacement.
         registry.unregister_sub_provider("chain").await.unwrap();
         assert!(registry.sub_provider_schemes().await.is_empty());
-        assert!(next
-            .shutdown_completed
-            .load(std::sync::atomic::Ordering::Acquire));
+        assert!(next.shutdown_completed.load(Acquire));
     }
 
     fn sleeping_reap_child() -> libc::pid_t {

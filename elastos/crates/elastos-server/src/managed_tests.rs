@@ -80,7 +80,7 @@ fn chain_call_covers_provider_protocol() {
     use super::managed::ChainCall;
     use serde_json::{json, to_value};
 
-    // Generate a complete frame per variant from the provider's tagged enum.
+    // Generate full and required-only frames from the provider's tagged enum.
     // Fail on unfamiliar syntax or field types instead of skipping new calls.
     let source = include_str!("../../../../capsules/chain-provider/src/protocol.rs");
     let body = source
@@ -93,7 +93,7 @@ fn chain_call_covers_provider_protocol() {
     let mut fields = body
         .lines()
         .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.starts_with("//") && !s.starts_with("#["));
+        .filter(|s| !s.is_empty() && !s.starts_with("//"));
     let mut lifecycle = Vec::new();
     while let Some(header) = fields.next() {
         let name = header
@@ -108,12 +108,19 @@ fn chain_call_covers_provider_protocol() {
             op.push(c.to_ascii_lowercase());
         }
         let mut request = json!({"op":op});
+        let mut minimal = request.clone();
         if header.ends_with('{') {
             loop {
                 let line = fields.next().unwrap();
                 if line == "}," {
                     break;
                 }
+                let defaulted = line.starts_with("#[serde(default");
+                let line = if defaulted {
+                    fields.next().unwrap()
+                } else {
+                    line
+                };
                 let (key, ty) = line.strip_suffix(',').unwrap().split_once(": ").unwrap();
                 request[key] = match ty {
                     "String" | "Option<String>" => json!("sample"),
@@ -130,15 +137,33 @@ fn chain_call_covers_provider_protocol() {
                     "ChainProofKind" | "NodeLifecycleAction" => json!("status"),
                     _ => panic!("add a {ty} sample for {name}"),
                 };
+                if !defaulted {
+                    minimal[key] = request[key].clone();
+                }
             }
         }
         let call = serde_json::from_value::<ChainCall>(request.clone());
         if matches!(name, "Init" | "Shutdown") {
             assert!(call.is_err());
+            assert!(serde_json::from_value::<ChainCall>(minimal).is_err());
             lifecycle.push(name);
         } else {
             let call = call.unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(to_value(call).unwrap(), request);
+            let call = serde_json::from_value::<ChainCall>(minimal.clone())
+                .unwrap_or_else(|e| panic!("minimal {name}: {e}"));
+            // Absent options stay absent. The provider assigns concrete
+            // defaults to the remaining fields.
+            match name {
+                "FeeHistory" => minimal["reward_percentiles"] = json!([]),
+                "ResolveProtectedContentCreatorMint" => {
+                    minimal["royalties"] = json!([]);
+                    minimal["op_type_code"] = json!(1);
+                }
+                "ResolveProtectedContentPurchaseAccess" => minimal["block"] = json!("latest"),
+                _ => {}
+            }
+            assert_eq!(to_value(call).unwrap(), minimal, "minimal {name}");
         }
     }
     assert_eq!(lifecycle, ["Init", "Shutdown"]);

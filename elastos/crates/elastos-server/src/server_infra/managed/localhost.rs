@@ -400,6 +400,7 @@ async fn send_event(events: &mut UnixStream, runtime: Peer, event: LocalhostEven
 }
 
 super::super::managed_tests::with_localhost_helper! {
+use super::proxy::FRAME;
 use elastos_runtime::provider::ProviderBridge;
 
 impl InitialCheck {
@@ -458,6 +459,7 @@ impl InitialCheck {
             startup.runtime,
             root,
             &bridge,
+            FRAME,
         )
         .await?;
         Ok(host)
@@ -485,10 +487,11 @@ async fn serve_helper(
     runtime: Peer,
     root: &Path,
     bridge: &ProviderBridge,
+    frame_limit: u64,
 ) -> Result<()> {
     let serving = async {
         send_event(&mut events, runtime, LocalhostEvent::Ready).await?;
-        super::proxy::serve(events, home, runtime, root, bridge).await
+        super::proxy::serve(events, home, runtime, root, bridge, frame_limit).await
     };
     let result = tokio::select! {
         result = serving => result,
@@ -687,7 +690,7 @@ mod tests {
             &registry,
             LocalhostProfile::CheckedHelper,
         );
-        let serve = serve_helper(events, HOME, RUNTIME, runtime.path(), &bridge);
+        let serve = serve_helper(events, HOME, RUNTIME, runtime.path(), &bridge, FRAME);
         let close = async {
             if !conflict {
                 assert_eq!(
@@ -760,23 +763,110 @@ mod tests {
         assert!(!log.contains("private-fixture") && !log.contains("new_field"));
     }
 
+    async fn acknowledge(home: &mut UnixStream) {
+        let mut ready = vec![0; home.read_u8().await.unwrap() as usize];
+        home.read_exact(&mut ready).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<(Peer, LocalhostEvent)>(&ready).unwrap(),
+            (RUNTIME, LocalhostEvent::Ready)
+        );
+        let ack = serde_json::to_vec(&HOME).unwrap();
+        home.write_u8(ack.len() as u8).await.unwrap();
+        home.write_all(&ack).await.unwrap();
+    }
+
+    async fn expect_shutdown(mut helper: BufReader<io::DuplexStream>) {
+        let mut line = String::new();
+        helper.read_line(&mut line).await.unwrap();
+        assert_eq!(line.trim(), r#"{"op":"shutdown"}"#);
+        helper
+            .get_mut()
+            .write_all(b"{\"status\":\"ok\"}\n")
+            .await
+            .unwrap();
+    }
+
+    async fn frame_failure(reply: Option<serde_json::Value>) -> String {
+        use serde_json::json;
+
+        let root = tempfile::tempdir().unwrap();
+        let (mut home, events) = UnixStream::pair().unwrap();
+        let (transport, helper) = io::duplex(1024);
+        let (reader, writer) = io::split(transport);
+        let bridge = ProviderBridge::from_io(BufReader::new(reader), writer);
+        let write = json!({
+            "op":"write", "path":"Public/file", "token":"fixture",
+            "content":[0, 127, 255], "append":true
+        });
+        let mut request = serde_json::to_vec(&(HOME, &write)).unwrap();
+        // The newline puts the selected frame exactly one byte over the limit.
+        let limit = match &reply {
+            None => request.len(),
+            Some(value) => {
+                let size = serde_json::to_vec(&(RUNTIME, value)).unwrap().len();
+                assert!(request.len() < size);
+                request.resize(size - 1, b' ');
+                size
+            }
+        };
+        request.push(b'\n');
+        let serve = serve_helper(events, HOME, RUNTIME, root.path(), &bridge, limit as u64);
+        let client = async {
+            acknowledge(&mut home).await;
+            home.write_all(&request).await.unwrap();
+            assert_eq!(
+                home.read(&mut [0]).await.unwrap(),
+                0,
+                "expected EOF before any reply"
+            );
+        };
+        let provider = async {
+            let mut helper = BufReader::new(helper);
+            if let Some(reply) = reply {
+                let mut line = String::new();
+                helper.read_line(&mut line).await.unwrap();
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&line).unwrap(),
+                    write
+                );
+                helper
+                    .get_mut()
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+            expect_shutdown(helper).await;
+        };
+        let (result, (), ()) =
+            tokio::time::timeout(LIMIT, async { tokio::join!(serve, client, provider) })
+                .await
+                .unwrap();
+        result.unwrap_err().to_string()
+    }
+
+    #[tokio::test]
+    async fn localhost_oversized_request_closes_channel_and_stops_helper() {
+        assert_eq!(frame_failure(None).await, "incomplete localhost frame");
+    }
+
+    #[tokio::test]
+    async fn localhost_oversized_reply_closes_channel_before_writing() {
+        let reply = serde_json::json!({"status":"ok", "data":"x".repeat(128)});
+        assert_eq!(
+            frame_failure(Some(reply)).await,
+            "oversized localhost frame"
+        );
+    }
+
     async fn malformed_call_then_close(wrong_peer: bool) -> String {
         let root = tempfile::tempdir().unwrap();
         let (mut home, events) = UnixStream::pair().unwrap();
         let (transport, helper) = io::duplex(1024);
         let (reader, writer) = io::split(transport);
         let bridge = ProviderBridge::from_io(BufReader::new(reader), writer);
-        let serve = serve_helper(events, HOME, RUNTIME, root.path(), &bridge);
+        let serve = serve_helper(events, HOME, RUNTIME, root.path(), &bridge, FRAME);
         let client = async {
-            let mut ready = vec![0; home.read_u8().await.unwrap() as usize];
-            home.read_exact(&mut ready).await.unwrap();
-            assert_eq!(
-                serde_json::from_slice::<(Peer, LocalhostEvent)>(&ready).unwrap(),
-                (RUNTIME, LocalhostEvent::Ready)
-            );
-            let ack = serde_json::to_vec(&HOME).unwrap();
-            home.write_u8(ack.len() as u8).await.unwrap();
-            home.write_all(&ack).await.unwrap();
+            acknowledge(&mut home).await;
             let mut home = BufReader::new(home);
             let bad = serde_json::json!({"op":"read", "path":false});
             let request = serde_json::json!([HOME, bad]);
@@ -798,15 +888,7 @@ mod tests {
             }
             drop(home);
             // Neither request reaches the helper. Runtime owns its final stop.
-            let mut helper = BufReader::new(helper);
-            let mut line = String::new();
-            helper.read_line(&mut line).await.unwrap();
-            assert_eq!(line.trim(), r#"{"op":"shutdown"}"#);
-            helper
-                .get_mut()
-                .write_all(b"{\"status\":\"ok\"}\n")
-                .await
-                .unwrap();
+            expect_shutdown(BufReader::new(helper)).await;
         };
         let (result, ()) = tokio::time::timeout(LIMIT, async { tokio::join!(serve, client) })
             .await

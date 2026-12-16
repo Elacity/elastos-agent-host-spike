@@ -131,11 +131,11 @@ impl ManagedStartup {
         result
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "product-bundle"))]
     pub(in crate::server_infra) const CHAIN_PROBE: Option<fn(Self) -> Result<()>> =
         Some(Self::serve_chain_config);
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "product-bundle"))]
     fn serve_chain_config(self) -> Result<()> {
         self.verify_request()?;
         let config = self.chain_config()?.context("missing Chain fixture")?;
@@ -154,19 +154,50 @@ impl ManagedStartup {
     }
 }
 
-#[cfg(all(test, feature = "product-bundle"))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::server_infra::managed_tests::{admit, chain::install};
+    use crate::server_infra::managed_tests::{admit, chain_fixture::install};
     use elastos_server::protected_content_runtime::inactive_custody_state_root;
     use std::fs;
     use std::os::unix::{fs::symlink, net::UnixStream};
+
+    #[cfg(all(test, not(feature = "product-bundle")))]
+    #[test]
+    fn only_absent_custody_permits_local_issuer_without_product_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let did = install(root);
+        let (runtime, _home) = UnixStream::pair().unwrap();
+        let startup = admit(root, &did, runtime).unwrap();
+        let config = startup.chain_config().unwrap().unwrap();
+        let local = elastos_identity::decode_did_key(&did).unwrap();
+        let expected = format!("0x{}", hex::encode(local.as_bytes()));
+        assert_eq!(config.binary.path(), root.join("bin/chain-provider"));
+        assert_eq!(
+            config.generic.extra["protected_content_runtime_issuer"],
+            expected
+        );
+        assert_eq!(
+            config.protected.unwrap().extra["protected_content_runtime_issuer"],
+            expected
+        );
+
+        fs::create_dir(inactive_custody_state_root(root)).unwrap();
+        let Err(error) = startup.chain_config() else {
+            panic!("present custody requires product-bundle");
+        };
+        assert_eq!(
+            error.root_cause().to_string(),
+            "runtime_issuer_unavailable: provisioned custody state requires product-bundle"
+        );
+    }
 
     #[test]
     fn custody_inspection_failure_is_not_absence() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let did = install(root, "absent");
+        let did = install(root);
         let (runtime, _home) = UnixStream::pair().unwrap();
         let startup = admit(root, &did, runtime).unwrap();
         let custody = inactive_custody_state_root(root);
@@ -191,7 +222,7 @@ mod tests {
     fn absent_custody_requires_the_same_existing_identity() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let did = install(root, "absent");
+        let did = install(root);
         let (runtime, _home) = UnixStream::pair().unwrap();
         let startup = admit(root, &did, runtime).unwrap();
         let key = root.join("identity/device.key");
@@ -384,6 +415,14 @@ mod proxy_tests {
                 .publish_chain(&runtime, channel, bridge, protected)
                 .await
         };
+        let journeys = [
+            json!({"op":"prepare_transaction","network":"test","from":"a","to":"b","value":"1","data":"0x"}),
+            json!({"op":"broadcast_transaction","network":"test","signed_transaction":"0x01"}),
+            json!({"op":"resolve_protected_content_purchase","seller":"a","chain_namespace":"eip155","network":"test","ledger":"b","token_id":"1"}),
+            json!({"op":"resolve_protected_content_policy","encrypted_content":"a","content_access_id":"b","action":"stream"}),
+            json!({"op":"classify_protected_content_item_finality","network":"test","content_access_id":"b"}),
+            json!({"op":"classify_protected_content_item_finality","network":"test","ledger":"b","token_id":"1"}),
+        ];
         let helper = async {
             let mut reader = BufReader::new(&mut probe);
             let read = |bytes: Vec<u8>| serde_json::from_slice::<Value>(&bytes).unwrap();
@@ -413,7 +452,8 @@ mod proxy_tests {
                 }
             }
             if mode == Mode::Journeys {
-                for _ in 0..4 {
+                // One reply per journey, then the signed rights invocation.
+                for _ in 0..=journeys.len() {
                     let request = read(proxy::line(&mut reader).await.unwrap());
                     proxy::send(reader.get_mut(), json!({"status":"ok","data":request}))
                         .await
@@ -475,13 +515,9 @@ mod proxy_tests {
                 use elastos_runtime::provider::{
                     ProviderInvocation, ProviderInvocationTransport, ProviderTransfer,
                 };
-                for request in [
-                    json!({"op":"prepare_transaction","network":"test","from":"a","to":"b","value":"1","data":"0x"}),
-                    json!({"op":"broadcast_transaction","network":"test","signed_transaction":"0x01"}),
-                    json!({"op":"resolve_protected_content_purchase","seller":"a","chain_namespace":"eip155","network":"test","ledger":"b","token_id":"1"}),
-                ] {
-                    let reply = home.send_raw("chain", &request).await.unwrap();
-                    assert_eq!(reply["data"], request);
+                for request in &journeys {
+                    let reply = home.send_raw("chain", request).await.unwrap();
+                    assert_eq!(&reply["data"], request);
                 }
                 let op = elastos_protected_content_rights::CHAIN_RIGHTS_EVIDENCE_OP;
                 let reply = home

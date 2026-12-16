@@ -240,13 +240,16 @@ enum ChainOperation {
         network: String,
         to: String,
         data: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         block: Option<String>,
     },
     EstimateGas {
         network: String,
         from: String,
         to: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         value: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         data: Option<String>,
     },
     TransactionCount(ChainAddress),
@@ -272,6 +275,7 @@ enum ChainOperation {
         encrypted_content: String,
         content_access_id: String,
         action: ChainPolicyAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_item: Option<ChainExpectedItem>,
     },
     DescribeProtectedContentCreatorMintSource {},
@@ -286,8 +290,11 @@ enum ChainOperation {
         royalties: Vec<ChainRoyaltyShare>,
         #[serde(default = "buy_once")]
         op_type_code: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         reseller_cut: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         ledger: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         pay_token: Option<String>,
     },
     ResolveProtectedContentMintReceipt {
@@ -312,8 +319,11 @@ enum ChainOperation {
     ResolveProtectedContentItemOffers(ChainItem),
     ClassifyProtectedContentItemFinality {
         network: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         ledger: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         token_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         content_access_id: Option<String>,
     },
     ResolveProtectedContentPaymentProcessor {
@@ -364,6 +374,7 @@ enum ChainOperation {
         from: String,
         to: String,
         value: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         data: Option<String>,
     },
     BroadcastTransaction {
@@ -385,6 +396,7 @@ fn buy_once() -> u16 {
 struct ChainAddress {
     network: String,
     address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     block: Option<String>,
 }
 
