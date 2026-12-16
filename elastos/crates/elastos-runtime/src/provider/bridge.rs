@@ -160,7 +160,7 @@ pub struct BridgeTail {
     /// protocol shutdown was delivered on a childless bridge). Later
     /// shutdown() calls are idempotent no-ops.
     shutdown_completed: std::sync::atomic::AtomicBool,
-    /// Provider transport has ended; retries only owe engine settlement.
+    /// The fork is gone. Shutdown still owns resolver and engine cleanup.
     fork_reaped: std::sync::atomic::AtomicBool,
     /// Timeout applied to each shutdown settle stage (protocol request,
     /// child wait, force reap). Tests inject a short value.
@@ -1705,7 +1705,7 @@ impl ProviderBridge {
             .unwrap_or_else(|err| err.into_inner()) = Some(resolver);
     }
 
-    fn chain_resolver(&self) -> Option<Arc<super::chain_resolver::ChainResolver>> {
+    pub(super) fn chain_resolver(&self) -> Option<Arc<super::chain_resolver::ChainResolver>> {
         self.chain_resolver
             .lock()
             .unwrap_or_else(|err| err.into_inner())
@@ -1765,7 +1765,8 @@ impl ProviderBridge {
                 }
             }
         }
-        self.shutdown_completed
+        // The host bridge still owns the resolver and its replacement.
+        self.fork_reaped
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
@@ -3084,50 +3085,14 @@ impl ProviderBridge {
             return Ok(());
         }
         let mut child_guard = self.child.lock().await;
+        // Attached and spawned providers use the same timed Shutdown.
+        // Only the latter also need a child wait.
+        let shutdown_result = self.protocol_shutdown().await;
         let Some(child) = child_guard.as_mut() else {
-            if self
-                .shutdown_completed
-                .load(std::sync::atomic::Ordering::Acquire)
-            {
-                // The child was already reaped (or the protocol shutdown was
-                // already delivered): shutdown is idempotent.
-                return Ok(());
-            }
-            // Never had a child process: the transport is the only handle on
-            // the provider, so the protocol shutdown must still be delivered
-            // for an attached provider to stop cleanly.
-            let result = tokio::time::timeout(
-                self.shutdown_timeout,
-                self.request_raw(ProviderRequest::Shutdown),
-            )
-            .await
-            .map_err(|_| BridgeError::Timeout)
-            .and_then(|result| result)
-            .and_then(|response| match response {
-                ProviderResponse::Ok { .. } => Ok(()),
-                ProviderResponse::Error { code, message } => {
-                    Err(BridgeError::Provider { code, message })
-                }
-            });
             self.shutdown_completed
                 .store(true, std::sync::atomic::Ordering::Release);
-            return result;
+            return shutdown_result;
         };
-
-        let shutdown_result = tokio::time::timeout(
-            self.shutdown_timeout,
-            self.request_raw(ProviderRequest::Shutdown),
-        )
-        .await
-        .map_err(|_| BridgeError::Timeout)
-        .and_then(|result| result)
-        .and_then(|response| match response {
-            ProviderResponse::Ok { .. } => Ok(()),
-            ProviderResponse::Error { code, message } => {
-                Err(BridgeError::Provider { code, message })
-            }
-        });
-
         let protocol_error = shutdown_result.err();
         let result = match tokio::time::timeout(self.shutdown_timeout, child.wait()).await {
             Ok(Ok(status)) => {
@@ -3604,6 +3569,61 @@ mod tests {
 
     // Every delayed-reap test owns the same process-global fence hook.
     use super::super::child::tests::REAP_HOLD_LOCK as REAP_TEST_LOCK;
+
+    // Exercise both exit notifications independently of the native launcher.
+    #[tokio::test]
+    async fn chain_watch_follows_the_replacement_until_permanent_exit() {
+        use super::super::{chain_resolver::ChainResolver, ProviderRegistry};
+        let dir = tempfile::tempdir().unwrap();
+        let resolver = ChainResolver::prepare(
+            "chain-provider",
+            &committed_authority("chain"),
+            &CheckedExecutable::refused(dir.path(), "fixture".into()),
+            dir.path(),
+            &ProviderConfig::default(),
+            None,
+        );
+        let child = |response: &'static [u8]| async move {
+            let bridge = Arc::new(ProviderBridge::from_io(response, tokio::io::sink()));
+            *bridge.fork.lock().await = Some(ForkChild::start(sleeping_reap_child()).unwrap());
+            bridge
+        };
+        let host = child(b"").await;
+        let next = child(b"{\"status\":\"ok\",\"data\":42}\n").await;
+        host.install_chain_resolver(resolver.clone());
+        let registry = ProviderRegistry::new();
+        let provider = CapsuleProvider::with_scheme(host.clone(), "chain");
+        registry
+            .register_sub_provider("chain", Arc::new(provider))
+            .await
+            .unwrap();
+        let stopped = host.chain_stopped();
+        tokio::pin!(stopped);
+        tokio::select! {
+            biased;
+            _ = &mut stopped => panic!("live helper"),
+            () = resolver.replace_for_test(&host, next.clone()) => {}
+        }
+        let call = serde_json::json!({"op":"networks"});
+        tokio::select! {
+            biased;
+            _ = &mut stopped => panic!("replacement retired"),
+            reply = registry.send_raw("chain", &call) => assert_eq!(reply.unwrap()["data"], 42),
+        }
+        assert_eq!(registry.sub_provider_schemes().await, ["chain"]);
+        next.abandon_child_for_restart().await;
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), stopped)
+                .await
+                .unwrap(),
+            Some(())
+        );
+        registry.unregister_sub_provider("chain").await.unwrap();
+        assert!(registry.sub_provider_schemes().await.is_empty());
+        assert!(next
+            .shutdown_completed
+            .load(std::sync::atomic::Ordering::Acquire));
+    }
 
     fn sleeping_reap_child() -> libc::pid_t {
         // Resolve the bound before fork: only signal-safe syscalls run in the child.

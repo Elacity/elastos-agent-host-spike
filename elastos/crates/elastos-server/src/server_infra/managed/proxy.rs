@@ -292,13 +292,27 @@ pub(super) async fn relay_chain(
         ensure!(sender == home, "wrong Chain caller");
         let request = serde_json::to_value(call)?;
         let result = tokio::select! {
-            result = registry.send_raw("chain", &request) => result?,
+            result = registry.send_raw("chain", &request) => result,
             _ = stream.fill_buf() => anyhow::bail!("lost channel or overlapping Chain calls"),
         };
-        let mut reply: ProviderResponse = serde_json::from_value(result)?;
-        if let ProviderResponse::Error { message, .. } = &mut reply {
-            *message = "Chain operation failed.".into();
-        }
+        // A complete failed call consumes one reply. Only a dead pipe
+        // ends this registration. Never replay a call that may have run.
+        let failed = |code| ProviderResponse::Error {
+            code,
+            message: "Chain operation failed.".into(),
+        };
+        let reply = match result {
+            Err(error) if elastos_runtime::provider::is_bridge_transport_failure(&error) => {
+                return Err(error.into());
+            }
+            Err(ProviderError::Provider(code)) if code == "chain_resolver_changed" => failed(code),
+            Err(_) => failed("chain_call_failed".into()),
+            Ok(value) => match serde_json::from_value(value) {
+                Ok(ProviderResponse::Error { code, .. }) => failed(code),
+                Ok(ok) => ok,
+                Err(_) => failed("chain_call_failed".into()),
+            },
+        };
         send(stream.get_mut(), (runtime, reply)).await?;
     }
 }

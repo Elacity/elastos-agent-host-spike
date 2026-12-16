@@ -74,3 +74,72 @@ fn startup_accepts_only_the_public_identity_operation() {
     let extra = serde_json::json!({"Identity":{"runtime":runtime,"did":"invalid","extra":1}});
     assert!(serde_json::from_value::<StartupResult>(extra).is_err());
 }
+
+#[test]
+fn chain_call_covers_provider_protocol() {
+    use super::managed::ChainCall;
+    use serde_json::{json, to_value};
+
+    // Generate a complete frame per variant from the provider's tagged enum.
+    // Fail on unfamiliar syntax or field types instead of skipping new calls.
+    let source = include_str!("../../../../capsules/chain-provider/src/protocol.rs");
+    let body = source
+        .split_once("enum Request {")
+        .unwrap()
+        .1
+        .split_once("\n}")
+        .unwrap()
+        .0;
+    let mut fields = body
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with("//") && !s.starts_with("#["));
+    let mut lifecycle = Vec::new();
+    while let Some(header) = fields.next() {
+        let name = header
+            .strip_suffix(" {")
+            .or_else(|| header.strip_suffix(','))
+            .unwrap();
+        let mut op = String::new();
+        for c in name.chars() {
+            if c.is_ascii_uppercase() && !op.is_empty() {
+                op.push('_');
+            }
+            op.push(c.to_ascii_lowercase());
+        }
+        let mut request = json!({"op":op});
+        if header.ends_with('{') {
+            loop {
+                let line = fields.next().unwrap();
+                if line == "}," {
+                    break;
+                }
+                let (key, ty) = line.strip_suffix(',').unwrap().split_once(": ").unwrap();
+                request[key] = match ty {
+                    "String" | "Option<String>" => json!("sample"),
+                    "Value" => json!({}),
+                    "Vec<String>" => json!(["channel"]),
+                    "Vec<f64>" => json!([12.5]),
+                    "u16" | "Option<u16>" => json!(2),
+                    "ProtectedContentPolicyAction" => json!("stream"),
+                    "Option<ProtectedContentExpectedItem>" => {
+                        json!({"channel":"a","token_id":"1","creator":"b"})
+                    }
+                    "Vec<ProtectedContentRoyaltyShare>" => json!([{"address":"a","units":2}]),
+                    "ProtectedContentAccessBlock" => json!("finalized"),
+                    "ChainProofKind" | "NodeLifecycleAction" => json!("status"),
+                    _ => panic!("add a {ty} sample for {name}"),
+                };
+            }
+        }
+        let call = serde_json::from_value::<ChainCall>(request.clone());
+        if matches!(name, "Init" | "Shutdown") {
+            assert!(call.is_err());
+            lifecycle.push(name);
+        } else {
+            let call = call.unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(to_value(call).unwrap(), request);
+        }
+    }
+    assert_eq!(lifecycle, ["Init", "Shutdown"]);
+}

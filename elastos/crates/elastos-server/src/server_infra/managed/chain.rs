@@ -121,7 +121,7 @@ impl ManagedStartup {
         }
         let result = tokio::select! {
             result = proxy::relay_chain(&mut stream, home, self.runtime, registry) => result,
-            Some(_) = bridge.exited() => Err(anyhow::anyhow!("Chain helper exited")),
+            Some(()) = bridge.chain_stopped() => Err(anyhow::anyhow!("Chain helper exited")),
         };
         // A failed protocol shutdown still reaps the child. Settle the
         // registry entry with the bridge's idempotent shutdown in that case.
@@ -258,12 +258,92 @@ mod proxy_tests {
         }
     }
 
+    #[cfg(feature = "product-bundle")]
+    #[tokio::test]
+    async fn chain_resolver_restart_keeps_registration() {
+        use crate::server_infra::managed_tests::registration::{compile_probe, install_probe};
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let probe = root.join("probe");
+        compile_probe(&probe);
+        let did = install_probe(&root, &probe);
+        let (stream, peer) = UnixStream::pair().unwrap();
+        let startup = admit(&root, &did, stream).unwrap();
+        let close = peer.try_clone().unwrap();
+        let client = Endpoint {
+            peer: RUNTIME,
+            stream: peer,
+        };
+        let home = ProviderRegistry::new();
+        let runtime = ProviderRegistry::new();
+        let config = startup.chain_config().unwrap().unwrap();
+        let bridge = crate::server_infra::spawn_allow_listed_provider(
+            "chain-provider",
+            &config.binary,
+            &root,
+            config.generic,
+        )
+        .await
+        .unwrap();
+        let serve = async {
+            let mut stream = startup.endpoint.chain_stream().unwrap();
+            let ChainOpen::Chain { home } =
+                serde_json::from_slice(&proxy::line(&mut stream).await.unwrap()).unwrap();
+            assert_eq!(home, HOME);
+            startup
+                .publish_chain(&runtime, stream, bridge.clone(), config.protected)
+                .await
+        };
+        let caller = async {
+            while home.sub_provider_schemes().await.is_empty() {
+                tokio::task::yield_now().await;
+            }
+            let query = || async {
+                let reply = home
+                    .send_raw("chain", &json!({"op":"networks"}))
+                    .await
+                    .unwrap();
+                assert_eq!(reply["data"]["mode"], "accepted");
+            };
+            let starts = || {
+                fs::read_to_string(root.join("chain-provider/child"))
+                    .unwrap()
+                    .lines()
+                    .count()
+            };
+            query().await;
+            assert_eq!(starts(), 1);
+            let previous = root.join("resolv.conf");
+            fs::write(&previous, "nameserver 127.0.0.1").unwrap();
+            bridge.remember_resolver_for_test(&previous);
+            query().await;
+            assert_eq!(starts(), 2);
+            assert_eq!(runtime.sub_provider_schemes().await, ["chain"]);
+            assert_eq!(home.sub_provider_schemes().await, ["chain"]);
+            query().await;
+            assert_eq!(starts(), 2);
+            close.shutdown(std::net::Shutdown::Both).unwrap();
+        };
+        let (served, followed, ()) = timeout(LIMIT, async {
+            tokio::join!(serve, client.follow_chain(HOME, &home), caller)
+        })
+        .await
+        .unwrap();
+        assert!(served.is_err() && followed.is_err());
+        assert!(runtime.sub_provider_schemes().await.is_empty());
+        assert!(home.sub_provider_schemes().await.is_empty());
+        assert!(root.join("chain-provider/stopped").exists());
+    }
+
     #[derive(Clone, Copy, PartialEq)]
     enum Mode {
         Generic,
         Reject,
         BrokenInit,
         BrokenCall,
+        Journeys,
+        Recover,
         Conflict,
     }
 
@@ -332,13 +412,28 @@ mod proxy_tests {
                         .unwrap(),
                 }
             }
+            if mode == Mode::Journeys {
+                for _ in 0..4 {
+                    let request = read(proxy::line(&mut reader).await.unwrap());
+                    proxy::send(reader.get_mut(), json!({"status":"ok","data":request}))
+                        .await
+                        .unwrap();
+                }
+            }
+            if mode == Mode::Recover {
+                assert_eq!(
+                    read(proxy::line(&mut reader).await.unwrap())["op"],
+                    "networks"
+                );
+                reader.get_mut().write_all(b"broken\n").await.unwrap();
+            }
             if !matches!(mode, Mode::BrokenInit | Mode::Conflict) {
                 assert_eq!(
                     read(proxy::line(&mut reader).await.unwrap()),
                     json!({"op":"status","network":"test"})
                 );
                 if mode == Mode::BrokenCall {
-                    reader.get_mut().write_all(b"broken\n").await.unwrap();
+                    reader.get_mut().shutdown().await.unwrap();
                 } else {
                     proxy::send(
                         reader.get_mut(),
@@ -352,9 +447,11 @@ mod proxy_tests {
                 read(proxy::line(&mut reader).await.unwrap()),
                 json!({"op":"shutdown"})
             );
-            proxy::send(reader.get_mut(), json!({"status":"ok"}))
-                .await
-                .unwrap();
+            if mode != Mode::BrokenCall {
+                proxy::send(reader.get_mut(), json!({"status":"ok"}))
+                    .await
+                    .unwrap();
+            }
         };
         let caller = async {
             if matches!(mode, Mode::BrokenInit | Mode::Conflict) {
@@ -367,9 +464,56 @@ mod proxy_tests {
                 json!({"op":"shutdown"}),
                 json!({"op":"init","config":{}}),
                 json!({"op":"networks","path":"private"}),
+                json!({"op":"networks","_runtime_invocation":null}),
+                json!({"op":"networks","_runtime_transfer":{}}),
+                json!({"op":"networks","_runtime_invocation":{},"path":"private"}),
                 json!({"op":"status","network":"test","config":{}}),
             ] {
                 assert!(home.send_raw("chain", &invalid).await.is_err());
+            }
+            if mode == Mode::Journeys {
+                use elastos_runtime::provider::{
+                    ProviderInvocation, ProviderInvocationTransport, ProviderTransfer,
+                };
+                for request in [
+                    json!({"op":"prepare_transaction","network":"test","from":"a","to":"b","value":"1","data":"0x"}),
+                    json!({"op":"broadcast_transaction","network":"test","signed_transaction":"0x01"}),
+                    json!({"op":"resolve_protected_content_purchase","seller":"a","chain_namespace":"eip155","network":"test","ledger":"b","token_id":"1"}),
+                ] {
+                    let reply = home.send_raw("chain", &request).await.unwrap();
+                    assert_eq!(reply["data"], request);
+                }
+                let op = elastos_protected_content_rights::CHAIN_RIGHTS_EVIDENCE_OP;
+                let reply = home
+                    .invoke_provider(ProviderInvocation {
+                        source: "custody".into(),
+                        target: "chain".into(),
+                        op: op.into(),
+                        request: json!({"op":op,"signed_runtime_release_operation":"signed"}),
+                        transfer: ProviderTransfer::Json,
+                        transport: ProviderInvocationTransport::Local,
+                        range: None,
+                        progress: None,
+                    })
+                    .await
+                    .unwrap();
+                let data = &reply["data"];
+                assert_eq!(data["signed_runtime_release_operation"], "signed");
+                let envelope = &data["_runtime_invocation"];
+                assert_eq!(envelope["op"], op);
+                assert_eq!(envelope["source"], "custody");
+                assert_eq!(envelope["target"], "chain");
+                assert_eq!(envelope["abi"]["transfer"], "json");
+            }
+            if mode == Mode::Recover {
+                let reply = home
+                    .send_raw("chain", &json!({"op":"networks"}))
+                    .await
+                    .unwrap();
+                assert_eq!(reply["status"], "error");
+                assert_eq!(reply["message"], "Chain operation failed.");
+                assert_eq!(runtime.sub_provider_schemes().await, ["chain"]);
+                assert_eq!(home.sub_provider_schemes().await, ["chain"]);
             }
             let call = home
                 .send_raw("chain", &json!({"op":"status","network":"test"}))
@@ -397,6 +541,16 @@ mod proxy_tests {
             runtime.unregister_sub_provider("chain").await.unwrap();
         }
         assert!(runtime.sub_provider_schemes().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn chain_proxy_wallet_send_custody_buy_and_playback() {
+        exercise(Mode::Journeys).await;
+    }
+
+    #[tokio::test]
+    async fn chain_proxy_recovers_after_one_failed_call() {
+        exercise(Mode::Recover).await;
     }
 
     #[tokio::test]

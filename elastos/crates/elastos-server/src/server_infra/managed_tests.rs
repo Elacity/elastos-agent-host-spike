@@ -2074,16 +2074,21 @@ async fn record_parent(root: &Path) {
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     };
+    let parent = kernel_parent(pid);
+    let mut log = fs::OpenOptions::new().append(true).open(path).unwrap();
+    writeln!(log, "{parent}").unwrap();
+}
+
+#[cfg(target_os = "linux")]
+fn kernel_parent(pid: u32) -> u32 {
     let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
-    let parent = status
+    status
         .lines()
         .find_map(|line| line.strip_prefix("PPid:"))
         .unwrap()
         .trim()
         .parse::<u32>()
-        .unwrap();
-    let mut log = fs::OpenOptions::new().append(true).open(path).unwrap();
-    writeln!(log, "{parent}").unwrap();
+        .unwrap()
 }
 
 async fn start_case(case: StartCase) {
@@ -2842,29 +2847,35 @@ pub(super) mod registration {
     const PROBE: &str = "server_infra::managed_tests::registration::home_registration_probe";
 
     // This signed stdio probe runs under the actual Chain path allow-list.
-    // Report the OS parent, and answer only after the expected Init sequence.
-    fn compile_probe(binary: &Path) {
+    // Answer only after the expected Init sequence.
+    pub(in crate::server_infra) fn compile_probe(binary: &Path) {
         let source = binary.with_extension("rs");
         fs::write(&source, r#"
 use std::io::{self, BufRead};
+#[cfg(not(target_os = "linux"))]
 extern "C" { fn getppid() -> i32; }
 fn main() {
     let mut lines = io::stdin().lock().lines().map(Result::unwrap);
     let generic = lines.next().unwrap();
     assert!(generic.contains("\"op\":\"init\"") && generic.contains("protected_content_runtime_issuer"));
-    assert!(!generic.contains("protected_content_network"));
+    let folded = generic.contains("protected_content_network");
     let root = generic.split("\"base_path\":\"").nth(1).unwrap().split('"').next().unwrap();
     let dir = std::path::Path::new(root).join("chain-provider");
-    let pid = std::process::id();
-    let parent = unsafe { getppid() };
     use std::io::Write;
     let mut log = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("child")).unwrap();
-    writeln!(log, "{pid}").unwrap();
+    assert_eq!(folded, log.metadata().unwrap().len() != 0);
+    #[cfg(target_os = "linux")]
+    let (marker, parent) = (std::os::fd::AsRawFd::as_raw_fd(&log), 0);
+    #[cfg(not(target_os = "linux"))]
+    let (marker, parent) = (std::process::id(), unsafe { getppid() });
+    writeln!(log, "{marker}").unwrap();
     let ok = || println!("{{\"status\":\"ok\"}}");
     ok();
-    let second = lines.next().unwrap();
-    assert!(second.contains("\"op\":\"init\"") && second.contains("protected_content_network"));
-    ok();
+    if !folded {
+        let second = lines.next().unwrap();
+        assert!(second.contains("\"op\":\"init\"") && second.contains("protected_content_network"));
+        ok();
+    }
     for line in lines {
         if line.contains("\"op\":\"shutdown\"") {
             std::fs::write(dir.join("stopped"), []).unwrap();
@@ -2872,7 +2883,7 @@ fn main() {
             return;
         }
         assert!(line.contains("\"op\":\"networks\""));
-        println!("{{\"status\":\"ok\",\"data\":{{\"pid\":{pid},\"parent\":{parent},\"mode\":\"accepted\"}}}}");
+        println!("{{\"status\":\"ok\",\"data\":{{\"marker\":{marker},\"parent\":{parent},\"mode\":\"accepted\"}}}}");
     }
 }
 "#).unwrap();
@@ -2885,7 +2896,7 @@ fn main() {
             .success());
     }
 
-    fn install_probe(root: &Path, probe: &Path) -> String {
+    pub(in crate::server_infra) fn install_probe(root: &Path, probe: &Path) -> String {
         let did = chain::install(root, "absent");
         let binary = root.join("bin/chain-provider");
         fs::copy(probe, &binary).unwrap();
@@ -3009,6 +3020,27 @@ fn main() {
         }
     }
 
+    // The probe keeps its unique launch log open until Shutdown. Find the
+    // process holding that descriptor while it can still report its parent.
+    #[cfg(target_os = "linux")]
+    fn probe_pid(root: &Path, home: &Path, fd: i32) -> u32 {
+        let logs = [
+            root.join("chain-provider/child"),
+            home.join("elastos/chain-provider/child"),
+        ];
+        let owners: Vec<u32> = fs::read_dir("/proc")
+            .unwrap()
+            .flatten()
+            .filter_map(|entry| {
+                let pid = entry.file_name().to_str()?.parse().ok()?;
+                let path = fs::read_link(entry.path().join(format!("fd/{fd}"))).ok()?;
+                logs.contains(&path).then_some(pid)
+            })
+            .collect();
+        assert_eq!(owners.len(), 1);
+        owners[0]
+    }
+
     async fn owner_case(control: bool) {
         let runtime = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
@@ -3051,21 +3083,29 @@ fn main() {
             if registered != 0 {
                 assert_eq!(query(&registry).await, report);
             }
+            let marker = i32::try_from(report["marker"].as_u64().unwrap()).unwrap();
+            #[cfg(target_os = "linux")]
+            let (pid, parent) = {
+                let pid = probe_pid(&root, &base, marker);
+                (i32::try_from(pid).unwrap(), kernel_parent(pid))
+            };
+            #[cfg(not(target_os = "linux"))]
+            let (pid, parent) = (marker, report["parent"].as_u64().unwrap() as u32);
+            assert!(pid > 0);
             fs::write(base.join("disconnect"), []).unwrap();
-            (report, registered)
+            (report, registered, pid, parent, marker)
         };
-        let (result, (reply, registered)) = timeout(LIMIT, async { tokio::join!(serve, inspect) })
-            .await
-            .unwrap();
+        let (result, (reply, registered, pid, parent, marker)) =
+            timeout(LIMIT, async { tokio::join!(serve, inspect) })
+                .await
+                .unwrap();
         wait_child(child);
         assert_eq!(reply["mode"], "accepted");
-        let pid = reply["pid"].as_i64().unwrap() as i32;
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "unreaped Chain helper");
         assert_eq!(
             std::io::Error::last_os_error().raw_os_error(),
             Some(libc::ESRCH)
         );
-        let parent = reply["parent"].as_u64().unwrap() as u32;
         let runtime_pid = std::process::id();
         eprintln!("Chain parent {parent}, Home {home_pid}, Runtime {runtime_pid}, Runtime registrations {registered}");
         assert_eq!(
@@ -3083,10 +3123,10 @@ fn main() {
         let runtime_children = spawns(root.join("chain-provider/child"));
         let home_children = spawns(base.join("home-spawns"));
         if control {
-            assert_eq!(home_children, format!("{pid}\n"));
+            assert_eq!(home_children, format!("{marker}\n"));
             assert!(runtime_children.is_empty());
         } else {
-            assert_eq!(runtime_children, format!("{pid}\n"));
+            assert_eq!(runtime_children, format!("{marker}\n"));
             assert!(home_children.is_empty());
             assert!(result.is_err());
             assert!(root.join("chain-provider/stopped").exists());
