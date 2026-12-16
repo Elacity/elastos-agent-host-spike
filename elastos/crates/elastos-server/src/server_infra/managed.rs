@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 mod localhost;
-mod proxy;
+pub(super) mod proxy;
 
 pub(super) struct VerifiedInstall<'a> {
     pub id: NonZeroU64,
@@ -61,9 +61,10 @@ pub(super) async fn session_registry(
     registry
 }
 
-// Only the full server fixture supplies the decrypt peer and object provider builder.
-super::managed_tests::with_localhost_helper! {
 mod chain;
+
+// The CLI fixture exercises the legacy object and decrypt startup paths.
+cli_only! {
 mod issuer;
 
 pub(super) fn object_config(
@@ -170,8 +171,6 @@ impl PreparedStartup {
     }
 }
 
-#[cfg(test)]
-super::managed_tests::with_localhost_helper! {
 // Bind the portable full-server fixture to the managed operation. S06
 // uses the fixture's LegacyStart implementation on the same channel.
 impl Endpoint {
@@ -218,6 +217,8 @@ async fn localhost_rechecks_the_selected_release_before_spawn() {
         startup.start_check("fixture", profile(true)),
         client.request_check(HOME, profile(true), home.path())
     );
+    let check = check.unwrap();
+    assert_eq!(check.owner_did(), did);
     let (_, registry, cid) = response.unwrap();
     let binary = root.join("bin/localhost-provider");
     assert_eq!(cid, Some(provider_digest(&fs::read(&binary).unwrap())));
@@ -234,9 +235,7 @@ async fn localhost_rechecks_the_selected_release_before_spawn() {
     };
     let (result, followed) = tokio::time::timeout(LIMIT, async {
         tokio::join!(
-            check
-                .unwrap()
-                .serve_localhost(Endpoint { peer: HOME, stream }),
+            check.serve_localhost(Endpoint { peer: HOME, stream }),
             channel.follow_profile(HOME, home.path(), &registry, profile(true))
         )
     })
@@ -247,5 +246,4 @@ async fn localhost_rechecks_the_selected_release_before_spawn() {
     assert!(err.to_string().contains("selection changed"), "{err:#}");
     assert!(!root.join("Public/spawn").exists());
     assert!(observe_tick(home.path(), &registry, false).await);
-}
 }

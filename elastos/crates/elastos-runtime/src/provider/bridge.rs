@@ -3570,6 +3570,28 @@ mod tests {
     // Every delayed-reap test owns the same process-global fence hook.
     use super::super::child::tests::REAP_HOLD_LOCK as REAP_TEST_LOCK;
 
+    #[tokio::test]
+    async fn non_chain_shutdown_after_abandon_is_idempotent() {
+        use std::sync::atomic::Ordering::Acquire;
+        let (output, mut peer) = tokio::io::duplex(256);
+        let bridge = ProviderBridge::from_io(tokio::io::empty(), output);
+        assert!(bridge.chain_resolver().is_none());
+        *bridge.fork.lock().await = Some(ForkChild::start(sleeping_reap_child()).unwrap());
+        bridge.abandon_child_for_restart().await;
+        assert!(bridge.fork.lock().await.is_none());
+        assert!(bridge.fork_reaped.load(Acquire));
+        let (first, second) = tokio::join!(bridge.shutdown(), bridge.shutdown());
+        first.unwrap();
+        second.unwrap();
+        assert!(bridge.shutdown_completed.load(Acquire));
+        drop(bridge);
+        let mut bytes = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut peer, &mut bytes)
+            .await
+            .unwrap();
+        assert!(bytes.is_empty(), "Shutdown wrote to a retired helper");
+    }
+
     // Exercise both exit notifications independently of the native launcher.
     #[tokio::test]
     async fn chain_watch_follows_the_replacement_until_permanent_exit() {

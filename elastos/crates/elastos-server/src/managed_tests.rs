@@ -83,23 +83,21 @@ fn chain_call_covers_provider_protocol() {
     // Generate full and required-only frames from the provider's tagged enum.
     // Fail on unfamiliar syntax or field types instead of skipping new calls.
     let source = include_str!("../../../../capsules/chain-provider/src/protocol.rs");
-    let body = source
-        .split_once("enum Request {")
-        .unwrap()
-        .1
-        .split_once("\n}")
-        .unwrap()
-        .0;
-    let mut fields = body
-        .lines()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.starts_with("//"));
+    use quote::ToTokens;
+    use syn::{punctuated::Punctuated, Item, Meta, Token};
+    let file = syn::parse_file(source).expect("parse chain-provider protocol.rs");
+    let request_enum = file
+        .items
+        .iter()
+        .find_map(|item| match item {
+            Item::Enum(item) if item.ident == "Request" => Some(item),
+            _ => None,
+        })
+        .expect("chain-provider Request enum");
     let mut lifecycle = Vec::new();
-    while let Some(header) = fields.next() {
-        let name = header
-            .strip_suffix(" {")
-            .or_else(|| header.strip_suffix(','))
-            .unwrap();
+    for variant in &request_enum.variants {
+        let name = variant.ident.to_string();
+        let name = name.as_str();
         let mut op = String::new();
         for c in name.chars() {
             if c.is_ascii_uppercase() && !op.is_empty() {
@@ -109,44 +107,48 @@ fn chain_call_covers_provider_protocol() {
         }
         let mut request = json!({"op":op});
         let mut minimal = request.clone();
-        if header.ends_with('{') {
-            loop {
-                let line = fields.next().unwrap();
-                if line == "}," {
-                    break;
+        for field in &variant.fields {
+            let key = field
+                .ident
+                .as_ref()
+                .unwrap_or_else(|| panic!("{name} needs named fields"))
+                .to_string();
+            let key = key.as_str();
+            let defaulted = field
+                .attrs
+                .iter()
+                .filter(|attr| attr.path().is_ident("serde"))
+                .any(|attr| {
+                    attr.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+                        .unwrap_or_else(|e| panic!("serde on {name}.{key}: {e}"))
+                        .iter()
+                        .any(|meta| meta.path().is_ident("default"))
+                });
+            let ty = field.ty.to_token_stream().to_string().replace(' ', "");
+            request[key] = match ty.as_str() {
+                "String" | "Option<String>" => json!("sample"),
+                "Value" => json!({}),
+                "Vec<String>" => json!(["channel"]),
+                "Vec<f64>" => json!([12.5]),
+                "u16" | "Option<u16>" => json!(2),
+                "ProtectedContentPolicyAction" => json!("stream"),
+                "Option<ProtectedContentExpectedItem>" => {
+                    json!({"channel":"a","token_id":"1","creator":"b"})
                 }
-                let defaulted = line.starts_with("#[serde(default");
-                let line = if defaulted {
-                    fields.next().unwrap()
-                } else {
-                    line
-                };
-                let (key, ty) = line.strip_suffix(',').unwrap().split_once(": ").unwrap();
-                request[key] = match ty {
-                    "String" | "Option<String>" => json!("sample"),
-                    "Value" => json!({}),
-                    "Vec<String>" => json!(["channel"]),
-                    "Vec<f64>" => json!([12.5]),
-                    "u16" | "Option<u16>" => json!(2),
-                    "ProtectedContentPolicyAction" => json!("stream"),
-                    "Option<ProtectedContentExpectedItem>" => {
-                        json!({"channel":"a","token_id":"1","creator":"b"})
-                    }
-                    "Vec<ProtectedContentRoyaltyShare>" => json!([{"address":"a","units":2}]),
-                    "ProtectedContentAccessBlock" => json!("finalized"),
-                    "ChainProofKind" | "NodeLifecycleAction" => json!("status"),
-                    _ => panic!("add a {ty} sample for {name}"),
-                };
-                if !defaulted {
-                    minimal[key] = request[key].clone();
-                }
+                "Vec<ProtectedContentRoyaltyShare>" => json!([{"address":"a","units":2}]),
+                "ProtectedContentAccessBlock" => json!("finalized"),
+                "ChainProofKind" | "NodeLifecycleAction" => json!("status"),
+                _ => panic!("add a {ty} sample for {name}"),
+            };
+            if !defaulted {
+                minimal[key] = request[key].clone();
             }
         }
         let call = serde_json::from_value::<ChainCall>(request.clone());
         if matches!(name, "Init" | "Shutdown") {
             assert!(call.is_err());
             assert!(serde_json::from_value::<ChainCall>(minimal).is_err());
-            lifecycle.push(name);
+            lifecycle.push(name.to_owned());
         } else {
             let call = call.unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(to_value(call).unwrap(), request);

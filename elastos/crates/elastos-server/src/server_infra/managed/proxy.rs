@@ -88,10 +88,15 @@ async fn write_frame(
     limit: u64,
     service: &str,
 ) -> Result<()> {
+    out.write_all(&encode_frame(value, limit, service)?).await?;
+    Ok(())
+}
+
+fn encode_frame(value: impl serde::Serialize, limit: u64, service: &str) -> Result<Vec<u8>> {
     let mut bytes = serde_json::to_vec(&value)?;
     bytes.push(b'\n');
     ensure!(bytes.len() as u64 <= limit, "oversized {service} frame");
-    Ok(out.write_all(&bytes).await?)
+    Ok(bytes)
 }
 
 fn schema_mismatch(error: serde_json::Error) -> ProviderResponse {
@@ -224,15 +229,17 @@ pub(super) async fn reply_shutdown(
     shutdown
 }
 
-// Only the full server fixture has the Chain launcher and the Home registration probe.
-super::super::managed_tests::with_localhost_helper! {
 use super::Endpoint;
-use elastos_runtime::provider::{Provider, ProviderError, ResourceRequest, ResourceResponse};
+use elastos_runtime::provider::{
+    dispatch::DispatchFence, Provider, ProviderError, ResourceRequest, ResourceResponse,
+};
 use elastos_server::managed::{ChainCall, ChainOpen};
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
-pub(super) async fn line(input: &mut (impl io::AsyncBufRead + Unpin)) -> Result<Vec<u8>> {
+pub(in crate::server_infra) async fn line(
+    input: &mut (impl io::AsyncBufRead + Unpin),
+) -> Result<Vec<u8>> {
     read_frame(input, FRAME, "provider").await
 }
 
@@ -243,7 +250,22 @@ pub(super) async fn send(
     write_frame(out, value, FRAME, "provider").await
 }
 
-struct ChainProxy(mpsc::Sender<(ChainCall, oneshot::Sender<ProviderResponse>)>);
+struct ChainRequest {
+    call: ChainCall,
+    fence: Option<DispatchFence>,
+    reply: oneshot::Sender<Result<ProviderResponse, ProviderError>>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ChainFailure {
+    ChainResolverChanged,
+    ChainCallFailed,
+}
+
+type ChainReply = Result<ProviderResponse, ChainFailure>;
+
+struct ChainProxy(mpsc::Sender<ChainRequest>);
 
 #[async_trait::async_trait]
 impl Provider for ChainProxy {
@@ -260,18 +282,35 @@ impl Provider for ChainProxy {
     }
 
     async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
+        self.send_raw_fenced(request, DispatchFence::current())
+            .await
+    }
+
+    async fn send_raw_fenced(
+        &self,
+        request: &Value,
+        fence: Option<DispatchFence>,
+    ) -> Result<Value, ProviderError> {
         let refused = |_| ProviderError::PermissionDenied("invalid Chain call".into());
         let lost = || ProviderError::Unavailable("Chain disconnected".into());
         let call = serde_json::from_value(request.clone()).map_err(refused)?;
         let (tx, rx) = oneshot::channel();
-        self.0.send((call, tx)).await.map_err(|_| lost())?;
-        serde_json::to_value(rx.await.map_err(|_| lost())?).map_err(|_| lost())
+        self.0
+            .send(ChainRequest {
+                call,
+                fence,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| lost())?;
+        serde_json::to_value(rx.await.map_err(|_| lost())??).map_err(|_| lost())
     }
 }
 
 impl Endpoint {
-    pub(super) fn chain_stream(&self) -> Result<BufReader<UnixStream>> {
-        let stream = self.stream.try_clone()?;
+    pub(in crate::server_infra) fn chain_stream(self) -> Result<BufReader<UnixStream>> {
+        // Transfer ownership. A dup would share O_NONBLOCK with the endpoint.
+        let stream = self.stream;
         stream.set_nonblocking(true)?;
         Ok(BufReader::new(UnixStream::from_std(stream)?))
     }
@@ -300,18 +339,40 @@ impl Endpoint {
         registry.register_sub_provider("chain", proxy).await?;
         let result = async {
             loop {
-                let (call, reply) = tokio::select! {
+                let ChainRequest { call, fence, reply } = tokio::select! {
                     request = calls.recv() => match request {
                         Some(call) => call,
                         None => return Ok(()),
                     },
                     _ = stream.fill_buf() => anyhow::bail!("lost or unsolicited Chain reply"),
                 };
-                send(stream.get_mut(), (home, call)).await?;
-                let (sender, response): (Peer, ProviderResponse) =
+                // Off can revoke a waiting call. Only the write owns the guard.
+                if reply.is_closed() {
+                    continue;
+                }
+                let frame = encode_frame((home, call), FRAME, "provider")?;
+                let guard = match fence {
+                    Some(fence) => match fence.enter().await {
+                        Ok(guard) => Some(guard),
+                        Err(reason) => {
+                            let _ = reply.send(Err(ProviderError::Provider(reason)));
+                            continue;
+                        }
+                    },
+                    None => None,
+                };
+                stream.get_mut().write_all(&frame).await?;
+                drop(guard);
+                let (sender, response): (Peer, ChainReply) =
                     serde_json::from_slice(&line(&mut stream).await?)?;
                 ensure!(sender == runtime, "wrong Chain reply");
-                let _ = reply.send(response);
+                let _ = reply.send(response.map_err(|failure| {
+                    let code = match failure {
+                        ChainFailure::ChainResolverChanged => "chain_resolver_changed",
+                        ChainFailure::ChainCallFailed => "chain_call_failed",
+                    };
+                    ProviderError::Provider(code.into())
+                }));
             }
         }
         .await;
@@ -320,7 +381,7 @@ impl Endpoint {
     }
 }
 
-pub(super) async fn relay_chain(
+pub(in crate::server_infra) async fn relay_chain(
     stream: &mut BufReader<UnixStream>,
     home: Peer,
     runtime: Peer,
@@ -337,23 +398,16 @@ pub(super) async fn relay_chain(
         };
         // A complete failed call consumes one reply. Only a dead pipe
         // ends this registration. Never replay a call that may have run.
-        let failed = |code| ProviderResponse::Error {
-            code,
-            message: "Chain operation failed.".into(),
-        };
-        let reply = match result {
+        let reply: ChainReply = match result {
             Err(error) if elastos_runtime::provider::is_bridge_transport_failure(&error) => {
                 return Err(error.into());
             }
-            Err(ProviderError::Provider(code)) if code == "chain_resolver_changed" => failed(code),
-            Err(_) => failed("chain_call_failed".into()),
-            Ok(value) => match serde_json::from_value(value) {
-                Ok(ProviderResponse::Error { code, .. }) => failed(code),
-                Ok(ok) => ok,
-                Err(_) => failed("chain_call_failed".into()),
-            },
+            Err(ProviderError::Provider(code)) if code == "chain_resolver_changed" => {
+                Err(ChainFailure::ChainResolverChanged)
+            }
+            Err(_) => Err(ChainFailure::ChainCallFailed),
+            Ok(value) => serde_json::from_value(value).map_err(|_| ChainFailure::ChainCallFailed),
         };
         send(stream.get_mut(), (runtime, reply)).await?;
     }
-}
 }

@@ -23,30 +23,32 @@ struct ChainConfig {
     protected: Option<BridgeProviderConfig>,
 }
 
-impl ManagedStartup {
-    fn local_chain_issuer(&self) -> Result<RuntimeOperationIssuerKeyV1> {
-        let key = elastos_identity::load_existing_device_key(&self.root)?;
+impl ChainConfig {
+    fn local_chain_issuer(
+        root: &std::path::Path,
+        did: &str,
+    ) -> Result<RuntimeOperationIssuerKeyV1> {
+        let key = elastos_identity::load_existing_device_key(root)?;
         let issuer = derive_protected_content_runtime_issuer(&key)?;
         ensure!(
-            issuer.as_bytes() == elastos_identity::decode_did_key(&self.did)?.as_bytes(),
+            issuer.as_bytes() == elastos_identity::decode_did_key(did)?.as_bytes(),
             "installed identity changed"
         );
         Ok(issuer)
     }
 
-    fn chain_config(&self) -> Result<Option<ChainConfig>> {
-        let path = self.root.join("bin/chain-provider");
+    fn load(root: &std::path::Path, did: &str) -> Result<Option<ChainConfig>> {
+        let path = root.join("bin/chain-provider");
         if !path.try_exists()? {
             return Ok(None);
         }
-        let Some(helper) = AdmittedProvider::admit_path(&self.root, "chain-provider", &path)?
-        else {
+        let Some(helper) = AdmittedProvider::admit_path(root, "chain-provider", &path)? else {
             return Ok(None);
         };
         let binary = helper
-            .checked_executable(&self.root)
+            .checked_executable(root)
             .map_err(anyhow::Error::msg)?;
-        let custody = provisioned_chain_issuer(&self.root);
+        let custody = provisioned_chain_issuer(root);
         // Falsifier: restore the legacy fallback inside Runtime selection.
         #[cfg(test)]
         let custody = if std::env::var_os("ELASTOS_TEST_RESTORE_CHAIN_FALLBACK").is_some() {
@@ -56,56 +58,66 @@ impl ManagedStartup {
         };
         let issuer = match custody.context("Chain custody issuer is unavailable")? {
             Some(owner) => owner,
-            None => self.local_chain_issuer()?,
+            None => Self::local_chain_issuer(root, did)?,
         };
-        if ensure_default_chain_provider_config(&self.root).is_err() {
+        if ensure_default_chain_provider_config(root).is_err() {
             tracing::warn!("Default protected-content Chain configuration could not be installed");
         }
         Ok(Some(ChainConfig {
             binary,
-            protected: chain_provider_protected_startup_config(&self.root, &issuer),
+            protected: chain_provider_protected_startup_config(root, &issuer),
             generic: chain_provider_bridge_config_without_protected_network(&issuer),
         }))
+    }
+}
+
+impl ManagedStartup {
+    fn chain_config(&self) -> Result<Option<ChainConfig>> {
+        ChainConfig::load(&self.root, &self.did)
     }
 
     pub(in crate::server_infra) async fn serve_chain(
         self,
         registry: &ProviderRegistry,
     ) -> Result<()> {
+        let expected = self.endpoint.peer;
         let mut stream = self.endpoint.chain_stream()?;
         let hello =
             tokio::time::timeout(Duration::from_secs(10), proxy::line(&mut stream)).await??;
         let ChainOpen::Chain { home } = serde_json::from_slice(&hello)?;
-        ensure!(home == self.endpoint.peer, "wrong Chain peer");
-        let Some(config) = self.chain_config()? else {
+        ensure!(home == expected, "wrong Chain peer");
+        let Some(config) = ChainConfig::load(&self.root, &self.did)? else {
             return proxy::send(stream.get_mut(), (self.runtime, false)).await;
         };
         #[cfg(test)]
         if std::env::var_os("ELASTOS_TEST_RESTORE_HOME_CHAIN").is_some() {
             return proxy::send(stream.get_mut(), ()).await;
         }
-        let bridge = super::super::spawn_allow_listed_provider(
-            "chain-provider",
-            &config.binary,
-            &self.root,
-            config.generic,
+        let bridge =
+            super::super::managed_tests::launch_chain(&config.binary, &self.root, config.generic)
+                .await?;
+        Self::publish_chain(
+            home,
+            self.runtime,
+            registry,
+            stream,
+            bridge,
+            config.protected,
         )
-        .await?;
-        self.publish_chain(registry, stream, bridge, config.protected)
-            .await
+        .await
     }
 
     async fn publish_chain(
-        self,
+        home: super::Peer,
+        runtime: super::Peer,
         registry: &ProviderRegistry,
         mut stream: tokio::io::BufReader<tokio::net::UnixStream>,
         bridge: Arc<ProviderBridge>,
         protected: Option<BridgeProviderConfig>,
     ) -> Result<()> {
-        let home = self.endpoint.peer;
         let register = async {
             if let Some(config) = protected {
-                let response = super::super::apply_following_chain_init(&bridge, config).await?;
+                let response = bridge.accept_following_init(config).await?;
                 if matches!(response, ProviderResponse::Error { .. }) {
                     tracing::warn!("Chain rejected protected Init. Generic calls remain active.");
                 }
@@ -120,7 +132,7 @@ impl ManagedStartup {
             return Err(error);
         }
         let result = tokio::select! {
-            result = proxy::relay_chain(&mut stream, home, self.runtime, registry) => result,
+            result = proxy::relay_chain(&mut stream, home, runtime, registry) => result,
             Some(()) = bridge.chain_stopped() => Err(anyhow::anyhow!("Chain helper exited")),
         };
         // A failed protocol shutdown still reaps the child. Settle the
@@ -130,7 +142,10 @@ impl ManagedStartup {
         stopped?;
         result
     }
+}
 
+cli_only! {
+impl ManagedStartup {
     #[cfg(all(test, feature = "product-bundle"))]
     pub(in crate::server_infra) const CHAIN_PROBE: Option<fn(Self) -> Result<()>> =
         Some(Self::serve_chain_config);
@@ -152,6 +167,7 @@ impl ManagedStartup {
         );
         self.reply()
     }
+}
 }
 
 #[cfg(test)]
@@ -322,9 +338,15 @@ mod proxy_tests {
             let ChainOpen::Chain { home } =
                 serde_json::from_slice(&proxy::line(&mut stream).await.unwrap()).unwrap();
             assert_eq!(home, HOME);
-            startup
-                .publish_chain(&runtime, stream, bridge.clone(), config.protected)
-                .await
+            ManagedStartup::publish_chain(
+                home,
+                startup.runtime,
+                &runtime,
+                stream,
+                bridge.clone(),
+                config.protected,
+            )
+            .await
         };
         let caller = async {
             while home.sub_provider_schemes().await.is_empty() {
@@ -345,10 +367,30 @@ mod proxy_tests {
             };
             query().await;
             assert_eq!(starts(), 1);
-            let previous = root.join("resolv.conf");
-            fs::write(&previous, "nameserver 127.0.0.1").unwrap();
-            bridge.remember_resolver_for_test(&previous);
-            query().await;
+            let receipt = json!({"op":"resolve_protected_content_mint_receipt","network":"base",
+                "hash":"0x1234","creator":"a","ledger":"b","token_uri":"ipfs://token","op_type_code":1});
+            let change = async {
+                while !root.join("chain-provider/reading").exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                let previous = root.join("resolv.conf");
+                fs::write(&previous, "nameserver 127.0.0.1").unwrap();
+                bridge.remember_resolver_for_test(&previous);
+                // An independent Runtime caller notices the change first.
+                runtime
+                    .send_raw("chain", &json!({"op":"networks"}))
+                    .await
+                    .unwrap();
+            };
+            let (result, ()) = tokio::join!(home.send_raw("chain", &receipt), change);
+            assert!(
+                matches!(result, Err(elastos_runtime::provider::ProviderError::Provider(code)) if code == "chain_resolver_changed")
+            );
+            // Only an explicit poll may read the receipt on the replacement.
+            assert_eq!(
+                home.send_raw("chain", &receipt).await.unwrap()["data"]["minted"],
+                true
+            );
             assert_eq!(starts(), 2);
             assert_eq!(runtime.sub_provider_schemes().await, ["chain"]);
             assert_eq!(home.sub_provider_schemes().await, ["chain"]);
@@ -365,6 +407,93 @@ mod proxy_tests {
         assert!(runtime.sub_provider_schemes().await.is_empty());
         assert!(home.sub_provider_schemes().await.is_empty());
         assert!(root.join("chain-provider/stopped").exists());
+    }
+
+    async fn browser_off(queued: bool) {
+        use elastos_runtime::provider::{dispatch::DispatchFence, ProviderError};
+        let (stream, peer) = UnixStream::pair().unwrap();
+        let client = Endpoint {
+            peer: RUNTIME,
+            stream,
+        };
+        let mut wire = Endpoint {
+            peer: HOME,
+            stream: peer,
+        }
+        .chain_stream()
+        .unwrap();
+        let home = ProviderRegistry::new();
+        let fence = DispatchFence::new(|| Ok(()));
+        let exercise = async {
+            let _: ChainOpen =
+                serde_json::from_slice(&proxy::line(&mut wire).await.unwrap()).unwrap();
+            proxy::send(wire.get_mut(), (RUNTIME, true)).await.unwrap();
+            while home.sub_provider_schemes().await.is_empty() {
+                tokio::task::yield_now().await;
+            }
+            let request = json!({"op":"networks"});
+            let slow = async {
+                let first = home.send_raw("chain", &request);
+                if queued {
+                    first.await
+                } else {
+                    fence.scope(first).await
+                }
+            };
+            tokio::pin!(slow);
+            let frame = tokio::select! {
+                result = &mut slow => panic!("answered before reply: {result:?}"),
+                frame = proxy::line(&mut wire) => frame.unwrap(),
+            };
+            let (_, first): (Peer, Value) = serde_json::from_slice(&frame).unwrap();
+            assert_eq!(first, request);
+            let second = fence.scope(home.send_raw("chain", &request));
+            tokio::pin!(second);
+            if queued {
+                // Poll through the empty one-slot queue while the first reply is withheld.
+                assert!(futures_util::poll!(&mut second).is_pending());
+            }
+            timeout(Duration::from_secs(1), fence.revoke())
+                .await
+                .expect("Off waited for Chain");
+            let ok = (RUNTIME, json!({"Ok":{"status":"ok","data":42}}));
+            proxy::send(wire.get_mut(), &ok).await.unwrap();
+            assert_eq!(slow.await.unwrap()["data"], 42);
+            if queued {
+                tokio::select! {
+                    result = &mut second => assert!(matches!(result, Err(ProviderError::Provider(reason)) if reason.contains("stopped"))),
+                    _ = proxy::line(&mut wire) => panic!("queued call sent after Off"),
+                }
+                // A fresh call confirms that the refused frame never reached Runtime.
+                let status = json!({"op":"status","network":"test"});
+                let answer = async {
+                    let (_, call): (Peer, Value) =
+                        serde_json::from_slice(&proxy::line(&mut wire).await.unwrap()).unwrap();
+                    assert_eq!(call, status);
+                    proxy::send(wire.get_mut(), ok).await.unwrap();
+                };
+                let (reply, ()) = tokio::join!(home.send_raw("chain", &status), answer);
+                assert_eq!(reply.unwrap()["data"], 42);
+            }
+            drop(wire);
+        };
+        let (result, ()) = timeout(LIMIT, async {
+            tokio::join!(client.follow_chain(HOME, &home), exercise)
+        })
+        .await
+        .unwrap();
+        assert!(result.is_err());
+        assert!(home.sub_provider_schemes().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn chain_proxy_off_does_not_wait_for_slow_reply() {
+        browser_off(false).await;
+    }
+
+    #[tokio::test]
+    async fn chain_proxy_off_refuses_queued_write() {
+        browser_off(true).await;
     }
 
     #[derive(Clone, Copy, PartialEq)]
@@ -411,9 +540,15 @@ mod proxy_tests {
             let ChainOpen::Chain { home } =
                 serde_json::from_slice(&proxy::line(&mut channel).await.unwrap()).unwrap();
             assert_eq!(home, HOME);
-            startup
-                .publish_chain(&runtime, channel, bridge, protected)
-                .await
+            ManagedStartup::publish_chain(
+                home,
+                startup.runtime,
+                &runtime,
+                channel,
+                bridge,
+                protected,
+            )
+            .await
         };
         let journeys = [
             json!({"op":"prepare_transaction","network":"test","from":"a","to":"b","value":"1","data":"0x"}),
@@ -545,9 +680,10 @@ mod proxy_tests {
                 let reply = home
                     .send_raw("chain", &json!({"op":"networks"}))
                     .await
-                    .unwrap();
-                assert_eq!(reply["status"], "error");
-                assert_eq!(reply["message"], "Chain operation failed.");
+                    .unwrap_err();
+                assert!(
+                    matches!(reply, elastos_runtime::provider::ProviderError::Provider(code) if code == "chain_call_failed")
+                );
                 assert_eq!(runtime.sub_provider_schemes().await, ["chain"]);
                 assert_eq!(home.sub_provider_schemes().await, ["chain"]);
             }
