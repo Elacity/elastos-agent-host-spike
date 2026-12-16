@@ -61,11 +61,14 @@ pub(super) async fn session_registry(
     registry
 }
 
+// Only the full server fixture supplies the object provider builder.
+super::managed_tests::with_localhost_helper! {
 pub(super) fn object_config(
     root: &Path,
     identity: &AdmittedIdentity,
 ) -> Result<super::provider::BridgeProviderConfig> {
     super::object_config_for_did(root, identity.did())
+}
 }
 
 pub(super) struct ManagedStartup {
