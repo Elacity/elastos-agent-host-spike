@@ -3783,6 +3783,7 @@ gateway_allowed_hosts = ["localhost:8090", "elastos.elacitylabs.com"]"#,
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn test_home_entry_rejects_path_traversal() {
     let dir = tempfile::tempdir().unwrap();

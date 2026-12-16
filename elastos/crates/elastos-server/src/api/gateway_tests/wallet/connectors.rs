@@ -522,6 +522,7 @@ async fn test_walletconnect_connector_requires_pinned_config() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn test_home_refuses_unconfigured_walletconnect_before_package_repair() {
     let dir = tempfile::tempdir().unwrap();
@@ -531,7 +532,6 @@ async fn test_home_refuses_unconfigured_walletconnect_before_package_repair() {
     for configured in [false, true] {
         if configured {
             seed_walletconnect_connector_config(dir.path());
-            #[cfg(unix)]
             crate::setup::release_closure_tests::sign_installed_route_capsules(
                 dir.path(),
                 &["wallet-walletconnect"],

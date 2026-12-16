@@ -110,7 +110,7 @@ where
     verify_ready_after_prepare(&data_dir)?;
     // The host lock has admitted this process and its restart generation.
     #[cfg(unix)]
-    let _restart_archives =
+    let restart_archives =
         if on_ready.is_some() && crate::update_controller::needs_restart_archives(&data_dir)? {
             Some(crate::release_closure::RestartArchives::prepare(&data_dir).await?)
         } else {
@@ -135,15 +135,21 @@ where
         data_dir.clone(),
     );
     let shutdown_registry = provider_registry.clone();
-    let server_result = api::gateway::start_gateway_server_with_ready(
+    let server = api::gateway::start_gateway_server_with_ready(
         &addr,
         Some(provider_registry.clone()),
         collaboration_context,
         cache_path,
         data_dir.clone(),
         on_ready,
-    )
-    .await;
+    );
+    #[cfg(unix)]
+    let server_result = match restart_archives {
+        Some(archives) => archives.serve(server).await,
+        None => server.await,
+    };
+    #[cfg(not(unix))]
+    let server_result = server.await;
     if let Some(provider_updates) = provider_updates {
         provider_updates.shutdown().await;
     }

@@ -6664,6 +6664,8 @@ pub(crate) struct BrowserCapsuleAdmission {
     data_dir: PathBuf,
     #[cfg(unix)]
     snapshot: std::sync::Arc<BrowserAdmissionSnapshot>,
+    #[cfg(unix)]
+    cutover: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
 }
 
 impl BrowserCapsuleAdmission {
@@ -6676,6 +6678,7 @@ impl BrowserCapsuleAdmission {
         {
             tokio::task::spawn_blocking(move || {
                 use std::os::unix::fs::OpenOptionsExt;
+                let _cutover = self.cutover;
                 let bytes = if let Some((folder, _)) = &self.snapshot.release {
                     let relative = path.strip_prefix(folder)?;
                     anyhow::ensure!(
@@ -7127,11 +7130,14 @@ pub(crate) async fn admit_browser_capsule_folder(
     #[cfg(unix)]
     {
         use std::sync::Arc;
-        let data = data_dir.to_path_buf();
+        let data = tokio::fs::canonicalize(data_dir).await?;
+        let cutover = match crate::release_closure::RestartArchives::cutover_gate(&data) {
+            Some(gate) => Some(gate.read_owned().await),
+            None => None,
+        };
         let app = app.to_owned();
         let runtime = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
-            let data = fs::canonicalize(data)?;
             let key = (data.clone(), app.clone());
             let mut cache = BROWSER_ADMISSION_CACHE[browser_admission_shard(&key)]
                 .lock()
@@ -7140,6 +7146,7 @@ pub(crate) async fn admit_browser_capsule_folder(
                 return Ok(BrowserCapsuleAdmission {
                     data_dir: data,
                     snapshot: Arc::clone(snapshot),
+                    cutover,
                 });
             }
             cache.remove(&key);
@@ -7194,6 +7201,7 @@ pub(crate) async fn admit_browser_capsule_folder(
             Ok(BrowserCapsuleAdmission {
                 data_dir: data,
                 snapshot,
+                cutover,
             })
         })
         .await?
@@ -11153,6 +11161,7 @@ pub(crate) mod tests {
         assert_eq!(tree_snapshot(data), before);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn ensure_capsule_component_keeps_installed_source_capsule_without_registry_identity() {
         let tmp = tempfile::tempdir().unwrap();
@@ -11257,6 +11266,7 @@ pub(crate) mod tests {
     }
 
     /// A component with one empty `run`, as bytes.
+    #[cfg(unix)]
     fn quiet_component() -> Vec<u8> {
         wat::parse_str(
             r#"(component
@@ -11278,6 +11288,7 @@ pub(crate) mod tests {
         .expect("component text")
     }
 
+    #[cfg(unix)]
     fn component_manifest_json(name: &str) -> String {
         format!(
             r#"{{
@@ -11300,6 +11311,7 @@ pub(crate) mod tests {
 
     /// Write one signed component folder at `dir`: the manifest, the
     /// entrypoint named by it, and the signature over both.
+    #[cfg(unix)]
     fn signed_component_folder(
         dir: &Path,
         name: &str,
@@ -11437,6 +11449,7 @@ pub(crate) mod tests {
     /// A component already at its install path and without a record gets one
     /// from the installed path and from a setup run, so it starts on a Home
     /// outside dev mode.
+    #[cfg(unix)]
     #[tokio::test]
     async fn an_already_installed_component_keeps_its_prior_record_state() {
         let _guard = ENV_LOCK.lock().await;
@@ -14801,6 +14814,7 @@ pub(crate) mod tests {
 
     /// A records-bearing release installs Home-profile support before any Home
     /// document exists.
+    #[cfg(unix)]
     #[tokio::test]
     async fn records_bearing_update_installs_home_profile_support_before_the_home_document() {
         let tmp = tempfile::tempdir().unwrap();

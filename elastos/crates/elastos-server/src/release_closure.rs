@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 struct RestartCopy {
     name: String,
     file: std::sync::Arc<std::fs::File>,
+    cutover: std::sync::Arc<tokio::sync::RwLock<()>>,
 }
 
 #[cfg(unix)]
@@ -28,6 +29,7 @@ fn restart_archives() -> std::sync::MutexGuard<'static, RestartCopies> {
 
 #[cfg(unix)]
 pub(crate) struct RestartArchives {
+    data: PathBuf,
     paths: Vec<PathBuf>,
 }
 
@@ -55,6 +57,7 @@ impl RestartArchives {
         );
         use std::io::Write as _;
         let mut copies = RestartCopies::new();
+        let cutover = std::sync::Arc::new(tokio::sync::RwLock::new(()));
         for entry in std::fs::read_dir(capsules)? {
             let entry = entry?;
             if !entry.file_type()?.is_dir() {
@@ -87,6 +90,7 @@ impl RestartArchives {
                 RestartCopy {
                     name: row.name().to_owned(),
                     file: std::sync::Arc::new(copy),
+                    cutover: cutover.clone(),
                 },
             );
         }
@@ -97,15 +101,84 @@ impl RestartArchives {
         );
         let paths = copies.keys().cloned().collect();
         active.extend(copies);
-        Ok(Self { paths })
+        Ok(Self { data, paths })
+    }
+
+    // Every archive write changes the directory captured by all browser
+    // snapshots in this Home. Readers keep this gate through the asset read.
+    pub(crate) fn cutover_gate(data: &Path) -> Option<std::sync::Arc<tokio::sync::RwLock<()>>> {
+        let active = restart_archives();
+        if active.is_empty() {
+            return None;
+        }
+        let cache = data.join("capsules/.archives");
+        active
+            .iter()
+            .find_map(|(path, copy)| (path.parent() == Some(&cache)).then(|| copy.cutover.clone()))
+    }
+
+    /// The gateway can stay on the sign-in screen for its whole lifetime.
+    /// Drive publication alongside the server, then flush before dropping
+    /// the private files if shutdown won the race.
+    pub(crate) async fn serve<F: std::future::Future>(self, server: F) -> F::Output {
+        if self.paths.is_empty() {
+            return server.await;
+        }
+        tokio::pin!(server);
+        let result = tokio::select! {
+            result = &mut server => result,
+            published = self.publish_after_update() => {
+                if let Err(error) = published {
+                    eprintln!("[gateway] Could not save restart archives: {error:#}");
+                }
+                server.await
+            }
+        };
+        if let Err(error) = Self::publish_for_runtime(&self.data).await {
+            eprintln!("[gateway] Could not save restart archives at shutdown: {error:#}");
+        }
+        result
+    }
+
+    async fn publish_after_update(&self) -> anyhow::Result<()> {
+        use crate::install_transaction::{installed_binary, InstallTransaction};
+        use anyhow::Context as _;
+        let binary = installed_binary(&self.data, None)?.context("missing installed binary")?;
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            if InstallTransaction::has_pending_recovery(&binary) {
+                continue;
+            }
+            // The controller can still own the writer after clearing its
+            // journal. The writer checks the journal again under lock.
+            match Self::publish_for_runtime(&self.data).await {
+                Err(error)
+                    if error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::WouldBlock) =>
+                {
+                    continue
+                }
+                result => return result,
+            }
+        }
     }
 
     pub(crate) async fn publish_for_runtime(data: &Path) -> anyhow::Result<()> {
         if restart_archives().is_empty() {
             return Ok(());
         }
-        let data = data.to_owned();
-        tokio::task::spawn_blocking(move || Self::publish(&std::fs::canonicalize(data)?)).await?
+        let data = tokio::fs::canonicalize(data).await?;
+        let Some(gate) = Self::cutover_gate(&data) else {
+            return Ok(());
+        };
+        let guard = gate.write_owned().await;
+        tokio::task::spawn_blocking(move || {
+            // Cancellation of the async caller cannot interrupt file writes.
+            let _guard = guard;
+            Self::publish(&data)
+        })
+        .await?
     }
 
     fn publish(data: &Path) -> anyhow::Result<()> {

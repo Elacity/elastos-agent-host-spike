@@ -1735,7 +1735,91 @@ async fn installed_launch_after_v2_cutover_accepts_a_symlinked_data_parent() {
 }
 
 #[tokio::test]
+async fn concurrent_browser_assets_survive_restart_publication() {
+    use crate::release_closure::RestartArchives;
+    let (home, _, served) = installed_without_archives().await;
+    let _archives = transport::FILES
+        .scope(served, RestartArchives::prepare(&home.data))
+        .await
+        .unwrap();
+
+    // Pause a shell's parallel requests between admission and the asset read.
+    let mut loads = tokio::task::JoinSet::new();
+    for _ in 0..15 {
+        let data = home.data.clone();
+        loads.spawn(async move { admit_browser_capsule_folder(&data, "root").await.unwrap() });
+    }
+    let admitted = loads.join_all().await;
+    let publish = RestartArchives::publish_for_runtime(&home.data);
+    tokio::pin!(publish);
+    let early = tokio::time::timeout(std::time::Duration::from_millis(100), &mut publish).await;
+    let mut reads = tokio::task::JoinSet::new();
+    for asset in admitted {
+        let path = asset.data_dir().join("capsules/root/payload.bin");
+        reads.spawn(asset.read_asset(path));
+    }
+    for result in reads.join_all().await {
+        assert_eq!(result.unwrap(), b"root");
+    }
+    match early {
+        Ok(result) => result.unwrap(),
+        Err(_) => publish.await.unwrap(),
+    }
+    let asset = admit_browser_capsule_folder(&home.data, "root")
+        .await
+        .unwrap();
+    let path = asset.data_dir().join("capsules/root/payload.bin");
+    assert_eq!(asset.read_asset(path).await.unwrap(), b"root");
+}
+
+#[tokio::test]
+async fn gateway_saves_restart_archives_after_the_journal_clears() {
+    use crate::install_transaction::{InstallTransaction, InstallationGuard};
+    use crate::release_closure::{archive_path, restart_copy, RestartArchives};
+    use tokio::time::{sleep, timeout, Duration};
+
+    let (home, admission, served) = installed_without_archives().await;
+    let writer = InstallationGuard::acquire(&home.data).unwrap();
+    let archives = transport::FILES
+        .scope(served, RestartArchives::prepare(&home.data))
+        .await
+        .unwrap();
+    let journal = InstallTransaction::pending_recovery_path(&home.data.join("runtime")).unwrap();
+    fs::write(&journal, b"pending").unwrap();
+    let cache = home.data.join("capsules/.archives");
+    let pins = admission.pins.as_ref().unwrap();
+    let server = async {
+        sleep(Duration::from_millis(300)).await;
+        assert!(!cache.exists());
+        fs::remove_file(journal).unwrap();
+        sleep(Duration::from_millis(300)).await;
+        assert!(!cache.exists());
+        drop(writer);
+        for name in ["root", "dep"] {
+            let row = pins.resolve(name, false).unwrap();
+            let path = archive_path(&home.data, &row).unwrap();
+            while restart_copy(&path).is_some() {
+                sleep(Duration::from_millis(20)).await;
+            }
+            verify_release_bytes(name, &fs::read(path).unwrap(), row.info()).unwrap();
+        }
+    };
+    timeout(Duration::from_secs(10), archives.serve(server))
+        .await
+        .expect("the running gateway must save archives without a Runtime request");
+}
+
+#[tokio::test]
 async fn managed_runtime_admits_documents_after_v2_cutover() {
+    check_documents_after_cutover(true).await;
+}
+
+#[tokio::test]
+async fn gateway_exit_without_runtime_keeps_documents_after_v2_cutover() {
+    check_documents_after_cutover(false).await;
+}
+
+async fn check_documents_after_cutover(start_runtime: bool) {
     use crate::release_closure::RestartArchives;
     const CHILD_DATA: &str = "ELASTOS_TEST_CUTOVER_RUNTIME_DATA";
     if let Some(data) = std::env::var_os(CHILD_DATA) {
@@ -1763,22 +1847,28 @@ async fn managed_runtime_admits_documents_after_v2_cutover() {
     let cache = home.data.join("capsules/.archives");
     fs::remove_dir_all(&cache).unwrap();
     let writer = crate::install_transaction::InstallationGuard::acquire(&home.data).unwrap();
-    let _archives = transport::FILES
+    let archives = transport::FILES
         .scope(served, RestartArchives::prepare(&home.data))
         .await
         .unwrap();
     verify_installed_launch_closure(&home.data, "documents")
         .await
         .unwrap();
-    assert!(RestartArchives::publish_for_runtime(&home.data)
-        .await
-        .is_err());
+    if start_runtime {
+        assert!(RestartArchives::publish_for_runtime(&home.data)
+            .await
+            .is_err());
+    }
     assert!(!cache.exists());
     drop(writer);
 
-    RestartArchives::publish_for_runtime(&home.data)
-        .await
-        .unwrap();
+    if start_runtime {
+        RestartArchives::publish_for_runtime(&home.data)
+            .await
+            .unwrap();
+    } else {
+        archives.serve(std::future::ready(())).await;
+    }
     let output = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -3779,6 +3869,7 @@ async fn browser_admission_refuses_changed_asset_bytes_after_admission() {
     let admitted = BrowserCapsuleAdmission {
         data_dir: data,
         snapshot,
+        cutover: None,
     };
     let error = admitted
         .read_asset(fs::canonicalize(&page).unwrap())
