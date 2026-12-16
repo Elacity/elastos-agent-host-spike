@@ -4109,7 +4109,6 @@ mod tests {
                 base_path: "/tmp".into(),
                 allowed_paths: vec!["*".into()],
                 read_only: false,
-                encryption_key: Default::default(),
                 ..Default::default()
             },
         };
@@ -4514,6 +4513,9 @@ mod tests {
                 bytes: &[u8],
             ) -> Poll<std::io::Result<usize>> {
                 if bytes != b"\n" {
+                    // Serializing Init consumes the original key. Its allocation
+                    // must be wiped before the bridge writes the wire copy.
+                    assert_wiped("Init key");
                     watch(bytes);
                 }
                 Poll::Ready(Ok(bytes.len()))
@@ -4550,6 +4552,7 @@ mod tests {
                 extra: serde_json::json!({"padding": "b".repeat(512)}),
                 ..Default::default()
             };
+            watch(config.encryption_key.as_bytes());
             bridge.init_provider(config, INIT_TIMEOUT).await.unwrap();
             assert_wiped("Init wire");
         }

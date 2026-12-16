@@ -507,7 +507,7 @@ async fn serve_helper(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::server_infra::managed_tests::{HOME, LIMIT, RUNTIME};
+    use crate::server_infra::managed_tests::{typed_localhost_calls, HOME, LIMIT, RUNTIME};
     use tokio::io::{self, AsyncBufReadExt, BufReader};
 
     use std::alloc::{GlobalAlloc, Layout, System};
@@ -591,6 +591,8 @@ mod tests {
         Clean,
         Conflict,
         FileErrors,
+        SchemaMismatch,
+        Replaced,
         ShutdownError,
     }
 
@@ -669,6 +671,13 @@ mod tests {
                     .unwrap();
             }
         }
+        if case == Session::SchemaMismatch {
+            let reply = serde_json::json!({"status":"ok", "data":{"content":b"original bytes"}});
+            helper
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+        }
         if case != Session::ShutdownError {
             helper.write_all(b"{\"status\":\"ok\"}\n").await.unwrap();
         }
@@ -688,7 +697,19 @@ mod tests {
                 if case == Session::FileErrors {
                     check_file_errors(&registry).await;
                 }
+                if case == Session::SchemaMismatch {
+                    typed_localhost_calls(&registry).await;
+                }
                 let claim = registry.get("localhost").await.unwrap();
+                if case == Session::Replaced {
+                    let owner = provider_claims::ClaimOwner::Builtin("localhost");
+                    provider_claims::unregister(&registry, &owner, "localhost")
+                        .await
+                        .unwrap();
+                    provider_claims::register_builtin(&registry, "other", claim.clone())
+                        .await
+                        .unwrap();
+                }
                 let stop = claim.shutdown();
                 tokio::pin!(stop);
                 if case == Session::ShutdownError {
@@ -715,11 +736,105 @@ mod tests {
                 .unwrap();
         assert_eq!(published.is_err(), failed, "{published:?}");
         assert_eq!(served.is_err(), failed, "{served:?}");
-        assert_eq!(registry.get("localhost").await.is_some(), conflict);
+        assert_eq!(
+            registry.get("localhost").await.is_some(),
+            conflict || case == Session::Replaced
+        );
         (
             local_apps::local_apps_refusal(home.path()).unwrap(),
             local_apps::local_apps_refusal(runtime.path()).unwrap(),
         )
+    }
+
+    #[tokio::test]
+    async fn localhost_schema_mismatch_is_logged_and_recoverable() {
+        let warning = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(std::sync::Mutex::new(warning.reopen().unwrap()))
+            .finish();
+        let _guard = crate::isolated_test_subscriber::with_isolated_test_subscriber(subscriber);
+        session(Session::SchemaMismatch).await;
+        let log = std::fs::read_to_string(warning.path()).unwrap();
+        assert!(log.contains("LocalhostCall schema mismatch"), "{log}");
+        assert!(!log.contains("private-fixture") && !log.contains("new_field"));
+    }
+
+    async fn malformed_call_then_close(wrong_peer: bool) -> String {
+        let root = tempfile::tempdir().unwrap();
+        let (mut home, events) = UnixStream::pair().unwrap();
+        let (transport, helper) = io::duplex(1024);
+        let (reader, writer) = io::split(transport);
+        let bridge = ProviderBridge::from_io(BufReader::new(reader), writer);
+        let serve = serve_helper(events, HOME, RUNTIME, root.path(), &bridge);
+        let client = async {
+            let mut ready = vec![0; home.read_u8().await.unwrap() as usize];
+            home.read_exact(&mut ready).await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<(Peer, LocalhostEvent)>(&ready).unwrap(),
+                (RUNTIME, LocalhostEvent::Ready)
+            );
+            let ack = serde_json::to_vec(&HOME).unwrap();
+            home.write_u8(ack.len() as u8).await.unwrap();
+            home.write_all(&ack).await.unwrap();
+            let mut home = BufReader::new(home);
+            let bad = serde_json::json!({"op":"read", "path":false});
+            let request = serde_json::json!([HOME, bad]);
+            home.get_mut()
+                .write_all(format!("{request}\n").as_bytes())
+                .await
+                .unwrap();
+            let mut line = String::new();
+            home.read_line(&mut line).await.unwrap();
+            let (peer, error): (Peer, serde_json::Value) = serde_json::from_str(&line).unwrap();
+            assert_eq!(peer, RUNTIME);
+            assert_eq!(error["code"], "localhost_schema_mismatch");
+            if wrong_peer {
+                let request = serde_json::json!([RUNTIME, bad]);
+                home.get_mut()
+                    .write_all(format!("{request}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+            drop(home);
+            // Neither request reaches the helper. Runtime owns its final stop.
+            let mut helper = BufReader::new(helper);
+            let mut line = String::new();
+            helper.read_line(&mut line).await.unwrap();
+            assert_eq!(line.trim(), r#"{"op":"shutdown"}"#);
+            helper
+                .get_mut()
+                .write_all(b"{\"status\":\"ok\"}\n")
+                .await
+                .unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(LIMIT, async { tokio::join!(serve, client) })
+            .await
+            .unwrap();
+        result.unwrap_err().to_string()
+    }
+
+    #[tokio::test]
+    async fn localhost_runtime_refuses_schema_drift_only_for_the_bound_home() {
+        assert_eq!(
+            malformed_call_then_close(true).await,
+            "wrong localhost request"
+        );
+    }
+
+    #[tokio::test]
+    async fn localhost_disconnect_after_schema_refusal_stops_the_helper() {
+        assert_eq!(
+            malformed_call_then_close(false).await,
+            "incomplete localhost frame"
+        );
+    }
+
+    #[tokio::test]
+    async fn localhost_withdrawal_conflict_preserves_the_serving_result() {
+        let (home, runtime) = session(Session::Replaced).await;
+        assert_eq!(home, "The local file service stopped normally.");
+        assert_eq!(runtime, home);
     }
 
     #[tokio::test]
