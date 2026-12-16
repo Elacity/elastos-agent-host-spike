@@ -17,6 +17,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 pub(super) const NAME: &str = "browser-vm-image";
 pub(super) const INSTALL_PATH: &str = "browser-vm/image-set";
 const RECEIPT: &str = "browser-vm-rootfs-manifest.json";
+const MAX_RECEIPT_BYTES: u64 = 1024 * 1024;
 const RECEIPT_HASH: &str = ".elastos-image-manifest-sha256";
 const SIGNED_IMAGE: &str = ".elastos-signed-image.json";
 const FILES: [&str; 4] = [RECEIPT, "rootfs.ext4", "vmlinux", "initrd"];
@@ -168,8 +169,8 @@ fn signed_image_receipt(entry: &VmImageEntry) -> Value {
     })
 }
 
-// Like AuthState's verified-file cache, use inode plus nanosecond change time:
-// a same-size rewrite with restored mtime still requires verification.
+// Bind verified bytes to metadata, with content checks while timestamps can
+// still conceal a same-size rewrite within one filesystem clock tick.
 use elastos_common::browser_vm_seed::{BrowserVmSeedIdentity, FileIdentity};
 
 #[derive(Clone, PartialEq, Eq)]
@@ -185,16 +186,25 @@ struct VerifiedSet {
     verification: Arc<ImageVerification>,
 }
 
+#[derive(Clone, Debug)]
+struct VerifiedDigests {
+    receipt: String,
+    artifacts: [String; 3],
+    // Advance only after a content check clears the racy window. Keeping the
+    // previous observation prevents a concealed write from aging into trust.
+    checked_at: Arc<Mutex<std::time::SystemTime>>,
+}
+
 #[derive(Default)]
 struct ImageVerification {
     // These digests come only from bytes hashed by this Runtime process.
-    result: OnceLock<Result<[String; 3], (bool, String)>>,
+    result: OnceLock<Result<VerifiedDigests, (bool, String)>>,
     changed: Mutex<()>,
     ready: Condvar,
 }
 
 impl ImageVerification {
-    fn wait(&self, cancelled: Option<&AtomicBool>) -> anyhow::Result<[String; 3]> {
+    fn wait(&self, cancelled: Option<&AtomicBool>) -> anyhow::Result<VerifiedDigests> {
         let mut changed = self.changed.lock().unwrap_or_else(|err| err.into_inner());
         loop {
             check_cancelled(cancelled)?;
@@ -224,7 +234,7 @@ struct VerificationOwner<'a> {
 }
 
 impl VerificationOwner<'_> {
-    fn publish(&self, result: Result<[String; 3], (bool, String)>) {
+    fn publish(&self, result: Result<VerifiedDigests, (bool, String)>) {
         {
             let _changed = self
                 .verification
@@ -289,22 +299,36 @@ fn verified_seed_identity_in(
     rootfs: &Path,
     platform: &str,
 ) -> anyhow::Result<BrowserVmSeedIdentity> {
-    let identity = BrowserVmSeedIdentity::read(rootfs)?;
-    let keys = cache
+    let mut identity = BrowserVmSeedIdentity::read_metadata(rootfs)?;
+    let entries = cache
         .lock()
         .unwrap_or_else(|err| err.into_inner())
         .iter()
-        .filter(|entry| entry.verification.result.get().is_some_and(Result::is_ok))
-        .map(|entry| entry.key.clone())
+        .filter_map(|entry| {
+            let digests = entry.verification.result.get()?.as_ref().ok()?;
+            Some((entry.key.clone(), digests.clone()))
+        })
         .collect::<Vec<_>>();
-    ensure!(
-        keys.iter().any(|key| {
+    let (_, digests) = entries
+        .iter()
+        .find(|(key, digests)| {
             key.platform == platform
                 && key.identities[1].1 == identity.target
-                && image_identities(&key.paths).is_ok_and(|current| current == key.identities)
-        }),
-        "Browser rootfs seed has no current Runtime admission; retry Browser open"
-    );
+                && set_matches_identities(&key.paths, &key.identities, digests, None)
+                    .unwrap_or(false)
+        })
+        .context("Browser rootfs seed has no current Runtime admission; retry Browser open")?;
+    if identity.target.is_racily_fresh(
+        *digests
+            .checked_at
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()),
+    ) || identity
+        .target
+        .is_racily_fresh(std::time::SystemTime::now())
+    {
+        identity = identity.with_target_sha256(digests.artifacts[0].clone());
+    }
     Ok(identity)
 }
 
@@ -325,12 +349,74 @@ fn image_identities(paths: &[PathBuf; 4]) -> anyhow::Result<Vec<(FileIdentity, F
         .collect()
 }
 
+fn set_matches_identities(
+    paths: &[PathBuf; 4],
+    expected: &[(FileIdentity, FileIdentity)],
+    digests: &VerifiedDigests,
+    cancelled: Option<&AtomicBool>,
+) -> anyhow::Result<bool> {
+    set_matches_identities_at(
+        paths,
+        expected,
+        digests,
+        cancelled,
+        std::time::SystemTime::now(),
+    )
+}
+
+fn set_matches_identities_at(
+    paths: &[PathBuf; 4],
+    expected: &[(FileIdentity, FileIdentity)],
+    digests: &VerifiedDigests,
+    cancelled: Option<&AtomicBool>,
+    now: std::time::SystemTime,
+) -> anyhow::Result<bool> {
+    let mut checked_at = digests
+        .checked_at
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    if image_identities(paths)? != expected {
+        return Ok(false);
+    }
+    let mut hashed = false;
+    for (index, (path, (_, target))) in paths.iter().zip(expected).enumerate() {
+        if target.is_racily_fresh(*checked_at) || target.is_racily_fresh(now) {
+            let mut file = fs::File::open(path)?;
+            if FileIdentity::from_metadata(&file.metadata()?) != *target {
+                return Ok(false);
+            }
+            let digest = if index == 0 {
+                if target.byte_len() > MAX_RECEIPT_BYTES {
+                    return Ok(false);
+                }
+                hash_reader(&mut (&mut file).take(MAX_RECEIPT_BYTES + 1), cancelled)?
+            } else {
+                hash_reader(&mut file, cancelled)?
+            };
+            let wanted = if index == 0 {
+                &digests.receipt
+            } else {
+                &digests.artifacts[index - 1]
+            };
+            if &digest != wanted || FileIdentity::from_metadata(&file.metadata()?) != *target {
+                return Ok(false);
+            }
+            hashed = true;
+        }
+    }
+    if hashed && image_identities(paths)? != expected {
+        return Ok(false);
+    }
+    *checked_at = now;
+    Ok(true)
+}
+
 fn verify_cached_payload(
     paths: &[PathBuf; 4],
     platform: &str,
     release: &str,
     cancelled: Option<&AtomicBool>,
-    verify: impl FnOnce() -> anyhow::Result<[String; 3]>,
+    verify: impl FnOnce() -> anyhow::Result<VerifiedDigests>,
 ) -> anyhow::Result<[String; 3]> {
     verify_cached_payload_in_with_cancel(
         verified_sets(),
@@ -348,7 +434,7 @@ fn verify_cached_payload_in(
     paths: &[PathBuf; 4],
     platform: &str,
     release: &str,
-    verify: impl FnOnce() -> anyhow::Result<[String; 3]>,
+    verify: impl FnOnce() -> anyhow::Result<VerifiedDigests>,
 ) -> anyhow::Result<[String; 3]> {
     verify_cached_payload_in_with_cancel(cache, paths, platform, release, None, verify)
 }
@@ -359,60 +445,77 @@ fn verify_cached_payload_in_with_cancel(
     platform: &str,
     release: &str,
     cancelled: Option<&AtomicBool>,
-    verify: impl FnOnce() -> anyhow::Result<[String; 3]>,
+    verify: impl FnOnce() -> anyhow::Result<VerifiedDigests>,
 ) -> anyhow::Result<[String; 3]> {
     check_cancelled(cancelled)?;
     let image_set = paths[0]
         .parent()
         .context("Browser image set directory required")?;
-    let key = VerifiedSetKey {
-        paths: paths.clone(),
-        platform: platform.to_owned(),
-        release: release.to_owned(),
-        identities: image_identities(paths)?,
-    };
-    // Only a caller for this exact set waits for its hash. The process cache
-    // lock protects memory operations; hashing and filesystem reads run outside it.
-    let (verification, owner) = {
-        let mut cache = cache.lock().unwrap_or_else(|err| err.into_inner());
-        if let Some(entry) = cache.iter().find(|entry| entry.key == key) {
-            (entry.verification.clone(), false)
-        } else {
-            cache.retain(|entry| {
-                entry.key.paths != key.paths || entry.verification.result.get().is_none()
-            });
-            let verification = Arc::new(ImageVerification::default());
-            cache.push_back(VerifiedSet {
-                key: key.clone(),
-                verification: verification.clone(),
-            });
-            // Workers and their waiters retain their own result after eviction.
-            while cache.len() > VERIFIED_SET_TOTAL_CACHE_LIMIT {
-                cache.pop_front();
+    let mut selected = None;
+    // A completed stale entry can be replaced once. An in-flight mutation
+    // fails its admission rather than passing the same work to another owner.
+    for _ in 0..2 {
+        let key = VerifiedSetKey {
+            paths: paths.clone(),
+            platform: platform.to_owned(),
+            release: release.to_owned(),
+            identities: image_identities(paths)?,
+        };
+        // The process cache lock protects memory operations only.
+        let (verification, owner, completed) = {
+            let mut cache = cache.lock().unwrap_or_else(|err| err.into_inner());
+            if let Some(entry) = cache.iter().find(|entry| entry.key == key) {
+                (
+                    entry.verification.clone(),
+                    false,
+                    entry.verification.result.get().is_some(),
+                )
+            } else {
+                cache.retain(|entry| {
+                    entry.key.paths != key.paths || entry.verification.result.get().is_none()
+                });
+                let verification = Arc::new(ImageVerification::default());
+                cache.push_back(VerifiedSet {
+                    key: key.clone(),
+                    verification: verification.clone(),
+                });
+                while cache.len() > VERIFIED_SET_TOTAL_CACHE_LIMIT {
+                    cache.pop_front();
+                }
+                (verification, true, false)
             }
-            (verification, true)
+        };
+        if owner {
+            selected = Some((key, verification));
+            break;
         }
-    };
-    if !owner {
         let digests = verification.wait(cancelled)?;
-        ensure!(
-            image_identities(paths)? == key.identities,
-            "Browser image set changed during verification; retry preparation"
-        );
-        return Ok(digests);
+        if set_matches_identities(paths, &key.identities, &digests, cancelled)? {
+            return Ok(digests.artifacts);
+        }
+        if completed {
+            cache
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .retain(|entry| !Arc::ptr_eq(&entry.verification, &verification));
+            continue;
+        }
+        bail!("Browser image set changed during verification; retry preparation");
     }
+    let (key, verification) =
+        selected.context("Browser image set changed during verification; retry preparation")?;
     let owner = VerificationOwner {
         cache,
         image_set,
         verification,
     };
-    let checked = (|| -> anyhow::Result<[String; 3]> {
+    let checked = (|| -> anyhow::Result<VerifiedDigests> {
         let digests = verify()?;
         check_cancelled(cancelled)?;
         // Replacement during verification fails this admission and invalidates
         // any earlier successful entry before another caller can use it.
         ensure!(
-            image_identities(paths)? == key.identities,
+            set_matches_identities(paths, &key.identities, &digests, cancelled)?,
             "Browser image set changed during verification; retry preparation"
         );
         Ok(digests)
@@ -423,7 +526,7 @@ fn verify_cached_payload_in_with_cancel(
             format!("Browser image not verified: {err}"),
         )
     }));
-    checked
+    checked.map(|digests| digests.artifacts)
 }
 
 /// A Home owns this read-only warmup until gateway shutdown. It uses a dedicated
@@ -672,7 +775,7 @@ fn verify_payload_with_cancel(
     bundle: &Path,
     platform: &str,
     cancelled: Option<&AtomicBool>,
-) -> anyhow::Result<[String; 3]> {
+) -> anyhow::Result<VerifiedDigests> {
     for name in FILES {
         ensure!(
             fs::symlink_metadata(bundle.join(name))?
@@ -718,7 +821,7 @@ fn verify_legacy_with_cancel(
 }
 
 #[cfg(test)]
-fn verify_payload_paths(paths: &[PathBuf; 4], platform: &str) -> anyhow::Result<[String; 3]> {
+fn verify_payload_paths(paths: &[PathBuf; 4], platform: &str) -> anyhow::Result<VerifiedDigests> {
     verify_payload_paths_with_cancel(paths, platform, None)
 }
 
@@ -726,17 +829,27 @@ fn verify_payload_paths_with_cancel(
     paths: &[PathBuf; 4],
     platform: &str,
     cancelled: Option<&AtomicBool>,
-) -> anyhow::Result<[String; 3]> {
+) -> anyhow::Result<VerifiedDigests> {
     check_cancelled(cancelled)?;
+    let observed_at = std::time::SystemTime::now();
     let identities = image_identities(paths)?;
     let target = guest_platform(platform)?;
     let receipt_path = &paths[0];
     ensure!(
         fs::metadata(receipt_path)?.file_type().is_file()
-            && fs::metadata(receipt_path)?.len() <= 1024 * 1024,
+            && fs::metadata(receipt_path)?.len() <= MAX_RECEIPT_BYTES,
         "Browser image receipt must be a regular file of at most 1 MiB"
     );
-    let receipt: Value = serde_json::from_slice(&fs::read(receipt_path)?)?;
+    let mut receipt_bytes = Vec::new();
+    fs::File::open(receipt_path)?
+        .take(MAX_RECEIPT_BYTES + 1)
+        .read_to_end(&mut receipt_bytes)?;
+    ensure!(
+        receipt_bytes.len() as u64 <= MAX_RECEIPT_BYTES,
+        "Browser image receipt must be a regular file of at most 1 MiB"
+    );
+    let receipt_digest = hex::encode(Sha256::digest(&receipt_bytes));
+    let receipt: Value = serde_json::from_slice(&receipt_bytes)?;
     ensure!(
         receipt["schema"] == "elastos.browser.vm-rootfs-build/v1" && receipt["ok"] == true,
         "Browser image build receipt is invalid"
@@ -808,12 +921,17 @@ fn verify_payload_paths_with_cancel(
         ),
         "Browser image transport contract is incompatible"
     );
+    let digests = VerifiedDigests {
+        receipt: receipt_digest,
+        artifacts: digests.try_into().unwrap(),
+        checked_at: Arc::new(Mutex::new(observed_at)),
+    };
     ensure!(
-        image_identities(paths)? == identities,
+        set_matches_identities(paths, &identities, &digests, cancelled)?,
         "Browser image set changed during verification; retry preparation"
     );
     check_cancelled(cancelled)?;
-    Ok(digests.try_into().unwrap())
+    Ok(digests)
 }
 
 pub(super) fn verify_installed(
@@ -872,7 +990,7 @@ fn verify_installed_with_cancel(
         cancelled,
         || {
             let digests = verify_payload_with_cancel(&dest, platform, cancelled)?;
-            verify_signed_image(&dest, signed.as_ref(), &digests)?;
+            verify_signed_image(&dest, signed.as_ref(), &digests.artifacts)?;
             Ok(digests)
         },
     )?;
@@ -1122,7 +1240,7 @@ fn install_archive_reader(
     let identities = image_identities(&FILES.map(|name| bundle.join(name)))?;
     let digests = verify_payload_with_cancel(&bundle, platform, Some(cancelled))?;
     let signed = signed_image_for_home(data, info)?;
-    verify_signed_image(&bundle, signed.as_ref(), &digests)?;
+    verify_signed_image(&bundle, signed.as_ref(), &digests.artifacts)?;
     if let Some(entry) = signed.as_ref() {
         fs::write(
             bundle.join(SIGNED_IMAGE),
@@ -2184,6 +2302,14 @@ JSON
                 // file identity; receipt and sibling mutations also revoke it.
                 wait_for_later_ctime(std::slice::from_ref(path));
                 fs::write(path, fs::read(path).unwrap()).unwrap();
+                assert!(verified_seed_identity(&rootfs, platform).is_err());
+                verify_installed(data, &info, platform).unwrap();
+
+                // Atomic replacement gives identical bytes a distinct inode;
+                // receipt and sibling replacements also revoke admission.
+                let replacement = data.join("replacement");
+                fs::write(&replacement, fs::read(path).unwrap()).unwrap();
+                fs::rename(replacement, path).unwrap();
                 assert!(verified_seed_identity(&rootfs, platform).is_err());
                 verify_installed(data, &info, platform).unwrap();
             }
@@ -3589,6 +3715,126 @@ JSON
     }
 
     #[test]
+    fn browser_image_cache_rejects_receipt_mutation_during_verification() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = cache_fixture(temp.path());
+        let cache = Mutex::new(VecDeque::new());
+        let result = verify_cached_payload_in(&cache, &paths, "darwin-arm64", "legacy", || {
+            let digests = verify_payload_paths(&paths, "darwin-arm64")?;
+            let receipt = fs::read_to_string(&paths[0])?;
+            let changed = receipt.replace("linux-arm64", "linux-amd64");
+            assert_ne!(receipt, changed);
+            assert_eq!(receipt.len(), changed.len());
+            fs::write(&paths[0], changed)?;
+            Ok(digests)
+        });
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("changed during verification"));
+        assert!(cache.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn browser_image_cold_admission_keeps_staging_receipt_digest_and_check_time() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = cache_fixture(temp.path());
+        let cache = Mutex::new(VecDeque::new());
+        let digests = verify_payload_paths(&paths, "darwin-arm64").unwrap();
+        // Pin the staging observation to a racy time. Admission happens after
+        // the window, as can occur while sync_all completes a cold install.
+        *digests.checked_at.lock().unwrap() = std::time::UNIX_EPOCH;
+        let mut receipt = fs::read(&paths[0]).unwrap();
+        receipt[0] ^= 1;
+        fs::write(&paths[0], receipt).unwrap();
+        let identities = image_identities(&paths).unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
+        assert!(!set_matches_identities_at(&paths, &identities, &digests, None, later).unwrap());
+        // The cache key sees the rewritten metadata, modelling a staging to
+        // installed-path collision; only the original parsed digest can reject it.
+        assert!(
+            verify_cached_payload_in(&cache, &paths, "darwin-arm64", "legacy", || { Ok(digests) })
+                .is_err()
+        );
+        assert!(cache.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn browser_image_cache_checks_bytes_when_metadata_cannot_distinguish_a_rewrite() {
+        for index in 0..FILES.len() {
+            let temp = tempfile::tempdir().unwrap();
+            let paths = cache_fixture(temp.path());
+            let cache = Mutex::new(VecDeque::new());
+            verify_cached_payload_in(&cache, &paths, "darwin-arm64", "legacy", || {
+                verify_payload_paths(&paths, "darwin-arm64")
+            })
+            .unwrap();
+            let (digests, observed_at) = {
+                let entries = cache.lock().unwrap();
+                let digests = entries[0]
+                    .verification
+                    .result
+                    .get()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .clone();
+                // Force a racy baseline without depending on test scheduling.
+                let observed_at = std::time::UNIX_EPOCH;
+                *digests.checked_at.lock().unwrap() = observed_at;
+                (digests, observed_at)
+            };
+            let mut bytes = fs::read(&paths[index]).unwrap();
+            bytes[0] ^= 1;
+            fs::write(&paths[index], bytes).unwrap();
+            // Model a coarse-clock collision on every host: retain the admitted
+            // digest, but give the cache the exact metadata of the changed file.
+            let identities = image_identities(&paths).unwrap();
+            assert!(!set_matches_identities(&paths, &identities, &digests, None).unwrap());
+            assert_eq!(*digests.checked_at.lock().unwrap(), observed_at);
+            cache.lock().unwrap()[0].key.identities = identities;
+            assert!(verified_seed_identity_in(&cache, &paths[1], "darwin-arm64").is_err());
+            let mut verified = false;
+            assert!(
+                verify_cached_payload_in(&cache, &paths, "darwin-arm64", "legacy", || {
+                    verified = true;
+                    verify_payload_paths(&paths, "darwin-arm64")
+                })
+                .is_err()
+            );
+            assert!(
+                verified,
+                "a stale completed entry must be evicted and verified again"
+            );
+            assert!(cache.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn browser_image_cache_clears_racy_window_only_after_checking_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = cache_fixture(temp.path());
+        let observed_at = std::time::UNIX_EPOCH;
+        let identities = image_identities(&paths).unwrap();
+        let mut digests = verify_payload_paths(&paths, "darwin-arm64").unwrap();
+        *digests.checked_at.lock().unwrap() = observed_at;
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
+        // The wall clock advances without a sleep. A still-racy admission must
+        // check bytes even when the metadata has since aged past the window.
+        let original = digests.receipt.clone();
+        digests.receipt = "wrong digest".into();
+        assert!(!set_matches_identities_at(&paths, &identities, &digests, None, later).unwrap());
+        digests.receipt = original;
+        assert!(set_matches_identities_at(&paths, &identities, &digests, None, later).unwrap());
+        assert_eq!(*digests.checked_at.lock().unwrap(), later);
+        // Once a mature identity has passed its content check, wrong digests
+        // prove that steady-state reuse performs no further file hashing.
+        digests.receipt = "unused digest".into();
+        digests.artifacts = std::array::from_fn(|_| "unused digest".into());
+        assert!(set_matches_identities_at(&paths, &identities, &digests, None, later).unwrap());
+    }
+
+    #[test]
     fn browser_image_launch_identity_requires_process_admission_and_binds_link_and_target() {
         use std::os::unix::fs::symlink;
         for platform in ["darwin-arm64", "linux-arm64"] {
@@ -3604,6 +3850,16 @@ JSON
             .unwrap();
             let identity = verified_seed_identity_in(&cache, &alias, platform).unwrap();
             identity.check(&alias).unwrap();
+            let replacement = temp.path().join("replacement-link");
+            symlink(&paths[1], &replacement).unwrap();
+            fs::rename(replacement, &alias).unwrap();
+            assert!(identity
+                .check(&alias)
+                .unwrap_err()
+                .contains("changed after Runtime admission"));
+            let identity = verified_seed_identity_in(&cache, &alias, platform).unwrap();
+            identity.check(&alias).unwrap();
+
             wait_for_later_ctime(std::slice::from_ref(&alias));
             fs::remove_file(&alias).unwrap();
             symlink(&paths[1], &alias).unwrap();
