@@ -1,29 +1,112 @@
-//! Use the real managed recheck with the library's per-Home agent fixture.
-#[expect(
-    dead_code,
-    reason = "the identity check uses only the startup half of the channel"
-)]
+//! Library tests for managed startup and per-Home spend recovery.
+use crate::sources::{default_data_dir, local_session_owner};
+use elastos_runtime::{primitives, provider, session};
+use managed_tests::derive_protected_content_runtime_issuer;
+
+mod chain_config;
 mod managed;
+mod object;
+use chain_config::{
+    chain_provider_bridge_config_without_protected_network, chain_provider_protected_startup_config,
+};
 
 const LOCALHOST_UPDATE_TICK: std::time::Duration = std::time::Duration::from_secs(1);
 
 mod managed_tests {
-    use super::managed::{Endpoint, LocalRoots, ManagedStartup, PreparedStartup, VerifiedInstall};
+    use super::managed::PreparedStartup;
     use crate::agents::{self, tests as fixture};
-    use crate::managed::{Peer, Role, StartupRequest};
-    use elastos_runtime::provider::ProviderRegistry;
-    use std::fs;
+    use crate::managed::StartupRequest;
     use std::io::Write;
-    use std::num::NonZeroU64;
-    use std::os::unix::net::UnixStream;
-    use std::path::Path;
-    use std::sync::Arc;
 
-    // The library fixture ends at PreparedStartup::recheck, before helper launch.
-    macro_rules! with_localhost_helper {
+    macro_rules! cli_only {
         ($($item:item)*) => {};
     }
-    pub(super) use with_localhost_helper;
+    include!("managed_tests.rs");
+
+    // The library selects the same Chain issuer as server startup, without
+    // the rest of the control plane. Both config builders record that issuer.
+    #[cfg(feature = "product-bundle")]
+    async fn legacy_chain_home() {
+        let root = super::default_data_dir();
+        let admitted =
+            elastos_server::binaries::resolve_verified_native_provider_binary("chain-provider");
+        if admitted.ok().flatten().is_none() {
+            return;
+        }
+        let _ =
+            elastos_server::protected_content_config::ensure_default_chain_provider_config(&root);
+        let device_key = elastos_identity::load_existing_device_key(&root).unwrap();
+        let local =
+            elastos_server::protected_content_runtime::derive_protected_content_runtime_issuer(
+                &device_key,
+            )
+            .unwrap();
+        drop(device_key);
+        let issuer = elastos_server::protected_content_runtime::chain_plane_runtime_issuer(&root)
+            .unwrap_or_else(|error| {
+                tracing::warn!(
+                    error = %format!("{error:#}"),
+                    "Chain plane trusts this Home's own issuer; its custody state is unreadable"
+                );
+                local
+            });
+        let _protected = super::chain_provider_protected_startup_config(&root, &issuer);
+        let _generic = super::chain_provider_bridge_config_without_protected_network(&issuer);
+    }
+
+    // The library control uses the same local issuer and verified helper
+    // as CLI startup, without starting the rest of the control plane.
+    async fn legacy_decrypt_registry() -> anyhow::Result<Arc<ProviderRegistry>> {
+        let root = super::default_data_dir();
+        let key = elastos_identity::load_existing_device_key(&root)?;
+        let issuer = derive_protected_content_runtime_issuer(&key)?;
+        drop(key);
+        let path = root.join("bin").join(DECRYPT_HELPER);
+        crate::setup::verify_installed_component_binary(&root, DECRYPT_HELPER, &path)?;
+        let registry = Arc::new(ProviderRegistry::new());
+        crate::protected_content_runtime::register_protected_content_decrypt_provider(
+            &registry, &path, issuer,
+        )
+        .await?;
+        Ok(registry)
+    }
+
+    // Exercise Init and child lifetime with the signed stdio fixture.
+    // The binary target also runs this suite through the OS launcher.
+    pub(super) async fn launch_probe(
+        helper: &super::provider::CheckedExecutable,
+        root: &Path,
+        config: super::provider::BridgeProviderConfig,
+    ) -> anyhow::Result<Arc<super::provider::ProviderBridge>> {
+        let admitted = crate::binaries::AdmittedProvider::admit_path(
+            root,
+            "localhost-provider",
+            helper.path(),
+        )?
+        .ok_or_else(|| anyhow::anyhow!("missing fixture provider"))?;
+        assert_eq!(admitted.path(), root.join("bin/localhost-provider"));
+        Ok(Arc::new(
+            super::provider::ProviderBridge::spawn(helper, config).await?,
+        ))
+    }
+
+    // The Home control loads its own key and starts the same signed probe.
+    async fn home_spawn(root: &Path) -> Arc<ProviderRegistry> {
+        let helper = crate::binaries::resolve_verified_native_provider_binary("localhost-provider")
+            .unwrap()
+            .unwrap();
+        let key = elastos_identity::load_existing_device_key(root).unwrap();
+        let config =
+            crate::localhost_file_migration::localhost_provider_bridge_config(root, &key).unwrap();
+        drop(key);
+        let bridge = launch_probe(&helper, root, config).await.unwrap();
+        let registry = Arc::new(ProviderRegistry::new());
+        let claim = super::provider::CapsuleProvider::new(bridge);
+        crate::provider_claims::register_builtin(&registry, "localhost", Arc::new(claim))
+            .await
+            .unwrap();
+        registry
+    }
 
     pub(super) async fn restore_check() -> Option<Arc<ProviderRegistry>> {
         None
@@ -31,25 +114,10 @@ mod managed_tests {
 
     fn prepare(root: &Path) -> (PreparedStartup, UnixStream) {
         let (_, did) = elastos_identity::load_or_create_did(root).unwrap();
-        let home = Peer {
-            install: NonZeroU64::MIN,
-            generation: NonZeroU64::MIN,
-            role: Role::Home,
-        };
         let (stream, mut client) = UnixStream::pair().unwrap();
-        let startup = ManagedStartup::admit(
-            VerifiedInstall {
-                id: home.install,
-                root,
-                did: &did,
-            },
-            home.generation,
-            Role::Runtime,
-            Endpoint { peer: home, stream },
-        )
-        .unwrap();
+        let startup = admit(root, &did, stream).unwrap();
         client
-            .write_all(&serde_json::to_vec(&StartupRequest::Identity { home }).unwrap())
+            .write_all(&serde_json::to_vec(&StartupRequest::Identity { home: HOME }).unwrap())
             .unwrap();
         client.shutdown(std::net::Shutdown::Write).unwrap();
         (startup.prepare("fixture").unwrap(), client)
