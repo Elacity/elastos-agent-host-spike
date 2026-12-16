@@ -31,17 +31,29 @@ for binary in "$localhost" "$object" "$chain"; do
   fi
 done
 
+# Compile without a deadline, then bound the start. `send_raw` waits forever
+# when a helper never answers, and the CI step's 45 minute cap was the only
+# other limit. `timeout` signals the cargo process group, so a wedged test
+# cannot outlive this bound.
 log="$(mktemp)"
 set +e
 (
+  set -euo pipefail
   cd "$root/elastos"
   export ELASTOS_MUSL_HELPER_FENCE=1 ELASTOS_MUSL_LOCALHOST="$localhost"
   export ELASTOS_MUSL_OBJECT="$object" ELASTOS_MUSL_CHAIN="$chain"
-  cargo test --locked -p elastos-server --lib -- --exact --nocapture confine_helper_tests::musl_release_helpers_start_under_the_fence
+  cargo test --locked -p elastos-server --lib --no-run
+  echo "musl helper fence: bounding the start at 600s" >&2
+  timeout --kill-after=20s 600 \
+    cargo test --locked -p elastos-server --lib -- --exact --nocapture \
+    confine_helper_tests::musl_release_helpers_start_under_the_fence
 ) >"$log" 2>&1
 status=$?
 set -e
 cat "$log"
+if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
+  echo "musl helper fence: the start exceeded 600s and was killed" >&2
+fi
 if [ "$status" -ne 0 ]; then
   exit "$status"
 fi
