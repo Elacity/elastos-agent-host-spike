@@ -1,5 +1,5 @@
-//! Runtime owns a disposable installation. Only the Home end of the
-//! socket pair crosses exec. The child has its own empty Home directory.
+// Runtime owns a disposable installation. Only the Home end of the
+// socket pair crosses exec. The child has its own empty Home directory.
 use super::managed::{Endpoint, LocalRoots, ManagedStartup, VerifiedInstall};
 use elastos_server::host_lock::FileLock;
 use elastos_server::managed::{AdmittedIdentity, Peer, Role};
@@ -11,12 +11,6 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-
-// Only the binary fixture has the provider launcher and the full Home peer.
-macro_rules! with_localhost_helper {
-    ($($item:item)*) => { $($item)* };
-}
-pub(super) use with_localhost_helper;
 
 const PROBE: &str = "server_infra::managed_tests::home_identity_probe";
 const OWNER_PROBE: &str = "server_infra::managed_tests::home_owner_probe";
@@ -530,6 +524,19 @@ fn legacy_startup_still_bootstraps_its_own_root() {
     );
 }
 
+fn rollback(root: &Path) -> fs::File {
+    let controller = root.join("update-controller");
+    fs::create_dir(&controller).unwrap();
+    let lease = fs::File::create(controller.join("controller.lock")).unwrap();
+    lease.try_lock().unwrap();
+    fs::write(controller.join("active-request.json"), b"{}").unwrap();
+    assert!(elastos_server::update_controller::update_can_roll_back(
+        root
+    ));
+    lease
+}
+
+cli_only! {
 #[tokio::test]
 async fn legacy_browser_and_standalone_still_check_identity_first() {
     for setup in [
@@ -574,18 +581,6 @@ fn home_marker_probe() {
     assert_unmade(Path::new("."));
     assert!(!Path::new("identity").exists());
     fs::write("result", format!("{} {admitted}", std::process::id())).unwrap();
-}
-
-fn rollback(root: &Path) -> fs::File {
-    let controller = root.join("update-controller");
-    fs::create_dir(&controller).unwrap();
-    let lease = fs::File::create(controller.join("controller.lock")).unwrap();
-    lease.try_lock().unwrap();
-    fs::write(controller.join("active-request.json"), b"{}").unwrap();
-    assert!(elastos_server::update_controller::update_can_roll_back(
-        root
-    ));
-    lease
 }
 
 // On S03 bind marker_start to legacy_marker_start. The probe, read fault and
@@ -732,6 +727,7 @@ fn marker_case(deny: bool, gate: fn(&Path, ManagedStartup) -> bool) {
         b"{}"
     );
     drop(lease);
+}
 }
 
 #[test]
@@ -887,37 +883,12 @@ fn pending_local_write_keeps_library_reads_available_without_publishing() {
     assert!(!root.join(MARKER).try_exists().unwrap());
 }
 
-use super::provider::{CheckedExecutable, ProviderRegistry};
+use super::provider::ProviderRegistry;
 use std::sync::Arc;
 
 type Selection = (Arc<ProviderRegistry>, Option<String>);
 const CHECK_PROBE: &str = "server_infra::managed_tests::home_check_probe";
 const FIXTURE_PROVIDER: &[u8] = b"#!/bin/sh\nexit 1\n";
-
-thread_local! {
-    static ARGUMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static STOP_AFTER_COPY: std::cell::Cell<Option<tokio::sync::oneshot::Sender<Selection>>> =
-        const { std::cell::Cell::new(None) };
-}
-
-pub(super) fn observe_check_argument(_: &[u8; 32]) {
-    ARGUMENTS.set(ARGUMENTS.get() + 1);
-}
-
-pub(super) async fn observe_check_copy(
-    _: &zeroize::Zeroizing<[u8; 32]>,
-    registry: &Arc<ProviderRegistry>,
-    helper: Option<&CheckedExecutable>,
-) {
-    COPIES.set(COPIES.get() + 1);
-    if let Some(tx) = STOP_AFTER_COPY.take() {
-        let cid = helper.map(|binary| provider_digest(&fs::read(binary.path()).unwrap()));
-        assert!(tx.send((registry.clone(), cid)).is_ok());
-        // Stop at the real copy, before the task can run a tick or spawn a helper.
-        std::future::pending::<()>().await;
-    }
-}
 
 pub(super) fn provider_digest(bytes: &[u8]) -> String {
     use sha2::Digest;
@@ -950,6 +921,73 @@ fn readable_install(root: &Path) -> String {
     did
 }
 
+async fn assert_checking(root: &Path, registry: &ProviderRegistry) {
+    use elastos_server::local_apps::{local_apps_refusal, marked_local_apps_refusal};
+    let checking = crate::localhost_file_migration::LOCALHOST_FILES_CHECKING;
+    assert_eq!(local_apps_refusal(root).as_deref(), Some(checking));
+    let claim = registry.get("localhost").await.unwrap();
+    let err = claim
+        .send_raw(&serde_json::json!({"op": "roots"}))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains(&marked_local_apps_refusal(checking)),
+        "{err}"
+    );
+}
+
+use elastos_server::managed::LocalhostProfile;
+
+const RESTORE_CHECK: &str = "ELASTOS_TEST_RESTORE_HOME_CHECK";
+
+pub(super) fn profile(full: bool) -> LocalhostProfile {
+    if full {
+        LocalhostProfile::CheckedHelper
+    } else {
+        LocalhostProfile::NoHelper
+    }
+}
+
+async fn initial_check(stream: UnixStream, full: bool) -> Selection {
+    let (_, registry, cid) = Endpoint {
+        peer: RUNTIME,
+        stream,
+    }
+    .request_check(HOME, profile(full), &super::default_data_dir())
+    .await
+    .unwrap();
+    (registry, cid)
+}
+
+cli_only! {
+use super::provider::CheckedExecutable;
+
+thread_local! {
+    static ARGUMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static STOP_AFTER_COPY: std::cell::Cell<Option<tokio::sync::oneshot::Sender<Selection>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn observe_check_argument(_: &[u8; 32]) {
+    ARGUMENTS.set(ARGUMENTS.get() + 1);
+}
+
+pub(super) async fn observe_check_copy(
+    _: &zeroize::Zeroizing<[u8; 32]>,
+    registry: &Arc<ProviderRegistry>,
+    helper: Option<&CheckedExecutable>,
+) {
+    COPIES.set(COPIES.get() + 1);
+    if let Some(tx) = STOP_AFTER_COPY.take() {
+        let cid = helper.map(|binary| provider_digest(&fs::read(binary.path()).unwrap()));
+        assert!(tx.send((registry.clone(), cid)).is_ok());
+        // Stop at the real copy, before the task can run a tick or spawn a helper.
+        std::future::pending::<()>().await;
+    }
+}
+
 // Drive both inline calls on 6414c6ec4 (server_infra.rs:1732 and :1771).
 async fn legacy_check(full: bool) -> Selection {
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -972,26 +1010,6 @@ async fn legacy_check(full: bool) -> Selection {
     }
 }
 
-async fn assert_checking(root: &Path, registry: &ProviderRegistry) {
-    use elastos_server::local_apps::{local_apps_refusal, marked_local_apps_refusal};
-    let checking = crate::localhost_file_migration::LOCALHOST_FILES_CHECKING;
-    assert_eq!(local_apps_refusal(root).as_deref(), Some(checking));
-    let claim = registry.get("localhost").await.unwrap();
-    let err = claim
-        .send_raw(&serde_json::json!({"op": "roots"}))
-        .await
-        .unwrap_err();
-    assert!(
-        err.to_string()
-            .contains(&marked_local_apps_refusal(checking)),
-        "{err}"
-    );
-}
-
-use elastos_server::managed::LocalhostProfile;
-
-const RESTORE_CHECK: &str = "ELASTOS_TEST_RESTORE_HOME_CHECK";
-
 // Replace just the Home claim installation. The managed request, Runtime
 // checks, reply and observations still run for both profiles.
 pub(super) async fn restore_check() -> Option<Arc<ProviderRegistry>> {
@@ -1002,25 +1020,6 @@ pub(super) async fn restore_check() -> Option<Arc<ProviderRegistry>> {
         return Some(legacy_check(full).await.0);
     }
     None
-}
-
-pub(super) fn profile(full: bool) -> LocalhostProfile {
-    if full {
-        LocalhostProfile::CheckedHelper
-    } else {
-        LocalhostProfile::NoHelper
-    }
-}
-
-async fn initial_check(stream: UnixStream, full: bool) -> Selection {
-    let (_, registry, cid) = Endpoint {
-        peer: RUNTIME,
-        stream,
-    }
-    .request_check(HOME, profile(full), &super::default_data_dir())
-    .await
-    .unwrap();
-    (registry, cid)
 }
 
 fn serve_check(startup: ManagedStartup, full: bool, root: &Path, did: &str) {
@@ -1116,6 +1115,7 @@ fn checking_keeps_key_in_runtime() {
         "Home key (arguments, copies) for [browser, full server]"
     );
 }
+}
 
 // Hold the reply open. Home must already refuse local requests while
 // Runtime is still deciding which executable, if any, it can admit.
@@ -1196,9 +1196,6 @@ async fn checking_binds_the_profile_and_validates_only_the_selected_helper() {
         .is_none());
 }
 
-const TICK_PROBE: &str = "server_infra::managed_tests::home_tick_probe";
-const OLD_MARKER: &[u8] = b"elastos-localhost-file-v1\n";
-
 pub(super) async fn observe_tick(root: &Path, registry: &ProviderRegistry, pending: bool) -> bool {
     use crate::localhost_file_migration::LOCALHOST_FILES_PENDING_UPDATE as PENDING;
     use elastos_server::local_apps::{local_apps_refusal, marked_local_apps_refusal};
@@ -1223,6 +1220,9 @@ pub(super) async fn observe_tick(root: &Path, registry: &ProviderRegistry, pendi
     true
 }
 
+cli_only! {
+const TICK_PROBE: &str = "server_infra::managed_tests::home_tick_probe";
+const OLD_MARKER: &[u8] = b"elastos-localhost-file-v1\n";
 // Run the real first check and retry in refuse_localhost (15254ef42,
 // server_infra.rs:944–986). The waiting signal follows the pending claim.
 async fn legacy_ticks(root: &Path) -> bool {
@@ -1371,6 +1371,31 @@ async fn pending_tick_with_readable_identity_withdraws_the_refusal() {
 }
 
 #[tokio::test]
+async fn pending_tick_migrates_a_sealed_user_file_after_rollback() {
+    use crate::localhost_file_migration::localhost_file_key;
+
+    let runtime = tempfile::tempdir().unwrap();
+    let root = runtime.path();
+    let key = elastos_identity::load_or_create_device_key(root).unwrap();
+    let path = root.join("Users/message");
+    fs::create_dir(root.join("Users")).unwrap();
+    let sealed = localhost_provider::encrypt_bytes(&key, b"kept through update").unwrap();
+    fs::write(&path, &sealed).unwrap();
+    pending_case_at(root, false, false, || {
+        assert_eq!(fs::read(&path).unwrap(), sealed);
+    })
+    .await;
+    let migrated = fs::read(path).unwrap();
+    let file_key = localhost_file_key(&key).unwrap();
+    assert_eq!(
+        localhost_provider::decrypt_bytes(&file_key, &migrated).unwrap(),
+        b"kept through update"
+    );
+    assert!(localhost_provider::decrypt_bytes(&key, &migrated).is_err());
+}
+}
+
+#[tokio::test]
 async fn tick_requires_the_completed_marker_without_repairing_roots() {
     use crate::localhost_file_migration::MarkerPlan;
 
@@ -1424,30 +1449,6 @@ async fn tick_requires_the_completed_marker_without_repairing_roots() {
             .to_string()
             .contains("changed during startup"));
     }
-}
-
-#[tokio::test]
-async fn pending_tick_migrates_a_sealed_user_file_after_rollback() {
-    use crate::localhost_file_migration::localhost_file_key;
-
-    let runtime = tempfile::tempdir().unwrap();
-    let root = runtime.path();
-    let key = elastos_identity::load_or_create_device_key(root).unwrap();
-    let path = root.join("Users/message");
-    fs::create_dir(root.join("Users")).unwrap();
-    let sealed = localhost_provider::encrypt_bytes(&key, b"kept through update").unwrap();
-    fs::write(&path, &sealed).unwrap();
-    pending_case_at(root, false, false, || {
-        assert_eq!(fs::read(&path).unwrap(), sealed);
-    })
-    .await;
-    let migrated = fs::read(path).unwrap();
-    let file_key = localhost_file_key(&key).unwrap();
-    assert_eq!(
-        localhost_provider::decrypt_bytes(&file_key, &migrated).unwrap(),
-        b"kept through update"
-    );
-    assert!(localhost_provider::decrypt_bytes(&key, &migrated).is_err());
 }
 
 #[tokio::test]
@@ -1832,6 +1833,17 @@ pub(super) fn sign_probe(root: &Path, binary: &Path) {
     .unwrap();
 }
 
+cli_only! {
+pub(super) async fn launch_probe(
+    helper: &CheckedExecutable,
+    root: &Path,
+    config: super::provider::BridgeProviderConfig,
+) -> anyhow::Result<Arc<super::provider::ProviderBridge>> {
+    super::spawn_allow_listed_provider("localhost-provider", helper, root, config)
+        .await
+        .map_err(anyhow::Error::from)
+}
+
 // 89aad3d54: lc_check -> refuse_localhost::apply, server_infra.rs:917.
 // Wait for the real admission, spawn and replacement, not just the initial claim.
 async fn home_spawn(root: &Path) -> Arc<ProviderRegistry> {
@@ -1847,6 +1859,7 @@ async fn home_spawn(root: &Path) -> Arc<ProviderRegistry> {
     check.task.await.unwrap();
     assert_eq!(elastos_server::local_apps::local_apps_refusal(root), None);
     registry
+}
 }
 
 // S06 has only the Home start. The control calls it explicitly. Applying
