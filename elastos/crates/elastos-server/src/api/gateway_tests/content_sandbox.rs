@@ -208,6 +208,7 @@ async fn content_sandbox_cid_aliases_preserve_bytes_and_types() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn content_sandbox_site_files_and_admitted_bundle_preserve_provenance() {
     let dir = tempfile::tempdir().unwrap();
