@@ -12,6 +12,12 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+// Only the binary fixture has the provider launcher and the full Home peer.
+macro_rules! with_localhost_helper {
+    ($($item:item)*) => { $($item)* };
+}
+pub(super) use with_localhost_helper;
+
 const PROBE: &str = "server_infra::managed_tests::home_identity_probe";
 const OWNER_PROBE: &str = "server_infra::managed_tests::home_owner_probe";
 pub(super) const LIMIT: Duration = Duration::from_secs(10);
@@ -793,6 +799,12 @@ fn matching_marker_cannot_repair_missing_roots_or_bypass_auth() {
     }
     let (next, _home) = request_startup(root, &did);
     let prepared = next.prepare("fixture").unwrap();
+    // With prototype agents, the spend audit can create Auth during prepare.
+    // Start the second check with both Local and Auth absent.
+    let auth_dir = root.join("ElastOS/System/Auth");
+    if cfg!(feature = "prototype-agents") && auth_dir.try_exists().unwrap() {
+        fs::rename(&auth_dir, runtime.path().join("prepared-auth")).unwrap();
+    }
     fs::remove_dir(root.join("Local")).unwrap();
     assert!(prepared.serve_identity().is_err());
     assert!(!root.join("Local").try_exists().unwrap());
@@ -1266,8 +1278,11 @@ async fn home_tick_probe() {
 
 async fn pending_case(legacy: bool, remove: bool) {
     let runtime = tempfile::tempdir().unwrap();
+    pending_case_at(runtime.path(), legacy, remove, || {}).await;
+}
+
+async fn pending_case_at(root: &Path, legacy: bool, remove: bool, while_pending: impl FnOnce()) {
     let home = tempfile::tempdir().unwrap();
-    let root = runtime.path();
     let (_, did) = elastos_identity::load_or_create_did(root).unwrap();
     let marker = root.join(MARKER);
     let key = root.join("identity/device.key");
@@ -1302,6 +1317,7 @@ async fn pending_case(legacy: bool, remove: bool) {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert_eq!(fs::read(&marker).unwrap(), OLD_MARKER);
+    while_pending();
     assert_eq!(elastos_identity::load_existing_did(root).unwrap().1, did);
     assert!(!credentials.try_exists().unwrap());
     if remove {
@@ -1352,6 +1368,161 @@ async fn pending_tick_cannot_rekey() {
 #[tokio::test]
 async fn pending_tick_with_readable_identity_withdraws_the_refusal() {
     pending_case(false, false).await;
+}
+
+#[tokio::test]
+async fn tick_requires_the_completed_marker_without_repairing_roots() {
+    use crate::localhost_file_migration::MarkerPlan;
+
+    for existing in [false, true] {
+        let runtime = tempfile::tempdir().unwrap();
+        let root = runtime.path();
+        let (_, did) = elastos_identity::load_or_create_did(root).unwrap();
+        if existing {
+            let (startup, _peer) = request_startup(root, &did);
+            drop(startup.prepare("fixture").unwrap());
+        }
+        let home = tempfile::tempdir().unwrap();
+        let (stream, peer) = UnixStream::pair().unwrap();
+        let startup = admit(root, &did, stream).unwrap();
+        let client = Endpoint {
+            peer: RUNTIME,
+            stream: peer,
+        };
+        let (check, reply) = tokio::join!(
+            startup.start_check("fixture", profile(false)),
+            client.request_check(HOME, profile(false), home.path())
+        );
+        reply.unwrap();
+        let check = check.unwrap();
+        assert!(matches!(
+            (existing, &check.roots),
+            (false, LocalRoots::Ready(MarkerPlan::Write))
+                | (true, LocalRoots::Ready(MarkerPlan::Keep))
+        ));
+        let marker = root.join(MARKER);
+        let local = root.join("Local");
+        let auth = root.join("ElastOS/System/Auth");
+        if auth.try_exists().unwrap() {
+            fs::rename(&auth, root.join("saved-auth")).unwrap();
+        }
+        fs::remove_file(&marker).unwrap();
+        fs::remove_dir(&local).unwrap();
+        let (stream, _events) = UnixStream::pair().unwrap();
+        let result = tokio::time::timeout(LIMIT, check.run_ticks(Endpoint { peer: HOME, stream }))
+            .await
+            .unwrap();
+        assert!(
+            !marker.try_exists().unwrap(),
+            "tick replaced a completed marker"
+        );
+        assert!(!local.try_exists().unwrap());
+        assert!(!auth.try_exists().unwrap());
+        assert!(result
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("changed during startup"));
+    }
+}
+
+#[tokio::test]
+async fn pending_tick_migrates_a_sealed_user_file_after_rollback() {
+    use crate::localhost_file_migration::localhost_file_key;
+
+    let runtime = tempfile::tempdir().unwrap();
+    let root = runtime.path();
+    let key = elastos_identity::load_or_create_device_key(root).unwrap();
+    let path = root.join("Users/message");
+    fs::create_dir(root.join("Users")).unwrap();
+    let sealed = localhost_provider::encrypt_bytes(&key, b"kept through update").unwrap();
+    fs::write(&path, &sealed).unwrap();
+    pending_case_at(root, false, false, || {
+        assert_eq!(fs::read(&path).unwrap(), sealed);
+    })
+    .await;
+    let migrated = fs::read(path).unwrap();
+    let file_key = localhost_file_key(&key).unwrap();
+    assert_eq!(
+        localhost_provider::decrypt_bytes(&file_key, &migrated).unwrap(),
+        b"kept through update"
+    );
+    assert!(localhost_provider::decrypt_bytes(&key, &migrated).is_err());
+}
+
+#[tokio::test]
+async fn pending_root_failure_leaves_the_next_start_free_to_finish() {
+    check_pending_root_failure(false).await;
+}
+
+#[tokio::test]
+async fn closed_home_socket_preserves_the_root_failure() {
+    check_pending_root_failure(true).await;
+}
+
+async fn check_pending_root_failure(close_home: bool) {
+    use crate::localhost_file_migration as migration;
+
+    let runtime = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let root = runtime.path();
+    let (_, did) = elastos_identity::load_or_create_did(root).unwrap();
+    let marker = root.join(MARKER);
+    let foreign = migration::localhost_marker_record(&[7; 32]);
+    fs::write(&marker, &foreign).unwrap();
+    let lease = rollback(root);
+
+    let start = || async {
+        let (stream, peer) = UnixStream::pair().unwrap();
+        let startup = admit(root, &did, stream).unwrap();
+        let client = Endpoint {
+            peer: RUNTIME,
+            stream: peer,
+        };
+        let (check, reply) = tokio::join!(
+            startup.start_check("fixture", profile(false)),
+            client.request_check(HOME, profile(false), home.path())
+        );
+        reply.unwrap();
+        check.unwrap()
+    };
+    let check = start().await;
+    assert!(matches!(check.roots, LocalRoots::Deferred));
+    assert_eq!(fs::read(&marker).unwrap(), foreign);
+    // Public comes after Local and before Users in ensure_file_backed_roots.
+    fs::write(root.join("Public"), b"kept").unwrap();
+    drop(lease);
+    let (stream, peer) = UnixStream::pair().unwrap();
+    if close_home {
+        drop(peer);
+    }
+    let result = tokio::time::timeout(LIMIT, check.run_ticks(Endpoint { peer: HOME, stream }))
+        .await
+        .unwrap();
+    let err = result.err().unwrap();
+    assert!(
+        err.to_string().contains("cannot prepare local app folders"),
+        "{err}"
+    );
+    assert!(root.join("Local").is_dir());
+    assert!(!root.join("Users").try_exists().unwrap());
+    assert!(!marker.try_exists().unwrap());
+    assert_eq!(fs::read(root.join("Public")).unwrap(), b"kept");
+
+    fs::remove_file(root.join("Public")).unwrap();
+    let check = start().await;
+    assert!(matches!(check.roots, LocalRoots::Ready(_)));
+    let (stream, _peer) = UnixStream::pair().unwrap();
+    tokio::time::timeout(LIMIT, check.run_ticks(Endpoint { peer: HOME, stream }))
+        .await
+        .unwrap()
+        .unwrap();
+    let key = elastos_identity::load_existing_device_key(root).unwrap();
+    assert_eq!(
+        fs::read(&marker).unwrap(),
+        migration::localhost_marker_record(&migration::localhost_file_key(&key).unwrap())
+    );
+    assert!(root.join("Users").is_dir());
 }
 
 #[tokio::test]
@@ -1520,15 +1691,38 @@ const VERIFY_FAILED: &str = "Runtime could not verify local app files. Restore t
 
 const START_PROBE: &str = "server_infra::managed_tests::home_start_probe";
 
-// Like the full-server fence fixture, sign a native stdio helper. The child
-// itself records its parent and reads the original file after Init.
+// Like the full-server fence fixture, sign a native stdio helper. Record
+// ownership during Init and read the original file after Init.
 pub(super) fn start_install(root: &Path) -> String {
     let did = readable_install(root);
     let binary = root.join("bin/localhost-provider");
     let source = root.join("probe.rs");
-    fs::write(&source, r#"
+    fs::write(
+        &source,
+        r#"
 use std::{fs, io::{self, BufRead, Write}};
-extern "C" { fn getppid() -> i32; }
+#[cfg(not(target_os = "linux"))]
+fn record_spawn(mut log: fs::File) {
+    extern "C" { fn getppid() -> i32; }
+    writeln!(log, "{} {}", std::process::id(), unsafe { getppid() }).unwrap();
+}
+#[cfg(target_os = "linux")]
+fn record_spawn(mut log: fs::File) {
+    // Localhost has readlink but neither getpid nor getppid. Keep the helper
+    // alive until the test appends the kernel's PPid to the same file.
+    extern "C" { fn poll(fds: *mut std::ffi::c_void, count: usize, timeout: i32) -> i32; }
+    let pid = fs::read_link("/proc/self").unwrap();
+    let pid = pid.to_str().unwrap().parse::<u32>().unwrap();
+    let line = format!("{pid}\n");
+    log.write_all(line.as_bytes()).unwrap();
+    for _ in 0..2000 {
+        if log.metadata().unwrap().len() > line.len() as u64 {
+            return;
+        }
+        unsafe { poll(std::ptr::null_mut(), 0, 5); }
+    }
+    panic!("missing parent observation");
+}
 fn main() {
     let mut lines = io::stdin().lock().lines().map(Result::unwrap);
     let init = lines.next().unwrap();
@@ -1537,8 +1731,8 @@ fn main() {
     assert_eq!(key.len(), 64);
     let root = init.split("\"base_path\":\"").nth(1).unwrap().split('"').next().unwrap();
     let public = std::path::Path::new(root).join("Public");
-    let mut log = fs::OpenOptions::new().create(true).append(true).open(public.join("spawn")).unwrap();
-    writeln!(log, "{} {}", std::process::id(), unsafe { getppid() }).unwrap();
+    let log = fs::OpenOptions::new().create(true).append(true).open(public.join("spawn")).unwrap();
+    record_spawn(log);
     println!("{{\"status\":\"ok\"}}");
     for line in lines {
         if line.contains("\"op\":\"shutdown\"") {
@@ -1550,7 +1744,9 @@ fn main() {
         println!("{{\"status\":\"ok\",\"data\":{{\"content\":{:?}}}}}", bytes);
     }
 }
-"#).unwrap();
+"#,
+    )
+    .unwrap();
     assert!(Command::new("rustc")
         .arg(source)
         .arg("-o")
@@ -1842,6 +2038,32 @@ enum StartCase {
     Disconnect,
 }
 
+#[cfg(target_os = "linux")]
+async fn record_parent(root: &Path) {
+    use std::io::Write;
+
+    let path = root.join("Public/spawn");
+    let pid = loop {
+        match fs::read_to_string(&path) {
+            Ok(line) if line.ends_with('\n') => break line.trim().parse::<u32>().unwrap(),
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => panic!("read helper PID: {err}"),
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    let parent = status
+        .lines()
+        .find_map(|line| line.strip_prefix("PPid:"))
+        .unwrap()
+        .trim()
+        .parse::<u32>()
+        .unwrap();
+    let mut log = fs::OpenOptions::new().append(true).open(path).unwrap();
+    writeln!(log, "{parent}").unwrap();
+}
+
 async fn start_case(case: StartCase) {
     let control = case == StartCase::Control;
     let runtime = tempfile::tempdir().unwrap();
@@ -1885,16 +2107,19 @@ async fn start_case(case: StartCase) {
             assert!(!root.join("Public/spawn").exists());
             drop(lease);
         }
+        #[cfg(target_os = "linux")]
+        record_parent(&root).await;
     };
-    let result = tokio::time::timeout(LIMIT, async {
+    let start = async {
         if control {
             LegacyStart::start_full(channel, startup).await
         } else {
-            tokio::join!(channel.start_full(startup), release).0
+            channel.start_full(startup).await
         }
-    })
-    .await
-    .unwrap();
+    };
+    let (result, ()) = tokio::time::timeout(LIMIT, async { tokio::join!(start, release) })
+        .await
+        .unwrap();
     wait_child(child);
     assert_eq!(
         result.is_err(),
