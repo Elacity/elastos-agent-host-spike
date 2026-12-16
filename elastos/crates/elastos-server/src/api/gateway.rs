@@ -853,7 +853,12 @@ fn apply_capsule_cors_headers(headers: &mut HeaderMap, origin: &HeaderValue) {
     );
 }
 
-fn gateway_router_with_api_url(state: GatewayState, gateway_api_url: String) -> Router {
+fn gateway_router_with_api_url(mut state: GatewayState, gateway_api_url: String) -> Router {
+    // Identity opens the Home root without following links. Resolve a linked
+    // root once for admission and all handlers, leaving Auth checks in place.
+    if state.data_dir.is_symlink() {
+        state.data_dir = crate::auth_state_files::home_key(&state.data_dir);
+    }
     let frontdoor = gateway_frontdoor::GatewayFrontDoor::load(&state.data_dir, &gateway_api_url)
         .unwrap_or_default();
     let admission_state = state.clone();
@@ -1463,6 +1468,16 @@ fn gateway_router_with_api_url(state: GatewayState, gateway_api_url: String) -> 
         .route("/api/apps/home/summary", get(home_summary))
         .route("/api/apps/home/frame", get(home_v2_frame))
         .route("/api/apps/home/press", post(home_v2_press))
+        .route(
+            "/api/apps/home/frame/change",
+            post(home_v2_frame_change).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/api/apps/home/frame/submit",
+            post(home_v2_frame_submit).layer(axum::extract::DefaultBodyLimit::max(
+                crate::api::routes::FRAME_SUBMIT_BODY_LIMIT,
+            )),
+        )
         .route(
             "/api/apps/home/frame/press",
             post(home_v2_frame_press).layer(axum::extract::DefaultBodyLimit::max(4096)),

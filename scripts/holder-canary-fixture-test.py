@@ -674,6 +674,10 @@ class HolderFixtureTests(unittest.TestCase):
             self.assertEqual(json.loads((data / "ElastOS/SystemServices/Publisher/release.json").read_bytes())["payload"]["capsule_records"], [])
             self.assertFalse((data / ".ci-publisher.key").exists())
             publisher = data / "ElastOS/SystemServices/Publisher"
+            for path in (publisher.parent.parent, publisher.parent, publisher):
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o700, path.name)
+            for path in (publisher / "release.json", publisher / "release-head.json"):
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600, path.name)
             release_bytes = (publisher / "release.json").read_bytes()
             head_bytes = (publisher / "release-head.json").read_bytes()
             release = json.loads(release_bytes)

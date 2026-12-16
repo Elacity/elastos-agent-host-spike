@@ -559,7 +559,7 @@ fn rows() -> Vec<Row> {
             "start",
             "command",
             "host process",
-            "none",
+            "checksum",
             "P2-8",
             1,
         ),
@@ -568,7 +568,7 @@ fn rows() -> Vec<Row> {
             "start",
             "spawn()",
             "host process",
-            "none",
+            "checksum",
             "P2-8",
             1,
         ),
@@ -1160,7 +1160,7 @@ fn rows() -> Vec<Row> {
         ),
         row(
             "elastos-server/src/main.rs",
-            "run",
+            "run_cli",
             "release install",
             "release executable",
             "CID+DID",
@@ -1479,6 +1479,11 @@ fn native_provider_spawn_routes_keep_the_checked_executable() {
             "elastos-runtime/src/provider/os_entry.rs",
             "start_path_allow",
             "failure_record::with_launch_fd(verified.fd(), ||",
+        ),
+        (
+            "elastos-runtime/src/provider/os_entry.rs",
+            "worker_launcher",
+            "failure_record::with_launch_fd(request.verified.fd(), ||",
         ),
         (
             "elastos-runtime/src/provider/os_entry.rs",
