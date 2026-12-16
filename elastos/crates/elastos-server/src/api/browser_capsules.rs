@@ -1115,6 +1115,7 @@ mod tests {
         assert!(!if_none_match_contains(&headers, &second));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn versioned_static_assets_revalidate_by_etag() {
         let data_dir = tempfile::tempdir().unwrap();
@@ -1185,6 +1186,7 @@ mod tests {
     /// document is served by the viewer branch, not the generic app path
     /// above, so it needs `blob:` in its own `media-src` or the browser
     /// refuses the load and the Player shows "Playback failed.".
+    #[cfg(unix)]
     #[tokio::test]
     async fn player_document_lets_media_play_from_blob_urls() {
         let data_dir = tempfile::tempdir().unwrap();
@@ -1216,6 +1218,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn cached_svg_documents_keep_the_opaque_script_policy_on_revalidation() {
         let data_dir = tempfile::tempdir().unwrap();
@@ -1281,6 +1284,7 @@ mod tests {
         assert!(capsule.root.ends_with("capsules/test-home/browser"));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn home_document_sends_referrer_only_to_its_own_origin() {
         let data_dir = tempfile::tempdir().unwrap();
@@ -1667,6 +1671,7 @@ mod tests {
     /// `GET /apps/{name}/` for a capsule whose manifest pins a requirement:
     /// no route and no bytes, for a data capsule and for a wasm capsule's
     /// browser files. Each is served before the pin is added (the control).
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_pinned_manifest_gets_no_browser_route_and_no_bytes() {
         let data_dir = tempfile::tempdir().unwrap();
@@ -1700,6 +1705,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn browser_capsule_documents_allow_isolated_home_embedding() {
         let data_dir = tempfile::tempdir().unwrap();

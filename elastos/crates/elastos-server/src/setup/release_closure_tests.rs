@@ -1734,6 +1734,127 @@ async fn installed_launch_after_v2_cutover_accepts_a_symlinked_data_parent() {
         .expect("launch must find the same restart archives through a symlinked parent");
 }
 
+#[tokio::test]
+async fn managed_runtime_admits_documents_after_v2_cutover() {
+    use crate::release_closure::RestartArchives;
+    const CHILD_DATA: &str = "ELASTOS_TEST_CUTOVER_RUNTIME_DATA";
+    if let Some(data) = std::env::var_os(CHILD_DATA) {
+        let data = PathBuf::from(data);
+        let folder = data.join("capsules/documents");
+        verify_installed_release_capsule(&data, "documents", &folder)
+            .expect("the managed Runtime must admit Documents without restarting Home");
+        fs::write(folder.join("documents.component.wasm"), b"changed").unwrap();
+        assert!(verify_installed_release_capsule(&data, "documents", &folder).is_err());
+        println!("Documents admitted and changed folder refused");
+        return;
+    }
+
+    let manifest = serde_json::from_slice(include_bytes!(
+        "../../../../../capsules/documents/capsule.json"
+    ))
+    .unwrap();
+    let documents = pack_manifest(&manifest, &[("documents.component.wasm", b"fixture")]);
+    let (home, admission, served) = signed_closure_fixture(
+        &[("documents".into(), documents.clone())],
+        &[],
+        &["documents"],
+    );
+    install_row(&home, &admission, "documents", &documents, true).await;
+    let cache = home.data.join("capsules/.archives");
+    fs::remove_dir_all(&cache).unwrap();
+    let writer = crate::install_transaction::InstallationGuard::acquire(&home.data).unwrap();
+    let _archives = transport::FILES
+        .scope(served, RestartArchives::prepare(&home.data))
+        .await
+        .unwrap();
+    verify_installed_launch_closure(&home.data, "documents")
+        .await
+        .unwrap();
+    assert!(RestartArchives::publish_for_runtime(&home.data)
+        .await
+        .is_err());
+    assert!(!cache.exists());
+    drop(writer);
+
+    RestartArchives::publish_for_runtime(&home.data)
+        .await
+        .unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            std::thread::current().name().unwrap(),
+            "--nocapture",
+        ])
+        .env(CHILD_DATA, &home.data)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("Documents admitted and changed folder refused"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[tokio::test]
+async fn restart_archives_require_a_clear_journal_and_signed_bytes() {
+    use crate::release_closure::{archive_path, restart_copy, RestartArchives};
+    use std::os::unix::fs::FileExt as _;
+    let (home, admission, served) = installed_without_archives().await;
+    let _archives = transport::FILES
+        .scope(served, RestartArchives::prepare(&home.data))
+        .await
+        .unwrap();
+    let journal = crate::install_transaction::InstallTransaction::pending_recovery_path(
+        &home.data.join("runtime"),
+    )
+    .unwrap();
+    fs::write(&journal, b"pending").unwrap();
+    let error = RestartArchives::publish_for_runtime(&home.data)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("requires recovery"),
+        "{error:#}"
+    );
+    let cache = home.data.join("capsules/.archives");
+    assert!(!cache.exists());
+    fs::remove_file(journal).unwrap();
+
+    let outside = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(outside.path(), &cache).unwrap();
+    assert!(RestartArchives::publish_for_runtime(&home.data)
+        .await
+        .is_err());
+    assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+    fs::remove_file(&cache).unwrap();
+
+    let pins = admission.pins.as_ref().unwrap();
+    let path = archive_path(&home.data, &pins.resolve("dep", false).unwrap()).unwrap();
+    let copy = restart_copy(&path).unwrap();
+    let mut first = [0];
+    copy.read_exact_at(&mut first, 0).unwrap();
+    copy.write_all_at(&[first[0] ^ 1], 0).unwrap();
+    let error = RestartArchives::publish_for_runtime(&home.data)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("Checksum mismatch"),
+        "{error:#}"
+    );
+    assert!(!path.exists());
+    copy.write_all_at(&first, 0).unwrap();
+    RestartArchives::publish_for_runtime(&home.data)
+        .await
+        .unwrap();
+    for name in ["root", "dep"] {
+        let row = pins.resolve(name, false).unwrap();
+        let path = archive_path(&home.data, &row).unwrap();
+        assert!(restart_copy(&path).is_none());
+        verify_release_bytes(name, &fs::read(path).unwrap(), row.info()).unwrap();
+    }
+}
+
 /// The published controller holds the writer through the first Home GET.
 /// Its candidate inherits signed folders and receipts, but no archive cache.
 #[tokio::test]

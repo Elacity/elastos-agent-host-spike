@@ -2866,6 +2866,7 @@ mod tests {
     /// launch and nothing is started or written for one. (There is no
     /// control here: the same capsule without the pin would start a real
     /// Runtime from this test.)
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_pinned_manifest_gets_no_runtime_launch_from_home() {
         use crate::runtime::tests::{write_fixture_capsule, PINNED_MANIFEST};
@@ -2979,6 +2980,7 @@ mod tests {
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn native_shell_metadata_refuses_generic_home_launch_before_runtime_start() {
         let directory = tempfile::tempdir().unwrap();

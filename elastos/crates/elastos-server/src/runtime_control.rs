@@ -1327,6 +1327,9 @@ async fn ensure_managed_runtime(
         }
     };
 
+    // A separate Runtime can only read the shared archive cache. Finish
+    // the gateway's cutover under the start lock before reuse or spawn.
+    crate::release_closure::RestartArchives::publish_for_runtime(data_dir).await?;
     let (_home_launch_signing_key, home_launch_signer_did) =
         elastos_identity::load_or_create_did(data_dir)?;
     let policy = serde_json::json!({

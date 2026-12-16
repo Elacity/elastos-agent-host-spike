@@ -3682,6 +3682,7 @@ async fn test_home_entry_redirects_preserve_bookmarks_and_capsule_roots() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn test_home_entry_preserves_capsule_bytes_and_security_headers() {
     let dir = tempfile::tempdir().unwrap();

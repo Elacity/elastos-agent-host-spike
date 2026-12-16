@@ -9,12 +9,22 @@ use std::path::{Path, PathBuf};
 
 // The published updater freezes the entire capsules tree until after its
 // first GET /home/. It installs the folders but does not keep the archives.
-// Only the gateway serving that restart can use these private copies. Normal
-// setup and repair still own the permanent cache and all folder writes.
+// The gateway serves the first request from private copies. Once the writer
+// is free it can publish the archives for Runtime without replacing folders.
 #[cfg(unix)]
-static RESTART_ARCHIVES: std::sync::Mutex<
-    std::collections::BTreeMap<PathBuf, std::sync::Arc<std::fs::File>>,
-> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+struct RestartCopy {
+    name: String,
+    file: std::sync::Arc<std::fs::File>,
+}
+
+#[cfg(unix)]
+type RestartCopies = std::collections::BTreeMap<PathBuf, RestartCopy>;
+
+#[cfg(unix)]
+fn restart_archives() -> std::sync::MutexGuard<'static, RestartCopies> {
+    static ARCHIVES: std::sync::Mutex<RestartCopies> = std::sync::Mutex::new(RestartCopies::new());
+    ARCHIVES.lock().unwrap_or_else(|err| err.into_inner())
+}
 
 #[cfg(unix)]
 pub(crate) struct RestartArchives {
@@ -24,9 +34,7 @@ pub(crate) struct RestartArchives {
 #[cfg(unix)]
 impl Drop for RestartArchives {
     fn drop(&mut self) {
-        let mut active = RESTART_ARCHIVES
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
+        let mut active = restart_archives();
         for path in &self.paths {
             active.remove(path);
         }
@@ -46,7 +54,7 @@ impl RestartArchives {
             "invalid capsule root"
         );
         use std::io::Write as _;
-        let mut copies = std::collections::BTreeMap::new();
+        let mut copies = RestartCopies::new();
         for entry in std::fs::read_dir(capsules)? {
             let entry = entry?;
             if !entry.file_type()?.is_dir() {
@@ -74,11 +82,15 @@ impl RestartArchives {
             // the candidate before it becomes ready.
             let mut copy = tempfile::tempfile_in(&data)?;
             copy.write_all(&bytes)?;
-            copies.insert(path, std::sync::Arc::new(copy));
+            copies.insert(
+                path,
+                RestartCopy {
+                    name: row.name().to_owned(),
+                    file: std::sync::Arc::new(copy),
+                },
+            );
         }
-        let mut active = RESTART_ARCHIVES
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
+        let mut active = restart_archives();
         anyhow::ensure!(
             copies.keys().all(|path| !active.contains_key(path)),
             "Home already has a restart archive owner"
@@ -87,15 +99,77 @@ impl RestartArchives {
         active.extend(copies);
         Ok(Self { paths })
     }
+
+    pub(crate) async fn publish_for_runtime(data: &Path) -> anyhow::Result<()> {
+        if restart_archives().is_empty() {
+            return Ok(());
+        }
+        let data = data.to_owned();
+        tokio::task::spawn_blocking(move || Self::publish(&std::fs::canonicalize(data)?)).await?
+    }
+
+    fn publish(data: &Path) -> anyhow::Result<()> {
+        use anyhow::Context as _;
+        let capsules = data.join("capsules");
+        let cache = capsules.join(".archives");
+        let pending: Vec<_> = restart_archives()
+            .iter()
+            .filter(|(path, _)| path.parent() == Some(&cache))
+            .map(|(path, copy)| (path.clone(), copy.name.clone()))
+            .collect();
+        if pending.is_empty() {
+            return Ok(());
+        }
+
+        // Runtime admission holds the installation writer and refuses a
+        // pending journal. Resolve each copy against the now committed release.
+        let release = crate::setup::admit_installed_components(
+            data,
+            crate::setup::FirstPartyCarrierContext::Runtime,
+        )?
+        .context("Home restart requires a signed release")?;
+        let pins = release
+            .admission
+            .pins
+            .as_ref()
+            .context("missing signed capsule records")?;
+        anyhow::ensure!(
+            std::fs::symlink_metadata(&capsules)?.is_dir(),
+            "invalid capsule root"
+        );
+        match std::fs::create_dir(&cache) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                anyhow::ensure!(
+                    std::fs::symlink_metadata(&cache)?.is_dir(),
+                    "invalid archive directory"
+                );
+            }
+            Err(err) => return Err(err.into()),
+        }
+        let session = Session::new(data, None);
+        for (path, name) in pending {
+            let row = pins.resolve(&name, false)?;
+            anyhow::ensure!(
+                archive_path(data, &row)? == path,
+                "restart archive changed for {name}"
+            );
+            // The read checks the signed size and digest, including for an
+            // archive another writer already supplied. Never repair folders here.
+            let bytes = futures_lite::future::block_on(session.read_archive(&row))?;
+            if matches!(archive_node(&path)?, ArchiveNode::Absent) {
+                crate::setup::require_component_space(&cache, &bytes, false)?;
+                crate::setup::atomic_write_file(&path, &bytes)?;
+            }
+            restart_archives().remove(&path);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(unix)]
 pub(crate) fn restart_copy(path: &Path) -> Option<std::sync::Arc<std::fs::File>> {
-    RESTART_ARCHIVES
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .get(path)
-        .cloned()
+    restart_archives().get(path).map(|copy| copy.file.clone())
 }
 
 pub(crate) struct Session<'a> {

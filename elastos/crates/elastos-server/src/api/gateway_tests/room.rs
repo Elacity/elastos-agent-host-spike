@@ -285,6 +285,7 @@ impl Provider for FixedTicketProvider {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn test_room_service_assets_serve() {
     let dir = tempfile::tempdir().unwrap();
