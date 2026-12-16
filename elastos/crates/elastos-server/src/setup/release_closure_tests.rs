@@ -1715,6 +1715,25 @@ async fn installed_without_archives() -> (
     (home, admission, served)
 }
 
+#[tokio::test]
+async fn installed_launch_after_v2_cutover_accepts_a_symlinked_data_parent() {
+    let (home, _, served) = installed_without_archives().await;
+    let alias = tempfile::tempdir().unwrap();
+    let parent = alias.path().join("linked");
+    std::os::unix::fs::symlink(home.data.parent().unwrap(), &parent).unwrap();
+    let data = parent.join(home.data.file_name().unwrap());
+    let _archives = transport::FILES
+        .scope(
+            served,
+            crate::release_closure::RestartArchives::prepare(&data),
+        )
+        .await
+        .unwrap();
+    verify_installed_launch_closure(&data, "root")
+        .await
+        .expect("launch must find the same restart archives through a symlinked parent");
+}
+
 /// The published controller holds the writer through the first Home GET.
 /// Its candidate inherits signed folders and receipts, but no archive cache.
 #[tokio::test]
@@ -1757,9 +1776,11 @@ async fn browser_admission_after_v2_cutover_preserves_installed_folders() {
         .await
         .is_err());
     fs::write(dep.join("payload.bin"), b"dep").unwrap();
-    assert!(admit_browser_capsule_folder(&home.data, "root")
+    wait_until_browser_stamps_are_stable(&home.data);
+    let admitted = admit_browser_capsule_folder(&home.data, "root")
         .await
-        .is_ok());
+        .unwrap();
+    assert!(admitted.snapshot.admits_cache_reuse());
     drop(archives);
     assert!(admit_browser_capsule_folder(&home.data, "root")
         .await
