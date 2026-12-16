@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use tokio::sync::RwLock;
 
 use crate::bundle_admission::{self, AcceptedSignature, BundleKind, BundleRefusal};
+use crate::bundle_revocation::load_revocations;
 use crate::model_budget::{AgentKey, ModelBudget};
 use crate::resource_bridge::{BridgePrincipal, LaunchContent};
 use elastos_bundle_identity::{checked_bundle_within, Budget, CheckedBundle, LabCid};
@@ -2322,7 +2323,6 @@ mod verified_bundle {
 
     use elastos_bundle_identity::{CheckedBundle, LabCid};
     use elastos_common::CapsuleManifest;
-    use elastos_runtime::signature::SignatureVerifier;
 
     use crate::bundle_admission::{
         self, AcceptedSignature, AdmittedBundle, BundleKind, BundleRefusal,
@@ -2346,7 +2346,7 @@ mod verified_bundle {
             bundle: &CheckedBundle,
             asked: &LabCid,
             signature: &Path,
-            trust: &SignatureVerifier,
+            (trust, revocations): bundle_admission::BundleTrust<'_>,
         ) -> std::result::Result<(Self, AcceptedSignature), BundleRefusal> {
             if bundle.cid() != *asked {
                 return Err(BundleRefusal::CidMismatch {
@@ -2355,6 +2355,7 @@ mod verified_bundle {
                 });
             }
             let accepted = bundle_admission::check_bundle_signature(signature, asked, trust)?;
+            bundle_admission::check_bundle_not_revoked(revocations, asked, &accepted.signer_did)?;
             let admitted = bundle_admission::admit_bundle_manifest(bundle)?;
             if admitted.kind == BundleKind::Program {
                 crate::component::validate_component_imports_for_manifest(
@@ -2975,6 +2976,19 @@ impl Runtime {
         self.trust_now().await
     }
 
+    pub(crate) fn revocation_trust_dir(
+        &self,
+        data: Option<&Path>,
+    ) -> std::result::Result<PathBuf, BundleRefusal> {
+        let reload = self.trust_reload.read().unwrap_or_else(|e| e.into_inner());
+        reload
+            .as_ref()
+            .map(|r| r.trust_dir.as_path())
+            .or(data)
+            .map(shared_home_bundle_and_trust_dir)
+            .ok_or_else(|| BundleRefusal::Store("Home trust directory unavailable".into()))
+    }
+
     /// Check a bundle's signature file against the keys this Home trusts:
     /// the same verifier, with the same keys, as every other admission here.
     pub async fn check_bundle_signature(
@@ -2983,7 +2997,10 @@ impl Runtime {
         cid: &LabCid,
     ) -> std::result::Result<AcceptedSignature, BundleRefusal> {
         let verifier = self.trust_now().await;
-        bundle_admission::check_bundle_signature(file, cid, &verifier)
+        let accepted = bundle_admission::check_bundle_signature(file, cid, &verifier)?;
+        let set = load_revocations(&self.revocation_trust_dir(None)?)?;
+        bundle_admission::check_bundle_not_revoked(&set, cid, &accepted.signer_did)?;
+        Ok(accepted)
     }
 
     /// Verify the root and its pinned dependencies with the same trusted keys.
@@ -3000,9 +3017,12 @@ impl Runtime {
     > {
         let trust = self.trust_now().await;
         let accepted = bundle_admission::check_bundle_signature(signature, &bundle.cid(), &trust)?;
+        let set = load_revocations(&self.revocation_trust_dir(Some(store))?)?;
+        bundle_admission::check_bundle_not_revoked(&set, bundle.cid(), &accepted.signer_did)?;
         let provider = bundle_admission::admit_staged_provider(bundle)?;
         bundle_admission::admit_module_record(bundle, &accepted.signer_did)?;
-        bundle_admission::close_staged_bundle(bundle, report, &trust, budget, store).await?;
+        bundle_admission::close_staged_bundle(bundle, report, (&trust, &set), budget, store)
+            .await?;
         Ok((accepted, provider))
     }
 
@@ -4898,6 +4918,10 @@ impl Runtime {
             cid,
             &verifier,
         )
+        .and_then(|accepted| {
+            let set = load_revocations(&self.revocation_trust_dir(Some(data_dir))?)?;
+            bundle_admission::check_bundle_not_revoked(&set, cid, &accepted.signer_did)
+        })
         .is_ok()
     }
 
@@ -5004,8 +5028,10 @@ impl Runtime {
         // already-running residents of a revoked publisher is the tracked KT3
         // follow-up.
         let trust = self.trust_now().await;
+        let revocations = load_revocations(&self.revocation_trust_dir(Some(data_dir))?)?;
+        let view = (&*trust, &revocations);
         let (mut admitted, accepted): (VerifiedBundle, AcceptedSignature) =
-            self.admit_closure_member(data_dir, &asked, &trust, &mut left, &mut after_walk)?;
+            self.admit_closure_member(data_dir, &asked, view, &mut left, &mut after_walk)?;
         // What may sit below the bundle asked for follows from what it is. A
         // program pins programs. Content pins exactly one bundle, its
         // viewer, which must be a page. A page is reached through the
@@ -5058,9 +5084,8 @@ impl Runtime {
             let pinned = pin
                 .parse::<LabCid>()
                 .map_err(|_| BundleRefusal::CidFormInvalid(pin.to_string()))?;
-            let (mut member, _) = {
-                self.admit_closure_member(data_dir, &pinned, &trust, &mut left, &mut after_walk)?
-            };
+            let (mut member, _) =
+                self.admit_closure_member(data_dir, &pinned, view, &mut left, &mut after_walk)?;
             if member.manifest().name != name {
                 return Err(BundleRefusal::RequirementMismatch(
                     member.manifest().name.clone(),
@@ -5310,7 +5335,7 @@ impl Runtime {
         &self,
         data_dir: &Path,
         asked: &LabCid,
-        trust: &SignatureVerifier,
+        view: bundle_admission::BundleTrust<'_>,
         left: &mut Budget,
         after_walk: &mut impl FnMut(&LabCid),
     ) -> std::result::Result<(VerifiedBundle, AcceptedSignature), BundleRefusal> {
@@ -5320,7 +5345,7 @@ impl Runtime {
         // again. A start walks this folder only and admits each pin itself.
         let walked = bundle_admission::verify_bundle_closure(
             &slot,
-            trust,
+            view.0,
             *left,
             None,
             bundle_admission::RequirementRelease::UnpinnedRefused,
@@ -5332,7 +5357,7 @@ impl Runtime {
         left.max_entries = left.max_entries.saturating_sub(report.entries);
         left.max_total_bytes = left.max_total_bytes.saturating_sub(bytes);
         let signature = bundle_admission::bundle_signature_path(data_dir, asked);
-        VerifiedBundle::check(&bundle, asked, &signature, trust)
+        VerifiedBundle::check(&bundle, asked, &signature, view)
     }
 
     /// Test only: whether who is trusted could be replaced at this moment.

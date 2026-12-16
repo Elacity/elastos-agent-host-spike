@@ -14,6 +14,7 @@ pub(crate) mod auth_state_files;
 pub mod binaries;
 pub mod browser_app_hosts;
 pub mod bundle_admission;
+pub(crate) mod bundle_revocation;
 #[cfg(test)]
 mod bundle_start_tests;
 pub(crate) mod capsule_record;

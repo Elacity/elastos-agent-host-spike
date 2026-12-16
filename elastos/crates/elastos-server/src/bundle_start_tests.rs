@@ -18,6 +18,8 @@ use crate::bundle_admission::{
     bundle_signature_path, bundle_slot, BundleRefusal, BUNDLE_MANIFEST_KEYS,
     BUNDLE_SIGNATURE_DOMAIN, BUNDLE_WALK_BUDGET, PROVIDER_BUNDLE_MANIFEST_KEYS,
 };
+#[cfg(unix)]
+use crate::bundle_revocation::record_revocations;
 use crate::runtime::tests::{
     component_manifest_json, component_with_extra_import, quiet_component, BusConformanceProvider,
 };
@@ -1856,7 +1858,7 @@ fn the_start_by_cid_reads_each_slot_once_and_fetches_nothing() {
     assert!(!resident.contains("signature_verifier"));
     assert_eq!(
         closure
-            .matches(", &trust, &mut left, &mut after_walk)")
+            .matches(", view, &mut left, &mut after_walk)")
             .count(),
         2
     );
@@ -7570,6 +7572,14 @@ int main(void) {
                 *bytes.last_mut().unwrap() ^= 1;
                 home.overwrite(&dependency, ENTRYPOINT, &bytes);
             }
+            "revoked" | "root-revoked" => {
+                let target = if fault == "revoked" {
+                    &dependency
+                } else {
+                    &provider
+                };
+                record_revocations(&home.data(), &[withdrawal(&key(144), target)]).unwrap();
+            }
             "unsigned" => fs::remove_file(bundle_signature_path(&home.data(), &cid)).unwrap(),
             "untrusted" => {
                 let path = bundle_signature_path(&home.data(), &cid);
@@ -7622,6 +7632,8 @@ int main(void) {
         let member = manifest("member");
         for (name, fault, code) in [
             ("other", "", "bundle_requirement_mismatch"),
+            ("member", "revoked", "bundle_revoked"),
+            ("member", "root-revoked", "bundle_revoked"),
             ("member", "unsigned", "bundle_unsigned"),
             ("member", "untrusted", "bundle_signature_not_accepted"),
             ("member", "broken-link", "bundle_walk_unreadable"),
@@ -7711,7 +7723,7 @@ int main(void) {
             &parsed,
             manifest["name"].as_str().unwrap(),
             manifest.to_string().as_bytes(),
-            &trust,
+            (&trust, &Default::default()),
             BUNDLE_WALK_BUDGET,
             &home.data(),
         )
@@ -9446,6 +9458,25 @@ async fn trust_now_reloads_live_approve_revoke_and_oversize_config_across_parent
         "folder-live"
     );
 
+    #[cfg(unix)]
+    {
+        use crate::api::gateway::HOME_LAUNCH_TRUSTED_AUTH_DATA_DIR_ENV as parent_env;
+        let revoked = [&folder_cid, &v2_cid].map(|cid| withdrawal(&publisher, cid));
+        record_revocations(parent.path(), &revoked).unwrap();
+        assert!(runtime.run_local(&signed_folder, Vec::new()).await.is_err());
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "bundle_start_tests::signed_revocation_blocks_resident",
+            ])
+            .env(parent_env, parent.path())
+            .env("TEST_REVOKED_CID", &v2_cid)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
+
     // Live revoke in parent/config.toml: publisher refused again, base key still works.
     write_approved_publishers_config(parent.path(), &[]);
     assert_eq!(
@@ -10179,4 +10210,74 @@ async fn start_beginning_after_publisher_revoke_is_refused_while_in_flight_start
         .unwrap()
         .unwrap();
     assert_eq!(stopped.status, crate::runtime::CAPSULE_STOPPED);
+}
+
+#[cfg(unix)]
+fn withdrawal(publisher: &SigningKey, cid: &str) -> crate::signature_envelope::EnvelopeV1 {
+    use crate::signature_envelope::sign_envelope;
+    let payload = serde_json::json!({
+        "schema": "elastos.capsule.revocation/v1", "publisher_did": did(&publisher.verifying_key()),
+        "revoked_cid": cid, "sequence": 1, "revoked_at": 123, "reason": "Withdrawn"
+    });
+    let domain = "elastos.capsule.revocation.v1";
+    let bytes = sign_envelope(publisher, payload.to_string().as_bytes(), domain).unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn signed_revocation_blocks_resident() -> anyhow::Result<()> {
+    use BundleRefusal::{Revoked, Store};
+    let revoked = |cid| Revoked {
+        cid,
+        reason: "Withdrawn".into(),
+    };
+    let person = || Some(crate::resource_bridge::BridgePrincipal::for_test(PERSON));
+    if let Ok(cid) = std::env::var("TEST_REVOKED_CID") {
+        let home = Home::trusting(&[]).await;
+        let start = home
+            .runtime
+            .start_resident_by_bundle(&home.data(), &cid, person())
+            .await;
+        assert_eq!(start.unwrap_err(), revoked(cid));
+        return Ok(());
+    }
+    let (publisher, other) = (key(138), key(139));
+    let home = Home::trusting(&[&publisher, &other]).await;
+    let (dir, data) = (home.dir.path(), home.data());
+    let wat = include_str!("../../../tests/fixtures/components/v2-resident.wat");
+    let bytes = wat::parse_str(wat)?;
+    let manifest = v2_manifest("resident", serde_json::json!([]));
+    let cid = home.staged("resident", &manifest, &bytes, &publisher).await;
+    let root = manifest_pinning("root", &[("resident", &cid)]);
+    let folder = home.bundle("root", &root, &quiet_component());
+    let root = home.stage(&folder, &other).await;
+    let pin = cid.parse()?;
+    let sig = bundle_signature_path(&data, &pin);
+    record_revocations(dir, &[withdrawal(&other, &cid)])?;
+    home.runtime.check_bundle_signature(&sig, &pin).await?;
+
+    let path = dir.join("ElastOS/System/Auth/bundle-revocations.json");
+    let store = serde_json::json!({
+        "schema": "elastos.capsule.revocation-store/v1",
+        "revocations": [withdrawal(&publisher, &cid), withdrawal(&other, &cid)]
+    });
+    fs::write(&path, store.to_string())?;
+    let result = home
+        .runtime
+        .start_resident_by_bundle(&data, &cid, person())
+        .await;
+    assert!(result.is_err());
+    let refused = result.unwrap_err();
+    assert_eq!(refused, revoked(cid));
+    assert_eq!(refused.code(), "bundle_revoked");
+    let direct = home.runtime.check_bundle_signature(&sig, &pin).await;
+    assert_eq!(direct.unwrap_err(), refused);
+    let dependency = under("resident", refused);
+    assert_eq!(home.run(&root, None).await.unwrap_err(), dependency);
+    let staged = admit_staged(&home, &folder, &other).await;
+    assert_eq!(staged.unwrap_err(), dependency);
+    fs::write(path, "{")?;
+    assert!(matches!(home.run(&root, None).await, Err(Store(_))));
+    Ok(())
 }

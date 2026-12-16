@@ -1,0 +1,254 @@
+//! Publisher-signed withdrawals. Each admission keeps one verified snapshot.
+use crate::bundle_admission::BundleRefusal;
+use crate::signature_envelope::{sign_envelope, verify_envelope, EnvelopeV1, SignaturePolicy};
+use anyhow::{ensure, Result};
+use ed25519_dalek::SigningKey;
+use elastos_bundle_identity::LabCid;
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, fs, io, path::Path};
+
+const REVOCATION_SCHEMA: &str = "elastos.capsule.revocation/v1";
+const REVOCATION_STORE_SCHEMA: &str = "elastos.capsule.revocation-store/v1";
+const REVOCATION_DOMAIN: &str = "elastos.capsule.revocation.v1";
+const MAX_REVOCATIONS: usize = 1024;
+const MAX_STORE_BYTES: usize = 256 * 1024;
+const MAX_REASON_BYTES: usize = 256;
+const FILE: &str = "ElastOS/System/Auth/bundle-revocations.json";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevocationPayload {
+    pub schema: String,
+    pub publisher_did: String,
+    pub revoked_cid: String,
+    pub sequence: u64,
+    pub revoked_at: u64,
+    pub reason: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevocationStore {
+    schema: String,
+    revocations: Vec<EnvelopeV1>,
+}
+
+pub fn sign_revocation(key: &SigningKey, payload: &RevocationPayload) -> Result<EnvelopeV1> {
+    let bytes = sign_envelope(key, &serde_json::to_vec(payload)?, REVOCATION_DOMAIN)?;
+    let envelope = serde_json::from_slice(&bytes)?;
+    verify_revocation_envelope(&envelope)?;
+    Ok(envelope)
+}
+
+pub(crate) fn verify_revocation_envelope(envelope: &EnvelopeV1) -> Result<RevocationPayload> {
+    let policy = SignaturePolicy {
+        required: &["ed25519"],
+        optional: &[],
+    };
+    let (bytes, signer) =
+        verify_envelope(&serde_json::to_vec(envelope)?, REVOCATION_DOMAIN, &policy)?;
+    let p: RevocationPayload = serde_json::from_slice(&bytes)?;
+    ensure!(p.schema == REVOCATION_SCHEMA && p.publisher_did == signer && p.sequence > 0);
+    ensure!(p.revoked_cid.parse::<LabCid>()?.to_string() == p.revoked_cid);
+    ensure!(p.reason.len() <= MAX_REASON_BYTES && !p.reason.chars().any(char::is_control));
+    Ok(p)
+}
+
+pub(crate) type RevocationSet = BTreeMap<(String, String), (RevocationPayload, EnvelopeV1)>;
+
+#[cfg(unix)]
+fn read_file(path: &Path) -> io::Result<Vec<u8>> {
+    use std::{io::Read, os::unix::fs::OpenOptionsExt};
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("expected a regular file"));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_STORE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+#[cfg(not(unix))]
+fn read_file(path: &Path) -> io::Result<Vec<u8>> {
+    fs::symlink_metadata(path)?;
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+fn read_store(dir: &Path) -> Result<RevocationSet> {
+    let mut set = RevocationSet::new();
+    let read = || {
+        let mut parent = dir.to_owned();
+        for part in ["ElastOS", "System", "Auth"] {
+            parent.push(part);
+            if !fs::symlink_metadata(&parent)?.is_dir() {
+                return Err(io::Error::other("invalid revocation directory"));
+            }
+        }
+        read_file(&dir.join(FILE))
+    };
+    let bytes = match read() {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(set),
+        Err(e) => return Err(e.into()),
+    };
+    ensure!(bytes.len() <= MAX_STORE_BYTES, "revocation store too large");
+    let store: RevocationStore = serde_json::from_slice(&bytes)?;
+    ensure!(store.schema == REVOCATION_STORE_SCHEMA);
+    ensure!(store.revocations.len() <= MAX_REVOCATIONS);
+    for envelope in store.revocations {
+        let p = verify_revocation_envelope(&envelope)?;
+        let key = (p.publisher_did.clone(), p.revoked_cid.clone());
+        ensure!(
+            set.insert(key, (p, envelope)).is_none(),
+            "duplicate revocation"
+        );
+    }
+    Ok(set)
+}
+
+pub(crate) fn load_revocations(dir: &Path) -> Result<RevocationSet, BundleRefusal> {
+    read_store(dir)
+        .map_err(|_| BundleRefusal::Store("Cannot verify the bundle revocation store".into()))
+}
+
+#[cfg(unix)]
+pub fn record_revocations(dir: &Path, envelopes: &[EnvelopeV1]) -> Result<()> {
+    use crate::{auth_state_files as custody, host_lock::FileLock};
+    static LOCKS: custody::HomeMutexes = std::sync::OnceLock::new();
+    let _guard = custody::home_mutex(&LOCKS, dir)
+        .lock()
+        .map_err(|_| anyhow::anyhow!("revocation lock failed"))?;
+    let path = dir.join(FILE);
+    fs::create_dir_all(dir)?;
+    custody::ensure_regular_auth_parent(dir, path.parent().unwrap())?;
+    let lock = custody::open_regular_lock_file(&path.with_extension("json.lock"), "revocations")?;
+    let _lock = FileLock::exclusive(lock)?;
+    let mut set = read_store(dir)?;
+    ensure!(envelopes.len() <= MAX_REVOCATIONS, "too many revocations");
+    for envelope in envelopes {
+        let p = verify_revocation_envelope(envelope)?;
+        let key = (p.publisher_did.clone(), p.revoked_cid.clone());
+        let previous = set.get(&key).map_or(0, |(old, _)| old.sequence);
+        if p.sequence >= previous {
+            set.insert(key, (p, envelope.clone()));
+        }
+    }
+    ensure!(set.len() <= MAX_REVOCATIONS, "too many revocations");
+    let store = RevocationStore {
+        schema: REVOCATION_STORE_SCHEMA.into(),
+        revocations: set.into_values().map(|(_, envelope)| envelope).collect(),
+    };
+    let size = serde_json::to_vec_pretty(&store)?.len();
+    ensure!(size <= MAX_STORE_BYTES, "revocation store too large");
+    custody::write_secret_json_atomic(&path, &store)
+}
+
+#[cfg(not(unix))]
+pub fn record_revocations(_: &Path, _: &[EnvelopeV1]) -> Result<()> {
+    anyhow::bail!("revocation storage unsupported")
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::bundle_admission::tests::{did, key, CID_A, CID_B};
+    use std::{os::unix::fs::symlink, process::Command};
+
+    fn notice(seed: u8, cid: &str, sequence: u64, reason: &str) -> RevocationPayload {
+        RevocationPayload {
+            schema: REVOCATION_SCHEMA.into(),
+            publisher_did: did(&key(seed).verifying_key()),
+            revoked_cid: cid.into(),
+            sequence,
+            revoked_at: 1,
+            reason: reason.into(),
+        }
+    }
+
+    #[test]
+    fn monotonic_writers_and_limits() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let dir = home.path();
+        let path = dir.join(FILE);
+        let sign = |cid, n, why| sign_revocation(&key(1), &notice(1, cid, n, why));
+        std::thread::scope(|scope| {
+            for cid in [CID_A, CID_B] {
+                scope.spawn(move || {
+                    record_revocations(dir, &[sign(cid, 2, "old").unwrap()]).unwrap()
+                });
+            }
+        });
+        record_revocations(dir, &[sign(CID_A, 2, "new")?, sign(CID_A, 1, "late")?])?;
+        let set = load_revocations(dir)?;
+        assert_eq!(set.len(), 2);
+        let id = (did(&key(1).verifying_key()), CID_A.into());
+        assert_eq!(set[&id].0.reason, "new");
+        let original = fs::read(&path)?;
+        let many = (1..=255)
+            .map(|i| sign_revocation(&key(i), &notice(i, CID_A, 3, &"é".repeat(128))))
+            .collect::<Result<Vec<_>>>()?;
+        assert!(record_revocations(dir, &many).is_err());
+        assert!(record_revocations(dir, &vec![many[0].clone(); MAX_REVOCATIONS + 1]).is_err());
+        assert_eq!(fs::read(path)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn only_signed_valid_payloads() -> Result<()> {
+        let signer = key(1);
+        for p in [
+            notice(2, CID_A, 1, ""),
+            notice(1, CID_A, 0, ""),
+            notice(1, "bad", 1, ""),
+            notice(1, CID_A, 1, "\n"),
+            notice(1, CID_A, 1, &"é".repeat(129)),
+        ] {
+            assert!(sign_revocation(&signer, &p).is_err());
+        }
+        let payload = serde_json::to_vec(&notice(1, CID_A, 1, "ok"))?;
+        let wrong = sign_envelope(&signer, &payload, "other")?;
+        assert!(verify_revocation_envelope(&serde_json::from_slice(&wrong)?).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_store_is_neither_trusted_nor_replaced() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let dir = home.path();
+        let path = dir.join(FILE);
+        let refused = || {
+            let read = load_revocations(dir);
+            assert!(matches!(read, Err(BundleRefusal::Store(_))));
+            assert!(record_revocations(dir, &[]).is_err());
+        };
+        let entry = sign_revocation(&key(1), &notice(1, CID_A, 1, "ok"))?;
+        record_revocations(dir, std::slice::from_ref(&entry))?;
+        let mut store: RevocationStore = serde_json::from_slice(&fs::read(&path)?)?;
+        let mut padded = fs::read(&path)?;
+        padded.resize(MAX_STORE_BYTES + 1, b' ');
+        fs::write(&path, padded)?;
+        refused();
+        store.revocations.push(entry);
+        fs::write(&path, serde_json::to_vec(&store)?)?;
+        refused();
+        store.revocations.pop();
+        store.revocations[0].signatures[0].sig.clear();
+        fs::write(&path, serde_json::to_vec(&store)?)?;
+        refused();
+        fs::remove_file(&path)?;
+        symlink("missing", &path)?;
+        refused();
+        fs::remove_file(&path)?;
+        assert!(Command::new("mkfifo").arg(&path).status()?.success());
+        refused();
+        let parent = path.parent().unwrap();
+        fs::rename(parent, dir.join("old"))?;
+        symlink(dir, parent)?;
+        refused();
+        Ok(())
+    }
+}

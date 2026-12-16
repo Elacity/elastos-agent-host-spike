@@ -9,6 +9,8 @@
 //! these checks in order, for the bundle it was asked for and then for every
 //! bundle that one pins.
 
+use crate::bundle_revocation::{load_revocations, RevocationSet};
+pub use crate::bundle_revocation::{record_revocations, sign_revocation, RevocationPayload};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::Read;
@@ -96,6 +98,8 @@ pub enum BundleRefusal {
     /// or the key that verified it is not trusted. One refusal for all
     /// three, with no detail, so that the answer does not say which.
     SignatureNotAccepted,
+    /// The publisher withdrew this bundle.
+    Revoked { cid: String, reason: String },
     /// The walk of the bundle's folder refused it.
     Walk { code: &'static str, detail: String },
     /// The walk stopped because the files' total bytes passed the budget.
@@ -181,6 +185,7 @@ impl BundleRefusal {
             BundleRefusal::Walk { code, .. } => code,
             BundleRefusal::WalkOverTotalBytes { .. } => "bundle_walk_over_budget",
             BundleRefusal::SlotDiffers { .. } => "bundle_slot_differs",
+            BundleRefusal::Revoked { .. } => "bundle_revoked",
             BundleRefusal::Store(_) => "bundle_store_io",
             BundleRefusal::CidFormInvalid(_) => "bundle_cid_form_invalid",
             BundleRefusal::Missing(_) => "bundle_missing",
@@ -233,6 +238,9 @@ impl fmt::Display for BundleRefusal {
                 f,
                 "{code}: the store's slot for {cid} does not hold that bundle: {found}"
             ),
+            BundleRefusal::Revoked { cid, reason } => {
+                write!(f, "{code}: the publisher withdrew bundle {cid}. {reason}")
+            }
             BundleRefusal::Store(why) => write!(f, "{code}: {why}"),
             BundleRefusal::CidFormInvalid(text) => {
                 write!(f, "{code}: {text:?} is not a bundle's CID")
@@ -422,6 +430,26 @@ struct BundleSignatureFile {
 pub struct AcceptedSignature {
     pub signer_did: String,
     pub file: Vec<u8>,
+}
+
+pub(crate) type BundleTrust<'a> = (&'a SignatureVerifier, &'a RevocationSet);
+
+fn store_revocations(store: &Path) -> Result<RevocationSet, BundleRefusal> {
+    load_revocations(&crate::runtime::shared_home_bundle_and_trust_dir(store))
+}
+
+pub(crate) fn check_bundle_not_revoked(
+    set: &RevocationSet,
+    cid: impl ToString,
+    signer: &str,
+) -> Result<(), BundleRefusal> {
+    if let Some((p, _)) = set.get(&(signer.to_owned(), cid.to_string())) {
+        return Err(BundleRefusal::Revoked {
+            cid: p.revoked_cid.clone(),
+            reason: p.reason.clone(),
+        });
+    }
+    Ok(())
 }
 
 /// Check the signature file at `file` for the bundle the Runtime computed
@@ -756,7 +784,7 @@ pub(crate) async fn verify_bundle_closure_async(
                     .entry(MANIFEST_FILE)
                     .ok_or_else(|| walk_refusal(Refusal::NoManifest))?,
             ),
-            trust,
+            (trust, &store_revocations(store)?),
             budget_after(budget, &walked.report),
             store,
             release,
@@ -816,7 +844,7 @@ pub(crate) async fn verify_release_artifact_closure_async(
     let root_pin = format!("sha256:{}", hex::encode(Sha256::digest(&manifest_bytes)));
     close_release(
         (&root_pin, &name, &manifest_bytes),
-        trust,
+        (trust, &store_revocations(store)?),
         budget,
         store,
         release,
@@ -984,7 +1012,7 @@ pub(crate) async fn admit_capsule(
     };
     close_release(
         (&record.bundle_cid, name, &manifest),
-        &trust,
+        (&trust, &store_revocations(store)?),
         budget_after(budget, &report),
         store,
         RequirementRelease::Pins(pins),
@@ -1007,7 +1035,7 @@ pub(crate) fn judge_release_closure(
 ) -> Result<(), BundleRefusal> {
     futures_lite::future::block_on(close_release(
         (root_pin, root_name, manifest),
-        trust,
+        (trust, &store_revocations(store)?),
         budget,
         store,
         release,
@@ -1021,7 +1049,7 @@ pub(crate) async fn admit_pinned_closure(
     root_cid: &LabCid,
     root_name: &str,
     manifest: &[u8],
-    trust: &SignatureVerifier,
+    trust: BundleTrust<'_>,
     budget: Budget,
     store: &Path,
 ) -> Result<(), BundleRefusal> {
@@ -1147,7 +1175,7 @@ pub(crate) fn admit_module_record(
 pub(crate) async fn close_staged_bundle(
     bundle: &CheckedBundle,
     report: &WalkReport,
-    trust: &SignatureVerifier,
+    trust: BundleTrust<'_>,
     budget: Budget,
     store: &Path,
 ) -> Result<(), BundleRefusal> {
@@ -1167,7 +1195,7 @@ pub(crate) async fn close_staged_bundle(
 
 async fn close_release(
     root: (&str, &str, &[u8]),
-    trust: &SignatureVerifier,
+    (trust, revocations): BundleTrust<'_>,
     budget: Budget,
     store: &Path,
     release: RequirementRelease<'_>,
@@ -1184,6 +1212,18 @@ async fn close_release(
         ),
         RequirementRelease::RecordsAbsent | RequirementRelease::UnpinnedRefused => None,
     };
+    let check_record = |row: &crate::capsule_record::AdmittedRow| {
+        if let RequirementRelease::Pins(pins) = release {
+            let record = pins
+                .record(row)
+                .map_err(|e| release_refusal(row.name(), &e))?;
+            check_bundle_not_revoked(revocations, &record.bundle_cid, &record.signer_did)?;
+        }
+        Ok::<_, BundleRefusal>(())
+    };
+    if let Some(row) = &release_root {
+        check_record(row)?;
+    }
     let root_pin = release_root
         .as_ref()
         .and_then(|row| row.info().checksum.as_deref())
@@ -1232,6 +1272,7 @@ async fn close_release(
                             recorded_folder_cid_matches(pins, destination, &row)?;
                         }
                     }
+                    check_record(&row)?;
                     return requirement_pins(&manifest, release);
                 }
                 let walked = session
@@ -1253,7 +1294,8 @@ async fn close_release(
                         .map_err(|_| BundleRefusal::CidFormInvalid(expected.clone()))?;
                     let signature = bundle_signature_path(store, &pin);
                     if std::fs::symlink_metadata(&signature).is_ok() {
-                        check_bundle_signature(&signature, &pin, trust)?;
+                        let accepted = check_bundle_signature(&signature, &pin, trust)?;
+                        check_bundle_not_revoked(revocations, pin, &accepted.signer_did)?;
                     }
                 }
                 if fetch.is_none() {
@@ -1261,6 +1303,7 @@ async fn close_release(
                         recorded_folder_cid_matches(pins, destination, &row)?;
                     }
                 }
+                check_record(&row)?;
                 (walked, release)
             } else {
                 let cid = LabCid::from_str(&pin)
@@ -1273,7 +1316,9 @@ async fn close_release(
                         computed: walked.bundle.cid().to_string(),
                     });
                 }
-                check_bundle_signature(&bundle_signature_path(store, &cid), &cid, trust)?;
+                let accepted =
+                    check_bundle_signature(&bundle_signature_path(store, &cid), &cid, trust)?;
+                check_bundle_not_revoked(revocations, cid, &accepted.signer_did)?;
                 // A store bundle is not a release member. An unpinned name
                 // inside it is refused even when the root has no records.
                 (walked, RequirementRelease::UnpinnedRefused)
