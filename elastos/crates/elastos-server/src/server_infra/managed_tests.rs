@@ -8,9 +8,10 @@ use std::num::NonZeroU64;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+use tempfile::TempDir;
 
 const PROBE: &str = "server_infra::managed_tests::home_identity_probe";
 const OWNER_PROBE: &str = "server_infra::managed_tests::home_owner_probe";
@@ -3174,12 +3175,208 @@ fn main() {
     }
 }
 
+pub(super) fn did_fixture(
+    _heavy: &crate::test_support::HeavyTestPermit,
+) -> (TempDir, PathBuf, PathBuf) {
+    let temp = TempDir::new().unwrap();
+    let data_dir = temp.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    // The signed source names this path. Canonicalize it so the release
+    // record and the start-time check name the same file.
+    let data_dir = fs::canonicalize(&data_dir).unwrap();
+    let bin = data_dir.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let binary = bin.join("did-provider");
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let source = temp.path().join("did-probe.rs");
+        let text = include_str!("../../tests/fixtures/did_confined_probe.rs").replace(
+            "@@ROOT@@",
+            &fs::canonicalize(&data_dir)
+                .unwrap()
+                .join("did")
+                .to_string_lossy(),
+        );
+        fs::write(&source, text).unwrap();
+        let output = Command::new("rustc")
+            .args(["--edition", "2021", "-o"])
+            .arg(&binary)
+            .arg(&source)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(
+            &binary,
+            format!("#!/bin/sh\ntouch '{}'\n", data_dir.join("marker").display()),
+        )
+        .unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    sign_did_fixture(&data_dir, &binary);
+    (temp, data_dir, binary)
+}
+
+fn sign_did_fixture(data_dir: &Path, binary: &Path) {
+    use sha2::Digest as _;
+    let checksum = format!(
+        "sha256:{}",
+        hex::encode(sha2::Sha256::digest(fs::read(binary).unwrap()))
+    );
+    let row = serde_json::json!({"external": {"did-provider": {
+        "install_path": "bin/did-provider",
+        "provider_runtime": {"role": "provider", "substrate": "native",
+            "runtime_abi": "elastos.provider-stdio/v1", "execution": "native-provider",
+            "provides": "elastos://did/*"},
+        "platforms": {elastos_server::setup::detect_platform(): {
+            "checksum": checksum, "install_path": "bin/did-provider"}}
+    }}, "capsules": {}, "profiles": {}});
+    fs::write(
+        data_dir.join("components.json"),
+        serde_json::to_vec(&row).unwrap(),
+    )
+    .unwrap();
+    let manifest_dir = data_dir.join("capsules/did-provider");
+    fs::create_dir_all(&manifest_dir).unwrap();
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capsules/did-provider/capsule.json"),
+        manifest_dir.join("capsule.json"),
+    )
+    .unwrap();
+    sign_test_home(data_dir);
+}
+
+/// Sign this Home's current components.json into a publisher-signed
+/// release with a trusted source, as an installed Home has. Native
+/// provider starts admit their executable against this release.
+pub(super) fn sign_test_home(data_dir: &Path) {
+    use elastos_common::localhost::{publisher_release_head_path, publisher_release_manifest_path};
+    use sha2::{Digest as _, Sha256};
+    let components_path = data_dir.join("components.json");
+    let mut components: serde_json::Value =
+        serde_json::from_slice(&fs::read(&components_path).unwrap()).unwrap();
+    let cid = |bytes: &[u8]| {
+        cid::Cid::new_v1(
+            0x55,
+            cid::multihash::Multihash::<64>::wrap(0x12, &Sha256::digest(bytes)).unwrap(),
+        )
+        .to_string()
+    };
+    let descriptor = |bytes: &[u8]| {
+        serde_json::json!({
+            "cid": cid(bytes), "sha256": hex::encode(Sha256::digest(bytes)), "size": bytes.len()
+        })
+    };
+    let key = ed25519_dalek::SigningKey::from_bytes(&[0x71; 32]);
+    let signed = |payload: serde_json::Value, domain: &str| {
+        let (signature, signer_did) = elastos_server::crypto::domain_separated_sign(
+            &key,
+            domain,
+            &serde_json::to_vec(&payload).unwrap(),
+        );
+        serde_json::to_vec(&serde_json::json!({
+            "payload": payload, "signature": signature, "signer_did": signer_did
+        }))
+        .unwrap()
+    };
+    let runtime = data_dir.join("runtime");
+    let runtime_bytes = b"fixture runtime";
+    fs::write(&runtime, runtime_bytes).unwrap();
+    // These native rows use fixture bytes in place of published artifacts.
+    // Sign their exact release descriptions without requiring capsule roots
+    // in the Home before startup.
+    let platform = elastos_server::setup::detect_platform();
+    let (mut v1, mut v2) = (Vec::new(), Vec::new());
+    for name in ["object-provider", "did-provider", "wallet-provider"] {
+        let Some(component) = components
+            .get_mut("external")
+            .and_then(|rows| rows.get_mut(name))
+        else {
+            continue;
+        };
+        let version = component["version"].clone();
+        let row = &mut component["platforms"][&platform];
+        let bytes = fs::read(data_dir.join("bin").join(name)).unwrap();
+        row["release_path"] = serde_json::json!(format!("{name}-{platform}"));
+        row["cid"] = serde_json::json!(cid(&bytes));
+        row["size"] = serde_json::json!(bytes.len());
+        let payload = serde_json::json!({
+            "schema": "elastos.capsule.record/v1",
+            "name": name, "platform": platform, "capsule_version": version,
+            "sha256": row["checksum"].as_str().unwrap().strip_prefix("sha256:").unwrap(),
+            "cid": row["cid"], "size": row["size"], "release_path": row["release_path"],
+            "signer_did": elastos_server::crypto::encode_signing_key_did(&key)
+        });
+        v1.push(
+            serde_json::from_slice::<serde_json::Value>(&signed(
+                payload.clone(),
+                "elastos.capsule.record.v1",
+            ))
+            .unwrap(),
+        );
+        let mut payload = payload;
+        payload["schema"] = serde_json::json!("elastos.capsule.record/v2");
+        payload["bundle_cid"] = row["cid"].clone();
+        v2.push(
+            serde_json::from_slice::<serde_json::Value>(&signed(
+                payload,
+                "elastos.capsule.record.v2",
+            ))
+            .unwrap(),
+        );
+    }
+    let components = serde_json::to_vec(&components).unwrap();
+    fs::write(components_path, &components).unwrap();
+    let release = signed(
+        serde_json::json!({
+            "schema": "elastos.release/v1", "version": "0.7.0", "channel": "stable",
+            "capsule_records": v1, "capsule_records_v2": v2,
+            "platforms": {(elastos_server::update::detect_release_platform()): {
+                "binary": descriptor(runtime_bytes), "components": descriptor(&components)
+            }}
+        }),
+        "elastos.release.v1",
+    );
+    let head = signed(
+        serde_json::json!({
+            "schema": "elastos.release.head/v1", "version": "0.7.0", "channel": "stable",
+            "latest_release_cid": cid(&release),
+            "release_sha256": hex::encode(Sha256::digest(&release))
+        }),
+        "elastos.release.head.v1",
+    );
+    let head_path = publisher_release_head_path(data_dir);
+    fs::create_dir_all(head_path.parent().unwrap()).unwrap();
+    fs::write(head_path, &head).unwrap();
+    fs::write(publisher_release_manifest_path(data_dir), &release).unwrap();
+    fs::write(
+        data_dir.join("sources.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "schema": "elastos.trusted-sources/v1", "default_source": "fixture", "sources": [{
+                "name": "fixture",
+                "publisher_dids": [elastos_server::crypto::encode_signing_key_did(&key)],
+                "channel": "stable", "installed_version": "0.7.0",
+                "install_path": runtime, "head_cid": cid(&head)
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+}
+
 pub(super) mod did {
     use super::*;
-    use crate::server_infra::{start_did_provider, tests::sign_did_fixture};
+    use crate::server_infra::start_did_provider;
     use elastos_runtime::provider::ProviderRegistry;
     use serde_json::json;
-    use std::{cell::Cell, os::fd::AsFd, path::PathBuf};
+    use std::{cell::Cell, os::fd::AsFd};
     use tokio::time::timeout;
 
     const PROBE: &str = "server_infra::managed_tests::did::home_did_probe";

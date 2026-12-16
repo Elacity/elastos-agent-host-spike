@@ -250,35 +250,35 @@ pub(super) async fn send(
     write_frame(out, value, FRAME, "provider").await
 }
 
-struct ChainRequest {
-    call: ChainCall,
+struct Request<C> {
+    call: C,
     fence: Option<DispatchFence>,
     reply: oneshot::Sender<Result<ProviderResponse, ProviderError>>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum ChainFailure {
+pub(super) enum ChainFailure {
     ChainResolverChanged,
     ChainCallFailed,
 }
 
 type ChainReply = Result<ProviderResponse, ChainFailure>;
 
-struct ChainProxy(mpsc::Sender<ChainRequest>);
+struct Proxy<C>(mpsc::Sender<Request<C>>);
 
 #[async_trait::async_trait]
-impl Provider for ChainProxy {
+impl<C: Call> Provider for Proxy<C> {
     fn schemes(&self) -> Vec<&'static str> {
-        vec!["chain"]
+        vec![C::NAME]
     }
 
     fn name(&self) -> &'static str {
-        "chain"
+        C::NAME
     }
 
     async fn handle(&self, _: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
-        Err(ProviderError::InvalidUri("expected a Chain call".into()))
+        Err(ProviderError::InvalidUri(C::EXPECTED.into()))
     }
 
     async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
@@ -291,12 +291,12 @@ impl Provider for ChainProxy {
         request: &Value,
         fence: Option<DispatchFence>,
     ) -> Result<Value, ProviderError> {
-        let refused = |_| ProviderError::PermissionDenied("invalid Chain call".into());
-        let lost = || ProviderError::Unavailable("Chain disconnected".into());
+        let refused = |_| ProviderError::PermissionDenied(format!("invalid {} call", C::LABEL));
+        let lost = || ProviderError::Unavailable(format!("{} disconnected", C::LABEL));
         let call = serde_json::from_value(request.clone()).map_err(refused)?;
         let (tx, rx) = oneshot::channel();
         self.0
-            .send(ChainRequest {
+            .send(Request {
                 call,
                 fence,
                 reply: tx,
@@ -320,31 +320,48 @@ impl Endpoint {
         home: Peer,
         registry: &ProviderRegistry,
     ) -> Result<()> {
+        self.follow::<ChainCall>(home, registry).await
+    }
+
+    pub(in crate::server_infra) async fn follow_did(
+        self,
+        home: Peer,
+        registry: &ProviderRegistry,
+    ) -> Result<()> {
+        #[cfg(test)]
+        crate::server_infra::managed_tests::did::prepare_probe()?;
+        self.follow::<DidCall>(home, registry).await
+    }
+
+    async fn follow<C: Call>(self, home: Peer, registry: &ProviderRegistry) -> Result<()> {
         let runtime = self.peer;
         Peer::check_pair(runtime, home)?;
         let mut stream = self.chain_stream()?;
-        send(stream.get_mut(), ChainOpen::Chain { home }).await?;
+        send(stream.get_mut(), C::open(home)).await?;
         let ready = tokio::time::timeout(Duration::from_secs(30), line(&mut stream)).await??;
         #[cfg(all(test, feature = "product-bundle"))]
-        if ready == b"null\n" && std::env::var_os("ELASTOS_TEST_RESTORE_HOME_CHAIN").is_some() {
+        if C::NAME == "chain"
+            && ready == b"null\n"
+            && std::env::var_os("ELASTOS_TEST_RESTORE_HOME_CHAIN").is_some()
+        {
             return crate::server_infra::managed_tests::registration::legacy_home().await;
         }
         let (sender, available): (Peer, bool) = serde_json::from_slice(&ready)?;
-        ensure!(sender == runtime, "wrong Chain publisher");
+        ensure!(sender == runtime, "wrong {} publisher", C::LABEL);
         if !available {
             return Ok(());
         }
         let (tx, mut calls) = mpsc::channel(1);
-        let proxy = Arc::new(ChainProxy(tx));
-        registry.register_sub_provider("chain", proxy).await?;
+        let proxy = Arc::new(Proxy::<C>(tx));
+        registry.register_sub_provider(C::NAME, proxy).await?;
         let result = async {
             loop {
-                let ChainRequest { call, fence, reply } = tokio::select! {
+                let Request { call, fence, reply } = tokio::select! {
                     request = calls.recv() => match request {
                         Some(call) => call,
                         None => return Ok(()),
                     },
-                    _ = stream.fill_buf() => anyhow::bail!("lost or unsolicited Chain reply"),
+                    _ = stream.fill_buf() => anyhow::bail!("lost or unsolicited {} reply", C::LABEL),
                 };
                 // Off can revoke a waiting call. Only the write owns the guard.
                 if reply.is_closed() {
@@ -369,20 +386,14 @@ impl Endpoint {
                 };
                 stream.get_mut().write_all(&frame).await?;
                 drop(guard);
-                let (sender, response): (Peer, ChainReply) =
+                let (sender, response): (Peer, C::Reply) =
                     serde_json::from_slice(&line(&mut stream).await?)?;
-                ensure!(sender == runtime, "wrong Chain reply");
-                let _ = reply.send(response.map_err(|failure| {
-                    let code = match failure {
-                        ChainFailure::ChainResolverChanged => "chain_resolver_changed",
-                        ChainFailure::ChainCallFailed => "chain_call_failed",
-                    };
-                    ProviderError::Provider(code.into())
-                }));
+                ensure!(sender == runtime, "wrong {} reply", C::LABEL);
+                let _ = reply.send(C::response(response));
             }
         }
         .await;
-        registry.unregister_sub_provider("chain").await?;
+        registry.unregister_sub_provider(C::NAME).await?;
         result
     }
 }
@@ -391,124 +402,47 @@ pub(super) trait Call:
     serde::de::DeserializeOwned + serde::Serialize + Send + 'static
 {
     const NAME: &'static str;
+    const LABEL: &'static str;
+    const EXPECTED: &'static str;
+    type Reply: serde::de::DeserializeOwned;
+
+    fn open(home: Peer) -> impl serde::Serialize;
+    fn response(reply: Self::Reply) -> Result<ProviderResponse, ProviderError>;
+}
+
+impl Call for ChainCall {
+    const NAME: &'static str = "chain";
+    const LABEL: &'static str = "Chain";
+    const EXPECTED: &'static str = "expected a Chain call";
+    type Reply = ChainReply;
+
+    fn open(home: Peer) -> impl serde::Serialize {
+        ChainOpen::Chain { home }
+    }
+
+    fn response(reply: ChainReply) -> Result<ProviderResponse, ProviderError> {
+        reply.map_err(|failure| {
+            let code = match failure {
+                ChainFailure::ChainResolverChanged => "chain_resolver_changed",
+                ChainFailure::ChainCallFailed => "chain_call_failed",
+            };
+            ProviderError::Provider(code.into())
+        })
+    }
 }
 
 impl Call for DidCall {
     const NAME: &'static str = "did";
-}
+    const LABEL: &'static str = "provider";
+    const EXPECTED: &'static str = "expected a typed provider call";
+    type Reply = ProviderResponse;
 
-struct DidRequest {
-    call: DidCall,
-    fence: Option<DispatchFence>,
-    reply: oneshot::Sender<Result<ProviderResponse, ProviderError>>,
-}
-
-struct DidProxy(mpsc::Sender<DidRequest>);
-
-#[async_trait::async_trait]
-impl Provider for DidProxy {
-    fn schemes(&self) -> Vec<&'static str> {
-        vec!["did"]
+    fn open(home: Peer) -> impl serde::Serialize {
+        DidOpen::Did { home }
     }
 
-    fn name(&self) -> &'static str {
-        "did"
-    }
-
-    async fn handle(&self, _: ResourceRequest) -> Result<ResourceResponse, ProviderError> {
-        Err(ProviderError::InvalidUri(
-            "expected a typed provider call".into(),
-        ))
-    }
-
-    async fn send_raw(&self, request: &Value) -> Result<Value, ProviderError> {
-        self.send_raw_fenced(request, DispatchFence::current())
-            .await
-    }
-
-    async fn send_raw_fenced(
-        &self,
-        request: &Value,
-        fence: Option<DispatchFence>,
-    ) -> Result<Value, ProviderError> {
-        let refused = |_| ProviderError::PermissionDenied("invalid provider call".into());
-        let lost = || ProviderError::Unavailable("provider disconnected".into());
-        let call = serde_json::from_value(request.clone()).map_err(refused)?;
-        let (tx, rx) = oneshot::channel();
-        self.0
-            .send(DidRequest {
-                call,
-                fence,
-                reply: tx,
-            })
-            .await
-            .map_err(|_| lost())?;
-        serde_json::to_value(rx.await.map_err(|_| lost())??).map_err(|_| lost())
-    }
-}
-
-impl Endpoint {
-    pub(in crate::server_infra) async fn follow_did(
-        self,
-        home: Peer,
-        registry: &ProviderRegistry,
-    ) -> Result<()> {
-        #[cfg(test)]
-        crate::server_infra::managed_tests::did::prepare_probe()?;
-        let runtime = self.peer;
-        Peer::check_pair(runtime, home)?;
-        let mut stream = self.chain_stream()?;
-        send(stream.get_mut(), DidOpen::Did { home }).await?;
-        let ready = tokio::time::timeout(Duration::from_secs(30), line(&mut stream)).await??;
-        let (sender, available): (Peer, bool) = serde_json::from_slice(&ready)?;
-        ensure!(sender == runtime, "wrong provider publisher");
-        if !available {
-            return Ok(());
-        }
-        let (tx, mut calls) = mpsc::channel(1);
-        let proxy = Arc::new(DidProxy(tx));
-        registry.register_sub_provider("did", proxy).await?;
-        let result = async {
-            loop {
-                let DidRequest { call, fence, reply } = tokio::select! {
-                    request = calls.recv() => match request {
-                        Some(call) => call,
-                        None => return Ok(()),
-                    },
-                    _ = stream.fill_buf() => anyhow::bail!("lost or unsolicited provider reply"),
-                };
-                // Off can revoke a waiting call. Only the write owns the guard.
-                if reply.is_closed() {
-                    continue;
-                }
-                let frame = match encode_frame((home, call), FRAME, "provider") {
-                    Ok(frame) => frame,
-                    Err(error) => {
-                        let _ = reply.send(Err(ProviderError::Provider(error.to_string())));
-                        continue;
-                    }
-                };
-                let guard = match fence {
-                    Some(fence) => match fence.enter().await {
-                        Ok(guard) => Some(guard),
-                        Err(reason) => {
-                            let _ = reply.send(Err(ProviderError::Provider(reason)));
-                            continue;
-                        }
-                    },
-                    None => None,
-                };
-                stream.get_mut().write_all(&frame).await?;
-                drop(guard);
-                let (sender, response): (Peer, ProviderResponse) =
-                    serde_json::from_slice(&line(&mut stream).await?)?;
-                ensure!(sender == runtime, "wrong provider reply");
-                let _ = reply.send(Ok(response));
-            }
-        }
-        .await;
-        registry.unregister_sub_provider("did").await?;
-        result
+    fn response(reply: ProviderResponse) -> Result<ProviderResponse, ProviderError> {
+        Ok(reply)
     }
 }
 
